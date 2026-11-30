@@ -1,0 +1,359 @@
+{
+  "cargo_build_total_s": 16.67,
+  "units": 32,
+  "package_count_from_tree": 20,
+  "max_active_units": 5,
+  "cpu_usage_max_pct": 100.0,
+  "top_units": [
+    {
+      "name": "regex-automata",
+      "version": "0.4.19",
+      "duration_s": 7.78,
+      "start_s": 7.33,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 4.59
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 4.59,
+            "end": 7.78
+          }
+        ]
+      ]
+    },
+    {
+      "name": "regex-syntax",
+      "version": "0.8.12",
+      "duration_s": 7.52,
+      "start_s": 1.95,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 4.05
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 4.05,
+            "end": 7.52
+          }
+        ]
+      ]
+    },
+    {
+      "name": "syn",
+      "version": "3.0.10",
+      "duration_s": 6.76,
+      "start_s": 2.4,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 4.22
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 4.22,
+            "end": 6.76
+          }
+        ]
+      ]
+    },
+    {
+      "name": "serde_core",
+      "version": "1.0.229",
+      "duration_s": 5.77,
+      "start_s": 0.79,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 5.2
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 5.2,
+            "end": 5.77
+          }
+        ]
+      ]
+    },
+    {
+      "name": "serde_derive",
+      "version": "1.0.229",
+      "duration_s": 5.72,
+      "start_s": 9.16,
+      "sections": null
+    },
+    {
+      "name": "aho-corasick",
+      "version": "1.1.5",
+      "duration_s": 5.64,
+      "start_s": 0.92,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 1.93
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 1.93,
+            "end": 5.64
+          }
+        ]
+      ]
+    },
+    {
+      "name": "serde_json",
+      "version": "1.0.154",
+      "duration_s": 3.03,
+      "start_s": 8.14,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 2.19
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 2.19,
+            "end": 3.03
+          }
+        ]
+      ]
+    },
+    {
+      "name": "memchr",
+      "version": "2.8.3",
+      "duration_s": 1.73,
+      "start_s": 0.12,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.76
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.76,
+            "end": 1.73
+          }
+        ]
+      ]
+    },
+    {
+      "name": "regex",
+      "version": "1.13.2",
+      "duration_s": 1.35,
+      "start_s": 11.92,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 1.05
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 1.05,
+            "end": 1.35
+          }
+        ]
+      ]
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "duration_s": 1.29,
+      "start_s": 0.67,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.82
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.82,
+            "end": 1.29
+          }
+        ]
+      ]
+    },
+    {
+      "name": "rustc-numbers-app",
+      "version": "0.1.0",
+      "duration_s": 0.84,
+      "start_s": 15.57,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.42
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.42,
+            "end": 0.84
+          }
+        ]
+      ]
+    },
+    {
+      "name": "serde",
+      "version": "1.0.229",
+      "duration_s": 0.79,
+      "start_s": 14.88,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.69
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.69,
+            "end": 0.79
+          }
+        ]
+      ]
+    },
+    {
+      "name": "anyhow",
+      "version": "1.0.105",
+      "duration_s": 0.72,
+      "start_s": 9.47,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.48
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.48,
+            "end": 0.72
+          }
+        ]
+      ]
+    },
+    {
+      "name": "anyhow",
+      "version": "1.0.105",
+      "duration_s": 0.67,
+      "start_s": 6.57,
+      "sections": null
+    },
+    {
+      "name": "quote",
+      "version": "1.0.47",
+      "duration_s": 0.55,
+      "start_s": 1.85,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.39
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.39,
+            "end": 0.55
+          }
+        ]
+      ]
+    },
+    {
+      "name": "zmij",
+      "version": "1.0.23",
+      "duration_s": 0.5,
+      "start_s": 0.38,
+      "sections": null
+    },
+    {
+      "name": "serde",
+      "version": "1.0.229",
+      "duration_s": 0.46,
+      "start_s": 6.81,
+      "sections": null
+    },
+    {
+      "name": "zmij",
+      "version": "1.0.23",
+      "duration_s": 0.45,
+      "start_s": 7.4,
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0.0,
+            "end": 0.35
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 0.35,
+            "end": 0.45
+          }
+        ]
+      ]
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "duration_s": 0.4,
+      "start_s": 0.11,
+      "sections": null
+    },
+    {
+      "name": "serde_core",
+      "version": "1.0.229",
+      "duration_s": 0.39,
+      "start_s": 0.38,
+      "sections": null
+    }
+  ]
+}

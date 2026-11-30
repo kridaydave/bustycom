@@ -1,0 +1,1 @@
+/home/kriday/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu

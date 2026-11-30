@@ -1,0 +1,27 @@
+rustc-numbers-app v0.1.0 (/home/kriday/rustc-numbers/bench/app)
+anyhow v1.0.105
+regex v1.13.2
+aho-corasick v1.1.5
+memchr v2.8.3
+memchr v2.8.3
+regex-automata v0.4.19
+aho-corasick v1.1.5 (*)
+memchr v2.8.3
+regex-syntax v0.8.12
+regex-syntax v0.8.12
+serde v1.0.229
+serde_core v1.0.229
+serde_derive v1.0.229 (proc-macro)
+proc-macro2 v1.0.107
+unicode-ident v1.0.27
+quote v1.0.47
+proc-macro2 v1.0.107 (*)
+syn v3.0.10
+proc-macro2 v1.0.107 (*)
+quote v1.0.47 (*)
+unicode-ident v1.0.27
+serde_json v1.0.154
+itoa v1.0.19
+memchr v2.8.3
+serde_core v1.0.229
+zmij v1.0.23

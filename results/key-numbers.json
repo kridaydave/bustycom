@@ -1,0 +1,21 @@
+{
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+  "hello_compile_ms": 60.818,
+  "hello_binary_bytes": 4354560,
+  "mid_compile_ms": 487.54,
+  "cargo_check_cold_ms": 9738.717,
+  "cargo_build_cold_ms": 13210.807,
+  "cargo_release_cold_ms": 30221.067,
+  "cargo_touch_ms": 411.153,
+  "cargo_clippy_ms": 654.404,
+  "cargo_doc_ms": 3820.266,
+  "cargo_test_compile_ms": 6406.11,
+  "cargo_test_run_ms": 21.884,
+  "rustdoc_ms": 1562.199,
+  "rustfmt_ms": 41.897,
+  "rustc_error_ms": 40.741,
+  "workload_opt3_ms": 261.964,
+  "phase_wall_ms": 617.562,
+  "cargo_timing_total_s": 16.67
+}
