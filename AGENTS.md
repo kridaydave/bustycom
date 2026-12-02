@@ -1,0 +1,31 @@
+# bustycom — notes for agents
+
+bustycom measures the Rust compiler and the workflows around it. The `busty` CLI is the
+tool; humans read `results/report.md`, agents drive `./busty`.
+
+## Rules
+
+- **JSON by default.** Every `busty` command prints one JSON object. `--text` is for humans. `--compact` is one line.
+- **Never overwrite history.** Each run is its own directory under `runs/`. Do not edit files inside a finished run.
+- **Unattended by design.** Commands never prompt. `run` exits 0 when the plan finished, 3 when the budget ran out,
+  2 on bad input (with `{"error": ...}`).
+- **Claim discipline.** Read `noise.level` and `can_claim_differences` from the run before quoting a delta.
+  A busy host makes unpaired deltas meaningless; interleaved paired deltas survive.
+  Never report a difference smaller than `noise_floor_abs`.
+- **Failed cases are data.** A run with `counts.failed > 0` still finishes; report which cases failed and why.
+
+## Where to look
+
+- `./busty help --json` — every command, flag, default, and exit code.
+- `./busty selftest` — the harness checks itself (exit 2 if broken).
+- `./busty plans` — built-in plans; `./busty plan <name>` — full expansion with every case.
+- `./busty doctor` — host, toolchain, load, available profilers.
+- `./busty stats <run>`, `./busty compare <a> <b>`, `./busty baseline save <run> --as <name>`.
+- The full agent contract: `skills/busty-profile/SKILL.md`.
+
+## Layout
+
+- `harness/` — the CLI and its core (exec, stats, store, plan, runner, report).
+- `bench/` — rustc inputs: hello, mid, app, workload.
+- `runs/` — run history (gitignored), `baselines/` — saved references (gitignored).
+- `results/` — the original published report written by `scripts/bench.py` and `scripts/report.py`.

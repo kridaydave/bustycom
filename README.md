@@ -32,6 +32,27 @@ The full report has 67 measured groups: compile-flag matrices, peak RSS,
 artifact sizes, all 598 `-Z time-passes` records, 778 type layouts, per-crate
 cargo timings, and 354 raw samples.
 
+## Agent harness
+
+`./busty` is the measurement tool an agent drives. JSON on stdout, no prompts,
+every run its own directory. Built-ins: `quick`, `generated`, `compile`,
+`runtime`, `cargo`, `tools`, `numbers`, `bench`, `full`; any JSON plan file works.
+
+```bash
+./busty doctor --json                         # host, toolchain, load: can a delta be claimed
+./busty run --plan compile --budget-s 900     # unattended; exit 3 if the budget ran out
+./busty stats latest --group hello --text     # medians, CI, drift, verdicts vs the base variant
+./busty baseline save latest --as main        # then: run --baseline main
+./busty compare <run-a> <run-b> --json        # regressions / improvements / unchanged
+python3 -m unittest discover -s harness/tests # the harness checks itself
+```
+
+A verdict is `faster`, `slower`, or `no_measurable_difference`, from a
+bootstrapped 95% interval on the difference of medians (paired when reps
+interleave). Noise flags travel with the number: a busy host makes unpaired
+deltas meaningless. The full contract is in `skills/busty-profile/SKILL.md`
+and `AGENTS.md`.
+
 ## Reproduce
 
 ```bash

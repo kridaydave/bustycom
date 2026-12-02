@@ -1,0 +1,58 @@
+{
+  "name": "rustc-flags",
+  "slug": "flags",
+  "order": "interleaved",
+  "notes": "One question: what does each codegen flag cost and buy on the hello input?",
+  "defaults": {
+    "reps": 7,
+    "warmup": 1,
+    "timeout_s": 180
+  },
+  "variables": {
+    "OPT": [
+      "0",
+      "2",
+      "3",
+      "s",
+      "z"
+    ]
+  },
+  "cases": [
+    {
+      "group": "hello",
+      "variant": "opt$OPT",
+      "run": [
+        "rustc",
+        "--edition",
+        "2024",
+        "bench/hello/main.rs",
+        "-C",
+        "opt-level=$OPT",
+        "-o",
+        "/tmp/busty-out/flags-$OPT.bin"
+      ],
+      "binaries": [
+        "/tmp/busty-out/flags-$OPT.bin"
+      ]
+    },
+    {
+      "group": "hello",
+      "variant": "opt$OPT-lto",
+      "run": [
+        "rustc",
+        "--edition",
+        "2024",
+        "bench/hello/main.rs",
+        "-C",
+        "opt-level=$OPT",
+        "-C",
+        "lto=thin",
+        "-o",
+        "/tmp/busty-out/flags-$OPT-lto.bin"
+      ],
+      "binaries": [
+        "/tmp/busty-out/flags-$OPT-lto.bin"
+      ]
+    }
+  ]
+}
