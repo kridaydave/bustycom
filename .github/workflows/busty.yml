@@ -1,0 +1,88 @@
+name: busty
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+# One comparison per branch: two runs of the same commit must never share a box.
+concurrency:
+  group: busty-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: ./busty selftest --json
+
+  benchmark:
+    runs-on: ubuntu-24.04
+    needs: selftest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Restore the baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: baselines/ci.json
+          key: busty-baseline-none
+          restore-keys: busty-baseline-
+
+      - name: Run the comparison plan
+        run: |
+          if [ -f baselines/ci.json ]; then BASE='--baseline ci'; else BASE=''; fi
+          ./busty run --plan cargo --budget-s 1800 $BASE --json > run.json
+
+      - name: Refuse to publish numbers from a noisy host
+        run: |
+          python3 -c 'import json,sys; d=json.load(open("run.json")); n=d["noise"]; print(n["level"], n["flags"]); sys.exit(0 if n["claimable"] else 1)'
+
+      - name: Save the first claimable run as the baseline
+        run: |
+          if [ ! -f baselines/ci.json ]; then
+            RUN=$(python3 -c 'import json; print(json.load(open("run.json"))["path"])')
+            ./busty baseline save "$RUN" --as ci
+            echo 'baseline created from this run' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-${{ github.sha }}
+          path: |
+            run.json
+            doctor.json
+            baselines/ci.json
+          retention-days: 90
+
+      - name: Cache the baseline
+        uses: actions/cache/save@v4
+        with:
+          path: baselines/ci.json
+          key: busty-baseline-${{ github.run_id }}
+
+      - name: Summarize
+        run: |
+          RUN=$(python3 -c 'import json; print(json.load(open("run.json"))["path"])')
+          ./busty stats "$RUN" --text | tee summary.txt
+          { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
