@@ -18,7 +18,7 @@ Built-ins below are the same shape, generated from the repo benches.
 import copy
 import os
 
-from . import util
+from . import fixture, util
 from .cases import expand_matrix, load_cases, schedule, with_toolchain
 
 
@@ -342,6 +342,59 @@ def costs(root: str) -> dict:
             "cases": cases}
 
 
+def costs_10x(root: str) -> dict:
+    """Peak RSS and PSS plus artifact bytes on a crate whose working set dominates
+    rustc's own process floor. The crate is generated, never committed:
+    `scripts/memory_tiers.py` (or `scripts/gen_fixture.py --tier <name>`) writes
+    `bench/fixture/<tier>/src/lib.rs` first, and this plan only compiles it.
+
+    Two variants per tier: `rlib` runs the whole pipeline, `metadata` stops after
+    metadata encode, so the front half and the backend are separable. The floor
+    case is `rustc --version`: its `maxrss_kb` is the process floor every tier's
+    slope is measured against. Wall is recorded and never gated -- a busy host
+    cannot claim it, and peak RSS and byte counts survive one.
+    """
+    defs = fixture.definitions(root)
+    out = "/tmp/busty-fixture"
+    edition = defs.get("edition", "2024")
+    cases = [{"group": "floor", "variant": "rustc_version", "run": ["rustc", "--version"],
+              "reps": 7, "warmup": 0, "timeout_s": 60,
+              "note": "the fixed process floor the tiers have to outweigh"}]
+    for entry in defs["tiers"]:
+        name, lines = entry["name"], int(entry["lines"])
+        src = fixture.dest(root, name) + "/src/lib.rs"
+        for variant, extra, artifact, glob in (
+            ("rlib", [], f"fixture-{name}.rlib", "*.rlib"),
+            ("metadata", ["--emit", "metadata"], f"fixture-{name}.rmeta", "*.rmeta"),
+        ):
+            d = f"{out}/{name}/{variant}"
+            cases.append({
+                "group": name, "variant": variant,
+                "run": ["rustc", "--edition", edition, "--crate-name", f"fixture_{name}",
+                        "--crate-type", "lib", src, "-o", f"{d}/{artifact}"] + extra,
+                "out_dir": d, "sizes": [glob],
+                "reps": 3, "warmup": 1, "timeout_s": 1800,
+                "note": f"{lines} generated lines",
+            })
+    first = defs["tiers"][0]["name"]
+    d = f"{out}/{first}/incremental"
+    cases.append({
+        "group": first, "variant": "incremental",
+        "run": ["rustc", "--edition", edition, "--crate-name", f"fixture_{first}",
+                "--crate-type", "lib", fixture.dest(root, first) + "/src/lib.rs",
+                "-o", f"{d}/fixture-{first}.rlib"],
+        "incremental": f"{d}/cache", "out_dir": d, "sizes": ["*.rlib"],
+        "reps": 2, "warmup": 0, "timeout_s": 1800,
+        "note": "one incremental cache across the reps: the dep-graph floor",
+    })
+    return {"name": "costs-10x", "slug": "costs10x", "order": "interleaved",
+            "toolchain": "stable",
+            "notes": "Peak RSS and PSS plus artifact bytes on a generated crate; "
+                     "generate the tiers with scripts/memory_tiers.py first.",
+            "defaults": {"reps": 3, "warmup": 1, "timeout_s": 1800},
+            "cases": cases}
+
+
 def full(root: str) -> dict:
     merged = []
     for builder in (compile, runtime, cargo):
@@ -364,4 +417,4 @@ def quick(root: str) -> dict:
 
 BUILTINS = {"generated": generated, "bench": bench, "compile": compile,
             "runtime": runtime, "cargo": cargo, "tools": tools, "numbers": numbers,
-            "costs": costs, "full": full, "quick": quick}
+            "costs": costs, "costs-10x": costs_10x, "full": full, "quick": quick}

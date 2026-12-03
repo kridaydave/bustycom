@@ -1,0 +1,13 @@
+{
+  "seed": 20261203,
+  "fanout": 8,
+  "leaf_items": 8,
+  "edition": "2024",
+  "ceiling_mb": 5500,
+  "tiers": [
+    {"name": "10k", "lines": 10000},
+    {"name": "100k", "lines": 100000},
+    {"name": "500k", "lines": 500000},
+    {"name": "1m", "lines": 1000000}
+  ]
+}

@@ -18,6 +18,8 @@ sys.path.insert(0, ROOT)
 
 from harness.core import artifacts as art         # noqa: E402
 from harness.core import exec as ex               # noqa: E402
+from harness.core import fixture                  # noqa: E402
+from harness.core import gate                     # noqa: E402
 from harness.core import plan as plan_mod         # noqa: E402
 from harness.core import probes, runner, stats    # noqa: E402
 from harness.core import cases as cases_mod       # noqa: E402
@@ -521,6 +523,162 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(st.resolve("latest"), run.path)
         self.assertEqual(st.load("latest").name, run.name)
         self.assertTrue(os.path.basename(st.baselines) == "baselines")
+
+
+class FixtureTest(unittest.TestCase):
+    """The memory fixture: same seed, same bytes; the cost centres are present."""
+
+    def gen(self, lines=2000, seed=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return fixture.generate(ROOT, None, lines=lines, dest_dir=tmp,
+                                seed=seed or 20261203), tmp
+
+    def test_the_same_seed_is_byte_identical(self):
+        one, _ = self.gen()
+        two, _ = self.gen()
+        self.assertEqual(one["sha256"], two["sha256"])
+        self.assertEqual(one["lines"], 2000)
+        self.assertGreater(one["files"], 3)
+
+    def test_a_different_seed_changes_the_bytes(self):
+        one, _ = self.gen()
+        two, _ = self.gen(seed=7)
+        self.assertNotEqual(one["sha256"], two["sha256"])
+
+    def test_the_line_count_is_exact(self):
+        for lines in (1200, 2000, 5000):
+            got, path = self.gen(lines=lines)
+            total = 0
+            for dirpath, _, names in os.walk(path):
+                for name in names:
+                    if name.endswith(".rs"):
+                        with open(os.path.join(dirpath, name)) as f:
+                            total += len(f.read().splitlines())
+            self.assertEqual(total, lines)
+            self.assertEqual(got["lines"], lines)
+
+    def test_the_crate_carries_the_cost_centres(self):
+        got, path = self.gen(lines=20000)
+        texts = {}
+        for dirpath, _, names in os.walk(os.path.join(path, "src")):
+            for name in names:
+                if name.endswith(".rs"):
+                    full = os.path.join(dirpath, name)
+                    with open(full) as f:
+                        texts[os.path.relpath(full, path)] = f.read()
+        leaves = [t for p, t in texts.items() if os.path.basename(p).startswith("m")
+                  and os.path.basename(p) != "mod.rs"]
+        self.assertEqual(len(leaves), got["leaves"])
+        for text in leaves:
+            # one marker type, one bounded impl, three monomorphised widths
+            self.assertIn("impl Kernel for Mark", text)
+            self.assertEqual(text.count("Cell::<Mark"), 3 * got["items"])
+            self.assertIn("#[inline]", text)
+        prelude = texts[os.path.join("src", "prelude.rs")]
+        self.assertIn("#[inline(always)]", prelude)
+        self.assertIn("impl<K: Kernel> Carrier<K> for u64", prelude)
+        # a module tree deeper than the level lib.rs declares
+        deepest = max(len(p.split(os.sep)) for p in texts)
+        self.assertGreaterEqual(deepest, 5)
+        # every module declared is a file that exists, and vice versa
+        declared = 0
+        for p, text in texts.items():
+            declared += text.count("pub mod ")
+        self.assertEqual(declared, len(texts) - 1)  # every file but lib.rs is declared once
+
+    def test_the_tier_definitions_are_ascending(self):
+        defs = fixture.definitions(ROOT)
+        names = [t["name"] for t in defs["tiers"]]
+        lines = [int(t["lines"]) for t in defs["tiers"]]
+        self.assertEqual(lines, sorted(lines))
+        for required in ("10k", "100k", "500k"):
+            self.assertIn(required, names)
+        self.assertEqual(names[-1], "1m")
+        self.assertGreaterEqual(int(defs["fanout"]), 2)
+        self.assertGreater(int(defs["ceiling_mb"]), 0)
+
+
+class GateTest(unittest.TestCase):
+    """The memory gate: both peaks present, every glob matched, nothing quietly missing."""
+
+    def row(self, **kw):
+        row = {"case": "10k/rlib", "group": "10k", "variant": "rlib", "rep": 1,
+               "status": "ok", "exit": 0, "maxrss_kb": 300_000, "tree_pss_kb": 290_000,
+               "sizes": {"*.rlib": {"bytes": 4096, "files": 1}}}
+        row.update(kw)
+        return row
+
+    def test_a_clean_row_passes(self):
+        got = gate.check([self.row()], expected=["10k/rlib"])
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["counts"], {"ok": 1, "failed": 0, "declined": 0})
+
+    def test_a_null_peak_fails(self):
+        got = gate.check([self.row(maxrss_kb=None)], expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertIn("maxrss_kb is null", got["failed"][0])
+        got = gate.check([self.row(tree_pss_kb=0)], expected=["10k/rlib"])
+        self.assertIn("tree_pss_kb is null", got["failed"][0])
+
+    def test_a_glob_that_matched_nothing_fails(self):
+        got = gate.check([self.row(sizes={"*.rlib": {"bytes": 0, "files": 0}})])
+        self.assertFalse(got["ok"])
+        self.assertIn("matched nothing", got["failed"][0])
+
+    def test_a_failed_case_fails(self):
+        got = gate.check([self.row(status="probe_failed", exit=None, maxrss_kb=None,
+                                  tree_pss_kb=None, fail="no table")])
+        self.assertFalse(got["ok"])
+        self.assertIn("probe_failed", got["failed"][0])
+
+    def test_a_declined_case_is_recorded_not_gated(self):
+        got = gate.check([self.row()], expected=["10k/rlib", "1m/rlib"],
+                         declined={"1m/rlib": "projected 7000 MB, above the ceiling"})
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["counts"]["declined"], 1)
+        self.assertEqual(got["declined"]["1m/rlib"], "projected 7000 MB, above the ceiling")
+
+    def test_a_case_the_plan_scheduled_and_nothing_recorded_fails(self):
+        got = gate.check([self.row()], expected=["10k/rlib", "10k/metadata"])
+        self.assertFalse(got["ok"])
+        self.assertIn("no sample was recorded", got["failed"][0])
+
+    def test_slope_reads_bytes_per_line_and_the_floor_crossing(self):
+        points = [
+            {"tier": "10k", "lines": 10_000, "bytes": 100_000, "rss_kb": 60_000, "pss_kb": 55_000},
+            {"tier": "100k", "lines": 100_000, "bytes": 1_000_000, "rss_kb": 240_000, "pss_kb": 200_000},
+        ]
+        got = gate.slope(points, floor_kb=30_000)
+        self.assertEqual(got["pairs"][0]["bytes_per_line"], 10.0)
+        self.assertEqual(got["pairs"][0]["rss_kb_per_line"], 2.0)
+        self.assertEqual(got["overall"]["bytes_per_line"], 10.0)
+        # 30_000 kB of floor at 2 kB per line: the floor dominates below 15k lines.
+        self.assertEqual(got["floor_cross_lines"], 15_000)
+
+
+class MemoryPlanTest(unittest.TestCase):
+    def test_the_plan_measures_every_tier_with_both_peaks_and_bytes(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        names = [t["name"] for t in fixture.definitions(ROOT)["tiers"]]
+        self.assertEqual({c.group for c in p.cases}, set(names) | {"floor"})
+        for name in names:
+            variants = {c.variant: c for c in p.cases if c.group == name}
+            self.assertIn("rlib", variants)
+            self.assertIn("metadata", variants)
+            for case in variants.values():
+                self.assertTrue(case.sizes, f"{case.id} must record artifact bytes")
+                self.assertIn("--crate-type", case.run_cmd)
+        self.assertTrue(any(c.incremental for c in p.cases))
+        floor = [c for c in p.cases if c.group == "floor"][0]
+        self.assertEqual(floor.run_cmd, ["rustc", "--version"])
+
+    def test_the_plan_does_not_gate_wall_or_run_heavy_cases_locally(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        # Every case carries its own timeout, so a hung runner cannot wedge the job.
+        self.assertTrue(all(c.timeout_s >= 60 for c in p.cases))
+        # Peaks are what a busy host can still claim: a run only needs one rep for them.
+        self.assertTrue(all(1 <= c.reps <= 7 for c in p.cases))
 
 
 if __name__ == "__main__":

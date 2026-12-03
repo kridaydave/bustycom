@@ -53,6 +53,30 @@ interleave). Noise flags travel with the number: a busy host makes unpaired
 deltas meaningless. The full contract is in `skills/busty-profile/SKILL.md`
 and `AGENTS.md`.
 
+## Memory fixture
+
+Ten times of every peak we have measured is smaller than rustc's own process
+floor (30.4 MB for `rustc --version`), so a memory claim cannot be made on hello
+or mid. `fixtures/tiers.json` names line counts that can express it — 10k, 100k,
+500k, and 1m only if the runner can hold it — and `scripts/gen_fixture.py` emits
+each one, byte for byte the same for the same seed: many distinct monomorphised
+types, generic-heavy code, trait bounds and impls, a fanout-8 module tree, and
+`#[inline(always)]` functions called across module lines. Generated source is
+gitignored; only the generator and the tier definitions are committed.
+
+```bash
+./scripts/gen_fixture.py --tier 100k     # bench/fixture/100k/src/lib.rs
+./scripts/gen_fixture.py --list          # tiers, seed, fanout
+./busty plan costs-10x --text           # one case per tier: peak RSS, PSS, bytes
+./scripts/memory_tiers.py --out memory   # CI: generate, measure, gate, stop at the ceiling
+```
+
+The `memory` job in `.github/workflows/busty.yml` runs that last command and
+gates on `maxrss_kb`, `tree_pss_kb` and `sizes` bytes only. Wall time is
+recorded and never gated, because a shared runner cannot claim it; a larger tier
+is declined, with the measured reason, when the measured slope says its peak
+will not fit in the runner's memory.
+
 ## Reproduce
 
 ```bash
@@ -70,8 +94,12 @@ nightly only for `-Z time-passes` and frontend-thread measurements.
 bench/hello/      one-line rustc input
 bench/mid/        dependency-free crate with generics, traits, maps, formatting
 bench/app/        small Cargo app with real dependencies
+bench/fixture/    generated memory tiers (gitignored)
+fixtures/tiers.json      memory tiers: line counts, seed, fanout, ceiling
 scripts/bench.py  measurement harness
 scripts/report.py report generator
+scripts/gen_fixture.py   deterministic crate generator
+scripts/memory_tiers.py  generate, measure, and gate the memory tiers
 results/          raw CSV, summaries, phase data, Markdown + HTML reports
 ```
 
