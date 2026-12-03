@@ -328,6 +328,10 @@ exit 0
         self.assertEqual(sp["queries"][0]["rank"], 1)
         self.assertAlmostEqual(sp["queries"][0]["self_s"], 4.51, places=3)
         self.assertTrue(os.path.exists(sp["output"]))
+        report = open(os.path.join(result.run.path, "report.md")).read()
+        # The reproduce line names the profile that was summarized, not its dir.
+        self.assertIn(f"summarize summarize {sp['input']}", report)
+        self.assertIn(f"({sp['input_kind']})", report)
 
     def test_self_profile_resolves_the_dir_against_the_case_cwd(self):
         tmp = tempfile.mkdtemp()

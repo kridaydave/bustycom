@@ -104,7 +104,9 @@ def write_report(run, summary: dict, plan) -> str:
     sp = (numbers.get("probes") or {}).get("self_profile")
     if sp and sp.get("queries"):
         lines += ["## self-profile, ranked by self time", "",
-                  f"`summarize summarize {sp['dir']}` · {sp['count']} queries · {sp['output']}",
+                  # The argument actually passed, not the directory it sits in.
+                  f"`summarize summarize {sp.get('input', sp['dir'])}` "
+                  f"({sp.get('input_kind', 'file')}) · {sp['count']} queries · {sp['output']}",
                   "", "| query | self s | % total | count |", "|---|---:|---:|---:|"]
         for q in sp["queries"][:15]:
             lines.append(f"| `{q['query']}` | {q['self_s']:.3f} | {q.get('pct') or 0:.1f} | "
