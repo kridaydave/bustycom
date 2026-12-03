@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -198,6 +199,34 @@ class ToolchainTest(unittest.TestCase):
             plan_mod.Plan({"name": "p", "toolchain": "beta", "cases": [
                 {"group": "g", "variant": "v", "run": ["rustc", "--version"]}]}, ROOT, "test")
 
+    def test_the_plan_channel_beats_an_inherited_override(self):
+        policy = {"RUSTUP_TOOLCHAIN": "stable", "RUSTC_BOOTSTRAP": "1"}
+        case = cases_mod.Case({"group": "g", "variant": "v", "run": ["rustc", "--version"]}, 0)
+        os.environ["RUSTUP_TOOLCHAIN"] = "nightly"
+        self.addCleanup(os.environ.pop, "RUSTUP_TOOLCHAIN", None)
+        env = runner._env(case, None, policy)
+        self.assertEqual(env["RUSTUP_TOOLCHAIN"], "stable")
+        self.assertEqual(env["RUSTC_BOOTSTRAP"], "1")
+
+    def test_a_nightly_plan_names_nightly(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, _ = run_plan({"name": "p", "toolchain": "nightly", "cases": [
+            {"group": "g", "variant": "v", "run": ["/bin/sh", "-c", "exit 0"]}]}, tmp)
+        self.assertEqual(meta["toolchain"], "nightly")
+        self.assertEqual(meta["toolchain_env"]["RUSTUP_TOOLCHAIN"], "nightly")
+
+    def test_bad_plan_input_is_json_exit_2(self):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump({"name": "p", "toolchain": "beta", "cases": [
+                {"group": "g", "variant": "v", "run": ["/bin/true"]}]}, f)
+        self.addCleanup(os.unlink, path)
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "busty"), "plan", path],
+                             capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("error", json.loads(out.stdout))
+
     def test_bootstrap_reaches_the_child_and_a_case_can_override(self):
         case = cases_mod.Case({"group": "g", "variant": "v", "run": ["rustc", "--version"]}, 0)
         env = runner._env(case, None, {"RUSTC_BOOTSTRAP": "1"})
@@ -228,6 +257,21 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(meta["counts"]["failed"], 2)
         self.assertEqual(rows[0]["status"], "expect_failed")
         self.assertIn("did not match", rows[0]["fail"])
+
+    def test_failed_assertion_is_not_a_successful_sample(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, _ = run_plan({"name": "p", "cases": [
+            {"group": "probe", "variant": "silent", "kind": "probe", "reps": 3,
+             "run": ["/bin/true"], "expect_stderr": "metadata-stats"},
+            {"group": "probe", "variant": "loud", "kind": "probe", "reps": 3,
+             "run": ["/bin/sh", "-c", "echo metadata-stats >&2"],
+             "expect_stderr": "metadata-stats"}]}, tmp)
+        self.assertEqual(meta["counts"]["failed"], 3)
+        silent = result.summary["probe"]["silent"]
+        self.assertEqual(silent["n_ok"], 0)
+        self.assertTrue(silent["all_failed"])
+        self.assertEqual(result.summary["probe"]["loud"]["n_ok"], 3)
 
     def test_matching_expect_passes(self):
         tmp = tempfile.mkdtemp()
@@ -278,6 +322,50 @@ echo '+------------------------+-----------+-----------------+------------+'
         self.assertEqual(sp["queries"][0]["rank"], 1)
         self.assertAlmostEqual(sp["queries"][0]["self_s"], 4.51, places=3)
         self.assertTrue(os.path.exists(sp["output"]))
+
+    def test_self_profile_resolves_the_dir_against_the_case_cwd(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summarize = stub(os.path.join(tmp, "bin", "summarize"), """
+echo '| Item | Self time | % of total time | Item count |'
+echo '| typeck | 1.00s | 10.0 | 1 |'
+""")
+        work = os.path.join(tmp, "bench", "mid")
+        profile = os.path.join(work, "profiles")
+        os.makedirs(profile)
+        produced = os.path.join(profile, "rustc_mid-4242.mm_profdata")
+        open(produced, "wb").close()
+        result, meta, _ = run_plan({"name": "p", "cases": [{
+            "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 1,
+            "cwd": os.path.join("bench", "mid"),
+            "run": ["/bin/true", "-Zself-profile=profiles"],
+            "summarize": [summarize]}]}, tmp, root=tmp)
+        self.assertEqual(meta["counts"]["failed"], 0)
+        numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        sp = numbers["probes"]["self_profile"]
+        self.assertEqual(sp["dir"], os.path.join(work, "profiles"))
+        # measureme takes the .mm_profdata file, not the directory around it.
+        self.assertEqual(sp["input"], produced)
+        self.assertEqual(sp["input_kind"], "file")
+
+    def test_self_profile_falls_back_to_the_directory_without_one_profile(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summarize = stub(os.path.join(tmp, "bin", "summarize"), """
+echo '| Item | Self time | % of total time | Item count |'
+echo '| typeck | 1.00s | 10.0 | 1 |'
+""")
+        profile = os.path.join(tmp, "prof")
+        os.makedirs(profile)
+        result, meta, _ = run_plan({"name": "p", "cases": [{
+            "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 1,
+            "run": ["/bin/true", f"-Zself-profile={profile}"],
+            "summarize": [summarize]}]}, tmp)
+        numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        sp = numbers["probes"]["self_profile"]
+        self.assertEqual(sp["input"], profile)
+        self.assertEqual(sp["input_kind"], "directory")
+        self.assertEqual(meta["counts"]["failed"], 0)
 
     def test_self_profile_needs_a_profile_dir(self):
         case = cases_mod.Case({"group": "g", "variant": "self_profile",

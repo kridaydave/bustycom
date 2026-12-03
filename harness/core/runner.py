@@ -5,6 +5,7 @@ run directory is written even when cases fail; the process exits 0 when the run
 is complete regardless of individual failures, 3 when the budget ran out.
 """
 
+import glob
 import os
 import signal
 import statistics
@@ -37,6 +38,12 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
     run.lock()
     started = time.time()
     noise_start = host.noise(noise_threshold)
+    # A plan-level toolchain policy. Naming a channel is what makes the plan's
+    # claim true: RUSTUP_TOOLCHAIN overrides a caller's nightly override, and
+    # RUSTC_BOOTSTRAP=1 lets -Z flags work on stable without a nightly install.
+    # A case may still set its own value.
+    policy_env = ({"RUSTUP_TOOLCHAIN": "stable", "RUSTC_BOOTSTRAP": "1"}
+                  if plan.toolchain == "stable" else {"RUSTUP_TOOLCHAIN": "nightly"})
     run.meta = {
         "run": run.name, "plan": plan.name, "plan_source": plan.source,
         "started": util.iso(started), "status": "running",
@@ -44,7 +51,7 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         "noise_start": noise_start, "noise_end": None,
         "host": host.host_info(), "git": _git(),
         "reps_override": reps, "baseline": baseline,
-        "toolchain": plan.toolchain,
+        "toolchain": plan.toolchain, "toolchain_env": dict(policy_env),
         # What each peak key means, so no two numbers are read as the same thing.
         "peaks": {
             "maxrss_kb": "exact per-process high-water mark from wait4 ru_maxrss",
@@ -63,9 +70,6 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         numbers["inventory"] = probes.inventory(plan.root)
     util.write_json(run.p("numbers.json"), numbers)
 
-    # A plan-level toolchain policy: stable plus RUSTC_BOOTSTRAP=1 so -Z flags
-    # work without a nightly install; a case may still set its own value.
-    policy_env = {"RUSTC_BOOTSTRAP": "1"} if plan.toolchain == "stable" else {}
     order = order or plan.order
     scheduled = plan.schedule() if order == plan.order else _reschedule(plan, order)
     counts = {"measured": 0, "failed": 0, "skipped": 0, "warmup": 0}
@@ -303,20 +307,27 @@ def _self_profile(case, run, numbers, root: str) -> str:
         numbers["probes"]["self_profile"] = {
             "error": "the command carries no -Zself-profile=<dir>"}
         return "self_profile: the run command has no -Zself-profile=<dir> to summarize"
-    directory = _abs(directory, root)
+    # rustc writes relative to the directory it ran in, not the repository root.
+    directory = _abs(directory, _cwd(case, root))
+    # Current measureme takes a .mm_profdata file; only the pre-0.7.1 layout,
+    # which has no single such file, is read from the directory.
+    files = sorted(glob.glob(os.path.join(directory, "*.mm_profdata")))
+    summary_input = files[0] if len(files) == 1 else directory
     argv = probes.resolve_summarize(case.summarize)
     if not argv:
         reason = (f"self_profile: {case.summarize[0]} not found; install measureme's "
                   f"summarize or point the case's `summarize` at it")
         numbers["probes"]["self_profile"] = {"dir": directory, "error": reason}
         return reason
-    res = ex.run(list(argv) + ["summarize", directory], cwd=_cwd(case, root),
+    res = ex.run(list(argv) + ["summarize", summary_input], cwd=_cwd(case, root),
                  env=_env(case, None), timeout=case.timeout_s, capture_head=262144)
     text = (res.get("stdout_head") or "") + (res.get("stderr_head") or "")
     path = run.artifact(os.path.join(case.id.replace("/", "_"), "self_profile.txt"), text)
     queries = probes.parse_summarize(text)
     numbers["probes"]["self_profile"] = {
-        "dir": directory, "summarize": argv, "output": path,
+        "dir": directory, "input": summary_input,
+        "input_kind": "file" if summary_input != directory else "directory",
+        "profiles": len(files), "summarize": argv, "output": path,
         "count": len(queries), "queries": queries[:40],
     }
     if res["exit"] != 0:
@@ -335,7 +346,9 @@ def summarize(rows) -> dict:
         by_key.setdefault((row["group"], row["variant"]), []).append(row)
     groups = {}
     for (group, variant), rs in by_key.items():
-        ok = [r for r in rs if r["exit"] == 0]
+        # A probe that failed its assertion exits 0 but is not a success: its
+        # timing must not reach the distribution a baseline is compared against.
+        ok = [r for r in rs if r.get("exit") == 0 and r.get("status") == "ok"]
         walls = [r["wall_ms"] for r in (ok or rs) if r["wall_ms"] is not None]
         entry = {
             "n": len(rs), "n_ok": len(ok),

@@ -42,6 +42,16 @@ def store() -> Store:
     return Store(os.environ.get("BUSTY_DIR") or os.path.join(ROOT, "runs"))
 
 
+def load_plan(name: str):
+    """A plan problem is bad input: one JSON object on stdout, exit 2."""
+    try:
+        return plan_mod.load(name, ROOT)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            fail(exc.code, 2)
+        raise
+
+
 def emit(obj, text_fn, args):
     if getattr(args, "text", False):
         print(text_fn(obj))
@@ -100,7 +110,7 @@ def _doctor_text(d):
 def cmd_plans(args):
     out = []
     for name in sorted(plan_mod.BUILTINS):
-        p = plan_mod.load(name, ROOT)
+        p = load_plan(name)
         out.append({"name": name, "cases": len(p.cases), "order": p.order,
                     "estimate_s": p.estimate_s(), "notes": p.notes})
     emit({"plans": out, "custom": "pass any .json plan path to --plan"},
@@ -109,13 +119,13 @@ def cmd_plans(args):
 
 
 def cmd_plan(args):
-    p = plan_mod.load(args.name, ROOT)
+    p = load_plan(args.name)
     emit(p.to_json(), lambda d: json.dumps(d, indent=2), args)
 
 
 def cmd_run(args):
     st = store()
-    p = plan_mod.load(args.plan, ROOT)
+    p = load_plan(args.plan)
     if args.only:
         wanted = set(args.only.split(","))
         p.cases = [c for c in p.cases if c.group in wanted or c.id in wanted]
@@ -310,8 +320,8 @@ def cmd_baseline(args):
 
 
 def cmd_bench(args):
-    a = plan_mod.load(args.plan, ROOT)
-    b = plan_mod.load(args.vs, ROOT)
+    a = load_plan(args.plan)
+    b = load_plan(args.vs)
     if len(a.cases) != 1 or len(b.cases) != 1:
         fail("bench needs exactly one case per plan; use run for full plans")
     pa, pb = a.cases[0], b.cases[0]
