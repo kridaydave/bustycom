@@ -330,17 +330,28 @@ def _self_profile(case, run, numbers, seen, root: str) -> str:
         numbers["probes"]["self_profile"] = {
             "dir": directory, "profiles": len(fresh), "error": reason}
         return reason
+    profiles = len(fresh)
     if fresh:
         summary_input, input_kind = fresh[0], "file"
-    elif art.new_files(seen, "*.mm_profraw"):
-        # pre-0.7.1 measureme wrote three files per profile and read the prefix.
-        summary_input, input_kind = directory, "directory"
     else:
-        reason = (f"self_profile: rustc wrote no .mm_profdata under {directory} for this "
-                  f"rep, so there is nothing to summarize")
-        numbers["probes"]["self_profile"] = {
-            "dir": directory, "profiles": 0, "error": reason}
-        return reason
+        # pre-0.7.1 measureme wrote <crate>-<pid>.events beside .string_data and
+        # .string_index, and summarize reads the <crate>-<pid> prefix, not a dir.
+        old = art.new_files(seen, "*.events")
+        if len(old) > 1:
+            reason = (f"self_profile: rustc wrote {len(old)} old-layout profiles under "
+                      f"{directory} ({', '.join(os.path.basename(p) for p in old[:4])}); "
+                      f"summarize takes one profile per crate")
+            numbers["probes"]["self_profile"] = {
+                "dir": directory, "profiles": len(old), "error": reason}
+            return reason
+        if not old:
+            reason = (f"self_profile: rustc wrote no .mm_profdata under {directory} for "
+                      f"this rep, so there is nothing to summarize")
+            numbers["probes"]["self_profile"] = {
+                "dir": directory, "profiles": 0, "error": reason}
+            return reason
+        summary_input, input_kind = old[0][: -len(".events")], "prefix"
+        profiles = len(old)
     res = ex.run(list(argv) + ["summarize", summary_input], cwd=_cwd(case, root),
                  env=_env(case, None), timeout=case.timeout_s, capture_head=262144)
     text = (res.get("stdout_head") or "") + (res.get("stderr_head") or "")
@@ -348,7 +359,7 @@ def _self_profile(case, run, numbers, seen, root: str) -> str:
     queries = probes.parse_summarize(text)
     numbers["probes"]["self_profile"] = {
         "dir": directory, "input": summary_input, "input_kind": input_kind,
-        "profiles": len(fresh), "summarize": argv, "output": path,
+        "profiles": profiles, "summarize": argv, "output": path,
         "count": len(queries), "queries": queries[:40],
     }
     if res["exit"] != 0:

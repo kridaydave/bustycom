@@ -388,7 +388,7 @@ exit 0
         self.assertNotEqual(sp["input"], stale)
         self.assertEqual(sp["profiles"], 1)
 
-    def test_self_profile_falls_back_to_the_directory_for_the_old_layout(self):
+    def test_self_profile_reads_the_old_layout_by_prefix(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         profile = os.path.join(tmp, "prof")
@@ -398,7 +398,10 @@ echo '| Item | Self time | % of total time | Item count |'
 echo '| typeck | 1.00s | 10.0 | 1 |'
 """)
         rustc = stub(os.path.join(tmp, "bin", "rustc"), f"""
-printf 'x' > "{profile}/rustc_mid-$$.mm_profraw"
+p="{profile}/rustc_mid-$$"
+printf 'x' > "$p.events"
+printf 'x' > "$p.string_data"
+printf 'x' > "$p.string_index"
 exit 0
 """)
         result, meta, _ = run_plan({"name": "p", "cases": [{
@@ -409,8 +412,11 @@ exit 0
         self.assertEqual(meta["counts"]["failed"], 0)
         numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
         sp = numbers["probes"]["self_profile"]
-        self.assertEqual(sp["input"], profile)
-        self.assertEqual(sp["input_kind"], "directory")
+        # The old three-file layout is read by its <crate>-<pid> prefix.
+        self.assertEqual(os.path.dirname(sp["input"]), profile)
+        self.assertFalse(sp["input"].endswith(".events"))
+        self.assertEqual(sp["input_kind"], "prefix")
+        self.assertEqual(sp["profiles"], 1)
 
     def test_self_profile_that_writes_nothing_fails_visibly(self):
         tmp = tempfile.mkdtemp()
