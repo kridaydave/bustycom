@@ -187,6 +187,12 @@ def cmd_stats(args):
                  "cv": (e.get("wall_ms") or {}).get("cv"), "ci95_ms": e.get("wall_ci95"),
                  "drift_pct": e.get("drift_pct"), "outliers": e.get("outliers"),
                  "rss_mb": (e.get("rss_mb") or {}).get("median"),
+                 "tree_pss_mb": (e.get("tree_pss_mb") or {}).get("median"),
+                 "sizes": {p: (sz.get("bytes") or {}).get("median")
+                           for p, sz in (e.get("sizes") or {}).items()} or None,
+                 "incremental": ({"cache_bytes": (e["incremental"].get("cache_bytes") or {}).get("median"),
+                                  "dep_graph_bytes": (e["incremental"].get("dep_graph_bytes") or {}).get("median")}
+                                 if e.get("incremental") else None),
                  "out_bytes": e.get("out_bytes"),
                  "mde_ms": round(stats.mde((e.get("wall_ms") or {}).get("sd") or 0, len(samples)), 3)}
             entry["variants"][v] = d

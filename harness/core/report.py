@@ -46,22 +46,52 @@ def write_report(run, summary: dict, plan) -> str:
         lines.append("")
 
     lines += ["## numbers", "",
-              "| group | variant | n | median | p25–p75 | range | rss MB | out | drift |",
-              "|---|---|---:|---:|---|---|---:|---:|---:|"]
+              "| group | variant | n | median | p25–p75 | range | maxrss MB | tree pss MB | out | drift |",
+              "|---|---|---:|---:|---|---|---:|---:|---:|---:|"]
     for group in sorted(summary):
         if group == "vs_baseline":
             continue
         for variant, e in sorted(summary[group].items()):
             w = e.get("wall_ms") or {}
-            lines.append("| {g} | {v} | {n} | {med} | {p25}–{p75} | {lo}–{hi} | {rss} | {out} | {drift} |".format(
+            lines.append("| {g} | {v} | {n} | {med} | {p25}–{p75} | {lo}–{hi} | {rss} | {pss} | {out} | {drift} |".format(
                 g=group, v=variant, n=e.get("n"),
                 med=_fmt_ms(w.get("median")), p25=_fmt_ms(w.get("p25")), p75=_fmt_ms(w.get("p75")),
                 lo=_fmt_ms(w.get("min")), hi=_fmt_ms(w.get("max")),
                 rss=f"{e['rss_mb']['median']:.1f}" if e.get("rss_mb") else "-",
+                pss=f"{e['tree_pss_mb']['median']:.1f}" if e.get("tree_pss_mb") else "-",
                 out=util.human_bytes(e.get("out_bytes")) if e.get("out_bytes") else "-",
                 drift=_pct(e.get("drift_pct")) if e.get("n", 0) >= 5 else "-",
             ))
-    lines.append("")
+    lines += ["",
+              "maxrss is the exact per-process high-water mark; tree pss is the sampled",
+              "process-tree peak, shared pages split by mapping. No peak is a mean.", ""]
+
+    sized = [(g, v, e) for g in sorted(summary) if g != "vs_baseline"
+             for v, e in sorted(summary[g].items()) if e.get("sizes")]
+    if sized:
+        lines += ["## artifacts", "",
+                  "| group | variant | glob | bytes | files |", "|---|---|---|---:|---:|"]
+        for g, v, e in sized:
+            for pattern, sz in sorted(e["sizes"].items()):
+                lines.append(f"| {g} | {v} | `{pattern}` | "
+                             f"{util.human_bytes((sz.get('bytes') or {}).get('median'))} | "
+                             f"{(sz.get('files') or {}).get('median')} |")
+        lines.append("")
+
+    incr = [(g, v, e) for g in sorted(summary) if g != "vs_baseline"
+            for v, e in sorted(summary[g].items()) if e.get("incremental")]
+    if incr:
+        lines += ["## incremental cache", "",
+                  "| group | variant | median wall | cache bytes | dep-graph bytes |",
+                  "|---|---|---:|---:|---:|"]
+        for g, v, e in incr:
+            i = e["incremental"]
+            lines.append(f"| {g} | {v} | {_fmt_ms((i.get('wall_ms') or {}).get('median'))} | "
+                         f"{util.human_bytes(((i.get('cache_bytes') or {}).get('median')))} | "
+                         f"{util.human_bytes(((i.get('dep_graph_bytes') or {}).get('median')))} |")
+        lines.append(f"one cache across the reps: `{incr[0][2]['incremental'].get('dir')}`. "
+                     "This is the dev-loop floor, not a cold build.")
+        lines.append("")
 
     numbers = util.read_json(run.p("numbers.json"), {}) or {}
     tp = (numbers.get("probes") or {}).get("time_passes")
@@ -71,10 +101,26 @@ def write_report(run, summary: dict, plan) -> str:
             lines.append(f"| {p['pass']} | {p['seconds']:.3f} |")
         lines.append("")
 
-    failed = [r for r in run.samples if r.get("exit") not in (0, None)]
+    sp = (numbers.get("probes") or {}).get("self_profile")
+    if sp and sp.get("queries"):
+        lines += ["## self-profile, ranked by self time", "",
+                  f"`summarize summarize {sp['dir']}` · {sp['count']} queries · {sp['output']}",
+                  "", "| query | self s | % total | count |", "|---|---:|---:|---:|"]
+        for q in sp["queries"][:15]:
+            lines.append(f"| `{q['query']}` | {q['self_s']:.3f} | {q.get('pct') or 0:.1f} | "
+                         f"{q.get('count') or '-'} |")
+        lines.append("")
+    elif sp and sp.get("error"):
+        lines += ["## self-profile", "", f"not recorded: {sp['error']}", ""]
+
+    failed = [r for r in run.samples
+              if r.get("exit") not in (0, None) or r.get("status") in ("expect_failed", "probe_failed")]
     if failed:
         lines += ["## failures", ""]
         for r in failed[:20]:
+            if r.get("fail"):
+                lines.append(f"- {r['case']} rep {r['rep']}: {r['fail']}")
+                continue
             lines.append(f"- {r['case']} rep {r['rep']}: exit {r['exit']}"
                          f"{' (timeout)' if r.get('timed_out') else ''}")
             if r.get("err_head"):

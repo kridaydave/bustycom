@@ -23,13 +23,15 @@ Add `--text` when a human will read the output.
    - `runtime` — compile the workload at different opt levels, then time the binary.
    - `cargo` — cold check/build/release over `bench/app` (sequential; cold builds cannot interleave).
    - `tools` — clippy/rustfmt/rustdoc startup and `cargo doc`; missing tools show up as failed cases.
-   - `numbers` — compiler phases, type sizes (needs nightly).
+   - `numbers` — compiler phases, type sizes, self-profile (stable + `RUSTC_BOOTSTRAP=1`;
+     the self-profile case fails loudly when measureme's `summarize` is missing).
+   - `costs` — peak PSS/RSS, artifact bytes, incremental cache, probes; ~30 s.
    - `full` — compile + runtime + cargo, unattended.
    - `bench` — two arbitrary commands; edit or write your own plan.
 
    `./busty help --json` returns the full command schema (flags, defaults, exit codes)
    for when you need a parameter you have not used. `./busty selftest` proves the harness
-   itself still works (13 checks, exit 2 on failure).
+   itself still works (33 checks, exit 2 on failure).
 3. **Write a plan file when the question is not covered.** A plan is JSON:
    ```json
    {"name": "my-q", "order": "interleaved", "defaults": {"reps": 7, "warmup": 1},
@@ -40,7 +42,11 @@ Add `--text` when a human will read the output.
    ```
    Case fields: `run` (argv), `group`, `variant`, `reps`, `warmup`, `pre` (argv list run before each rep),
    `env`, `cwd`, `timeout_s`, `capture` (bytes of stdout/stderr to keep), `binaries` (files whose size is `out_bytes`),
-   `kind` (`cmd` | `shell` | `profile` | `probe`). `variables` expands as a cartesian product with `$VAR` substitution.
+   `kind` (`cmd` | `shell` | `profile` | `probe`), `sizes` (globs under `out_dir`), `incremental`
+   (one `-C incremental=<dir>` kept across reps), `summarize` (measureme binary for a `self_profile`
+   probe), `expect_stderr` (a probe's stderr must match this regex or substring, or the case fails).
+   Plans name a `toolchain`: `stable` (default, with `RUSTC_BOOTSTRAP=1`) or `nightly`.
+   `variables` expands as a cartesian product with `$VAR` substitution.
    Use `order: "interleaved"` for anything comparable and `"sequential"` only for cold builds.
 4. **Run unattended.** `./busty run --plan <name|file> --budget-s 900 --json`.
    Exit 0 means the plan finished (failed cases are still recorded). Exit 3 means the budget ran out:
@@ -79,6 +85,9 @@ Lead with the verdict, then the number with unit, reps, range, and limiter:
 
 - `runs/<run>/run.json` — plan, host, git sha, noise at start and end, counts, status.
 - `runs/<run>/samples.jsonl` — one row per process run; query with `./busty query <run> --where group=hello --field variant,wall_ms`.
+  Each row has three peaks: `maxrss_kb` (per process, exact), `tree_rss_kb` (tree sum of VmRSS,
+  overstates parallel builds) and `tree_pss_kb` (tree sum of Pss, shared pages split); plus `env`
+  for the toolchain flags, `sizes` for artifact globs and `incr_*` for an incremental cache.
 - `runs/<run>/summary.json` — per-variant description plus `vs_baseline`.
 - `runs/<run>/numbers.json` — inventory, compiler phases, type sizes.
 - `runs/<run>/artifacts/` — captured stdout/stderr per case.

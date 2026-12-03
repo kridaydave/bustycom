@@ -1,12 +1,15 @@
 """Numbers that a compiler prints about itself.
 
 Each probe gets the captured streams of a case and returns JSON-able facts plus
-any artifact files worth keeping.
+any artifact files worth keeping. Nothing here is allowed to record a success
+it did not observe: a missing tool or a missing table is a reason to fail the
+case, never a zero.
 """
 
 import json
 import os
 import re
+import shutil
 
 
 def parse_time_passes(stderr: str) -> list:
@@ -26,6 +29,102 @@ def parse_time_passes(stderr: str) -> list:
         })
     passes.sort(key=lambda p: p["seconds"] or 0, reverse=True)
     return passes
+
+
+def check_expect(pattern: str, text: str) -> dict:
+    """A probe assertion: a substring or regex the captured stderr must match."""
+    text = text or ""
+    out = {"pattern": pattern, "ok": True, "reason": ""}
+    if pattern in text:
+        return out
+    try:
+        if re.search(pattern, text):
+            out["regex"] = True
+            return out
+    except re.error:
+        pass
+    out["ok"] = False
+    out["reason"] = f"expect_stderr: stderr did not match {pattern!r} ({len(text)} bytes captured)"
+    return out
+
+
+_DURATION = re.compile(r"^([\d.]+)\s*(ns|us|\u00b5s|ms|s)?$")
+_SCALE = {"ns": 1e-9, "us": 1e-6, "\u00b5s": 1e-6, "ms": 1e-3, "s": 1.0, None: 1.0}
+
+
+def parse_duration(text):
+    """'4.51s', '712.94ms', '0.00ns' -> seconds, or None when it is not a duration."""
+    m = _DURATION.match((text or "").strip())
+    if not m:
+        return None
+    try:
+        return float(m.group(1)) * _SCALE[m.group(2)]
+    except (KeyError, ValueError):
+        return None
+
+
+def parse_summarize(text: str) -> list:
+    """The table `summarize summarize <dir>` prints, ranked by self time."""
+    rows, header = [], None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        lowered = [c.lower() for c in cells]
+        if "item" in lowered and "self time" in lowered:
+            header = lowered
+            continue
+        if header is None or not "".join(cells).strip("-: "):
+            continue
+
+        def col(*names):
+            for name in names:
+                if name in header and header.index(name) < len(cells):
+                    return cells[header.index(name)]
+            return None
+
+        item, self_s = col("item"), parse_duration(col("self time"))
+        if not item or self_s is None:
+            continue
+        count = col("item count")
+        pct = col("% of total time")
+        try:
+            pct = round(float(pct), 3) if pct is not None else None
+        except ValueError:
+            pct = None
+        rows.append({"query": item, "self_s": round(self_s, 6),
+                     "total_s": (lambda v: None if v is None else round(v, 6))(
+                         parse_duration(col("time"))),
+                     "pct": pct,
+                     "count": int(count) if count and count.isdigit() else None})
+    rows.sort(key=lambda r: r["self_s"], reverse=True)
+    for i, row in enumerate(rows, 1):
+        row["rank"] = i
+    return rows
+
+
+def resolve_summarize(argv) -> list | None:
+    """The argv prefix that runs measureme's summarize, or None when it is absent."""
+    argv = [str(a) for a in (argv or ["summarize"])]
+    head = os.path.expanduser(argv[0])
+    if os.sep in argv[0]:
+        return argv if os.access(head, os.X_OK) else None
+    return argv if shutil.which(argv[0]) else None
+
+
+def self_profile_dir(argv) -> str | None:
+    """The directory a rustc command asked -Zself-profile to write."""
+    argv = [str(a) for a in argv or []]
+    for i, tok in enumerate(argv):
+        value = None
+        if tok in ("-Z", "--") and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif tok.startswith("-Z") and len(tok) > 2:
+            value = tok[2:]
+        if value and value.startswith("self-profile="):
+            return value.split("=", 1)[1] or None
+    return None
 
 
 def parse_type_sizes(text: str) -> dict:

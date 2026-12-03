@@ -1,17 +1,37 @@
 """What to measure. A case is data: a program plus how many times to run it.
 
 Kinds:
-  cmd     run argv, polling the process tree for RSS (rustc, cargo, tools)
+  cmd     run argv, polling the process tree for RSS and PSS (rustc, cargo, tools)
   shell   run a bash -c string
   profile warm-sample a binary in-process: compile once, then time the program
-  probe   a measurement that writes its own numbers (compiler phases, sizes)
+  probe   a measurement that writes its own numbers (phases, sizes, self-profile)
+
+Fields beyond the command itself, all optional:
+  sizes          globs under the case's output directory whose bytes are recorded
+  out_dir        that directory; defaults to the first binary's directory, else cwd
+  incremental    a directory kept as `-C incremental=<dir>` across the case's reps
+  expect_stderr  a regex or substring the captured stderr must match, or the case fails
+  summarize      the measureme `summarize` argv a self_profile probe shells out to
+
+A plan names its `toolchain`: "stable" (the default, run with RUSTC_BOOTSTRAP=1
+so -Z flags work) or "nightly" (rustup's +nightly is spliced into every rust
+program). Toolchain-affecting flags a case sets are echoed into its row.
 """
 
 import itertools
 import os
 import shlex
 
+from .probes import self_profile_dir
+
 DEFAULTS = {"reps": 5, "warmup": 0, "timeout_s": 300, "kind": "cmd", "group": None}
+
+# The flags that change what rustc is asked to do, echoed into every row so two
+# baselines are never compared across a different thread count by accident.
+TOOLCHAIN_FLAGS = ("codegen-units", "debuginfo", "opt-level", "threads")
+
+# rustup proxies: `cargo +nightly` runs the nightly cargo, `rustdoc +nightly` too.
+RUSTUP_PROGRAMS = {"cargo", "rustc", "rustfmt", "rustdoc"}
 
 
 def _fingerprint(*parts) -> str:
@@ -36,7 +56,8 @@ class Case:
         self.expect = c.get("expect")
         self.kind = "profile" if c.get("profile") else c["kind"]
         self.profile = _argv(c["profile"]) if c.get("profile") else None
-        self.monitor_tree = bool(c.get("monitor_tree", c["kind"] == "cmd"))
+        # Probes are rustc too, so their peak matters; a shell case is not measured.
+        self.monitor_tree = bool(c.get("monitor_tree", c["kind"] in ("cmd", "probe")))
         self.capture = int(c.get("capture", 0))
         self.binaries = c.get("binaries") or []
         self.tree = c.get("tree")  # directory whose total bytes is out_bytes
@@ -44,8 +65,13 @@ class Case:
         # Paired comparison needs both sides interleaved in one run. Cases that
         # declare a comparison get shuffled together so drift hits both equally.
         self.compare_with = c.get("compare_with") or []
+        self.sizes = [str(g) for g in (c.get("sizes") or [])]
+        self.out_dir = c.get("out_dir")
+        self.incremental = c.get("incremental")
+        self.expect_stderr = c.get("expect_stderr")
+        self.summarize = _argv(c["summarize"]) if c.get("summarize") else ["summarize"]
         self.fingerprint = _fingerprint(*self.run_cmd, *self.profile if self.profile else (),
-                                        self.cwd, self.env)
+                                        self.cwd, self.env, self.incremental, self.sizes)
 
     @property
     def programs(self) -> list[str]:
@@ -57,13 +83,66 @@ class Case:
             problems.append(f"{self.id}: kind=profile needs a profile binary")
         if self.kind == "shell" and self.run_cmd[0] != "bash":
             problems.append(f"{self.id}: kind=shell must run bash -c")
+        if self.incremental and os.path.basename(self.run_cmd[0]) != "rustc":
+            problems.append(f"{self.id}: incremental needs a rustc command to carry -C incremental")
+        if self.expect_stderr and self.kind != "probe":
+            problems.append(f"{self.id}: expect_stderr is a probe assertion; set kind=probe")
+        if self.sizes and not (self.out_dir or self.binaries):
+            problems.append(f"{self.id}: sizes needs out_dir (or binaries to derive it from)")
+        if self.kind == "probe" and self.variant == "self_profile" \
+                and not self_profile_dir(self.run_cmd):
+            problems.append(f"{self.id}: the self_profile probe needs -Zself-profile=<dir> "
+                            f"in its command")
         return problems
 
+    def out_dir_path(self, root: str) -> str:
+        """Where this case's artifacts land: out_dir, else beside the first binary."""
+        if self.out_dir:
+            return self.out_dir if os.path.isabs(self.out_dir) else os.path.join(root, self.out_dir)
+        if self.binaries:
+            first = self.binaries[0]
+            return os.path.dirname(first if os.path.isabs(first) else os.path.join(root, first))
+        return self.cwd if os.path.isabs(self.cwd) else os.path.join(root, self.cwd)
+
     def describe(self) -> dict:
-        return {"id": self.id, "group": self.group, "variant": self.variant,
-                "run": self.run_cmd, "reps": self.reps, "warmup": self.warmup,
-                "kind": self.kind, "timeout_s": self.timeout_s,
-                "compare_with": self.compare_with}
+        out = {"id": self.id, "group": self.group, "variant": self.variant,
+               "run": self.run_cmd, "reps": self.reps, "warmup": self.warmup,
+               "kind": self.kind, "timeout_s": self.timeout_s,
+               "compare_with": self.compare_with,
+               "env": toolchain_flags(self.run_cmd)}
+        for key in ("sizes", "out_dir", "incremental", "expect_stderr"):
+            if getattr(self, key):
+                out[key] = getattr(self, key)
+        return out
+
+
+def toolchain_flags(argv) -> dict:
+    """-C/-Z flags that change the measurement, as {"opt-level": "3", ...}."""
+    flags, i = {}, 0
+    while i < len(argv):
+        tok = str(argv[i])
+        if tok in ("-C", "-Z") and i + 1 < len(argv):
+            flag, i = str(argv[i + 1]), i + 2
+        elif tok[:2] in ("-C", "-Z") and len(tok) > 2:
+            flag, i = tok[2:], i + 1
+        else:
+            i += 1
+            continue
+        name, _, value = flag.partition("=")
+        if name in TOOLCHAIN_FLAGS and value:
+            flags[name] = value
+    return {k: flags[k] for k in TOOLCHAIN_FLAGS if k in flags}
+
+
+def with_toolchain(argv, toolchain: str) -> list:
+    """Splice rustup's +nightly into every rust program a plan names."""
+    if toolchain != "nightly" or not argv:
+        return list(argv)
+    if os.path.basename(str(argv[0])) not in RUSTUP_PROGRAMS:
+        return list(argv)
+    if len(argv) > 1 and str(argv[1]).startswith("+"):
+        return list(argv)
+    return [argv[0], "+nightly"] + [str(a) for a in argv[1:]]
 
 
 def _slug(text: str) -> str:

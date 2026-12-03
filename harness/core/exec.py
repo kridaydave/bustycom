@@ -1,7 +1,14 @@
 """One measured process run.
 
 fork + execvpe + wait4, so wall time, CPU, and max RSS come from the same
-sample. A background thread polls /proc for tree-wide RSS when asked.
+sample. A background thread polls /proc for tree-wide RSS and PSS when asked.
+
+Two peaks, two meanings:
+  maxrss_kb     the exact per-process high-water mark from wait4 (ru_maxrss)
+  tree_rss_kb   the sum of VmRSS over the process tree, sampled: shared pages
+                count once per process, so a parallel build is overstated
+  tree_pss_kb   the sum of Pss from smaps_rollup over the tree, sampled: shared
+                pages are split by mapping, so it does not overstate a build
 """
 
 import os
@@ -12,6 +19,7 @@ import threading
 import time
 
 _RSS = re.compile(r"^VmRSS:\s+(\d+) kB", re.MULTILINE)
+_PSS = re.compile(r"^Pss:\s+(\d+) kB", re.MULTILINE)
 
 
 def _children(pid: int) -> list[int]:
@@ -22,25 +30,45 @@ def _children(pid: int) -> list[int]:
         return []
 
 
-def _rss_kb(pid: int) -> int:
+def _vm_kb(pid: int, pattern: re.Pattern, name: str) -> int:
     try:
-        with open(f"/proc/{pid}/status") as f:
-            m = _RSS.search(f.read())
+        with open(f"/proc/{pid}/{name}") as f:
+            m = pattern.search(f.read())
         return int(m.group(1)) if m else 0
     except OSError:
         return 0
 
 
-def tree_rss_kb(root_pid: int) -> int:
-    total, seen, stack = 0, set(), [root_pid]
+def _rss_kb(pid: int) -> int:
+    return _vm_kb(pid, _RSS, "status")
+
+
+def _pss_kb(pid: int) -> int:
+    # smaps_rollup exists since Linux 4.14; an unreadable or absent file is
+    # zero, which the caller reports as "not sampled" rather than a false 0.
+    return _vm_kb(pid, _PSS, "smaps_rollup")
+
+
+def _tree_kb(root_pid: int) -> tuple[int, int]:
+    """(summed VmRSS kB, summed Pss kB) over root_pid and its descendants."""
+    rss, pss, seen, stack = 0, 0, set(), [root_pid]
     while stack:
         pid = stack.pop()
         if pid in seen:
             continue
         seen.add(pid)
-        total += _rss_kb(pid)
+        rss += _rss_kb(pid)
+        pss += _pss_kb(pid)
         stack.extend(_children(pid))
-    return total
+    return rss, pss
+
+
+def tree_rss_kb(root_pid: int) -> int:
+    return _tree_kb(root_pid)[0]
+
+
+def tree_pss_kb(root_pid: int) -> int:
+    return _tree_kb(root_pid)[1]
 
 
 class _Sampler(threading.Thread):
@@ -48,11 +76,19 @@ class _Sampler(threading.Thread):
 
     def __init__(self, pid: int):
         super().__init__()
-        self.pid, self.peak, self.stop = pid, 0, threading.Event()
+        self.pid, self.peak, self.peak_pss = pid, 0, 0
+        # A tree smaller than a page of PSS is still a real peak; only "never
+        # sampled" is reported as 0, so a tiny process does not look unmeasured.
+        self.pss_seen = False
+        self.stop = threading.Event()
 
     def run(self):
         while not self.stop.is_set():
-            self.peak = max(self.peak, tree_rss_kb(self.pid))
+            rss, pss = _tree_kb(self.pid)
+            self.peak = max(self.peak, rss)
+            if pss:
+                self.pss_seen = True
+            self.peak_pss = max(self.peak_pss, pss)
             self.stop.wait(0.02)
 
 
@@ -131,8 +167,11 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         "user_ms": round(ru.ru_utime * 1000, 4) if ru else None,
         "sys_ms": round(ru.ru_stime * 1000, 4) if ru else None,
         "cpu_ms": round((ru.ru_utime + ru.ru_stime) * 1000, 4) if ru else None,
+        # Exact per-process peak, straight from the kernel's accounting.
         "maxrss_kb": ru.ru_maxrss if ru else None,
+        # Sampled tree peaks; RSS double counts shared pages, PSS does not.
         "tree_rss_kb": sampler.peak if sampler and sampler.peak > 1024 else 0,
+        "tree_pss_kb": sampler.peak_pss if sampler and sampler.pss_seen else 0,
         "exit": os.waitstatus_to_exitcode(status) if status is not None else None,
         "timed_out": timed_out,
     }
