@@ -56,7 +56,7 @@ def _rows(path):
     return util.read_jsonl(os.path.join(path, "samples.jsonl"))
 
 
-def _summary(path):
+def _summary_json(path):
     return util.read_json(os.path.join(path, "summary.json"), {}) or {}
 
 
@@ -246,7 +246,7 @@ def main(argv=None):
                             f"({run.get('counts')})")
             break
         util.write_json(os.path.join(out, f"run-{name}.json"), run)
-        rows, summary = _rows(run["path"]), _summary(run["path"])
+        rows, summary = _rows(run["path"]), _summary_json(run["path"])
         gated = gate.check(rows, expected=expected.get(name, []))
         peaks = _case_peaks(summary, name)
         peak_kb = max((p.get("maxrss_kb") or 0) for p in peaks.values()) if peaks else 0
