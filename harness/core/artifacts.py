@@ -8,6 +8,30 @@ bytes and a count of zero, which is data (the artifact was not produced).
 
 import glob
 import os
+import time
+
+
+def snapshot(path: str) -> dict:
+    """What a directory held before a run, so only this run's files are read.
+
+    A self-profile directory is never cleared: every rustc invocation adds a
+    pid-named .mm_profdata, so "the file in the directory" is stale by the
+    second run and only "the file this run wrote" is the right input."""
+    return {"dir": path, "files": set(glob.glob(os.path.join(path, "*"))),
+            "start_ns": time.time_ns()}
+
+
+def new_files(snap: dict, pattern: str = "*") -> list:
+    """Files matching pattern that appeared or were rewritten since the snapshot."""
+    out = []
+    for path in glob.glob(os.path.join(snap["dir"], pattern)):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if path not in snap["files"] or st.st_mtime_ns >= snap["start_ns"]:
+            out.append(path)
+    return sorted(out)
 
 
 def tree_bytes(path: str) -> int:

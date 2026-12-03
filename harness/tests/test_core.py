@@ -310,9 +310,15 @@ echo '| LLVM_emit_obj          | 4.51s     | 41.432          | 141        |'
 echo '+------------------------+-----------+-----------------+------------+'
 """)
         profile = os.path.join(tmp, "prof")
+        os.makedirs(profile)
+        rustc = stub(os.path.join(tmp, "bin", "rustc"), f"""
+printf 'x' > "{profile}/rustc_mid-$$.mm_profdata"
+exit 0
+""")
         result, meta, _ = run_plan({"name": "p", "cases": [{
             "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 1,
-            "run": ["/bin/true", f"-Zself-profile={profile}"],
+            "run": ["rustc", f"-Zself-profile={profile}"],
+            "env": {"PATH": os.path.dirname(rustc) + ":" + os.environ.get("PATH", "")},
             "summarize": [summarize]}]}, tmp)
         self.assertEqual(meta["counts"]["failed"], 0)
         numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
@@ -326,46 +332,103 @@ echo '+------------------------+-----------+-----------------+------------+'
     def test_self_profile_resolves_the_dir_against_the_case_cwd(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
+        work = os.path.join(tmp, "bench", "mid")
+        profile = os.path.join(work, "profiles")
+        os.makedirs(profile)
         summarize = stub(os.path.join(tmp, "bin", "summarize"), """
 echo '| Item | Self time | % of total time | Item count |'
 echo '| typeck | 1.00s | 10.0 | 1 |'
 """)
-        work = os.path.join(tmp, "bench", "mid")
-        profile = os.path.join(work, "profiles")
-        os.makedirs(profile)
-        produced = os.path.join(profile, "rustc_mid-4242.mm_profdata")
-        open(produced, "wb").close()
+        rustc = stub(os.path.join(tmp, "bin", "rustc"), f"""
+printf 'x' > "{profile}/rustc_mid-$$.mm_profdata"
+exit 0
+""")
         result, meta, _ = run_plan({"name": "p", "cases": [{
             "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 1,
             "cwd": os.path.join("bench", "mid"),
-            "run": ["/bin/true", "-Zself-profile=profiles"],
+            "run": ["rustc", "-Zself-profile=profiles"],
+            "env": {"PATH": os.path.dirname(rustc) + ":" + os.environ.get("PATH", "")},
             "summarize": [summarize]}]}, tmp, root=tmp)
         self.assertEqual(meta["counts"]["failed"], 0)
         numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
         sp = numbers["probes"]["self_profile"]
-        self.assertEqual(sp["dir"], os.path.join(work, "profiles"))
+        self.assertEqual(sp["dir"], profile)
         # measureme takes the .mm_profdata file, not the directory around it.
-        self.assertEqual(sp["input"], produced)
+        self.assertEqual(os.path.dirname(sp["input"]), profile)
+        self.assertTrue(os.path.basename(sp["input"]).startswith("rustc_mid-"))
         self.assertEqual(sp["input_kind"], "file")
 
-    def test_self_profile_falls_back_to_the_directory_without_one_profile(self):
+    def test_stale_profiles_are_not_the_input(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
+        profile = os.path.join(tmp, "prof")
+        os.makedirs(profile)
+        # A profile from an earlier run: the directory is never cleared, so the
+        # input must be the file this rep wrote, never the old one.
+        stale = os.path.join(profile, "rustc_mid-1111.mm_profdata")
+        open(stale, "wb").close()
+        os.utime(stale, (1_600_000_000, 1_600_000_000))
         summarize = stub(os.path.join(tmp, "bin", "summarize"), """
 echo '| Item | Self time | % of total time | Item count |'
 echo '| typeck | 1.00s | 10.0 | 1 |'
 """)
+        rustc = stub(os.path.join(tmp, "bin", "rustc"), f"""
+printf 'x' > "{profile}/rustc_mid-$$.mm_profdata"
+exit 0
+""")
+        result, meta, _ = run_plan({"name": "p", "cases": [{
+            "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 2,
+            "run": ["rustc", f"-Zself-profile={profile}"],
+            "env": {"PATH": os.path.dirname(rustc) + ":" + os.environ.get("PATH", "")},
+            "summarize": [summarize]}]}, tmp)
+        self.assertEqual(meta["counts"]["failed"], 0)
+        numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        sp = numbers["probes"]["self_profile"]
+        self.assertEqual(sp["input_kind"], "file")
+        self.assertNotEqual(sp["input"], stale)
+        self.assertEqual(sp["profiles"], 1)
+
+    def test_self_profile_falls_back_to_the_directory_for_the_old_layout(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
         profile = os.path.join(tmp, "prof")
         os.makedirs(profile)
+        summarize = stub(os.path.join(tmp, "bin", "summarize"), """
+echo '| Item | Self time | % of total time | Item count |'
+echo '| typeck | 1.00s | 10.0 | 1 |'
+""")
+        rustc = stub(os.path.join(tmp, "bin", "rustc"), f"""
+printf 'x' > "{profile}/rustc_mid-$$.mm_profraw"
+exit 0
+""")
         result, meta, _ = run_plan({"name": "p", "cases": [{
             "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 1,
-            "run": ["/bin/true", f"-Zself-profile={profile}"],
+            "run": ["rustc", f"-Zself-profile={profile}"],
+            "env": {"PATH": os.path.dirname(rustc) + ":" + os.environ.get("PATH", "")},
             "summarize": [summarize]}]}, tmp)
+        self.assertEqual(meta["counts"]["failed"], 0)
         numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
         sp = numbers["probes"]["self_profile"]
         self.assertEqual(sp["input"], profile)
         self.assertEqual(sp["input_kind"], "directory")
-        self.assertEqual(meta["counts"]["failed"], 0)
+
+    def test_self_profile_that_writes_nothing_fails_visibly(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        profile = os.path.join(tmp, "prof")
+        os.makedirs(profile)
+        summarize = stub(os.path.join(tmp, "bin", "summarize"), """
+echo '| Item | Self time | % of total time | Item count |'
+echo '| typeck | 1.00s | 10.0 | 1 |'
+""")
+        result, meta, rows = run_plan({"name": "p", "cases": [{
+            "group": "probe", "variant": "self_profile", "kind": "probe", "reps": 1,
+            "run": ["/bin/true", f"-Zself-profile={profile}"],
+            "summarize": [summarize]}]}, tmp)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(meta["counts"]["failed"], 1)
+        self.assertEqual(rows[0]["status"], "probe_failed")
+        self.assertIn("no .mm_profdata", rows[0]["fail"])
 
     def test_self_profile_needs_a_profile_dir(self):
         case = cases_mod.Case({"group": "g", "variant": "self_profile",

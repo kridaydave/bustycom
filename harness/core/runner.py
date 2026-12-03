@@ -129,6 +129,11 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         capture_n = capture or (65000 if case.kind == "probe" else max(case.capture, 4096))
         if case.expect_stderr:
             capture_n = max(capture_n, 200_000)  # the assertion reads captured stderr
+        profile_seen = None
+        if case.kind == "probe" and case.variant == "self_profile":
+            directory = probes.self_profile_dir(case.run_cmd)
+            if directory:
+                profile_seen = art.snapshot(_abs(directory, _cwd(case, plan.root)))
         t0 = time.time()
         res = ex.run(_command(case, plan.root), cwd=_cwd(case, plan.root),
                      env=_env(case, env_extra, policy_env),
@@ -143,7 +148,8 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             if case.incremental else None
         expect = (probes.check_expect(case.expect_stderr, res.get("stderr_head", ""))
                   if case.expect_stderr else None)
-        probe_fail = _probe(case, res, run, numbers, plan.root) if case.kind == "probe" else None
+        probe_fail = (_probe(case, res, run, numbers, plan.root, profile_seen)
+                      if case.kind == "probe" else None)
         reasons = [r for r in (probe_fail, expect.get("reason") if expect and not expect["ok"] else None) if r]
         row = _row(run, case, rep, res, out_bytes, sizes=sizes, incr=incr, expect=expect,
                    fail=reasons[0] if reasons else "",)
@@ -280,13 +286,13 @@ def _artifacts(case, rep, res, run):
                  res.get("stderr_head", ""))
 
 
-def _probe(case, res, run, numbers, root: str) -> str:
+def _probe(case, res, run, numbers, root: str, seen=None) -> str:
     """Record a probe's numbers. Returns a failure reason, or "" when it wrote them."""
     out, err = res.get("stdout_head", ""), res.get("stderr_head", "")
     run.artifact(os.path.join(case.id.replace("/", "_"), "stdout.txt"), out)
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
     if case.variant == "self_profile":
-        return _self_profile(case, run, numbers, root)
+        return _self_profile(case, run, numbers, seen, root)
     if case.variant == "time_passes":
         passes = probes.parse_time_passes(err)
         numbers["probes"]["time_passes"] = {"passes": passes, "count": len(passes)}
@@ -299,25 +305,41 @@ def _probe(case, res, run, numbers, root: str) -> str:
     return ""
 
 
-def _self_profile(case, run, numbers, root: str) -> str:
-    """Summarize a -Zself-profile directory. A missing summarize fails the case:
-    recording nothing and calling it success is how a silent no-op hides."""
-    directory = probes.self_profile_dir(case.run_cmd)
-    if not directory:
+def _self_profile(case, run, numbers, seen, root: str) -> str:
+    """Summarize the profile this rep wrote. A missing summarize, or a run that
+    wrote no profile at all, fails the case: recording nothing and calling it
+    success is how a silent no-op hides."""
+    if not seen:
         numbers["probes"]["self_profile"] = {
             "error": "the command carries no -Zself-profile=<dir>"}
         return "self_profile: the run command has no -Zself-profile=<dir> to summarize"
-    # rustc writes relative to the directory it ran in, not the repository root.
-    directory = _abs(directory, _cwd(case, root))
-    # Current measureme takes a .mm_profdata file; only the pre-0.7.1 layout,
-    # which has no single such file, is read from the directory.
-    files = sorted(glob.glob(os.path.join(directory, "*.mm_profdata")))
-    summary_input = files[0] if len(files) == 1 else directory
+    directory = seen["dir"]
     argv = probes.resolve_summarize(case.summarize)
     if not argv:
         reason = (f"self_profile: {case.summarize[0]} not found; install measureme's "
                   f"summarize or point the case's `summarize` at it")
         numbers["probes"]["self_profile"] = {"dir": directory, "error": reason}
+        return reason
+    # rustc names each profile after the pid, and the directory is never cleared,
+    # so the input is the file this rep wrote, never "the file in the directory".
+    fresh = art.new_files(seen, "*.mm_profdata")
+    if len(fresh) > 1:
+        reason = (f"self_profile: rustc wrote {len(fresh)} .mm_profdata files under "
+                  f"{directory} ({', '.join(os.path.basename(p) for p in fresh[:4])}); "
+                  f"summarize takes one profile per crate")
+        numbers["probes"]["self_profile"] = {
+            "dir": directory, "profiles": len(fresh), "error": reason}
+        return reason
+    if fresh:
+        summary_input, input_kind = fresh[0], "file"
+    elif art.new_files(seen, "*.mm_profraw"):
+        # pre-0.7.1 measureme wrote three files per profile and read the prefix.
+        summary_input, input_kind = directory, "directory"
+    else:
+        reason = (f"self_profile: rustc wrote no .mm_profdata under {directory} for this "
+                  f"rep, so there is nothing to summarize")
+        numbers["probes"]["self_profile"] = {
+            "dir": directory, "profiles": 0, "error": reason}
         return reason
     res = ex.run(list(argv) + ["summarize", summary_input], cwd=_cwd(case, root),
                  env=_env(case, None), timeout=case.timeout_s, capture_head=262144)
@@ -325,9 +347,8 @@ def _self_profile(case, run, numbers, root: str) -> str:
     path = run.artifact(os.path.join(case.id.replace("/", "_"), "self_profile.txt"), text)
     queries = probes.parse_summarize(text)
     numbers["probes"]["self_profile"] = {
-        "dir": directory, "input": summary_input,
-        "input_kind": "file" if summary_input != directory else "directory",
-        "profiles": len(files), "summarize": argv, "output": path,
+        "dir": directory, "input": summary_input, "input_kind": input_kind,
+        "profiles": len(fresh), "summarize": argv, "output": path,
         "count": len(queries), "queries": queries[:40],
     }
     if res["exit"] != 0:
