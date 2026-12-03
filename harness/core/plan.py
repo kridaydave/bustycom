@@ -3,9 +3,14 @@
 A JSON plan file has:
 
     {"name": "x", "order": "interleaved", "defaults": {"reps": 5},
+     "toolchain": "stable",
      "variables": {"LEVEL": ["0", "3"]},
      "cases": [{"group": "hello", "variant": "opt$LEVEL",
                 "run": ["rustc", "-C", "opt-level=$LEVEL", ...]}]}
+
+`toolchain` is "stable" by default: rustc on the stable channel, run with
+RUSTC_BOOTSTRAP=1 so -Z measurements work without a nightly install. Set
+"nightly" to run every rustup-managed program on the nightly toolchain.
 
 Built-ins below are the same shape, generated from the repo benches.
 """
@@ -14,7 +19,7 @@ import copy
 import os
 
 from . import util
-from .cases import expand_matrix, load_cases, schedule
+from .cases import expand_matrix, load_cases, schedule, with_toolchain
 
 
 class Plan:
@@ -23,6 +28,10 @@ class Plan:
         self.name = data.get("name") or "plan"
         self.slug = data.get("slug") or self.name
         self.order = data.get("order", "interleaved")
+        self.toolchain = data.get("toolchain") or "stable"
+        if self.toolchain not in ("stable", "nightly"):
+            raise SystemExit(f"busty: plan toolchain must be stable or nightly, "
+                             f"got {self.toolchain!r}")
         self.notes = data.get("notes", "")
         self.defaults = {"reps": 5, "warmup": 0, "timeout_s": 300, **(data.get("defaults") or {})}
         self.raw_cases = [{**self.defaults, **raw} for raw in data.get("cases", [])]
@@ -30,6 +39,11 @@ class Plan:
 
     def build(self) -> "Plan":
         self.cases = load_cases(self.raw_cases)
+        for case in self.cases:
+            case.run_cmd = with_toolchain(case.run_cmd, self.toolchain)
+            case.pre = [with_toolchain(cmd, self.toolchain) for cmd in case.pre]
+            if case.profile:
+                case.profile = with_toolchain(case.profile, self.toolchain)
         problems = [p for c in self.cases for p in c.validate()]
         if problems:
             raise SystemExit("busty: plan problems:\n  " + "\n  ".join(problems))
@@ -54,7 +68,7 @@ class Plan:
 
     def to_json(self) -> dict:
         return {"name": self.name, "slug": self.slug, "source": self.source,
-                "order": self.order, "notes": self.notes,
+                "order": self.order, "toolchain": self.toolchain, "notes": self.notes,
                 "cases": [c.describe() for c in self.cases],
                 "schedule_len": len(self.schedule()),
                 "estimate_s": self.estimate_s()}
@@ -219,19 +233,113 @@ def cargo(root: str) -> dict:
 
 
 def numbers(root: str) -> dict:
+    """Probes that write their own numbers. The default toolchain is stable with
+    RUSTC_BOOTSTRAP=1, so -Z data arrives without a nightly install; a missing
+    summarize makes the self-profile case fail loudly, not silently."""
     mid = _bench("mid", root) + "/src/lib.rs"
     return {"name": "numbers", "slug": "numbers", "order": "sequential",
+            "toolchain": "stable",
             "notes": "Probes that write their own numbers: phases, sizes, toolchain.",
             "defaults": {"kind": "probe", "reps": 1, "timeout_s": 300},
             "cases": [
-                {"group": "numbers", "variant": "time_passes", "run": ["rustc", "+nightly",
+                {"group": "numbers", "variant": "time_passes", "run": ["rustc",
                  "--edition", "2024", "--crate-name", "rustc_mid", "--crate-type", "lib",
                  mid, "-o", "/tmp/busty-out/phases.rlib", "-Z", "time-passes",
-                 "-Z", "time-passes-format=json"]},
-                {"group": "numbers", "variant": "type_sizes", "run": ["rustc", "+nightly",
+                 "-Z", "time-passes-format=json"], "expect_stderr": '"pass":"total"'},
+                {"group": "numbers", "variant": "type_sizes", "run": ["rustc",
                  "--edition", "2024", "--crate-type", "lib", mid, "-o",
                  "/tmp/busty-out/ts.rlib", "-Z", "print-type-sizes"]},
+                # -Zmeta-stats has printed nothing on 1.96; the assertion makes
+                # that a visible failure instead of a recorded zero.
+                {"group": "numbers", "variant": "meta_stats", "run": ["rustc",
+                 "--edition", "2024", "--crate-name", "rustc_mid", "--crate-type", "lib",
+                 mid, "--emit=metadata", "-o", "/tmp/busty-out/ms.rmeta",
+                 "-Z", "meta-stats"], "expect_stderr": "metadata-stats"},
+                {"group": "numbers", "variant": "self_profile", "run": ["rustc",
+                 "--edition", "2024", "--crate-name", "rustc_mid", "--crate-type", "lib",
+                 mid, "-o", "/tmp/busty-out/sp.rlib",
+                 "-Z", "self-profile=/tmp/busty-out/self-profile",
+                 "-Z", "self-profile-events=all"], "timeout_s": 600},
             ]}
+
+
+def costs(root: str) -> dict:
+    "What a change costs besides time: peak memory, artifact bytes, cache, probes."
+    hello = _bench("hello", root) + "/main.rs"
+    mid = _bench("mid", root) + "/src/lib.rs"
+    out = "/tmp/busty-out/costs"
+    cases = []
+
+    hello_flags = [
+        ("default", [], "hello.bin"),
+        ("cgu1", ["-C", "codegen-units=1"], "hello.bin"),
+        ("cgu16", ["-C", "codegen-units=16"], "hello.bin"),
+        ("threads1", ["-Z", "threads=1"], "hello.bin"),
+        ("threads2", ["-Z", "threads=2"], "hello.bin"),
+        ("threads4", ["-Z", "threads=4"], "hello.bin"),
+        # A bin crate's -Zmeta-stats metadata is empty; a lib crate's is not.
+        ("metadata", ["--crate-type", "lib", "--emit=metadata"], "hello.rmeta"),
+        ("obj", ["--emit=obj"], "hello.o"),
+    ]
+    for name, extra, artifact in hello_flags:
+        d = f"{out}/hello-{name}"
+        cases.append({
+            "group": "hello", "variant": name,
+            "run": ["rustc", "--edition", "2024", hello, "-o", f"{d}/{artifact}"] + extra,
+            "out_dir": d, "sizes": ["*.bin", "*.o", "*.rmeta"],
+            "reps": 7, "warmup": 1, "timeout_s": 120,
+        })
+    d = f"{out}/hello-incremental"
+    cases.append({
+        "group": "hello", "variant": "incremental",
+        "run": ["rustc", "--edition", "2024", hello, "-o", f"{d}/hello.bin"],
+        "incremental": f"{d}/cache", "out_dir": d, "sizes": ["*.bin"],
+        "reps": 7, "warmup": 1, "timeout_s": 120,
+        "note": "one incremental cache across the reps: the dev-loop floor",
+    })
+
+    mid_flags = [
+        ("default", []),
+        ("opt0", ["-C", "opt-level=0"]),
+        ("opt3", ["-C", "opt-level=3"]),
+        ("debug2", ["-C", "debuginfo=2"]),
+        ("lto_thin", ["-C", "lto=thin"]),
+        ("cgu1", ["-C", "codegen-units=1"]),
+        ("cgu16", ["-C", "codegen-units=16"]),
+    ]
+    for name, extra in mid_flags:
+        d = f"{out}/mid-{name}"
+        cases.append({
+            "group": "mid", "variant": name,
+            "run": ["rustc", "--edition", "2024", "--crate-name", "cost_mid",
+                    "--crate-type", "lib", mid, "-o", f"{d}/mid.rlib"] + extra,
+            "out_dir": d, "sizes": ["*.rlib", "*.rmeta"],
+            "reps": 3, "warmup": 1, "timeout_s": 300,
+        })
+
+    probes = [
+        # A bin crate's metadata is empty, so this one compiles hello as a lib.
+        ("time_passes", "probe.bin", ["-Z", "time-passes", "-Z", "time-passes-format=json"],
+         '"pass":"total"'),
+        ("input_stats", "probe.bin", ["-Z", "input-stats"], "ast-stats"),
+        ("metadata", "probe.rmeta",
+         ["--crate-type", "lib", "--emit=metadata"], None),
+    ]
+    for name, artifact, extra, expect in probes:
+        d = f"{out}/probe-{name}"
+        case = {"group": "probe", "variant": name, "kind": "probe", "reps": 1,
+                "timeout_s": 300,
+                "run": ["rustc", "--edition", "2024", hello, "-o", f"{d}/{artifact}"] + extra,
+                "out_dir": d, "sizes": [f"*{os.path.splitext(artifact)[1]}"]}
+        if expect:
+            case["expect_stderr"] = expect
+        cases.append(case)
+
+    return {"name": "costs", "slug": "costs", "order": "interleaved",
+            "toolchain": "stable",
+            "notes": "Peak PSS, ru_maxrss, artifact bytes, incremental cache, probes.",
+            "defaults": {"reps": 3, "warmup": 1, "timeout_s": 300},
+            "cases": cases}
 
 
 def full(root: str) -> dict:
@@ -256,4 +364,4 @@ def quick(root: str) -> dict:
 
 BUILTINS = {"generated": generated, "bench": bench, "compile": compile,
             "runtime": runtime, "cargo": cargo, "tools": tools, "numbers": numbers,
-            "full": full, "quick": quick}
+            "costs": costs, "full": full, "quick": quick}

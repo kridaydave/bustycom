@@ -5,11 +5,13 @@ run directory is written even when cases fail; the process exits 0 when the run
 is complete regardless of individual failures, 3 when the budget ran out.
 """
 
+import glob
 import os
 import signal
 import statistics
 import time
 
+from . import artifacts as art
 from . import exec as ex
 from . import host, probes, stats, util
 from .store import Store
@@ -36,6 +38,12 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
     run.lock()
     started = time.time()
     noise_start = host.noise(noise_threshold)
+    # A plan-level toolchain policy. Naming a channel is what makes the plan's
+    # claim true: RUSTUP_TOOLCHAIN overrides a caller's nightly override, and
+    # RUSTC_BOOTSTRAP=1 lets -Z flags work on stable without a nightly install.
+    # A case may still set its own value.
+    policy_env = ({"RUSTUP_TOOLCHAIN": "stable", "RUSTC_BOOTSTRAP": "1"}
+                  if plan.toolchain == "stable" else {"RUSTUP_TOOLCHAIN": "nightly"})
     run.meta = {
         "run": run.name, "plan": plan.name, "plan_source": plan.source,
         "started": util.iso(started), "status": "running",
@@ -43,6 +51,13 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         "noise_start": noise_start, "noise_end": None,
         "host": host.host_info(), "git": _git(),
         "reps_override": reps, "baseline": baseline,
+        "toolchain": plan.toolchain, "toolchain_env": dict(policy_env),
+        # What each peak key means, so no two numbers are read as the same thing.
+        "peaks": {
+            "maxrss_kb": "exact per-process high-water mark from wait4 ru_maxrss",
+            "tree_rss_kb": "sampled sum of VmRSS over the process tree; shared pages count once per process",
+            "tree_pss_kb": "sampled sum of Pss (smaps_rollup) over the process tree; shared pages are split by mapping",
+        },
         "case_count": len(plan.cases), "scheduled": len(plan.schedule()),
     }
     run.write_meta()
@@ -73,8 +88,8 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         if case.kind != "profile":
             continue
         log(f"build {case.id}")
-        res = ex.run(case.profile, cwd=_cwd(case, plan.root), env=_env(case, env_extra),
-                     timeout=case.timeout_s * 3)
+        res = ex.run(case.profile, cwd=_cwd(case, plan.root),
+                     env=_env(case, env_extra, policy_env), timeout=case.timeout_s * 3)
         built[case.id] = res["exit"] == 0
         if not built[case.id]:
             run.artifact(os.path.join(case.id.replace("/", "_"), "build.err"),
@@ -86,8 +101,9 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         for _ in range(case.warmup):
             if _remaining(started, budget_s) <= 0:
                 break
-            _prepare(case, plan.root, env_extra)
-            res = ex.run(case.run_cmd, cwd=_cwd(case, plan.root), env=_env(case, env_extra),
+            _prepare(case, plan.root, env_extra, policy_env)
+            res = ex.run(_command(case, plan.root), cwd=_cwd(case, plan.root),
+                         env=_env(case, env_extra, policy_env),
                          timeout=case.timeout_s, monitor_tree=False, capture_head=0)
             counts["warmup"] += 1
             log(f"warmup {case.id} exit={res['exit']}")
@@ -109,19 +125,36 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             counts["failed"] += 1
             run.add_sample(_row(run, case, rep, {"status": "build_failed", "exit": 1}, 0))
             continue
-        _prepare(case, plan.root, env_extra)
+        _prepare(case, plan.root, env_extra, policy_env)
         capture_n = capture or (65000 if case.kind == "probe" else max(case.capture, 4096))
+        if case.expect_stderr:
+            capture_n = max(capture_n, 200_000)  # the assertion reads captured stderr
+        profile_seen = None
+        if case.kind == "probe" and case.variant == "self_profile":
+            directory = probes.self_profile_dir(case.run_cmd)
+            if directory:
+                profile_seen = art.snapshot(_abs(directory, _cwd(case, plan.root)))
         t0 = time.time()
-        res = ex.run(case.run_cmd, cwd=_cwd(case, plan.root), env=_env(case, env_extra),
+        res = ex.run(_command(case, plan.root), cwd=_cwd(case, plan.root),
+                     env=_env(case, env_extra, policy_env),
                      timeout=case.timeout_s,
                      monitor_tree=case.monitor_tree, capture_head=capture_n)
         elapsed = time.time() - t0
         durations[case.id] = (durations.get(case.id, elapsed) + elapsed) / 2 \
             if case.id in durations else elapsed
         out_bytes = _out_bytes(case, plan.root)
-        row = _row(run, case, rep, res, out_bytes)
-        if case.kind == "probe":
-            _probe(case, res, run, numbers)
+        sizes = art.glob_sizes(case.out_dir_path(plan.root), case.sizes) if case.sizes else None
+        incr = art.incremental_stats(_abs(case.incremental, plan.root)) \
+            if case.incremental else None
+        expect = (probes.check_expect(case.expect_stderr, res.get("stderr_head", ""))
+                  if case.expect_stderr else None)
+        probe_fail = (_probe(case, res, run, numbers, plan.root, profile_seen)
+                      if case.kind == "probe" else None)
+        reasons = [r for r in (probe_fail, expect.get("reason") if expect and not expect["ok"] else None) if r]
+        row = _row(run, case, rep, res, out_bytes, sizes=sizes, incr=incr, expect=expect,
+                   fail=reasons[0] if reasons else "",)
+        if reasons:
+            row["status"] = "probe_failed" if probe_fail else "expect_failed"
         if capture_n and (capture or res["exit"] != 0 or case.capture):
             _artifacts(case, rep, res, run)
         run.add_sample(row)
@@ -130,9 +163,10 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             counts["skipped"] += 1
             run.add_sample(_row(run, case, rep, {"status": "interrupted"}, started))
             continue
-        if res["exit"] != 0:
+        if res["exit"] != 0 or reasons:
             counts["failed"] += 1
-            log(f"failed {case.id} rep {rep + 1}: exit {res['exit']}")
+            why = reasons[0] if reasons else f"exit {res['exit']}"
+            log(f"failed {case.id} rep {rep + 1}: {why}")
             if fail_fast:
                 status = "failed"
                 break
@@ -170,35 +204,68 @@ def _cwd(case, root: str) -> str:
     return os.path.join(root, case.cwd) if not os.path.isabs(case.cwd) else case.cwd
 
 
-def _env(case, extra):
+def _env(case, extra, policy=None):
     env = dict(os.environ)
     env.update({"LC_ALL": "C", "LANG": "C", "CARGO_TERM_COLOR": "never",
                 "RUST_BACKTRACE": "0", "RUSTC_WRAPPER": ""})
+    env.update(policy or {})
     env.update(case.env)
     env.update(extra or {})
     return env
 
 
-def _prepare(case, root: str, extra):
+def _abs(path, root: str) -> str:
+    return path if os.path.isabs(path) else os.path.join(root, path)
+
+
+def _command(case, root: str) -> list:
+    """The argv actually run: a case's incremental dir becomes -C incremental=..."""
+    cmd = list(case.run_cmd)
+    if case.incremental and not any("incremental=" in str(a) for a in cmd):
+        cmd += ["-C", f"incremental={_abs(case.incremental, root)}"]
+    return cmd
+
+
+def _prepare(case, root: str, extra, policy=None):
     for path in case.binaries:
-        parent = os.path.dirname(path if os.path.isabs(path) else os.path.join(root, path))
+        parent = os.path.dirname(_abs(path, root))
         if parent:
             os.makedirs(parent, exist_ok=True)
+    if case.out_dir:
+        os.makedirs(_abs(case.out_dir, root), exist_ok=True)
     for cmd in case.pre:
-        ex.run(cmd, cwd=_cwd(case, root), env=_env(case, extra), timeout=case.timeout_s)
+        ex.run(cmd, cwd=_cwd(case, root), env=_env(case, extra, policy),
+               timeout=case.timeout_s)
 
 
-def _row(run, case, rep, res, out_bytes) -> dict:
-    return {
+def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
+         fail="") -> dict:
+    from .cases import toolchain_flags
+    row = {
         "run": run.name, "group": case.group, "variant": case.variant, "case": case.id,
         "rep": rep, "status": res.get("status", "ok"),
         "wall_ms": res.get("wall_ms"), "user_ms": res.get("user_ms"),
         "sys_ms": res.get("sys_ms"), "cpu_ms": res.get("cpu_ms"),
+        # ru_maxrss: exact, per process. tree_pss_kb: sampled, shared pages split.
         "maxrss_kb": res.get("maxrss_kb"), "tree_rss_kb": res.get("tree_rss_kb") or 0,
+        "tree_pss_kb": res.get("tree_pss_kb") or 0,
+        # The flags that change what rustc was asked to do, straight from argv.
+        "env": toolchain_flags(case.run_cmd),
         "exit": res.get("exit"), "timed_out": res.get("timed_out", False),
         "out_bytes": out_bytes, "ts": round(time.time(), 3),
         "err_head": (res.get("stderr_head") or "")[:400] if res.get("exit") else "",
     }
+    if sizes is not None:
+        row["sizes"] = sizes
+    if incr is not None:
+        row["incr_dir"] = incr["dir"]
+        row["incr_bytes"] = incr["bytes"]
+        row["incr_dep_graph_bytes"] = incr["dep_graph_bytes"]
+    if expect is not None:
+        row["expect"] = expect
+    if fail:
+        row["fail"] = fail
+    return row
 
 
 def _out_bytes(case, root: str) -> int:
@@ -219,10 +286,13 @@ def _artifacts(case, rep, res, run):
                  res.get("stderr_head", ""))
 
 
-def _probe(case, res, run, numbers):
+def _probe(case, res, run, numbers, root: str, seen=None) -> str:
+    """Record a probe's numbers. Returns a failure reason, or "" when it wrote them."""
     out, err = res.get("stdout_head", ""), res.get("stderr_head", "")
     run.artifact(os.path.join(case.id.replace("/", "_"), "stdout.txt"), out)
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
+    if case.variant == "self_profile":
+        return _self_profile(case, run, numbers, seen, root)
     if case.variant == "time_passes":
         passes = probes.parse_time_passes(err)
         numbers["probes"]["time_passes"] = {"passes": passes, "count": len(passes)}
@@ -232,6 +302,72 @@ def _probe(case, res, run, numbers):
         numbers["probes"]["codegen_stats"] = probes.parse_codegen_stats(out + err)
     else:
         numbers["probes"][case.variant] = {"stdout_bytes": len(out), "stderr_bytes": len(err)}
+    return ""
+
+
+def _self_profile(case, run, numbers, seen, root: str) -> str:
+    """Summarize the profile this rep wrote. A missing summarize, or a run that
+    wrote no profile at all, fails the case: recording nothing and calling it
+    success is how a silent no-op hides."""
+    if not seen:
+        numbers["probes"]["self_profile"] = {
+            "error": "the command carries no -Zself-profile=<dir>"}
+        return "self_profile: the run command has no -Zself-profile=<dir> to summarize"
+    directory = seen["dir"]
+    argv = probes.resolve_summarize(case.summarize)
+    if not argv:
+        reason = (f"self_profile: {case.summarize[0]} not found; install measureme's "
+                  f"summarize or point the case's `summarize` at it")
+        numbers["probes"]["self_profile"] = {"dir": directory, "error": reason}
+        return reason
+    # rustc names each profile after the pid, and the directory is never cleared,
+    # so the input is the file this rep wrote, never "the file in the directory".
+    fresh = art.new_files(seen, "*.mm_profdata")
+    if len(fresh) > 1:
+        reason = (f"self_profile: rustc wrote {len(fresh)} .mm_profdata files under "
+                  f"{directory} ({', '.join(os.path.basename(p) for p in fresh[:4])}); "
+                  f"summarize takes one profile per crate")
+        numbers["probes"]["self_profile"] = {
+            "dir": directory, "profiles": len(fresh), "error": reason}
+        return reason
+    profiles = len(fresh)
+    if fresh:
+        summary_input, input_kind = fresh[0], "file"
+    else:
+        # pre-0.7.1 measureme wrote <crate>-<pid>.events beside .string_data and
+        # .string_index, and summarize reads the <crate>-<pid> prefix, not a dir.
+        old = art.new_files(seen, "*.events")
+        if len(old) > 1:
+            reason = (f"self_profile: rustc wrote {len(old)} old-layout profiles under "
+                      f"{directory} ({', '.join(os.path.basename(p) for p in old[:4])}); "
+                      f"summarize takes one profile per crate")
+            numbers["probes"]["self_profile"] = {
+                "dir": directory, "profiles": len(old), "error": reason}
+            return reason
+        if not old:
+            reason = (f"self_profile: rustc wrote no .mm_profdata under {directory} for "
+                      f"this rep, so there is nothing to summarize")
+            numbers["probes"]["self_profile"] = {
+                "dir": directory, "profiles": 0, "error": reason}
+            return reason
+        summary_input, input_kind = old[0][: -len(".events")], "prefix"
+        profiles = len(old)
+    res = ex.run(list(argv) + ["summarize", summary_input], cwd=_cwd(case, root),
+                 env=_env(case, None), timeout=case.timeout_s, capture_head=262144)
+    text = (res.get("stdout_head") or "") + (res.get("stderr_head") or "")
+    path = run.artifact(os.path.join(case.id.replace("/", "_"), "self_profile.txt"), text)
+    queries = probes.parse_summarize(text)
+    numbers["probes"]["self_profile"] = {
+        "dir": directory, "input": summary_input, "input_kind": input_kind,
+        "profiles": profiles, "summarize": argv, "output": path,
+        "count": len(queries), "queries": queries[:40],
+    }
+    if res["exit"] != 0:
+        first = (res.get("stderr_head") or "").strip().splitlines()[:1]
+        return f"self_profile: summarize exited {res['exit']}" + (f": {first[0][:160]}" if first else "")
+    if not queries:
+        return "self_profile: summarize printed no query table, so nothing was recorded"
+    return ""
 
 
 def summarize(rows) -> dict:
@@ -242,7 +378,9 @@ def summarize(rows) -> dict:
         by_key.setdefault((row["group"], row["variant"]), []).append(row)
     groups = {}
     for (group, variant), rs in by_key.items():
-        ok = [r for r in rs if r["exit"] == 0]
+        # A probe that failed its assertion exits 0 but is not a success: its
+        # timing must not reach the distribution a baseline is compared against.
+        ok = [r for r in rs if r.get("exit") == 0 and r.get("status") == "ok"]
         walls = [r["wall_ms"] for r in (ok or rs) if r["wall_ms"] is not None]
         entry = {
             "n": len(rs), "n_ok": len(ok),
@@ -251,11 +389,32 @@ def summarize(rows) -> dict:
             "cpu_ms": stats.describe([r["cpu_ms"] for r in rs]),
             "rss_mb": stats.describe([r["maxrss_kb"] / 1024 for r in rs if r["maxrss_kb"]]),
             "tree_rss_mb": stats.describe([r["tree_rss_kb"] / 1024 for r in rs if r["tree_rss_kb"]]),
+            "tree_pss_mb": stats.describe([r["tree_pss_kb"] / 1024 for r in rs if r.get("tree_pss_kb")]),
             "out_bytes": (int(statistics.median([r["out_bytes"] for r in rs if r["out_bytes"]]))
                           if any(r["out_bytes"] for r in rs) else 0),
             "drift_pct": stats.drift(walls),
             "outliers": [rs[i]["rep"] for i in stats.detect_outliers(walls) if i < len(rs)],
         }
+        patterns = sorted({p for r in rs for p in (r.get("sizes") or {})})
+        if patterns:
+            entry["sizes"] = {p: {"bytes": stats.describe(
+                [r["sizes"][p]["bytes"] for r in rs if p in (r.get("sizes") or {})]),
+                "files": stats.describe(
+                    [r["sizes"][p]["files"] for r in rs if p in (r.get("sizes") or {})])}
+                for p in patterns}
+        incr_rows = [r for r in rs if r.get("incr_bytes") is not None]
+        if incr_rows:
+            entry["incremental"] = {
+                "dir": incr_rows[-1].get("incr_dir"),
+                "wall_ms": stats.describe([r["wall_ms"] for r in incr_rows]),
+                "cache_bytes": stats.describe([r["incr_bytes"] for r in incr_rows]),
+                "dep_graph_bytes": stats.describe([r["incr_dep_graph_bytes"] for r in incr_rows]),
+            }
+        failed_reps = [r["rep"] for r in rs
+                       if r.get("status") in ("probe_failed", "expect_failed")]
+        if failed_reps:
+            entry["failed_reps"] = failed_reps
+            entry["fail"] = next(r["fail"] for r in rs if r.get("fail"))
         if len(walls) >= 3:
             entry["wall_ci95"] = stats.bootstrap_median_ci(walls, seed=hash_key(group + variant))
         groups.setdefault(group, {})[variant] = entry

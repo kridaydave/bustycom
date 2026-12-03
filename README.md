@@ -36,7 +36,7 @@ cargo timings, and 354 raw samples.
 
 `./busty` is the measurement tool an agent drives. JSON on stdout, no prompts,
 every run its own directory. Built-ins: `quick`, `generated`, `compile`,
-`runtime`, `cargo`, `tools`, `numbers`, `bench`, `full`; any JSON plan file works.
+`runtime`, `cargo`, `tools`, `numbers`, `costs`, `bench`, `full`; any JSON plan file works.
 
 ```bash
 ./busty doctor --json                         # host, toolchain, load: can a delta be claimed
@@ -77,3 +77,10 @@ results/          raw CSV, summaries, phase data, Markdown + HTML reports
 
 Timing uses `perf_counter_ns`; CPU and max RSS come from `wait4`; cargo runs
 also poll the process tree for a tree-wide peak RSS. See the report for caveats.
+
+Each row carries the per-process peak and two tree peaks, and they are not the same
+number: `maxrss_kb` is the exact per-process high-water mark from `wait4`, `tree_rss_kb`
+sums `VmRSS` over the process tree (shared pages counted once per process, so it overstates
+a parallel build), and `tree_pss_kb` sums `Pss` from `smaps_rollup` (shared pages split by
+mapping). `env` echoes the `-C`/`-Z` flags the case set; `sizes` and `incremental` record
+artifact and cache bytes.
