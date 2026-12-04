@@ -1,0 +1,46 @@
+//! A flat store for the memory-thin compiler: typed arenas addressed by 32-bit
+//! ids, one structural interner per table, width-carrying spans, mark-based
+//! phase truncation, and per-arena byte counters.
+//!
+//! This is the U5 prototype of `plans/rustc-memory-speed-plan.md`. Its byte
+//! counters are the number the ~194 MB global-index budget in
+//! `reports/s3-10x-programme.md` is checked against: `Store::bytes()` answers
+//! "how many bytes does the type arena hold" from plain arithmetic, with no
+//! allocator profiler. See `experiments/flat-store/README.md` for the measured
+//! bytes per entry.
+//!
+//! Invariants this crate tests:
+//!
+//! - Interning is idempotent: the same structural key returns the same id and
+//!   appends nothing.
+//! - Inside one store, identity is the id; across stores, identity is the
+//!   structural hash fixed at intern time (`Store::ty_eq_cross`).
+//! - `Store::truncate(mark)` frees exactly the entries a phase added and hands
+//!   the capacity back, not just the vector length.
+//! - Byte counters equal `entries * size_of::<T>()` per arena.
+
+mod arena;
+mod bytes;
+mod defs;
+mod hash;
+mod hir;
+mod id;
+mod interner;
+mod mir;
+mod span;
+mod store;
+mod types;
+
+pub use arena::Arena;
+pub use bytes::{ArenaStats, InternerBytes, InternerStats, StoreBytes};
+pub use defs::{DefData, DefKind, DefPathHash, ImplData, Signature, Visibility};
+pub use hir::{HirData, HirKind};
+pub use id::{
+    ArenaId, ArgElemId, ArgsId, BodyId, DefId, FileId, HirId, ImplId, LocalId, MarkId, PredId,
+    ScopeId, SigId, StmtId, StringId, TyId,
+};
+pub use interner::{Interner, SliceInterner, StringInterner};
+pub use mir::{BodyData, LocalDecl, SourceScope, Stmt, StmtKind};
+pub use span::{SourceFile, Span};
+pub use store::{Counts, Store};
+pub use types::{ArgSlice, PredData, PredKind, PrimTy, TyData, TyKind};

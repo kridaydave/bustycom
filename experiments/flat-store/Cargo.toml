@@ -1,0 +1,8 @@
+[package]
+name = "flat-store"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Prototype typed-arena store for the memory-thin compiler (U5 of the 10x programme)"
+
+[dependencies]
