@@ -1041,5 +1041,86 @@ class MemoryPlanTest(unittest.TestCase):
         self.assertTrue(all(1 <= c.reps <= 7 for c in p.cases))
 
 
+class CodegenPeakTest(unittest.TestCase):
+    def test_the_plan_probes_every_crate_and_profile_for_pass_boundaries(self):
+        p = plan_mod.load("codegen", ROOT)
+        groups = {c.group for c in p.cases}
+        for group in ("mid", "hello", "tier10k", "tier100k"):
+            self.assertIn(group, groups)
+            variants = sorted(c.variant for c in p.cases if c.group == group)
+            self.assertEqual(variants, ["time_passes-opt0", "time_passes-opt3"])
+            for case in (c for c in p.cases if c.group == group):
+                self.assertEqual(case.kind, "probe")
+                self.assertIn("-Ztime-passes", case.run_cmd)
+                # A probe that prints no table is a failed case, not an empty one.
+                self.assertTrue(case.expect_stderr)
+
+    def test_the_plan_sweeps_the_cgu_cap_at_both_opt_levels(self):
+        p = plan_mod.load("codegen", ROOT)
+        sweep = [c for c in p.cases if c.group.startswith("cgu")]
+        self.assertEqual(sorted({c.group for c in sweep}), ["cgu1", "cgu16", "cgu256", "cgu64"])
+        self.assertEqual(len(sweep), 8)
+        for case in sweep:
+            cap = case.group[3:]
+            self.assertIn(f"codegen-units={cap}", case.run_cmd)
+            # The count of codegen units on disk is the gate that the cap applied.
+            self.assertIn("-Csave-temps=y", case.run_cmd)
+            self.assertIn("*.rcgu.o", case.sizes)
+            self.assertTrue(case.out_dir)
+
+    def test_a_second_time_passes_probe_keeps_its_own_table(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def row(name, end):
+            # time-passes writes to stderr; a stub that echoes to stdout would let
+            # a probe that read nothing pass.
+            return ("echo 'time: {\"pass\":\"%s\",\"time\":0.1,\"rss_start\":1,"
+                    "\"rss_end\":%s}' >&2" % (name, end))
+
+        result, _, _ = run_plan({"name": "p", "cases": [
+            {"group": "a", "variant": "time_passes-opt0", "kind": "probe", "reps": 1,
+             "run": ["/bin/sh", "-c", row("codegen_crate", 200)]},
+            {"group": "b", "variant": "time_passes-opt3", "kind": "probe", "reps": 1,
+             "run": ["/bin/sh", "-c", row("LLVM_passes", 300)]}]}, tmp)
+        numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        by_case = numbers["probes"]["time_passes_by_case"]
+        self.assertEqual(sorted(by_case), ["a/time_passes-opt0", "b/time_passes-opt3"])
+        self.assertEqual(by_case["a/time_passes-opt0"]["passes"][0]["pass"], "codegen_crate")
+        self.assertEqual(by_case["b/time_passes-opt3"]["passes"][0]["pass"], "LLVM_passes")
+
+    def test_the_cgu_gate_refuses_a_sweep_that_never_applied_the_cap(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        flat = [{"case": f"cgu{cap}/time_passes-opt0", "variant": "time_passes-opt0",
+                 "objs": 5, "maxrss_kb": 1} for cap in ("1", "16", "64", "256")]
+        ok, why = codegen_peak.gate_cgu(flat)
+        self.assertFalse(ok)
+        self.assertIn("never applied the cap", why)
+        rising = [{"case": f"cgu{cap}/time_passes-opt0", "variant": "time_passes-opt0",
+                   "objs": int(cap), "maxrss_kb": 1} for cap in ("1", "16", "64", "256")]
+        self.assertTrue(codegen_peak.gate_cgu(rising)[0])
+        missing = [{"case": f"cgu{cap}/time_passes-opt0", "variant": "time_passes-opt0",
+                    "objs": None, "maxrss_kb": 1} for cap in ("1", "16", "64", "256")]
+        ok, why = codegen_peak.gate_cgu(missing)
+        self.assertFalse(ok)
+        self.assertIn("save-temps", why)
+
+    def test_boundaries_rank_the_peak_pass_and_keep_the_total_row_apart(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        numbers = {"probes": {"time_passes_by_case": {"mid/time_passes-opt0": {"passes": [
+            {"pass": "total", "seconds": 1.0, "rss_start_mb": 28.0, "rss_end_mb": 80.9},
+            {"pass": "codegen_crate", "seconds": 0.1, "rss_start_mb": 146.6,
+             "rss_end_mb": 191.0},
+            {"pass": "type_check_crate", "seconds": 0.2, "rss_start_mb": 74.0,
+             "rss_end_mb": 108.4}]}}}}
+        got = codegen_peak.boundaries(numbers)["mid/time_passes-opt0"]
+        self.assertEqual(got["peak_pass"], "codegen_crate")
+        self.assertEqual(got["peak_rss_mb"], 191.0)
+        # The total row is never the peak, and it is kept beside it, not instead of it.
+        self.assertEqual(got["total_row_mb"], 80.9)
+
+
 if __name__ == "__main__":
     unittest.main()
