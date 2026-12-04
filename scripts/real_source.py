@@ -188,8 +188,14 @@ def points_for(args, log):
 
 
 def slope(points, key):
-    """Least-squares bytes per line over every point that has the key."""
-    pairs = [(p["lines"], p[key]) for p in points if p.get("lines") and p.get(key)]
+    """Least-squares bytes per line over every point that has the key.
+
+    A measured zero is an observation, not a missing one: a row that allocates
+    nothing in a point (no predicates in a crate, say) belongs in the fit as the
+    zero it is. Only a point that does not carry the key at all is left out.
+    """
+    pairs = [(p["lines"], p[key]) for p in points
+             if p.get("lines") and p.get(key) is not None]
     if len(pairs) < 2:
         return None
     n = float(len(pairs))
@@ -582,8 +588,17 @@ def main(argv=None):
 
     real = [p for p in measured if p["kind"] in ("bench", "registry")]
     tier = [p for p in measured if p["kind"] == "tier"]
+    if not real:
+        payload["error"] = ("the gate is a real-crate fit at 1M lines and no real crate was "
+                            "measured; a tier-only run has no verdict to give")
+        util_write(payload, out, args)
+        return 2
     fits = {}
     for name, subset in (("real", real), ("tier", tier)):
+        if not subset:
+            # No points, no fit: an empty subset is absent from the table rather
+            # than projected as a row of zeros that reads like a measurement.
+            continue
         fits[name] = {
             "folded": [project(subset, "hir_arena_bytes_folded", b) for b in basis_names],
             "upper": [project(subset, "hir_arena_bytes", b) for b in basis_names],
@@ -599,7 +614,7 @@ def main(argv=None):
     # the tier ladder is the scale check that says the cost is per line. Both are
     # quoted on every metadata basis, because the basis alone can flip the
     # verdict at tier shape and a number that names no basis settles nothing.
-    gauge = {"real": fits["real"]["folded"][0], "tier": fits["tier"]["folded"][0]}
+    gauge = {"real": fits["real"]["folded"][0]}
     over = [entry for entry in fits["real"]["folded"] if entry["total_mb"] >= args.ceiling_mb]
     verdict = {
         "budget_mb": args.ceiling_mb,
@@ -636,8 +651,8 @@ def main(argv=None):
         "reasons": [],
     }
     real_folded = fits["real"]["folded"]
-    tier_folded = fits["tier"]["folded"]
-    tier_upper = fits["tier"]["upper"]
+    tier_folded = fits["tier"]["folded"] if "tier" in fits else []
+    tier_upper = fits["tier"]["upper"] if "tier" in fits else []
     worst_tier = max(tier_upper, key=lambda entry: entry["total_mb"]) if tier_upper else None
     tier_over = [entry for entry in tier_upper if entry["total_mb"] >= args.ceiling_mb]
     if over:
@@ -661,7 +676,7 @@ def main(argv=None):
             f"{args.ceiling_mb - real_folded[0]['total_mb']:.2f} on the "
             f"{real_folded[0]['basis']} basis"
         )
-        if worst_tier:
+        if worst_tier and tier_folded:
             shape = "over" if worst_tier in tier_over else "under"
             verdict["reasons"].append(
                 f"the tier ladder at 1M lines is {tier_folded[0]['total_mb']:.2f} MB folded and "

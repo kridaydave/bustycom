@@ -195,3 +195,11 @@ fn ascii_char_literals_never_leak_their_contents() {
         vec![Kind::Punct, Kind::Lifetime, Kind::Ident]
     );
 }
+
+#[test]
+fn a_signed_exponent_keeps_its_type_suffix() {
+    assert_eq!(texts("1e-3f64"), vec!["1e-3f64"]);
+    assert_eq!(texts("1.5e+3_f32"), vec!["1.5e+3_f32"]);
+    // An operator after the exponent is still not part of the number.
+    assert_eq!(texts("1e-3+x"), vec!["1e-3", "+", "x"]);
+}

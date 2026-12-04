@@ -307,6 +307,16 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        // `1e-3f64` and `1.5e+3_f32` carry their type suffix after the exponent
+        // digits, and it belongs to the literal, not to the next token. An
+        // operator is never alphanumeric, so `1e-3+x` still stops at the `+`.
+        while let Some(byte) = self.peek_byte(0) {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
     }
 
     fn skip_ident(&mut self) {
