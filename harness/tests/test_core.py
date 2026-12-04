@@ -25,6 +25,7 @@ from harness.core import fixture                  # noqa: E402
 from harness.core import gate                     # noqa: E402
 from harness.core import plan as plan_mod         # noqa: E402
 from harness.core import probes, runner, stats    # noqa: E402
+from harness.core import util                     # noqa: E402
 from harness.core import cases as cases_mod       # noqa: E402
 from harness.core import pool                     # noqa: E402
 from harness.core.store import Store              # noqa: E402
@@ -47,6 +48,46 @@ def stub(path: str, body: str) -> str:
         f.write("#!/bin/sh\n" + body)
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
     return path
+
+
+class ToolPathTest(unittest.TestCase):
+    """Which `rustc` a child process resolves when several toolchains exist.
+
+    The shim directory is what a shell resolves, so it must come first; the
+    toolchain directories behind it must be newest-first, because sorting their
+    paths lexicographically put 1.56.0 ahead of 1.96.1 and `busty doctor`
+    reported rustc 1.56.0 on a box whose default is 1.96.1.
+    """
+
+    def test_toolchain_bins_are_newest_first(self):
+        root = tempfile.mkdtemp(prefix="busty-toolchains-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for name in ("1.56.0", "1.96.1", "1.100.0", "nightly"):
+            os.makedirs(os.path.join(root, f"{name}-x86_64-unknown-linux-gnu", "bin"))
+        names = [os.path.basename(os.path.dirname(path))
+                 for path in util.toolchain_bins(root)]
+        self.assertEqual(names[0], "nightly-x86_64-unknown-linux-gnu",
+                         "a channel outranks every release")
+        self.assertEqual([n.split("-")[0] for n in names],
+                         ["nightly", "1.100.0", "1.96.1", "1.56.0"])
+
+    def test_the_shim_directory_is_resolved_before_any_toolchain(self):
+        shims = os.path.expanduser("~/.cargo/bin")
+        if not os.path.isdir(shims):
+            self.skipTest("no rustup shim directory on this host")
+        saved = os.environ.get("PATH", "")
+        self.addCleanup(lambda: os.environ.__setitem__("PATH", saved))
+        util.ensure_tool_path()
+        first = os.environ["PATH"].split(os.pathsep)[0]
+        self.assertEqual(first, shims,
+                         "a shell resolves the shim; so must a child process")
+
+    def test_versions_sort_by_number_not_by_text(self):
+        self.assertLess(util.toolchain_rank("/t/1.96.1-x/bin"),
+                        util.toolchain_rank("/t/1.56.0-x/bin"), "newest sorts first")
+        self.assertLess(util.toolchain_rank("/t/1.10.0-x/bin"),
+                        util.toolchain_rank("/t/1.9.0-x/bin"),
+                        "1.10 is newer than 1.9 and the strings say otherwise")
 
 
 class StatsTest(unittest.TestCase):

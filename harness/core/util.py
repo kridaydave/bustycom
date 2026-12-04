@@ -9,18 +9,54 @@ def now() -> float:
     return time.time()
 
 
+CHANNEL_ORDER = {"nightly": 0, "beta": 1, "stable": 2}
+
+
+def toolchain_rank(path: str) -> tuple:
+    """Sort key for a rustup toolchain's `bin` directory, newest first.
+
+    The directory is `~/.rustup/toolchains/<name>-<target>/bin` and the name is
+    either a release (`1.96.1`) or a channel (`nightly`, `beta`, `stable`). A
+    channel is a moving pointer to the newest of its kind, so it outranks every
+    numbered release; numbered releases sort descending. Sorting these paths
+    lexicographically put `1.56.0` before `1.96.1` — oldest toolchain first — so
+    `busty doctor` reported rustc 1.56.0 on a box whose default is 1.96.1 and
+    every command that shelled out through `busty` measured the wrong compiler.
+    """
+    name = os.path.basename(os.path.dirname(path.rstrip(os.sep)))
+    head = name.split("-", 1)[0]
+    if head in CHANNEL_ORDER:
+        return (0, CHANNEL_ORDER[head], ())
+    parts = tuple(-int(piece) if piece.isdigit() else 0 for piece in head.split("."))
+    return (1, 0, parts)
+
+
+def toolchain_bins(root: str | None = None) -> list[str]:
+    """Every rustup toolchain's `bin` directory, newest first."""
+    import glob
+    root = root or os.path.expanduser("~/.rustup/toolchains")
+    return sorted(glob.glob(os.path.join(root, "*", "bin")), key=toolchain_rank)
+
+
 def ensure_tool_path() -> list[str]:
     """rustup installs live outside PATH under some shells. Put the toolchain
-    bins first so a child process resolves the same rustc this process does."""
-    import glob
-    candidates = [os.path.expanduser("~/.cargo/bin"), os.path.expanduser("~/.local/bin"),
-                  "/usr/local/bin", "/usr/bin"]
-    candidates += sorted(glob.glob(os.path.expanduser("~/.rustup/toolchains/*/bin")))
-    current = os.environ.get("PATH", "").split(os.pathsep)
-    added = [d for d in candidates if os.path.isdir(d) and d not in current]
-    if added:
-        os.environ["PATH"] = os.pathsep.join(added + current)
-    return added
+    bins first so a child process resolves the same rustc this process does.
+
+    The rustup shim directory comes first because it is what a shell resolves —
+    it dispatches to the default toolchain — and the toolchain directories after
+    it are newest-first, so an old release installed beside a new one can never
+    shadow it.
+    """
+    promote = [os.path.expanduser("~/.cargo/bin")] + toolchain_bins()
+    fallback = [os.path.expanduser("~/.local/bin"), "/usr/local/bin", "/usr/bin"]
+    current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    front = [d for d in promote if os.path.isdir(d)]
+    for directory in fallback:
+        if os.path.isdir(directory) and directory not in current and directory not in front:
+            front.append(directory)
+    rest = [p for p in current if p not in front]
+    os.environ["PATH"] = os.pathsep.join(front + rest)
+    return [d for d in front if d not in current]
 
 
 def iso(ts: float | None = None) -> str:
