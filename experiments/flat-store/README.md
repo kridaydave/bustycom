@@ -1,0 +1,129 @@
+# flat-store
+
+A standalone prototype of the first crate of the memory-thin compiler: typed arenas addressed by
+32-bit ids, one structural interner per table, width-carrying spans, mark-based phase truncation, and
+per-arena byte counters.
+
+This is **U5** of `plans/rustc-memory-speed-plan.md`. It is a prototype, not the compiler: it does not
+parse Rust, ingest a real crate, or hold metadata. Its purpose is the number the programme is gated
+on — **the byte counters here are what the global-index budget is checked against**, with no allocator
+profiler, on any host, in about two seconds.
+
+Stable Rust, `std` only, no dependencies. There is no path dependency on `harness/` and no dependency
+on rustc.
+
+## What the measurement says now
+
+The programme's original ~194 MB index model has been measured and overturned. `reports/i1-type-index.md`
+(BUST-11) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
+monomorphised types run ~22 per 1,000 lines, so the global type index is **~15–29 MB at 1M lines**,
+5–10× under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
+the 10× budget.
+
+That does not make 10× reachable on its own. The constraint moves to the arenas no `-Z` flag
+reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
+test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
+
+## Layout
+
+| module | what it holds |
+|---|---|
+| `arena` | `Vec`-backed typed arena, 32-bit ids, capacity and cumulative-byte accounting |
+| `interner` | structural key → id tables; idempotent under re-intern; hash-indexed arg slices |
+| `span` | `(file: u32, lo: u32, width: u32)` spans and the file table |
+| `types` | `TyData`, interned `GenericArgs` slices, predicates |
+| `defs` | defs, signatures, impl/coherence headers |
+| `hir` | HIR nodes |
+| `mir` | body headers and flat statement, local and scope tables |
+| `store` | the `Store`: all arenas, marks, truncation, byte counters, cross-store equality |
+| `bytes` | plain `ArenaStats` / `InternerStats` / `StoreBytes` structs |
+
+### Arenas and ids
+
+Every entity is a row in a typed arena and is addressed by a 32-bit id (`TyId`, `ArgsId`, `PredId`,
+`ImplId`, `DefId`, `SigId`, `HirId`, `BodyId`, `StmtId`, `LocalId`, `ScopeId`, `FileId`, `StringId`).
+
+Inside one store, equality is the id: two independently built `Vec<u32>` intern to the same `TyId`, so
+`a == b` is the whole check. Across stores, ids are local; equality is structural. `Store::ty_eq_cross`
+walks both stores and matches definitions by path hash, and every type row carries the structural hash
+computed at intern time, so the cheap comparison is a `u64` and the deep one exists for the cases a
+hash collision would matter.
+
+### Spans
+
+`Span { file, lo, width }` — 12 bytes. A node carries its width and never an absolute position, so an
+identical subtree keeps its span when it moves between files or is deduplicated. Files are a separate
+table (`FileId` → name, size), and `Span::join` refuses to span two files.
+
+### Truncation
+
+`Store::mark()` records every arena length and every interner's live count; `Store::truncate(mark)`
+removes the keys added since then, cuts each arena to the mark, and calls `shrink_to_fit` on the arenas
+and on every interner table and its side vectors, so the capacity comes back rather than just the
+length. Marks nest: truncating an outer mark drops the inner
+ones. The capacity and RSS tests in `tests/truncate.rs` check that memory actually returns — the RSS
+test allocates a 64 MB statement table and asserts the process RSS falls after the rollback.
+
+### Byte counters
+
+`Store::bytes()` returns a `StoreBytes`: one `ArenaStats { entries, len_bytes, capacity_bytes,
+ever_allocated_bytes }` per arena, plus an `InternerBytes` estimate per hash table. `capacity_bytes` is
+resident memory; `ever_allocated_bytes` is cumulative and never decreases, so it answers "what would
+this table hand out across a whole compilation" after every phase has rolled back. Interner numbers are
+a lower bound: they count reserved key/value slots and the interner's own side vectors, and omit
+hashbrown's control bytes and allocator headers. Strings are stored once in the UTF-8 buffer and
+indexed by content hash, so a string is not duplicated in a boxed key; its buffer bytes are the
+`strings` arena and its offsets, chain and hash log are in the `strings` interner row.
+
+## Measured bytes per entry
+
+From `tests/bytes.rs` (`cargo test --test bytes -- --nocapture`). These are `size_of` values from the
+unit test, not estimates:
+
+| structure | bytes |
+|---|---:|
+| `TyData` (one interned type) | 24 |
+| `ArgSlice` (one interned generic-args slice) | 8 |
+| `TyId` (one argument element) | 4 |
+| `PredData` | 24 |
+| `ImplData` (coherence header) | 32 |
+| `DefData` | 32 |
+| `Signature` | 16 |
+| `HirData` (span inline) | 20 |
+| `Span` | 12 |
+| `BodyData` (MIR body header) | 28 |
+| `Stmt` | 16 |
+| `LocalDecl` | 12 |
+| `SourceScope` | 8 |
+| `SourceFile` | 8 |
+
+The synthetic at-scale test (`scale_arenas_at_one_million_lines`, ignored by default) builds 1M types,
+1M HIR nodes and 200k bodies with 8 statements, 4 locals and 2 scopes each. On this host:
+
+| row | measured |
+|---|---|
+| body arenas (bodies + statements + locals + scopes) | **55.0 MB over 200k bodies = 288 B/body** |
+| HIR arena | **20.0 MB over 1M nodes = 21.0 B/node** |
+| type arena + its interner table (secondary) | 52.0 MB over 1M types = **54.5 B/type** (24 B slot) |
+
+The type figure is the one to read against the corrected report: a 24-byte slot plus an interner slot
+of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capacity slack at 1M. At the
+measured ~22 types per kLOC that is a few tens of MB at 1M lines, not the ~194 MB the old model
+assumed. The body numbers are what remain unmetered by any `-Z` flag.
+
+## Running
+
+```bash
+cargo test                                  # 23 tests, ~2 s
+cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
+cargo clippy --all-targets -- -D warnings
+```
+
+## What this is not
+
+- No real-crate ingestion: `tests/` builds synthetic stores at the measured shape, not mid or app.
+- No metadata arena yet: decoded dependency metadata is the other half of the constraint and is not
+  modelled here.
+- Interner byte numbers are lower bounds (no hashbrown control bytes or allocator headers).
+- Memory outside the store — LLVM, query caches, the process floor — is out of scope; the truncation
+  RSS test is the only allocator-level observation, and it measures the store's own tables only.
