@@ -81,6 +81,9 @@ def _case_peaks(summary, group):
             "tree_pss_kb": None if pss_mb is None else round(pss_mb * 1024),
             "sizes": sizes,
         }
+        if entry.get("rss_gap"):
+            out[variant]["gap_mb"] = entry["rss_gap"].get("gap_mb")
+            out[variant]["gap_rows_kb"] = entry["rss_gap"].get("accounted_kb")
         incr = entry.get("incremental")
         if incr:
             out[variant]["incremental"] = {
@@ -122,8 +125,8 @@ def _summary(payload) -> str:
     if payload.get("floor_kb"):
         lines += [f"floor {_mb(payload['floor_kb'])} (`rustc --version`, exact `ru_maxrss`)"
                   f" · ceiling {payload.get('ceiling_mb')} MB", ""]
-    lines.append("| Tier | Lines | rlib peak RSS | rlib peak PSS | rlib bytes | rmeta bytes |")
-    lines.append("|---|---:|---:|---:|---:|---:|")
+    lines.append("| Tier | Lines | rlib peak RSS | rlib peak PSS | GAP | rlib bytes | rmeta bytes |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for tier in payload.get("tiers") or []:
         rlib = (tier.get("cases") or {}).get("rlib") or {}
         meta = (tier.get("cases") or {}).get("metadata") or {}
@@ -131,9 +134,12 @@ def _summary(payload) -> str:
         def size(case, glob):
             return _bytes(((case.get("sizes") or {}).get(glob) or {}).get("bytes"))
 
+        tp = (tier.get("cases") or {}).get("time_passes") or {}
+        gap = tp.get("gap_mb")
         lines.append(f"| {tier['tier']} | {tier['lines']:,} | {_mb(rlib.get('maxrss_kb'))} | "
-                     f"{_mb(rlib.get('tree_pss_kb'))} | {size(rlib, '*.rlib')} | "
-                     f"{size(meta, '*.rmeta')} |")
+                     f"{_mb(rlib.get('tree_pss_kb'))} | "
+                     f"{'-' if gap is None else f'{gap:.1f} MB'} | "
+                     f"{size(rlib, '*.rlib')} | {size(meta, '*.rmeta')} |")
     for name, declined in (payload.get("declined") or {}).items():
         lines += ["", f"- **{name} declined** — {declined}"]
     for variant, table in (payload.get("slope") or {}).items():
