@@ -98,6 +98,14 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
                 reasons.append(f"sizes glob {pattern!r} matched nothing")
             if not size.get("bytes"):
                 reasons.append(f"sizes glob {pattern!r} recorded no bytes")
+        # An incremental case whose cache wrote nothing is the same silent no-op:
+        # `incremental_stats` returns zeros for a missing directory, so a zero
+        # dep graph would otherwise pass as a measured floor.
+        if "incr_dep_graph_bytes" in row:
+            for key, name in (("incr_bytes", "the incremental cache"),
+                              ("incr_dep_graph_bytes", "the incremental dep graph")):
+                if not row.get(key):
+                    reasons.append(f"{name} recorded no bytes")
         entry = {"case": case, "status": row.get("status"), "rep": row.get("rep"),
                  "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                  "tree_pss_kb": row.get("tree_pss_kb"),

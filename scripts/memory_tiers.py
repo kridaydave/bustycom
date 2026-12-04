@@ -171,28 +171,9 @@ def main(argv=None):
         if args.progress:
             print(message, file=sys.stderr, flush=True)
 
-    defs = fixture.definitions(ROOT)
-    ceiling_mb = args.ceiling_mb or float(defs.get("ceiling_mb") or 5500)
-    names = [t["name"] for t in defs["tiers"]]
-    if args.tiers:
-        wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
-        names = [n for n in names if n in wanted]
-        missing = [n for n in wanted if n not in names]
-        if missing:
-            raise SystemExit(f"busty: no such tier: {', '.join(missing)}")
-    by_tier = {t["name"]: int(t["lines"]) for t in defs["tiers"]}
-
-    cases = plan_cases()
-    expected, commands = {}, {}
-    for case in cases.get("cases") or []:
-        group = case.get("group")
-        if group in by_tier:
-            expected.setdefault(group, []).append(case["id"])
-            commands.setdefault(group, {})[case.get("variant")] = case.get("run")
-
     out = os.path.join(ROOT, args.out)
     os.makedirs(out, exist_ok=True)
-    util.write_json(os.path.join(out, "plan.json"), cases)
+    ceiling_mb = args.ceiling_mb or 5500.0
 
     def finish(payload, code):
         payload["ceiling_mb"] = ceiling_mb
@@ -203,6 +184,36 @@ def main(argv=None):
         sys.stdout.write("\n")
         sys.exit(code)
 
+    def bad(message, **extra):
+        # Bad input is one JSON object and exit 2, never a bare stderr line.
+        finish({"ok": False, "error": message, **extra}, 2)
+
+    try:
+        defs = fixture.definitions(ROOT)
+        ceiling_mb = args.ceiling_mb or float(defs.get("ceiling_mb") or 5500)
+        names = [t["name"] for t in defs["tiers"]]
+        if args.tiers:
+            wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
+            names = [n for n in names if n in wanted]
+            missing = [n for n in wanted if n not in names]
+            if missing:
+                raise SystemExit(f"busty: no such tier: {', '.join(missing)}")
+        by_tier = {t["name"]: int(t["lines"]) for t in defs["tiers"]}
+        cases = plan_cases()
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            bad(exc.code)
+        raise
+
+    expected, commands = {}, {}
+    for case in cases.get("cases") or []:
+        group = case.get("group")
+        if group in by_tier:
+            expected.setdefault(group, []).append(case["id"])
+            commands.setdefault(group, {})[case.get("variant")] = case.get("run")
+
+    util.write_json(os.path.join(out, "plan.json"), cases)
+
     # The floor first: `rustc --version` alone. Its exact per-process peak is what
     # every tier's slope has to outweigh, so it is gated like any other case.
     log("floor")
@@ -210,9 +221,9 @@ def main(argv=None):
     floor_run = _json(done.stdout)
     if done.returncode == 3:
         finish({"ok": False, "error": "the floor run ran out of its 120 s budget"}, 3)
-    if floor_run is None:
-        finish({"ok": False, "error": "the floor run printed no JSON",
-                "stderr": (done.stderr or "")[-800:]}, 2)
+    if not (floor_run or {}).get("path"):
+        bad("the floor run produced no run directory",
+            detail=(floor_run or {}).get("error") or (done.stderr or "").strip()[-800:])
     floor_rows = _rows(floor_run["path"])
     # The floor cannot decline: `rustc --version` never needs the runner's memory,
     # so a killed floor sample is a broken measurement, not a ceiling. Every rep the
@@ -247,9 +258,9 @@ def main(argv=None):
         done = _busty("run", "--plan", PLAN, "--only", name, "--budget-s",
                       str(args.budget_s), "--json")
         run = _json(done.stdout)
-        if run is None:
-            failures.append(f"{name}: busty run printed no JSON: "
-                            f"{(done.stderr or '').strip()[:300]}")
+        if not (run or {}).get("path"):
+            failures.append(f"{name}: busty run produced no run directory: "
+                            f"{(run or {}).get('error') or (done.stderr or '').strip()[:300]}")
             break
         if done.returncode == 3:
             failures.append(f"{name}: the {args.budget_s:g} s budget ran out "
@@ -272,6 +283,10 @@ def main(argv=None):
         tiers.append(record)
         if not gated["ok"]:
             failures.extend(gated["failed"])
+            break
+        if not gated["counts"]["ok"]:
+            failures.append(f"{name}: every case was declined, so the tier measured "
+                            f"nothing to success ({gated['counts']})")
             break
         if not peak_kb:
             # A tier that measured nothing must not be recorded as measured: the

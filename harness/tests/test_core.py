@@ -682,6 +682,14 @@ class GateTest(unittest.TestCase):
         self.assertFalse(got["ok"])
         self.assertIn("recorded no bytes", got["failed"][0])
 
+    def test_an_incremental_row_with_a_zero_dep_graph_fails(self):
+        # `incremental_stats` returns zeros for a missing cache, so an incremental
+        # case that wrote nothing must fail rather than pass as a measured floor.
+        row = self.row(incr_dir="/tmp/x/cache", incr_bytes=0, incr_dep_graph_bytes=0)
+        got = gate.check([row])
+        self.assertFalse(got["ok"])
+        self.assertIn("incremental dep graph recorded no bytes", got["failed"][0])
+
     def test_a_declined_row_carries_the_same_keys_as_an_ok_row(self):
         got = gate.check([self.row(exit=137, maxrss_kb=None, tree_pss_kb=None)],
                          expected=["10k/rlib"])
