@@ -167,7 +167,7 @@ jobs:
     # The two rows that made it red are both fixed: the HIR arena now reserves
     # its node count instead of a doubling vector's next power of two, so the
     # slack reads 0.00% at every ladder point against the same 10% ceiling, and
-    # the tier base clears the budget (119.03 MB with a path row per node).
+    # the tier base clears the budget (119.42 MB with a path row per node).
     #
     # The tightening condition: when C1 lands and the tier base clears 150 MB at
     # the real-crate density, `continue-on-error` comes off and this job joins the

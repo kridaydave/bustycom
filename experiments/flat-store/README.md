@@ -59,14 +59,18 @@ Every number below is rendered from the run's own artifact by `scripts/real_sour
 character of drift, so no sentence here can outlive the bytes it came from.
 
 <!-- real-source:claims (rendered from real-source.json by scripts/real_source.py; re-derived and compared by scripts/check_claims.py) -->
-`MB` is 10^6 bytes.
+`MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item gives 3.36 MB, 5.3% of libcore's 63.2 MB.
 
 | fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the 150 MB budget |
 |---|---|---|---:|---:|---:|
 | real crates (8 points) | scaled | model | 2.96 | 46.50 | under by 103.50 |
+| real crates (8 points) | scaled | measured | 3.36 | 46.89 | under by 103.11 |
 | real crates (8 points) | unscaled | model | 2.96 | 57.16 | under by 92.84 |
+| real crates (8 points) | unscaled | measured | 3.36 | 57.55 | under by 92.45 |
 | tier ladder (3 points) | scaled | model | 2.96 | 91.64 | under by 58.36 |
+| tier ladder (3 points) | scaled | measured | 3.36 | 92.04 | under by 57.96 |
 | tier ladder (3 points) | unscaled | model | 2.96 | 119.03 | under by 30.97 |
+| tier ladder (3 points) | unscaled | measured | 3.36 | 119.42 | under by 30.58 |
 
 | gate | enforced by | result |
 |---|---|---|
@@ -78,7 +82,7 @@ The tier ladder's same rows sum to 88.68 before metadata: 0.14 + 10.78 + 52.21 +
 
 The tier's scaled HIR row is a pair at 1M lines, not a number: **52.21 MB committed** (capacity) against **52.21 MB live** from the same fit. Its slack is 0.0% at 10k, 0.0% at 100k, 0.0% at 500k against a 10% ceiling, met at every ladder point.
 
-**The verdict is split and both halves are load-bearing.** On real source the six components land at 46.50 MB on the model basis, under by 103.50 on the worst of those bases. On the tier ladder's denser shape the same rows reach 91.64 MB on the model basis, and with a path row per node 119.03 MB on the model basis, over by -30.97. So the budget is met at the real-source density and missed at the tier density, and the tier shape is what a 10x claim has to survive: the required `memory` job gates the real fit, and `memory-tier` gates the tier fit and stays red until that shape is fixed.
+**The verdict is split and both halves are load-bearing.** On real source the six components land at 46.50 MB on the model basis and 46.89 MB on the measured basis, under by 103.11 on the worst of those bases. On the tier ladder's denser shape the same rows reach 91.64 MB on the model basis and 92.04 MB on the measured basis, and with a path row per node 119.42 MB on the measured basis, over by -30.58. So the budget is met at the real-source density and missed at the tier density, and the tier shape is what a 10x claim has to survive: the required `memory` job gates the real fit, and `memory-tier` gates the tier fit and stays red until that shape is fixed.
 
 - **Bodies**: 73.7–184.8 B/body on real crates (median 116.9 over 8 points; pooled fit 147.0) against 105.3–131.9 on the tier ladder (median 119.8; pooled fit 103.1). The median body holds 2.4 statements on real crates and 2.0 on the tier. Bodies per MLOC: 15,913–84,848 on real crates (median 49,937; pooled fit 32,615) against 102,600–104,534 on tiers (median 104,380; pooled fit 104,573), where the budget model assumed 200,000. A range and a median are over the points, one per crate; a pooled fit is a least-squares slope over them and is the only estimator that multiplies to a B/line row, so the two are quoted side by side and neither replaces the other.
 - **HIR**: 16.0–16.0 B/node with a path per row on real crates (median 16.0), against 16.0–16.0 on tiers (median 16.0). Nodes per line: 1.27–3.43 on real crates (median 2.56) against 4.87–4.97 on the tier (median 4.96), and paths are 0.344–0.344 of the tier's counted nodes against 0.122–0.382 on real crates. The scaled row is the unscaled capacity times (nodes - paths) / nodes and nothing else: a model, never a measured byte count. It changes how many nodes the row holds and not what a node costs, so the per-node figure above is the same on either shape and the whole movement is the path share.
