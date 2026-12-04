@@ -30,6 +30,12 @@ CGUS = 16
 # M2's mid/opt3 codegen increment: the whole `Y` the feed removes when `P_b < X`.
 Y_MB = 46.7
 
+# #10 measured `/bin/true` through the same fork+wait4 path moving inside this
+# band, on the device, in one session. A peak inside it is the instrument rather
+# than the arm. Both ends are carried, not only the low one: the top is what a
+# reader needs to know a number cleared.
+FLOOR_BAND_KB = (6963, 13107)  # 6.8-12.8 MB, MB = kB/1024
+
 
 def _mb(kb):
     return None if kb is None else round(kb / 1024, 3)
@@ -54,6 +60,8 @@ def per_worker(peaks_kb, pool_floor_kb, instrument_floor_kb=None, workers=WORKER
            "pool_floor_kb": pool_floor_kb,
            "instrument_floor_kb": instrument_floor_kb,
            "instrument_floor_mb": _mb(instrument_floor_kb),
+           "floor_band_kb": list(FLOOR_BAND_KB),
+           "floor_band_mb": [_mb(lo) for lo in FLOOR_BAND_KB],
            "marginal_kb": None, "standalone_kb": None,
            "marginal_mb": None, "standalone_mb": None,
            "largest_spread_kb": None, "marginal_claimable": None}
@@ -80,15 +88,19 @@ def per_worker(peaks_kb, pool_floor_kb, instrument_floor_kb=None, workers=WORKER
     return out
 
 
-def crossover(per_worker_kb, share_kb, *, workers=WORKERS, cgus=CGUS, y_mb=Y_MB):
+def crossover(per_worker_kb, share_kb, *, workers=WORKERS, cgus=CGUS, y_mb=Y_MB,
+              spread_kb=None):
     """`K`, `n* = W(1+K)`, and whether the feed saves anything at `cgus` units.
 
     `share_kb` is one codegen unit's MIR share, `(X − floor) / cgus` in kB. A
     missing per-worker or a zero share is unavailable, never a fabricated K.
+    `spread_kb` rides beside the number: a K read off a marginal that is no
+    wider than the peaks' own spread is a point without a width.
     """
     if not per_worker_kb or not share_kb or share_kb <= 0:
         return {"K": None, "one_plus_k": None, "n_star": None,
-                "saves": None, "saving_mb": None,
+                "saves": None, "saving_mb": None, "spread_kb": spread_kb,
+                "spread_mb": _mb(spread_kb),
                 "verdict": "unavailable: no per-worker reading or no MIR share"}
     one_plus_k = per_worker_kb / share_kb
     n_star = workers * one_plus_k
@@ -103,7 +115,9 @@ def crossover(per_worker_kb, share_kb, *, workers=WORKERS, cgus=CGUS, y_mb=Y_MB)
                    f"shape; C1 is the only lever left")
     return {"K": round(one_plus_k - 1, 3), "one_plus_k": round(one_plus_k, 3),
             "n_star": round(n_star, 2), "saves": saves,
-            "saving_mb": y_mb if saves else 0.0, "verdict": verdict}
+            "saving_mb": y_mb if saves else 0.0,
+            "spread_kb": spread_kb, "spread_mb": _mb(spread_kb),
+            "verdict": verdict}
 
 
 def report(peaks_kb, pool_floor_kb, frontend_kb, *,
@@ -131,7 +145,8 @@ def report(peaks_kb, pool_floor_kb, frontend_kb, *,
                    "bound the falsifier must also clear.")}
     for name, key in (("marginal", "marginal_kb"), ("standalone", "standalone_kb")):
         out["readings"][name] = crossover(pw.get(key), share,
-                                          workers=workers, cgus=cgus, y_mb=y_mb)
+                                          workers=workers, cgus=cgus, y_mb=y_mb,
+                                          spread_kb=pw.get("largest_spread_kb"))
     claimable = pw.get("marginal_claimable")
     if claimable is True:
         out["recommend"] = "marginal"

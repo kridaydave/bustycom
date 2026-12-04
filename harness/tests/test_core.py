@@ -1314,6 +1314,45 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(got["recommend"], "standalone")
         self.assertTrue(got["decided"]["provisional"])
 
+    def test_the_floor_band_carries_both_ends(self):
+        got = pool.report({1: 900_000, 2: 950_000, 4: 1_050_000}, 27_000, 800_000,
+                          instrument_floor_kb=9_000)
+        self.assertEqual(got["per_worker"]["floor_band_mb"], [6.8, 12.8])
+
+    def test_the_spread_rides_beside_k(self):
+        got = pool.report(
+            {1: 900_000, 2: 950_000, 4: 1_050_000}, 27_000, 800_000,
+            spreads_kb={1: (890_000, 910_000), 4: (1_040_000, 1_060_000)})
+        self.assertEqual(got["readings"]["marginal"]["spread_kb"], 20_000)
+        self.assertEqual(got["readings"]["marginal"]["spread_mb"], 19.531)
+
+
+class StderrKeepTest(unittest.TestCase):
+    def test_a_case_keeps_its_whole_stderr_when_asked(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        plan = {
+            "name": "sk", "slug": "sk", "order": "sequential", "toolchain": "stable",
+            "defaults": {"reps": 1, "warmup": 0, "timeout_s": 60},
+            "cases": [{
+                "group": "g", "variant": "v", "kind": "probe", "stderr_keep": True,
+                "capture": 2000,
+                "run": ["bash", "-c",
+                        "printf 'head\\n' >&2; i=0; while [ $i -lt 200 ]; do "
+                        "printf 'row %04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i >&2; "
+                        "i=$((i+1)); done; printf 'TAIL\\n' >&2"],
+            }],
+        }
+        result, meta, rows = run_plan(plan, tmp)
+        self.assertEqual(meta["status"], "completed")
+        row = rows[0]
+        self.assertIn("stderr_full_path", row)
+        path = os.path.join(result.run.path, row["stderr_full_path"])
+        text = open(path).read()
+        self.assertIn("TAIL", text)
+        self.assertGreater(len(text), 2000)
+        self.assertIn("row 0199", text)
+
     def test_the_costs_10x_plan_carries_the_pool_and_the_500k_series(self):
         p = plan_mod.load("costs-10x", ROOT)
         cases = {c.id: c for c in p.cases}

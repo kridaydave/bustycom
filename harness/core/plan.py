@@ -462,9 +462,13 @@ def costs_10x(root: str) -> dict:
                     # The 500k GAP is 78.7% and mid-pass: the peak has to be read
                     # against the pass it happened in, not only against the highest
                     # boundary. The series is what places it; the table is what
-                    # names it. One build carries both.
+                    # names it. One build carries both, and the table is kept whole
+                    # as its own file: at 500k it is ~45k rows and the 4 MB capture
+                    # cut the `codegen_crate` row the measurement exists to find.
                     case["rss_keep"] = 1_000_000
-                    case["note"] += "; the 10 ms whole-tree RSS series is kept"
+                    case["stderr_keep"] = True
+                    case["note"] += ("; the 10 ms whole-tree RSS series is kept, and "
+                                     "the whole pass table is kept as its own file")
             cases.append(case)
     # The default shape is 16 codegen units and four workers, so whether feeding
     # a backend one item at a time pays is decided by one pool's per-worker cost
