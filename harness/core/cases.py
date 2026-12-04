@@ -64,8 +64,12 @@ class Case:
         # with no series cannot say which pass held it.
         self.rss_keep = max(0, int(c.get("rss_keep", 0)))
         # Keep the whole stderr as its own file, not just the captured head and
-        # tail: a pass table can be cut in the middle by `capture`.
-        self.stderr_keep = bool(c.get("stderr_keep", False))
+        # tail. A pass table is a table only when it is whole: the row that names
+        # the peak is emitted when its pass ends, so a `capture` that cuts the
+        # middle of a tier's table drops exactly the row the probe exists to find.
+        # Every `time_passes` probe therefore keeps its table by default, and a
+        # plan that really wants the capture alone says `stderr_keep: false`.
+        self.stderr_keep = bool(c.get("stderr_keep", self.variant.startswith("time_passes")))
         self.binaries = c.get("binaries") or []
         self.tree = c.get("tree")  # directory whose total bytes is out_bytes
         self.note = c.get("note", "")

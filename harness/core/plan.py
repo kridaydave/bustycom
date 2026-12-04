@@ -458,17 +458,22 @@ def costs_10x(root: str) -> dict:
                 case["kind"] = "probe"
                 case["capture"] = 4_000_000
                 case["expect_stderr"] = '"pass":"total"'
+                # Every `time_passes` probe keeps its whole table as a file per
+                # rep (`cases.py` defaults `stderr_keep` on for the variant), so
+                # the 100k table is whole too and no run's answer depends on where
+                # the capture happened to cut. It is set again here because this
+                # is the tier that burned it: 4 MB is a head capture, and the
+                # `codegen_crate` row is emitted when its pass ends, past the cut.
+                case["stderr_keep"] = True
+                case["note"] += "; the whole pass table is kept as a file per rep"
                 if name == "500k":
-                    # The 500k GAP is 78.7% and mid-pass: the peak has to be read
-                    # against the pass it happened in, not only against the highest
-                    # boundary. The series is what places it; the table is what
-                    # names it. One build carries both, and the table is kept whole
-                    # as its own file: at 500k it is ~45k rows and the 4 MB capture
-                    # cut the `codegen_crate` row the measurement exists to find.
+                    # The 500k peak is mid-pass and above every row, so the peak
+                    # has to be read against the pass it happened in. The series
+                    # places it; the same rep's table is what names it, which is
+                    # why both are kept per rep and only ever paired within one.
                     case["rss_keep"] = 1_000_000
-                    case["stderr_keep"] = True
-                    case["note"] += ("; the 10 ms whole-tree RSS series is kept, and "
-                                     "the whole pass table is kept as its own file")
+                    case["note"] += ("; the 10 ms whole-tree RSS series is kept per "
+                                     "rep, and the peak is paired with its own table")
             cases.append(case)
     # The default shape is 16 codegen units and four workers, so whether feeding
     # a backend one item at a time pays is decided by one pool's per-worker cost

@@ -144,10 +144,13 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             os.makedirs(os.path.dirname(series_path), exist_ok=True)
         stderr_path = None
         if case.stderr_keep:
-            # The whole pass table as its own artifact: a capture can cut the one
-            # row that names the peak, and the file is what the probe parses.
+            # The whole pass table as its own artifact, one per rep: a capture can
+            # cut the one row that names the peak, and this file is what the probe
+            # parses. A shared name let the last rep overwrite the table a reader
+            # came for, which is how a peak from one rep got paired with a
+            # boundary from another.
             stderr_path = run.p(os.path.join(
-                "artifacts", case.id.replace("/", "_"), "stderr_full.txt"))
+                "artifacts", case.id.replace("/", "_"), f"stderr_full_rep{rep + 1}.txt"))
             os.makedirs(os.path.dirname(stderr_path), exist_ok=True)
         res = ex.run(_command(case, plan.root), cwd=_cwd(case, plan.root),
                      env=_env(case, env_extra, policy_env),
@@ -165,7 +168,7 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         expect = (probes.check_expect(case.expect_stderr, _stderr(res),
                                       total=res.get("stderr_bytes"))
                   if case.expect_stderr else None)
-        probe_fail = (_probe(case, res, run, numbers, plan.root, profile_seen)
+        probe_fail = (_probe(case, res, run, numbers, plan.root, profile_seen, rep)
                       if case.kind == "probe" else None)
         reasons = [r for r in (expect.get("reason") if expect and not expect["ok"] else None,
                                probe_fail) if r]
@@ -328,29 +331,53 @@ def _artifacts(case, rep, res, run):
                  res.get("stderr_head", ""))
 
 
-def _probe(case, res, run, numbers, root: str, seen=None) -> str:
+def _probe(case, res, run, numbers, root: str, seen=None, rep=None) -> str:
     """Record a probe's numbers. Returns a failure reason, or "" when it wrote them."""
     out, err = res.get("stdout_head", ""), _stderr(res)
     # The full stderr when the case kept one: the capture's head and tail can cut
     # the pass row the probe exists to find, and the file has all of it.
-    full = err
-    if res.get("stderr_full_path"):
+    full, kept = err, res.get("stderr_full_path")
+    if kept:
         try:
-            with open(res["stderr_full_path"]) as f:
+            with open(kept) as f:
                 full = f.read()
         except OSError:
-            pass
+            kept = None
     run.artifact(os.path.join(case.id.replace("/", "_"), "stdout.txt"), out)
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
     if case.variant == "self_profile":
         return _self_profile(case, run, numbers, seen, root)
     if case.variant.startswith("time_passes"):
+        if case.stderr_keep and not kept:
+            # Reading the capture instead would publish a cut table as if it were
+            # the whole one, which is the defect the flag exists to stop.
+            return (f"time_passes: the whole table was asked for but not written "
+                    f"({res.get('stderr_full_error') or 'no file'}), so the table is cut")
         passes = probes.parse_time_passes(full)
+        highest = max((p for p in passes if p.get("rss_end_kb")),
+                      key=lambda p: p["rss_end_kb"], default=None)
         entry = {"passes": passes, "count": len(passes)}
-        # A plan may carry one time_passes probe per case (`codegen` carries ten),
-        # so each case keeps its own table under its id. The flat key stays for
-        # the single-probe plans the report reads.
-        numbers["probes"].setdefault("time_passes_by_case", {})[case.id] = entry
+        table = numbers["probes"].setdefault("time_passes_by_case", {}).setdefault(case.id, {})
+        if rep is not None:
+            # Each rep keeps its own boundary and its own table file, so a peak
+            # is paired with the boundary of the rep that measured it. The rows
+            # stay in the file: `by_rep` carries what pairs a peak to a pass.
+            table.setdefault("by_rep", {})[str(rep + 1)] = {
+                "rep": rep + 1,
+                "count": len(passes),
+                "stderr_full": None if not kept else os.path.relpath(kept, run.path),
+                "highest": None if not highest else {
+                    "pass": highest.get("pass"), "rss_end_kb": highest["rss_end_kb"]},
+                "codegen_rows": [{"seconds": p.get("seconds"),
+                                  "rss_start_kb": p.get("rss_start_kb"),
+                                  "rss_end_kb": p.get("rss_end_kb")}
+                                 for p in passes if p.get("pass") == "codegen_crate"],
+            }
+        # The last rep's rows also sit at the top, for the readers that want one
+        # table (the human report, the codegen boundaries). `by_rep` is the pair.
+        table["passes"], table["count"] = passes, len(passes)
+        if rep is not None:
+            table["rep"] = rep + 1
         numbers["probes"]["time_passes"] = entry
         # The highest row is the highest number any pass boundary reaches, and the
         # GAP is measured against it from this same build — not from a separate
