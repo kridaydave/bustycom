@@ -178,7 +178,7 @@ unit test, not estimates:
 | `Signature` | 16 |
 | `HirData` (span inline: kind 1, lo 4, file 2, width 2, def 4 = 13, 16 aligned) | 16 |
 | `Span` (lo 4, file 2, width 2) | 8 |
-| `BodyData` (MIR body header) | 28 |
+| `BodyData` (MIR body header, span inline) | 36 |
 | `Stmt` | 12 |
 | `LocalDecl` | 12 |
 | `SourceScope` | 8 |
@@ -189,7 +189,7 @@ The synthetic at-scale test (`scale_arenas_at_one_million_lines`, ignored by def
 
 | row | measured |
 |---|---|
-| body arenas (bodies + statements + locals + scopes) | **47.0 MB over 200k bodies = 246 B/body** |
+| body arenas (bodies + statements + locals + scopes) | **49.0 MB over 200k bodies = 257 B/body** |
 | HIR arena | **16.0 MB over 1M nodes = 16.8 B/node** (16 B of row, the rest is this raw test's capacity slack: it pushes into a growing vector, while the ingest reserves its count and reads 16.0 B/node) |
 | type arena + its interner table (secondary) | 52.0 MB over 1M types = **54.5 B/type** (24 B slot) |
 
@@ -255,6 +255,39 @@ crates out of the local cargo registry cache, and writes `summary.md` with the s
 month-3 verdict (bodies + HIR + type arena + a lazy decoded-metadata index at 1M lines
 against the ~150 MB budget). That run needs 100k+ lines, so it happens in CI, in the
 `memory` job.
+
+## Round trip (what the store keeps)
+
+`flat_roundtrip <root>...` ingests a tree, renders every row of the store with its
+ids resolved (`render::store_canonical`), encodes the store to bytes
+(`codec::encode`), decodes it, renders again, and diffs all three against the
+ingest's own audit log — every row it meant to write, with the span width it read
+before the packed `u16` clamps it.
+
+```bash
+cargo run --release --bin flat_roundtrip -- ../../bench/mid --text
+cargo run --release --bin flat_roundtrip -- ../../bench/mid --render /tmp/render
+```
+
+The numbers it prints are the proof, not a summary of it: `store_diff_lines` and
+`source_diff_lines` are line counts between two 100,000-line texts and both are
+zero on every crate in the pipeline. The bounded encodings are exercised by real
+inputs rather than asserted: `span_width_clamped` counts nodes whose width the
+`u16` could not hold (a 70,000-byte literal reports 1, with the tail's byte count),
+a tree of 65,536 files is refused by name, 65,535 ingest, and `utf8_boundary_failures`
+counts clamped spans whose cut lands inside a character.
+
+Two fields are read and not stored, and the diff is where that shows: a
+definition's module path (the `def` row keeps a hash and a leaf name, not the
+module string) and the counter's per-body expression column (no arena holds it;
+a body's expressions are HIR nodes owned by its definition). An item's extent is
+not a loss: the `Item` HIR row carries the item's own span and the check reports
+`item_span_mismatches` when the two disagree. A third limit is the model, not the
+store: the ingest writes placeholder statement kinds and local types, so the
+round trip proves those rows survive unchanged and says nothing about whether
+they hold the MIR rustc would build — that is the `unseen` list `flat_ingest`
+prints. `scripts/roundtrip.py` runs the same check over every crate the memory
+pipeline measures and gates on it.
 
 ## Running
 

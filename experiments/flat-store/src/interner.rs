@@ -41,6 +41,15 @@ impl<K: Eq + Hash, I: ArenaId> Interner<K, I> {
         self.map.insert(key, id);
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = (&K, &I)> {
+        self.map.iter()
+    }
+
+    /// Drop every entry, for a decode that re-inserts the rows it just read.
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
     /// Drop entries whose id is at or above the mark and return the table's
     /// capacity to the allocator.
     pub fn truncate(&mut self, len: usize) {
@@ -112,6 +121,13 @@ impl SliceInterner {
         self.chain.push(next);
         self.hashes.push(hash);
         self.map.insert(hash, id);
+    }
+
+    /// Drop every bucket and chain row, for a decode that re-inserts the rows.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.chain.clear();
+        self.hashes.clear();
     }
 
     /// Cut the index back to `len` slices and drop the tail's hash buckets.
@@ -220,6 +236,19 @@ impl StringInterner {
         id
     }
 
+    /// The id this exact text already has, without interning it.
+    pub fn lookup(&self, value: &str) -> Option<StringId> {
+        let hash = Self::hash(value);
+        let mut current = self.map.get(&hash).copied();
+        while let Some(id) = current {
+            if self.get(id) == value {
+                return Some(id);
+            }
+            current = self.next(id);
+        }
+        None
+    }
+
     pub fn get(&self, id: StringId) -> &str {
         let (start, len) = self.offsets[id.index()];
         let start = start as usize;
@@ -229,6 +258,13 @@ impl StringInterner {
 
     pub fn len(&self) -> usize {
         self.offsets.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (StringId, &str)> {
+        (0..self.offsets.len()).map(|index| {
+            let id = StringId::from_index(index);
+            (id, self.get(id))
+        })
     }
 
     pub fn is_empty(&self) -> bool {

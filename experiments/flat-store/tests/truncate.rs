@@ -37,6 +37,7 @@ fn truncate_drops_everything_a_phase_added() {
     let _scope = store.push_scope(0, false);
     let _body = store.push_body(BodyData {
         owner: vec_def,
+        span: Span::new(flat_store::FileId::from_raw(0), 0, 0),
         stmt_start: stmt.raw(),
         stmt_len: 1,
         local_start: 0,

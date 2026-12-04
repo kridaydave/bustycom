@@ -50,6 +50,68 @@ pub const UNSEEN: [&str; 6] = [
     "codegen: no MIR lowering, no CGU split",
 ];
 
+/// What the ingest pushed, row by row, with the widths it read before the
+/// packed span's `u16` clamps them.
+///
+/// This is the round-trip test's source side. A row the ingest meant to write
+/// that the store does not hold is a loss; a width here that is not the width in
+/// the store is a clamp. Nothing else in the crate keeps that distinction, so
+/// the audit travels with the measurement and costs nothing when it is not asked
+/// for.
+#[derive(Clone, Debug, Default)]
+pub struct Audit {
+    /// `(relative path, byte length)` for every file the walk read, in file-id
+    /// order.
+    pub files: Vec<(String, u32)>,
+    pub defs: Vec<AuditDef>,
+    pub bodies: Vec<AuditBody>,
+    pub nodes: Vec<AuditNode>,
+    /// Item HIR nodes whose extent is not the extent the counter read for that
+    /// item: the store would then locate a definition at its terminator token
+    /// and nowhere else.
+    pub item_span_mismatches: usize,
+    pub item_span_mismatch_examples: Vec<String>,
+    /// The last `Item` node's extent, held between the node and the item events.
+    pub last_item_node: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditDef {
+    /// Dense item index inside the file.
+    pub item: usize,
+    pub module: String,
+    pub name: String,
+    pub path_hash: u128,
+    pub kind: DefKind,
+    /// The row `intern_def` returned: two items with one id were folded into
+    /// one definition, which is a loss the diff shows.
+    pub def: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AuditBody {
+    pub item: usize,
+    /// The definition `def_for(item)` resolved to.
+    pub owner: u32,
+    pub lo: u32,
+    /// The width the counter read, before the packed row clamps it.
+    pub width: u32,
+    pub stmts: u32,
+    pub locals: u32,
+    pub scopes: u32,
+    /// The counter's own expression column for the body, which no arena holds.
+    pub exprs: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AuditNode {
+    pub kind: HirKind,
+    pub file: u16,
+    pub lo: u32,
+    pub width: u32,
+    pub def: u32,
+}
+
 /// One measured tree.
 pub struct Report {
     pub root: String,
@@ -535,6 +597,7 @@ fn field_f64(out: &mut String, name: &str, value: f64) {
 /// A sink that fills a store from the counter's stream.
 struct Ingest<'s> {
     store: &'s mut Store,
+    audit: Option<&'s mut Audit>,
     file: FileId,
     file_bytes: u32,
     /// DefIds in item-id order for the current file.
@@ -559,19 +622,52 @@ impl<'s> Ingest<'s> {
 
 impl<'s> Sink for Ingest<'s> {
     fn item(&mut self, item: &Item) {
+        if let Some(audit) = self.audit.as_deref_mut() {
+            // The counter emits an `Item` HIR node immediately before the item
+            // itself; the two must describe the same extent or the store's only
+            // record of where a definition sits is the terminator token.
+            match audit.last_item_node {
+                Some((lo, width)) if (lo, width) != (item.lo, item.width) => {
+                    audit.item_span_mismatches += 1;
+                    if audit.item_span_mismatch_examples.len() < 3 {
+                        audit.item_span_mismatch_examples.push(format!(
+                            "{}: node=({}, {}) item=({}, {})",
+                            item.name, lo, width, item.lo, item.width
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         let name = self.store.intern_string(&item.name);
+        // The file is part of a definition's identity: two files that both
+        // resolve to module "" (a crate's lib.rs and main.rs do) would otherwise
+        // give their first `use` of the same name one path hash between them,
+        // and `intern_def` would fold two definitions into one row.
         let mut hash = Fnv::new();
+        hash.u32(self.file.raw());
         hash.bytes(item.module.as_bytes());
         hash.byte(b'/');
         hash.bytes(item.name.as_bytes());
         hash.u32(item.id as u32);
+        let path_hash = DefPathHash(u128::from(hash.finish()));
         let def = self.store.intern_def(DefData {
-            path_hash: DefPathHash(u128::from(hash.finish())),
+            path_hash,
             name,
             module: 0,
             kind: def_kind(item.kind),
             vis: Visibility::Public,
         });
+        if let Some(audit) = self.audit.as_deref_mut() {
+            audit.defs.push(AuditDef {
+                item: item.id,
+                module: item.module.clone(),
+                name: item.name.clone(),
+                path_hash: path_hash.0,
+                kind: def_kind(item.kind),
+                def: def.raw(),
+            });
+        }
         self.defs.push(def);
         self.current = def;
 
@@ -625,6 +721,18 @@ impl<'s> Sink for Ingest<'s> {
     fn body(&mut self, body: &Body) {
         let span = self.span(body.lo, body.width);
         let owner = self.def_for(body.item);
+        if let Some(audit) = self.audit.as_deref_mut() {
+            audit.bodies.push(AuditBody {
+                item: body.item,
+                owner: owner.raw(),
+                lo: body.lo,
+                width: body.width,
+                stmts: body.stmts,
+                locals: body.locals,
+                scopes: body.scopes,
+                exprs: body.exprs,
+            });
+        }
         let stmt_start = self.store.counts().stmts as u32;
         for _ in 0..body.stmts {
             self.store.push_stmt(StmtKind::Nop, span);
@@ -640,6 +748,7 @@ impl<'s> Sink for Ingest<'s> {
         }
         self.store.push_body(BodyData {
             owner,
+            span,
             stmt_start,
             stmt_len: body.stmts,
             local_start,
@@ -652,6 +761,18 @@ impl<'s> Sink for Ingest<'s> {
     fn node(&mut self, kind: NodeKind, lo: u32, width: u32) {
         let span = self.span(lo, width);
         let owner = self.current;
+        if let Some(audit) = self.audit.as_deref_mut() {
+            if kind == NodeKind::Item {
+                audit.last_item_node = Some((lo, width));
+            }
+            audit.nodes.push(AuditNode {
+                kind: hir_kind(kind),
+                file: span.file,
+                lo,
+                width,
+                def: owner.raw(),
+            });
+        }
         self.store.push_hir(hir_kind(kind), span, owner);
     }
 }
@@ -700,6 +821,11 @@ fn hir_kind(kind: NodeKind) -> HirKind {
 /// Ingest every `.rs` file under `root` and report, keeping the store so a test
 /// can inspect what was pushed.
 pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
+    measure_audited(root).map(|(store, report, _)| (store, report))
+}
+
+/// The same ingest, also recording every row it pushed.
+pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
     let start = Instant::now();
     let mut files = Vec::new();
     collect_rs(root, &mut files)?;
@@ -743,6 +869,7 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         scopes: sizing.blocks as usize,
         files: files.len(),
     });
+    let mut audit = Audit::default();
     let mut counts = Counts::default();
     let mut source_bytes = 0u64;
     let unknown = store.prim_ty(PrimTy::U8);
@@ -778,10 +905,12 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         literal_lets += attribution.literal_lets;
         fn_ptrs += attribution.fn_ptrs;
         let file = store.add_file(&rel, u32::try_from(bytes).unwrap_or(u32::MAX));
+        audit.files.push((rel.clone(), bytes as u32));
         let module = module_for(&rel);
 
         let mut sink = Ingest {
             store: &mut store,
+            audit: Some(&mut audit),
             file,
             file_bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
             defs: Vec::new(),
@@ -853,7 +982,7 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         peak_rss_kb: peak_rss_kb(),
         wall_ms: start.elapsed().as_millis() as u64,
     };
-    Ok((store, report))
+    Ok((store, report, audit))
 }
 
 /// Ingest every `.rs` file under `root` and report.
