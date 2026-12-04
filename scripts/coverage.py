@@ -268,13 +268,14 @@ def check(args) -> int:
                                     crate_dir=meta.get("crate_dir") or "", crate=name)
     weights = unit_weights(target, name)
     artifacts = coverage.crate_artifacts(events, name, meta.get("version_used") or "")
-    rmeta = coverage.rmeta_bytes(artifacts) if outcome["status"] == "compiled" else None
+    rmeta, rmeta_source = (coverage.metadata_bytes(artifacts)
+                           if outcome["status"] == "compiled" else (None, None))
     util.write_json(out_path, {
         **outcome, "cargo_exit": code,
         "cargo_elapsed_s": (events.get("finished") or {}).get("elapsed_s"),
         "unit_s": weights.get("unit_s"), "unit_targets": weights.get("targets"),
         "weight_source": "cargo-timings" if weights.get("unit_s") is not None else None,
-        "rmeta_source": "cargo-artifacts" if rmeta is not None else None,
+        "rmeta_source": rmeta_source,
         "wall_s": wall, "rmeta_bytes": rmeta, "checked": util.iso(),
         "toolchain": args.toolchain, "version_used": meta.get("version_used"),
         "clean_exit": clean_exit,

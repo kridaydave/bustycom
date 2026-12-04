@@ -244,6 +244,23 @@ class ArtifactTest(unittest.TestCase):
         self.assertIsNone(coverage.rmeta_bytes([{"files": ["/x/libfoo.rlib"]}]))
         self.assertIsNone(coverage.rmeta_bytes([]))
 
+    def test_a_proc_macro_unit_names_the_gap_instead_of_reading_zero(self):
+        # thiserror-impl 2.0.21 and serde_derive 1.0.229 were the two top-100 rows
+        # whose byte claim went missing: a proc-macro lib is a shared object, so it
+        # has no .rmeta, and "no files" must not be read as "wrote nothing".
+        self.assertEqual(coverage.metadata_bytes([{"files": ["/x/libthiserror_impl.so"]}]),
+                         (None, "no-rmeta-target"))
+        self.assertEqual(coverage.metadata_bytes([]), (None, None))
+
+    def test_metadata_bytes_says_which_fact_it_came_from(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "libthiserror-abc.rmeta")
+            with open(path, "wb") as f:
+                f.write(b"x" * 11)
+            self.assertEqual(coverage.metadata_bytes([{"files": [path, "x.d"]}]),
+                             (11, "cargo-artifacts"))
+
 
 class SummarizeTest(unittest.TestCase):
     def rows(self):

@@ -260,6 +260,32 @@ def rmeta_bytes(artifacts: list[dict]) -> int | None:
     return total if seen else None
 
 
+def metadata_bytes(artifacts: list[dict]) -> tuple[int | None, str | None]:
+    """The bytes cargo said it wrote, and which row fact they came from.
+
+    `rmeta_bytes` alone cannot tell a proc-macro unit from a crate that was never
+    measured: a proc-macro lib is a shared object, so it has no `.rmeta` and its
+    bytes read as nothing. Two of the top-100 rows are proc macros, and a summary
+    that dropped them would understate the byte half by exactly the crates every
+    other crate builds on. `no-rmeta-target` names that gap; a row with no
+    artifact record at all is `None`, which is not a reading.
+    """
+    total, saw_rmeta, saw_artifact = 0, False, False
+    for artifact in artifacts:
+        saw_artifact = True
+        for path in artifact.get("files") or []:
+            if not path.endswith(".rmeta"):
+                continue
+            try:
+                total += os.path.getsize(path)
+            except OSError:
+                continue
+            saw_rmeta = True
+    if saw_rmeta:
+        return total, "cargo-artifacts"
+    return None, ("no-rmeta-target" if saw_artifact else None)
+
+
 def cargo_lines(stderr: str) -> list[str]:
     """The lines cargo itself wrote: its `error:` and `Caused by:` records.
 
