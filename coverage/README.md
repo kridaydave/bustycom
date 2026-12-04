@@ -53,17 +53,20 @@ silent change of unit.
 
 ## Cost
 
-One case per crate, sequential, one shared target dir, at a **measured 1.32 s of
-crate wall per case**: the top-100 tier compiled 100 crates in 132.0 s of crate
-wall, 25.9 s of it inside `cargo check` by cargo's own `--timings` clocks, in a
-140 s job (run 47321017882, `coverage.json`, head `8fc5078`). A 2-core
-ubuntu-24.04 runner bills that at 3 minutes, **~$0.024 per push**.
+One case per crate, sequential, one shared target dir, at a **measured 1.32 to
+1.54 s of crate wall per case**: the top-100 tier compiled 100 crates in 132.0 s
+of crate wall (run 47321017882) and 154.1 s (run 47322927010), with 25.9 s and
+27.5 s of it inside `cargo check` by cargo's own `--timings` clocks, in jobs of
+140 s and 146 s. Both runs bill a 2-core ubuntu-24.04 runner at 3 minutes:
+**~$0.024 per push**, the same number twice, because the job rounds to minutes
+before the per-case variation can move it.
 
-The 1k tier is a projection at the same per-case rate: 1000 x 1.32 s = 22 min of
-crate wall, ~23 billed minutes, ~$0.18 weekly. It excludes the first-run
-dependency build for a 1k graph, which this run did not measure. The 10k tier at
-that rate is 220 min of crate wall and is not a hosted-runner job. Forty pushes a
-month plus four 1k sweeps is ~$1.70/month, all of it projection.
+Projections use the slower of the two, 1.54 s. The 1k tier is 1000 x 1.54 s =
+26 min of crate wall, ~26 billed minutes, ~$0.21 weekly: a projection, and it
+excludes the first-run dependency build for a 1k graph, which no run has
+measured. The 10k tier at that rate is 257 min of crate wall and is not a
+hosted-runner job. Forty pushes a month plus four 1k sweeps is ~$1.80/month, all
+of it projection.
 
 The cost block in `coverage.json` carries its own `basis` line so a reader sees
 which clocks were summed and that job setup is outside them; the wall budget is
