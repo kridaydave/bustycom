@@ -249,18 +249,78 @@ def numbers(root: str) -> dict:
                 {"group": "numbers", "variant": "type_sizes", "run": ["rustc",
                  "--edition", "2024", "--crate-type", "lib", mid, "-o",
                  "/tmp/busty-out/ts.rlib", "-Z", "print-type-sizes"]},
-                # -Zmeta-stats has printed nothing on 1.96; the assertion makes
-                # that a visible failure instead of a recorded zero.
+                # -Zmeta-stats prints one `meta-stats <section> <bytes>` line per
+                # section on stable 1.96 under RUSTC_BOOTSTRAP=1; the assertion is
+                # the real first line, so a silent table is a visible failure.
                 {"group": "numbers", "variant": "meta_stats", "run": ["rustc",
                  "--edition", "2024", "--crate-name", "rustc_mid", "--crate-type", "lib",
                  mid, "--emit=metadata", "-o", "/tmp/busty-out/ms.rmeta",
-                 "-Z", "meta-stats"], "expect_stderr": "metadata-stats"},
+                 "-Z", "meta-stats"], "expect_stderr": "meta-stats Section",
+                 "out_dir": "/tmp/busty-out", "binaries": ["/tmp/busty-out/ms.rmeta"]},
                 {"group": "numbers", "variant": "self_profile", "run": ["rustc",
                  "--edition", "2024", "--crate-name", "rustc_mid", "--crate-type", "lib",
                  mid, "-o", "/tmp/busty-out/sp.rlib",
                  "-Z", "self-profile=/tmp/busty-out/self-profile",
                  "-Z", "self-profile-events=all"], "timeout_s": 600},
             ]}
+
+
+def _fixture_tiers(root: str) -> list:
+    """The generated tiers this checkout actually holds. A tier named in
+    fixtures/tiers.json but never generated is not a case: a probe with no crate
+    to compile is not a zero, and the plan does not pretend it ran one."""
+    data = util.read_json(os.path.join(root, "fixtures", "tiers.json"), None) or {}
+    tiers = []
+    for tier in data.get("tiers") or []:
+        name = str(tier.get("name") or "")
+        lib = os.path.join(root, "bench", "fixture", name, "src", "lib.rs")
+        if name and os.path.isfile(lib):
+            tiers.append((name, lib))
+    return tiers
+
+
+def meta(root: str) -> dict:
+    """The metadata image, priced: `.rmeta` bytes and the per-section table.
+
+    Nothing here is a wall claim. The numbers this plan records are the byte
+    counts a change to the metadata index is checked against: the file size, the
+    `mir` share that bodies-out can move, and the index share that a lazy
+    per-item decode leaves resident. `-Zprint-codegen-stats-json` does not exist
+    on stable 1.96, so no codegen-side split is recorded here; that limitation is
+    in the plan notes, not hidden behind a passing case.
+    """
+    hello = _bench("hello", root) + "/main.rs"
+    mid = _bench("mid", root) + "/src/lib.rs"
+    out = "/tmp/busty-out/meta"
+    crates = [
+        # A bin crate's metadata is empty, so hello is compiled as a lib here.
+        ("hello", hello, "busty_hello_lib"),
+        ("mid", mid, "rustc_mid"),
+    ] + [(tier, lib, "fixture_" + tier.replace("-", "_")) for tier, lib in _fixture_tiers(root)]
+    cases = []
+    for group, src, name in crates:
+        d = f"{out}/{group}"
+        cases.append({
+            "group": group, "variant": "meta_stats",
+            # metadata,link is what cargo asks for: a metadata-only build writes a
+            # smaller image (175,631 B on mid against 365,458 B linked), and the
+            # linked one is what a dependent actually reads. debuginfo=0/2 changes
+            # neither, so it is not a variable here.
+            "run": ["rustc", "--edition", "2024", "--crate-type", "lib",
+                    "--crate-name", name, src, "--emit=metadata,link",
+                    "--out-dir", d, "-Z", "meta-stats"],
+            "out_dir": d, "binaries": [f"{d}/lib{name}.rmeta"],
+            "expect_stderr": "meta-stats Section",
+        })
+    return {"name": "meta", "slug": "meta", "order": "sequential",
+            "toolchain": "stable",
+            "notes": ("Metadata bytes, not wall: .rmeta size and the -Zmeta-stats section "
+                      "table per crate and per generated tier, from a metadata,link build "
+                      "so the image is the one a dependent reads. Gates on bytes present "
+                      "and non-zero; never on ms. -Zprint-codegen-stats-json is absent on "
+                      "stable 1.96, so no codegen-side split is recorded."),
+            "defaults": {"kind": "probe", "reps": 1, "warmup": 0, "timeout_s": 300},
+            "cases": cases}
 
 
 def costs(root: str) -> dict:
@@ -362,6 +422,6 @@ def quick(root: str) -> dict:
             ]}
 
 
-BUILTINS = {"generated": generated, "bench": bench, "compile": compile,
+BUILTINS = {"generated": generated, "bench": bench, "compile": compile, "meta": meta,
             "runtime": runtime, "cargo": cargo, "tools": tools, "numbers": numbers,
             "costs": costs, "full": full, "quick": quick}

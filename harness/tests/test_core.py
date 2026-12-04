@@ -283,6 +283,64 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(meta["counts"]["failed"], 0)
         self.assertEqual(result.summary["probe"]["loud"]["n_ok"], 1)
 
+    def test_meta_stats_parses_the_section_table(self):
+        table = probes.parse_meta_stats("\n".join([
+            "meta-stats ================================================================",
+            "meta-stats METADATA STATS: serde_json",
+            "meta-stats Section                      Size",
+            "meta-stats ----------------------------------------------------------------",
+            "meta-stats tables                    427_059 (30.0%)",
+            "meta-stats mir                       426_961 (30.0%)",
+            "meta-stats def-ids                   336_547 (23.7%)",
+            "meta-stats ----------------------------------------------------------------",
+            "meta-stats Total                   1_422_713 (of which 41.6% are zero bytes)",
+            "meta-stats ================================================================",
+        ]))
+        self.assertEqual(table["sections"]["tables"], 427059)
+        self.assertEqual(table["total_bytes"], 1422713)
+        self.assertEqual(table["mir_bytes"], 426961)
+        self.assertEqual(table["index_bytes"], 1422713 - 426961)
+        self.assertEqual(table["section_count"], 3)
+        self.assertEqual(table["mir_share_pct"], 30.0)
+
+    def test_meta_stats_with_no_table_is_empty_not_zero(self):
+        table = probes.parse_meta_stats("warning: something else entirely\n")
+        self.assertEqual(table["sections"], {})
+        self.assertEqual(table["section_count"], 0)
+        self.assertIsNone(table["mir_share_pct"])
+
+    def test_meta_stats_case_fails_when_the_table_is_missing(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, rows = run_plan({"name": "p", "cases": [{
+            "group": "hello", "variant": "meta_stats", "kind": "probe", "reps": 1,
+            "run": ["/bin/true"]}]}, tmp)
+        self.assertEqual(meta["counts"]["failed"], 1)
+        self.assertEqual(rows[0]["status"], "probe_failed")
+        self.assertIn("no section table", rows[0]["fail"])
+
+    def test_meta_stats_case_records_sections_and_rmeta_bytes(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        table = os.path.join(tmp, "pages.txt")
+        rmeta = os.path.join(tmp, "out.rmeta")
+        script = (f"printf 'meta-stats Section  Size\\n"
+                  f"meta-stats tables                    100 (50.0%%)\\n"
+                  f"meta-stats mir                        100 (50.0%%)\\n"
+                  f"meta-stats Total                      200\\n' >&2; "
+                  f"head -c 200 /dev/zero > {rmeta}")
+        result, meta, rows = run_plan({"name": "p", "cases": [{
+            "group": "hello", "variant": "meta_stats", "kind": "probe", "reps": 1,
+            "run": ["/bin/sh", "-c", script],
+            "binaries": [rmeta]}]}, tmp)
+        self.assertEqual(meta["counts"]["failed"], 0, rows[0])
+        recorded = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        got = recorded["probes"]["meta_stats"]["hello/meta_stats"]
+        self.assertEqual(got["total_bytes"], 200)
+        self.assertEqual(got["mir_bytes"], 100)
+        self.assertEqual(got["index_bytes"], 100)
+        self.assertEqual(got["rmeta_bytes"], 200)
+
     def test_self_profile_without_summarize_fails_the_case(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)

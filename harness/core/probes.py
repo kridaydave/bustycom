@@ -134,6 +134,43 @@ def parse_type_sizes(text: str) -> dict:
             "largest": [l.strip() for l in fields if "type:" in l][:0]}
 
 
+_META_SECTION = re.compile(r"^(\S.*?)\s{2,}([\d_]+)(?:\s+\(\s*([\d.]+)%)?")
+
+
+def parse_meta_stats(text: str) -> dict:
+    """The per-section byte table `-Zmeta-stats` prints on stderr.
+
+    Sections are what the encoder wrote, not what a dependent reads: `mir` is
+    bodies, everything else is the index a dependent walks to find an item.
+    A table with no sections, or a total of zero, is a failed probe, never a
+    zero sample.
+    """
+    sections, total = {}, None
+    for line in (text or "").splitlines():
+        if not line.startswith("meta-stats "):
+            continue
+        body = line[len("meta-stats "):]
+        m = _META_SECTION.match(body)
+        if not m:
+            continue
+        name, size = m.group(1).strip(), int(m.group(2).replace("_", ""))
+        if name == "Total":
+            total = size
+        elif name != "Section":
+            sections[name] = size
+    if total is None:
+        total = sum(sections.values())
+    mir = sections.get("mir", 0)
+    return {
+        "sections": sections,
+        "section_count": len(sections),
+        "total_bytes": total,
+        "mir_bytes": mir,
+        "index_bytes": total - mir,
+        "mir_share_pct": round(100.0 * mir / total, 1) if total else None,
+    }
+
+
 def parse_codegen_stats(text: str) -> dict:
     stats = {}
     for line in text.splitlines():
