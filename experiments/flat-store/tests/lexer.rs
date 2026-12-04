@@ -172,3 +172,23 @@ fn maximal_munch_is_one_token() {
         vec!["a", "->", "b", "=>", "c", "<<=", "d"]
     );
 }
+
+#[test]
+fn a_number_stops_before_an_operator_or_a_field() {
+    assert_eq!(texts("1.0+x"), vec!["1.0", "+", "x"]);
+    assert_eq!(
+        texts("1u64.count_ones()"),
+        vec!["1u64", ".", "count_ones", "(", ")"]
+    );
+    assert_eq!(texts("1e-3 1.5e-3 1E5"), vec!["1e-3", "1.5e-3", "1E5"]);
+}
+
+#[test]
+fn ascii_char_literals_never_leak_their_contents() {
+    assert_eq!(
+        texts(r"'}' '{' '1' ' ' '_' '/'"),
+        vec![r"'}'", r"'{'", r"'1'", r"' '", r"'_'", r"'/'"]
+    );
+    // A lifetime is still a lifetime when its name is one character.
+    assert_eq!(kinds("&'a T"), vec![Kind::Punct, Kind::Lifetime, Kind::Ident]);
+}

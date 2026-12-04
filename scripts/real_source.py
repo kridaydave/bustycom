@@ -207,17 +207,19 @@ def summary_markdown(payload):
         lines.append(f"**error** {payload['error']}")
         return "\n".join(lines) + "\n"
     lines.append("| point | kind | lines | bodies | bodies/MLOC | body B/line | HIR B/line "
-                 "| type B/line | resident B/line | rss KB |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+                 "| HIR folded B/line | type B/line | resident B/line | rss KB |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for point in payload["points"]:
         lines.append(
             "| {label} | {kind} | {lines:,} | {bodies:,} | {bodies_per_mloc:.0f} | "
             "{body_bytes_per_line:.2f} | {hir_bytes_per_line:.2f} | "
+            "{hir_bytes_per_line_folded:.2f} | "
             "{type_bytes_per_line:.2f} | {resident_bytes_per_line:.1f} | {rss} |".format(
                 label=point["label"], kind=point["kind"], lines=point["lines"],
                 bodies=point["bodies"], bodies_per_mloc=point["bodies_per_mloc"],
                 body_bytes_per_line=point["body_bytes_per_line"],
                 hir_bytes_per_line=point["hir_bytes_per_line"],
+                hir_bytes_per_line_folded=point.get("hir_bytes_per_line_folded", 0.0),
                 type_bytes_per_line=point["type_bytes_per_line"],
                 resident_bytes_per_line=point["resident_bytes_per_line"],
                 rss=point.get("peak_rss_kb") or "-",
@@ -225,14 +227,16 @@ def summary_markdown(payload):
         )
     slopes = payload.get("slope") or {}
     lines += ["", "| slope | bytes per line |", "|---|---:|"]
-    for key in ("body_arena_bytes", "hir_arena_bytes", "type_arena_bytes", "resident_bytes"):
+    for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_folded",
+                "type_arena_bytes", "resident_bytes"):
         value = slopes.get(key)
         lines.append(f"| {key} | {'-' if value is None else format(value, '.3f')} |")
     verdict = payload.get("verdict") or {}
     lines += ["", f"**{verdict.get('label', 'no verdict')}** — bodies + HIR + type arena + "
                   f"lazy metadata index project {verdict.get('total_mb', 0.0):.1f} MB at 1M lines "
-                  f"against a {verdict.get('budget_mb', BUDGET_MB):.0f} MB budget "
-                  f"({verdict.get('drives', '-')} drives "
+                  f"against a {verdict.get('budget_mb', BUDGET_MB):.0f} MB budget, with a path "
+                  f"row folded into its expression; {verdict.get('upper_mb', 0.0):.1f} MB if every "
+                  f"path keeps its own row ({verdict.get('drives', '-')} drives "
                   f"{verdict.get('drives_share', 0.0):.0%} of it)."]
     for line in verdict.get("reasons") or []:
         lines.append(f"- {line}")
@@ -315,6 +319,7 @@ def main(argv=None):
         if budgets_out():
             payload["error"] = f"the {args.budget_s:g} s budget ran out before {label}"
             payload["failed"] = failures
+            payload["points"] = measured
             util_write(payload, out, args)
             return 3
         log(f"ingest {kind} {label}")
@@ -331,12 +336,14 @@ def main(argv=None):
     if failures:
         payload["failed"] = failures
         payload["ok"] = False
+        payload["points"] = measured
         util_write(payload, out, args)
         return 2
 
     slopes = {
         key: slope(measured, key)
-        for key in ("body_arena_bytes", "hir_arena_bytes", "type_arena_bytes", "resident_bytes")
+        for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_folded",
+                    "type_arena_bytes", "resident_bytes")
     }
     if len(measured) < 2 or slopes["body_arena_bytes"] is None:
         payload["error"] = ("the slope needs at least two points with lines and bytes; "
@@ -352,6 +359,7 @@ def main(argv=None):
         "bodies": bodies,
         "body_arena_bytes": slopes["body_arena_bytes"],
         "hir_arena_bytes": slopes["hir_arena_bytes"],
+        "hir_arena_bytes_folded": slopes["hir_arena_bytes_folded"],
         "type_arena_bytes": slopes["type_arena_bytes"],
         "metadata_index_bytes": (
             max(metadata["index_mb"]) * 1024 * 1024 / 1_000_000.0
@@ -359,21 +367,31 @@ def main(argv=None):
         ),
     }
     lines_at = 1_000_000
-    projected = {}
-    for key in ("body_arena_bytes", "hir_arena_bytes", "type_arena_bytes"):
-        projected[key] = (slopes[key] or 0.0) * lines_at
-    projected["metadata_index_bytes"] = (per_line["metadata_index_bytes"] or 0.0) * lines_at
-    total_bytes = sum(projected.values())
-    total_mb = total_bytes / (1024 * 1024)
-    drives = max(projected, key=projected.get)
-    drives_share = projected[drives] / total_bytes if total_bytes else 0.0
+
+    def project(hir_key):
+        projected = {}
+        for key in ("body_arena_bytes", hir_key, "type_arena_bytes"):
+            projected[key] = (slopes[key] or 0.0) * lines_at
+        projected["metadata_index_bytes"] = (per_line["metadata_index_bytes"] or 0.0) * lines_at
+        total = sum(projected.values())
+        driver = max(projected, key=projected.get)
+        return projected, total, driver, (projected[driver] / total if total else 0.0)
+
+    projected, total_bytes, drives, drives_share = project("hir_arena_bytes_folded")
+    folded_mb = total_bytes / (1024 * 1024)
+    upper_projected, upper_bytes, upper_drives, upper_share = project("hir_arena_bytes")
+    upper_mb = upper_bytes / (1024 * 1024)
+    total_mb = folded_mb
     verdict = {
-        "label": ("UNDER budget" if total_mb < args.ceiling_mb else "OVER budget"),
+        "label": ("UNDER budget" if folded_mb < args.ceiling_mb else "OVER budget"),
         "budget_mb": args.ceiling_mb,
-        "total_mb": round(total_mb, 2),
+        "total_mb": round(folded_mb, 2),
+        "upper_mb": round(upper_mb, 2),
         "drives": drives,
         "drives_share": drives_share,
         "per_arena_mb": {key: round(value / (1024 * 1024), 2) for key, value in projected.items()},
+        "upper_per_arena_mb": {key: round(value / (1024 * 1024), 2)
+                               for key, value in upper_projected.items()},
         "at_line": lines_at,
         "bodies_per_mloc": bodies_per_mloc,
         "per_unit": {

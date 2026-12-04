@@ -168,6 +168,20 @@ pub struct Counts {
 }
 
 impl Counts {
+    /// Tokens this layer could not read: macro bodies, invocation arguments and
+    /// attributes. They are already inside [`Counts::tokens`].
+    pub fn unseen_tokens(&self) -> u64 {
+        self.macro_tokens + self.attr_tokens
+    }
+
+    /// The share of recorded tokens that are hidden, 0-100.
+    pub fn unseen_token_share(&self) -> f64 {
+        if self.tokens == 0 {
+            return 0.0;
+        }
+        self.unseen_tokens() as f64 / self.tokens as f64 * 100.0
+    }
+
     pub fn add(&mut self, other: Counts) {
         self.tokens += other.tokens;
         self.items += other.items;
@@ -284,6 +298,7 @@ struct Header {
     phase: Phase,
     angle: i32,
     paren: i32,
+    bracket: i32,
     paren_commas: u32,
     paren_seen: bool,
     saw_name: bool,
@@ -481,6 +496,7 @@ impl<'a, 's> Counter<'a, 's> {
             phase: Phase::Head,
             angle: 0,
             paren: 0,
+            bracket: 0,
             paren_commas: 0,
             paren_seen: false,
             saw_name: false,
@@ -549,10 +565,15 @@ impl<'a, 's> Counter<'a, 's> {
         let text = self.text(token).to_string();
         let mut replay = None;
         match token.kind {
-            Kind::Open('{') => {
+            Kind::Open('{') if header.angle == 0 && header.paren == 0 && header.bracket == 0 => {
                 self.header = Some(header);
                 self.finish_at_brace(token);
                 replay = Some(token);
+            }
+            Kind::Open('{') => {
+                // A brace inside a header group (a const generic, a field
+                // attribute) is not the item's body.
+                self.header = Some(header);
             }
             Kind::Open('(') => {
                 if header.kind == ItemKind::Fn && header.paren == 0 {
@@ -580,14 +601,23 @@ impl<'a, 's> Counter<'a, 's> {
                 self.header = Some(header);
             }
             Kind::Open('[') => {
+                header.bracket += 1;
+                self.type_ctx = true;
                 self.header = Some(header);
             }
             Kind::Close(']') => {
+                header.bracket = (header.bracket - 1).max(0);
+                self.type_ctx = false;
                 self.header = Some(header);
+            }
+            Kind::Punct if text == ";" && header.paren == 0 && header.bracket == 0
+                && header.angle == 0 =>
+            {
+                self.header = Some(header);
+                self.finish_at_semi(token);
             }
             Kind::Punct if text == ";" => {
                 self.header = Some(header);
-                self.finish_at_semi(token);
             }
             Kind::Punct if text == "=" && header.value_kind => {
                 self.bump(header.kind, false);
@@ -752,6 +782,17 @@ impl<'a, 's> Counter<'a, 's> {
     }
 
     fn open(&mut self, open: char, token: Token) {
+        if self.pending_macro {
+            self.pending_macro = false;
+            // A macro body or an invocation's arguments are balanced and skipped
+            // from here, whatever the delimiter: `println!()`, `vec![]`, `m!{}`.
+            self.skip = 1;
+            self.skip_kind = SkipKind::Macro;
+            self.last_ident = false;
+            self.last_angle = false;
+            return;
+        }
+
         if open != '{' {
             if open == '[' && self.path_seg {
                 self.expr(token);
@@ -767,13 +808,7 @@ impl<'a, 's> Counter<'a, 's> {
             return;
         }
 
-        let (kind, counted_expr) = if self.pending_macro {
-            self.pending_macro = false;
-            // A macro body is balanced and skipped from here.
-            self.skip = 1;
-            self.skip_kind = SkipKind::Macro;
-            return;
-        } else if let Some(item) = self.pending_item_body.take() {
+        let (kind, counted_expr) = if let Some(item) = self.pending_item_body.take() {
             (FrameKind::Item(item), false)
         } else if self.pending_fn {
             self.pending_fn = false;
@@ -984,6 +1019,7 @@ impl<'a, 's> Counter<'a, 's> {
             }
             "macro_rules" | "macro" => {
                 self.emit_simple(ItemKind::Macro, text, token);
+                self.pending_macro = true;
                 self.last_ident = true;
                 return;
             }
@@ -1051,6 +1087,7 @@ impl<'a, 's> Counter<'a, 's> {
                 }
                 self.expect_operand = true;
                 self.type_ctx = false;
+                self.path_seg = false;
                 self.item_start = true;
                 self.last_angle = false;
             }
@@ -1061,6 +1098,7 @@ impl<'a, 's> Counter<'a, 's> {
                 }
                 self.expect_operand = true;
                 self.type_ctx = false;
+                self.path_seg = false;
             }
             "::" | "." => {
                 self.path_seg = true;
@@ -1071,16 +1109,19 @@ impl<'a, 's> Counter<'a, 's> {
             ":" | "->" => {
                 self.type_ctx = true;
                 self.expect_operand = false;
+                self.path_seg = false;
                 self.last_angle = false;
             }
             "=" => {
                 self.expect_operand = true;
                 self.type_ctx = false;
+                self.path_seg = false;
                 self.last_angle = false;
             }
             "," => {
                 self.expect_operand = true;
                 self.type_ctx = false;
+                self.path_seg = false;
                 self.last_angle = false;
             }
             "!" => {

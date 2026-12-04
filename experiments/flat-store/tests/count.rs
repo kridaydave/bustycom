@@ -201,3 +201,56 @@ fn counts_are_deterministic_on_a_real_slice_of_rust() {
         first.items + first.stmts + first.exprs + first.pats + first.tys + first.paths
     );
 }
+
+#[test]
+fn an_array_type_in_a_parameter_does_not_end_the_header() {
+    let (counts, recorder) = run("fn f(x: [u8; 4]) { let y = 0; }");
+    assert_eq!(counts.items, 1);
+    assert_eq!(counts.fns, 1);
+    assert_eq!(counts.fn_decls, 0, "the `;` belongs to the array type");
+    assert_eq!(counts.bodies, 1);
+    assert_eq!(counts.locals, 1);
+    assert_eq!(counts.stmts, 1);
+    assert_eq!(recorder.bodies.len(), 1);
+    assert_eq!(recorder.items[0].4, 1, "one parameter");
+}
+
+#[test]
+fn a_parenthesized_macro_does_not_swallow_the_next_body() {
+    let (counts, recorder) = run("fn a() { println!(); } fn b() { let x = 0; }");
+    assert_eq!(counts.fns, 2);
+    assert_eq!(counts.bodies, 2);
+    assert_eq!(recorder.bodies.len(), 2);
+    assert_eq!(counts.locals, 1);
+    assert!(counts.macro_tokens > 0, "the arguments are hidden, not counted");
+}
+
+#[test]
+fn a_char_brace_does_not_close_a_body() {
+    let (counts, _) = run("fn f() { let c = '}'; let x = 1; }");
+    assert_eq!(counts.bodies, 1);
+    assert_eq!(counts.stmts, 2);
+    assert_eq!(counts.locals, 2);
+}
+
+#[test]
+fn the_unseen_share_is_a_share_of_recorded_tokens() {
+    let (counts, _) = run("macro_rules! m { () => { x } }\nfn f() { m!(); }");
+    let share = counts.unseen_token_share();
+    assert!(share > 0.0 && share < 100.0, "got {share}");
+    assert!(counts.unseen_tokens() <= counts.tokens);
+    assert_eq!(
+        counts.unseen_tokens(),
+        counts.macro_tokens + counts.attr_tokens
+    );
+}
+
+#[test]
+fn a_use_statement_does_not_hide_the_item_after_it() {
+    // `s::*;` leaves a path in flight; the `;` ends it, so `fn` is still an item.
+    let (counts, recorder) = run("mod t { use s::*; fn f() {} }");
+    assert_eq!(counts.items, 3, "the mod, the use and the fn");
+    assert_eq!(counts.uses, 1);
+    assert_eq!(counts.fns, 1);
+    assert_eq!(recorder.bodies.len(), 1);
+}

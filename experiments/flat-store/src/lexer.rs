@@ -232,9 +232,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn char_or_lifetime(&mut self, lo: usize) -> Token {
-        let next = self.peek_byte(1);
-        match next {
-            // `'\''`, `'\\'`, `'\u{1f600}'`.
+        // `'a` is a lifetime, `'a'` a char; `'}'`, `'1'`, `' '` and `'_'` are
+        // chars too, and a char's contents must never reach the counter.
+        match self.peek_byte(1) {
             Some(b'\\') => {
                 // `'\''`: past the backslash and the escaped byte, then to the
                 // closing quote, which may itself be the escaped quote.
@@ -242,24 +242,30 @@ impl<'a> Lexer<'a> {
                 self.skip_escaped(b'\'');
                 self.token(Kind::Char, lo)
             }
-            // `'a'` is a char, `'a` is a lifetime: the closing quote decides.
-            Some(byte) if is_ident_start(byte) => {
-                self.pos += 1;
-                self.skip_ident();
-                if self.peek_byte(0) == Some(b'\'') {
-                    self.pos += 1;
-                    self.token(Kind::Char, lo)
-                } else {
-                    self.token(Kind::Lifetime, lo)
-                }
-            }
-            // A non-ASCII character literal, or a malformed `''`.
-            Some(byte) if byte >= 0x80 || byte == b'\'' => {
-                self.pos += 1;
-                self.skip_escaped(b'\'');
+            // `''` is malformed; consume it as one token rather than looping.
+            Some(b'\'') => {
+                self.pos += 2;
                 self.token(Kind::Char, lo)
             }
-            _ => {
+            Some(byte) => {
+                let width = if byte >= 0x80 {
+                    utf8_len(byte)
+                } else {
+                    1
+                };
+                if self.peek_byte(1 + width) == Some(b'\'') {
+                    self.pos += 2 + width;
+                    return self.token(Kind::Char, lo);
+                }
+                self.pos += 1;
+                if is_ident_start(byte) {
+                    self.skip_ident();
+                } else {
+                    self.pos += width;
+                }
+                self.token(Kind::Lifetime, lo)
+            }
+            None => {
                 self.pos += 1;
                 self.token(Kind::Lifetime, lo)
             }
@@ -267,30 +273,38 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_number(&mut self) {
-        let mut last = 0u8;
+        // `1`, `0xff_u8`, `1e5`, `1.5f64`, `1.5e-3`; never `1..2`, `1.0+x` or
+        // `1u64.count_ones()`, whose `+`/`.` belongs to the next token.
         while let Some(byte) = self.peek_byte(0) {
             if byte.is_ascii_alphanumeric() || byte == b'_' {
-                last = byte;
                 self.pos += 1;
             } else {
                 break;
             }
         }
-        // `1.0`, `1e5`, `1.5e-3`; never `1..2`, which is a range.
-        let float = self.peek_byte(0) == Some(b'.')
-            && self.peek_byte(1).is_some_and(|byte| byte != b'.')
-            && self
-                .peek_byte(1)
-                .is_some_and(|byte| byte.is_ascii_digit() || byte.is_ascii_alphabetic());
-        let exponent = matches!(last, b'e' | b'E')
-            && matches!(self.peek_byte(0), Some(b'+' | b'-'))
-            && self.peek_byte(1).is_some_and(|byte| byte.is_ascii_digit());
-        if float || exponent {
-            if float {
-                self.pos += 1;
-            }
+        if self.peek_byte(0) == Some(b'.') && self.peek_byte(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            self.pos += 1;
             while let Some(byte) = self.peek_byte(0) {
-                if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'+' || byte == b'-' {
+                if byte.is_ascii_alphanumeric() || byte == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        // A sign is part of the number only straight after an exponent marker.
+        let after_exponent = matches!(
+            self.text().as_bytes().get(self.pos.saturating_sub(1)),
+            Some(b'e' | b'E')
+        );
+        if after_exponent
+            && matches!(self.peek_byte(0), Some(b'+' | b'-'))
+            && self.peek_byte(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            self.pos += 1;
+            while let Some(byte) = self.peek_byte(0) {
+                if byte.is_ascii_digit() || byte == b'_' {
                     self.pos += 1;
                 } else {
                     break;
@@ -327,6 +341,16 @@ impl<'a> Lexer<'a> {
         }
         self.pos += 1;
         self.token(Kind::Punct, lo)
+    }
+}
+
+/// The byte width of the UTF-8 character that starts with `byte`.
+fn utf8_len(byte: u8) -> usize {
+    match byte {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
     }
 }
 

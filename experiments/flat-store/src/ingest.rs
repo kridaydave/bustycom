@@ -96,6 +96,31 @@ impl Report {
         ratio(self.hir_bytes as u64, self.counts.nodes())
     }
 
+    /// HIR nodes when a path folds into the expression that holds it, which is
+    /// what rustc's HIR does and this prototype does not: every path root here
+    /// is its own arena row, so the pushed figure is an upper bound.
+    pub fn hir_nodes_folded(&self) -> u64 {
+        self.counts.nodes().saturating_sub(self.counts.paths)
+    }
+
+    /// The HIR arena with one row per path removed, scaled from the same
+    /// entries, so the rows that remain cost what they cost.
+    pub fn hir_bytes_folded(&self) -> usize {
+        let nodes = self.counts.nodes();
+        if nodes == 0 {
+            return 0;
+        }
+        (self.hir_bytes as u64 * self.hir_nodes_folded() / nodes) as usize
+    }
+
+    pub fn hir_bytes_per_line_folded(&self) -> f64 {
+        ratio(self.hir_bytes_folded() as u64, self.lines)
+    }
+
+    pub fn hir_bytes_per_node_folded(&self) -> f64 {
+        ratio(self.hir_bytes_folded() as u64, self.hir_nodes_folded())
+    }
+
     /// The fraction of tokens this layer could not see, because they sit inside
     /// a macro body or an attribute.
     pub fn unseen_token_share(&self) -> f64 {
@@ -237,6 +262,18 @@ impl Report {
             self.body_arena_bytes_per_body(),
         );
         field_f64(&mut out, "hir_bytes_per_node", self.hir_bytes_per_node());
+        field_num(&mut out, "hir_nodes_folded", self.hir_nodes_folded());
+        field_num(&mut out, "hir_arena_bytes_folded", self.hir_bytes_folded() as u64);
+        field_f64(
+            &mut out,
+            "hir_bytes_per_line_folded",
+            self.hir_bytes_per_line_folded(),
+        );
+        field_f64(
+            &mut out,
+            "hir_bytes_per_node_folded",
+            self.hir_bytes_per_node_folded(),
+        );
         field_num(&mut out, "macro_tokens", self.counts.macro_tokens);
         field_num(&mut out, "attr_tokens", self.counts.attr_tokens);
         field_f64(&mut out, "unseen_token_share", self.unseen_token_share());
