@@ -111,10 +111,51 @@ of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capac
 measured ~22 types per kLOC that is a few tens of MB at 1M lines, not the ~194 MB the old model
 assumed. The body numbers are what remain unmetered by any `-Z` flag.
 
+## Real-source ingest (U6)
+
+`src/lexer.rs`, `src/count.rs` and `src/ingest.rs` point the counters at real source:
+
+```bash
+cargo run --release --bin flat_ingest -- ../../bench/mid --text
+cargo run --release --bin flat_ingest -- ../../bench/fixture/10k
+```
+
+`flat_ingest <root>` walks `**/*.rs`, lexes each file, counts structure, and fills
+the store: defs and signatures per item, impl headers, one `HirData` node per counted
+node with its real span, declared types into the type arena, and one `BodyData` per
+function body with its statement, local and scope tables. It prints one JSON object with
+the per-arena bytes, the bytes per line, the bytes per body, and the body count per MLOC.
+
+The counting layer is a lexer plus a one-token structural state machine, **not a parser**.
+Its rules, pinned in `tests/count.rs`, are:
+
+- items are keyword-driven at a position where an item can start, through modifiers
+  (`pub(crate)`, `unsafe`, `async`, `const fn`, `extern "C"`) so each is still one item;
+- blocks are function bodies and block expressions, not item bodies, struct literals or
+  `use` groups;
+- statements are `;`-terminated units inside a body plus one per `match` arm — a nested
+  item's `;` is the item's, and a body's tail expression is not a statement;
+- locals are `let` bindings, patterns are `let`/arms/parameters, type nodes are
+  identifiers in a type position (`:` or `->` to the next terminator);
+- expressions come from an operand/operator state machine: a primary operand where an
+  operand is due, plus each operator that combines operands.
+
+What it **cannot** see, and says so in every JSON object's `unseen` rows and in
+`unseen_token_share`: macro bodies and macro invocation arguments are balanced and skipped;
+`cfg` is not evaluated; nothing is instantiated, so no monomorphised type set; no type
+inference; no trait selection. A signature's type elements and a body's statement kinds are
+model placeholders — the row's byte cost is real, its semantic content is not.
+
+`scripts/real_source.py` drives it over the generated tiers, the bench crates and real
+crates out of the local cargo registry cache, and writes `summary.md` with the slope and the
+month-3 verdict (bodies + HIR + type arena + a lazy decoded-metadata index at 1M lines
+against the ~150 MB budget). That run needs 100k+ lines, so it happens in CI, in the
+`memory` job.
+
 ## Running
 
 ```bash
-cargo test                                  # 23 tests, ~2 s
+cargo test                                  # 55 tests, ~2 s
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```

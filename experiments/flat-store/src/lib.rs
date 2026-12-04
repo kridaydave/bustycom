@@ -21,11 +21,14 @@
 
 mod arena;
 mod bytes;
+pub mod count;
 mod defs;
 mod hash;
 mod hir;
 mod id;
+mod ingest;
 mod interner;
+pub mod lexer;
 mod mir;
 mod span;
 mod store;
@@ -33,13 +36,16 @@ mod types;
 
 pub use arena::Arena;
 pub use bytes::{ArenaStats, InternerBytes, InternerStats, StoreBytes};
+pub use count::{Body, Counts as StructureCounts, Discard, Item, ItemKind, NodeKind, Sink};
 pub use defs::{DefData, DefKind, DefPathHash, ImplData, Signature, Visibility};
 pub use hir::{HirData, HirKind};
 pub use id::{
     ArenaId, ArgElemId, ArgsId, BodyId, DefId, FileId, HirId, ImplId, LocalId, MarkId, PredId,
     ScopeId, SigId, StmtId, StringId, TyId,
 };
+pub use ingest::{measure, measure_with_store, Report, UNSEEN};
 pub use interner::{Interner, SliceInterner, StringInterner};
+pub use lexer::{Kind as TokenKind, Lexer, Token};
 pub use mir::{BodyData, LocalDecl, SourceScope, Stmt, StmtKind};
 pub use span::{SourceFile, Span};
 pub use store::{Counts, Store};

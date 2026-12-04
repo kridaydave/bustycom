@@ -1,0 +1,189 @@
+//! The ingest end to end: a real directory of Rust goes in, a populated store
+//! and one JSON object come out, and every span the store holds points inside
+//! the file it names.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use flat_store::{measure, measure_with_store};
+
+fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "flat-store-ingest-{}-{name}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    for (path, text) in files {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, text).unwrap();
+    }
+    root
+}
+
+const LIB: &str = r#"//! a crate
+pub mod inner;
+
+pub struct Point<T> {
+    pub x: T,
+    pub y: T,
+}
+
+pub trait Norm {
+    fn norm(&self) -> u64;
+}
+
+impl Norm for Point<u64> {
+    fn norm(&self) -> u64 {
+        let a = self.x * self.y;
+        a
+    }
+}
+
+#[inline]
+pub fn helper(v: u64) -> u64 {
+    let s = v + 1;
+    s * 2
+}
+
+macro_rules! keep_out {
+    ($name:ident) => {
+        pub fn $name() -> u64 {
+            let hidden = 0;
+            hidden
+        }
+    };
+}
+
+keep_out!(generated);
+"#;
+
+const INNER: &str = r#"pub fn run() -> u64 {
+    let p = crate::Point { x: 1u64, y: 2u64 };
+    crate::helper(crate::Norm::norm(&p))
+}
+"#;
+
+#[test]
+fn the_store_holds_what_the_source_contains() {
+    let root = tree("fills", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+    let (store, report) = measure_with_store(&root).expect("ingest");
+    let counts = report.counts;
+
+    assert_eq!(report.files, 2);
+    assert_eq!(
+        counts.items, 9,
+        "mod, struct, trait, the trait's fn declaration, impl, its fn, helper, run, macro"
+    );
+    assert_eq!(counts.adts, 1);
+    assert_eq!(counts.traits, 1);
+    assert_eq!(counts.impls, 1);
+    assert_eq!(counts.fns, 4, "the fn the macro would expand is invisible");
+    assert_eq!(counts.fn_decls, 1, "`fn norm(&self) -> u64;` in the trait");
+    assert_eq!(counts.bodies, counts.fns - counts.fn_decls);
+    assert_eq!(report.bodies, counts.bodies);
+    assert!(counts.macro_tokens > 0, "the macro body is hidden");
+    assert_eq!(counts.locals, 3, "`a`, `s`, `p`");
+
+    let store_counts = store.counts();
+    assert_eq!(store_counts.bodies as u64, counts.bodies);
+    assert_eq!(store_counts.stmts, counts.stmts as usize);
+    assert_eq!(store_counts.locals, counts.locals as usize);
+    assert_eq!(store_counts.scopes, counts.blocks as usize);
+    assert_eq!(store_counts.hir, counts.nodes() as usize);
+    assert_eq!(store_counts.sigs, counts.fns as usize);
+    assert_eq!(store_counts.defs, counts.items as usize);
+    assert!(report.resident_bytes > 0);
+    assert!(report.body_arena_bytes > 0);
+}
+
+#[test]
+fn every_span_points_inside_the_file_it_names() {
+    let root = tree("spans", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+    let (store, report) = measure_with_store(&root).expect("ingest");
+    let mut checked = 0usize;
+    for (_id, hir) in store.hir_nodes() {
+        let len = store.file_len(hir.span.file);
+        assert!(
+            hir.span.lo + hir.span.width <= len,
+            "span {}..{} is outside a {len} byte file ({:?})",
+            hir.span.lo,
+            hir.span.end(),
+            store.file_path(hir.span.file)
+        );
+        checked += 1;
+    }
+    assert_eq!(checked as u64, report.counts.nodes());
+}
+
+#[test]
+fn the_report_is_one_json_object_and_says_what_it_cannot_see() {
+    let root = tree("json", &[("src/lib.rs", LIB)]);
+    let report = measure(&root).expect("ingest");
+    let json = report.to_json();
+    assert!(json.starts_with('{') && json.ends_with('}'));
+    assert!(
+        !json.contains("NaN") && !json.contains(":inf") && !json.contains("-inf"),
+        "a report never carries a non-finite number"
+    );
+    for key in [
+        "\"lines\":",
+        "\"items\":",
+        "\"bodies\":",
+        "\"body_arena_bytes\":",
+        "\"hir_arena_bytes\":",
+        "\"type_arena_bytes\":",
+        "\"bodies_per_mloc\":",
+        "\"unseen_token_share\":",
+        "\"unseen\":[",
+        "\"peak_rss_kb\":",
+    ] {
+        assert!(json.contains(key), "the report has no {key}");
+    }
+    assert!(json.contains("macro bodies and macro invocations"));
+    // No tabs or newlines can escape a JSON string unescaped.
+    assert!(!json
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .contains('\n'));
+}
+
+#[test]
+fn the_same_tree_measures_the_same_bytes_twice() {
+    let root = tree("twice", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+    let first = measure(&root).expect("ingest");
+    let second = measure(&root).expect("ingest");
+    assert_eq!(first.counts, second.counts);
+    assert_eq!(first.lines, second.lines);
+    assert_eq!(first.source_bytes, second.source_bytes);
+    assert_eq!(first.resident_bytes, second.resident_bytes);
+    assert_eq!(first.arenas.len(), second.arenas.len());
+    for ((name_a, a), (name_b, b)) in first.arenas.iter().zip(second.arenas.iter()) {
+        assert_eq!(name_a, name_b);
+        assert_eq!(a.entries, b.entries);
+        assert_eq!(a.len_bytes, b.len_bytes);
+    }
+}
+
+#[test]
+fn a_file_with_no_rust_still_reports_cleanly() {
+    let root = tree("empty", &[("src/lib.rs", "")]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.files, 1);
+    assert_eq!(report.lines, 0);
+    assert_eq!(report.bodies, 0);
+    assert_eq!(report.bodies_per_mloc(), 0.0);
+    assert_eq!(report.body_arena_bytes_per_body(), 0.0);
+    report.to_json();
+}
+
+#[test]
+fn a_missing_root_is_an_error_not_a_panic() {
+    let missing = std::env::temp_dir().join("flat-store-ingest-does-not-exist");
+    let _ = fs::remove_dir_all(&missing);
+    assert!(measure(Path::new(&missing)).is_err());
+}
