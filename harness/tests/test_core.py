@@ -1106,6 +1106,36 @@ class CodegenPeakTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("save-temps", why)
 
+    def test_a_cgu_only_selection_still_generates_the_tier_it_compiles(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        # Every cgu case compiles the 100k fixture, and only a tier case would
+        # otherwise ask for it: a cgu-only run that skips generation fails every
+        # probe on a missing source file.
+        self.assertEqual(codegen_peak.tiers_for(["cgu1", "cgu16", "cgu64", "cgu256"]),
+                         ["100k"])
+        self.assertEqual(codegen_peak.tiers_for(["mid", "hello", "tier10k"]), ["10k"])
+        self.assertEqual(codegen_peak.tiers_for(["tier10k", "cgu16"]), ["100k", "10k"])
+
+    def test_the_cgu_gate_checks_each_profile_and_not_their_maximum(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        def rows(opt_counts):
+            out = []
+            for opt, counts in opt_counts.items():
+                for cap, objs in zip(("1", "16", "64", "256"), counts):
+                    out.append({"case": f"cgu{cap}/time_passes-opt{opt}",
+                                "variant": f"time_passes-opt{opt}", "objs": objs,
+                                "maxrss_kb": 1})
+            return out
+        # opt0 moves, opt3 is flat: the maximum across profiles would pass this.
+        ok, why = codegen_peak.gate_cgu(rows({"0": [1, 16, 64, 256], "3": [1, 1, 1, 1]}))
+        self.assertFalse(ok)
+        self.assertIn("opt3", why)
+        self.assertIn("never applied the cap", why)
+        self.assertTrue(codegen_peak.gate_cgu(rows({"0": [1, 16, 64, 256],
+                                                    "3": [1, 4, 20, 200]}))[0])
+
     def test_boundaries_rank_the_peak_pass_and_keep_the_total_row_apart(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import codegen_peak
@@ -1120,6 +1150,18 @@ class CodegenPeakTest(unittest.TestCase):
         self.assertEqual(got["peak_rss_mb"], 191.0)
         # The total row is never the peak, and it is kept beside it, not instead of it.
         self.assertEqual(got["total_row_mb"], 80.9)
+
+    def test_boundaries_never_name_the_total_row_as_the_peak_pass(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        numbers = {"probes": {"time_passes_by_case": {"x/time_passes-opt0": {"passes": [
+            {"pass": "total", "seconds": 2.0, "rss_start_mb": 28.0, "rss_end_mb": 240.0},
+            {"pass": "codegen_crate", "seconds": 0.2, "rss_start_mb": 150.0,
+             "rss_end_mb": 191.0}]}}}}
+        got = codegen_peak.boundaries(numbers)["x/time_passes-opt0"]
+        self.assertEqual(got["peak_pass"], "codegen_crate")
+        self.assertEqual(got["peak_rss_mb"], 191.0)
+        self.assertEqual(got["total_row_mb"], 240.0)
 
 
 if __name__ == "__main__":

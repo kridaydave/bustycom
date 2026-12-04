@@ -108,9 +108,15 @@ def boundaries(numbers):
             continue
         ranked = sorted(passes, key=lambda p: p.get("rss_end_mb") or 0, reverse=True)
         total = next((p for p in passes if p.get("pass") == "total"), None)
+        # The total row is the whole invocation, not a pass, so it can never be the
+        # peak pass: a crate whose total reads highest would otherwise name it as the
+        # boundary the peak sits on. It is kept beside the peak, never as one.
+        named = [p for p in ranked if p.get("pass") != "total"]
+        if not named:
+            continue
         out[case] = {
-            "peak_pass": ranked[0]["pass"],
-            "peak_rss_mb": ranked[0]["rss_end_mb"],
+            "peak_pass": named[0]["pass"],
+            "peak_rss_mb": named[0]["rss_end_mb"],
             "total_row_mb": (total or {}).get("rss_end_mb"),
             "passes": ranked,
         }
@@ -133,32 +139,57 @@ def cgu_curve(table, cases):
 
 
 def gate_cgu(curve):
-    """Does the object count actually move with the cap? Returns (ok, reason)."""
-    by_cap = {}
+    """Does the object count actually move with the cap, in every profile?
+
+    Returns (ok, reason). The cap is the case's group (`cgu16/time_passes-opt3`),
+    the profile its variant, and the two are checked separately: a rising opt0
+    sweep beside a flat opt3 sweep is one measurement, not two, and taking the
+    maximum across profiles would pass it.
+    """
+    by = {}
     for row in curve:
-        # The cap is the case's group (`cgu16/time_passes-opt3`), never its variant:
-        # the variant names the profile, and both caps run under both profiles.
-        cap = str(row["case"]).split("/")[0].replace("cgu", "")
-        by_cap.setdefault(cap, []).append(row)
-    missing = [cap for cap in CGU_CAPS if not by_cap.get(cap)]
-    if missing:
-        return False, f"no cgu case ran for cap {', '.join(missing)}"
-    counts = {}
-    for cap in CGU_CAPS:
-        objs = [r["objs"] for r in by_cap[cap] if r["objs"]]
-        if not objs:
-            return False, (f"cap {cap} recorded no *.rcgu.o objects: -Csave-temps did not "
-                           f"write the codegen units, so the count is not a measurement")
-        counts[cap] = int(max(objs))
-    ordered = [counts[cap] for cap in CGU_CAPS]
-    if len(set(ordered)) == 1:
-        return False, (f"every cap produced {ordered[0]} codegen units: the sweep never "
-                       f"applied the cap, so it prices a knob it did not turn")
-    moved = [b > a for a, b in zip(ordered, ordered[1:])]
-    if not all(moved):
-        return False, (f"codegen-unit count is not monotone in the cap: "
-                       f"{dict(zip(CGU_CAPS, ordered))}")
+        group, _, variant = str(row["case"]).partition("/")
+        cap = group.replace("cgu", "")
+        opt = variant.rsplit("opt", 1)[-1] if "opt" in variant else "?"
+        by.setdefault(opt, {})[cap] = row
+    profiles = [opt for opt in sorted(by) if by[opt]]
+    if not profiles:
+        return False, "no cgu case ran, so the cap was never priced"
+    for opt in profiles:
+        missing = [cap for cap in CGU_CAPS if not by[opt].get(cap)]
+        if missing:
+            return False, f"no cgu case ran for cap {', '.join(missing)} at opt{opt}"
+        counts = {}
+        for cap in CGU_CAPS:
+            objs = by[opt][cap]["objs"]
+            if not objs:
+                return False, (f"cap {cap} at opt{opt} recorded no *.rcgu.o objects: "
+                               f"-Csave-temps did not write the codegen units, so the "
+                               f"count is not a measurement")
+            counts[cap] = int(objs)
+        ordered = [counts[cap] for cap in CGU_CAPS]
+        if len(set(ordered)) == 1:
+            return False, (f"opt{opt}: every cap produced {ordered[0]} codegen units: the "
+                           f"sweep never applied the cap, so it prices a knob it did not turn")
+        if not all(b > a for a, b in zip(ordered, ordered[1:])):
+            return False, (f"opt{opt}: codegen-unit count is not monotone in the cap: "
+                           f"{dict(zip(CGU_CAPS, ordered))}")
     return True, ""
+
+
+def tiers_for(groups):
+    """The tier crates a selection of plan groups compiles.
+
+    A `tier10k/opt0` case compiles 10k; a `cgu16/opt0` case compiles the 100k tier,
+    so a cgu-only run still needs 100k generated. The fixtures are gitignored and
+    no other case in the run writes them, so getting this wrong is a run that fails
+    every probe on a missing source file.
+    """
+    groups = [str(g) for g in groups]
+    wanted = {g.replace("tier", "") for g in groups if g.startswith("tier")}
+    if any(g.startswith("cgu") for g in groups):
+        wanted.add("100k")
+    return sorted(wanted)
 
 
 def _summary(payload) -> str:
@@ -240,11 +271,9 @@ def main(argv=None):
         raise
 
     # Which tiers this plan compiles, from the case ids: `tier10k/opt0` compiles 10k.
-    wanted = sorted({c["group"].replace("tier", "") for c in plan.get("cases") or []
-                     if str(c.get("group", "")).startswith("tier")})
+    wanted = tiers_for(c.get("group", "") for c in plan.get("cases") or [])
     if args.tiers:
         wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
-    wanted = [t for t in wanted if any(c["group"] == f"tier{t}" for c in plan.get("cases") or [])]
     missing = [t for t in wanted if t not in by_tier]
     if missing:
         bad(f"no such tier: {', '.join(missing)}")
@@ -262,7 +291,18 @@ def main(argv=None):
     run_cmd = ["run", "--plan", PLAN, "--budget-s", str(args.budget_s), "--json"]
     if only:
         run_cmd += ["--only", ",".join(only)]
-    done = _busty(*run_cmd, timeout=args.budget_s + 120)
+    try:
+        done = _busty(*run_cmd, timeout=args.budget_s + 120)
+    except subprocess.TimeoutExpired:
+        # The runner stops scheduling at its budget but lets an active case finish,
+        # and a case's own timeout (1800 s here) can exceed the budget. So a run that
+        # outlives budget+120 is a budget outcome: report it as one, with the reason,
+        # instead of a traceback and no gate.json.
+        finish({"ok": False, "budget_s": args.budget_s,
+                "error": f"the plan outlived its {args.budget_s:.0f} s budget by the driver's "
+                         f"120 s grace and was killed; one case's own timeout can exceed the "
+                         f"budget, so actual wall lies between the last case and the whole plan",
+                "killed_at_s": int(args.budget_s + 120)}, 3)
     run = _json(done.stdout)
     if done.returncode == 3:
         payload = {"ok": False, "budget_s": args.budget_s,
