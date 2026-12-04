@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flat_store::{measure, measure_with_store};
+use flat_store::{measure, measure_with_store, HirData};
 
 fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -119,6 +119,28 @@ fn every_span_points_inside_the_file_it_names() {
         checked += 1;
     }
     assert_eq!(checked as u64, report.counts.nodes());
+}
+
+#[test]
+fn the_hir_arena_holds_exactly_the_nodes_the_ingest_counts() {
+    // The tier ladder's slack is what the memory ceiling reads, and it is zero
+    // when the arena is sized to the count: the row's committed bytes are its
+    // live bytes, so no part of the fit is a growth curve's next step.
+    let root = tree("hir-capacity", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+    let report = measure(&root).expect("ingest");
+    let (_, hir) = report
+        .arenas
+        .iter()
+        .find(|(name, _)| *name == "hir")
+        .copied()
+        .expect("the report carries the hir arena");
+    assert_eq!(hir.entries as u64, report.counts.nodes());
+    assert_eq!(hir.len_bytes, hir.entries * std::mem::size_of::<HirData>());
+    assert_eq!(
+        hir.capacity_bytes, hir.len_bytes,
+        "the HIR row reserved {} B over {} B held",
+        hir.capacity_bytes, hir.len_bytes
+    );
 }
 
 #[test]

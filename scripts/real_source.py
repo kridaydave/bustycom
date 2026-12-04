@@ -53,11 +53,13 @@ LAZY_INDEX_ROW_BYTES = 48
 # The HIR arena is a pair, not one number: `hir_len_bytes` is what its rows hold
 # and `hir_capacity_bytes` what the allocator reserved for them. The gap is
 # growth slack, and a row reserving a third more than it holds is an allocation
-# policy reading, never an architecture one. The ceiling is what stops a fit
-# through three slack levels (the ladder reserves 25.7% at 10k, 5.3% at 100k and
-# 40.7% at 500k today) from being quoted as a shape no point ever reserved. It
-# fails today at 10k and 500k by design: the reservation has to chunk or reserve
-# exactly before the row can be quoted.
+# policy reading, never an architecture one. The ceiling is what stopped a fit
+# through three slack levels from being quoted as a shape no point ever reserved:
+# a doubling vector reserved a power of two past every ladder count, which read
+# 25.65% at 10k, 5.32% at 100k and 40.73% at 500k. The ingest now counts its HIR
+# nodes before it pushes them and reserves the count, so every ladder point reads
+# 0.00% against this same ceiling. The ceiling stays at 10%: it is the guard on
+# the next allocator change and was never set to whatever the code does.
 HIR_SLACK_CEILING_PCT = 10.0
 # The keys the pair lands on in every point, read out of the ingest report's own
 # `arenas.hir` block: the store counts both sides, so nothing here is modelled.
@@ -66,8 +68,10 @@ HIR_PAIR_KEYS = ("hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct")
 # fields and 16 once aligned, so the live cost of a node is exactly that width
 # and anything above it is the slack the ceiling above bounds. The tier's scaled
 # row at 1M lines was 113.53 MB committed before the pack and 90.82 after it, so
-# 92.0 is the ceiling with the 1.3% of headroom a re-fit needs; a row that comes
-# back above it means the pack did not land where the layout says it does.
+# 92.0 is the ceiling that bound held; with the arena reserving its node count
+# the same row reads 52.21 MB, and 92.0 stays where it is rather than following
+# the measurement down. A row above it means the pack did not land where the
+# layout says it does.
 HIR_ROW_BYTES_CEILING = 16.0
 HIR_ARENA_MB_CEILING = 92.0
 # BUST-11's measured multiplier: monomorphised layouts per declared type, 1.0

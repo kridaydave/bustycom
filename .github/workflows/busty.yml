@@ -160,21 +160,20 @@ jobs:
   memory-tier:
     runs-on: ubuntu-24.04
     needs: memory
-    # Advisory, not required: the tier ladder's honest verdict is red — 154.00 /
+    # Advisory, not required: the tier ladder's verdict was red — 154.00 /
     # 154.39 MB at 1M lines of the generated tier against the 150 MB budget, and
-    # 213.54 / 213.94 with a path row per node — and a check that is red by design
-    # would block every merge on this pull request and every one after it. A red
-    # everybody learns to click past is not a gate. KRI-50 carries the overage.
-    #
-    # It is red on two rows, and the second one is new: the HIR arena's slack
-    # above 10% at a ladder point (25.65% at 10k and 40.73% at 500k today) makes
-    # that row a reservation reading, so the gate refuses to quote a fit through
-    # it as an architecture number until the arena reserves or chunks.
+    # 213.54 / 213.94 with a path row per node — and a check that is red by
+    # design would block every merge on this pull request and every one after it.
+    # The two rows that made it red are both fixed: the HIR arena now reserves
+    # its node count instead of a doubling vector's next power of two, so the
+    # slack reads 0.00% at every ladder point against the same 10% ceiling, and
+    # the tier base clears the budget (119.03 MB with a path row per node).
     #
     # The tightening condition: when C1 lands and the tier base clears 150 MB at
     # the real-crate density, `continue-on-error` comes off and this job joins the
-    # required set beside `selftest`, `benchmark` and `memory`. The gate gets
-    # stricter when the bar is met, never the other way round.
+    # required set beside `selftest`, `benchmark` and `memory`. The shape clears
+    # now, so that is Kriday's call on the required set; the gate gets stricter
+    # when the bar is met, never the other way round.
     #
     # It re-reads the artifact `memory` measured rather than paying for a second
     # run, so the two jobs are two verdicts over one measurement and not two
