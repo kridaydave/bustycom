@@ -361,3 +361,20 @@ fn a_raw_string_prefix_is_a_literal_before_it_is_an_identifier() {
     assert_eq!(report.counts.fns, 1);
     assert!(report.fn_keywords_reconcile());
 }
+
+#[test]
+fn a_keyword_outside_every_modelled_region_is_counted_as_unattributed() {
+    // `let` in a const initializer: the body machine only enters `fn` bodies, so
+    // no row claims it. The gap is a row, not a silently smaller share.
+    let src = "const X: u8 = { let y = 1; y };\nfn f() {}\n";
+    let root = tree("unattributed", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.raw_lets, 1);
+    assert_eq!(report.let_keywords_attributed(), 0);
+    assert_eq!(report.unattributed_lets(), 1);
+    assert!(!report.let_keywords_reconcile(), "the check has to say so");
+    assert!(
+        report.fn_keywords_reconcile(),
+        "`fn f` is an item and is attributed"
+    );
+}

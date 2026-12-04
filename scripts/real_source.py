@@ -340,7 +340,7 @@ def summary_markdown(payload):
     lines.append("")
     lines.append("| point | kind | lines | bodies | bodies/MLOC | body B/line | HIR B/line "
                  "| HIR folded B/line | type B/line | preds B/line | defs B/line "
-                 "| strings B/line | reserved B/line | fn/raw | rss KB |")
+                 "| strings B/line | reserved B/line | fn/raw + outside | rss KB |")
     lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for point in payload["points"]:
         lines.append(
@@ -350,7 +350,7 @@ def summary_markdown(payload):
             "{type_bytes_per_line:.2f} | {preds_bytes_per_line:.2f} | "
             "{def_index_bytes_per_line:.2f} | {strings_bytes_per_line:.2f} | "
             "{reserved_bytes_per_line:.1f} | "
-            "{attributed}/{raw} | {rss} |".format(
+            "{attributed}/{raw} +{outside} | {rss} |".format(
                 label=point["label"], kind=point["kind"], lines=point["lines"],
                 bodies=point["bodies"], bodies_per_mloc=point["bodies_per_mloc"],
                 body_bytes_per_line=point["body_bytes_per_line"],
@@ -363,6 +363,7 @@ def summary_markdown(payload):
                 reserved_bytes_per_line=point["reserved_bytes_per_line"],
                 attributed=point["fn_keywords_attributed"],
                 raw=point["raw_fn_keywords"],
+                outside=point["unattributed_fns"],
                 rss=point.get("peak_rss_kb") or "-",
             )
         )
@@ -685,6 +686,29 @@ def main(argv=None):
                 f"{abs(worst_tier['total_mb'] - args.ceiling_mb):.2f}, so the real-source "
                 f"margin does not carry to the denser shape"
             )
+    outside_fns = sum(p["unattributed_fns"] for p in measured)
+    outside_lets = sum(p["unattributed_lets"] for p in measured)
+    raw_fns = sum(p["raw_fn_keywords"] for p in measured)
+    raw_lets = sum(p["raw_lets"] for p in measured)
+    if outside_fns or outside_lets:
+        verdict["unattributed"] = {
+            "fns": outside_fns, "lets": outside_lets,
+            "share": [round(outside_fns / raw_fns, 5) if raw_fns else 0.0,
+                      round(outside_lets / raw_lets, 5) if raw_lets else 0.0],
+            "points": sorted(p["label"] for p in measured
+                             if p["unattributed_fns"] or p["unattributed_lets"]),
+            "note": ("keywords in code that is neither an item, a body statement, a "
+                     "macro, an attribute, a comment nor a literal: counted as a row, "
+                     "not absorbed into the share"),
+        }
+        verdict["reasons"].append(
+            f"keyword attribution leaves {outside_fns} `fn` and {outside_lets} `let` "
+            f"occurrences outside every region the counter models "
+            f"({outside_fns / raw_fns:.2%} and {outside_lets / raw_lets:.2%} of raw "
+            f"keywords, on {', '.join(x for x in verdict['unattributed']['points'])}): "
+            f"the construction is not yet identified, so the share rows are lower "
+            f"bounds and the reconcile flags it rather than passing"
+        )
     if body_bytes_per_body_pooled:
         verdict["reasons"].append(
             f"body arenas reach the budget floor at "

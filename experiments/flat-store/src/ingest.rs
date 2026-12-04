@@ -188,8 +188,20 @@ impl Report {
             + self.fn_ptrs
     }
 
+    /// Raw keywords that no row claims: the region the counter does not model.
+    /// A `let` in a `const` initializer or a `static` is the common case, since
+    /// the body machine only enters `fn` bodies. Zero here is the equality.
+    pub fn unattributed_fns(&self) -> u64 {
+        self.raw_fn_keywords
+            .saturating_sub(self.fn_keywords_attributed())
+    }
+
+    pub fn unattributed_lets(&self) -> u64 {
+        self.raw_lets.saturating_sub(self.let_keywords_attributed())
+    }
+
     pub fn fn_keywords_reconcile(&self) -> bool {
-        self.fn_keywords_attributed() == self.raw_fn_keywords
+        self.unattributed_fns() == 0
     }
 
     /// The same accounting for `let`: `locals` counts bodies only, `hidden_lets`
@@ -199,7 +211,7 @@ impl Report {
     }
 
     pub fn let_keywords_reconcile(&self) -> bool {
-        self.let_keywords_attributed() == self.raw_lets
+        self.unattributed_lets() == 0
     }
 
     pub fn bodies_per_mloc(&self) -> f64 {
@@ -400,6 +412,8 @@ impl Report {
             "fn_keywords_attributed",
             self.fn_keywords_attributed(),
         );
+        field_num(&mut out, "unattributed_fns", self.unattributed_fns());
+        field_num(&mut out, "unattributed_lets", self.unattributed_lets());
         field_num(
             &mut out,
             "let_keywords_reconcile",
