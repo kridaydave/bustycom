@@ -58,8 +58,9 @@ table (`FileId` → name, size), and `Span::join` refuses to span two files.
 ### Truncation
 
 `Store::mark()` records every arena length and every interner's live count; `Store::truncate(mark)`
-removes the keys added since then, cuts each arena to the mark and calls `shrink_to_fit`, so the
-capacity comes back rather than just the length. Marks nest: truncating an outer mark drops the inner
+removes the keys added since then, cuts each arena to the mark, and calls `shrink_to_fit` on the arenas
+and on every interner table and its side vectors, so the capacity comes back rather than just the
+length. Marks nest: truncating an outer mark drops the inner
 ones. The capacity and RSS tests in `tests/truncate.rs` check that memory actually returns — the RSS
 test allocates a 64 MB statement table and asserts the process RSS falls after the rollback.
 
@@ -69,7 +70,10 @@ test allocates a 64 MB statement table and asserts the process RSS falls after t
 ever_allocated_bytes }` per arena, plus an `InternerBytes` estimate per hash table. `capacity_bytes` is
 resident memory; `ever_allocated_bytes` is cumulative and never decreases, so it answers "what would
 this table hand out across a whole compilation" after every phase has rolled back. Interner numbers are
-a lower bound: they count reserved key/value slots and omit hashbrown's control bytes.
+a lower bound: they count reserved key/value slots and the interner's own side vectors, and omit
+hashbrown's control bytes and allocator headers. Strings are stored once in the UTF-8 buffer and
+indexed by content hash, so a string is not duplicated in a boxed key; its buffer bytes are the
+`strings` arena and its offsets, chain and hash log are in the `strings` interner row.
 
 ## Measured bytes per entry
 
@@ -110,7 +114,7 @@ assumed. The body numbers are what remain unmetered by any `-Z` flag.
 ## Running
 
 ```bash
-cargo test                                  # 21 tests, ~2 s
+cargo test                                  # 23 tests, ~2 s
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```
@@ -120,6 +124,6 @@ cargo clippy --all-targets -- -D warnings
 - No real-crate ingestion: `tests/` builds synthetic stores at the measured shape, not mid or app.
 - No metadata arena yet: decoded dependency metadata is the other half of the constraint and is not
   modelled here.
-- Interner byte numbers are lower bounds (no control bytes, no allocator headers).
+- Interner byte numbers are lower bounds (no hashbrown control bytes or allocator headers).
 - Memory outside the store — LLVM, query caches, the process floor — is out of scope; the truncation
   RSS test is the only allocator-level observation, and it measures the store's own tables only.

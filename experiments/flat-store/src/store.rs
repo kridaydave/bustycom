@@ -585,64 +585,86 @@ impl Store {
     /// definitions by path hash, so it answers the question a second
     /// generation actually asks.
     pub fn ty_eq_cross(&self, a: TyId, other: &Store, b: TyId) -> bool {
-        self.ty_eq_cross_at(a, other, b, 0)
+        let mut pending = vec![(a, b)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((left_id, right_id)) = pending.pop() {
+            if !seen.insert((left_id.raw(), right_id.raw())) {
+                continue;
+            }
+            let (Some(left), Some(right)) = (self.types.get(left_id), other.types.get(right_id))
+            else {
+                return false;
+            };
+            if left.hash != right.hash {
+                return false;
+            }
+            match (&left.kind, &right.kind) {
+                (TyKind::Prim(x), TyKind::Prim(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (
+                    TyKind::Ref {
+                        pointee: pa,
+                        mutable: ma,
+                    },
+                    TyKind::Ref {
+                        pointee: pb,
+                        mutable: mb,
+                    },
+                ) => {
+                    if ma != mb {
+                        return false;
+                    }
+                    pending.push((*pa, *pb));
+                }
+                (TyKind::Adt { def: da, args: aa }, TyKind::Adt { def: db, args: ab })
+                | (TyKind::FnDef { def: da, args: aa }, TyKind::FnDef { def: db, args: ab })
+                | (
+                    TyKind::Projection { def: da, args: aa },
+                    TyKind::Projection { def: db, args: ab },
+                ) => {
+                    if !self.def_eq_cross(*da, other, *db) {
+                        return false;
+                    }
+                    if !self.push_args_cross(*aa, other, *ab, &mut pending) {
+                        return false;
+                    }
+                }
+                (TyKind::Tuple(aa), TyKind::Tuple(ab)) => {
+                    if !self.push_args_cross(*aa, other, *ab, &mut pending) {
+                        return false;
+                    }
+                }
+                (TyKind::Slice(ia), TyKind::Slice(ib)) => pending.push((*ia, *ib)),
+                (TyKind::Param { index: ia, def: da }, TyKind::Param { index: ib, def: db }) => {
+                    if ia != ib || !self.def_eq_cross(*da, other, *db) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
-    fn ty_eq_cross_at(&self, a: TyId, other: &Store, b: TyId, depth: u32) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        let (Some(left), Some(right)) = (self.types.get(a), other.types.get(b)) else {
-            return false;
-        };
-        if left.hash != right.hash {
-            return false;
-        }
-        match (&left.kind, &right.kind) {
-            (TyKind::Prim(x), TyKind::Prim(y)) => x == y,
-            (
-                TyKind::Ref {
-                    pointee: pa,
-                    mutable: ma,
-                },
-                TyKind::Ref {
-                    pointee: pb,
-                    mutable: mb,
-                },
-            ) => ma == mb && self.ty_eq_cross_at(*pa, other, *pb, depth + 1),
-            (TyKind::Adt { def: da, args: aa }, TyKind::Adt { def: db, args: ab }) => {
-                self.def_eq_cross(*da, other, *db) && self.args_eq_cross(*aa, other, *ab, depth + 1)
-            }
-            (TyKind::FnDef { def: da, args: aa }, TyKind::FnDef { def: db, args: ab }) => {
-                self.def_eq_cross(*da, other, *db) && self.args_eq_cross(*aa, other, *ab, depth + 1)
-            }
-            (TyKind::Tuple(aa), TyKind::Tuple(ab)) => {
-                self.args_eq_cross(*aa, other, *ab, depth + 1)
-            }
-            (TyKind::Slice(ia), TyKind::Slice(ib)) => {
-                self.ty_eq_cross_at(*ia, other, *ib, depth + 1)
-            }
-            (TyKind::Param { index: ia, def: da }, TyKind::Param { index: ib, def: db }) => {
-                ia == ib && self.def_eq_cross(*da, other, *db)
-            }
-            (
-                TyKind::Projection { def: da, args: aa },
-                TyKind::Projection { def: db, args: ab },
-            ) => {
-                self.def_eq_cross(*da, other, *db) && self.args_eq_cross(*aa, other, *ab, depth + 1)
-            }
-            _ => false,
-        }
-    }
-
-    fn args_eq_cross(&self, a: ArgsId, other: &Store, b: ArgsId, depth: u32) -> bool {
+    fn push_args_cross(
+        &self,
+        a: ArgsId,
+        other: &Store,
+        b: ArgsId,
+        pending: &mut Vec<(TyId, TyId)>,
+    ) -> bool {
         let left = self.args(a);
         let right = other.args(b);
-        left.len() == right.len()
-            && left
-                .iter()
-                .zip(right)
-                .all(|(&x, &y)| self.ty_eq_cross_at(x, other, y, depth))
+        if left.len() != right.len() {
+            return false;
+        }
+        for (&x, &y) in left.iter().zip(right) {
+            pending.push((x, y));
+        }
+        true
     }
 
     fn def_eq_cross(&self, a: DefId, other: &Store, b: DefId) -> bool {

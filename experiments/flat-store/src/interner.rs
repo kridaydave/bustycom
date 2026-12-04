@@ -3,6 +3,7 @@ use std::hash::Hash;
 use std::mem::size_of;
 
 use crate::bytes::{ArenaStats, InternerStats};
+use crate::hash::Fnv;
 use crate::id::{ArenaId, ArgsId, StringId};
 
 /// Maps a structural key to the id of the canonical entry for that key.
@@ -40,8 +41,11 @@ impl<K: Eq + Hash, I: ArenaId> Interner<K, I> {
         self.map.insert(key, id);
     }
 
+    /// Drop entries whose id is at or above the mark and return the table's
+    /// capacity to the allocator.
     pub fn truncate(&mut self, len: usize) {
         self.map.retain(|_, id| id.index() < len);
+        self.map.shrink_to_fit();
     }
 
     pub fn stats(&self) -> InternerStats {
@@ -121,6 +125,9 @@ impl SliceInterner {
         for (index, &hash) in self.hashes.iter().enumerate() {
             self.map.insert(hash, ArgsId::from_index(index));
         }
+        self.chain.shrink_to_fit();
+        self.hashes.shrink_to_fit();
+        self.map.shrink_to_fit();
     }
 
     pub fn stats(&self) -> InternerStats {
@@ -146,12 +153,19 @@ impl Default for SliceInterner {
     }
 }
 
-/// One UTF-8 buffer plus an id table: every distinct string stored once.
+/// One UTF-8 buffer plus a hash index: every distinct string stored once.
+///
+/// The table keys on the content hash and resolves collisions by comparing the
+/// bytes in the buffer, so a string is stored once rather than once in the
+/// buffer and again in a boxed key. The offsets, chain and hash log are part of
+/// the table's resident bytes and are counted in `table_stats`.
 #[derive(Debug)]
 pub struct StringInterner {
     buf: Vec<u8>,
     offsets: Vec<(u32, u32)>,
-    map: HashMap<Box<str>, StringId>,
+    map: HashMap<u64, StringId>,
+    chain: Vec<u32>,
+    hashes: Vec<u64>,
     ever_allocated_bytes: usize,
 }
 
@@ -161,13 +175,31 @@ impl StringInterner {
             buf: Vec::new(),
             offsets: Vec::new(),
             map: HashMap::new(),
+            chain: Vec::new(),
+            hashes: Vec::new(),
             ever_allocated_bytes: 0,
         }
     }
 
+    fn hash(value: &str) -> u64 {
+        let mut hash = Fnv::new();
+        hash.bytes(value.as_bytes());
+        hash.finish()
+    }
+
+    fn next(&self, id: StringId) -> Option<StringId> {
+        let next = self.chain[id.index()];
+        (next != NO_NEXT).then(|| StringId::from_raw(next))
+    }
+
     pub fn intern(&mut self, value: &str) -> StringId {
-        if let Some(&id) = self.map.get(value) {
-            return id;
+        let hash = Self::hash(value);
+        let mut current = self.map.get(&hash).copied();
+        while let Some(id) = current {
+            if self.get(id) == value {
+                return id;
+            }
+            current = self.next(id);
         }
         let start = u32::try_from(self.buf.len()).expect("string arena exhausted its id space");
         let before = self.buf.capacity();
@@ -178,7 +210,10 @@ impl StringInterner {
         }
         let id = StringId::from_index(self.offsets.len());
         self.offsets.push((start, value.len() as u32));
-        self.map.insert(Box::from(value), id);
+        let next = self.map.get(&hash).copied().map_or(NO_NEXT, StringId::raw);
+        self.chain.push(next);
+        self.hashes.push(hash);
+        self.map.insert(hash, id);
         id
     }
 
@@ -197,18 +232,21 @@ impl StringInterner {
         self.offsets.is_empty()
     }
 
-    /// Remove every string added at or after `count`, and cut the byte buffer
-    /// back to `buf_len`, returning the buffer's capacity to the allocator.
+    /// Remove every string added at or after `count`, cut the byte buffer back
+    /// to `buf_len`, and shrink both back to fit.
     pub fn truncate(&mut self, count: usize, buf_len: usize) {
         if count < self.offsets.len() {
-            for &(start, len) in &self.offsets[count..] {
-                let start = start as usize;
-                let value = std::str::from_utf8(&self.buf[start..start + len as usize])
-                    .expect("string arena holds valid UTF-8")
-                    .to_owned();
-                self.map.remove(value.as_str());
-            }
             self.offsets.truncate(count);
+            self.chain.truncate(count);
+            self.hashes.truncate(count);
+            self.map.clear();
+            for (index, &hash) in self.hashes.iter().enumerate() {
+                self.map.insert(hash, StringId::from_index(index));
+            }
+            self.offsets.shrink_to_fit();
+            self.chain.shrink_to_fit();
+            self.hashes.shrink_to_fit();
+            self.map.shrink_to_fit();
         }
         if buf_len < self.buf.len() {
             self.buf.truncate(buf_len);
@@ -226,12 +264,20 @@ impl StringInterner {
     }
 
     pub fn table_stats(&self) -> InternerStats {
-        InternerStats::estimate(
+        let map = InternerStats::estimate(
             self.map.len(),
             self.map.capacity(),
-            size_of::<Box<str>>(),
+            size_of::<u64>(),
             size_of::<StringId>(),
-        )
+        );
+        InternerStats {
+            entries: self.offsets.len(),
+            capacity: map.capacity,
+            estimate_bytes: map.estimate_bytes
+                + self.chain.capacity() * size_of::<u32>()
+                + self.hashes.capacity() * size_of::<u64>()
+                + self.offsets.capacity() * size_of::<(u32, u32)>(),
+        }
     }
 }
 

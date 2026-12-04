@@ -248,3 +248,30 @@ fn mir_bodies_are_flat_arrays() {
     assert_eq!(store.body_locals(body)[0].ty, u32_ty);
     assert_eq!(store.body_scopes(body)[0].parent, 0);
 }
+
+#[test]
+fn cross_store_equality_survives_deep_nesting() {
+    fn build(depth: u32) -> (Store, TyId) {
+        let mut store = Store::new();
+        let mut ty = store.prim_ty(PrimTy::U8);
+        for _ in 0..depth {
+            ty = store.slice_ty(ty);
+        }
+        (store, ty)
+    }
+
+    let (first, first_ty) = build(200);
+    let (second, second_ty) = build(200);
+    assert_eq!(first.ty_hash(first_ty), second.ty_hash(second_ty));
+    assert!(first.ty_eq_cross(first_ty, &second, second_ty));
+    assert!(
+        first.ty_eq_cross(first_ty, &first, first_ty),
+        "a type must equal itself at any nesting depth"
+    );
+
+    let (shallow, shallow_ty) = build(199);
+    assert!(
+        !first.ty_eq_cross(first_ty, &shallow, shallow_ty),
+        "depth is part of the structure"
+    );
+}

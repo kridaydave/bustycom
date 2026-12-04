@@ -143,6 +143,14 @@ fn truncation_frees_capacity_not_just_length() {
         after.types.capacity_bytes <= after.types.len_bytes + size_of::<TyData>(),
         "shrink left more than one spare entry"
     );
+    assert!(
+        after.interners.types.capacity < peak.interners.types.capacity,
+        "the interner table kept its peak allocation"
+    );
+    assert!(
+        after.interners.types.estimate_bytes < peak.interners.types.estimate_bytes,
+        "interner bytes did not come down"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -182,4 +190,39 @@ fn truncation_returns_memory_to_the_process() {
         after + held / 4 < peak,
         "truncation did not return memory: baseline {baseline}, peak {peak}, after {after}, held {held}"
     );
+}
+
+#[test]
+fn truncation_shrinks_the_string_and_argument_tables() {
+    let mut store = Store::new();
+    let elem = store.prim_ty(PrimTy::U8);
+    let mark = store.mark();
+
+    for index in 0..4_000u32 {
+        let name = format!("name_{index}_{}", "x".repeat(index as usize % 16));
+        let _ = store.intern_string(&name);
+        let _ = store.intern_args(&[elem]);
+    }
+    let big = "y".repeat(1 << 20);
+    let big_id = store.intern_string(&big);
+    assert_eq!(store.string(big_id).len(), 1 << 20);
+    let peak = store.bytes();
+
+    store.truncate(mark);
+    let after = store.bytes();
+    assert_eq!(store.counts().args, 0);
+    assert_eq!(store.counts().strings, 0);
+    assert!(
+        after.strings.capacity_bytes < peak.strings.capacity_bytes,
+        "the string buffer kept its peak allocation"
+    );
+    assert!(
+        after.interners.strings.capacity < peak.interners.strings.capacity,
+        "the string hash table kept its peak allocation"
+    );
+    assert!(
+        after.interners.args.capacity < peak.interners.args.capacity,
+        "the argument hash table kept its peak allocation"
+    );
+    assert_eq!(big.len(), 1 << 20, "the test string is the large one");
 }
