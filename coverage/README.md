@@ -53,15 +53,21 @@ silent change of unit.
 
 ## Cost
 
-One case per crate, sequential, one shared target dir, at a **measured 1.32 to
-1.54 s of crate wall per case**: the top-100 tier compiled 100 crates in 132.0 s
-of crate wall (run 47321017882) and 154.1 s (run 47322927010), with 25.9 s and
-27.5 s of it inside `cargo check` by cargo's own `--timings` clocks, in jobs of
-140 s and 146 s. Both runs bill a 2-core ubuntu-24.04 runner at 3 minutes:
-**~$0.024 per push**, the same number twice, because the job rounds to minutes
-before the per-case variation can move it.
+One case per crate, sequential, one shared target dir, at a **measured 1.2 to
+1.5 s of crate wall per case** over this PR's three runs of the top-100 tier:
+132.0 s (run 47321017882), 154.1 s (47322927010) and 122.2 s (47328210861) for
+100 crates, 1.32 / 1.54 / 1.22 s per case, with 25.9 / 27.5 / 20.9 s of it
+inside `cargo check` by cargo's own `--timings` clocks, in jobs of 140 / 146 /
+140 s. Every one bills a 2-core ubuntu-24.04 runner at 3 minutes: **~$0.024 per
+push** three times over, because the job rounds to minutes before the per-case
+variation can move it.
 
-Projections use the slower of the two, 1.54 s. The 1k tier is 1000 x 1.54 s =
+The rate is what varies, not the bill. Three runs of the same 100 crates landed
+1.22 to 1.54 s per case with no code between some of them, so a per-case rate is
+quoted as a range over named runs and the projections take the slowest of them;
+a single rate quoted as the cost would be a reading of one host on one morning.
+
+The projections take 1.54 s, the slowest of the three. The 1k tier is 1000 x 1.54 s =
 26 min of crate wall, ~26 billed minutes, ~$0.21 weekly: a projection, and it
 excludes the first-run dependency build for a 1k graph, which no run has
 measured. The 10k tier at that rate is 257 min of crate wall and is not a

@@ -266,10 +266,11 @@ jobs:
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
-    # ubuntu-24.04 runner at ~$0.008/min. Measured twice: 100 crates in 132.0 s
-    # of crate wall at run 47321017882 and 154.1 s at run 47322927010 -- 1.32 to
-    # 1.54 s per case, 25.9 and 27.5 s inside cargo check, jobs of 140 and 146 s.
-    # Both bill 3 minutes, ~$0.024 per push, because the job rounds to minutes.
+    # ubuntu-24.04 runner at ~$0.008/min. Measured three times: 100 crates in
+    # 132.0 / 154.1 / 122.2 s of crate wall at runs 47321017882, 47322927010 and
+    # 47328210861 -- 1.32 / 1.54 / 1.22 s per case, 25.9 / 27.5 / 20.9 s inside
+    # cargo check, jobs of 140 / 146 / 140 s. All three bill 3 minutes, ~$0.024
+    # per push, because the job rounds to minutes before the rate can move it.
     # Projections use the slower rate: the 1k tier is ~26 billed minutes and
     # ~$0.21 weekly, ~$1.80/month over forty pushes plus four sweeps, and the
     # first-run dependency build for a 1k graph is outside it and unmeasured. The
