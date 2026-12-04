@@ -1,7 +1,7 @@
 {
   "name": "coverage",
   "slug": "coverage",
-  "notes": "The subset bar's coverage question, as data: a list of crates by download rank, sliced into tiers, each compiled to metadata only. A crate is pulled in as a dependency of a generated driver package, which is how the ecosystem consumes it: cargo never resolves the crate's dev-dependencies and compiles exactly the crate's default-feature library. Only a compiler error about the crate is an exclusion; a crate missing from the local cache, a resolution or download failure, or a bin-only crate with no library target is unavailable and is reported separately. Ranks are crates.io all-time downloads, fetched once by `scripts/coverage.py fetch` and committed so a run is reproducible; crate sources are downloaded in CI, never on the device.",
+  "notes": "The subset bar's coverage question, as data: a list of crates by download rank, sliced into tiers, each compiled to metadata only. A crate is pulled in as a dependency of a generated driver package, which is how the ecosystem consumes it: cargo never resolves the crate's dev-dependencies and compiles exactly the crate's default-feature library. Only a compiler error about the crate is an exclusion; a crate missing from the local cache, a resolution or download failure, or a bin-only crate with no library target is unavailable; a crate whose dependency fails to compile is failed, and the origin is recorded and is reported separately. Ranks are crates.io all-time downloads, fetched once by `scripts/coverage.py fetch` and committed so a run is reproducible; crate sources are downloaded in CI, never on the device.",
   "source": {
     "registry": "crates.io",
     "rank_by": "all-time downloads",
@@ -9,9 +9,18 @@
     "ranks": "coverage/ranks.json"
   },
   "tiers": [
-    {"name": "top-100", "max_rank": 100},
-    {"name": "top-1k", "max_rank": 1000},
-    {"name": "top-10k", "max_rank": 10000}
+    {
+      "name": "top-100",
+      "max_rank": 100
+    },
+    {
+      "name": "top-1k",
+      "max_rank": 1000
+    },
+    {
+      "name": "top-10k",
+      "max_rank": 10000
+    }
   ],
   "compile": {
     "tool": "cargo check",
@@ -20,9 +29,20 @@
     "features": "default",
     "target": "host",
     "dev_dependencies": "not resolved: the crate is a dependency, so dev-only crates never enter the graph",
-    "weight": "cargo --timings, the crate's own compile units, build script excluded",
+    "weight": "cargo --timings unit seconds for the crate's own compile units, build script excluded; rows that fall back to wall time say so",
     "timeout_s": 300
   },
-  "bars": {"count": 0.9, "weight": 0.8},
-  "cost": {"runner": "ubuntu-24.04, 2-core GitHub-hosted", "usd_per_minute": 0.008}
+  "bars": {
+    "count": 0.9,
+    "weight": 0.8
+  },
+  "cost": {
+    "runner": "ubuntu-24.04, 2-core GitHub-hosted",
+    "usd_per_minute": 0.008
+  },
+  "budgets": {
+    "top-100": 1800,
+    "top-1k": 5400,
+    "top-10k": 28800
+  }
 }

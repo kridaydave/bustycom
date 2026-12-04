@@ -144,7 +144,7 @@ jobs:
     # until the first CI wall replaces them. The 10k tier is not a hosted job.
     # Exit 3 (budget out) means raise the budget or the runner, never widen the
     # timeout silently.
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -155,10 +155,13 @@ jobs:
       - name: Compile the tier to metadata and report the fraction
         # A crate that fails to compile is data, not a failed step: the driver
         # exits 3 only when the wall budget ran out before the tier finished.
+        # The wall budget is the plan's per-tier number (`coverage/plan.json`),
+        # not a literal here: a literal narrower than the tier's projection exits
+        # 3 truncated every week and reads as a green step.
         run: |
           set -o pipefail
           ./scripts/coverage.py run --tier "${TIER}" --source network \
-            --budget-s 1800 --progress --json | tee coverage.json
+            --progress --json | tee coverage.json
         env:
           # Weekly sweep takes the tier the bar is judged on; every push takes the head.
           TIER: ${{ inputs.coverage_tier || (github.event_name == 'schedule' && 'top-1k' || 'top-100') }}

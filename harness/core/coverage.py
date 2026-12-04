@@ -6,17 +6,21 @@ turns that claim into data: a list of crates by download rank, sliced into
 tiers, each compiled to metadata only and recorded as exactly one outcome.
 
   compiled     cargo exited 0, so the crate builds on this toolchain
-  failed       a compiler error about the crate: a real coverage exclusion,
-               carrying the first error code and where that error's span lived
-  unavailable  the crate was never measured -- not in the local registry cache,
+  failed       the crate could not be compiled: a compiler error, possibly
+               located in one of its dependencies, recorded with the first
+               error code and where that error's span lived. An exclusion: a
+               crate whose dependency fails to compile does not build either
+  unavailable  the crate was never reached -- not in the local registry cache,
                no library target, a resolution or download failure. Never an
                exclusion, because it is not evidence about the compiler
   declined     the kernel killed it for memory, or a timeout: the host ran out,
                not the crate
 
-Only `failed` counts against coverage. The fraction compiled is reported by
-crate count and by build-time weight (cargo's own `build-finished` elapsed), per
-tier, with the error-code histogram of what actually excludes crates.
+The fraction compiled is reported by crate count and by build-time weight
+(cargo `--timings` unit seconds, build scripts excluded), per tier, with the
+error-code histogram of what actually excludes crates. A tier that ran a sample
+of its ranks, or that the host bounded, carries a provisional verdict: a sample
+is never a tier result.
 """
 
 import json
@@ -45,11 +49,11 @@ UNAVAILABLE = (
     "harness",              # cargo itself was missing or unusable
 )
 
-_DIAG = re.compile(r"^error(?:\[([A-Z]?\d+)\])?:")
-
-# cargo's words when the crate was never reached because something upstream of it
-# was missing. These are checked before compiler errors: a resolution failure can
-# be accompanied by a stale diagnostic from a dependency.
+# cargo's own clinical errors. They are matched only on lines cargo wrote -- that
+# is, lines that start with `error:` or `Caused by:` -- because everything else
+# in stderr is crate-authored text: a build script that vendors a C library
+# prints cargo's words about downloads inside its own output, and reading those
+# as a cargo verdict is how a real exclusion becomes a flattering `unavailable`.
 _NETWORK = (
     "failed to download", "failed to fetch", "spurious network error",
     "network failure", "couldn't connect", "could not connect",
@@ -64,19 +68,23 @@ _OFFLINE = (
 )
 _RESOLVE = (
     "failed to select a version", "no matching package", "the lock file",
-    "required by package", "failed to parse the version requirement",
+    "failed to parse the version requirement",
 )
 _NO_LIB = ("no library targets found", "does not have a library target",
            "no targets specified in the manifest")
-_MANIFEST = ("failed to parse manifest", "failed to read", "missing field",
-             "unsupported manifest", "invalid type:")
-_BUILD_SCRIPT = ("failed to run custom build command", "custom build command")
-_LINKER = ("linking with `", "linker `", "error: linker")
+# cargo's manifest phrasings only. A bare "missing field" is rustc's E0063 text,
+# and matching that before the diagnostics is how a real compiler error gets
+# filed as unavailable.
+_MANIFEST = ("failed to parse manifest at", "unable to parse manifest at",
+             "failed to read `", "error reading `", "manifest is not valid toml",
+             "invalid type: expected")
+_BUILD_SCRIPT = ("failed to run custom build command",)
+_LINKER = ("linking with `",)
 _OOM = ("memory allocation of ", "bytes failed")
 
 
 def plan(root: str) -> dict:
-    """The committed coverage plan: tiers, policy, and where the ranks live."""
+    """The committed coverage plan: tiers, budgets, policy, and the rank source."""
     data = util.read_json(os.path.join(root, PLAN))
     if not data:
         raise SystemExit(f"busty: {PLAN} is missing or not JSON")
@@ -111,14 +119,18 @@ def fetch(top: int, root: str, *, sleep_s: float = 1.05, log=None) -> dict:
 
     This is rank metadata, not crate sources: one page per 100 crates at the rate
     crates.io asks for, and the resulting list is committed so a run is
-    reproducible without the network. The real corpus is downloaded in CI.
+    reproducible without the network. The real corpus is downloaded in CI. The
+    pages are sorted by downloads before ranks are assigned: crates.io returns
+    each page sorted, but the live counts move under the paging, so append order
+    is not rank order and a tier boundary would otherwise drift.
     """
     log = log or (lambda m: None)
-    crates, page = [], 1
+    crates, page, body = [], 1, None
     while len(crates) < top:
         url = API + str(page)
         req = urllib.request.Request(url, headers={"User-Agent": AGENT,
                                                    "Accept": "application/json"})
+        body = None
         for attempt in range(4):
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -133,6 +145,9 @@ def fetch(top: int, root: str, *, sleep_s: float = 1.05, log=None) -> dict:
                 if attempt == 3:
                     raise SystemExit(f"busty: crates.io unreachable for page {page}: {exc}")
                 time.sleep(5 * (attempt + 1))
+        if body is None:
+            raise SystemExit(f"busty: crates.io kept rate-limiting page {page} after four "
+                             f"attempts; nothing was written")
         batch = body.get("crates") or []
         if not batch:
             break
@@ -141,14 +156,16 @@ def fetch(top: int, root: str, *, sleep_s: float = 1.05, log=None) -> dict:
             if not version:
                 continue
             crates.append({"name": item["name"], "version": version,
-                           "downloads": int(item.get("downloads") or 0),
-                           "rank": len(crates) + 1})
+                           "downloads": int(item.get("downloads") or 0)})
         log(f"page {page}: {len(crates)} crates")
         page += 1
         if len(crates) >= top:
             break
         time.sleep(sleep_s)
+    crates.sort(key=lambda c: (-c["downloads"], c["name"]))
     crates = crates[:top]
+    for i, row in enumerate(crates, 1):
+        row["rank"] = i
     payload = {"source": API + "1", "fetched": util.iso(), "count": len(crates),
                "sort": "downloads", "crates": crates}
     util.write_json(os.path.join(root, RANKS), payload)
@@ -156,6 +173,7 @@ def fetch(top: int, root: str, *, sleep_s: float = 1.05, log=None) -> dict:
 
 
 def tier_slice(plan_data: dict, rows: list[dict], tier: str) -> list[dict]:
+    """The tier's ranks, in rank order. A slice of this list is a sample of it."""
     want = next((t for t in plan_data["_tiers"] if t["name"] == tier), None)
     if not want:
         names = ", ".join(t["name"] for t in plan_data["_tiers"])
@@ -170,9 +188,9 @@ def parse_events(lines) -> dict:
     """cargo's JSON stream into (first errors, build-finished).
 
     Only two record kinds matter: a compiler diagnostic at level `error`, which
-    is what excludes a crate, and `build-finished`, cargo's own elapsed seconds
-    for the whole check. A stream that ends without build-finished is a broken
-    measurement, so the caller sees `finished: None` rather than a zero.
+    is what excludes a crate, and `build-finished`. A stream that ends without
+    build-finished is a broken measurement, so the caller sees `finished: None`
+    rather than a zero.
     """
     errors, finished = [], None
     for line in lines:
@@ -204,51 +222,69 @@ def parse_events(lines) -> dict:
     return {"errors": errors, "finished": finished}
 
 
+def cargo_lines(stderr: str) -> list[str]:
+    """The lines cargo itself wrote: its `error:` and `Caused by:` records.
+
+    Everything else in a captured stderr is crate-authored -- build-script output
+    is echoed under `--- stderr` -- so only these lines may decide an outcome
+    that cargo did not express as a compiler diagnostic.
+    """
+    out = []
+    for line in (stderr or "").splitlines():
+        low = line.lower()
+        if low.startswith("error:") or low.startswith("error[") or low.startswith("caused by:"):
+            out.append(line.strip())
+    return out
+
+
 def classify(exit_code, events: dict, stderr: str, *, crate_dir: str = "",
              crate: str = "") -> dict:
     """One crate's outcome from its cargo exit, JSON stream, and stderr.
 
-    Order is the argument: a resolution failure is unavailable even when a
-    dependency's stale diagnostic is also in the stream, and an OOM kill is
-    declined even when cargo exits nonzero. Only a genuine compiler error about
-    the crate is a `failed` -- a coverage exclusion.
+    Order is the argument. A kernel kill or an allocation abort is the host, not
+    the crate. A build-script failure is the crate's own code and beats any
+    download-shaped text the script printed. A resolution failure is unavailable
+    even when a dependency's stale diagnostic is also in the stream. A compiler
+    diagnostic on the stream is a `failed` and is decided before any manifest
+    heuristic, because rustc's E0063 is literally "missing field ... in
+    initializer". Only what cargo says in its own voice, and only after the
+    diagnostics, can make a crate unavailable.
     """
     text = (stderr or "").lower()
     errors = events.get("errors") or []
+    own = cargo_lines(stderr)
+    joined = "\n".join(own).lower()
     if exit_code in (137, -9):
         return _out("declined", reason="killed (signal 9): the kernel took the process")
     if any(needle in text for needle in _OOM):
         return _out("declined", reason="rustc aborted on a failed memory allocation")
     if exit_code == 0:
         return _out("compiled")
-    # Unavailable is decided before the diagnostics: cargo can print a
-    # dependency's error and then fail to resolve a later package, and the crate
-    # was never reached, so that error is not evidence about its own code.
-    if any(needle in text for needle in _OFFLINE):
+    if any(needle in joined for needle in _BUILD_SCRIPT):
+        return _out("failed", reason="build-script",
+                    first_error=_first_line(own, "custom build"), error_count=1)
+    if any(needle in joined for needle in _OFFLINE):
         return _out("unavailable", reason="offline-miss",
-                    detail=_first_line(stderr, "no matching package"))
-    if any(needle in text for needle in _NETWORK):
-        return _out("unavailable", reason="network", detail=_first_line(stderr, "network"))
-    if any(needle in text for needle in _NO_LIB):
+                    detail=_first_line(own, "no matching package"))
+    if any(needle in joined for needle in _NETWORK):
+        return _out("unavailable", reason="network", detail=_first_line(own, "network"))
+    if any(needle in joined for needle in _NO_LIB):
         return _out("unavailable", reason="no-library-target",
-                    detail=_first_line(stderr, "no library"))
-    if any(needle in text for needle in _MANIFEST):
-        return _out("unavailable", reason="manifest", detail=_first_line(stderr, "manifest"))
+                    detail=_first_line(own, "library"))
     if errors:
         first = errors[0]
         origin = _origin(first.get("file"), crate_dir=crate_dir, crate=crate)
         return _out("failed", reason="compiler", error_code=first["code"],
                     first_error=_line(first), error_origin=origin,
                     error_count=len(errors))
-    if any(needle in text for needle in _BUILD_SCRIPT):
-        return _out("failed", reason="build-script",
-                    first_error=_first_line(stderr, "error"), error_count=1)
-    if any(needle in text for needle in _LINKER):
-        return _out("failed", reason="linker", first_error=_first_line(stderr, "error"),
+    if any(needle in joined for needle in _LINKER):
+        return _out("failed", reason="linker", first_error=_first_line(own, "linker"),
                     error_count=1)
-    if any(needle in text for needle in _RESOLVE):
-        return _out("unavailable", reason="resolve", detail=_first_line(stderr, "resolve"))
-    return _out("failed", reason="cargo", first_error=_first_line(stderr, "error"),
+    if any(needle in joined for needle in _MANIFEST):
+        return _out("unavailable", reason="manifest", detail=_first_line(own, "manifest"))
+    if any(needle in joined for needle in _RESOLVE):
+        return _out("unavailable", reason="resolve", detail=_first_line(own, "resolve"))
+    return _out("failed", reason="cargo", first_error=_first_line(own, "error"),
                 error_count=0)
 
 
@@ -265,11 +301,12 @@ def _line(error: dict) -> str:
     return (text + " " + (error.get("message") or "")).strip()[:300]
 
 
-def _first_line(stderr: str, needle_hint: str) -> str:
-    for line in (stderr or "").splitlines():
-        if line.lower().startswith("error") or needle_hint in line.lower():
+def _first_line(lines, needle_hint: str) -> str:
+    lines = list(lines or [])
+    for line in lines:
+        if needle_hint in line.lower():
             return line.strip()[:300]
-    return (stderr or "").strip().splitlines()[:1][0][:300] if (stderr or "").strip() else ""
+    return lines[0][:300] if lines else ""
 
 
 def _origin(file_name, *, crate_dir: str, crate: str) -> str:
@@ -287,7 +324,7 @@ def _origin(file_name, *, crate_dir: str, crate: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9_-]+", "-", crate)
     if stem and re.search(rf"(^|/){re.escape(stem)}[-\d]", path):
         return "crate"
-    if "/registry/src/" in path or "/target/" in path:
+    if "/registry/src/" in path or path.startswith("/target/") or "/target/" in path:
         return "dependency"
     return "unknown"
 
@@ -303,10 +340,13 @@ def summarize(tier: str, rows: list[dict], *, total: int, source: str,
     Two denominators, because they answer different questions: of every crate in
     the tier (does the subset cover the ecosystem?) and of the crates this host
     could actually test (does the compiler handle what it was given?). The
-    second must never be quoted alone -- it hides the crates that were missing.
+    second must never be quoted alone -- it hides the crates that were missing --
+    and when the run measured a sample of the tier, the tier fraction is a lower
+    bound and the verdict says so.
     """
+    size = tier_size if tier_size is not None else total
     counts = {"compiled": 0, "failed": 0, "unavailable": 0, "declined": 0, "skipped": 0}
-    codes, origins, reasons = {}, {}, {}
+    codes, origins, by_code, reasons, weights = {}, {}, {}, {}, {}
     weight = {"compiled": 0.0, "failed": 0.0, "unavailable": 0.0, "total": 0.0}
     rmeta_bytes = 0
     examples = {}
@@ -317,36 +357,44 @@ def summarize(tier: str, rows: list[dict], *, total: int, source: str,
         weight["total"] += seconds
         if status in weight:
             weight[status] += seconds
+        source_of_weight = row.get("weight_source")
+        if source_of_weight:
+            weights[source_of_weight] = weights.get(source_of_weight, 0) + 1
         if status == "failed":
             code = row.get("error_code") or "(no code)"
             codes[code] = codes.get(code, 0) + 1
             examples.setdefault(code, row.get("first_error") or "")
             origin = row.get("error_origin") or "unknown"
             origins[origin] = origins.get(origin, 0) + 1
+            by_code.setdefault(code, {})
+            by_code[code][origin] = by_code[code].get(origin, 0) + 1
         elif status == "unavailable":
             reason = row.get("reason") or "unknown"
             reasons[reason] = reasons.get(reason, 0) + 1
         if row.get("rmeta_bytes"):
             rmeta_bytes += int(row["rmeta_bytes"])
-    measured = counts["compiled"] + counts["failed"] + counts["unavailable"] + counts["declined"]
+    measured = sum(counts.values())
     testable = counts["compiled"] + counts["failed"]
+    is_sample = sampled or size != total
     return {
-        "tier": tier, "source": source, "total": total, "measured": measured,
-        "tier_size": tier_size if tier_size is not None else total,
-        "sampled": sampled or (tier_size is not None and tier_size != total),
-        "budget_exhausted": budget_exhausted, "counts": counts,
-        "fraction_compiled_of_total": _ratio(counts["compiled"], total),
-        "fraction_failed_of_total": _ratio(counts["failed"], total),
-        "fraction_unavailable_of_total": _ratio(counts["unavailable"], total),
+        "tier": tier, "source": source, "total": total, "tier_size": size,
+        "measured": measured, "sampled": is_sample, "budget_exhausted": budget_exhausted,
+        "counts": counts,
+        # Both denominators, each carrying the numbers it divides.
+        "fraction_compiled_of_tier": _ratio(counts["compiled"], size),
+        "fraction_compiled_of_run": _ratio(counts["compiled"], total),
         "fraction_compiled_of_testable": _ratio(counts["compiled"], testable),
         "weight_s": {k: round(v, 3) for k, v in weight.items()},
         "fraction_compiled_by_weight": _ratio(weight["compiled"], weight["total"]),
+        "weight_source": dict(sorted(weights.items())),
         "error_histogram": dict(sorted(codes.items(), key=lambda kv: (-kv[1], kv[0]))),
         "error_origin": dict(sorted(origins.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "error_origins_by_code": {c: dict(sorted(v.items(), key=lambda kv: (-kv[1], kv[0])))
+                                  for c, v in sorted(by_code.items())},
         "unavailable_histogram": dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
         "error_examples": examples,
         "rmeta_bytes": rmeta_bytes,
-        "weak": _weaknesses(counts, total, sampled or (tier_size is not None and tier_size != total)),
+        "weak": _weaknesses(counts, size, total, is_sample, weights),
     }
 
 
@@ -354,22 +402,27 @@ def _ratio(n, d) -> float | None:
     return round(n / d, 4) if d else None
 
 
-def _weaknesses(counts: dict, total: int, sampled: bool = False) -> list[str]:
+def _weaknesses(counts: dict, size: int, total: int, sampled: bool, weights: dict) -> list[str]:
     """The reasons a fraction in this tier cannot be quoted as a coverage claim."""
     out = []
     if sampled:
-        out.append(f"this is a {total}-crate sample, not the whole tier: the fraction "
-                   f"describes the ranks measured, not every crate in it")
+        out.append(f"this run measured {total} of the tier's {size} ranks: the tier "
+                   f"fraction is a lower bound over {size} crates, not a result over {total}")
     if counts["skipped"]:
-        out.append(f"{counts['skipped']} of {total} crates were never attempted "
+        out.append(f"{counts['skipped']} of {total} crates in this run were never attempted "
                    f"(the budget ran out)")
     if counts["unavailable"]:
-        out.append(f"{counts['unavailable']} of {total} crates were unavailable, not "
-                   f"excluded: the fraction compiled is over {total - counts['unavailable']} "
-                   f"measurable crates, not {total}")
+        out.append(f"{counts['unavailable']} of {total} crates in this run were unavailable, "
+                   f"not excluded: the fraction compiled is over the "
+                   f"{total - counts['unavailable']} measurable crates, not {total}")
     if counts["declined"]:
         out.append(f"{counts['declined']} of {total} crates were declined by the host "
                    f"(memory or timeout), so the host bounded the tier, not the compiler")
+    if weights.get("wall"):
+        measured = sum(weights.values())
+        out.append(f"{weights['wall']} of {measured} weighted rows fell back to wall time, "
+                   f"not cargo --timings: the weight fraction mixes two units and is a "
+                   f"lower-bound estimate")
     if not any(counts.values()):
         out.append("no crate in this tier was measured")
     return out
@@ -378,12 +431,15 @@ def _weaknesses(counts: dict, total: int, sampled: bool = False) -> list[str]:
 def verdict(summary: dict, *, count_bar: float = 0.90, weight_bar: float = 0.80) -> dict:
     """The plan's own bar: under 90% by count or 80% by weight is "too narrow".
 
-    Returns the verdict and the margin, so the answer is a comparison, not a
-    phrase. A verdict computed over a truncated tier is labelled `provisional`.
+    The count bar is applied to the tier denominator, so a sample cannot clear
+    it. A verdict is provisional when the tier was sampled, truncated by the
+    budget, or bounded by the host: those are not results about the compiler.
     """
-    by_count = summary["fraction_compiled_of_total"]
+    by_count = summary["fraction_compiled_of_tier"]
     by_weight = summary["fraction_compiled_by_weight"]
-    provisional = bool(summary["budget_exhausted"]) or bool(summary["counts"]["skipped"])
+    counts = summary["counts"]
+    provisional = bool(summary["sampled"] or summary["budget_exhausted"]
+                       or counts["skipped"] or counts["declined"])
     missing = [k for k, v in (("count", by_count), ("weight", by_weight)) if v is None]
     if missing:
         return {"verdict": "no_measurement", "provisional": True,
@@ -407,38 +463,45 @@ def report_markdown(result: dict) -> str:
              f"run `{result.get('run', '-')}`, written {result.get('written', '-')}.",
              ""]
     for s in result.get("tiers") or []:
-        head = f"## {s['tier']} — {s['total']} crates by download rank"
-        if s.get("sampled"):
-            head += f" (a sample of the tier's {s['tier_size']})"
-        lines += [head, ""]
         c = s["counts"]
-        lines += ["| outcome | crates | share of tier |", "|---|---:|---:|"]
+        head = f"## {s['tier']} — {s['total']} of {s['tier_size']} crates measured"
+        lines += [head, ""]
+        lines += ["| outcome | crates | share of this run |", "|---|---:|---:|"]
         for key in ("compiled", "failed", "unavailable", "declined", "skipped"):
-            share = pct(_ratio(c[key], s["total"]))
-            lines.append(f"| {key} | {c[key]} | {share} |")
+            lines.append(f"| {key} | {c[key]} | {pct(_ratio(c[key], s['total']))} |")
         lines += ["",
-                  f"- **compiled, of every crate in the tier:** "
-                  f"{pct(s['fraction_compiled_of_total'])}",
+                  f"- **compiled, of the whole tier:** "
+                  f"{pct(s['fraction_compiled_of_tier'])} "
+                  f"({c['compiled']} of {s['tier_size']} ranks"
+                  + (", a lower bound: this run measured a sample"
+                     if s["sampled"] else "") + ")",
+                  f"- **compiled, of this run's crates:** "
+                  f"{pct(s['fraction_compiled_of_run'])} ({c['compiled']} of {s['total']})",
                   f"- **compiled, of the crates this host could test:** "
                   f"{pct(s['fraction_compiled_of_testable'])} "
                   f"({c['compiled']} of {c['compiled'] + c['failed']})",
                   f"- **compiled by build-time weight:** "
                   f"{pct(s['fraction_compiled_by_weight'])} "
                   f"({s['weight_s']['compiled']:.1f} s of {s['weight_s']['total']:.1f} s "
-                  f"cargo's own `build-finished` elapsed)",
+                  f"of cargo `--timings` unit seconds, build scripts excluded)",
+                  "",
+                  "Weight source per row: "
+                  + (", ".join(f"`{k}` {v}" for k, v in s["weight_source"].items()) or "none"),
                   ""]
         v = s.get("verdict") or {}
         if v.get("verdict"):
             lines.append(f"- **verdict:** {v['verdict']}"
-                         + (" (provisional: the tier was truncated)" if v.get("provisional") else ""))
+                         + (" (provisional: sampled, truncated or host-bounded)"
+                            if v.get("provisional") else ""))
             lines.append("")
         if s["error_histogram"]:
             lines += ["| first error | crates | where the span lived | first line |",
                       "|---|---:|---|---|"]
-            origins = s["error_origin"]
             for code, n in s["error_histogram"].items():
+                origins = ", ".join(f"{k} {v}" for k, v in
+                                    s["error_origins_by_code"].get(code, {}).items())
                 example = (s["error_examples"].get(code) or "").replace("|", "\\|")[:160]
-                lines.append(f"| `{code}` | {n} | {origins} | {example} |")
+                lines.append(f"| `{code}` | {n} | {origins or '-'} | {example} |")
             lines.append("")
         if s["unavailable_histogram"]:
             lines.append("Unavailable (not exclusions): "
@@ -478,7 +541,8 @@ def _blind_spots() -> list[str]:
         "so a bin-only crate is `unavailable` (`no-library-target`) rather than "
         "excluded, and a library's `[[bin]]` targets are not compiled.",
         "- **Version drift.** The newest stable version of each crate is used, not "
-        "the version a real project's lock file pins.",
+        "the version a real project's lock file pins. In cache mode the version "
+        "actually used is the one on the local disk; it is recorded per row.",
         "",
     ]
 

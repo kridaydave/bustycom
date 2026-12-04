@@ -117,10 +117,13 @@ def cached_source(name: str, version: str) -> str | None:
 
 
 def _version_key(path: str):
-    m = re.search(r"-(\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.+-]+)?)$", os.path.basename(path))
+    """Sort key for a cached crate directory: a release sorts above its pre-releases."""
+    m = re.search(r"-(\d+(?:\.\d+)*)(?:[-+]([0-9A-Za-z.+-]+))?$", os.path.basename(path))
     if not m:
-        return ()
-    return tuple(int(x) if x.isdigit() else -1 for x in re.split(r"[.+-]", m.group(1)))
+        return ((), 0, "")
+    numbers = tuple(int(x) for x in m.group(1).split("."))
+    tail = m.group(2) or ""
+    return (numbers, 1 if not tail else 0, tail)
 
 
 def version_of(source_dir: str, name: str) -> str:
@@ -231,12 +234,14 @@ def check(args) -> int:
     # target dir from another crate's tree. Removing just this package's
     # artifacts makes this a fresh compile of the crate while every dependency
     # stays warm, which is what lets --timings price the crate's own work.
+    clean_exit = None
     try:
-        subprocess.run(["cargo", "clean", "-p", name, "--manifest-path", manifest],
-                       cwd=directory, env=env, capture_output=True, text=True,
-                       timeout=min(120.0, args.timeout_s))
-    except (OSError, subprocess.SubprocessError):
-        pass
+        cleaned = subprocess.run(["cargo", "clean", "-p", name, "--manifest-path", manifest],
+                                 cwd=directory, env=env, capture_output=True, text=True,
+                                 timeout=min(120.0, args.timeout_s))
+        clean_exit = cleaned.returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        clean_exit = f"error: {str(exc)[:120]}"
     argv = ["cargo", "check", "--message-format=json", "--timings",
             "--manifest-path", manifest]
     started = time.time()
@@ -270,6 +275,7 @@ def check(args) -> int:
         "weight_source": "cargo-timings" if weights.get("unit_s") is not None else None,
         "wall_s": wall, "rmeta_bytes": rmeta, "checked": util.iso(),
         "toolchain": args.toolchain, "version_used": meta.get("version_used"),
+        "clean_exit": clean_exit,
     })
     if args.progress:
         print(f"{meta['rank']:>5} {name:<40} {outcome['status']:<12} "
@@ -317,7 +323,8 @@ def unit_weights(target: str, name: str) -> dict:
         return {}
     path = max(files, key=lambda p: os.path.getmtime(p))
     try:
-        text = open(path, errors="replace").read()
+        with open(path, errors="replace") as f:
+            text = f.read()
     except OSError:
         return {}
     match = _UNITS.search(text)
@@ -335,6 +342,16 @@ def unit_weights(target: str, name: str) -> dict:
     return {"unit_s": round(sum(float(u.get("duration") or 0.0) for u in mine), 4),
             "targets": sorted({str(u.get("target", "")).strip() or "lib" for u in mine}),
             "version": mine[0].get("version")}
+
+
+def window(entries: list[dict], offset: int, limit: int | None) -> list[dict]:
+    """The ranks this run measures: `offset` into the tier, `limit` of them, or all.
+
+    `limit=None` means the whole rest of the tier. A limit of 0 would mean "measure
+    nothing", which no run ever wants, so it is not a value the flag produces.
+    """
+    end = offset + limit if limit else None
+    return entries[offset:end]
 
 
 # --- plan generation --------------------------------------------------------
@@ -403,7 +420,9 @@ def rows_for(tier: str, entries: list[dict], missing: dict, run_path: str | None
         weight = result.get("unit_s")
         if weight is None:
             weight = (sample.get("wall_ms") or 0) / 1000.0
-        out.append({**base, **result, "weight_s": weight})
+        out.append({**base, **result, "weight_s": weight,
+                    "weight_source": result.get("weight_source")
+                    or ("cargo-timings" if result.get("unit_s") is not None else "wall")})
     return out
 
 
@@ -434,8 +453,10 @@ def cmd_fetch(args):
 
 def cmd_plan(args):
     plan_data = coverage.plan(ROOT)
-    entries = coverage.tier_slice(plan_data, coverage.ranks(ROOT),
-                                  args.tier)[args.offset:][:args.limit]
+    entries = window(coverage.tier_slice(plan_data, coverage.ranks(ROOT), args.tier),
+                     args.offset, args.limit)
+    if not entries:
+        _fail(f"{args.tier} resolved to zero crates; nothing would be measured")
     missing, kept = {}, []
     for row in entries:
         _, reason = prepare(ROOT, args.tier, row, args.source)
@@ -464,7 +485,11 @@ def cmd_run(args):
            "cost": {"per_run_usd": None, "basis": ""}}
 
     for tier in tiers:
-        entries = coverage.tier_slice(plan_data, ranks, tier)[args.offset:][:args.limit]
+        entries = window(coverage.tier_slice(plan_data, ranks, tier),
+                         args.offset, args.limit)
+        if not entries:
+            _fail(f"{tier} resolved to zero crates; nothing would be measured")
+        budget_s = _budget(plan_data, tier, args.budget_s)
         missing, kept = {}, []
         for row in entries:
             _, reason = prepare(ROOT, tier, row, args.source)
@@ -480,7 +505,7 @@ def cmd_run(args):
         if data["cases"]:
             log(f"{tier}: run {path}")
             done = subprocess.run([os.path.join(ROOT, "busty"), "run", "--plan", path,
-                                   "--budget-s", str(args.budget_s), "--json"],
+                                   "--budget-s", str(budget_s), "--json"],
                                   cwd=ROOT, capture_output=True, text=True)
             try:
                 payload = json.loads(done.stdout)
@@ -497,14 +522,29 @@ def cmd_run(args):
                                  status=status, tier_size=_tier_size(plan_data, tier),
                                  sampled=bool(args.limit or args.offset))
         out["tiers"].append(summary)
-        log(f"{tier}: compiled {summary['counts']['compiled']}/{summary['total']} "
-            f"({coverage.pct(summary['fraction_compiled_of_total'])})")
+        if not summary["total"]:
+            _fail(f"{tier} measured zero crates; an empty tier is not a coverage result", 2)
+        log(f"{tier}: compiled {summary['counts']['compiled']}/{summary['total']} in this run "
+            f"({coverage.pct(summary['fraction_compiled_of_run'])}), "
+            f"{coverage.pct(summary['fraction_compiled_of_tier'])} of the tier")
         if status in ("budget_exhausted", "interrupted"):
             out["status"] = status
 
     out["toolchain"] = {**rustc_facts(toolchain), "pinned": toolchain}
     out["cost"] = _cost(out, plan_data)
     _finish(out, args)
+
+
+def _budget(plan_data: dict, tier: str, override: float | None) -> float:
+    """The tier's wall budget: the flag, else the plan's per-tier number.
+
+    The plan owns it because the workflow must not carry a literal that is
+    narrower than the tier's own projection: a weekly 1k run under a 30-minute
+    budget would exit 3 truncated, and a green step is not a measured tier.
+    """
+    if override:
+        return float(override)
+    return float((plan_data.get("budgets") or {}).get(tier) or 1800)
 
 
 def _cost(out: dict, plan_data: dict) -> dict:
@@ -537,13 +577,18 @@ def _finish(out: dict, args):
     util.write_json(os.path.join(base, "coverage.json"), small)
     with open(os.path.join(base, "coverage.md"), "w") as f:
         f.write(coverage.report_markdown(out))
+    if not any(s.get("total") for s in out["tiers"]):
+        _fail("the run measured zero crates; an empty tier is not a coverage result", 2,
+              path=base, tiers=out["tiers"])
     _emit({"run": out.get("run"), "path": base, "status": out["status"],
            "report": os.path.join(base, "coverage.md"), "cost": out.get("cost"),
            "tiers": [{k: s.get(k) for k in
                       ("tier", "total", "tier_size", "sampled", "counts", "weight_s",
-                       "fraction_compiled_of_total", "fraction_compiled_of_testable",
-                       "fraction_compiled_by_weight", "error_histogram", "error_origin",
-                       "error_examples", "unavailable_histogram", "verdict")}
+                       "weight_source", "fraction_compiled_of_tier",
+                       "fraction_compiled_of_run", "fraction_compiled_of_testable",
+                       "fraction_compiled_by_weight", "error_histogram",
+                       "error_origins_by_code", "error_examples",
+                       "unavailable_histogram", "verdict")}
                      for s in out["tiers"]]},
           args, lambda d: coverage.report_markdown(out))
     sys.exit(0 if out["status"] == "ok" else 3)
@@ -618,7 +663,8 @@ def main(argv=None):
     s = add("plan", cmd_plan, help="prepare and expand one tier without running it")
     s.add_argument("--tier", default="top-100")
     s.add_argument("--source", choices=["cache", "network"], default="cache")
-    s.add_argument("--limit", type=int, default=0)
+    s.add_argument("--limit", type=int, default=None,
+                   help="measure only this many ranks; default: the whole tier")
     s.add_argument("--offset", type=int, default=0,
                    help="skip this many ranks into the tier, to sample its tail")
     s.add_argument("--offline", action="store_true")
@@ -627,12 +673,14 @@ def main(argv=None):
     s = add("run", cmd_run, help="prepare, measure, and report one tier")
     s.add_argument("--tier", default="top-100")
     s.add_argument("--source", choices=["cache", "network"], default="network")
-    s.add_argument("--limit", type=int, default=0)
+    s.add_argument("--limit", type=int, default=None,
+                   help="measure only this many ranks; default: the whole tier")
     s.add_argument("--offset", type=int, default=0,
                    help="skip this many ranks into the tier, to sample its tail")
     s.add_argument("--offline", action="store_true")
     s.add_argument("--timeout-s", type=float, default=300)
-    s.add_argument("--budget-s", type=float, default=900)
+    s.add_argument("--budget-s", type=float, default=None,
+                   help="wall budget; default: the tier's budget in coverage/plan.json")
 
     s = add("check", check, help="measure one prepared crate")
     s.add_argument("--dir", required=True)
