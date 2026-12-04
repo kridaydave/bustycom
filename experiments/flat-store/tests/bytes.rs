@@ -164,6 +164,36 @@ fn entry_sizes_are_the_prototypes_byte_costs() {
 }
 
 #[test]
+fn an_exact_reservation_holds_the_row_count_and_no_more() {
+    // The HIR row is the one the memory ceiling reads. `capacity_bytes` here is
+    // a doubling vector's next growth step, which is why the ladder read 25.65%
+    // slack at 10k lines and 40.73% at 500k; reserving the count the caller
+    // already knows is what makes the row held bytes instead of a reservation.
+    let rows = 1_000;
+    let mut store = Store::new();
+    let file = store.add_file("scale.rs", 1 << 20);
+    let span = Span::new(file, 0, 1);
+    let def = define(&mut store, 7, "scale");
+    store.reserve_hir(rows);
+    let reserved = store.bytes().hir.capacity_bytes;
+    for _ in 0..rows {
+        let _ = store.push_hir(HirKind::Expr, span, def);
+    }
+    let bytes = store.bytes();
+    assert_eq!(
+        bytes.hir.capacity_bytes, reserved,
+        "a push inside the reservation reallocated: {} B before, {} B after",
+        reserved, bytes.hir.capacity_bytes
+    );
+    assert_eq!(
+        bytes.hir.capacity_bytes,
+        rows * size_of::<HirData>(),
+        "an exact reservation of {rows} rows is not {rows} rows of capacity"
+    );
+    assert_eq!(bytes.hir.len_bytes, bytes.hir.capacity_bytes);
+}
+
+#[test]
 fn per_entry_resident_cost_at_a_populated_store() {
     let mut store = Store::new();
     let file = store.add_file("scale.rs", 1 << 20);

@@ -31,6 +31,25 @@ impl<T, I: ArenaId> Arena<T, I> {
         }
     }
 
+    /// Reserve exactly `entries` slots, for a caller that knows its row count.
+    ///
+    /// `capacity()` is the next step of the vector's growth curve, so a report
+    /// that quotes it is quoting an allocation policy: 25.65% slack at 10k
+    /// lines and 40.73% at 500k, because those live counts sit below and above a
+    /// power of two. A caller that counts first reserves the count, and then the
+    /// capacity it reports is the bytes its rows hold.
+    pub fn reserve_exact(&mut self, entries: usize) {
+        if entries <= self.data.len() {
+            return;
+        }
+        let before = self.data.capacity();
+        self.data.reserve_exact(entries - self.data.len());
+        let after = self.data.capacity();
+        if after > before {
+            self.ever_allocated_bytes += (after - before) * size_of::<T>();
+        }
+    }
+
     pub fn push(&mut self, value: T) -> I {
         let before = self.data.capacity();
         self.data.push(value);

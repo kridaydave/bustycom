@@ -702,7 +702,20 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         ));
     }
 
+    // Size the HIR arena to the node count before filling it. The count is the
+    // same `count::count` over the same files with a sink that pushes nothing,
+    // so the arena's capacity is its row count and the reported slack is zero:
+    // a doubling vector would have reserved the next step of its growth curve
+    // instead, which reads as 25.65% slack at 10k lines and 40.73% at 500k.
+    let mut sizing = Counts::default();
+    for path in &files {
+        let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let rel = rel_name(root, path);
+        sizing.add(count::count(&text, &module_for(&rel), &mut count::Discard));
+    }
+
     let mut store = Store::new();
+    store.reserve_hir(sizing.nodes() as usize);
     let mut counts = Counts::default();
     let mut source_bytes = 0u64;
     let unknown = store.prim_ty(PrimTy::U8);
@@ -721,11 +734,7 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
 
     for path in &files {
         let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_name(root, path);
         let bytes = text.len();
         source_bytes += bytes as u64;
         lines += text
@@ -822,6 +831,14 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
 /// Ingest every `.rs` file under `root` and report.
 pub fn measure(root: &Path) -> Result<Report, String> {
     measure_with_store(root).map(|(_, report)| report)
+}
+
+/// A file's path under the tree, in the form its spans and file table use.
+fn rel_name(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {

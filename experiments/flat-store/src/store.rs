@@ -406,6 +406,17 @@ impl Store {
 
     // ---- HIR ----------------------------------------------------------------
 
+    /// Reserve the HIR arena for exactly `entries` nodes.
+    ///
+    /// The HIR row is the one the memory ceiling reads, and a tree's node count
+    /// is known before its nodes are pushed, so this arena is sized to the count
+    /// rather than to the growth curve. The other arenas keep the vector's own
+    /// growth: they carry no ceiling, and sizing them would need counts the
+    /// ingest takes no pass over.
+    pub fn reserve_hir(&mut self, entries: usize) {
+        self.hir.reserve_exact(entries);
+    }
+
     pub fn push_hir(&mut self, kind: HirKind, span: Span, def: DefId) -> HirId {
         self.hir.push(HirData { kind, span, def })
     }
