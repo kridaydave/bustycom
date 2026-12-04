@@ -107,6 +107,50 @@ class PeaksTest(unittest.TestCase):
         self.assertGreater(rec["maxrss_kb"], 0)
         self.assertGreater(rec["tree_rss_kb"], 0)
         self.assertGreater(rec["tree_pss_kb"], 0)
+        self.assertGreater(rec["pss_samples"], 0)
+
+    def test_a_one_to_three_ms_process_is_measured_or_unmeasured_never_zero(self):
+        # /bin/true lives 1-3 ms, inside what used to be one 20 ms poll interval.
+        # The eager sampler usually catches it; when it does not, the row carries
+        # null and a reason instead of a zero the gate would read as a failure.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 5}, "cases": [
+            {"group": "short", "variant": "true", "run": ["/bin/true"]}]}, tmp)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(meta["counts"]["failed"], 0)
+        self.assertEqual(len(rows), 5)
+        for row in rows:
+            self.assertIn("pss_samples", row)
+            if row["pss_samples"] == 0:
+                self.assertIsNone(row["tree_pss_kb"])
+                self.assertIn("poll interval", row["tree_pss_unmeasured"])
+            else:
+                self.assertGreater(row["tree_pss_kb"], 0)
+        got = gate.check(rows, expected=["short/true"])
+        self.assertTrue(got["ok"], got["failed"])
+
+    def test_a_twenty_to_fifty_ms_process_records_pss_samples(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 3}, "cases": [
+            {"group": "short", "variant": "sleep", "run": ["/bin/sh", "-c", "sleep 0.05"]}]}, tmp)
+        self.assertEqual(meta["counts"]["failed"], 0)
+        for row in rows:
+            self.assertGreater(row["pss_samples"], 0)
+            self.assertGreater(row["tree_pss_kb"], 0)
+        self.assertTrue(gate.check(rows, expected=["short/sleep"])["ok"])
+
+    def test_a_killed_process_still_fails_the_gate(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 1}, "cases": [
+            {"group": "short", "variant": "killed", "run": ["/bin/sh", "-c", "kill -9 $$"]}]}, tmp)
+        self.assertEqual(rows[0]["exit"], -9)
+        self.assertIn("killed", gate.exhaustion(rows[0]))
+        got = gate.check(rows, expected=["short/killed"], declinable=False)
+        self.assertFalse(got["ok"])
+        self.assertIn("exit=-9", got["failed"][0])
 
     def test_summary_names_the_peaks(self):
         tmp = tempfile.mkdtemp()
@@ -709,6 +753,41 @@ class GateTest(unittest.TestCase):
         self.assertFalse(got["ok"])
         self.assertIn("maxrss_kb is null", got["failed"][0])
         got = gate.check([self.row(tree_pss_kb=0)], expected=["10k/rlib"])
+        self.assertIn("tree_pss_kb is null", got["failed"][0])
+
+    def test_an_unmeasured_pss_after_a_clean_short_exit_passes(self):
+        # The process exited 0 with its exact ru_maxrss before a Pss sample
+        # landed: null PSS is honest and does not by itself fail the row.
+        row = self.row(tree_pss_kb=None, pss_samples=0,
+                       tree_pss_unmeasured="the process tree exited inside one poll interval")
+        got = gate.check([row], expected=["10k/rlib"])
+        self.assertTrue(got["ok"], got["failed"])
+        self.assertIsNone(got["cases"][0]["tree_pss_kb"])
+        self.assertIn("poll interval", got["cases"][0]["unmeasured"])
+
+    def test_the_floor_may_record_unmeasured_pss_but_not_decline(self):
+        # `rustc --version` on a busy host can exit before the poller sees it;
+        # that is not a memory decline, and its exact maxrss still grounds the
+        # floor, so declinable=False does not turn the honest null into a failure.
+        row = self.row(case="floor/rustc_version", group="floor", variant="rustc_version",
+                       tree_pss_kb=None, pss_samples=0,
+                       tree_pss_unmeasured="the process tree exited inside one poll interval")
+        self.assertTrue(gate.check([row], expected=["floor/rustc_version"],
+                                   declinable=False)["ok"])
+
+    def test_an_unmeasured_pss_does_not_excuse_a_missing_maxrss(self):
+        row = self.row(maxrss_kb=None, tree_pss_kb=None, pss_samples=0,
+                       tree_pss_unmeasured="the process tree exited inside one poll interval")
+        got = gate.check([row], expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertIn("maxrss_kb is null", got["failed"][0])
+
+    def test_a_sampled_case_with_a_zero_pss_still_fails(self):
+        # The sampler saw the process and read no Pss: that is a broken
+        # measurement, not a process too short to poll.
+        row = self.row(tree_pss_kb=0, pss_samples=3)
+        got = gate.check([row], expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
         self.assertIn("tree_pss_kb is null", got["failed"][0])
 
     def test_a_glob_that_matched_nothing_fails(self):

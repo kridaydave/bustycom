@@ -6,6 +6,14 @@ sum of `Pss` over the process tree, so both survive a busy runner. A case fails
 the gate when either peak is null, when a glob its plan asked for matched no
 file, or when it failed for a reason that is not a declined metric.
 
+One null is honest rather than a failure: a case that exited 0, carries its exact
+`maxrss_kb`, and recorded `pss_samples == 0` was shorter than one poll interval,
+so polling could not observe it. Its `tree_pss_kb` stays null with a
+`tree_pss_unmeasured` reason and does not by itself fail the tier, because
+`ru_maxrss` is the exact peak for that process. A case that did land a sample
+but whose PSS is still null or zero fails as before: the sampler saw it and
+recorded nothing, which is a broken measurement.
+
 A declined metric is one case that died asking the kernel for memory: the
 kernel's SIGKILL, or an abort whose stderr names the allocation. That is decided
 per row, never per case, so a sibling rep of the same case still has to pass
@@ -20,6 +28,26 @@ PEAKS = ("maxrss_kb", "tree_pss_kb")
 # both halves so a compile error or a probe assertion that merely mentions memory
 # is not excused as a ceiling.
 _ALLOC = ("memory allocation of ", "bytes failed")
+
+# What a row says when the poller could not observe PSS at all; the row's own
+# reason wins when it carries one.
+_UNMEASURED_PSS = ("the process tree exited inside one poll interval, so no Pss "
+                   "sample landed; ru_maxrss is the exact peak")
+
+
+def pss_unmeasured(row) -> bool:
+    """True when a clean process exited before the sampler could read its Pss.
+
+    Only a process that exited 0 with its exact `ru_maxrss` qualifies: polling
+    cannot observe a process shorter than its interval, and `ru_maxrss` is the
+    exact peak for it, so null PSS is the honest record. A row with a sample
+    (`pss_samples` > 0), a nonzero exit, or no exact maxrss keeps the old rule.
+    """
+    return (row.get("pss_samples") == 0
+            and row.get("exit") == 0
+            and row.get("status") == "ok"
+            and bool(row.get("maxrss_kb"))
+            and not row.get("tree_pss_kb"))
 
 
 def exhaustion(row) -> str:
@@ -82,16 +110,22 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
             counted["declined"] += 1
             cases.append({"case": case, "status": row.get("status"), "rep": row.get("rep"),
                           "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
-                          "tree_pss_kb": row.get("tree_pss_kb"), "sizes": {},
+                          "tree_pss_kb": row.get("tree_pss_kb"),
+                          "pss_samples": row.get("pss_samples"), "sizes": {},
                           "failures": [], "declined": declined_rows[key]})
             continue
         reasons = []
+        unmeasured = ""
         if row.get("status") != "ok" or row.get("exit") != 0:
             detail = row.get("fail") or f"exit={row.get('exit')}"
             reasons.append(f"failed: {row.get('status')} ({detail})")
         for peak in PEAKS:
-            if not row.get(peak):
-                reasons.append(f"{peak} is null")
+            if row.get(peak):
+                continue
+            if peak == "tree_pss_kb" and pss_unmeasured(row):
+                unmeasured = row.get("tree_pss_unmeasured") or _UNMEASURED_PSS
+                continue
+            reasons.append(f"{peak} is null")
         for pattern, size in (row.get("sizes") or {}).items():
             size = size or {}
             if not size.get("files"):
@@ -109,8 +143,11 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
         entry = {"case": case, "status": row.get("status"), "rep": row.get("rep"),
                  "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                  "tree_pss_kb": row.get("tree_pss_kb"),
+                 "pss_samples": row.get("pss_samples"),
                  "sizes": {p: (s or {}).get("files") for p, s in (row.get("sizes") or {}).items()},
                  "failures": reasons}
+        if unmeasured:
+            entry["unmeasured"] = unmeasured
         cases.append(entry)
         if reasons:
             failures.append(f"{case} rep {row.get('rep')}: " + "; ".join(reasons))

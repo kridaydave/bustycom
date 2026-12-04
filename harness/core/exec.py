@@ -9,6 +9,11 @@ Two peaks, two meanings:
                 count once per process, so a parallel build is overstated
   tree_pss_kb   the sum of Pss from smaps_rollup over the tree, sampled: shared
                 pages are split by mapping, so it does not overstate a build
+
+A process shorter than one poll interval cannot be sampled at all. The sampler
+polls eagerly (1 ms for the first 20 ms, then 20 ms), and when even that misses
+a 6 ms `rustc --version` the row says so: `tree_pss_kb` is null, never a
+fabricated zero, and `pss_samples` counts what the sampler actually read.
 """
 
 import os
@@ -74,22 +79,35 @@ def tree_pss_kb(root_pid: int) -> int:
 class _Sampler(threading.Thread):
     daemon = True
 
+    # Sample eagerly: a 6 ms `rustc --version` exits inside a single 20 ms
+    # interval. A 1 ms cadence for the first 20 ms gets a short process a few
+    # readings, then the existing 20 ms cadence takes over.
+    FAST_INTERVAL_S = 0.001
+    FAST_WINDOW_S = 0.02
+    SLOW_INTERVAL_S = 0.02
+
     def __init__(self, pid: int):
         super().__init__()
         self.pid, self.peak, self.peak_pss = pid, 0, 0
         # A tree smaller than a page of PSS is still a real peak; only "never
-        # sampled" is reported as 0, so a tiny process does not look unmeasured.
+        # sampled" is reported, so a tiny process does not look unmeasured.
         self.pss_seen = False
+        # How many readings actually carried a Pss, so a run the poller missed
+        # is evidence instead of a zero that impersonates a measurement.
+        self.pss_samples = 0
         self.stop = threading.Event()
 
     def run(self):
+        started = time.perf_counter()
         while not self.stop.is_set():
             rss, pss = _tree_kb(self.pid)
             self.peak = max(self.peak, rss)
             if pss:
                 self.pss_seen = True
+                self.pss_samples += 1
             self.peak_pss = max(self.peak_pss, pss)
-            self.stop.wait(0.02)
+            fast = time.perf_counter() - started < self.FAST_WINDOW_S
+            self.stop.wait(self.FAST_INTERVAL_S if fast else self.SLOW_INTERVAL_S)
 
 
 def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
@@ -162,6 +180,7 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
                 pass
         return text
 
+    pss_samples = sampler.pss_samples if sampler else None
     rec = {
         "wall_ms": round(wall_ms, 4),
         "user_ms": round(ru.ru_utime * 1000, 4) if ru else None,
@@ -171,10 +190,18 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         "maxrss_kb": ru.ru_maxrss if ru else None,
         # Sampled tree peaks; RSS double counts shared pages, PSS does not.
         "tree_rss_kb": sampler.peak if sampler and sampler.peak > 1024 else 0,
-        "tree_pss_kb": sampler.peak_pss if sampler and sampler.pss_seen else 0,
+        # A peak the sampler never observed is null, not zero: a number the
+        # harness did not measure must never look like one it did.
+        "tree_pss_kb": sampler.peak_pss if sampler and sampler.pss_seen else None,
+        "pss_samples": pss_samples,
         "exit": os.waitstatus_to_exitcode(status) if status is not None else None,
         "timed_out": timed_out,
     }
+    if pss_samples == 0:
+        rec["tree_pss_unmeasured"] = (
+            f"the process tree exited inside one poll interval "
+            f"({wall_ms:.1f} ms wall), so no Pss sample landed; "
+            f"ru_maxrss is the exact peak")
     rec["stdout"] = slurp(out_file)
     rec["stderr"] = slurp(err_file)
     return finish(rec, capture_head)
