@@ -1394,6 +1394,120 @@ class StderrKeepTest(unittest.TestCase):
         self.assertGreater(len(text), 2000)
         self.assertIn("row 0199", text)
 
+    def test_every_rep_keeps_its_own_whole_table(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        counter = os.path.join(tmp, "rep-count")
+        # Two reps that print different boundaries. The second rep's table must
+        # not overwrite the first's, and each rep's boundary must stay with it.
+        row = stub(os.path.join(tmp, "table.sh"),
+                   f'i=$(cat {counter} 2>/dev/null || echo 0)\n'
+                   f'i=$((i+1))\n'
+                   f'echo $i > {counter}\n'
+                   'echo "time: {\\"pass\\":\\"codegen_crate\\",\\"time\\":0.1,'
+                   '\\"rss_start\\":1024000,\\"rss_end\\":$(($i*1024000))}" >&2\n'
+                   'echo "time: {\\"pass\\":\\"total\\",\\"time\\":0.2,'
+                   '\\"rss_start\\":1024000,\\"rss_end\\":1024000}" >&2\n')
+        result, _, rows = run_plan({"name": "reps", "slug": "reps", "order": "sequential",
+                                    "toolchain": "stable",
+                                    "defaults": {"reps": 2, "warmup": 0, "timeout_s": 60},
+                                    "cases": [{"group": "t", "variant": "time_passes",
+                                               "kind": "probe", "capture": 0,
+                                               "run": [row]}]}, tmp)
+        numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        table = numbers["probes"]["time_passes_by_case"]["t/time_passes"]
+        self.assertEqual(sorted(table["by_rep"]), ["1", "2"])
+        self.assertEqual(table["by_rep"]["1"]["highest"]["rss_end_kb"], 1000)
+        self.assertEqual(table["by_rep"]["2"]["highest"]["rss_end_kb"], 2000)
+        for rep, kb in (("1", 1000), ("2", 2000)):
+            path = os.path.join(result.run.path, table["by_rep"][rep]["stderr_full"])
+            self.assertTrue(path.endswith(f"stderr_full_rep{rep}.txt"), path)
+            self.assertIn(f'"rss_end":{kb * 1024}', open(path).read())
+        # The last rep's rows stay at the top for the readers that want one table.
+        self.assertEqual(table["rep"], 2)
+
+    def test_the_series_gap_pairs_the_peak_with_its_own_rep(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "rss"))
+        with open(os.path.join(tmp, "rss", "t_time_passes_rep1.csv"), "w") as f:
+            f.write("t_s,rss_kb,pss_kb\n1.0,4800000,1\n2.0,5000000,1\n")
+        # Rep 1 is the widest tree and its own boundary is 4,000,000 kB. The last
+        # parsed table (rep 2) reaches 4,500,000 kB, and reading that one instead
+        # is exactly the cross-rep defect: it would report a 500,000 kB gap.
+        rows = [{"rep": 0, "tree_rss_kb": 5000000, "rss_peak_at_s": 2.0,
+                 "rss_series_path": "rss/t_time_passes_rep1.csv",
+                 "rss_accounted_kb": 4000000},
+                {"rep": 1, "tree_rss_kb": 4700000,
+                 "rss_series_path": "rss/t_time_passes_rep2.csv",
+                 "rss_accounted_kb": 4500000}]
+        merged = [{"pass": "codegen_crate", "seconds": 1.0, "rss_start_kb": 3000000,
+                   "rss_end_kb": 4500000}]
+        by_rep = {
+            "1": {"rep": 1, "count": 2, "stderr_full": "artifacts/t/stderr_full_rep1.txt",
+                  "highest": {"pass": "codegen_crate", "rss_end_kb": 4000000},
+                  "codegen_rows": [{"seconds": 1.0, "rss_start_kb": 3000000,
+                                    "rss_end_kb": 4000000}]},
+            "2": {"rep": 2, "count": 1, "stderr_full": "artifacts/t/stderr_full_rep2.txt",
+                  "highest": {"pass": "codegen_crate", "rss_end_kb": 4500000},
+                  "codegen_rows": merged},
+        }
+        numbers = {"probes": {"time_passes_by_case": {"t/time_passes": {
+            "passes": merged, "count": 1, "rep": 2, "by_rep": by_rep}}}}
+        got = memory_tiers._series(rows, numbers, "t", tmp)
+        self.assertEqual(got["pairing"], "same_rep")
+        self.assertEqual(got["rep"], 1)
+        self.assertEqual(got["gap_kb"], 1000000)
+        self.assertEqual(got["gap_pct"], 20.0)
+        self.assertTrue(got["boundary_matches_row"])
+        self.assertEqual(got["table_path"], "artifacts/t/stderr_full_rep1.txt")
+        # The window above the boundary is read from the same rep's series: both
+        # of its kept samples sit above that rep's own 4,000,000 kB boundary.
+        self.assertEqual(got["above_boundary"]["samples"], 2)
+        # Every rep's pair rides in the artifact, so the spread is not left to
+        # whichever rep the widest peak picked.
+        self.assertEqual([(p["rep"], p["gap_kb"]) for p in got["reps"]],
+                         [(2, 200000), (1, 1000000)])
+
+    def test_every_rep_reports_its_own_gap_not_one_sample(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        rows = [{"group": "t", "variant": "time_passes", "rep": 0,
+                 "tree_rss_kb": 1000, "rss_accounted_kb": 900},
+                {"group": "t", "variant": "time_passes", "rep": 1,
+                 "tree_rss_kb": 1004, "rss_accounted_kb": 1004},
+                {"group": "t", "variant": "rlib", "rep": 0,
+                 "tree_rss_kb": 999, "rss_accounted_kb": 1}]
+        got = memory_tiers._gap_by_rep(rows, "t")
+        # Sorted by gap: the second rep's boundary reaches its own peak, the
+        # first rep's is 100 kB short. One of those is not "the" gap.
+        self.assertEqual([r["gap_kb"] for r in got], [0, 100])
+        self.assertEqual([r["rep"] for r in got], [2, 1])
+        self.assertEqual(got[1]["gap_pct"], 10.0)
+
+    def test_the_series_says_so_when_the_two_halves_are_not_one_rep(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        rows = [{"rep": 0, "tree_rss_kb": 5000000, "rss_series_path": "rss/x.csv"}]
+        numbers = {"probes": {"time_passes_by_case": {"t/time_passes": {
+            "passes": [{"pass": "drop_ast", "seconds": 1.0, "rss_end_kb": 1050000}]}}}}
+        got = memory_tiers._series(rows, numbers, "t", tmp)
+        # A run from before the per-rep tables kept one table for the case; its
+        # gap crosses reps and is labelled as one rather than read as same-rep.
+        self.assertEqual(got["pairing"], "merged_last_rep")
+        self.assertIsNone(got["table_path"])
+
+    def test_a_time_passes_probe_keeps_its_table_without_being_asked(self):
+        base = {"run": ["rustc", "-Z", "time-passes", "x.rs"], "kind": "probe"}
+        self.assertTrue(cases_mod.Case(dict(base, variant="time_passes"), 0).stderr_keep)
+        self.assertTrue(cases_mod.Case(dict(base, variant="time_passes-opt0"), 0).stderr_keep)
+        off = cases_mod.Case(dict(base, variant="time_passes", stderr_keep=False), 0)
+        self.assertFalse(off.stderr_keep)
+
     def test_the_costs_10x_plan_carries_the_pool_and_the_500k_series(self):
         p = plan_mod.load("costs-10x", ROOT)
         cases = {c.id: c for c in p.cases}
@@ -1403,6 +1517,10 @@ class StderrKeepTest(unittest.TestCase):
             self.assertIn("codegen-units=16", cases[f"100k/pool-w{w}"].run_cmd)
         self.assertEqual(cases["100k/pool-floor"].run_cmd, ["/bin/true"])
         self.assertGreater(cases["500k/time_passes"].rss_keep, 0)
+        # The 100k table is kept whole as well: the 4 MB capture once reached
+        # `codegen_crate` by luck, and what is knowable must not depend on that.
+        for tier in ("10k", "100k", "500k"):
+            self.assertTrue(cases[f"{tier}/time_passes"].stderr_keep, tier)
 
     def test_a_case_keeps_its_rss_series_only_when_asked(self):
         off = cases_mod.Case({"run": ["/bin/true"], "kind": "cmd", "reps": 1,
