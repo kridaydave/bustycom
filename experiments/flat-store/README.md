@@ -33,10 +33,10 @@ crates. Per-unit costs reproduce exactly; the unit *counts* are what real source
 |---|---:|---:|---:|---:|
 | body arenas | 4.40 B/line | 11.81 B/line | 4.4 MB | 11.8 MB |
 | HIR, path folded into its expression | 48.77 B/line | 113.53 B/line | 48.8 MB | 113.5 MB |
-| HIR, path per row | 61.27 B/line | 173.07 B/line | 61.3 MB | 173.1 MB |
+| HIR, path per row | 61.27 B/line | 173.07 B/line | 71.77 MB total | 192.90 MB total (over) |
 | type arena | 1.50 B/line | 3.42 B/line | 1.5 MB | 3.4 MB |
 | lazy decoded-metadata index | 4.59 MB fixed | 4.59 MB fixed | 4.6 MB | 4.6 MB |
-| **total against the 150 MB budget** | | | **56.7 MB (38%)** | **127.4 MB (85%)** |
+| **total against the 150 MB budget** (MB = 10^6 B, +4.59 MB metadata) | | | **59.26 MB (39.5%)** | **133.35 MB (88.9%)** |
 
 - **Bodies**: 79–220 B/body on real crates (median 108) against the synthetic 288; the model
   assumed 8 statements per body, real source has 2.0. Bodies per MLOC: 15,913–84,848 on real
