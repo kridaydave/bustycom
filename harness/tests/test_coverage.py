@@ -314,6 +314,10 @@ class ReportTest(unittest.TestCase):
         row = next(l for l in text.splitlines() if l.startswith("| `E0432`"))
         self.assertIn("crate 1, dependency 1", row)
 
+    def test_failures_are_split_by_whether_the_error_lived_in_a_dependency(self):
+        text = coverage.report_markdown(self.result())
+        self.assertIn("3 crates excluded, 1 of them on a dependency", text)
+
     def test_a_provisional_verdict_is_labelled(self):
         self.assertIn("provisional", coverage.report_markdown(self.result()))
 

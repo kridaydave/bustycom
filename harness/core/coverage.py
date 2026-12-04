@@ -495,7 +495,10 @@ def report_markdown(result: dict) -> str:
                             if v.get("provisional") else ""))
             lines.append("")
         if s["error_histogram"]:
-            lines += ["| first error | crates | where the span lived | first line |",
+            on_dep = s["error_origin"].get("dependency", 0)
+            lines += [f"Failed: {s['counts']['failed']} crates excluded, "
+                      f"{on_dep} of them on a dependency's own code.", "",
+                      "| first error | crates | where the span lived | first line |",
                       "|---|---:|---|---|"]
             for code, n in s["error_histogram"].items():
                 origins = ", ".join(f"{k} {v}" for k, v in
