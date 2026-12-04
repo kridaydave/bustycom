@@ -15,6 +15,12 @@ impl Fnv {
         self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
     }
 
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.byte(byte);
+        }
+    }
+
     pub(crate) fn u32(&mut self, value: u32) {
         for byte in value.to_le_bytes() {
             self.byte(byte);
