@@ -139,8 +139,14 @@ fn the_report_is_one_json_object_and_says_what_it_cannot_see() {
         "\"hir_arena_bytes\":",
         "\"type_arena_bytes\":",
         "\"preds_bytes\":",
-        "\"index_bytes\":",
+        "\"def_index_bytes\":",
+        "\"files_bytes\":",
+        "\"strings_bytes\":",
         "\"reserved_bytes\":",
+        "\"comment_fns\":",
+        "\"comment_lets\":",
+        "\"fn_ptrs\":",
+        "\"fn_keywords_attributed\":",
         "\"bodies_per_mloc\":",
         "\"unseen_token_share\":",
         "\"unseen\":[",
@@ -166,7 +172,8 @@ fn the_same_tree_measures_the_same_bytes_twice() {
     assert_eq!(first.source_bytes, second.source_bytes);
     assert_eq!(first.reserved_bytes, second.reserved_bytes);
     assert_eq!(first.preds_bytes, second.preds_bytes);
-    assert_eq!(first.index_bytes, second.index_bytes);
+    assert_eq!(first.def_index_bytes, second.def_index_bytes);
+    assert_eq!(first.strings_bytes, second.strings_bytes);
     assert_eq!(first.arenas.len(), second.arenas.len());
     for ((name_a, a), (name_b, b)) in first.arenas.iter().zip(second.arenas.iter()) {
         assert_eq!(name_a, name_b);
@@ -208,4 +215,69 @@ fn a_non_ascii_root_survives_the_json() {
         "no UTF-8 byte was widened into a char one at a time"
     );
     assert_eq!(report.root, root.to_string_lossy());
+}
+
+#[test]
+fn the_arena_rows_partition_the_reservation() {
+    let root = tree("rows", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+    let report = measure(&root).expect("ingest");
+    let rows = report.files_bytes
+        + report.body_arena_bytes
+        + report.hir_bytes
+        + report.type_arena_bytes
+        + report.preds_bytes
+        + report.def_index_bytes
+        + report.strings_bytes;
+    assert_eq!(
+        rows, report.reserved_bytes,
+        "every reserved byte sits in exactly one row, or the total is missing one"
+    );
+    assert!(
+        report.hir_bytes_folded() <= report.hir_bytes,
+        "folding a path into its expression never adds bytes"
+    );
+    assert!(
+        report.arg_bytes > 0 && report.arg_bytes <= report.type_arena_bytes,
+        "the arg arenas are part of the type row, not beside it"
+    );
+}
+
+#[test]
+fn every_raw_fn_and_let_keyword_is_attributed() {
+    let src = "// fn commented(a: u8) {}\n/* let x = 1; */\n\
+               type P = fn(u8) -> u8;\nmacro_rules! m { () => { fn hidden() {} } }\n\
+               fn real(p: P) { let y = p(1); }\n";
+    let root = tree("attribution", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert!(report.comment_fns > 0, "the comment holds an `fn`");
+    assert!(report.comment_lets > 0, "the comment holds a `let`");
+    assert!(report.fn_ptrs > 0, "`fn(u8) -> u8` is a pointer type");
+    assert!(
+        report.fn_keywords_reconcile(),
+        "raw {}, attributed {}",
+        report.raw_fn_keywords,
+        report.fn_keywords_attributed()
+    );
+    assert!(
+        report.let_keywords_reconcile(),
+        "raw {}, attributed {}",
+        report.raw_lets,
+        report.let_keywords_attributed()
+    );
+    assert_eq!(report.fn_keywords_attributed(), report.raw_fn_keywords);
+    assert_eq!(report.let_keywords_attributed(), report.raw_lets);
+}
+
+#[test]
+fn a_keyword_no_row_claims_fails_the_reconcile() {
+    // A `fn` in a position none of the rows claim: the sum comes up short and
+    // the check says so, which is the whole point of counting it exactly.
+    let root = tree("short", &[("src/lib.rs", "fn f() { let x = 1; }\n")]);
+    let (_, mut report) = measure_with_store(&root).expect("ingest");
+    assert!(report.fn_keywords_reconcile());
+    report.raw_fn_keywords += 1;
+    assert!(
+        !report.fn_keywords_reconcile(),
+        "a raw keyword with no row is a failure, not a rounded check"
+    );
 }

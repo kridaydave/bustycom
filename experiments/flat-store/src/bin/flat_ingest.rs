@@ -87,8 +87,17 @@ fn print_text(report: &flat_store::Report) {
         c.fns, c.fn_decls, report.bodies, c.blocks, c.stmts, c.locals, c.pats, c.tys, c.paths
     );
     println!(
-        "  raw grep: {} `fn` keywords against {} rows + {} hidden; {} `let` against {} + {} hidden",
-        report.raw_fn_keywords, c.fns, c.hidden_fns, report.raw_lets, c.locals, c.hidden_lets
+        "  raw grep: {} `fn` keywords against {} rows + {} hidden + {} comment + {} pointer; \
+         {} `let` against {} + {} hidden + {} comment",
+        report.raw_fn_keywords,
+        c.fns,
+        c.hidden_fns,
+        report.comment_fns,
+        report.fn_ptrs,
+        report.raw_lets,
+        c.locals,
+        c.hidden_lets,
+        report.comment_lets
     );
     println!(
         "  nodes {} over {} tokens; {:.1}% of tokens sit inside macro bodies or attributes",
@@ -110,11 +119,16 @@ fn print_text(report: &flat_store::Report) {
         report.hir_bytes_per_node()
     );
     println!(
-        "  type arena {:.2} B/line (args {:.2}), preds {:.2} B/line, index {:.2} B/line",
+        "  type arena {:.2} B/line (args {:.2}), preds {:.2} B/line, defs {:.2} B/line",
         report.type_bytes_per_line(),
         report.arg_bytes_per_line(),
         report.preds_bytes_per_line(),
-        report.index_bytes_per_line()
+        report.def_index_bytes_per_line()
+    );
+    println!(
+        "  files {:.2} B/line, strings {:.2} B/line",
+        report.files_bytes_per_line(),
+        report.strings_bytes_per_line()
     );
     println!(
         "  reserved {:.2} B/line; payload {:.2} B/line ({:.1} MB reserved, {:.1} MB held)",

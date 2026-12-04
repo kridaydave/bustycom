@@ -73,12 +73,22 @@ pub struct Report {
     pub preds_bytes: usize,
     /// defs + sigs + impls arenas and their interner tables: the name and
     /// signature index a crate-wide lookup needs.
-    pub index_bytes: usize,
+    pub def_index_bytes: usize,
+    /// The file table and the UTF-8 string buffer plus its interner.
+    pub files_bytes: usize,
+    pub strings_bytes: usize,
     /// `fn` keyword occurrences in the raw bytes, strings and comments included:
     /// the same number `grep -c 'fn '` gives, so a reader can reconcile rows.
     pub raw_fn_keywords: u64,
     /// `let` keyword occurrences in the raw bytes, likewise.
     pub raw_lets: u64,
+    /// `fn` and `let` keywords inside `//` and `/* */`, which are trivia the
+    /// counter never sees but the raw count includes.
+    pub comment_fns: u64,
+    pub comment_lets: u64,
+    /// `fn` in type position, `fn(u8) -> u8`: a function-pointer type is not an
+    /// item, and the raw count cannot tell them apart.
+    pub fn_ptrs: u64,
     pub peak_rss_kb: Option<u64>,
     pub wall_ms: u64,
 }
@@ -109,8 +119,16 @@ impl Report {
         ratio(self.preds_bytes as u64, self.lines)
     }
 
-    pub fn index_bytes_per_line(&self) -> f64 {
-        ratio(self.index_bytes as u64, self.lines)
+    pub fn def_index_bytes_per_line(&self) -> f64 {
+        ratio(self.def_index_bytes as u64, self.lines)
+    }
+
+    pub fn files_bytes_per_line(&self) -> f64 {
+        ratio(self.files_bytes as u64, self.lines)
+    }
+
+    pub fn strings_bytes_per_line(&self) -> f64 {
+        ratio(self.strings_bytes as u64, self.lines)
     }
 
     pub fn body_arena_bytes_per_body(&self) -> f64 {
@@ -156,16 +174,25 @@ impl Report {
         self.counts.unseen_token_share()
     }
 
-    /// `fns + hidden_fns` against the raw keyword count: equal or a few over
-    /// when a keyword sits in a string or a comment.
-    pub fn fn_keywords_reconcile(&self) -> bool {
-        self.counts.fns + self.counts.hidden_fns <= self.raw_fn_keywords
+    /// Every raw `fn` keyword is a counted item, a skipped macro or attribute,
+    /// a comment, or a function-pointer type: exactly, or one of the rows is
+    /// wrong and the check fails.
+    pub fn fn_keywords_attributed(&self) -> u64 {
+        self.counts.fns + self.counts.hidden_fns + self.comment_fns + self.fn_ptrs
     }
 
-    /// The same check for `let`: `locals` counts bodies only, `hidden_lets` the
-    /// skipped regions.
+    pub fn fn_keywords_reconcile(&self) -> bool {
+        self.fn_keywords_attributed() == self.raw_fn_keywords
+    }
+
+    /// The same accounting for `let`: `locals` counts bodies only, `hidden_lets`
+    /// the skipped regions, `comment_lets` the trivia.
+    pub fn let_keywords_attributed(&self) -> u64 {
+        self.counts.locals + self.counts.hidden_lets + self.comment_lets
+    }
+
     pub fn let_keywords_reconcile(&self) -> bool {
-        self.counts.locals + self.counts.hidden_lets <= self.raw_lets
+        self.let_keywords_attributed() == self.raw_lets
     }
 
     pub fn bodies_per_mloc(&self) -> f64 {
@@ -290,7 +317,9 @@ impl Report {
         field_num(&mut out, "type_arena_bytes", self.type_arena_bytes as u64);
         field_num(&mut out, "arg_bytes", self.arg_bytes as u64);
         field_num(&mut out, "preds_bytes", self.preds_bytes as u64);
-        field_num(&mut out, "index_bytes", self.index_bytes as u64);
+        field_num(&mut out, "def_index_bytes", self.def_index_bytes as u64);
+        field_num(&mut out, "files_bytes", self.files_bytes as u64);
+        field_num(&mut out, "strings_bytes", self.strings_bytes as u64);
         field_num(&mut out, "bodies", self.bodies);
         field_f64(&mut out, "body_bytes_per_line", self.body_bytes_per_line());
         field_f64(&mut out, "hir_bytes_per_line", self.hir_bytes_per_line());
@@ -308,8 +337,18 @@ impl Report {
         );
         field_f64(
             &mut out,
-            "index_bytes_per_line",
-            self.index_bytes_per_line(),
+            "def_index_bytes_per_line",
+            self.def_index_bytes_per_line(),
+        );
+        field_f64(
+            &mut out,
+            "files_bytes_per_line",
+            self.files_bytes_per_line(),
+        );
+        field_f64(
+            &mut out,
+            "strings_bytes_per_line",
+            self.strings_bytes_per_line(),
         );
         field_f64(
             &mut out,
@@ -337,6 +376,9 @@ impl Report {
         field_num(&mut out, "attr_tokens", self.counts.attr_tokens);
         field_num(&mut out, "hidden_fns", self.counts.hidden_fns);
         field_num(&mut out, "hidden_lets", self.counts.hidden_lets);
+        field_num(&mut out, "comment_fns", self.comment_fns);
+        field_num(&mut out, "comment_lets", self.comment_lets);
+        field_num(&mut out, "fn_ptrs", self.fn_ptrs);
         field_num(&mut out, "raw_fn_keywords", self.raw_fn_keywords);
         field_num(&mut out, "raw_lets", self.raw_lets);
         field_num(
@@ -346,8 +388,18 @@ impl Report {
         );
         field_num(
             &mut out,
+            "fn_keywords_attributed",
+            self.fn_keywords_attributed(),
+        );
+        field_num(
+            &mut out,
             "let_keywords_reconcile",
             u64::from(self.let_keywords_reconcile()),
+        );
+        field_num(
+            &mut out,
+            "let_keywords_attributed",
+            self.let_keywords_attributed(),
         );
         field_f64(&mut out, "unseen_token_share", self.unseen_token_share());
         field_f64(&mut out, "bodies_per_mloc", self.bodies_per_mloc());
@@ -602,6 +654,9 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
     let mut lines = 0u64;
     let mut raw_fn_keywords = 0u64;
     let mut raw_lets = 0u64;
+    let mut comment_fns = 0u64;
+    let mut comment_lets = 0u64;
+    let mut fn_ptrs = 0u64;
 
     for path in &files {
         let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -619,6 +674,9 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
             .count() as u64;
         raw_fn_keywords += raw_keyword(text.as_bytes(), b"fn");
         raw_lets += raw_keyword(text.as_bytes(), b"let");
+        comment_fns += comment_keyword(text.as_bytes(), b"fn");
+        comment_lets += comment_keyword(text.as_bytes(), b"let");
+        fn_ptrs += fn_pointer_keyword(text.as_bytes());
         let file = store.add_file(&rel, u32::try_from(bytes).unwrap_or(u32::MAX));
         let module = module_for(&rel);
 
@@ -643,6 +701,22 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         + bytes.stmts.capacity_bytes
         + bytes.locals.capacity_bytes
         + bytes.scopes.capacity_bytes;
+    // The rows below partition `reserved_bytes`: each arena group and the
+    // interner table that indexes it is in exactly one row, so the sum of the
+    // rows is the reservation and no arena can be left out of the verdict.
+    let type_arena_bytes = bytes.types.capacity_bytes
+        + bytes.arg_slices.capacity_bytes
+        + bytes.arg_elems.capacity_bytes
+        + bytes.interners.types.estimate_bytes
+        + bytes.interners.args.estimate_bytes;
+    let preds_bytes = bytes.preds.capacity_bytes + bytes.interners.preds.estimate_bytes;
+    let def_index_bytes = bytes.defs.capacity_bytes
+        + bytes.sigs.capacity_bytes
+        + bytes.impls.capacity_bytes
+        + bytes.interners.defs.estimate_bytes
+        + bytes.interners.sigs.estimate_bytes;
+    let files_bytes = bytes.files.capacity_bytes;
+    let strings_bytes = bytes.strings.capacity_bytes + bytes.interners.strings.estimate_bytes;
     let report = Report {
         root: root.to_string_lossy().to_string(),
         files: files.len() as u64,
@@ -657,22 +731,19 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         bodies: store_counts.bodies as u64,
         body_arena_bytes,
         hir_bytes: bytes.hir.capacity_bytes,
-        type_arena_bytes: bytes.types.capacity_bytes
-            + bytes.interners.types.estimate_bytes
-            + bytes.arg_slices.capacity_bytes
-            + bytes.arg_elems.capacity_bytes
-            + bytes.interners.args.estimate_bytes,
         arg_bytes: bytes.arg_slices.capacity_bytes
             + bytes.arg_elems.capacity_bytes
             + bytes.interners.args.estimate_bytes,
-        preds_bytes: bytes.preds.capacity_bytes + bytes.interners.preds.estimate_bytes,
-        index_bytes: bytes.defs.capacity_bytes
-            + bytes.sigs.capacity_bytes
-            + bytes.impls.capacity_bytes
-            + bytes.interners.defs.estimate_bytes
-            + bytes.interners.sigs.estimate_bytes,
+        type_arena_bytes,
+        preds_bytes,
+        def_index_bytes,
+        files_bytes,
+        strings_bytes,
         raw_fn_keywords,
         raw_lets,
+        comment_fns,
+        comment_lets,
+        fn_ptrs,
         peak_rss_kb: peak_rss_kb(),
         wall_ms: start.elapsed().as_millis() as u64,
     };
@@ -723,6 +794,86 @@ fn module_for(rel: &str) -> String {
 
 /// Occurrences of `keyword` on a word boundary in the raw bytes: the number a
 /// plain `grep -c` gives, so the counter's rows can be reconciled against it.
+/// Is `keyword` a whole word at `index`?
+fn word_at(bytes: &[u8], index: usize, keyword: &[u8]) -> bool {
+    let end = index + keyword.len();
+    if end > bytes.len() || &bytes[index..end] != keyword {
+        return false;
+    }
+    let before_ok =
+        index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+    let after_ok =
+        end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+    before_ok && after_ok
+}
+
+/// Keyword occurrences inside `//` line comments and nested `/* */` blocks.
+///
+/// The lexer skips a comment whole, so a keyword in one is in neither the rows
+/// nor the hidden regions, and the raw keyword count has to be told which part
+/// of the gap belongs here.
+fn comment_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
+    let mut count = 0u64;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            let end = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| index + offset);
+            for at in index..end {
+                if word_at(bytes, at, keyword) {
+                    count += 1;
+                }
+            }
+            index = end;
+        } else if bytes[index..].starts_with(b"/*") {
+            let start = index;
+            index += 2;
+            let mut depth = 1usize;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index..].starts_with(b"*/") {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            for at in start..index {
+                if word_at(bytes, at, keyword) {
+                    count += 1;
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    count
+}
+
+/// `fn` in type position: a function-pointer type like `fn(u8) -> u8` is not an
+/// item, so the row for `fn` items cannot claim its keyword.
+fn fn_pointer_keyword(bytes: &[u8]) -> u64 {
+    let mut count = 0u64;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if word_at(bytes, index, b"fn") {
+            let mut after = index + 2;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if bytes.get(after) == Some(&b'(') {
+                count += 1;
+            }
+        }
+        index += 1;
+    }
+    count
+}
+
 fn raw_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
     let mut count = 0u64;
     let mut index = 0usize;
