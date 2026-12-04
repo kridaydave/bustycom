@@ -69,12 +69,13 @@ jobs:
         # Structural counts from real source, not the HIR rustc would build. Every
         # point is a tree of `.rs` files: the generated tiers at tier scale, the
         # bench crates, and real crates of different shapes out of the cache.
-        # Exit 0 when every point measured; a missing cached crate is reported,
-        # not fatal. The month-3 gate is the verdict line in summary.md.
+        # Exit 0 only when every point measured and the verdict is under budget on
+        # every metadata basis; a missing pinned crate or an over-budget total
+        # exits 2, and a budget that runs out exits 3. The registry pins come from
+        # bench/app/Cargo.lock, so the source measured is the artifact compared.
         run: |
           ./scripts/real_source.py --out memory/real \
             --tiers 10k,100k,500k --crates mid,app \
-            --registry serde_json,regex-syntax,regex-automata,serde,anyhow \
             --rmeta-dir bench/app/target --budget-s 900 --progress
 
       - name: Keep the peaks
