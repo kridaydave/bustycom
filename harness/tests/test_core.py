@@ -1425,6 +1425,26 @@ class StderrKeepTest(unittest.TestCase):
         # The window above the boundary is read from the same rep's series: both
         # of its kept samples sit above that rep's own 4,000,000 kB boundary.
         self.assertEqual(got["above_boundary"]["samples"], 2)
+        # Every rep's pair rides in the artifact, so the spread is not left to
+        # whichever rep the widest peak picked.
+        self.assertEqual([(p["rep"], p["gap_kb"]) for p in got["reps"]],
+                         [(2, 200000), (1, 1000000)])
+
+    def test_every_rep_reports_its_own_gap_not_one_sample(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import memory_tiers
+        rows = [{"group": "t", "variant": "time_passes", "rep": 0,
+                 "tree_rss_kb": 1000, "rss_accounted_kb": 900},
+                {"group": "t", "variant": "time_passes", "rep": 1,
+                 "tree_rss_kb": 1004, "rss_accounted_kb": 1004},
+                {"group": "t", "variant": "rlib", "rep": 0,
+                 "tree_rss_kb": 999, "rss_accounted_kb": 1}]
+        got = memory_tiers._gap_by_rep(rows, "t")
+        # Sorted by gap: the second rep's boundary reaches its own peak, the
+        # first rep's is 100 kB short. One of those is not "the" gap.
+        self.assertEqual([r["gap_kb"] for r in got], [0, 100])
+        self.assertEqual([r["rep"] for r in got], [2, 1])
+        self.assertEqual(got[1]["gap_pct"], 10.0)
 
     def test_the_series_says_so_when_the_two_halves_are_not_one_rep(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))

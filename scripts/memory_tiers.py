@@ -139,6 +139,22 @@ def _series(rows, numbers, group, run_path):
             window = {"first_s": above[0][0], "last_s": above[-1][0],
                       "samples": len(above)}
     gap_kb = None if not boundary else max(0, peak - boundary["rss_end_kb"])
+    # Every rep's pair, so the spread is in the artifact and not only in the one
+    # rep the widest peak happened to pick.
+    by_rep = table.get("by_rep") or {}
+    pairs = []
+    for row in kept:
+        rep_n = (row.get("rep") or 0) + 1
+        own_rep = by_rep.get(str(rep_n)) or {}
+        highest = own_rep.get("highest") or {}
+        if not row.get("tree_rss_kb") or not highest.get("rss_end_kb"):
+            continue
+        pair_gap = max(0, row["tree_rss_kb"] - highest["rss_end_kb"])
+        pairs.append({"rep": rep_n, "tree_peak_kb": row["tree_rss_kb"],
+                      "boundary_kb": highest["rss_end_kb"],
+                      "boundary_pass": highest.get("pass"), "gap_kb": pair_gap,
+                      "gap_pct": round(100.0 * pair_gap / row["tree_rss_kb"], 2)})
+    pairs.sort(key=lambda pair: pair["gap_kb"])
     return {
         "case": f"{group}/time_passes",
         "path": path,
@@ -160,6 +176,7 @@ def _series(rows, numbers, group, run_path):
         "codegen_rows_in_table": len(own.get("codegen_rows") or []),
         "inside": None if not boundary or peak > boundary["rss_end_kb"] else {
             "pass": boundary.get("pass"), "rss_end_kb": boundary["rss_end_kb"]},
+        "reps": pairs,
         "gap_kb": gap_kb,
         "gap_mb": None if gap_kb is None else round(gap_kb / 1024, 1),
         "gap_pct": None if not gap_kb or not peak else round(100.0 * gap_kb / peak, 2),
@@ -232,6 +249,30 @@ def _case_peaks(summary, group):
     return out
 
 
+def _gap_by_rep(rows, group):
+    """Each rep's own GAP: its tree peak minus the highest boundary it recorded.
+
+    `time-passes` prints a pass's RSS when the pass *ends*, so the boundary is a
+    point sample of the process, not the peak inside the pass. On one run the
+    three reps' boundaries can differ by more than 100 MB while their tree peaks
+    agree within 4 MB, so a gap quoted from one rep is one sample of that spread.
+    Every rep's pair is reported and the tier quotes the range.
+    """
+    out = []
+    for row in rows:
+        if row.get("group") != group or row.get("variant") != "time_passes":
+            continue
+        peak, accounted = row.get("tree_rss_kb"), row.get("rss_accounted_kb")
+        if not peak or not accounted:
+            continue
+        gap = max(0, peak - accounted)
+        out.append({"rep": (row.get("rep") or 0) + 1, "tree_peak_kb": peak,
+                    "accounted_kb": accounted, "gap_kb": gap,
+                    "gap_pct": round(100.0 * gap / peak, 2)})
+    out.sort(key=lambda r: r["gap_kb"])
+    return out
+
+
 def _project(points, lines):
     """The next tier's peak RSS from the last two measured points, or None."""
     points = sorted((p for p in points if p.get("lines")), key=lambda p: p["lines"])
@@ -277,6 +318,14 @@ def _summary(payload) -> str:
         gap, pct = tp.get("gap_mb"), tp.get("gap_pct")
         shown = ("-" if gap is None else
                  f"{gap:.1f} MB" + ("" if pct is None else f" ({pct:.1f}%)"))
+        # A GAP is a range over same-rep pairs, never one rep's sample: the pass
+        # boundary is read when the pass ends, and that reading moves more
+        # between reps than the gap does.
+        reps = tier.get("gap_reps") or []
+        if len(reps) > 1:
+            lo, hi = round(reps[0]["gap_kb"] / 1024, 1), round(reps[-1]["gap_kb"] / 1024, 1)
+            shown += (f"<br>{len(reps)} same-rep pairs: {lo}-{hi} MB "
+                      f"({reps[0]['gap_pct']:.1f}-{reps[-1]['gap_pct']:.1f}%)")
         lines.append(f"| {tier['tier']} | {tier['lines']:,} | {_mb(rlib.get('maxrss_kb'))} | "
                      f"{_mb(rlib.get('tree_pss_kb'))} | {shown} | "
                      f"{size(rlib, '*.rlib')} | {size(meta, '*.rmeta')} |")
@@ -329,6 +378,17 @@ def _summary(payload) -> str:
                   f"(`{series.get('pairing')}`, table "
                   f"{series.get('table_rows')} rows at `{series.get('table_path')}`). "
                   f"The series is at `{series.get('path')}`."]
+        reps = series.get("reps") or []
+        if len(reps) > 1:
+            lines += ["", "every same-rep pair in this run, so the spread is visible "
+                          "and no one pair is mistaken for the gap:", "",
+                      "| rep | tree peak | highest boundary | boundary pass | GAP |",
+                      "|---:|---:|---:|---|---:|"]
+            for pair in reps:
+                lines.append(f"| {pair['rep']} | {_mb(pair['tree_peak_kb'])} | "
+                             f"{_mb(pair['boundary_kb'])} | `{pair['boundary_pass']}` | "
+                             f"{round(pair['gap_kb'] / 1024, 1)} MB "
+                             f"({pair['gap_pct']:.2f}%) |")
     for name, declined in (payload.get("declined") or {}).items():
         lines += ["", f"- **{name} declined** — {declined}"]
     for variant, table in (payload.get("slope") or {}).items():
@@ -484,7 +544,7 @@ def main(argv=None):
         record = {"tier": name, "lines": lines, "generated": generated,
                   "run": run.get("run"), "path": run["path"], "commands": commands.get(name),
                   "cases": peaks, "peak_mb": round(peak_kb / 1024, 1) if peak_kb else None,
-                  "gate": gated}
+                  "gap_reps": _gap_by_rep(rows, name), "gate": gated}
         numbers = util.read_json(os.path.join(run["path"], "numbers.json"), {}) or {}
         if name == POOL_GROUP:
             # K is the 100k tier's whole point here: a pool that measured no peak,
