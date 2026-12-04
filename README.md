@@ -56,7 +56,7 @@ and `AGENTS.md`.
 ## Memory fixture
 
 A 10x memory target is a tenth of a measured peak, and a tenth of every hello
-and mid peak we have measured (67.7-206.6 MB) is below rustc's own process floor
+and mid peak we have measured (51.7-206.6 MB) is below rustc's own process floor
 (30.4 MB for `rustc --version`, 36% of the default hello peak and 17% of mid's).
 Equivalently, 10 x the floor is 304 MB, larger than all of them, so a 10x claim
 on those inputs would be a number inside the floor. That does not extend to
