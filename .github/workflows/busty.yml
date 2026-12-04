@@ -11,6 +11,11 @@ on:
       coverage_tier:
         description: 'coverage tier to measure (top-100, top-1k, top-10k)'
         default: 'top-100'
+        required: false
+      tiers:
+        description: "Memory job tiers, comma separated; empty runs every tier"
+        default: ""
+        required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -33,6 +38,10 @@ jobs:
   memory:
     runs-on: ubuntu-24.04
     needs: selftest
+    env:
+      # A dispatch may narrow the sweep to the tiers a question needs; a push or
+      # a pull request runs every tier, which is what the gate is for.
+      TIERS: ${{ github.event.inputs.tiers }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -53,7 +62,44 @@ jobs:
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
         # shared runner cannot claim it. A tenth of every hello and mid peak is
         # below rustc's own process floor, so the crate has to be big.
-        run: ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress
+        run: |
+          if [ -n "$TIERS" ]; then ONLY="--tiers $TIERS"; else ONLY=""; fi
+          ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress $ONLY
+
+      - name: Check the flat store and the structural counter
+        run: cargo test --manifest-path experiments/flat-store/Cargo.toml
+        # One dependency-free crate, ~2 s: the arena byte counters, the lexer and
+        # the structural rules the ingest rests on.
+
+      - name: Fetch the real crates the ingest reads
+        # Nothing is resolved at measure time: the ingest only reads `.rs` files
+        # out of the cargo cache, exactly the route BUST-11 used. The fetch is
+        # what puts them there, and the build is what leaves `.rmeta` files for
+        # the decoded-metadata measurement.
+        run: |
+          cargo fetch --manifest-path bench/app/Cargo.toml
+          cargo build --manifest-path bench/app/Cargo.toml --lib
+
+      - name: Ingest real source into the flat store and count the arenas
+        # Structural counts from real source, not the HIR rustc would build. Every
+        # point is a tree of `.rs` files: the generated tiers at tier scale, the
+        # bench crates, and real crates of different shapes out of the cache.
+        # `--gate real` is the result this required job enforces: the real-crate
+        # fit at 1M lines on every HIR shape and metadata basis. The tier ladder's
+        # denser shape is measured here and gated by `memory-tier`, not by this
+        # job, because it is over and must not go green here. A missing pinned
+        # crate or an over-budget real fit exits 2, and a budget that runs out
+        # exits 3. The registry pins come from bench/app/Cargo.lock, so the source
+        # measured is the artifact compared.
+        run: |
+          ./scripts/real_source.py --out memory/real \
+            --tiers 10k,100k,500k --crates mid,app \
+            --rmeta-dir bench/app/target --budget-s 900 --progress --gate real
+
+      - name: Re-derive every published number from the artifact
+        # The README's real-source section is rendered from this JSON, so a digit
+        # that drifts between the two fails here instead of in review.
+        run: ./scripts/check_claims.py --artifact memory/real/real-source.json --text
 
       - name: Keep the peaks
         if: always()
@@ -70,6 +116,88 @@ jobs:
         if: always()
         run: |
           if [ -f memory/summary.md ]; then cat memory/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f memory/real/summary.md ]; then cat memory/real/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+  codegen:
+    runs-on: ubuntu-24.04
+    needs: selftest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Where the codegen peak sits, and whether the CGU cap moves it
+        # Per-pass boundaries from -Ztime-passes JSON at 10k and 100k, and the
+        # -Ccodegen-units sweep that C3 and U7 stand on. The driver fails when the
+        # CGU count on disk does not move with the cap: a sweep that never applied
+        # the cap prices a knob it did not turn. Wall is recorded and never gated.
+        run: ./scripts/codegen_peak.py --out codegen --budget-s 1800 --progress
+
+      - name: Keep the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-codegen-${{ github.sha }}
+          path: |
+            codegen/
+            runs/
+            doctor.json
+          retention-days: 90
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f codegen/summary.md ]; then cat codegen/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+  memory-tier:
+    runs-on: ubuntu-24.04
+    needs: memory
+    # Advisory, not required: the tier ladder's honest verdict is red — 154.00 /
+    # 154.39 MB at 1M lines of the generated tier against the 150 MB budget, and
+    # 213.54 / 213.94 with a path row per node — and a check that is red by design
+    # would block every merge on this pull request and every one after it. A red
+    # everybody learns to click past is not a gate. KRI-50 carries the overage.
+    #
+    # The tightening condition: when C1 lands and the tier base clears 150 MB at
+    # the real-crate density, `continue-on-error` comes off and this job joins the
+    # required set beside `selftest`, `benchmark` and `memory`. The gate gets
+    # stricter when the bar is met, never the other way round.
+    #
+    # It re-reads the artifact `memory` measured rather than paying for a second
+    # run, so the two jobs are two verdicts over one measurement and not two
+    # measurements.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        # The artifact's own root holds `memory/`, so it extracts at the workspace
+        # root and its paths stay the ones the upload wrote; a `path: memory` would
+        # put the JSON at `memory/memory/real/real-source.json`.
+        with:
+          name: busty-memory-${{ github.sha }}
+
+      - name: Gate the tier ladder's denser shape
+        run: |
+          ./scripts/real_source.py --regrade memory/real/real-source.json \
+            --gate tier --out memory/tier --text
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f memory/tier/summary.md ]; then cat memory/tier/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
 
   benchmark:
     runs-on: ubuntu-24.04

@@ -111,15 +111,17 @@ fn byte_counters_match_the_size_of_sum() {
 }
 
 #[test]
-fn resident_bytes_include_capacity_and_interner_tables() {
+fn reserved_bytes_include_capacity_and_interner_tables() {
     let (store, _name) = populated_store();
     let bytes = store.bytes();
     assert_eq!(
-        bytes.resident_bytes(),
+        bytes.reserved_bytes(),
         bytes.arena_total().capacity_bytes + bytes.interners.total().estimate_bytes
     );
-    assert!(bytes.resident_bytes() > 0);
+    assert!(bytes.reserved_bytes() > 0);
     assert!(bytes.types.capacity_bytes > 0);
+    // Reserved is capacity, so it is never below what the store actually holds.
+    assert!(bytes.reserved_bytes() >= bytes.len_bytes());
 }
 
 #[test]

@@ -24,6 +24,71 @@ That does not make 10× reachable on its own. The constraint moves to the arenas
 reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
 test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
 
+## What real source measures (U6)
+
+`scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached crates,
+pins every registry point to the version `bench/app/Cargo.lock` resolves, and writes one JSON object
+and one Markdown table per run. Per-unit costs reproduce exactly; the unit *counts* are what real
+source moves.
+
+The rows partition the store's reservation. Every arena and the interner table that indexes it sits
+in exactly one row, `reserved_bytes` is their sum, and the total at 1M lines is that sum plus the
+metadata term once — so no arena can fall out of the arithmetic and a row that is added to the table
+is added to the total:
+
+| row | what it holds |
+|---|---|
+| files | the file table |
+| body arenas | body headers, statements, locals and scopes |
+| HIR, scaled | one row per counted node with a path root folded into its expression: capacity x (nodes - paths) / nodes, a model |
+| HIR, path per row | the same nodes with every path root keeping its own row: measured, and an upper bound |
+| types | the type arena, arg slices, arg elems and both their interners |
+| predicates | trait and outlives predicates and their interner |
+| def index | defs, signatures, impl headers and their interners |
+| strings | the UTF-8 buffer and its interner |
+
+The budget is two results and each names its base. `ok_real` is the real-crate fit at 1M lines on
+every HIR shape and metadata basis, and the required `memory` job enforces it. `ok_tier` is the same
+rows on the tier ladder's denser shape, enforced by the separate `memory-tier` job on the artifact
+`memory` uploaded, and it is red while that shape is over. One boolean cannot carry both: the
+required job must not go red for a shape the real-source fit passes, and the tier overage must not
+hide inside a passing job.
+
+Every number below is rendered from the run's own artifact by `scripts/real_source.py --claims`, and
+`scripts/check_claims.py` re-derives all of it from `real-source.json` and fails the job on a
+character of drift, so no sentence here can outlive the bytes it came from.
+
+<!-- real-source:claims (rendered from real-source.json by scripts/real_source.py; re-derived and compared by scripts/check_claims.py) -->
+
+`MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item gives 3.36 MB, 5.3% of libcore's 63.2 MB.
+
+| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the 150 MB budget |
+|---|---|---|---:|---:|---:|
+| real crates (8 points) | scaled | model | 2.96 | 71.10 | under by 78.90 |
+| real crates (8 points) | scaled | measured | 3.36 | 71.50 | under by 78.50 |
+| real crates (8 points) | unscaled | model | 2.96 | 89.86 | under by 60.14 |
+| real crates (8 points) | unscaled | measured | 3.36 | 90.25 | under by 59.75 |
+| tier ladder (3 points) | scaled | model | 2.96 | 154.00 | over by 4.00 |
+| tier ladder (3 points) | scaled | measured | 3.36 | 154.39 | over by 4.39 |
+| tier ladder (3 points) | unscaled | model | 2.96 | 213.54 | over by 63.54 |
+| tier ladder (3 points) | unscaled | measured | 3.36 | 213.94 | over by 63.94 |
+
+| gate | enforced by | result |
+|---|---|---|
+| real | the required `memory` job | ok |
+| tier | the `memory-tier` job, red while it is over | over |
+
+The real-crate rows at 1M lines, scaled HIR: 0.01 + 5.51 + 52.28 + 2.99 + 0.22 + 5.72 + 1.41 = 68.14, + 2.96 metadata = **71.10 MB**, and the scaled HIR arena drives 74% of it.
+The tier ladder's same rows sum to 151.03 before metadata: 0.14 + 11.81 + 113.53 + 3.42 + 0.00 + 16.72 + 5.41.
+
+**The verdict is split and both halves are load-bearing.** On real source the six components land at 71.10 MB on the model basis and 71.50 MB on the measured basis, under by 78.50 on the worst of those bases. On the tier ladder's denser shape the same rows reach 154.00 MB on the model basis and 154.39 MB on the measured basis, and with a path row per node 213.94 MB on the measured basis, over by 63.94. So the budget is met at the real-source density and missed at the tier density, and the tier shape is what a 10x claim has to survive: the required `memory` job gates the real fit, and `memory-tier` gates the tier fit and stays red until that shape is fixed.
+
+- **Bodies**: 78.7–220.0 B/body on real crates (median 127.8 over 8 points; pooled fit 169.0) against 115.4–144.4 on the tier ladder (median 127.8; pooled fit 113.0). The median body holds 2.4 statements on real crates and 2.0 on the tier. Bodies per MLOC: 15,913–84,848 on real crates (median 49,937; pooled fit 32,615) against 102,600–104,534 on tiers (median 104,380; pooled fit 104,573), where the budget model assumed 200,000. A range and a median are over the points, one per crate; a pooled fit is a least-squares slope over them and is the only estimator that multiplies to a B/line row, so the two are quoted side by side and neither replaces the other.
+- **HIR**: 22.8–36.2 B/node with a path per row on real crates (median 31.4), against 21.1–33.7 on tiers (median 26.9). Nodes per line: 1.27–3.43 on real crates (median 2.56) against 4.87–4.97 on the tier (median 4.96), and paths are 0.344–0.344 of the tier's counted nodes against 0.122–0.382 on real crates. The scaled row is the unscaled capacity times (nodes - paths) / nodes and nothing else: a model, never a measured byte count. It changes how many nodes the row holds and not what a node costs, so the per-node figure above is the same on either shape and the whole movement is the path share.
+- **Types**: 12,204–123,339 declared types per MLOC on real crates (median 72,108; pooled fit 33,171) at 76.5–92.9 B per declared type (median 89.2; pooled fit 90.1). The pooled pair multiplies to 2.99 MB at 1M lines, under the 96 MB the budget model assumed for its 3M monomorphised types, because the count is tens of thousands of declared types per MLOC and not millions of instantiations. The median pair is not that pair: the pooled fit weights by lines and the median is one crate one vote, so the longest crates, which sit near the bottom of the range, pull the fit below the median.
+- **Attribution**: every raw `fn` and `let` keyword is claimed by exactly one region — an item, a body statement, a skipped macro or attribute, a comment, a string or char literal, or an `fn(..)` pointer type in code — and whatever no region claims is its own row rather than a smaller share. On this run the unclaimed rows read 0 on all 8 points, so the share rows are exact and not bounded, and the reconcile fails the run the moment a keyword lands outside every region.
+<!-- /real-source:claims -->
+
 ## Layout
 
 | module | what it holds |
@@ -37,6 +102,8 @@ test below reports body and HIR arena bytes as its headline and the type arena a
 | `mir` | body headers and flat statement, local and scope tables |
 | `store` | the `Store`: all arenas, marks, truncation, byte counters, cross-store equality |
 | `bytes` | plain `ArenaStats` / `InternerStats` / `StoreBytes` structs |
+| `scripts/real_source.py` | measures the points and renders this README's real-source section |
+| `scripts/check_claims.py` | re-derives every published number from the artifact, fails on drift |
 
 ### Arenas and ids
 
@@ -68,8 +135,11 @@ test allocates a 64 MB statement table and asserts the process RSS falls after t
 
 `Store::bytes()` returns a `StoreBytes`: one `ArenaStats { entries, len_bytes, capacity_bytes,
 ever_allocated_bytes }` per arena, plus an `InternerBytes` estimate per hash table. `capacity_bytes` is
-resident memory; `ever_allocated_bytes` is cumulative and never decreases, so it answers "what would
-this table hand out across a whole compilation" after every phase has rolled back. Interner numbers are
+**reserved** capacity, not resident memory: it is what the arena's backing allocation holds, at or
+above `len_bytes`, and `reserved_bytes` sums it with the interner estimates rather than calling the
+total resident. `len_bytes` is the payload the store actually holds. `ever_allocated_bytes` is
+cumulative and never decreases, so it answers "what would this table hand out across a whole
+compilation" after every phase has rolled back. Interner numbers are
 a lower bound: they count reserved key/value slots and the interner's own side vectors, and omit
 hashbrown's control bytes and allocator headers. Strings are stored once in the UTF-8 buffer and
 indexed by content hash, so a string is not duplicated in a boxed key; its buffer bytes are the
@@ -107,14 +177,58 @@ The synthetic at-scale test (`scale_arenas_at_one_million_lines`, ignored by def
 | type arena + its interner table (secondary) | 52.0 MB over 1M types = **54.5 B/type** (24 B slot) |
 
 The type figure is the one to read against the corrected report: a 24-byte slot plus an interner slot
-of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capacity slack at 1M. At the
-measured ~22 types per kLOC that is a few tens of MB at 1M lines, not the ~194 MB the old model
-assumed. The body numbers are what remain unmetered by any `-Z` flag.
+of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capacity slack at 1M on
+this synthetic shape. The U6 rows above are a different count: the real-source type row is the whole
+arena — slots, arg slices, arg elems and both interners — divided by the declared types the counter
+found (89.2 B/type at the median, 90.1 pooled), not by the monomorphised layouts this test builds.
+The count is 33,171 declared types per MLOC pooled, so the row is 2.99 MB at 1M lines, not the
+~194 MB the old model assumed. The body numbers are what remain unmetered by any `-Z` flag.
+
+## Real-source ingest (U6)
+
+`src/lexer.rs`, `src/count.rs` and `src/ingest.rs` point the counters at real source:
+
+```bash
+cargo run --release --bin flat_ingest -- ../../bench/mid --text
+cargo run --release --bin flat_ingest -- ../../bench/fixture/10k
+```
+
+`flat_ingest <root>` walks `**/*.rs`, lexes each file, counts structure, and fills
+the store: defs and signatures per item, impl headers, one `HirData` node per counted
+node with its real span, declared types into the type arena, and one `BodyData` per
+function body with its statement, local and scope tables. It prints one JSON object with
+the per-arena bytes, the bytes per line, the bytes per body, and the body count per MLOC.
+
+The counting layer is a lexer plus a one-token structural state machine, **not a parser**.
+Its rules, pinned in `tests/count.rs`, are:
+
+- items are keyword-driven at a position where an item can start, through modifiers
+  (`pub(crate)`, `unsafe`, `async`, `const fn`, `extern "C"`) so each is still one item;
+- blocks are function bodies and block expressions, not item bodies, struct literals or
+  `use` groups;
+- statements are `;`-terminated units inside a body plus one per `match` arm — a nested
+  item's `;` is the item's, and a body's tail expression is not a statement;
+- locals are `let` bindings, patterns are `let`/arms/parameters, type nodes are
+  identifiers in a type position (`:` or `->` to the next terminator);
+- expressions come from an operand/operator state machine: a primary operand where an
+  operand is due, plus each operator that combines operands.
+
+What it **cannot** see, and says so in every JSON object's `unseen` rows and in
+`unseen_token_share`: macro bodies and macro invocation arguments are balanced and skipped;
+`cfg` is not evaluated; nothing is instantiated, so no monomorphised type set; no type
+inference; no trait selection. A signature's type elements and a body's statement kinds are
+model placeholders — the row's byte cost is real, its semantic content is not.
+
+`scripts/real_source.py` drives it over the generated tiers, the bench crates and real
+crates out of the local cargo registry cache, and writes `summary.md` with the slope and the
+month-3 verdict (bodies + HIR + type arena + a lazy decoded-metadata index at 1M lines
+against the ~150 MB budget). That run needs 100k+ lines, so it happens in CI, in the
+`memory` job.
 
 ## Running
 
 ```bash
-cargo test                                  # 23 tests, ~2 s
+cargo test                                  # 71 tests, ~2 s
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```
@@ -124,6 +238,6 @@ cargo clippy --all-targets -- -D warnings
 - No real-crate ingestion: `tests/` builds synthetic stores at the measured shape, not mid or app.
 - No metadata arena yet: decoded dependency metadata is the other half of the constraint and is not
   modelled here.
-- Interner byte numbers are lower bounds (no hashbrown control bytes or allocator headers).
+- Interner byte numbers are a lower bound: they omit hashbrown's control bytes and allocator headers.
 - Memory outside the store — LLVM, query caches, the process floor — is out of scope; the truncation
   RSS test is the only allocator-level observation, and it measures the store's own tables only.

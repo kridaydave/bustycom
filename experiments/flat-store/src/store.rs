@@ -285,6 +285,16 @@ impl Store {
         self.preds.expect(id)
     }
 
+    /// Push a predicate row without deduplicating it.
+    ///
+    /// The budget row is per predicate, not per distinct predicate, so the model
+    /// needs the rows the source declared; `intern_pred` stays the structural
+    /// equality path.
+    pub fn push_pred(&mut self, kind: PredKind) -> PredId {
+        let hash = self.pred_kind_hash(&kind);
+        self.preds.push(PredData { kind, hash })
+    }
+
     fn pred_kind_hash(&self, kind: &PredKind) -> u64 {
         let mut hash = Fnv::new();
         match kind {
@@ -402,6 +412,26 @@ impl Store {
 
     pub fn hir(&self, id: HirId) -> &HirData {
         self.hir.expect(id)
+    }
+
+    /// Every HIR node, for a check that each one's span is inside its file.
+    pub fn hir_nodes(&self) -> impl Iterator<Item = (HirId, &HirData)> {
+        self.hir.iter()
+    }
+
+    /// The recorded byte length of a file, so a span can be checked against it.
+    pub fn file_len(&self, id: FileId) -> u32 {
+        self.files.expect(id).size
+    }
+
+    /// A file's recorded name.
+    pub fn file_path(&self, id: FileId) -> &str {
+        self.file_name(id)
+    }
+
+    /// Every body's header, for a test that sums what the body tables hold.
+    pub fn body_headers(&self) -> impl Iterator<Item = (BodyId, &BodyData)> {
+        self.bodies.iter()
     }
 
     // ---- MIR ----------------------------------------------------------------
@@ -569,8 +599,8 @@ impl Store {
         }
     }
 
-    pub fn resident_bytes(&self) -> usize {
-        self.bytes().resident_bytes()
+    pub fn reserved_bytes(&self) -> usize {
+        self.bytes().reserved_bytes()
     }
 
     pub fn arena_bytes(&self) -> ArenaStats {
