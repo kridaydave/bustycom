@@ -48,6 +48,19 @@ LAZY_INDEX_ROW_BYTES = 48
 INSTANTIATION_MULTIPLIER = (1.0, 25.2)
 
 
+# The budget's rows, from plans/rustc-memory-speed-plan.md: bodies, HIR, the
+# type index (types plus their argument slices, elements and interner), the
+# trait/outlives predicates and their interner, the def/sig/impl index and its
+# interners, and the fixed decoded-metadata term. The verdict is the sum of all
+# six, so no row can be left out of the arithmetic.
+BUDGET_ROWS = {
+    "folded": ("body_arena_bytes", "hir_arena_bytes_folded", "type_arena_bytes",
+               "preds_bytes", "index_bytes"),
+    "upper": ("body_arena_bytes", "hir_arena_bytes", "type_arena_bytes",
+              "preds_bytes", "index_bytes"),
+}
+
+
 def build(timeout):
     """Build the ingest binary once; it is the whole instrument."""
     done = subprocess.run(
@@ -151,6 +164,25 @@ def median(values):
     return (values[middle - 1] + values[middle]) / 2.0
 
 
+def split_label(label):
+    """`regex-syntax-0.8.5` -> ("regex-syntax", "0.8.5"); a bare name keeps none."""
+    parts = label.split("-")
+    for index, part in enumerate(parts):
+        if part[:1].isdigit():
+            return "-".join(parts[:index]), "-".join(parts[index:])
+    return label, ""
+
+
+def artifact_name(path):
+    """`libregex_syntax-1a2b3c4d.rmeta` -> "regex_syntax": the crate, underscored."""
+    stem = os.path.basename(path)
+    if stem.endswith(".rmeta"):
+        stem = stem[: -len(".rmeta")]
+    if stem.startswith("lib"):
+        stem = stem[3:]
+    return stem.rsplit("-", 1)[0] if "-" in stem else stem
+
+
 def rmeta_measure(args, measured, log):
     """Bytes of decoded-metadata index, bounded by an on-disk measurement.
 
@@ -158,30 +190,55 @@ def rmeta_measure(args, measured, log):
     taken from real `.rmeta` files when a target directory holds them. When it
     does not, only the model is left: libcore's 63.2 MB against an assumed
     1-3 KB per item on disk.
+
+    Cargo writes `libregex_syntax-<hash>.rmeta` for the crate a label calls
+    `regex-syntax-0.8.5`, so both sides are normalized to underscored crate
+    names before they are paired; a name with several artifacts keeps the
+    largest and says how many it saw.
     """
-    on_disk = []
+    labels = {}
+    for point in measured:
+        name, version = split_label(point["label"])
+        labels.setdefault(name.replace("-", "_"), []).append((point["label"], version))
+
+    artifacts = {}
     for directory in args.rmeta_dirs:
         for path in sorted(glob.glob(os.path.join(directory, "**", "*.rmeta"), recursive=True)):
             size = os.path.getsize(path)
             if size < 4096:
                 continue
-            stem = os.path.basename(path)
-            stem = stem[3:] if stem.startswith("lib") else stem
-            name = stem.rsplit("-", 1)[0] if "-" in stem else stem
-            items = next((m["counts"]["items"] for m in measured
-                          if m["label"] == name or m["label"].startswith(name + "-")), None)
-            if items:
-                on_disk.append({"file": stem, "bytes": size, "items": items,
-                                "bytes_per_item": round(size / items, 1)})
-                log(f"rmeta: {stem} {size} B over {items} items")
+            name = artifact_name(path)
+            known = artifacts.get(name)
+            if known is None or size > known["bytes"]:
+                artifacts[name] = {"file": os.path.basename(path), "bytes": size,
+                                   "candidates": 1 if known is None else known["candidates"] + 1}
+            else:
+                known["candidates"] += 1
+
+    on_disk = []
+    for name, artifact in sorted(artifacts.items()):
+        matched = labels.get(name)
+        if not matched:
+            log(f"rmeta: {artifact['file']} pairs with no measured crate named {name}")
+            continue
+        for label, version in matched:
+            items = next(m["counts"]["items"] for m in measured if m["label"] == label)
+            if not items:
+                continue
+            on_disk.append({"file": artifact["file"], "label": label, "version": version,
+                            "bytes": artifact["bytes"], "items": items,
+                            "candidates": artifact["candidates"],
+                            "bytes_per_item": round(artifact["bytes"] / items, 1)})
+            log(f"rmeta: {artifact['file']} {artifact['bytes']} B over {items} items ({label})")
     measured_per_item = median([row["bytes_per_item"] for row in on_disk])
+    libcore_bytes = LIBCORE_RMETA_MB * 1_000_000.0
     if measured_per_item:
         fraction = LAZY_INDEX_ROW_BYTES / measured_per_item
-        bounds = (LIBCORE_RMETA_MB * fraction, LIBCORE_RMETA_MB * fraction)
+        bounds = (libcore_bytes * fraction, libcore_bytes * fraction)
         basis = "measured"
     else:
         fraction = (LAZY_INDEX_ROW_BYTES / 3072.0, LAZY_INDEX_ROW_BYTES / 1024.0)
-        bounds = (LIBCORE_RMETA_MB * fraction[0], LIBCORE_RMETA_MB * fraction[1])
+        bounds = (libcore_bytes * fraction[0], libcore_bytes * fraction[1])
         basis = "model"
     return {
         "libcore_rmeta_mb": LIBCORE_RMETA_MB,
@@ -190,7 +247,8 @@ def rmeta_measure(args, measured, log):
         "bytes_per_item_on_disk": measured_per_item,
         "resident_fraction": [round(fraction if measured_per_item else fraction[0], 4),
                               round(fraction if measured_per_item else fraction[1], 4)],
-        "index_mb": [round(bounds[0], 2), round(bounds[1], 2)],
+        "index_bytes": [round(bounds[0]), round(bounds[1])],
+        "index_mb": [round(bounds[0] / 1_000_000.0, 2), round(bounds[1] / 1_000_000.0, 2)],
         "basis": basis,
         "note": ("a per-item lazy decode keeps an index row resident, not the "
                  "decoded item body; the row size is a model and the on-disk "
@@ -204,14 +262,16 @@ def summary_markdown(payload):
         lines.append(f"**error** {payload['error']}")
         return "\n".join(lines) + "\n"
     lines.append("| point | kind | lines | bodies | bodies/MLOC | body B/line | HIR B/line "
-                 "| HIR folded B/line | type B/line | resident B/line | fn/keyword | rss KB |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+                 "| HIR folded B/line | type B/line | preds B/line | index B/line "
+                 "| reserved B/line | fn/keyword | rss KB |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for point in payload["points"]:
         lines.append(
             "| {label} | {kind} | {lines:,} | {bodies:,} | {bodies_per_mloc:.0f} | "
             "{body_bytes_per_line:.2f} | {hir_bytes_per_line:.2f} | "
             "{hir_bytes_per_line_folded:.2f} | "
-            "{type_bytes_per_line:.2f} | {resident_bytes_per_line:.1f} | "
+            "{type_bytes_per_line:.2f} | {preds_bytes_per_line:.2f} | "
+            "{index_bytes_per_line:.2f} | {reserved_bytes_per_line:.1f} | "
             "{fns}+{hidden}/{raw} | {rss} |".format(
                 label=point["label"], kind=point["kind"], lines=point["lines"],
                 bodies=point["bodies"], bodies_per_mloc=point["bodies_per_mloc"],
@@ -219,7 +279,9 @@ def summary_markdown(payload):
                 hir_bytes_per_line=point["hir_bytes_per_line"],
                 hir_bytes_per_line_folded=point.get("hir_bytes_per_line_folded", 0.0),
                 type_bytes_per_line=point["type_bytes_per_line"],
-                resident_bytes_per_line=point["resident_bytes_per_line"],
+                preds_bytes_per_line=point["preds_bytes_per_line"],
+                index_bytes_per_line=point["index_bytes_per_line"],
+                reserved_bytes_per_line=point["reserved_bytes_per_line"],
                 fns=point["counts"]["fns"],
                 hidden=point["hidden_fns"],
                 raw=point["raw_fn_keywords"],
@@ -229,7 +291,7 @@ def summary_markdown(payload):
     slopes = payload.get("slope") or {}
     lines += ["", "| slope | bytes per line |", "|---|---:|"]
     for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_folded",
-                "type_arena_bytes", "resident_bytes"):
+                "type_arena_bytes", "preds_bytes", "index_bytes", "reserved_bytes"):
         value = slopes.get(key)
         lines.append(f"| {key} | {'-' if value is None else format(value, '.3f')} |")
     fits = (payload.get("verdict") or {}).get("fits") or {}
@@ -239,8 +301,7 @@ def summary_markdown(payload):
             continue
         lines_, meta = entry["bytes_per_line"], entry["metadata_index_mb"]
         arith = " + ".join(
-            f"{lines_.get(key) or 0:.2f}" for key in
-            ("body_arena_bytes", "hir_arena_bytes_folded", "type_arena_bytes")
+            f"{lines_.get(key) or 0:.2f}" for key in BUDGET_ROWS["folded"]
         )
         lines += ["", f"{name} fit ({entry['points']} points), MB at 1M lines = "
                       f"({arith}) x 1M / 1e6 + {meta:.2f} fixed = **{entry['total_mb']:.2f} vs "
@@ -327,6 +388,9 @@ def main(argv=None):
         return 2
 
     measured, failures = [], []
+    # The artifacts keep every point that finished, so a timeout on a later tier
+    # does not discard the smaller measurements that already exist.
+    payload["points"] = measured
     for kind, label, lines, src in points_for(args, log):
         if src is None:
             payload["missing"].append(label)
@@ -334,7 +398,6 @@ def main(argv=None):
         if budgets_out():
             payload["error"] = f"the {args.budget_s:g} s budget ran out before {label}"
             payload["failed"] = failures
-            payload["points"] = measured
             util_write(payload, out, args)
             return 3
         log(f"ingest {kind} {label}")
@@ -351,14 +414,13 @@ def main(argv=None):
     if failures:
         payload["failed"] = failures
         payload["ok"] = False
-        payload["points"] = measured
         util_write(payload, out, args)
         return 2
 
     slopes = {
         key: slope(measured, key)
         for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_folded",
-                    "type_arena_bytes", "resident_bytes")
+                    "type_arena_bytes", "preds_bytes", "index_bytes", "reserved_bytes")
     }
     if len(measured) < 2 or slopes["body_arena_bytes"] is None:
         payload["error"] = ("the slope needs at least two points with lines and bytes; "
@@ -385,9 +447,11 @@ def main(argv=None):
         "hir_arena_bytes": slopes["hir_arena_bytes"],
         "hir_arena_bytes_folded": slopes["hir_arena_bytes_folded"],
         "type_arena_bytes": slopes["type_arena_bytes"],
+        "preds_bytes": slopes["preds_bytes"],
+        "index_bytes": slopes["index_bytes"],
         "metadata_index_bytes": (
-            max(metadata["index_mb"])
-            if metadata["index_mb"] else None
+            max(metadata["index_bytes"])
+            if metadata["index_bytes"] else None
         ),
     }
     lines_at = 1_000_000
@@ -395,9 +459,9 @@ def main(argv=None):
     def project(subset, hir_key):
         """Per-arena bytes at 1M lines for one subset, plus the fixed metadata term."""
         projected = {}
-        for key in ("body_arena_bytes", hir_key, "type_arena_bytes"):
+        for key in BUDGET_ROWS["folded" if hir_key == "hir_arena_bytes_folded" else "upper"]:
             projected[key] = (fit(subset, key) or 0.0) * lines_at
-        projected["metadata_index_bytes"] = (per_line["metadata_index_bytes"] or 0.0) * lines_at
+        projected["metadata_index_bytes"] = per_line["metadata_index_bytes"] or 0.0
         total = sum(projected.values())
         driver = max(projected, key=projected.get)
         return projected, total, driver, (projected[driver] / total if total else 0.0)
@@ -428,8 +492,7 @@ def main(argv=None):
                 "points": len(real),
                 "bytes_per_line": {
                     key: fit(real, key)
-                    for key in ("body_arena_bytes", "hir_arena_bytes",
-                                "hir_arena_bytes_folded", "type_arena_bytes")
+                    for key in BUDGET_ROWS["folded"]
                 },
                 "metadata_index_mb": round(per_line["metadata_index_bytes"] / 1_000_000.0, 2),
                 "total_mb": round(folded_mb, 2),
@@ -439,8 +502,7 @@ def main(argv=None):
                 "points": len(tiers),
                 "bytes_per_line": {
                     key: fit(tiers, key)
-                    for key in ("body_arena_bytes", "hir_arena_bytes",
-                                "hir_arena_bytes_folded", "type_arena_bytes")
+                    for key in BUDGET_ROWS["folded"]
                 },
                 "metadata_index_mb": round(per_line["metadata_index_bytes"] / 1_000_000.0, 2),
                 "total_mb": round(tier_folded[1] / 1_000_000.0, 2),
