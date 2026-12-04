@@ -1060,18 +1060,26 @@ def main(argv=None):
     }
 
     if args.regrade:
+        # A missing or empty artifact is a red result, named with the path it
+        # looked for, not a KeyError deep in the arithmetic and never a pass.
         path = args.regrade if os.path.isabs(args.regrade) else os.path.join(ROOT, args.regrade)
         try:
             with open(path) as f:
                 artifact = json.load(f)
         except (OSError, json.JSONDecodeError) as exc:
-            bad(f"cannot read the artifact to regrade: {path}: {exc}")
+            payload["error"] = f"cannot read the artifact to regrade: {path}: {exc}"
+            util_write(payload, out, args)
+            return 2
         measured = artifact.get("points") or []
         metadata = artifact.get("metadata") or {}
         if len(measured) < 2 or not (metadata.get("bases") or {}):
-            bad(f"{path} holds no points or no metadata bases to re-derive from")
-        decided = decide(measured, metadata, args.ceiling_mb)
-        payload.update(decided)
+            payload["error"] = (f"{path} holds {len(measured)} points and "
+                                f"{len(metadata.get('bases') or {})} metadata bases, so it "
+                                f"carries no number to re-derive")
+            util_write(payload, out, args)
+            return 2
+        payload.update(decide(measured, metadata, args.ceiling_mb))
+        payload["points"] = measured
         payload["metadata"] = metadata
         payload["regraded"] = os.path.relpath(path, ROOT)
         return gate_exit(payload, out, args)
