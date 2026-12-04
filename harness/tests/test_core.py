@@ -1296,6 +1296,24 @@ class PoolTest(unittest.TestCase):
         self.assertLess(got["readings"]["marginal"]["n_star"],
                         got["readings"]["standalone"]["n_star"])
 
+    def test_a_negative_marginal_cannot_decide_and_falls_back(self):
+        got = pool.report(
+            {1: 1_141_652, 2: 1_184_612, 4: 1_085_160}, 27_369, 701_864,
+            instrument_floor_kb=44_344,
+            spreads_kb={1: (1_133_260, 1_147_016), 4: (1_073_044, 1_098_056)})
+        self.assertEqual(got["recommend"], "standalone")
+        self.assertTrue(got["decided"]["provisional"])
+        self.assertIn("negative", got["decided"]["caveat"])
+        self.assertFalse(got["per_worker"]["marginal_claimable"])
+        self.assertGreater(got["readings"]["standalone"]["K"], 3)
+
+    def test_a_marginal_inside_the_spread_cannot_decide(self):
+        got = pool.report(
+            {1: 900_000, 2: 900_500, 4: 905_000}, 27_000, 800_000,
+            spreads_kb={1: (890_000, 910_000), 4: (895_000, 915_000)})
+        self.assertEqual(got["recommend"], "standalone")
+        self.assertTrue(got["decided"]["provisional"])
+
     def test_the_costs_10x_plan_carries_the_pool_and_the_500k_series(self):
         p = plan_mod.load("costs-10x", ROOT)
         cases = {c.id: c for c in p.cases}

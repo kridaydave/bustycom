@@ -234,6 +234,9 @@ def _summary(payload) -> str:
             per = pw.get("marginal_mb" if name == "marginal" else "standalone_mb")
             lines += ["", f"- **{name}** {per} MB per worker → K {reading.get('K')}, "
                           f"n* = W(1+K) = {reading.get('n_star')}: {reading.get('verdict')}"]
+        decided = pool_rep.get("decided") or {}
+        lines += ["", f"**decided:** {decided.get('verdict')}"
+                  + (f" — {decided.get('caveat')}" if decided.get("caveat") else "")]
         lines += ["", f"the plan uses **{pool_rep.get('recommend')}** — {pool_rep.get('why')}"]
     series = next((t.get("series") for t in payload.get("tiers") or [] if t.get("series")), None)
     if series:

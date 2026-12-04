@@ -67,8 +67,10 @@ def per_worker(peaks_kb, pool_floor_kb, instrument_floor_kb=None, workers=WORKER
         out["standalone_mb"] = _mb(standalone)
     widest = max((hi - lo for lo, hi in spreads_kb.values()), default=None)
     out["largest_spread_kb"] = widest
-    if out["marginal_kb"] is not None and widest is not None:
-        out["marginal_claimable"] = out["marginal_kb"] > widest
+    if out["marginal_kb"] is not None:
+        # A pool's per-worker cost is non-negative; a marginal that is negative,
+        # or no wider than the peaks' own spread, cannot carry the feed's verdict.
+        out["marginal_claimable"] = out["marginal_kb"] > max(widest or 0, 0)
     # A peak inside the /bin/true band is the instrument, not the arm. The band
     # is a fact about this session, printed so a reader never has to guess.
     floor = instrument_floor_kb or 0
@@ -130,14 +132,32 @@ def report(peaks_kb, pool_floor_kb, frontend_kb, *,
     for name, key in (("marginal", "marginal_kb"), ("standalone", "standalone_kb")):
         out["readings"][name] = crossover(pw.get(key), share,
                                           workers=workers, cgus=cgus, y_mb=y_mb)
-    out["recommend"] = "marginal"
-    out["decided"] = out["readings"]["marginal"]
-    if pw.get("marginal_claimable") is False:
-        # A marginal inside the widest peak's own spread is not a number this
-        # instrument can claim; the K is printed but the verdict is provisional.
-        out["decided"] = dict(out["decided"])
-        out["decided"]["verdict"] = (
-            f"provisional: the {pw['marginal_mb']} MB marginal is inside the "
-            f"{_mb(pw['largest_spread_kb'])} MB spread of the peaks")
+    claimable = pw.get("marginal_claimable")
+    if claimable is True:
+        out["recommend"] = "marginal"
+        out["decided"] = out["readings"]["marginal"]
+    else:
+        # A marginal that is negative, or smaller than the widest peak's own
+        # spread, is not a number this instrument can claim: a pool's per-worker
+        # cost is non-negative by construction, so the feed's arithmetic cannot
+        # stand on a peak that shrank when workers were added. The plan falls
+        # back to the standalone upper bound and says why.
+        out["recommend"] = "standalone"
+        out["decided"] = dict(out["readings"]["standalone"])
         out["decided"]["provisional"] = True
+        spread = pw.get("largest_spread_kb")
+        out["decided"]["caveat"] = (
+            f"the marginal reading ({pw.get('marginal_mb')} MB per worker) is "
+            f"{'negative' if (pw.get('marginal_kb') or 0) < 0 else 'inside the spread'}"
+            + (f", against a {_mb(spread)} MB spread of the peaks" if spread else "")
+            + "; the plan cannot decide on it and falls back to the standalone "
+              "upper bound")
+        out["why"] = (
+            "the marginal reading is the one the plan would use, because it is a "
+            "difference between two peaks of one process and the shared frontend "
+            "cancels, but it came out negative: adding workers did not raise the "
+            "peak above the run-to-run spread, so the instrument cannot resolve "
+            "the pool's per-worker cost at this shape. The standalone upper "
+            "bound is the only reading above noise, and it is the bound the "
+            "falsifier must also clear.")
     return out
