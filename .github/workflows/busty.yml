@@ -7,6 +7,10 @@ on:
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:
+    inputs:
+      coverage_tier:
+        description: 'coverage tier to measure (top-100, top-1k, top-10k)'
+        default: 'top-100'
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -129,3 +133,48 @@ jobs:
           RUN=$(python3 -c 'import json; print(json.load(open("run.json"))["path"])')
           ./busty stats "$RUN" --text | tee summary.txt
           { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    runs-on: ubuntu-24.04
+    needs: selftest
+    # One crate per case, cargo check to metadata only. GitHub bills a 2-core
+    # ubuntu-24.04 runner at ~$0.008/min, so a finished top-100 run projects to
+    # ~12 min and ~$0.10; the 1k tier to ~2 h and ~$1; the 10k tier is not a
+    # hosted-runner job. Exit 3 (budget out) is the signal to raise the tier's
+    # budget or its runner, never a reason to widen the timeout silently.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile the tier to metadata and report the fraction
+        # A crate that fails to compile is data, not a failed step: the driver
+        # exits 3 only when the wall budget ran out before the tier finished.
+        run: |
+          set -o pipefail
+          ./scripts/coverage.py run --tier "${TIER}" --source network \
+            --budget-s 1800 --progress --json | tee coverage.json
+        env:
+          TIER: ${{ inputs.coverage_tier || 'top-100' }}
+
+      - name: Keep the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-coverage-${{ github.sha }}
+          path: |
+            coverage.json
+            runs/
+            coverage/work/top-*/**/result.json
+          retention-days: 90
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f coverage.json ]; then
+            RUN=$(python3 -c 'import json; print(json.load(open("coverage.json"))["path"])')
+            if [ -f "$RUN/coverage.md" ]; then cat "$RUN/coverage.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          fi
