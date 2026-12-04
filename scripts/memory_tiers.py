@@ -338,10 +338,20 @@ def main(argv=None):
             for larger in bigger:
                 declined[larger] = reason
 
+    # The loop stops at the first tier that fails, so the tiers below it were never
+    # run: naming them keeps "not measured" from reading as a measured tier, and
+    # keeps the ceiling decision honest when it never got made.
+    attempted = {tier["tier"] for tier in tiers}
+    not_attempted = [n for n in names if n not in attempted and n not in declined]
+    if failures and not_attempted:
+        stopped = tiers[-1]["tier"] if tiers else "the first tier"
+        failures.append(f"{', '.join(not_attempted)}: not attempted, the run stopped at {stopped}")
+
     slopes = {variant: gate.slope(pts, floor_kb=floor_kb)
               for variant, pts in sorted(points.items())}
     payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
-               "tiers": tiers, "slope": slopes, "failed": failures}
+               "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
+               "failed": failures}
     finish(payload, 3 if budget_out else (0 if payload["ok"] else 2))
 
 
