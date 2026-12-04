@@ -8,6 +8,10 @@ on:
     - cron: '0 4 * * 1'
   workflow_dispatch:
     inputs:
+      coverage_tier:
+        description: 'coverage tier to measure (top-100, top-1k, top-10k)'
+        default: 'top-100'
+        required: false
       tiers:
         description: "Memory job tiers, comma separated; empty runs every tier"
         default: ""
@@ -257,3 +261,58 @@ jobs:
           RUN=$(python3 -c 'import json; print(json.load(open("run.json"))["path"])')
           ./busty stats "$RUN" --text | tee summary.txt
           { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    runs-on: ubuntu-24.04
+    needs: selftest
+    # One crate per case, cargo check to metadata only. GitHub bills a 2-core
+    # ubuntu-24.04 runner at ~$0.008/min. Measured three times: 100 crates in
+    # 132.0 / 154.1 / 122.2 s of crate wall at runs 47321017882, 47322927010 and
+    # 47328210861 -- 1.32 / 1.54 / 1.22 s per case, 25.9 / 27.5 / 20.9 s inside
+    # cargo check, jobs of 140 / 146 / 140 s. All three bill 3 minutes, ~$0.024
+    # per push, because the job rounds to minutes before the rate can move it.
+    # Projections use the slower rate: the 1k tier is ~26 billed minutes and
+    # ~$0.21 weekly, ~$1.80/month over forty pushes plus four sweeps, and the
+    # first-run dependency build for a 1k graph is outside it and unmeasured. The
+    # 10k tier is not a hosted job. Exit 3 (budget out) means raise the budget or
+    # the runner, never widen the timeout silently.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile the tier to metadata and report the fraction
+        # A crate that fails to compile is data, not a failed step: the driver
+        # exits 3 only when the wall budget ran out before the tier finished.
+        # The wall budget is the plan's per-tier number (`coverage/plan.json`),
+        # not a literal here: a literal narrower than the tier's projection exits
+        # 3 truncated every week and reads as a green step.
+        run: |
+          set -o pipefail
+          ./scripts/coverage.py run --tier "${TIER}" --source network \
+            --progress --json | tee coverage.json
+        env:
+          # Weekly sweep takes the tier the bar is judged on; every push takes the head.
+          TIER: ${{ inputs.coverage_tier || (github.event_name == 'schedule' && 'top-1k' || 'top-100') }}
+
+      - name: Keep the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-coverage-${{ github.sha }}
+          path: |
+            coverage.json
+            runs/
+            coverage/work/top-*/**/result.json
+          retention-days: 90
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f coverage.json ]; then
+            RUN=$(python3 -c 'import json; print(json.load(open("coverage.json"))["path"])')
+            if [ -f "$RUN/coverage.md" ]; then cat "$RUN/coverage.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          fi

@@ -10,4 +10,8 @@ baselines/
 bench/fixture/
 # CI memory artifact directory
 memory/
+# coverage work: generated driver packages, downloaded tarballs, the shared target dir
+coverage/work/
+coverage/plans/
+coverage/results/
 experiments/flat-bundle/out/
