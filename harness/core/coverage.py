@@ -185,14 +185,15 @@ def tier_slice(plan_data: dict, rows: list[dict], tier: str) -> list[dict]:
 
 
 def parse_events(lines) -> dict:
-    """cargo's JSON stream into (first errors, build-finished).
+    """cargo's JSON stream into (first errors, build-finished, artifacts).
 
-    Only two record kinds matter: a compiler diagnostic at level `error`, which
-    is what excludes a crate, and `build-finished`. A stream that ends without
-    build-finished is a broken measurement, so the caller sees `finished: None`
-    rather than a zero.
+    Three record kinds matter: a compiler diagnostic at level `error`, which is
+    what excludes a crate; `build-finished`, cargo's own end of the build; and
+    `compiler-artifact`, which names the files cargo wrote. A stream that ends
+    without build-finished is a broken measurement, so the caller sees
+    `finished: None` rather than a zero.
     """
-    errors, finished = [], None
+    errors, finished, artifacts = [], None, []
     for line in lines:
         line = line.strip()
         if not line.startswith("{"):
@@ -204,6 +205,15 @@ def parse_events(lines) -> dict:
         if event.get("reason") == "build-finished":
             finished = {"success": bool(event.get("success")),
                         "elapsed_s": event.get("elapsed")}
+        elif event.get("reason") == "compiler-artifact":
+            target = event.get("target") or {}
+            artifacts.append({
+                "package": event.get("package_id") or "",
+                "target": target.get("name") or "",
+                "kind": (target.get("kind") or [None])[0],
+                "fresh": bool(event.get("fresh")),
+                "files": [str(f) for f in (event.get("filenames") or [])],
+            })
         elif event.get("reason") == "compiler-message":
             message = event.get("message") or {}
             if message.get("level") != "error":
@@ -219,7 +229,35 @@ def parse_events(lines) -> dict:
                 "file": next((s.get("file_name") for s in spans if s.get("file_name")), None),
                 "rendered": (message.get("rendered") or "").strip().splitlines()[:1],
             })
-    return {"errors": errors, "finished": finished}
+    return {"errors": errors, "finished": finished, "artifacts": artifacts}
+
+
+def crate_artifacts(events: dict, crate: str, version: str = "") -> list[dict]:
+    """The compiler artifacts cargo emitted for the crate under test.
+
+    Cargo names a package `<name>@<version>` after the `#` of a package id, for
+    registry and path sources both, so the match is on cargo's own id rather than
+    on a directory layout. The files are what cargo said it wrote, not what a glob
+    finds later: the glob missed every row on CI once, which is how the byte half
+    of this claim went missing while the check passed.
+    """
+    want = f"#{crate}@{version}" if version else f"#{crate}@"
+    return [a for a in (events.get("artifacts") or []) if want in a.get("package", "")]
+
+
+def rmeta_bytes(artifacts: list[dict]) -> int | None:
+    """Bytes of the crate's own metadata artifacts, from the files cargo named."""
+    total, seen = 0, False
+    for artifact in artifacts:
+        for path in artifact.get("files") or []:
+            if not path.endswith(".rmeta"):
+                continue
+            try:
+                total += os.path.getsize(path)
+                seen = True
+            except OSError:
+                continue
+    return total if seen else None
 
 
 def cargo_lines(stderr: str) -> list[str]:
@@ -296,9 +334,12 @@ def _out(status: str, **extra) -> dict:
 
 
 def _line(error: dict) -> str:
-    rendered = error.get("rendered") or []
-    text = rendered[0] if rendered else (f"error[{error['code']}]: " if error.get("code") else "")
-    return (text + " " + (error.get("message") or "")).strip()[:300]
+    """The first error's own line: the rendered text, which already carries the message."""
+    rendered = [l for l in (error.get("rendered") or []) if str(l).strip()]
+    if rendered:
+        return rendered[0].strip()[:300]
+    head = f"error[{error['code']}]: " if error.get("code") else "error: "
+    return (head + (error.get("message") or "")).strip()[:300]
 
 
 def _first_line(lines, needle_hint: str) -> str:
@@ -346,7 +387,7 @@ def summarize(tier: str, rows: list[dict], *, total: int, source: str,
     """
     size = tier_size if tier_size is not None else total
     counts = {"compiled": 0, "failed": 0, "unavailable": 0, "declined": 0, "skipped": 0}
-    codes, origins, by_code, reasons, weights = {}, {}, {}, {}, {}
+    codes, origins, by_code, reasons, weights, rmeta_src = {}, {}, {}, {}, {}, {}
     weight = {"compiled": 0.0, "failed": 0.0, "unavailable": 0.0, "total": 0.0}
     rmeta_bytes = 0
     examples = {}
@@ -373,6 +414,8 @@ def summarize(tier: str, rows: list[dict], *, total: int, source: str,
             reasons[reason] = reasons.get(reason, 0) + 1
         if row.get("rmeta_bytes"):
             rmeta_bytes += int(row["rmeta_bytes"])
+            source = row.get("rmeta_source") or "unknown"
+            rmeta_src[source] = rmeta_src.get(source, 0) + 1
     measured = sum(counts.values())
     testable = counts["compiled"] + counts["failed"]
     is_sample = sampled or size != total
@@ -387,6 +430,7 @@ def summarize(tier: str, rows: list[dict], *, total: int, source: str,
         "weight_s": {k: round(v, 3) for k, v in weight.items()},
         "fraction_compiled_by_weight": _ratio(weight["compiled"], weight["total"]),
         "weight_source": dict(sorted(weights.items())),
+        "rmeta_source": dict(sorted(rmeta_src.items())),
         "error_histogram": dict(sorted(codes.items(), key=lambda kv: (-kv[1], kv[0]))),
         "error_origin": dict(sorted(origins.items(), key=lambda kv: (-kv[1], kv[0]))),
         "error_origins_by_code": {c: dict(sorted(v.items(), key=lambda kv: (-kv[1], kv[0])))
@@ -429,28 +473,43 @@ def _weaknesses(counts: dict, size: int, total: int, sampled: bool, weights: dic
 
 
 def verdict(summary: dict, *, count_bar: float = 0.90, weight_bar: float = 0.80) -> dict:
-    """The plan's own bar: under 90% by count or 80% by weight is "too narrow".
+    """The plan's own bar, and whether this tier's data can carry it.
 
-    The count bar is applied to the tier denominator, so a sample cannot clear
-    it. A verdict is provisional when the tier was sampled, truncated by the
-    budget, or bounded by the host: those are not results about the compiler.
+    The count fraction is a range, not a point. The floor is compiled / the tier;
+    the ceiling is every crate this run did not fail to compile, because an
+    unavailable, declined, skipped or never-attempted crate could still compile.
+    `below_bar` is claimed only when the ceiling is under the bar -- even if every
+    crate we could not place compiled -- and `at_or_above_bar` only when the floor
+    is at or over it. When the bar sits inside the range the verdict is
+    `indeterminate`: a sample, a truncated tier or an unavailable crate never
+    clears or fails a bar on its own.
+
+    The weight fraction has no ceiling: an unavailable crate's weight is unknown.
+    A weight fail is therefore provisional whenever this run could not place
+    every crate, and a count fail is firm whenever the ceiling decides it.
     """
-    by_count = summary["fraction_compiled_of_tier"]
-    by_weight = summary["fraction_compiled_by_weight"]
     counts = summary["counts"]
-    provisional = bool(summary["sampled"] or summary["budget_exhausted"]
-                       or counts["skipped"] or counts["declined"])
-    missing = [k for k, v in (("count", by_count), ("weight", by_weight)) if v is None]
-    if missing:
+    size = summary["tier_size"]
+    by_weight = summary["fraction_compiled_by_weight"]
+    floor = _ratio(counts["compiled"], size)
+    ceiling = _ratio(size - counts["failed"], size)
+    unknown = size - counts["compiled"] - counts["failed"]
+    bounded = bool(summary["budget_exhausted"] or counts["skipped"] or counts["declined"])
+    if floor is None or by_weight is None:
         return {"verdict": "no_measurement", "provisional": True,
-                "missing": missing, "count_bar": count_bar, "weight_bar": weight_bar}
-    fails = [k for k, v, bar in (("count", by_count, count_bar),
+                "missing": [k for k, v in (("count", floor), ("weight", by_weight))
+                            if v is None],
+                "count_bar": count_bar, "weight_bar": weight_bar}
+    fails = [k for k, v, bar in (("count", ceiling, count_bar),
                                  ("weight", by_weight, weight_bar)) if v < bar]
+    inside = ["count"] if floor < count_bar <= ceiling else []
     return {
-        "verdict": "below_bar" if fails else "at_or_above_bar",
-        "provisional": provisional, "fails": fails,
+        "verdict": "below_bar" if fails else ("indeterminate" if inside else "at_or_above_bar"),
+        "provisional": bounded or bool(inside) or (unknown and "weight" in fails),
+        "fails": fails, "indeterminate": inside, "unplaced": unknown,
         "count_bar": count_bar, "weight_bar": weight_bar,
-        "count_margin": round(by_count - count_bar, 4),
+        "count_floor": floor, "count_ceiling": ceiling,
+        "count_margin": round(floor - count_bar, 4),
         "weight_margin": round(by_weight - weight_bar, 4),
     }
 
@@ -487,12 +546,22 @@ def report_markdown(result: dict) -> str:
                   "",
                   "Weight source per row: "
                   + (", ".join(f"`{k}` {v}" for k, v in s["weight_source"].items()) or "none"),
+                  "Bytes source per row: "
+                  + (", ".join(f"`{k}` {v}" for k, v in s["rmeta_source"].items()) or "none"),
                   ""]
         v = s.get("verdict") or {}
         if v.get("verdict"):
             lines.append(f"- **verdict:** {v['verdict']}"
                          + (" (provisional: sampled, truncated or host-bounded)"
                             if v.get("provisional") else ""))
+            if v.get("count_floor") is not None:
+                lines.append(f"- **count range:** {pct(v['count_floor'])} floor to "
+                             f"{pct(v['count_ceiling'])} ceiling, against a "
+                             f"{pct(v['count_bar'])} bar")
+                if v.get("indeterminate"):
+                    lines.append(f"- **the bar sits inside that range:** "
+                                 f"{', '.join(v['indeterminate'])} cannot be decided from "
+                                 f"this run")
             lines.append("")
         if s["error_histogram"]:
             on_dep = s["error_origin"].get("dependency", 0)

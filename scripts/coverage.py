@@ -267,12 +267,14 @@ def check(args) -> int:
         outcome = coverage.classify(code, events, err[-400_000:] if err else "",
                                     crate_dir=meta.get("crate_dir") or "", crate=name)
     weights = unit_weights(target, name)
-    rmeta = _rmeta_bytes(target, name) if outcome["status"] == "compiled" else None
+    artifacts = coverage.crate_artifacts(events, name, meta.get("version_used") or "")
+    rmeta = coverage.rmeta_bytes(artifacts) if outcome["status"] == "compiled" else None
     util.write_json(out_path, {
         **outcome, "cargo_exit": code,
         "cargo_elapsed_s": (events.get("finished") or {}).get("elapsed_s"),
         "unit_s": weights.get("unit_s"), "unit_targets": weights.get("targets"),
         "weight_source": "cargo-timings" if weights.get("unit_s") is not None else None,
+        "rmeta_source": "cargo-artifacts" if rmeta is not None else None,
         "wall_s": wall, "rmeta_bytes": rmeta, "checked": util.iso(),
         "toolchain": args.toolchain, "version_used": meta.get("version_used"),
         "clean_exit": clean_exit,
@@ -291,19 +293,6 @@ def _timed_out(exc):
 
 def _kb(value) -> str:
     return "-" if not value else f"{value / 1024:.0f}K"
-
-
-def _rmeta_bytes(target: str, name: str) -> int | None:
-    """Bytes of the crate's own metadata artifact in the shared target dir."""
-    lib = name.replace("-", "_")
-    total, seen = 0, False
-    for path in glob.glob(os.path.join(target, "debug", "deps", f"lib{lib}-*.rmeta")):
-        try:
-            total += os.path.getsize(path)
-            seen = True
-        except OSError:
-            pass
-    return total if seen else None
 
 
 _UNITS = re.compile(r"(?:const\s+)?UNIT_DATA\s*=\s*(\[.*?\]);", re.S)
@@ -417,12 +406,8 @@ def rows_for(tier: str, entries: list[dict], missing: dict, run_path: str | None
                         "error_code": None, "first_error": "", "error_origin": None,
                         "error_count": 0, "weight_s": 0.0, "rmeta_bytes": None})
             continue
-        weight = result.get("unit_s")
-        if weight is None:
-            weight = (sample.get("wall_ms") or 0) / 1000.0
-        out.append({**base, **result, "weight_s": weight,
-                    "weight_source": result.get("weight_source")
-                    or ("cargo-timings" if result.get("unit_s") is not None else "wall")})
+        weight, source = weight_of(result, sample)
+        out.append({**base, **result, "weight_s": weight, "weight_source": source})
     return out
 
 
@@ -564,6 +549,25 @@ def _cost(out: dict, plan_data: dict) -> dict:
                      "no crate time was measured"}
 
 
+def weight_of(result: dict, sample: dict) -> tuple[float, str]:
+    """A crate's weight and where it came from: cargo `--timings` units, or wall.
+
+    Zero is not a measurement. Cargo records a unit that failed with `duration:
+    0.0`, and a compile that rounds to 0.00 s is under this host's resolution;
+    either way the wall the check actually cost is the number, and the row says
+    `wall`. Without this a failed crate weighs nothing, adds nothing to
+    `weight.total`, and the 0.8 weight bar cannot be failed by anything that
+    fails to compile -- the fifth flattering failure in this instrument.
+    """
+    seconds = result.get("unit_s")
+    if seconds:
+        return float(seconds), (result.get("weight_source") or "cargo-timings")
+    wall = result.get("wall_s")
+    if wall is None:
+        wall = (sample.get("wall_ms") or 0.0) / 1000.0
+    return float(wall or 0.0), "wall"
+
+
 def _finish(out: dict, args):
     """Write coverage.json and coverage.md beside the run, then report."""
     base = os.path.join(ROOT, "coverage", "results",
@@ -584,7 +588,8 @@ def _finish(out: dict, args):
            "report": os.path.join(base, "coverage.md"), "cost": out.get("cost"),
            "tiers": [{k: s.get(k) for k in
                       ("tier", "total", "tier_size", "sampled", "counts", "weight_s",
-                       "weight_source", "fraction_compiled_of_tier",
+                       "weight_source", "rmeta_source", "rmeta_bytes",
+                       "fraction_compiled_of_tier",
                        "fraction_compiled_of_run", "fraction_compiled_of_testable",
                        "fraction_compiled_by_weight", "error_histogram",
                        "error_origins_by_code", "error_examples",

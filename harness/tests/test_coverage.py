@@ -196,14 +196,62 @@ class ClassifyTest(unittest.TestCase):
             self.assertEqual(out["status"], "unavailable", stderr)
             self.assertIn(out["reason"], coverage.UNAVAILABLE, stderr)
 
+    def test_the_first_error_s_line_is_not_the_message_twice(self):
+        events = self.events(diag("E0308", "mismatched types", "/x/lib.rs"), finished(False))
+        line = coverage._line(events["errors"][0])
+        self.assertEqual(line.count("mismatched types"), 1)
+        self.assertTrue(line.startswith("error[E0308]:"))
+
+
+class ArtifactTest(unittest.TestCase):
+    """The byte count is read from the files cargo named, not from a glob.
+
+    The glob missed every row on CI once -- 0 of 100 crates had a `rmeta_bytes` --
+    while the check passed, so the byte half of the claim was absent rather than
+    wrong. Cargo's `compiler-artifact` records carry the paths it wrote.
+    """
+
+    def events(self):
+        with open(os.path.join(FIXTURES, "cargo-check-events.jsonl")) as f:
+            return coverage.parse_events(f.read().splitlines())
+
+    def test_the_crate_s_artifacts_are_selected_from_cargo_s_own_ids(self):
+        arts = coverage.crate_artifacts(self.events(), "thiserror", "2.0.21")
+        self.assertEqual({a["target"] for a in arts}, {"build-script-build", "thiserror"})
+        self.assertTrue(all("thiserror@2.0.21" in a["package"] for a in arts))
+
+    def test_a_sibling_whose_name_starts_with_the_crate_is_not_selected(self):
+        arts = coverage.crate_artifacts(self.events(), "thiserror", "2.0.21")
+        self.assertTrue(arts)
+        arts = coverage.crate_artifacts(self.events(), "thiserror-impl", "2.0.21")
+        self.assertTrue(all("thiserror-impl@" in a["package"] for a in arts))
+
+    def test_a_dependency_s_artifacts_are_not_selected(self):
+        arts = coverage.crate_artifacts(self.events(), "proc-macro2", "1.0.107")
+        # the build script and the check unit, and nothing of thiserror's
+        self.assertEqual({a["target"] for a in arts}, {"build-script-build", "proc_macro2"})
+        self.assertTrue(all("proc-macro2@" in a["package"] for a in arts))
+
+    def test_the_bytes_come_from_the_file_cargo_named(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "libthiserror-abc.rmeta")
+            with open(path, "wb") as f:
+                f.write(b"x" * 7)
+            self.assertEqual(coverage.rmeta_bytes([{"files": [path]}]), 7)
+
+    def test_no_rmeta_named_is_not_a_zero(self):
+        self.assertIsNone(coverage.rmeta_bytes([{"files": ["/x/libfoo.rlib"]}]))
+        self.assertIsNone(coverage.rmeta_bytes([]))
+
 
 class SummarizeTest(unittest.TestCase):
     def rows(self):
         return [
             {"status": "compiled", "weight_s": 10.0, "rmeta_bytes": 1000,
-             "weight_source": "cargo-timings"},
+             "weight_source": "cargo-timings", "rmeta_source": "cargo-artifacts"},
             {"status": "compiled", "weight_s": 20.0, "rmeta_bytes": 3000,
-             "weight_source": "cargo-timings"},
+             "weight_source": "cargo-timings", "rmeta_source": "cargo-artifacts"},
             {"status": "failed", "weight_s": 40.0, "error_code": "E0432",
              "error_origin": "crate", "first_error": "error[E0432]",
              "weight_source": "cargo-timings"},
@@ -236,6 +284,10 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(s["weight_source"], {"cargo-timings": 4, "wall": 6})
         self.assertEqual(s["fraction_compiled_by_weight"], round(45.0 / 100.0, 4))
         self.assertTrue(any("wall time" in w for w in s["weak"]))
+
+    def test_the_byte_source_is_reported_per_row(self):
+        s = coverage.summarize("top-10", self.rows(), total=10, source="cache")
+        self.assertEqual(s["rmeta_source"], {"cargo-artifacts": 2})
 
     def test_the_histogram_counts_first_codes_and_origins_per_code(self):
         s = coverage.summarize("top-10", self.rows(), total=10, source="cache")
@@ -277,8 +329,52 @@ class VerdictTest(unittest.TestCase):
     def test_a_sampled_tier_is_provisional_and_cannot_clear_the_bar(self):
         v = coverage.verdict(self.summary(20, 0, tier_size=1000))
         self.assertTrue(v["provisional"])
-        self.assertEqual(v["verdict"], "below_bar")
+        # 20 of 1000 measured: the floor is 2%, the ceiling is 100%, and the bar
+        # sits inside that range. A sample neither clears nor fails it.
+        self.assertEqual(v["verdict"], "indeterminate")
+        self.assertEqual(v["indeterminate"], ["count"])
+        self.assertEqual(v["fails"], [])
+        self.assertEqual(v["unplaced"], 980)
+        self.assertEqual(v["count_floor"], 0.02)
+        self.assertEqual(v["count_ceiling"], 1.0)
         self.assertEqual(v["count_margin"], round(0.02 - 0.90, 4))
+
+    def test_an_unavailable_crate_puts_the_bar_inside_the_range(self):
+        v = coverage.verdict(self.summary(80, 0, unavailable=10, tier_size=100))
+        self.assertEqual(v["verdict"], "indeterminate")
+        self.assertTrue(v["provisional"])
+        self.assertEqual((v["count_floor"], v["count_ceiling"]), (0.8, 1.0))
+
+    def test_a_ceiling_under_the_bar_is_a_firm_below_bar(self):
+        # every crate in the tier placed, and the weight bar passes: the count fail
+        # is decided by the ceiling, so no unknown can flip it
+        v = coverage.verdict(self.summary(80, 20))
+        self.assertEqual(v["verdict"], "below_bar")
+        self.assertEqual(v["count_ceiling"], 0.8)
+        self.assertEqual(v["unplaced"], 0)
+        self.assertFalse(v["provisional"])
+
+    def test_an_unavailable_crate_keeps_a_weight_fail_provisional(self):
+        # the 5 unavailable crates add no weight, so the weight fail rests on a
+        # denominator that could still grow
+        v = coverage.verdict(self.summary(70, 25, unavailable=5, tier_size=100))
+        self.assertEqual(v["verdict"], "below_bar")
+        self.assertTrue(v["provisional"])
+        self.assertEqual(v["unplaced"], 5)
+
+    def test_a_crate_that_fails_to_compile_carries_the_wall_it_cost(self):
+        # Cargo records a failed unit with `duration: 0.0`. If that zero were the
+        # weight, 90 compiled crates would weigh 90 s against 0 s of failure and
+        # the 0.8 weight bar could not be failed by anything that fails.
+        rows = ([{"status": "compiled", "weight_s": 1.0, "weight_source": "cargo-timings"}] * 90
+                + [{"status": "failed", "weight_s": 100.0, "error_code": "E0063",
+                    "error_origin": "crate", "weight_source": "wall"}] * 10)
+        s = coverage.summarize("t", rows, total=100, source="network", tier_size=100)
+        self.assertEqual(s["weight_source"], {"cargo-timings": 90, "wall": 10})
+        v = coverage.verdict(s)
+        self.assertEqual(v["verdict"], "below_bar")
+        self.assertEqual(v["fails"], ["weight"])
+        self.assertFalse(v["provisional"])
 
     def test_a_host_bounded_tier_is_provisional(self):
         self.assertTrue(coverage.verdict(self.summary(1000, 0, declined=3))["provisional"])
@@ -351,6 +447,30 @@ class WindowTest(unittest.TestCase):
             # the budget has to exceed the tier's own projection, or the job
             # exits 3 truncated every week (top-100 projects to ~6 min).
             self.assertGreaterEqual(data["budgets"][tier["name"]], 1800)
+
+
+class WeightOfTest(unittest.TestCase):
+    """A failed unit's `duration: 0.0` is not a weight.
+
+    Cargo records a unit that failed with `duration: 0.0`, so a failed crate whose
+    weight came straight from `--timings` would weigh nothing and the 0.8 weight
+    bar could not be failed by anything that fails to compile.
+    """
+
+    def setUp(self):
+        self.cli = load_cli()
+
+    def test_a_failed_crate_is_weighted_by_the_wall_it_cost(self):
+        self.assertEqual(self.cli.weight_of({"status": "failed", "unit_s": 0.0,
+                                             "wall_s": 4.5}, {}), (4.5, "wall"))
+
+    def test_a_measured_unit_is_weighted_by_cargo_timings(self):
+        self.assertEqual(self.cli.weight_of({"unit_s": 1.25, "wall_s": 4.5,
+                                             "weight_source": "cargo-timings"}, {}),
+                         (1.25, "cargo-timings"))
+
+    def test_a_missing_unit_falls_back_to_the_sample_wall(self):
+        self.assertEqual(self.cli.weight_of({}, {"wall_ms": 2500.0}), (2.5, "wall"))
 
 
 class VersionKeyTest(unittest.TestCase):
