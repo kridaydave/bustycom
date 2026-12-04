@@ -363,18 +363,36 @@ fn a_raw_string_prefix_is_a_literal_before_it_is_an_identifier() {
 }
 
 #[test]
-fn a_keyword_outside_every_modelled_region_is_counted_as_unattributed() {
-    // `let` in a const initializer: the body machine only enters `fn` bodies, so
-    // no row claims it. The gap is a row, not a silently smaller share.
+fn a_keyword_in_a_const_initializer_is_a_local_not_a_gap() {
+    // The body machine enters a `const` initializer's braces, so its `let` is a
+    // local and the reconcile holds. The residue this row exists for is a
+    // construct the counter does not yet model, not this one.
     let src = "const X: u8 = { let y = 1; y };\nfn f() {}\n";
-    let root = tree("unattributed", &[("src/lib.rs", src)]);
+    let root = tree("const-init", &[("src/lib.rs", src)]);
     let report = measure(&root).expect("ingest");
     assert_eq!(report.raw_lets, 1);
-    assert_eq!(report.let_keywords_attributed(), 0);
-    assert_eq!(report.unattributed_lets(), 1);
-    assert!(!report.let_keywords_reconcile(), "the check has to say so");
-    assert!(
+    assert_eq!(report.let_keywords_attributed(), 1);
+    assert_eq!(report.unattributed_lets(), 0);
+    assert!(report.let_keywords_reconcile());
+    assert!(report.fn_keywords_reconcile());
+}
+
+#[test]
+fn the_residue_row_is_what_each_share_row_does_not_claim() {
+    let root = tree("residue", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(
+        report.fn_keywords_attributed() + report.unattributed_fns(),
+        report.raw_fn_keywords,
+        "every raw `fn` is in a row or in the residue, never neither"
+    );
+    assert_eq!(
+        report.let_keywords_attributed() + report.unattributed_lets(),
+        report.raw_lets,
+        "every raw `let` is in a row or in the residue, never neither"
+    );
+    assert_eq!(
         report.fn_keywords_reconcile(),
-        "`fn f` is an item and is attributed"
+        report.unattributed_fns() == 0
     );
 }
