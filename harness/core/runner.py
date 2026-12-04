@@ -142,11 +142,19 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             series_path = run.p(os.path.join(
                 "rss", f"{case.id.replace('/', '_')}_rep{rep + 1}.csv"))
             os.makedirs(os.path.dirname(series_path), exist_ok=True)
+        stderr_path = None
+        if case.stderr_keep:
+            # The whole pass table as its own artifact: a capture can cut the one
+            # row that names the peak, and the file is what the probe parses.
+            stderr_path = run.p(os.path.join(
+                "artifacts", case.id.replace("/", "_"), "stderr_full.txt"))
+            os.makedirs(os.path.dirname(stderr_path), exist_ok=True)
         res = ex.run(_command(case, plan.root), cwd=_cwd(case, plan.root),
                      env=_env(case, env_extra, policy_env),
                      timeout=case.timeout_s,
                      monitor_tree=case.monitor_tree, capture_head=capture_n,
-                     rss_keep=case.rss_keep, series_path=series_path)
+                     rss_keep=case.rss_keep, series_path=series_path,
+                     stderr_keep_path=stderr_path)
         elapsed = time.time() - t0
         durations[case.id] = (durations.get(case.id, elapsed) + elapsed) / 2 \
             if case.id in durations else elapsed
@@ -277,6 +285,8 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         row["rss_peak_at_s"] = res["rss_peak_at_s"]
     if res.get("rss_series_path"):
         row["rss_series_path"] = os.path.relpath(res["rss_series_path"], run.path)
+    if res.get("stderr_full_path"):
+        row["stderr_full_path"] = os.path.relpath(res["stderr_full_path"], run.path)
     if res.get("rss_accounted_kb"):
         row["rss_accounted_kb"] = res["rss_accounted_kb"]
     if sizes is not None:
@@ -321,12 +331,21 @@ def _artifacts(case, rep, res, run):
 def _probe(case, res, run, numbers, root: str, seen=None) -> str:
     """Record a probe's numbers. Returns a failure reason, or "" when it wrote them."""
     out, err = res.get("stdout_head", ""), _stderr(res)
+    # The full stderr when the case kept one: the capture's head and tail can cut
+    # the pass row the probe exists to find, and the file has all of it.
+    full = err
+    if res.get("stderr_full_path"):
+        try:
+            with open(res["stderr_full_path"]) as f:
+                full = f.read()
+        except OSError:
+            pass
     run.artifact(os.path.join(case.id.replace("/", "_"), "stdout.txt"), out)
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
     if case.variant == "self_profile":
         return _self_profile(case, run, numbers, seen, root)
     if case.variant.startswith("time_passes"):
-        passes = probes.parse_time_passes(err)
+        passes = probes.parse_time_passes(full)
         entry = {"passes": passes, "count": len(passes)}
         # A plan may carry one time_passes probe per case (`codegen` carries ten),
         # so each case keeps its own table under its id. The flat key stays for

@@ -79,8 +79,16 @@ def _pool_report(summary, floor_kb, run_path):
                        instrument_floor_kb=instrument_kb, spreads_kb=spreads)
 
 
-def _series(rows, numbers, group):
-    """The kept RSS series, and the pass the peak sits in: the highest rss_start."""
+def _series(rows, numbers, group, run_path):
+    """The kept RSS series, and the pass it places the peak in.
+
+    A pass row names the peak only when its own `[rss_start, rss_end]` brackets
+    it. At 500k the peak is above every row and the `codegen_crate` row fell in
+    the capture's cut middle, so no row names it: the series places it in the
+    interval above the highest boundary, between the frontend and `drop_ast`,
+    which is the codegen phase. Naming `drop_ast` because it is the highest
+    boundary would name the last row the peak is *after*, not the pass it is in.
+    """
     kept = [r for r in rows if r.get("rss_series_path")]
     if not kept:
         return None
@@ -90,23 +98,35 @@ def _series(rows, numbers, group):
     passes = table.get("passes") or []
     boundary = max((p for p in passes if p.get("rss_end_kb")),
                    key=lambda p: p["rss_end_kb"], default=None)
-    inside = max((p for p in passes if p.get("rss_start_kb")),
-                 key=lambda p: p["rss_start_kb"], default=None)
+    peak = heaviest.get("tree_rss_kb") or 0
+    path = heaviest["rss_series_path"]
+    window = {"first_s": None, "last_s": None, "samples": 0}
+    if boundary:
+        try:
+            with open(os.path.join(run_path, path)) as f:
+                rows_in = (line.split(",") for line in f.read().splitlines()[1:])
+                above = [(float(t), int(rss)) for t, rss, pss in rows_in
+                         if rss and int(rss) > boundary["rss_end_kb"]]
+        except (OSError, ValueError):
+            above = []
+        if above:
+            window = {"first_s": above[0][0], "last_s": above[-1][0],
+                      "samples": len(above)}
+    codegen = [p for p in passes if p.get("pass") == "codegen_crate"]
     return {
         "case": f"{group}/time_passes",
-        "path": heaviest.get("rss_series_path"),
-        "tree_peak_kb": heaviest.get("tree_rss_kb"),
-        "tree_peak_mb": None if not heaviest.get("tree_rss_kb")
-        else round(heaviest["tree_rss_kb"] / 1024, 1),
+        "path": path,
+        "tree_peak_kb": peak,
+        "tree_peak_mb": None if not peak else round(peak / 1024, 1),
         "peak_at_s": heaviest.get("rss_peak_at_s"),
         "highest_boundary": None if not boundary else {
             "pass": boundary.get("pass"), "rss_end_kb": boundary.get("rss_end_kb")},
-        # The pass the peak is inside: the one that starts with the most resident,
-        # because no boundary reaches the peak and only the pool is that large.
-        "inside": None if not inside else {
-            "pass": inside.get("pass"), "rss_start_kb": inside.get("rss_start_kb")},
-        "gap_kb": None if not boundary else
-        max(0, (heaviest.get("tree_rss_kb") or 0) - boundary["rss_end_kb"]),
+        "peak_above_all_rows": bool(boundary and peak > boundary["rss_end_kb"]),
+        "above_boundary": window,
+        "codegen_rows_in_table": len(codegen),
+        "inside": None if not boundary or peak > boundary["rss_end_kb"] else {
+            "pass": boundary.get("pass"), "rss_end_kb": boundary.get("rss_end_kb")},
+        "gap_kb": None if not boundary else max(0, peak - boundary["rss_end_kb"]),
     }
 
 
@@ -225,14 +245,16 @@ def _summary(payload) -> str:
             per = (f"marginal {_mb(pw.get('marginal_kb'))} · "
                    f"standalone {_mb(pw.get('standalone_kb'))}" if w == 4 else "")
             lines.append(f"| {w} | {_mb(pw['peaks_kb'].get(str(w)))} | {per} |")
-        lines.append(f"| `/bin/true` (instrument floor) | "
+        band = pw.get("floor_band_mb") or [None, None]
+        lines.append(f"| `/bin/true` (instrument floor; band {band[0]}–{band[1]} MB) | "
                      f"{_mb(pw.get('instrument_floor_kb'))} | |")
         lines.append(f"| `rustc --version` (empty pool) | {_mb(pw.get('pool_floor_kb'))} | |")
         lines += ["", f"one codegen unit's MIR share `(X − floor)/16` = **{share} MB** "
                       f"(`X` = {pool_rep.get('frontend_mb')} MB at `codegen_crate` start)"]
         for name, reading in (pool_rep.get("readings") or {}).items():
             per = pw.get("marginal_mb" if name == "marginal" else "standalone_mb")
-            lines += ["", f"- **{name}** {per} MB per worker → K {reading.get('K')}, "
+            lines += ["", f"- **{name}** {per} MB per worker → K {reading.get('K')} "
+                          f"(spread {_mb(reading.get('spread_kb'))} MB), "
                           f"n* = W(1+K) = {reading.get('n_star')}: {reading.get('verdict')}"]
         decided = pool_rep.get("decided") or {}
         lines += ["", f"**decided:** {decided.get('verdict')}"
@@ -242,13 +264,21 @@ def _summary(payload) -> str:
     if series:
         boundary = series.get("highest_boundary") or {}
         inside = series.get("inside") or {}
+        window = series.get("above_boundary") or {}
+        if series.get("peak_above_all_rows"):
+            has = series.get("codegen_rows_in_table") or 0
+            where = (f"the peak is above every pass row, held from t={window.get('first_s')} s "
+                     f"to t={window.get('last_s')} s "
+                     f"({window.get('samples')} samples), in the codegen phase "
+                     f"(`codegen_crate`: {has} row(s) in the table"
+                     + (", so the capture cut the row" if not has else "") + ")")
+        else:
+            where = f"the peak is inside `{inside.get('pass')}`"
         lines += ["", "### the 500k RSS series", "",
                   f"tree peak **{_mb(series.get('tree_peak_kb'))}** at "
                   f"{series.get('peak_at_s')} s, highest boundary "
                   f"{_mb(boundary.get('rss_end_kb'))} (`{boundary.get('pass')}`); "
-                  f"the peak is inside `{inside.get('pass')}` "
-                  f"(rss_start {_mb(inside.get('rss_start_kb'))}); "
-                  f"GAP **{_mb(series.get('gap_kb'))}**. "
+                  f"{where}; GAP **{_mb(series.get('gap_kb'))}**. "
                   f"The series is at `{series.get('path')}`."]
     for name, declined in (payload.get("declined") or {}).items():
         lines += ["", f"- **{name} declined** — {declined}"]
@@ -422,7 +452,7 @@ def main(argv=None):
                 break
         if name == SERIES_GROUP:
             numbers = util.read_json(os.path.join(run["path"], "numbers.json"), {}) or {}
-            series = _series(rows, numbers, name)
+            series = _series(rows, numbers, name, run["path"])
             record["series"] = series
             if not series:
                 failures.append(f"{name}: the time_passes case kept no RSS series, so "

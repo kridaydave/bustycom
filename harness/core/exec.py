@@ -51,7 +51,8 @@ _Sampler = smp.TreeSampler
 
 
 def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
-        capture_head=0, rss_interval_s=None, rss_keep=0, series_path=None):
+        capture_head=0, rss_interval_s=None, rss_keep=0, series_path=None,
+        stderr_keep_path=None):
     """Run cmd once. Never raises for a failing command: failures are data."""
     env = dict(os.environ if env is None else env)
     out_file = f"/tmp/busty-{os.getpid()}-{time.time_ns()}.out"
@@ -183,13 +184,24 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
                 f"ru_maxrss is the exact peak")
     rec["stdout"] = slurp(out_file)
     rec["stderr"] = slurp(err_file)
-    return finish(rec, capture_head)
+    return finish(rec, capture_head, stderr_keep_path)
 
 
-def finish(rec: dict, capture_head: int = 0) -> dict:
+def finish(rec: dict, capture_head: int = 0, stderr_keep_path: str = None) -> dict:
     """Split a raw sample into the CSV row and the detailed record."""
     out, err = rec.pop("stdout", ""), rec.pop("stderr", "")
     rec["stdout_bytes"], rec["stderr_bytes"] = len(out), len(err)
+    # The whole stderr as its own file, before the capture cuts it: a pass table
+    # can be 4.5 MB and the one row a measurement exists to find can be in the
+    # middle the capture drops. This file is what the probe parses; the head and
+    # tail below are for a human and an abort message.
+    if stderr_keep_path:
+        try:
+            with open(stderr_keep_path, "w") as f:
+                f.write(err)
+            rec["stderr_full_path"] = stderr_keep_path
+        except OSError as exc:
+            rec["stderr_full_error"] = str(exc)
     rec["stdout_head"] = out[:capture_head] if capture_head else ""
     rec["stderr_head"] = err[:capture_head] if capture_head else ""
     # The tail as well as the head: a compiler's last words before an abort are at

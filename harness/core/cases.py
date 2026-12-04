@@ -63,6 +63,9 @@ class Case:
         # How many 10 ms whole-tree samples to keep, not just the peak: a peak
         # with no series cannot say which pass held it.
         self.rss_keep = max(0, int(c.get("rss_keep", 0)))
+        # Keep the whole stderr as its own file, not just the captured head and
+        # tail: a pass table can be cut in the middle by `capture`.
+        self.stderr_keep = bool(c.get("stderr_keep", False))
         self.binaries = c.get("binaries") or []
         self.tree = c.get("tree")  # directory whose total bytes is out_bytes
         self.note = c.get("note", "")
@@ -114,7 +117,8 @@ class Case:
                "kind": self.kind, "timeout_s": self.timeout_s,
                "compare_with": self.compare_with,
                "env": toolchain_flags(self.run_cmd)}
-        for key in ("sizes", "out_dir", "incremental", "expect_stderr", "rss_keep"):
+        for key in ("sizes", "out_dir", "incremental", "expect_stderr", "rss_keep",
+                    "stderr_keep"):
             if getattr(self, key):
                 out[key] = getattr(self, key)
         return out
