@@ -1357,6 +1357,24 @@ class RealSourceRungTest(unittest.TestCase):
         point["hir_slack_pct"] = round(
             100.0 * (point["hir_capacity_bytes"] - point["hir_len_bytes"])
             / point["hir_capacity_bytes"], 2)
+        # The store prints the seven rows itself; this fixture builds the same
+        # block from its arenas so the driver has one source for both bases.
+        rows = {
+            "files": ({"files": 1}, ()),
+            "body": ({"bodies": 1, "stmts": 1, "locals": 1, "scopes": 1}, ()),
+            "hir": ({"hir": 1}, ()),
+            "types": ({"types": 1, "arg_slices": 1, "arg_elems": 1}, ("types", "args")),
+            "preds": ({"preds": 1}, ("preds",)),
+            "def_index": ({"defs": 1, "sigs": 1, "impls": 1}, ("defs", "sigs")),
+            "strings": ({"strings": 1}, ("strings",)),
+        }
+        point["reserved_by_row"] = {}
+        for name, (groups, tables) in rows.items():
+            point["reserved_by_row"][name] = {
+                "len_bytes": sum(arenas[a]["len_bytes"] for a in groups),
+                "reserved_bytes": (sum(arenas[a]["capacity_bytes"] for a in groups)
+                                   + sum(interners[t]["estimate_bytes"] for t in tables)),
+            }
         for key in self.mod.BUDGET_ROWS["scaled"] + self.mod.BUDGET_ROWS["unscaled"]:
             point[key] = self.mod.row_pair(point, key)["reserved"]
         point["body_bytes_per_line"] = point["body_arena_bytes"] / lines
@@ -1450,7 +1468,7 @@ class RealSourceRungTest(unittest.TestCase):
     def test_a_rung_without_its_arena_block_is_unmeasured_not_zero(self):
         points = self.ladder((10_000, 100_000, 500_000, 1_000_000))
         bare = next(p for p in points if p["lines"] == 1_000_000)
-        del bare["arenas"]
+        del bare["reserved_by_row"]
         verdict = self.mod.decide(points, self.metadata(), 150.0)["verdict"]
         self.assertEqual(verdict["rungs"]["tier"]["reading"], "unmeasured")
         self.assertEqual(verdict["tier_gate"], "indeterminate")

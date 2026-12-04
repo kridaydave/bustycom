@@ -116,50 +116,43 @@ BUDGET_ROWS = {
                  "preds_bytes", "def_index_bytes", "strings_bytes"),
 }
 
-# The seven budget rows, by the ingest's own arena names. `reserved` is what a
-# row costs today: those arenas' capacity plus the hash tables that index them,
-# which is the number every total so far has been quoted on. `live` is the
-# payload those arenas hold. A row's interner is a hash index and has no payload
-# counter, so a live row is its arenas only and is a lower bound; the pair says
-# which side carries the index instead of pretending they partition the same way.
-ROW_ARENAS = {
-    "files_bytes": ("files",),
-    "body_arena_bytes": ("bodies", "stmts", "locals", "scopes"),
-    "hir_arena_bytes": ("hir",),
-    "hir_arena_bytes_scaled": ("hir",),
-    "type_arena_bytes": ("types", "arg_slices", "arg_elems"),
-    "preds_bytes": ("preds",),
-    "def_index_bytes": ("defs", "sigs", "impls"),
-    "strings_bytes": ("strings",),
-}
-ROW_INTERNERS = {
-    "type_arena_bytes": ("types", "args"),
-    "preds_bytes": ("preds",),
-    "def_index_bytes": ("defs", "sigs"),
-    "strings_bytes": ("strings",),
+# The seven budget rows, by the ingest's own `reserved_by_row` names. The store
+# composes each row itself (arena bytes plus the interning table that indexes it)
+# and prints both sides, so the driver never re-derives the grouping: `live` is
+# what the row's arenas hold and `reserved` is what it costs, which is the number
+# every total has been quoted on. The HIR row's scaled twin is the only
+# arithmetic here, and it is the same (nodes - paths) / nodes fold in integers
+# that the ingest applies to its own scaled row.
+ROW_REPORT_NAMES = {
+    "files_bytes": "files",
+    "body_arena_bytes": "body",
+    "hir_arena_bytes": "hir",
+    "hir_arena_bytes_scaled": "hir",
+    "type_arena_bytes": "types",
+    "preds_bytes": "preds",
+    "def_index_bytes": "def_index",
+    "strings_bytes": "strings",
 }
 
 
 def row_pair(point, row):
     """One budget row at one point as {"live", "reserved"} bytes, or None.
 
-    Both sides are read out of the point's own `arenas` and `interners` blocks,
-    with no model in between: the live side is the payload (`len_bytes`) the
-    row's arenas hold and the reserved side is their `capacity_bytes` plus the
-    interner estimate that indexes them. The HIR rows apply the same
-    (nodes - paths) / nodes fold to both sides, in integers, exactly as the
-    ingest computes its scaled row. A point without those blocks has no reading
-    and returns None: a missing row is never a zero.
+    Both sides come out of the point's own `reserved_by_row` block, which the
+    ingest writes from the store's counters: `len_bytes` is what the row's arenas
+    hold and `reserved_bytes` is their capacity plus the interning table that
+    indexes them. A point without the block has no reading and returns None: a
+    missing row is never a zero.
     """
-    arenas = point.get("arenas")
-    interners = point.get("interners")
-    if not isinstance(arenas, dict) or not isinstance(interners, dict):
+    rows = point.get("reserved_by_row")
+    if not isinstance(rows, dict):
+        return None
+    found = rows.get(ROW_REPORT_NAMES[row])
+    if not isinstance(found, dict):
         return None
     try:
-        live = sum(int(arenas[name]["len_bytes"]) for name in ROW_ARENAS[row])
-        reserved = sum(int(arenas[name]["capacity_bytes"]) for name in ROW_ARENAS[row])
-        reserved += sum(int(interners[name]["estimate_bytes"])
-                        for name in ROW_INTERNERS.get(row, ()))
+        live = int(found["len_bytes"])
+        reserved = int(found["reserved_bytes"])
     except (KeyError, TypeError, ValueError):
         return None
     if row == "hir_arena_bytes_scaled":
