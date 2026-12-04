@@ -37,7 +37,7 @@ use crate::id::FileId;
 use crate::mir::{BodyData, StmtKind};
 use crate::span::Span;
 use crate::store::Store;
-use crate::types::{PrimTy, TyKind};
+use crate::types::{PredKind, PrimTy, TyKind};
 
 /// What the ingest could not see, quoted in every report so a number is never
 /// read as more than it is.
@@ -60,12 +60,20 @@ pub struct Report {
     pub store_counts: crate::store::Counts,
     pub arenas: Vec<(&'static str, ArenaStats)>,
     pub interners: crate::bytes::InternerBytes,
-    pub resident_bytes: usize,
+    /// Reserved capacity over every arena plus the interner tables, which is
+    /// what the model reserves rather than what it holds (`payload_bytes`).
+    pub reserved_bytes: usize,
     pub payload_bytes: usize,
     pub bodies: u64,
     pub body_arena_bytes: usize,
     pub hir_bytes: usize,
     pub type_arena_bytes: usize,
+    /// arg_slices + arg_elems and the arg interner: part of the type row.
+    pub arg_bytes: usize,
+    pub preds_bytes: usize,
+    /// defs + sigs + impls arenas and their interner tables: the name and
+    /// signature index a crate-wide lookup needs.
+    pub index_bytes: usize,
     /// `fn` keyword occurrences in the raw bytes, strings and comments included:
     /// the same number `grep -c 'fn '` gives, so a reader can reconcile rows.
     pub raw_fn_keywords: u64,
@@ -89,8 +97,20 @@ impl Report {
         ratio(self.type_arena_bytes as u64, self.lines)
     }
 
-    pub fn resident_bytes_per_line(&self) -> f64 {
-        ratio(self.resident_bytes as u64, self.lines)
+    pub fn reserved_bytes_per_line(&self) -> f64 {
+        ratio(self.reserved_bytes as u64, self.lines)
+    }
+
+    pub fn arg_bytes_per_line(&self) -> f64 {
+        ratio(self.arg_bytes as u64, self.lines)
+    }
+
+    pub fn preds_bytes_per_line(&self) -> f64 {
+        ratio(self.preds_bytes as u64, self.lines)
+    }
+
+    pub fn index_bytes_per_line(&self) -> f64 {
+        ratio(self.index_bytes as u64, self.lines)
     }
 
     pub fn body_arena_bytes_per_body(&self) -> f64 {
@@ -128,9 +148,12 @@ impl Report {
 
     /// The fraction of tokens this layer could not see, because they sit inside
     /// a macro body or an attribute.
+    /// Hidden tokens over recorded tokens: `Counts::tokens` already includes
+    /// every skipped token, so the hidden rows are a subset of the denominator
+    /// and never added to it again. Delegated, so the JSON and the counter
+    /// cannot disagree.
     pub fn unseen_token_share(&self) -> f64 {
-        let hidden = self.counts.macro_tokens + self.counts.attr_tokens;
-        ratio(hidden, self.counts.tokens + hidden) * 100.0
+        self.counts.unseen_token_share()
     }
 
     /// `fns + hidden_fns` against the raw keyword count: equal or a few over
@@ -172,7 +195,7 @@ impl Report {
         out.push(',');
         out.push_str("\"counts\":{");
         let counts = &self.counts;
-        let rows: [(&str, u64); 19] = [
+        let rows: [(&str, u64); 20] = [
             ("tokens", counts.tokens),
             ("items", counts.items),
             ("fns", counts.fns),
@@ -186,6 +209,7 @@ impl Report {
             ("tys", counts.tys),
             ("paths", counts.paths),
             ("adts", counts.adts),
+            ("preds", counts.preds),
             ("traits", counts.traits),
             ("impls", counts.impls),
             ("mods", counts.mods),
@@ -259,19 +283,33 @@ impl Report {
         }
         out.push('}');
 
-        field_num(&mut out, "resident_bytes", self.resident_bytes as u64);
+        field_num(&mut out, "reserved_bytes", self.reserved_bytes as u64);
         field_num(&mut out, "payload_bytes", self.payload_bytes as u64);
         field_num(&mut out, "body_arena_bytes", self.body_arena_bytes as u64);
         field_num(&mut out, "hir_arena_bytes", self.hir_bytes as u64);
         field_num(&mut out, "type_arena_bytes", self.type_arena_bytes as u64);
+        field_num(&mut out, "arg_bytes", self.arg_bytes as u64);
+        field_num(&mut out, "preds_bytes", self.preds_bytes as u64);
+        field_num(&mut out, "index_bytes", self.index_bytes as u64);
         field_num(&mut out, "bodies", self.bodies);
         field_f64(&mut out, "body_bytes_per_line", self.body_bytes_per_line());
         field_f64(&mut out, "hir_bytes_per_line", self.hir_bytes_per_line());
         field_f64(&mut out, "type_bytes_per_line", self.type_bytes_per_line());
         field_f64(
             &mut out,
-            "resident_bytes_per_line",
-            self.resident_bytes_per_line(),
+            "reserved_bytes_per_line",
+            self.reserved_bytes_per_line(),
+        );
+        field_f64(&mut out, "arg_bytes_per_line", self.arg_bytes_per_line());
+        field_f64(
+            &mut out,
+            "preds_bytes_per_line",
+            self.preds_bytes_per_line(),
+        );
+        field_f64(
+            &mut out,
+            "index_bytes_per_line",
+            self.index_bytes_per_line(),
         );
         field_f64(
             &mut out,
@@ -280,7 +318,11 @@ impl Report {
         );
         field_f64(&mut out, "hir_bytes_per_node", self.hir_bytes_per_node());
         field_num(&mut out, "hir_nodes_folded", self.hir_nodes_folded());
-        field_num(&mut out, "hir_arena_bytes_folded", self.hir_bytes_folded() as u64);
+        field_num(
+            &mut out,
+            "hir_arena_bytes_folded",
+            self.hir_bytes_folded() as u64,
+        );
         field_f64(
             &mut out,
             "hir_bytes_per_line_folded",
@@ -340,15 +382,17 @@ fn ratio(numerator: u64, denominator: u64) -> f64 {
 
 fn quote(out: &mut String, value: &str) {
     out.push('"');
-    for byte in value.bytes() {
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            byte if byte < 0x20 => out.push_str(&format!("\\u{byte:04x}")),
-            byte => out.push(byte as char),
+    // Characters, not bytes: a path outside ASCII is the same text it was when
+    // it is written back, not one mojibake char per UTF-8 byte.
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch < '\u{20}' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
         }
     }
     out.push('"');
@@ -425,6 +469,17 @@ impl<'s> Sink for Ingest<'s> {
         });
         self.defs.push(def);
         self.current = def;
+
+        if item.preds > 0 {
+            let self_ty = self.store.adt_ty(def, &[]);
+            for _ in 0..item.preds {
+                self.store.push_pred(PredKind::Trait {
+                    trait_def: def,
+                    self_ty,
+                    args: self.empty_args,
+                });
+            }
+        }
 
         match item.kind {
             ItemKind::Struct | ItemKind::Enum | ItemKind::Union => {
@@ -597,12 +652,25 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         store_counts,
         arenas,
         interners: bytes.interners,
-        resident_bytes: bytes.resident_bytes(),
+        reserved_bytes: bytes.reserved_bytes(),
         payload_bytes: bytes.len_bytes(),
         bodies: store_counts.bodies as u64,
         body_arena_bytes,
         hir_bytes: bytes.hir.capacity_bytes,
-        type_arena_bytes: bytes.types.capacity_bytes + bytes.interners.types.estimate_bytes,
+        type_arena_bytes: bytes.types.capacity_bytes
+            + bytes.interners.types.estimate_bytes
+            + bytes.arg_slices.capacity_bytes
+            + bytes.arg_elems.capacity_bytes
+            + bytes.interners.args.estimate_bytes,
+        arg_bytes: bytes.arg_slices.capacity_bytes
+            + bytes.arg_elems.capacity_bytes
+            + bytes.interners.args.estimate_bytes,
+        preds_bytes: bytes.preds.capacity_bytes + bytes.interners.preds.estimate_bytes,
+        index_bytes: bytes.defs.capacity_bytes
+            + bytes.sigs.capacity_bytes
+            + bytes.impls.capacity_bytes
+            + bytes.interners.defs.estimate_bytes
+            + bytes.interners.sigs.estimate_bytes,
         raw_fn_keywords,
         raw_lets,
         peak_rss_kb: peak_rss_kb(),
@@ -663,9 +731,7 @@ fn raw_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
             let before_ok = index == 0
                 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
             let after = bytes.get(index + keyword.len()).copied();
-            let after_ok = after.is_none_or(|byte| {
-                !(byte.is_ascii_alphanumeric() || byte == b'_')
-            });
+            let after_ok = after.is_none_or(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
             if before_ok && after_ok {
                 count += 1;
                 index += keyword.len();

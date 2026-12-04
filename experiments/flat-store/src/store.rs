@@ -285,6 +285,16 @@ impl Store {
         self.preds.expect(id)
     }
 
+    /// Push a predicate row without deduplicating it.
+    ///
+    /// The budget row is per predicate, not per distinct predicate, so the model
+    /// needs the rows the source declared; `intern_pred` stays the structural
+    /// equality path.
+    pub fn push_pred(&mut self, kind: PredKind) -> PredId {
+        let hash = self.pred_kind_hash(&kind);
+        self.preds.push(PredData { kind, hash })
+    }
+
     fn pred_kind_hash(&self, kind: &PredKind) -> u64 {
         let mut hash = Fnv::new();
         match kind {
@@ -589,8 +599,8 @@ impl Store {
         }
     }
 
-    pub fn resident_bytes(&self) -> usize {
-        self.bytes().resident_bytes()
+    pub fn reserved_bytes(&self) -> usize {
+        self.bytes().reserved_bytes()
     }
 
     pub fn arena_bytes(&self) -> ArenaStats {

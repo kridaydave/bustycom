@@ -97,7 +97,8 @@ fn the_store_holds_what_the_source_contains() {
     assert_eq!(store_counts.hir, counts.nodes() as usize);
     assert_eq!(store_counts.sigs, counts.fns as usize);
     assert_eq!(store_counts.defs, counts.items as usize);
-    assert!(report.resident_bytes > 0);
+    assert!(report.reserved_bytes > 0);
+    assert!(report.reserved_bytes >= report.payload_bytes);
     assert!(report.body_arena_bytes > 0);
 }
 
@@ -137,6 +138,9 @@ fn the_report_is_one_json_object_and_says_what_it_cannot_see() {
         "\"body_arena_bytes\":",
         "\"hir_arena_bytes\":",
         "\"type_arena_bytes\":",
+        "\"preds_bytes\":",
+        "\"index_bytes\":",
+        "\"reserved_bytes\":",
         "\"bodies_per_mloc\":",
         "\"unseen_token_share\":",
         "\"unseen\":[",
@@ -160,7 +164,9 @@ fn the_same_tree_measures_the_same_bytes_twice() {
     assert_eq!(first.counts, second.counts);
     assert_eq!(first.lines, second.lines);
     assert_eq!(first.source_bytes, second.source_bytes);
-    assert_eq!(first.resident_bytes, second.resident_bytes);
+    assert_eq!(first.reserved_bytes, second.reserved_bytes);
+    assert_eq!(first.preds_bytes, second.preds_bytes);
+    assert_eq!(first.index_bytes, second.index_bytes);
     assert_eq!(first.arenas.len(), second.arenas.len());
     for ((name_a, a), (name_b, b)) in first.arenas.iter().zip(second.arenas.iter()) {
         assert_eq!(name_a, name_b);
@@ -186,4 +192,20 @@ fn a_missing_root_is_an_error_not_a_panic() {
     let missing = std::env::temp_dir().join("flat-store-ingest-does-not-exist");
     let _ = fs::remove_dir_all(&missing);
     assert!(measure(Path::new(&missing)).is_err());
+}
+
+#[test]
+fn a_non_ascii_root_survives_the_json() {
+    let root = tree("café-日本語", &[("src/lib.rs", LIB)]);
+    let report = measure(&root).expect("ingest");
+    let json = report.to_json();
+    assert!(
+        json.contains("café-日本語"),
+        "the root is written back as the same characters, not per-byte mojibake"
+    );
+    assert!(
+        !json.contains("Ã"),
+        "no UTF-8 byte was widened into a char one at a time"
+    );
+    assert_eq!(report.root, root.to_string_lossy());
 }

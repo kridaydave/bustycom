@@ -150,8 +150,10 @@ impl StoreBytes {
         ArenaStats::sum(self.arenas().iter().map(|(_, stats)| stats))
     }
 
-    /// Resident bytes: arena capacities plus the interner table estimate.
-    pub fn resident_bytes(&self) -> usize {
+    /// Reserved bytes: arena capacities plus the interner table estimate. This
+    /// is what the model *reserves*, which is above what it holds: the payload
+    /// is [`StoreBytes::len_bytes`].
+    pub fn reserved_bytes(&self) -> usize {
         self.arena_total().capacity_bytes + self.interners.total().estimate_bytes
     }
 

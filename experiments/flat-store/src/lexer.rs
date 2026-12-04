@@ -248,11 +248,7 @@ impl<'a> Lexer<'a> {
                 self.token(Kind::Char, lo)
             }
             Some(byte) => {
-                let width = if byte >= 0x80 {
-                    utf8_len(byte)
-                } else {
-                    1
-                };
+                let width = if byte >= 0x80 { utf8_len(byte) } else { 1 };
                 if self.peek_byte(1 + width) == Some(b'\'') {
                     self.pos += 2 + width;
                     return self.token(Kind::Char, lo);

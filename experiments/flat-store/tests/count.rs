@@ -183,3 +183,25 @@ fn counts_are_deterministic_on_a_real_slice_of_rust() {
         first.items + first.stmts + first.exprs + first.pats + first.tys + first.paths
     );
 }
+
+#[test]
+fn unseen_share_is_over_recorded_tokens_only() {
+    // 60 of 100 recorded tokens hidden: `tokens` already contains the hidden
+    // rows, so the share is 60%, not 60 / (100 + 60) = 37.5%.
+    let counts = Counts {
+        tokens: 100,
+        macro_tokens: 40,
+        attr_tokens: 20,
+        ..Counts::default()
+    };
+    assert_eq!(counts.unseen_tokens(), 60);
+    assert_eq!(counts.unseen_token_share(), 60.0);
+    let empty = Counts::default();
+    assert_eq!(empty.unseen_token_share(), 0.0);
+    let all_hidden = Counts {
+        tokens: 7,
+        macro_tokens: 7,
+        ..Counts::default()
+    };
+    assert_eq!(all_hidden.unseen_token_share(), 100.0);
+}

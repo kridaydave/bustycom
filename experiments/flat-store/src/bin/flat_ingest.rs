@@ -49,15 +49,22 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn ratio_of(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        return 0.0;
+    }
+    numerator as f64 / denominator as f64
+}
+
 fn json_string(value: &str) -> String {
     let mut out = String::from("\"");
-    for byte in value.bytes() {
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            byte if byte < 0x20 => out.push_str(&format!("\\u{byte:04x}")),
-            byte => out.push(byte as char),
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            ch if ch < '\u{20}' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
         }
     }
     out.push('"');
@@ -72,8 +79,8 @@ fn print_text(report: &flat_store::Report) {
         report.files, report.lines, report.source_bytes
     );
     println!(
-        "  items {} (adts {} traits {} impls {} mods {} uses {}) + macro items {}, attrs {}",
-        c.items, c.adts, c.traits, c.impls, c.mods, c.uses, c.macros, c.attrs
+        "  items {} (adts {} traits {} impls {} mods {} uses {}) preds {}, macro items {}, attrs {}",
+        c.items, c.adts, c.traits, c.impls, c.mods, c.uses, c.preds, c.macros, c.attrs
     );
     println!(
         "  fns {} ({} declarations), bodies {}, blocks {}, stmts {}, locals {}, pats {}, tys {}, paths {}",
@@ -81,12 +88,7 @@ fn print_text(report: &flat_store::Report) {
     );
     println!(
         "  raw grep: {} `fn` keywords against {} rows + {} hidden; {} `let` against {} + {} hidden",
-        report.raw_fn_keywords,
-        c.fns,
-        c.hidden_fns,
-        report.raw_lets,
-        c.locals,
-        c.hidden_lets
+        report.raw_fn_keywords, c.fns, c.hidden_fns, report.raw_lets, c.locals, c.hidden_lets
     );
     println!(
         "  nodes {} over {} tokens; {:.1}% of tokens sit inside macro bodies or attributes",
@@ -108,10 +110,18 @@ fn print_text(report: &flat_store::Report) {
         report.hir_bytes_per_node()
     );
     println!(
-        "  type arena {:.2} B/line; resident {:.2} B/line ({:.1} MB)",
+        "  type arena {:.2} B/line (args {:.2}), preds {:.2} B/line, index {:.2} B/line",
         report.type_bytes_per_line(),
-        report.resident_bytes_per_line(),
-        report.resident_bytes as f64 / (1 << 20) as f64
+        report.arg_bytes_per_line(),
+        report.preds_bytes_per_line(),
+        report.index_bytes_per_line()
+    );
+    println!(
+        "  reserved {:.2} B/line; payload {:.2} B/line ({:.1} MB reserved, {:.1} MB held)",
+        report.reserved_bytes_per_line(),
+        ratio_of(report.payload_bytes as u64, report.lines),
+        report.reserved_bytes as f64 / 1e6,
+        report.payload_bytes as f64 / 1e6
     );
     println!(
         "  {:.0} bodies per MLOC, {:.1} stmts/body, {:.1} locals/body, {:.1} scopes/body",

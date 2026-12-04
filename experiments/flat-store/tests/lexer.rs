@@ -190,5 +190,8 @@ fn ascii_char_literals_never_leak_their_contents() {
         vec![r"'}'", r"'{'", r"'1'", r"' '", r"'_'", r"'/'"]
     );
     // A lifetime is still a lifetime when its name is one character.
-    assert_eq!(kinds("&'a T"), vec![Kind::Punct, Kind::Lifetime, Kind::Ident]);
+    assert_eq!(
+        kinds("&'a T"),
+        vec![Kind::Punct, Kind::Lifetime, Kind::Ident]
+    );
 }

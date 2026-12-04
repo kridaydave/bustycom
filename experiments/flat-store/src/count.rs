@@ -118,6 +118,9 @@ pub struct Item {
     /// and every enclosing `mod`.
     pub module: String,
     pub generics: u32,
+    /// Trait and outlives predicates this item's bounds and `where` clause
+    /// declare, plus one for an `impl`'s self-predicate.
+    pub preds: u32,
     pub params: u32,
     pub has_body: bool,
     pub lo: u32,
@@ -154,6 +157,9 @@ pub struct Counts {
     pub tys: u64,
     pub paths: u64,
     pub adts: u64,
+    /// Trait and outlives predicates: generic bounds, `where` clauses and the
+    /// self-predicate of an `impl`.
+    pub preds: u64,
     pub traits: u64,
     pub impls: u64,
     pub mods: u64,
@@ -200,6 +206,7 @@ impl Counts {
         self.tys += other.tys;
         self.paths += other.paths;
         self.adts += other.adts;
+        self.preds += other.preds;
         self.traits += other.traits;
         self.impls += other.impls;
         self.mods += other.mods;
@@ -271,6 +278,10 @@ struct Frame {
     /// An item declaration opened at this statement position; its `;` is the
     /// item's terminator rather than a statement.
     item_stmt: bool,
+    /// Nesting of `()` and `[]` inside this frame: a `;` at either is part of an
+    /// array type, a macro-free argument list or a `for` header, not a statement.
+    paren: i32,
+    bracket: i32,
     /// The `mod` stack depth when this frame opened.
     mod_depth: usize,
 }
@@ -300,6 +311,9 @@ struct Header {
     comma_count: u32,
     saw_generic: bool,
     generics_done: bool,
+    preds: u32,
+    bound_expected: bool,
+    in_where: bool,
     params: u32,
     phase: Phase,
     angle: i32,
@@ -486,6 +500,13 @@ impl<'a, 's> Counter<'a, 's> {
         }
     }
 
+    fn pred(&mut self, _token: Token) {
+        self.counts.preds += 1;
+        if let Some(header) = self.header.as_mut() {
+            header.preds += 1;
+        }
+    }
+
     fn start_header(&mut self, kind: ItemKind, token: Token) {
         let id = self.next_item;
         self.next_item += 1;
@@ -498,6 +519,9 @@ impl<'a, 's> Counter<'a, 's> {
             comma_count: 0,
             saw_generic: false,
             generics_done: false,
+            preds: 0,
+            bound_expected: false,
+            in_where: false,
             params: 0,
             phase: Phase::Head,
             angle: 0,
@@ -526,6 +550,7 @@ impl<'a, 's> Counter<'a, 's> {
             name: header.name,
             module: self.current_module(),
             generics: header.generics,
+            preds: header.preds,
             params: header.params,
             has_body: false,
             lo: header.lo,
@@ -553,6 +578,7 @@ impl<'a, 's> Counter<'a, 's> {
             name: header.name.clone(),
             module: self.current_module(),
             generics: header.generics,
+            preds: header.preds,
             params: header.params,
             has_body: true,
             lo: header.lo,
@@ -616,8 +642,8 @@ impl<'a, 's> Counter<'a, 's> {
                 self.type_ctx = false;
                 self.header = Some(header);
             }
-            Kind::Punct if text == ";" && header.paren == 0 && header.bracket == 0
-                && header.angle == 0 =>
+            Kind::Punct
+                if text == ";" && header.paren == 0 && header.bracket == 0 && header.angle == 0 =>
             {
                 self.header = Some(header);
                 self.finish_at_semi(token);
@@ -635,6 +661,7 @@ impl<'a, 's> Counter<'a, 's> {
                     name: header.name,
                     module: self.current_module(),
                     generics: header.generics,
+                    preds: header.preds,
                     params: header.params,
                     has_body: false,
                     lo: header.lo,
@@ -664,6 +691,7 @@ impl<'a, 's> Counter<'a, 's> {
                 self.header = Some(header);
             }
             Kind::Punct if text == "," => {
+                header.bound_expected = false;
                 if header.angle > 0 && !header.generics_done {
                     header.comma_count += 1;
                 } else if header.paren > 0 {
@@ -673,11 +701,40 @@ impl<'a, 's> Counter<'a, 's> {
                 self.type_ctx = false;
                 self.header = Some(header);
             }
-            Kind::Punct if text == ":" || text == "->" => {
+            Kind::Punct if text == "->" => {
                 self.type_ctx = true;
                 self.header = Some(header);
             }
+            Kind::Punct if text == ":" => {
+                // A colon in a generic bound or a `where` clause opens one
+                // predicate; a colon in a field or parameter type does not.
+                let bound = header.angle > 0 || header.in_where;
+                header.bound_expected = bound;
+                self.type_ctx = true;
+                self.header = Some(header);
+            }
+            Kind::Punct if text == "+" && (header.angle > 0 || header.in_where) => {
+                header.bound_expected = true;
+                self.type_ctx = true;
+                self.header = Some(header);
+            }
+            Kind::Ident
+                if text == "where"
+                    && header.angle == 0
+                    && header.paren == 0
+                    && header.bracket == 0 =>
+            {
+                header.in_where = true;
+                self.header = Some(header);
+            }
             Kind::Ident => {
+                if header.bound_expected {
+                    header.bound_expected = false;
+                    self.header = Some(header);
+                    self.pred(token);
+                    self.type_ctx = true;
+                    return;
+                }
                 if header.angle > 0 && !header.generics_done {
                     header.saw_generic = true;
                 } else if !header.saw_name && header.paren == 0 && !is_modifier(&text) {
@@ -695,6 +752,13 @@ impl<'a, 's> Counter<'a, 's> {
                 self.header = Some(header);
             }
             Kind::Lifetime => {
+                if header.bound_expected {
+                    // `T: 'a` is an outlives predicate, not a trait bound.
+                    header.bound_expected = false;
+                    self.header = Some(header);
+                    self.pred(token);
+                    return;
+                }
                 if header.angle > 0 && !header.generics_done {
                     header.saw_generic = true;
                 }
@@ -809,6 +873,13 @@ impl<'a, 's> Counter<'a, 's> {
         }
 
         if open != '{' {
+            if let Some(frame) = self.frames.last_mut() {
+                if open == '(' {
+                    frame.paren += 1;
+                } else {
+                    frame.bracket += 1;
+                }
+            }
             if open == '[' && self.path_seg {
                 self.expr(token);
             } else if self.type_ctx {
@@ -865,6 +936,8 @@ impl<'a, 's> Counter<'a, 's> {
         self.frames.push(Frame {
             kind,
             item_stmt: false,
+            paren: 0,
+            bracket: 0,
             mod_depth,
         });
         self.expect_operand = true;
@@ -877,6 +950,13 @@ impl<'a, 's> Counter<'a, 's> {
 
     fn close(&mut self, close: char, token: Token) {
         if close != '}' {
+            if let Some(frame) = self.frames.last_mut() {
+                if close == ')' {
+                    frame.paren = (frame.paren - 1).max(0);
+                } else {
+                    frame.bracket = (frame.bracket - 1).max(0);
+                }
+            }
             self.expect_operand = false;
             self.path_seg = false;
             self.last_ident = false;
@@ -1074,6 +1154,7 @@ impl<'a, 's> Counter<'a, 's> {
             name: name.to_string(),
             module: self.current_module(),
             generics: 0,
+            preds: 0,
             params: 0,
             has_body: false,
             lo: token.lo,
@@ -1092,7 +1173,7 @@ impl<'a, 's> Counter<'a, 's> {
             ";" => {
                 let (counts, item_stmt) = match self.frames.last_mut() {
                     Some(frame) => (
-                        frame.kind.counts_statements(),
+                        frame.kind.counts_statements() && frame.paren == 0 && frame.bracket == 0,
                         std::mem::take(&mut frame.item_stmt),
                     ),
                     None => (false, false),
