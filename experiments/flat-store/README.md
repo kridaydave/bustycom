@@ -36,10 +36,10 @@ projection. The projection has since been measured:
 | the **bar** a 10× goal actually needs | **831.9–851.0** | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`) |
 
 So the target is **5.5–5.7× stricter than the bar**, and every row below is graded against the
-target. Read it that way: the worst fit measured at 1,000,000 lines — 113.98 MB, unscaled HIR with a
-path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.0%
-of the 150 MB target and **13.4–13.7% of the 831.9–851.0 MB bar**. The store shape clears the bar a
-10× goal sets by 7.3–7.5×, and nothing measured here shows it missing that goal.
+target. Read it that way: the worst fit measured at 1,000,000 lines — 114.82 MB, unscaled HIR with a
+path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.5%
+of the 150 MB target and **13.5–13.8% of the 831.9–851.0 MB bar**. The store shape clears the bar a
+10× goal sets by 7.2–7.4×, and nothing measured here shows it missing that goal.
 
 ## What real source measures (U6)
 
