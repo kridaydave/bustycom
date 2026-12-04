@@ -74,7 +74,16 @@ gitignored; only the generator and the tier definitions are committed.
 ./scripts/gen_fixture.py --list          # tiers, seed, fanout
 ./busty plan costs-10x --text           # one case per tier: peak RSS, PSS, bytes
 ./scripts/memory_tiers.py --out memory   # CI: generate, measure, gate, stop at the ceiling
+./busty plan codegen --text              # per-pass boundaries, and the CGU cap sweep
+./scripts/codegen_peak.py --out codegen  # CI: where the codegen peak sits, by pass and by CGU
 ```
+
+The `codegen` job runs the second and prints, per case, the `-Ztime-passes` row
+the peak lands on (`codegen_crate`/`codegen_to_LLVM_IR`) beside the `total` row
+that must never be read as a peak, and the peak RSS at `-Ccodegen-units` 1, 16,
+64 and 256 with the count of codegen-unit objects each cap actually produced. A
+sweep whose object count does not move fails the job: it would price a cap it
+never applied.
 
 The `memory` job in `.github/workflows/busty.yml` runs that last command and
 gates on `maxrss_kb`, `tree_pss_kb` and `sizes` bytes only. Wall time is
@@ -105,6 +114,7 @@ scripts/bench.py  measurement harness
 scripts/report.py report generator
 scripts/gen_fixture.py   deterministic crate generator
 scripts/memory_tiers.py  generate, measure, and gate the memory tiers
+scripts/codegen_peak.py  where the codegen peak sits, and whether the CGU cap moves it
 results/          raw CSV, summaries, phase data, Markdown + HTML reports
 ```
 

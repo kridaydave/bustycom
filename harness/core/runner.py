@@ -309,9 +309,14 @@ def _probe(case, res, run, numbers, root: str, seen=None) -> str:
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
     if case.variant == "self_profile":
         return _self_profile(case, run, numbers, seen, root)
-    if case.variant == "time_passes":
+    if case.variant.startswith("time_passes"):
         passes = probes.parse_time_passes(err)
-        numbers["probes"]["time_passes"] = {"passes": passes, "count": len(passes)}
+        entry = {"passes": passes, "count": len(passes)}
+        # A plan may carry one time_passes probe per case (`codegen` carries ten),
+        # so each case keeps its own table under its id. The flat key stays for
+        # the single-probe plans the report reads.
+        numbers["probes"].setdefault("time_passes_by_case", {})[case.id] = entry
+        numbers["probes"]["time_passes"] = entry
     elif case.variant == "type_sizes":
         numbers["probes"]["type_sizes"] = probes.parse_type_sizes(out + err)
     elif case.variant == "codegen_stats":
