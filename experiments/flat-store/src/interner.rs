@@ -140,6 +140,9 @@ impl SliceInterner {
         InternerStats {
             entries: self.chain.len(),
             capacity: map.capacity,
+            held_bytes: map.held_bytes
+                + self.hashes.len() * size_of::<u64>()
+                + self.chain.len() * size_of::<u32>(),
             estimate_bytes: map.estimate_bytes
                 + self.hashes.capacity() * size_of::<u64>()
                 + self.chain.capacity() * size_of::<u32>(),
@@ -273,6 +276,10 @@ impl StringInterner {
         InternerStats {
             entries: self.offsets.len(),
             capacity: map.capacity,
+            held_bytes: map.held_bytes
+                + self.chain.len() * size_of::<u32>()
+                + self.hashes.len() * size_of::<u64>()
+                + self.offsets.len() * size_of::<(u32, u32)>(),
             estimate_bytes: map.estimate_bytes
                 + self.chain.capacity() * size_of::<u32>()
                 + self.hashes.capacity() * size_of::<u64>()

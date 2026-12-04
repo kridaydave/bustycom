@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use flat_store::{
-    ArenaStats, ArgSlice, BodyData, DefData, DefKind, DefPathHash, HirData, HirKind, ImplData,
+    ArenaPlan, ArenaStats, ArgSlice, BodyData, DefData, DefKind, DefPathHash, HirData, HirKind, ImplData,
     LocalDecl, PredData, PredKind, PrimTy, Signature, SourceFile, SourceScope, Span, Stmt,
     StmtKind, Store, StringId, TyData, TyId, TyKind, Visibility,
 };
@@ -165,16 +165,19 @@ fn entry_sizes_are_the_prototypes_byte_costs() {
 
 #[test]
 fn an_exact_reservation_holds_the_row_count_and_no_more() {
-    // The HIR row is the one the memory ceiling reads. `capacity_bytes` here is
-    // a doubling vector's next growth step, which is why the ladder read 25.65%
-    // slack at 10k lines and 40.73% at 500k; reserving the count the caller
-    // already knows is what makes the row held bytes instead of a reservation.
+    // `capacity_bytes` on an unreserved arena is a doubling vector's next growth
+    // step, which is why the HIR row read 25.65% slack at 10k lines and 40.73%
+    // at 500k; reserving the count the caller already knows is what makes the
+    // row held bytes instead of a reservation.
     let rows = 1_000;
     let mut store = Store::new();
     let file = store.add_file("scale.rs", 1 << 20);
     let span = Span::new(file, 0, 1);
     let def = define(&mut store, 7, "scale");
-    store.reserve_hir(rows);
+    store.reserve(ArenaPlan {
+        hir: rows,
+        ..ArenaPlan::default()
+    });
     let reserved = store.bytes().hir.capacity_bytes;
     for _ in 0..rows {
         let _ = store.push_hir(HirKind::Expr, span, def);
@@ -191,6 +194,27 @@ fn an_exact_reservation_holds_the_row_count_and_no_more() {
         "an exact reservation of {rows} rows is not {rows} rows of capacity"
     );
     assert_eq!(bytes.hir.len_bytes, bytes.hir.capacity_bytes);
+}
+
+#[test]
+fn the_reservation_rows_partition_the_reservation() {
+    let (store, _name) = populated_store();
+    let bytes = store.bytes();
+    let rows = bytes.rows();
+    let held: usize = rows.iter().map(|(_, row)| row.len_bytes).sum();
+    let reserved: usize = rows.iter().map(|(_, row)| row.reserved_bytes).sum();
+    // Held is the arena payload plus the slots the interner entries occupy;
+    // reserved is the arena capacity plus the slots the tables reserve.
+    assert_eq!(held, bytes.len_bytes() + bytes.interners.total().held_bytes);
+    assert_eq!(reserved, bytes.reserved_bytes());
+    for (name, row) in rows {
+        assert!(
+            row.reserved_bytes >= row.len_bytes,
+            "{name}: reserved {} B under the {} B it holds",
+            row.reserved_bytes,
+            row.len_bytes
+        );
+    }
 }
 
 #[test]

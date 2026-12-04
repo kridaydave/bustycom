@@ -31,6 +31,25 @@ struct Snapshot {
     string_bytes: usize,
 }
 
+/// The rows an ingest can count before it fills the store.
+///
+/// One field per arena that takes one row per counted structure: defs per item,
+/// signatures per function, impl headers, predicates, HIR nodes, bodies and their
+/// statement, local and scope tables, and the file table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaPlan {
+    pub defs: usize,
+    pub sigs: usize,
+    pub impls: usize,
+    pub preds: usize,
+    pub hir: usize,
+    pub bodies: usize,
+    pub stmts: usize,
+    pub locals: usize,
+    pub scopes: usize,
+    pub files: usize,
+}
+
 /// Live entry counts, for tests and for a measurement that wants progress
 /// rather than bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -406,15 +425,29 @@ impl Store {
 
     // ---- HIR ----------------------------------------------------------------
 
-    /// Reserve the HIR arena for exactly `entries` nodes.
+    /// Reserve the arenas an ingest can count before it fills them.
     ///
-    /// The HIR row is the one the memory ceiling reads, and a tree's node count
-    /// is known before its nodes are pushed, so this arena is sized to the count
-    /// rather than to the growth curve. The other arenas keep the vector's own
-    /// growth: they carry no ceiling, and sizing them would need counts the
-    /// ingest takes no pass over.
-    pub fn reserve_hir(&mut self, entries: usize) {
-        self.hir.reserve_exact(entries);
+    /// Every arena below takes one row per counted structure, so the count the
+    /// ingest takes in its sizing pass is an upper bound on the rows it will
+    /// push, and reserving it makes `capacity_bytes` the held bytes rather than
+    /// a doubling vector's next step. Type, argument-slice, argument-element and
+    /// string rows are interned: their row count is only known after interning,
+    /// which is the fill, so those keep the vector's own growth.
+    ///
+    /// The count can exceed the rows pushed by a little where interning folds
+    /// two counted items into one row, so a reserved arena may reserve a row or
+    /// two that stays empty. That is the whole remaining slack.
+    pub fn reserve(&mut self, plan: ArenaPlan) {
+        self.defs.reserve_exact(plan.defs);
+        self.sigs.reserve_exact(plan.sigs);
+        self.impls.reserve_exact(plan.impls);
+        self.preds.reserve_exact(plan.preds);
+        self.hir.reserve_exact(plan.hir);
+        self.bodies.reserve_exact(plan.bodies);
+        self.stmts.reserve_exact(plan.stmts);
+        self.locals.reserve_exact(plan.locals);
+        self.scopes.reserve_exact(plan.scopes);
+        self.files.reserve_exact(plan.files);
     }
 
     pub fn push_hir(&mut self, kind: HirKind, span: Span, def: DefId) -> HirId {

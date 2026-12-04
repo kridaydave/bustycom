@@ -1219,6 +1219,7 @@ class RealSourceSchemaTest(unittest.TestCase):
         "hir_arena_bytes_scaled", "hir_bytes_per_line_scaled", "hir_bytes_per_node_scaled",
         "hir_nodes_without_paths",
         "hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct", "span_width_clamped",
+        "reserved_by_row",
         "type_arena_bytes", "type_bytes_per_line",
         "preds_bytes", "preds_bytes_per_line",
         "def_index_bytes", "def_index_bytes_per_line",
