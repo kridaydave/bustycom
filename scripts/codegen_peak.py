@@ -34,6 +34,10 @@ sys.path.insert(0, ROOT)
 from harness.core import fixture, gate, util  # noqa: E402
 
 PLAN = "codegen"
+# The plan is static JSON and cannot take a path variable, so the sweep crate lives
+# where the plan says: /tmp/busty-codegen/wide. `--out` holds the run's artifacts, not
+# the source the plan compiles.
+SWEEP_DIR = "/tmp/busty-codegen"
 FLOOR_CASE = "floor/rustc_version"
 # The cap sweep, ascending. Every one of these must produce a distinct object
 # count, or the sweep never applied the cap it is pricing.
@@ -77,8 +81,12 @@ def _case_table(rows):
     for row in rows:
         entry = table.setdefault(row["case"], {"n": 0, "n_ok": 0, "maxrss_kb": [], "wall_ms": []})
         entry["n"] += 1
-        if row.get("status") == "ok" and row.get("maxrss_kb"):
+        if row.get("status") == "ok":
             entry["n_ok"] += 1
+        # A failed assertion does not un-measure a peak: the process ran, `wait4`
+        # read its high-water mark, and discarding it would let an assertion that
+        # names the wrong row erase the number the run exists to produce.
+        if row.get("maxrss_kb"):
             entry["maxrss_kb"].append(row["maxrss_kb"])
             entry["wall_ms"].append(row.get("wall_ms"))
         for pattern, size in (row.get("sizes") or {}).items():
@@ -187,9 +195,42 @@ def tiers_for(groups):
     """
     groups = [str(g) for g in groups]
     wanted = {g.replace("tier", "") for g in groups if g.startswith("tier")}
+    # A cgu case compiles the generated wide crate, not the 100k tier: the tier's
+    # `#[inline]` leaves merge back into one CGU at opt-level 3, so the cap never
+    # applies there and every cap would read one object.
     if any(g.startswith("cgu") for g in groups):
-        wanted.add("100k")
+        wanted.add("wide")
     return sorted(wanted)
+
+
+def wide_crate(dest: str, *, modules: int = 256, fns: int = 16) -> dict:
+    """A crate whose codegen units are real at both opt levels.
+
+    `#[inline(never)]` on every leaf is the point: with `#[inline]` the partitioner
+    merges the callers back into one CGU at `-Copt-level=3` and `-Ccodegen-units`
+    stops applying, which is exactly the sweep-that-is-not-a-sweep the gate
+    refuses. 256 modules of 16 functions is enough to fill all four caps. Written
+    fresh each run so the bytes are the same every time.
+    """
+    src = ["#![allow(dead_code)]", "pub struct S { pub a: u64, pub b: u64 }"]
+    n = 0
+    for m in range(modules):
+        src.append(f"pub mod m{m} {{")
+        src.append("    use super::S;")
+        for j in range(fns):
+            n += 1
+            src.append(f"""    #[inline(never)]
+    pub fn f{m}_{j}(x: S) -> u64 {{
+        let mut acc = x.a ^ {n};
+        for k in 0..8u64 {{ acc = acc.wrapping_mul(6364136223846793005).wrapping_add(k ^ x.b); }}
+        acc.wrapping_add({n}) }}""")
+        src.append("}")
+    path = os.path.join(dest, "src", "lib.rs")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("\n".join(src) + "\n")
+    return {"dir": dest, "path": path, "modules": modules, "fns": modules * fns,
+            "lines": len(src)}
 
 
 def _summary(payload) -> str:
@@ -274,14 +315,17 @@ def main(argv=None):
     wanted = tiers_for(c.get("group", "") for c in plan.get("cases") or [])
     if args.tiers:
         wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
-    missing = [t for t in wanted if t not in by_tier]
+    missing = [t for t in wanted if t != "wide" and t not in by_tier]
     if missing:
         bad(f"no such tier: {', '.join(missing)}")
 
     for name in wanted:
         log(f"generate {name}")
         try:
-            fixture.generate(ROOT, name)
+            if name == "wide":
+                wide_crate(os.path.join(SWEEP_DIR, "wide"))
+            else:
+                fixture.generate(ROOT, name)
         except SystemExit as exc:
             bad(str(exc.code) if isinstance(exc.code, str) else f"cannot generate {name}",
                 tier=name)
@@ -349,7 +393,7 @@ def main(argv=None):
             failures.append(f"cgu sweep: {reason}")
 
     payload = {"ok": not failures, "run": run["path"], "floor_kb": floor_kb,
-               "tiers": wanted, "cases": cases, "boundaries": bounds, "cgu": curve,
+               "generated": wanted, "cases": cases, "boundaries": bounds, "cgu": curve,
                "failed": failures}
     finish(payload, 0 if not failures else 2)
 

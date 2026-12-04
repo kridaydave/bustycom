@@ -1106,16 +1106,50 @@ class CodegenPeakTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("save-temps", why)
 
-    def test_a_cgu_only_selection_still_generates_the_tier_it_compiles(self):
+    def test_a_cgu_only_selection_still_generates_the_crate_it_compiles(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import codegen_peak
-        # Every cgu case compiles the 100k fixture, and only a tier case would
+        # Every cgu case compiles the wide crate, and only a cgu group would
         # otherwise ask for it: a cgu-only run that skips generation fails every
         # probe on a missing source file.
         self.assertEqual(codegen_peak.tiers_for(["cgu1", "cgu16", "cgu64", "cgu256"]),
-                         ["100k"])
+                         ["wide"])
         self.assertEqual(codegen_peak.tiers_for(["mid", "hello", "tier10k"]), ["10k"])
-        self.assertEqual(codegen_peak.tiers_for(["tier10k", "cgu16"]), ["100k", "10k"])
+        self.assertEqual(codegen_peak.tiers_for(["tier10k", "cgu16"]), ["10k", "wide"])
+
+    def test_the_wide_crate_keeps_its_codegen_units_at_opt3(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        got = codegen_peak.wide_crate(os.path.join(tmp, "wide"))
+        text = open(got["path"]).read()
+        # `#[inline]` here would let the partitioner merge the leaves back into one
+        # CGU at -Copt-level=3, and every cap would read one object: the sweep would
+        # price a cap it never applied.
+        self.assertNotIn("#[inline]\n", text)
+        self.assertEqual(text.count("#[inline(never)]"), 256 * 16)
+        self.assertEqual(text.count("pub mod m"), 256)
+
+    def test_the_plan_keeps_a_long_time_passes_table_in_capture(self):
+        p = plan_mod.load("codegen", ROOT)
+        probes = [c for c in p.cases if c.kind == "probe"]
+        self.assertTrue(probes)
+        for case in probes:
+            # 100k lines print ~2,300 `time:` rows (one drop_ast per module), so the
+            # codegen rows sit in the middle: a 200 KB head+tail capture cuts them.
+            self.assertGreaterEqual(case.capture, 2_000_000)
+            # And the assertion names the row rustc prints last, which no capture
+            # can drop, instead of one in the middle.
+            self.assertIn("total", case.expect_stderr)
+
+    def test_a_failed_assertion_does_not_erase_a_measured_peak(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import codegen_peak
+        table = codegen_peak._case_table([
+            {"case": "a/x", "status": "expect_failed", "maxrss_kb": 1234, "wall_ms": 5}])
+        self.assertEqual(table["a/x"]["maxrss_kb"], 1234)
+        self.assertEqual(table["a/x"]["n_ok"], 0)
 
     def test_the_cgu_gate_checks_each_profile_and_not_their_maximum(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
