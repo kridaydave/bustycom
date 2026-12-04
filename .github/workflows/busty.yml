@@ -138,11 +138,13 @@ jobs:
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
-    # ubuntu-24.04 runner at ~$0.008/min, so a finished top-100 run projects to
-    # ~12 min and ~$0.10; the 1k tier to ~2 h and ~$1; the 10k tier is not a
-    # hosted-runner job. Exit 3 (budget out) is the signal to raise the tier's
-    # budget or its runner, never a reason to widen the timeout silently.
-    timeout-minutes: 60
+    # ubuntu-24.04 runner at ~$0.008/min. Measured on the head: ~2.4 s of crate
+    # work per crate, so top-100 projects to ~6 min and ~$0.05 per push and
+    # top-1k to ~50-60 min and ~$0.45 weekly: ~$2.80/month, all projections
+    # until the first CI wall replaces them. The 10k tier is not a hosted job.
+    # Exit 3 (budget out) means raise the budget or the runner, never widen the
+    # timeout silently.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -158,7 +160,8 @@ jobs:
           ./scripts/coverage.py run --tier "${TIER}" --source network \
             --budget-s 1800 --progress --json | tee coverage.json
         env:
-          TIER: ${{ inputs.coverage_tier || 'top-100' }}
+          # Weekly sweep takes the tier the bar is judged on; every push takes the head.
+          TIER: ${{ inputs.coverage_tier || (github.event_name == 'schedule' && 'top-1k' || 'top-100') }}
 
       - name: Keep the run
         if: always()
