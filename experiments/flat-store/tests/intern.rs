@@ -1,6 +1,6 @@
 use flat_store::{
-    ArgsId, DefData, DefId, DefKind, DefPathHash, PredKind, PrimTy, Signature, Store, TyData, TyId,
-    TyKind, Visibility,
+    ArgsId, DefData, DefId, DefKind, DefPathHash, PredKind, PrimTy, Signature, Span, Store, TyData,
+    TyId, TyKind, Visibility,
 };
 
 fn define(store: &mut Store, path: u128, name: &str) -> DefId {
@@ -235,6 +235,7 @@ fn mir_bodies_are_flat_arrays() {
     let scope = store.push_scope(0, false);
     let body = store.push_body(BodyData {
         owner: def,
+        span: Span::new(flat_store::FileId::from_raw(0), 0, 0),
         stmt_start: first.raw(),
         stmt_len: 2,
         local_start: local.raw(),

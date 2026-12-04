@@ -421,6 +421,13 @@ impl<'a, 's> Counter<'a, 's> {
             .is_some_and(|frame| frame.kind.counts_statements())
     }
 
+    /// An item's HIR node spans the whole item, from its first keyword to its
+    /// closing brace or terminator — the same extent `Item::lo`/`Item::width`
+    /// carry — and not the one token that happened to finish it.
+    fn item_node(&mut self, lo: u32, width: u32) {
+        self.sink.node(NodeKind::Item, lo, width);
+    }
+
     fn node(&mut self, kind: NodeKind, token: Token) {
         self.sink.node(kind, token.lo, token.width);
     }
@@ -547,7 +554,7 @@ impl<'a, 's> Counter<'a, 's> {
         };
         let width = token.hi().saturating_sub(header.lo);
         self.bump(header.kind, false);
-        self.node(NodeKind::Item, token);
+        self.item_node(header.lo, width);
         self.sink.item(&Item {
             id: header.id,
             kind: header.kind,
@@ -570,7 +577,7 @@ impl<'a, 's> Counter<'a, 's> {
         };
         let width = token.lo.saturating_sub(header.lo);
         self.bump(header.kind, true);
-        self.node(NodeKind::Item, token);
+        self.item_node(header.lo, width);
         if header.kind == ItemKind::Fn {
             self.pending_fn = true;
         } else {
@@ -657,8 +664,8 @@ impl<'a, 's> Counter<'a, 's> {
             }
             Kind::Punct if text == "=" && header.value_kind => {
                 self.bump(header.kind, false);
-                self.node(NodeKind::Item, token);
                 let width = token.lo.saturating_sub(header.lo);
+                self.item_node(header.lo, width);
                 self.sink.item(&Item {
                     id: header.id,
                     kind: header.kind,
@@ -1164,7 +1171,7 @@ impl<'a, 's> Counter<'a, 's> {
         let id = self.next_item;
         self.next_item += 1;
         self.bump(kind, false);
-        self.node(NodeKind::Item, token);
+        self.item_node(token.lo, token.width);
         self.sink.item(&Item {
             id,
             kind,

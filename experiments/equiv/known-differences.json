@@ -1,0 +1,4 @@
+{
+  "note": "An object-code difference between two compilers is only tolerated when a key here names its cause. Keys are `<crate>@o<opt>` as the object suite prints them; a value is the reason the difference is expected and accepted. An empty map means every difference is a failure.",
+  "differences": {}
+}

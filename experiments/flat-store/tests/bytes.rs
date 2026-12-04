@@ -44,6 +44,7 @@ fn populated_store() -> (Store, StringId) {
     let _scope = store.push_scope(0, false);
     let _body = store.push_body(BodyData {
         owner: def,
+        span: Span::new(flat_store::FileId::from_raw(0), 0, 0),
         stmt_start: stmt.raw(),
         stmt_len: 1,
         local_start: 0,
@@ -247,6 +248,7 @@ fn per_entry_resident_cost_at_a_populated_store() {
         }
         store.push_body(BodyData {
             owner: def,
+            span: Span::new(flat_store::FileId::from_raw(0), 0, 0),
             stmt_start,
             stmt_len: 8,
             local_start,
@@ -329,6 +331,7 @@ fn scale_arenas_at_one_million_lines() {
         }
         store.push_body(BodyData {
             owner: def,
+            span: Span::new(flat_store::FileId::from_raw(0), 0, 0),
             stmt_start,
             stmt_len: 8,
             local_start,

@@ -553,6 +553,205 @@ impl Store {
         Span::new(file, lo, width)
     }
 
+    // ---- lookups ------------------------------------------------------------
+    //
+    // The index tables are private, so a test that wants to ask "does this store
+    // already hold this structural key, and where" gets it here without the
+    // mutating intern path, which would append a row when the answer is no.
+
+    pub fn lookup_ty(&self, kind: &TyKind) -> Option<TyId> {
+        self.type_intern.get(kind)
+    }
+
+    pub fn lookup_pred(&self, kind: &PredKind) -> Option<PredId> {
+        self.pred_intern.get(kind)
+    }
+
+    pub fn lookup_def(&self, path_hash: DefPathHash) -> Option<DefId> {
+        self.def_intern.get(&path_hash)
+    }
+
+    pub fn lookup_string(&self, value: &str) -> Option<StringId> {
+        self.strings.lookup(value)
+    }
+
+    pub fn lookup_args(&self, elems: &[TyId]) -> Option<ArgsId> {
+        let hash = {
+            let mut hash = Fnv::new();
+            hash.u32(elems.len() as u32);
+            for &elem in elems {
+                hash.u64(self.ty_hash(elem));
+            }
+            hash.finish()
+        };
+        let mut current = self.arg_intern.head(hash);
+        while let Some(id) = current {
+            if self.args(id) == elems {
+                return Some(id);
+            }
+            current = self.arg_intern.next(id);
+        }
+        None
+    }
+
+    // ---- row-level access for the codec and the round-trip render -----------
+
+    /// Every row of every arena, in id order. The codec writes them in this
+    /// order and the render prints them in it, so a decoded store reproduces
+    /// both the ids and the text the encoded one had.
+    pub(crate) fn types_iter(&self) -> impl Iterator<Item = (TyId, &TyData)> {
+        self.types.iter()
+    }
+
+    pub(crate) fn args_iter(&self) -> impl Iterator<Item = (ArgsId, &ArgSlice)> {
+        self.args.iter()
+    }
+
+    pub(crate) fn arg_elems_iter(&self) -> impl Iterator<Item = (ArgElemId, &TyId)> {
+        self.arg_elems.iter()
+    }
+
+    pub(crate) fn preds_iter(&self) -> impl Iterator<Item = (PredId, &PredData)> {
+        self.preds.iter()
+    }
+
+    pub(crate) fn impls_iter(&self) -> impl Iterator<Item = (ImplId, &ImplData)> {
+        self.impls.iter()
+    }
+
+    pub(crate) fn defs_iter(&self) -> impl Iterator<Item = (DefId, &DefData)> {
+        self.defs.iter()
+    }
+
+    pub(crate) fn sigs_iter(&self) -> impl Iterator<Item = (SigId, &Signature)> {
+        self.sigs.iter()
+    }
+
+    pub(crate) fn stmts_iter(&self) -> impl Iterator<Item = (StmtId, &Stmt)> {
+        self.stmts.iter()
+    }
+
+    pub(crate) fn locals_iter(&self) -> impl Iterator<Item = (LocalId, &LocalDecl)> {
+        self.locals.iter()
+    }
+
+    pub(crate) fn scopes_iter(&self) -> impl Iterator<Item = (ScopeId, &SourceScope)> {
+        self.scopes.iter()
+    }
+
+    pub(crate) fn files_iter(&self) -> impl Iterator<Item = (FileId, &SourceFile)> {
+        self.files.iter()
+    }
+
+    pub(crate) fn strings_iter(&self) -> impl Iterator<Item = (StringId, &str)> {
+        self.strings.iter()
+    }
+
+    /// `(owner, signature)` pairs the sig interner holds. A `Signature` row does
+    /// not carry its owner, so this table is the row's only link to a definition
+    /// and the codec has to write it down; see `codec.rs`.
+    /// The predicate rows the index holds.
+    ///
+    /// `push_pred` writes a row without indexing it, so the arena can hold
+    /// duplicate keys and the index can hold none of them; the set of indexed
+    /// ids is therefore not derivable from the rows and travels in the image.
+    pub(crate) fn pred_index_ids(&self) -> Vec<PredId> {
+        let mut ids: Vec<PredId> = self.pred_intern.entries().map(|(_, &id)| id).collect();
+        ids.sort();
+        ids
+    }
+
+    pub(crate) fn sig_owners(&self) -> Vec<(DefId, SigId)> {
+        let mut pairs: Vec<(DefId, SigId)> = self
+            .sig_intern
+            .entries()
+            .map(|(&def, &sig)| (def, sig))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// Push one arena row as recorded, without interning.
+    ///
+    /// The codec's decode path uses these: interning would deduplicate a
+    /// repeated key and shift every id after it, which is exactly the loss the
+    /// round-trip test exists to catch. Ordinary callers never take this path.
+    pub(crate) fn push_row_ty(&mut self, data: TyData) -> TyId {
+        self.types.push(data)
+    }
+
+    pub(crate) fn push_row_args(&mut self, slice: ArgSlice) -> ArgsId {
+        self.args.push(slice)
+    }
+
+    pub(crate) fn push_row_arg_elem(&mut self, elem: TyId) -> ArgElemId {
+        self.arg_elems.push(elem)
+    }
+
+    pub(crate) fn push_row_pred(&mut self, data: PredData) -> PredId {
+        self.preds.push(data)
+    }
+
+    pub(crate) fn push_row_impl(&mut self, data: ImplData) -> ImplId {
+        self.impls.push(data)
+    }
+
+    pub(crate) fn push_row_def(&mut self, data: DefData) -> DefId {
+        self.defs.push(data)
+    }
+
+    pub(crate) fn push_row_sig(&mut self, sig: Signature) -> SigId {
+        self.sigs.push(sig)
+    }
+
+    pub(crate) fn push_row_file(&mut self, file: SourceFile) -> FileId {
+        self.files.push(file)
+    }
+
+    /// Rebuild every index from the arenas, after a decode has pushed rows.
+    ///
+    /// The type, def, string and argument tables are derivable from the rows
+    /// (each row carries its key, or the key is the row plus its elements); the
+    /// predicate and signature tables are passed in, because a row can share a
+    /// key with another row and a `Signature` does not record its owner.
+    pub(crate) fn rebuild_indexes(&mut self, pred_index: &[PredId], sig_owners: &[(DefId, SigId)]) {
+        self.type_intern.clear();
+        self.pred_intern.clear();
+        self.def_intern.clear();
+        self.sig_intern.clear();
+        self.arg_intern.clear();
+
+        let types: Vec<(TyId, TyData)> = self.types.iter().map(|(id, row)| (id, *row)).collect();
+        for (id, row) in types {
+            self.type_intern.insert(row.kind, id);
+        }
+        let preds: Vec<(PredId, PredKind)> = self
+            .preds
+            .iter()
+            .map(|(id, row)| (id, row.kind))
+            .collect();
+        for (id, kind) in preds {
+            if pred_index.contains(&id) {
+                self.pred_intern.insert(kind, id);
+            }
+        }
+        let defs: Vec<(DefId, DefData)> = self.defs.iter().map(|(id, row)| (id, *row)).collect();
+        for (id, row) in defs {
+            self.def_intern.insert(row.path_hash, id);
+        }
+        let args: Vec<(ArgsId, u64)> = self
+            .args
+            .iter()
+            .map(|(id, _)| (id, self.args_hash(id)))
+            .collect();
+        for (id, hash) in args {
+            self.arg_intern.insert(hash, id);
+        }
+        for &(def, sig) in sig_owners {
+            self.sig_intern.insert(def, sig);
+        }
+    }
+
     // ---- marks and truncation ----------------------------------------------
 
     fn snapshot(&self) -> Snapshot {

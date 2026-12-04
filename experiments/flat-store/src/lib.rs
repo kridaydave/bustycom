@@ -21,8 +21,10 @@
 
 mod arena;
 mod bytes;
+pub mod codec;
 pub mod count;
 mod defs;
+mod fidelity;
 mod hash;
 mod hir;
 mod id;
@@ -30,6 +32,7 @@ mod ingest;
 mod interner;
 pub mod lexer;
 mod mir;
+pub mod render;
 mod span;
 mod store;
 mod types;
@@ -39,11 +42,16 @@ pub use bytes::{ArenaStats, InternerBytes, InternerStats, RowBytes, StoreBytes};
 pub use count::{Body, Counts as StructureCounts, Discard, Item, ItemKind, NodeKind, Sink};
 pub use defs::{DefData, DefKind, DefPathHash, ImplData, Signature, Visibility};
 pub use hir::{HirData, HirKind};
+pub use fidelity::{check, check_keeping_renders, Finding, Renders};
+pub use fidelity::quote as fidelity_json_quote;
 pub use id::{
     ArenaId, ArgElemId, ArgsId, BodyId, DefId, FileId, HirId, ImplId, LocalId, MarkId, PredId,
     ScopeId, SigId, StmtId, StringId, TyId,
 };
-pub use ingest::{measure, measure_with_store, Report, UNSEEN};
+pub use ingest::{
+    measure, measure_audited, measure_with_store, Audit, AuditBody, AuditDef, AuditNode, Report,
+    UNSEEN,
+};
 pub use interner::{Interner, SliceInterner, StringInterner};
 pub use lexer::{Kind as TokenKind, Lexer, Token};
 pub use mir::{BodyData, LocalDecl, SourceScope, Stmt, StmtKind};
