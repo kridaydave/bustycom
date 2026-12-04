@@ -587,6 +587,14 @@ class FixtureTest(unittest.TestCase):
             declared += text.count("pub mod ")
         self.assertEqual(declared, len(texts) - 1)  # every file but lib.rs is declared once
 
+    def test_a_fanout_below_two_or_no_items_is_bad_input(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with self.assertRaises(SystemExit):
+            fixture.generate(ROOT, None, lines=1200, dest_dir=tmp, fanout=1)
+        with self.assertRaises(SystemExit):
+            fixture.generate(ROOT, None, lines=1200, dest_dir=tmp, leaf_items=0)
+
     def test_the_tier_definitions_are_ascending(self):
         defs = fixture.definitions(ROOT)
         names = [t["name"] for t in defs["tiers"]]
@@ -604,7 +612,8 @@ class GateTest(unittest.TestCase):
 
     def row(self, **kw):
         row = {"case": "10k/rlib", "group": "10k", "variant": "rlib", "rep": 1,
-               "status": "ok", "exit": 0, "maxrss_kb": 300_000, "tree_pss_kb": 290_000,
+               "status": "ok", "exit": 0, "timed_out": False, "err_head": "",
+               "maxrss_kb": 300_000, "tree_pss_kb": 290_000,
                "sizes": {"*.rlib": {"bytes": 4096, "files": 1}}}
         row.update(kw)
         return row
@@ -643,6 +652,31 @@ class GateTest(unittest.TestCase):
         got = gate.check([self.row()], expected=["10k/rlib", "10k/metadata"])
         self.assertFalse(got["ok"])
         self.assertIn("no sample was recorded", got["failed"][0])
+
+    def test_a_compiler_killed_for_memory_is_the_one_declined_metric(self):
+        rows = [self.row(exit=137, maxrss_kb=None, tree_pss_kb=None)]
+        spent = gate.exhausted_cases(rows)
+        self.assertEqual(list(spent), ["10k/rlib"])
+        self.assertIn("killed", spent["10k/rlib"])
+        self.assertTrue(gate.check(rows, expected=["10k/rlib"], declined=spent)["ok"])
+
+    def test_a_timeout_or_a_compile_error_is_not_a_declined_metric(self):
+        # The runner records status=ok for any nonzero exit, so the exit code and
+        # stderr decide this, and neither of these is a memory ceiling.
+        for row in (self.row(exit=None, timed_out=True, maxrss_kb=None),
+                    self.row(exit=1, err_head="error: expected one of `!`")):
+            self.assertEqual(gate.exhausted_cases([row]), {})
+            self.assertFalse(gate.check([row])["ok"])
+
+    def test_an_allocation_failure_declines_only_its_own_case(self):
+        rows = [self.row(exit=134, err_head="memory allocation of 8 bytes failed"),
+                self.row(case="10k/metadata", variant="metadata",
+                         sizes={"*.rmeta": {"bytes": 0, "files": 0}})]
+        spent = gate.exhausted_cases(rows)
+        got = gate.check(rows, expected=["10k/rlib", "10k/metadata"], declined=spent)
+        self.assertEqual(list(spent), ["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertTrue(any("matched nothing" in f for f in got["failed"]))
 
     def test_slope_reads_bytes_per_line_and_the_floor_crossing(self):
         points = [

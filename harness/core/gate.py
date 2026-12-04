@@ -13,6 +13,44 @@ success: it never reaches a slope.
 
 PEAKS = ("maxrss_kb", "tree_pss_kb")
 
+# A process that died asking the kernel for memory: the kernel's SIGKILL, or an
+# abort whose stderr says so. A timeout is not one of these, and neither is a
+# rustc panic (101) or an ordinary nonzero exit.
+_ALLOC = ("memory allocation of", "cannot allocate memory", "out of memory")
+
+
+def exhaustion(row) -> str:
+    """Why this sample looks like a memory ceiling, or "" when it does not."""
+    if row.get("timed_out"):
+        return ""
+    exit_code = row.get("exit")
+    head = (row.get("err_head") or "").lower()
+    if exit_code in (137, -9):
+        return f"exit {exit_code} (killed)"
+    for needle in _ALLOC:
+        if needle in head:
+            return f"{needle!r} in stderr"
+    if exit_code in (134, -6):
+        return f"exit {exit_code} (abort)"
+    return ""
+
+
+def exhausted_cases(rows) -> dict:
+    """{case id: declined reason} for the cases that died asking for memory.
+
+    The runner records `status: ok` for a compile that exited nonzero -- only a
+    probe assertion changes the status -- so the exit code and stderr, never the
+    status, decide this. A case that ran out of memory is a declined metric; any
+    other failure must still fail the gate.
+    """
+    out = {}
+    for row in rows:
+        why = exhaustion(row)
+        case = row.get("case")
+        if why and case and case not in out:
+            out[case] = f"declined: rustc died asking the kernel for memory ({why})"
+    return out
+
 
 def check(rows, *, expected=(), declined=None) -> dict:
     """Every measured row carries both peaks and the bytes its plan asked for."""

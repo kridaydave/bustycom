@@ -176,6 +176,8 @@ def dest(root: str, name: str) -> str:
 
 def _tree(leaves: int, fanout: int) -> list:
     """Nested lists of leaf ordinals, chunked fanout wide until one root is left."""
+    if fanout < 2:
+        raise SystemExit(f"busty: fanout must be >= 2, got {fanout}")
     levels = [[i] for i in range(leaves)]
     while len(levels) > 1:
         levels = [levels[i:i + fanout] for i in range(0, len(levels), fanout)]
@@ -259,6 +261,10 @@ def generate(root: str, name: str = None, *, lines: int = None, dest_dir: str = 
     fanout = int(fanout if fanout is not None else data["fanout"])
     items = int(leaf_items if leaf_items is not None
                 else entry.get("leaf_items") or data["leaf_items"])
+    if fanout < 2:
+        raise SystemExit(f"busty: fanout must be >= 2, got {fanout}")
+    if items < 1:
+        raise SystemExit(f"busty: leaf_items must be >= 1, got {items}")
     label = name or str(target)
     per_leaf = items * 36
 
