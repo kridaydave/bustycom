@@ -71,6 +71,11 @@ rows on the tier ladder's denser shape, enforced by the separate `memory-tier` j
 required job must not go red for a shape the real-source fit passes, and the tier overage must not
 hide inside a passing job.
 
+The tier's rung is that reading: a generated `1m` crate of 8,570 files and exactly 1,000,000 lines,
+`25,541,619` bytes, `sha256 492be856…` over its sources in path order, counted and filled by
+`flat_ingest` — an ingest of a crate at the size the row claims, not a fit carried past the last
+measured point.
+
 Every number below is rendered from the run's own artifact by `scripts/real_source.py --claims`, and
 `scripts/check_claims.py` re-derives all of it from `real-source.json` and fails the job on a
 character of drift, so no sentence here can outlive the bytes it came from.

@@ -59,7 +59,10 @@ rendered tree:
 | 1M | **1,000,000** | 8,570 | 25,541,624 | `df8d63750033eb37c9a67862e40c39e920600321e984e186d0589ba83d9e4669` | `cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816` |
 
 The line counts are exactly 1,000,000 and 750,000. The tree digest was computed on the device and on
-the runtime and **matches**, so the compiler saw the bytes the generator renders.
+the runtime and **matches**, so the compiler saw the bytes the generator renders. (The CI ladder
+renders the same shape under the tier name `1m` rather than `1000000`, which is five bytes shorter in
+the generated header line and nothing else: `25,541,619` B against `25,541,624`. Same 8,570 files,
+same 1,000,000 lines.)
 
 Re-rendering both tiers from this commit on the device on 2026-12-04 reproduces both digests and both
 line counts (1.8 s and 2.4 s of Python, 25.5 MB of source), which is the fingerprint a re-run has to
