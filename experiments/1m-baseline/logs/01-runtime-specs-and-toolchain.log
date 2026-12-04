@@ -1,0 +1,77 @@
+=== specs ===
+               total        used        free      shared  buff/cache   available
+Mem:           12975        1063        8061           2        4171       11912
+Swap:              0           0           0
+---
+2
+---
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         108G  690M  108G   1% /
+overlay         108G  690M  108G   1% /
+overlay         108G  690M  108G   1% /
+---
+model name	: AMD EPYC 7B12
+---
+Python 3.13.18
+---
+Linux 0bbe6cbbd72f 6.6.159+ #1 SMP Thu Oct 22 03:07:54 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+ 
+=== before === (0, 'cargo\ncargo-clippy\ncargo-fmt\ncargo-miri\nclippy-driver\nrls\nrust-analyzer\nrustc\nrustdoc\nrustfmt\nrust-gdb\nrust-gdbgui\nrust-lldb\nrustup\n', '')
+=== install rustup 1.96.1 ===
+rc 0
+
+  1.96.1-x86_64-unknown-linux-gnu unchanged - rustc 1.96.1 (31fca3adb 2026-06-26)
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory ($HOME/.cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under $HOME/.cargo.
+
+Consider running the right command for your shell (note the leading DOT):
+. "$HOME/.cargo/env" # For sh/ash/dash/pdksh/bash
+cargo:rerun-if-env-changed=CC_x86_64-unknown-linux-gnu
+CC_x86_64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CC_x86_64_unknown_linux_gnu
+CC_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=HOST_CC
+HOST_CC = None
+cargo:rerun-if-env-changed=CC
+CC = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+cargo:rerun-if-env-changed=CPATH
+cargo:rerun-if-env-changed=C_INCLUDE_PATH
+cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=COMPILER_PATH
+cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CFLAGS
+CFLAGS = None
+cargo:rerun-if-env-changed=HOST_CFLAGS
+HOST_CFLAGS = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_linux_gnu
+CFLAGS_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64-unknown-linux-gnu
+CFLAGS_x86_64-unknown-linux-gnu = None
+
+ERR info: downloading installer
+warn: it looks like you have an existing rustup settings file at:
+warn: /root/.rustup/settings.toml
+warn: rustup will install the default toolchain as specified in the settings file,
+warn: instead of the one inferred from the default host tuple.
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+warn: Updating existing toolchain, profile choice will be ignored
+info: syncing channel updates for 1.96.1-x86_64-unknown-linux-gnu
+info: default toolchain set to 1.96.1-x86_64-unknown-linux-gnu
+
+=== after ===
+(0, "rustc 1.96.1 (31fca3adb 2026-06-26)\nbinary: rustc\ncommit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd\ncommit-date: 2026-06-26\nhost: x86_64-unknown-linux-gnu\nrelease: 1.96.1\nLLVM version: 22.1.2\ncargo 1.96.1 (356927216 2026-06-26)\nDefault host: x86_64-unknown-linux-gnu\nrustup home:  /root/.rustup\n\ninstalled toolchains\n--------------------\n1.96.1-x86_64-unknown-linux-gnu (active, default)\n\nactive toolchain\n----------------\nname: 1.96.1-x86_64-unknown-linux-gnu\nactive because: it's the default toolchain\ninstalled targets:\n  x86_64-unknown-linux-gnu\n", '')
+rc=0

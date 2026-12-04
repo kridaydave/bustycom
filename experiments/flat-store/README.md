@@ -24,6 +24,23 @@ That does not make 10× reachable on its own. The constraint moves to the arenas
 reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
 test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
 
+## The target we measure against, and the bar it stands in for
+
+**150 MB is a conservative internal target, not the bar.** It is a round number set early in the
+programme against a 1.2–1.8 GB *projection* of rustc's peak at 1M lines, held roughly 10× under that
+projection. The projection has since been measured:
+
+| quantity | MB at 1,000,000 lines | where it comes from |
+|---|---:|---|
+| the **target** every row below is graded against | 150.0 | `ceiling_mb` in `real-source.json`; a 1.2–1.8 GB projection of rustc's peak, held ~10× under it |
+| the **bar** a 10× goal actually needs | **831.9–851.0** | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`) |
+
+So the target is **5.5–5.7× stricter than the bar**, and every row below is graded against the
+target. Read it that way: the worst fit measured at 1,000,000 lines — 113.98 MB, unscaled HIR with a
+path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.0%
+of the 150 MB target and **13.4–13.7% of the 831.9–851.0 MB bar**. The store shape clears the bar a
+10× goal sets by 7.3–7.5×, and nothing measured here shows it missing that goal.
+
 ## What real source measures (U6)
 
 `scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached crates,

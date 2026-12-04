@@ -1,0 +1,4 @@
+{"tier": "750000", "dir": "/root/busty1m/bench/fixture/750000", "lines": 750000, "files": 6429, "leaves": 2999, "items": 8, "seed": 20261203, "fanout": 8, "sha256": "838076dbedba4179a473e0d9de5ef45a5a6ae03c43d6dc99c176d69d2b377272", "wc_l_total": "750000", "n_rs": "6429", "tree_digest": "34d1a6a52c2d98fa67454dd650fa6baf2f5f8a3c6b9c1906bc273264ab326456  -", "bytes": "19133260"}
+{"tier": "1000000", "dir": "/root/busty1m/bench/fixture/1000000", "lines": 1000000, "files": 8570, "leaves": 3998, "items": 8, "seed": 20261203, "fanout": 8, "sha256": "df8d63750033eb37c9a67862e40c39e920600321e984e186d0589ba83d9e4669", "wc_l_total": "1000000", "n_rs": "8570", "tree_digest": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816  -", "bytes": "25541624"}
+DONE
+rc=0

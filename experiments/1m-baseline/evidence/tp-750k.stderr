@@ -1,0 +1,8 @@
+# trimmed: 6 of 57 pass rows kept, 51 dropped
+# kept only the boundaries the BUST-39 report cites; the full table is the run's own stderr
+time: {"pass":"expand_crate","time":2.53793135,"rss_start":41103360,"rss_end":1158238208}
+time: {"pass":"monomorphization_collector_graph_walk","time":3.3270665680000002,"rss_start":4343275520,"rss_end":4749234176}
+time: {"pass":"partition_and_assert_distinct_symbols","time":3.075524895,"rss_start":4763648000,"rss_end":4898074624}
+time: {"pass":"codegen_to_LLVM_IR","time":15.227676306,"rss_start":4660981760,"rss_end":6526361600}
+time: {"pass":"codegen_crate","time":15.273745157,"rss_start":4660682752,"rss_end":6526377984}
+time: {"pass":"total","time":111.674092113,"rss_start":27541504,"rss_end":284098560}
