@@ -92,8 +92,8 @@ jobs:
         # every HIR shape and metadata basis, whose 1M figure is necessarily
         # extrapolated and is labelled so, with the fit's backtest residual beside
         # it. The tier ladder's denser shape is measured here and gated by
-        # `memory-tier`, not by this job, because it is over and must not go green
-        # here. A missing pinned crate or an over-budget real fit exits 2, a budget
+        # `memory-tier`, not by this job, because it is a different shape and the
+        # required job must not carry its verdict. A missing pinned crate or an over-budget real fit exits 2, a budget
         # that runs out exits 3, and a tier gate with no 1,000,000-line point exits
         # 4. The registry pins come from bench/app/Cargo.lock, so the source
         # measured is the artifact compared.

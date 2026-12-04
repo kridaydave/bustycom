@@ -1376,30 +1376,36 @@ def claims_markdown(payload):
     tier_scaled = fits.get("tier", {}).get("scaled") or []
     tier_unscaled = fits.get("tier", {}).get("unscaled") or []
     if real_scaled and tier_scaled:
-        under = min(real_scaled, key=lambda entry: budget - entry["total_mb"])
         worst_real = max(real_scaled, key=lambda entry: entry["total_mb"])
         worst_tier = max(tier_unscaled, key=lambda entry: entry["total_mb"]) if tier_unscaled \
             else max(tier_scaled, key=lambda entry: entry["total_mb"])
+        tier_met = worst_tier["total_mb"] < budget
         lines += ["",
-                  "**The verdict is split and both halves are load-bearing.** On real source "
-                  f"({_reading_prose(real_scaled[0])}) the six components land "
-                  "at "
+                  "**The verdict is split by density and both halves are load-bearing.** On real "
+                  f"source ({_reading_prose(real_scaled[0])}) the six components land at "
                   + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
                                  for entry in real_scaled)
-                  + f", under by {budget - worst_real['total_mb']:.2f} on the worst of those "
-                  f"bases. On the tier ladder's denser shape "
-                  f"({_reading_prose(tier_scaled[0])}) the same rows reach "
+                  + f", {'under' if budget - worst_real['total_mb'] >= 0 else 'over'} by "
+                  f"{abs(budget - worst_real['total_mb']):.2f} on the worst of those bases. On the "
+                  f"tier ladder's denser shape ({_reading_prose(tier_scaled[0])}) the same rows "
+                  "reach "
                   + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
                                  for entry in tier_scaled)
                   + f", and with a path row per node {worst_tier['total_mb']:.2f} MB on the "
-                  f"{worst_tier['basis']} basis, over by "
-                  f"{worst_tier['total_mb'] - budget:.2f}. So the budget is met at the "
-                  f"real-source density and missed at the tier density, and the tier shape is what "
-                  f"a 10x claim has to survive: the required `memory` job gates the real fit, and "
-                  f"`memory-tier` gates the tier fit and stays red until that shape is fixed."
+                  f"{worst_tier['basis']} basis, "
+                  + (f"under the {budget:.0f} MB budget by "
+                     f"{budget - worst_tier['total_mb']:.2f}: both densities clear it, the "
+                     f"real-crate figure under the required `memory` job and the tier figure under "
+                     f"`memory-tier`, and the tier shape is a measured number executing the gate it "
+                     f"was written for." if tier_met else
+                     f"over the {budget:.0f} MB budget by "
+                     f"{worst_tier['total_mb'] - budget:.2f}: the budget is met at the real-source "
+                     f"density and missed at the tier density, and the tier shape is what a 10x "
+                     f"claim has to survive, so `memory-tier` stays red until that shape is "
+                     f"fixed.")
                   + ("" if tier_scaled[0]["reading"] == "measured" else
-                     " Neither half is a measurement at 1,000,000 lines: both are extrapolations "
-                     "and both are labelled as such.")]
+                     " The tier half is not a measurement at 1,000,000 lines: it is an "
+                     "extrapolation and is labelled as such.")]
     real_scaled_rows = (fits.get("real", {}).get("scaled") or [{}])[0].get("per_arena_mb") or {}
     if real:
         lines.append(
