@@ -305,7 +305,8 @@ def summary_markdown(payload):
         )
         lines += ["", f"{name} fit ({entry['points']} points), MB at 1M lines = "
                       f"({arith}) x 1M / 1e6 + {meta:.2f} fixed = **{entry['total_mb']:.2f} vs "
-                      f"{entry['upper_mb']:.2f}** (folded, path per row)"]
+                      f"{entry['upper_mb']:.2f}** (folded: a path folds into its expression; "
+                      f"the second figure keeps one row per path)"]
 
     verdict = payload.get("verdict") or {}
     lines += ["", f"**{verdict.get('label', 'no verdict')}** — bodies + HIR + type arena + "
@@ -460,7 +461,9 @@ def main(argv=None):
         """Per-arena bytes at 1M lines for one subset, plus the fixed metadata term."""
         projected = {}
         for key in BUDGET_ROWS["folded" if hir_key == "hir_arena_bytes_folded" else "upper"]:
-            projected[key] = (fit(subset, key) or 0.0) * lines_at
+            # A negative fit is noise around zero, not a negative byte count: a
+            # row that the subset barely exercises reads as 0, never as a credit.
+            projected[key] = max(fit(subset, key) or 0.0, 0.0) * lines_at
         projected["metadata_index_bytes"] = per_line["metadata_index_bytes"] or 0.0
         total = sum(projected.values())
         driver = max(projected, key=projected.get)
