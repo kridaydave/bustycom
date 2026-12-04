@@ -160,25 +160,25 @@ jobs:
   memory-tier:
     runs-on: ubuntu-24.04
     needs: memory
-    # Advisory, not required: the tier ladder's verdict was red — 154.00 /
-    # 154.39 MB at 1M lines of the generated tier against the 150 MB budget, and
-    # 213.54 / 213.94 with a path row per node — and a check that is red by
-    # design would block every merge on this pull request and every one after it.
-    # The two rows that made it red are both fixed: the HIR arena now reserves
-    # its node count instead of a doubling vector's next power of two, so the
-    # slack reads 0.00% at every ladder point against the same 10% ceiling, and
-    # the tier base clears the budget (119.42 MB with a path row per node).
+    # Required, beside `selftest`, `benchmark` and `memory`, on the tightening
+    # condition its predecessor named: the tier ladder clears the 150 MB budget
+    # (86.66 MB scaled, 114.05 MB with a path row per node on the measured
+    # basis) and the HIR row's slack reads 0.00% at every ladder point against a
+    # 10% ceiling. It was advisory while that shape was over by 27.90 MB and the
+    # slack row was red by design; a red check everybody clicks past is not a
+    # gate, and a shape that clears the bar gets the stricter one.
     #
-    # The tightening condition: when C1 lands and the tier base clears 150 MB at
-    # the real-crate density, `continue-on-error` comes off and this job joins the
-    # required set beside `selftest`, `benchmark` and `memory`. The shape clears
-    # now, so that is Kriday's call on the required set; the gate gets stricter
-    # when the bar is met, never the other way round.
+    # The gate is the budget, the slack ceiling and the packed row together, and
+    # it refuses a fit through a row that reserves more than it holds: the HIR
+    # arena is reserved to its counted node count, so that row is held bytes and
+    # can be quoted as a shape. The rows still carrying slack — types, strings
+    # and the def index, whose row counts are only known after interning — are
+    # printed per row in the job summary rather than folded into the total.
     #
     # It re-reads the artifact `memory` measured rather than paying for a second
     # run, so the two jobs are two verdicts over one measurement and not two
     # measurements.
-    continue-on-error: true
+    continue-on-error: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flat_store::{measure, measure_with_store, HirData};
+use flat_store::{measure, measure_with_store};
 
 fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -122,25 +122,100 @@ fn every_span_points_inside_the_file_it_names() {
 }
 
 #[test]
-fn the_hir_arena_holds_exactly_the_nodes_the_ingest_counts() {
-    // The tier ladder's slack is what the memory ceiling reads, and it is zero
-    // when the arena is sized to the count: the row's committed bytes are its
-    // live bytes, so no part of the fit is a growth curve's next step.
-    let root = tree("hir-capacity", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
+fn every_counted_arena_is_reserved_to_its_count() {
+    // The ingest counts the tree before it fills it, and every arena that takes
+    // one row per counted structure is reserved to that count: the row can never
+    // hold more than it was counted for, and the HIR row holds exactly its nodes.
+    let root = tree("arena-plan", &[("src/lib.rs", LIB), ("src/inner.rs", INNER)]);
     let report = measure(&root).expect("ingest");
-    let (_, hir) = report
-        .arenas
-        .iter()
-        .find(|(name, _)| *name == "hir")
-        .copied()
-        .expect("the report carries the hir arena");
-    assert_eq!(hir.entries as u64, report.counts.nodes());
-    assert_eq!(hir.len_bytes, hir.entries * std::mem::size_of::<HirData>());
+    let counts = &report.counts;
+    let planned = [
+        ("defs", counts.items),
+        ("sigs", counts.fns),
+        ("impls", counts.impls),
+        ("preds", counts.preds),
+        ("hir", counts.nodes()),
+        ("bodies", counts.bodies),
+        ("stmts", counts.stmts),
+        ("locals", counts.locals),
+        ("scopes", counts.blocks),
+        ("files", report.files),
+    ];
+    for (name, rows) in planned {
+        let (_, stats) = report
+            .arenas
+            .iter()
+            .find(|(arena, _)| *arena == name)
+            .copied()
+            .unwrap_or_else(|| panic!("the report carries no {name} arena"));
+        let width = stats.len_bytes / stats.entries.max(1);
+        assert!(
+            stats.entries as u64 <= rows,
+            "{name}: {} rows pushed over {rows} counted",
+            stats.entries
+        );
+        assert!(
+            stats.capacity_bytes <= rows as usize * width,
+            "{name}: reserved {} B over a counted {rows} rows of {width} B",
+            stats.capacity_bytes
+        );
+    }
+    let (_, hir) = report.arenas.iter().find(|(name, _)| *name == "hir").copied().unwrap();
+    assert_eq!(hir.entries as u64, counts.nodes());
     assert_eq!(
         hir.capacity_bytes, hir.len_bytes,
         "the HIR row reserved {} B over {} B held",
         hir.capacity_bytes, hir.len_bytes
     );
+}
+
+#[test]
+fn the_report_carries_each_row_as_held_and_reserved_bytes() {
+    let root = tree("rows", &[("src/lib.rs", LIB)]);
+    let report = measure(&root).expect("ingest");
+    let names: Vec<&str> = report.reserved_rows.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        ["files", "body", "hir", "types", "preds", "def_index", "strings"],
+        "the budget rows partition the reservation"
+    );
+    let json = report.to_json();
+    assert!(json.contains("\"reserved_by_row\":{"), "{json}");
+    for (name, row) in &report.reserved_rows {
+        assert!(
+            row.reserved_bytes >= row.len_bytes,
+            "{name}: reserved {} B under the {} B it holds",
+            row.reserved_bytes,
+            row.len_bytes
+        );
+    }
+    // The pair rows are the same rows the fits multiply, computed in two places:
+    // a row that disagreed with `hir_bytes` would be a second claim.
+    for (name, row) in &report.reserved_rows {
+        let reserved = match *name {
+            "files" => report.files_bytes,
+            "body" => report.body_arena_bytes,
+            "hir" => report.hir_bytes,
+            "types" => report.type_arena_bytes,
+            "preds" => report.preds_bytes,
+            "def_index" => report.def_index_bytes,
+            _ => report.strings_bytes,
+        };
+        assert_eq!(
+            row.reserved_bytes, reserved,
+            "{name}: the pair row and the row the fit multiplies disagree"
+        );
+    }
+    // The rows whose arena the ingest reserves to its count hold exactly what
+    // they reserved; the interned rows keep the table's growth and say so.
+    for (name, row) in &report.reserved_rows {
+        if ["files", "body", "hir", "preds"].contains(name) {
+            assert_eq!(
+                row.reserved_bytes, row.len_bytes,
+                "{name} is counted and should be reserved exactly"
+            );
+        }
+    }
 }
 
 #[test]

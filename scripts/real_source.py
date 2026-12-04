@@ -125,6 +125,7 @@ REQUIRED_POINT_KEYS = (
     "strings_bytes", "strings_bytes_per_line",
     "reserved_bytes", "reserved_bytes_per_line",
     "hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct", "span_width_clamped",
+    "reserved_by_row",
     "stmts_per_body", "locals_per_body", "scopes_per_body",
     "raw_fn_keywords", "raw_lets", "fn_keywords_attributed",
     "unattributed_fns", "unattributed_lets",
@@ -585,6 +586,22 @@ def summary_markdown(payload):
                      f"a ladder point above {slack['ceiling_pct']:.0f}% reserved bytes makes "
                      f"the row a reservation reading, so the tier gate is red on slack even "
                      f"when the fit clears the budget.")
+    ladder = [point for point in payload.get("points") or [] if point.get("kind") == "tier"]
+    rows_shown = [row for row in ladder if isinstance(row.get("reserved_by_row"), dict)]
+    if rows_shown:
+        lines += ["", "| rung | row | live B | reserved B | slack % |", "|---|---|---:|---:|---:|"]
+        for point in rows_shown:
+            for name, row in point["reserved_by_row"].items():
+                live = int(row.get("len_bytes") or 0)
+                reserved = int(row.get("reserved_bytes") or 0)
+                pct = 100.0 * (reserved - live) / reserved if reserved else 0.0
+                lines.append(f"| {point['label']} | {name} | {live:,} | {reserved:,} | "
+                             f"{pct:.2f} |")
+        lines.append("The rows whose arena the ingest reserves to its counted row count read "
+                     "0.00%: files, body arenas, HIR and predicates. The type, def-index and "
+                     "string rows are interned, so their reservation is a hash table's capacity "
+                     "and their row count is only known after interning; their slack is printed "
+                     "here rather than quoted as a shape.")
     tier_scaled = (fits.get("tier") or {}).get("scaled") or []
     if tier_scaled:
         entry = tier_scaled[0]

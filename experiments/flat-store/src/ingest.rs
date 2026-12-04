@@ -36,7 +36,7 @@ use crate::id::DefId;
 use crate::id::FileId;
 use crate::mir::{BodyData, StmtKind};
 use crate::span::Span;
-use crate::store::Store;
+use crate::store::{ArenaPlan, Store};
 use crate::types::{PredKind, PrimTy, TyKind};
 
 /// What the ingest could not see, quoted in every report so a number is never
@@ -74,6 +74,9 @@ pub struct Report {
     /// defs + sigs + impls arenas and their interner tables: the name and
     /// signature index a crate-wide lookup needs.
     pub def_index_bytes: usize,
+    /// The seven budget rows as (held bytes, reserved bytes) pairs, so a reader
+    /// can see which row is still a reservation instead of dividing the total.
+    pub reserved_rows: Vec<(&'static str, crate::bytes::RowBytes)>,
     /// The file table and the UTF-8 string buffer plus its interner.
     pub files_bytes: usize,
     pub strings_bytes: usize,
@@ -331,8 +334,21 @@ impl Report {
             }
             quote(&mut out, name);
             out.push_str(&format!(
-                ":{{\"entries\":{},\"capacity\":{},\"estimate_bytes\":{}}}",
-                stats.entries, stats.capacity, stats.estimate_bytes
+                ":{{\"entries\":{},\"capacity\":{},\"held_bytes\":{},\"estimate_bytes\":{}}}",
+                stats.entries, stats.capacity, stats.held_bytes, stats.estimate_bytes
+            ));
+        }
+        out.push('}');
+
+        out.push_str(",\"reserved_by_row\":{");
+        for (index, (name, row)) in self.reserved_rows.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            quote(&mut out, name);
+            out.push_str(&format!(
+                ":{{\"len_bytes\":{},\"reserved_bytes\":{}}}",
+                row.len_bytes, row.reserved_bytes
             ));
         }
         out.push('}');
@@ -702,11 +718,11 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         ));
     }
 
-    // Size the HIR arena to the node count before filling it. The count is the
-    // same `count::count` over the same files with a sink that pushes nothing,
-    // so the arena's capacity is its row count and the reported slack is zero:
-    // a doubling vector would have reserved the next step of its growth curve
-    // instead, which reads as 25.65% slack at 10k lines and 40.73% at 500k.
+    // Size every arena the fill pushes one row per counted structure into. The
+    // count is the same `count::count` over the same files with a sink that
+    // pushes nothing, so those arenas' capacity is their row count: a doubling
+    // vector reserved the next step of its growth curve instead, which read as
+    // 25.65% slack at 10k lines and 40.73% at 500k on the HIR row.
     let mut sizing = Counts::default();
     for path in &files {
         let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -715,7 +731,18 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
     }
 
     let mut store = Store::new();
-    store.reserve_hir(sizing.nodes() as usize);
+    store.reserve(ArenaPlan {
+        defs: sizing.items as usize,
+        sigs: sizing.fns as usize,
+        impls: sizing.impls as usize,
+        preds: sizing.preds as usize,
+        hir: sizing.nodes() as usize,
+        bodies: sizing.bodies as usize,
+        stmts: sizing.stmts as usize,
+        locals: sizing.locals as usize,
+        scopes: sizing.blocks as usize,
+        files: files.len(),
+    });
     let mut counts = Counts::default();
     let mut source_bytes = 0u64;
     let unknown = store.prim_ty(PrimTy::U8);
@@ -801,6 +828,7 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         store_counts,
         arenas,
         interners: bytes.interners,
+        reserved_rows: bytes.rows().to_vec(),
         reserved_bytes: bytes.reserved_bytes(),
         payload_bytes: bytes.len_bytes(),
         bodies: store_counts.bodies as u64,

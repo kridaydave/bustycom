@@ -48,21 +48,27 @@ impl ArenaStats {
 pub struct InternerStats {
     pub entries: usize,
     pub capacity: usize,
+    /// Slots the live entries occupy, on the same basis as `estimate_bytes`.
+    pub held_bytes: usize,
+    /// Slots the table reserves, which is what the process pays for.
     pub estimate_bytes: usize,
 }
 
 impl InternerStats {
     pub fn estimate(entries: usize, capacity: usize, key_bytes: usize, value_bytes: usize) -> Self {
+        let slot = key_bytes + value_bytes;
         Self {
             entries,
             capacity,
-            estimate_bytes: capacity.saturating_mul(key_bytes + value_bytes),
+            held_bytes: entries.saturating_mul(slot),
+            estimate_bytes: capacity.saturating_mul(slot),
         }
     }
 
     pub fn add(&mut self, other: Self) {
         self.entries += other.entries;
         self.capacity += other.capacity;
+        self.held_bytes += other.held_bytes;
         self.estimate_bytes += other.estimate_bytes;
     }
 }
@@ -126,7 +132,73 @@ pub struct StoreBytes {
     pub interners: InternerBytes,
 }
 
+/// One budget row as a pair: the bytes its rows hold and what it reserved.
+///
+/// The rows partition [`StoreBytes::reserved_bytes`], so a reader can see which
+/// row is still a reservation and which one is the shape. The arenas an ingest
+/// counts before it fills are reserved to the count and read as an equality; the
+/// interned tables (types, argument slices, strings) can only be sized after
+/// interning, which is the fill, so those rows keep the vector's growth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowBytes {
+    pub len_bytes: usize,
+    pub reserved_bytes: usize,
+}
+
+impl RowBytes {
+    pub fn of(arenas: impl IntoIterator<Item = ArenaStats>) -> Self {
+        let mut row = Self::default();
+        for stats in arenas {
+            row.len_bytes += stats.len_bytes;
+            row.reserved_bytes += stats.capacity_bytes;
+        }
+        row
+    }
+
+    /// A row's interner tables are part of both sides: the slots its entries
+    /// occupy are held bytes, the slots the table reserves are not.
+    pub fn with_interners(self, tables: impl IntoIterator<Item = InternerStats>) -> Self {
+        let mut row = self;
+        for table in tables {
+            row.len_bytes += table.held_bytes;
+            row.reserved_bytes += table.estimate_bytes;
+        }
+        row
+    }
+}
+
 impl StoreBytes {
+    /// The seven budget rows, each as (held bytes, reserved bytes).
+    pub fn rows(&self) -> [(&'static str, RowBytes); 7] {
+        let interners = self.interners;
+        [
+            ("files", RowBytes::of([self.files])),
+            (
+                "body",
+                RowBytes::of([self.bodies, self.stmts, self.locals, self.scopes]),
+            ),
+            ("hir", RowBytes::of([self.hir])),
+            (
+                "types",
+                RowBytes::of([self.types, self.arg_slices, self.arg_elems])
+                    .with_interners([interners.types, interners.args]),
+            ),
+            (
+                "preds",
+                RowBytes::of([self.preds]).with_interners([interners.preds]),
+            ),
+            (
+                "def_index",
+                RowBytes::of([self.defs, self.sigs, self.impls])
+                    .with_interners([interners.defs, interners.sigs]),
+            ),
+            (
+                "strings",
+                RowBytes::of([self.strings]).with_interners([interners.strings]),
+            ),
+        ]
+    }
+
     pub fn arenas(&self) -> [(&'static str, ArenaStats); 14] {
         [
             ("types", self.types),
