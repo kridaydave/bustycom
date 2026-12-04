@@ -404,6 +404,26 @@ impl Store {
         self.hir.expect(id)
     }
 
+    /// Every HIR node, for a check that each one's span is inside its file.
+    pub fn hir_nodes(&self) -> impl Iterator<Item = (HirId, &HirData)> {
+        self.hir.iter()
+    }
+
+    /// The recorded byte length of a file, so a span can be checked against it.
+    pub fn file_len(&self, id: FileId) -> u32 {
+        self.files.expect(id).size
+    }
+
+    /// A file's recorded name.
+    pub fn file_path(&self, id: FileId) -> &str {
+        self.file_name(id)
+    }
+
+    /// Every body's header, for a test that sums what the body tables hold.
+    pub fn body_headers(&self) -> impl Iterator<Item = (BodyId, &BodyData)> {
+        self.bodies.iter()
+    }
+
     // ---- MIR ----------------------------------------------------------------
 
     pub fn push_body(&mut self, body: BodyData) -> BodyId {

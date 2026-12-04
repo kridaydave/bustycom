@@ -48,6 +48,32 @@ jobs:
         # is smaller than rustc's own process floor, so the crate has to be big.
         run: ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress
 
+      - name: Check the flat store and the structural counter
+        run: cargo test --manifest-path experiments/flat-store/Cargo.toml
+        # One dependency-free crate, ~2 s: the arena byte counters, the lexer and
+        # the structural rules the ingest rests on.
+
+      - name: Fetch the real crates the ingest reads
+        # Nothing is resolved at measure time: the ingest only reads `.rs` files
+        # out of the cargo cache, exactly the route BUST-11 used. The fetch is
+        # what puts them there, and the build is what leaves `.rmeta` files for
+        # the decoded-metadata measurement.
+        run: |
+          cargo fetch --manifest-path bench/app/Cargo.toml
+          cargo build --manifest-path bench/app/Cargo.toml --lib
+
+      - name: Ingest real source into the flat store and count the arenas
+        # Structural counts from real source, not the HIR rustc would build. Every
+        # point is a tree of `.rs` files: the generated tiers at tier scale, the
+        # bench crates, and real crates of different shapes out of the cache.
+        # Exit 0 when every point measured; a missing cached crate is reported,
+        # not fatal. The month-3 gate is the verdict line in summary.md.
+        run: |
+          ./scripts/real_source.py --out memory/real \
+            --tiers 10k,100k,500k --crates mid,app \
+            --registry serde_json,regex-syntax,regex-automata,serde,anyhow \
+            --rmeta-dir bench/app/target --budget-s 900 --progress
+
       - name: Keep the peaks
         if: always()
         uses: actions/upload-artifact@v4
@@ -63,6 +89,7 @@ jobs:
         if: always()
         run: |
           if [ -f memory/summary.md ]; then cat memory/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f memory/real/summary.md ]; then cat memory/real/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
   benchmark:
     runs-on: ubuntu-24.04
