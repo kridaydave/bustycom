@@ -66,6 +66,11 @@ pub struct Report {
     pub body_arena_bytes: usize,
     pub hir_bytes: usize,
     pub type_arena_bytes: usize,
+    /// `fn` keyword occurrences in the raw bytes, strings and comments included:
+    /// the same number `grep -c 'fn '` gives, so a reader can reconcile rows.
+    pub raw_fn_keywords: u64,
+    /// `let` keyword occurrences in the raw bytes, likewise.
+    pub raw_lets: u64,
     pub peak_rss_kb: Option<u64>,
     pub wall_ms: u64,
 }
@@ -126,6 +131,18 @@ impl Report {
     pub fn unseen_token_share(&self) -> f64 {
         let hidden = self.counts.macro_tokens + self.counts.attr_tokens;
         ratio(hidden, self.counts.tokens + hidden) * 100.0
+    }
+
+    /// `fns + hidden_fns` against the raw keyword count: equal or a few over
+    /// when a keyword sits in a string or a comment.
+    pub fn fn_keywords_reconcile(&self) -> bool {
+        self.counts.fns + self.counts.hidden_fns <= self.raw_fn_keywords
+    }
+
+    /// The same check for `let`: `locals` counts bodies only, `hidden_lets` the
+    /// skipped regions.
+    pub fn let_keywords_reconcile(&self) -> bool {
+        self.counts.locals + self.counts.hidden_lets <= self.raw_lets
     }
 
     pub fn bodies_per_mloc(&self) -> f64 {
@@ -276,6 +293,20 @@ impl Report {
         );
         field_num(&mut out, "macro_tokens", self.counts.macro_tokens);
         field_num(&mut out, "attr_tokens", self.counts.attr_tokens);
+        field_num(&mut out, "hidden_fns", self.counts.hidden_fns);
+        field_num(&mut out, "hidden_lets", self.counts.hidden_lets);
+        field_num(&mut out, "raw_fn_keywords", self.raw_fn_keywords);
+        field_num(&mut out, "raw_lets", self.raw_lets);
+        field_num(
+            &mut out,
+            "fn_keywords_reconcile",
+            u64::from(self.fn_keywords_reconcile()),
+        );
+        field_num(
+            &mut out,
+            "let_keywords_reconcile",
+            u64::from(self.let_keywords_reconcile()),
+        );
         field_f64(&mut out, "unseen_token_share", self.unseen_token_share());
         field_f64(&mut out, "bodies_per_mloc", self.bodies_per_mloc());
         field_f64(&mut out, "stmts_per_body", self.stmts_per_body());
@@ -514,6 +545,8 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
     // The model's return type: the empty tuple, which is unit.
     let unit = store.tuple_ty(&[]);
     let mut lines = 0u64;
+    let mut raw_fn_keywords = 0u64;
+    let mut raw_lets = 0u64;
 
     for path in &files {
         let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -529,6 +562,8 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
             .iter()
             .filter(|byte| **byte == b'\n')
             .count() as u64;
+        raw_fn_keywords += raw_keyword(text.as_bytes(), b"fn");
+        raw_lets += raw_keyword(text.as_bytes(), b"let");
         let file = store.add_file(&rel, u32::try_from(bytes).unwrap_or(u32::MAX));
         let module = module_for(&rel);
 
@@ -568,6 +603,8 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         body_arena_bytes,
         hir_bytes: bytes.hir.capacity_bytes,
         type_arena_bytes: bytes.types.capacity_bytes + bytes.interners.types.estimate_bytes,
+        raw_fn_keywords,
+        raw_lets,
         peak_rss_kb: peak_rss_kb(),
         wall_ms: start.elapsed().as_millis() as u64,
     };
@@ -614,6 +651,30 @@ fn module_for(rel: &str) -> String {
         [rest @ .., "mod"] => rest.join("/"),
         _ => parts.join("/"),
     }
+}
+
+/// Occurrences of `keyword` on a word boundary in the raw bytes: the number a
+/// plain `grep -c` gives, so the counter's rows can be reconciled against it.
+fn raw_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
+    let mut count = 0u64;
+    let mut index = 0usize;
+    while index + keyword.len() <= bytes.len() {
+        if &bytes[index..index + keyword.len()] == keyword {
+            let before_ok = index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+            let after = bytes.get(index + keyword.len()).copied();
+            let after_ok = after.is_none_or(|byte| {
+                !(byte.is_ascii_alphanumeric() || byte == b'_')
+            });
+            if before_ok && after_ok {
+                count += 1;
+                index += keyword.len();
+                continue;
+            }
+        }
+        index += 1;
+    }
+    count
 }
 
 fn peak_rss_kb() -> Option<u64> {

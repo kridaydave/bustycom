@@ -164,6 +164,10 @@ pub struct Counts {
     pub macro_tokens: u64,
     /// Tokens hidden inside an attribute.
     pub attr_tokens: u64,
+    /// `fn` keywords hidden inside a macro body or an invocation's arguments.
+    pub hidden_fns: u64,
+    /// `let` keywords hidden inside a macro body or an invocation's arguments.
+    pub hidden_lets: u64,
     pub max_depth: u32,
 }
 
@@ -204,6 +208,8 @@ impl Counts {
         self.attrs += other.attrs;
         self.macro_tokens += other.macro_tokens;
         self.attr_tokens += other.attr_tokens;
+        self.hidden_fns += other.hidden_fns;
+        self.hidden_lets += other.hidden_lets;
         self.max_depth = self.max_depth.max(other.max_depth);
     }
 
@@ -710,6 +716,15 @@ impl<'a, 's> Counter<'a, 's> {
             SkipKind::Macro => self.counts.macro_tokens += 1,
             SkipKind::Attr => self.counts.attr_tokens += 1,
             SkipKind::None => {}
+        }
+        if token.kind == Kind::Ident {
+            // The grep-visible keywords this layer skipped, so a reader can
+            // reconcile `grep -c 'fn '` against the counter's rows.
+            match self.text(token) {
+                "fn" => self.counts.hidden_fns += 1,
+                "let" => self.counts.hidden_lets += 1,
+                _ => {}
+            }
         }
         match token.kind {
             Kind::Open(_) => self.skip += 1,

@@ -80,6 +80,15 @@ fn print_text(report: &flat_store::Report) {
         c.fns, c.fn_decls, report.bodies, c.blocks, c.stmts, c.locals, c.pats, c.tys, c.paths
     );
     println!(
+        "  raw grep: {} `fn` keywords against {} rows + {} hidden; {} `let` against {} + {} hidden",
+        report.raw_fn_keywords,
+        c.fns,
+        c.hidden_fns,
+        report.raw_lets,
+        c.locals,
+        c.hidden_lets
+    );
+    println!(
         "  nodes {} over {} tokens; {:.1}% of tokens sit inside macro bodies or attributes",
         c.nodes(),
         c.tokens,

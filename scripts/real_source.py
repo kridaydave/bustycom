@@ -36,6 +36,8 @@ REGISTRY_GLOB = os.path.expanduser("~/.cargo/registry/src/*/")
 # plans/rustc-memory-speed-plan.md: the type index is ~15-29 MB, so bodies,
 # HIR and a lazy decoded-metadata index are what has to fit under it.
 BUDGET_MB = 150.0
+# `MB` in this script and in every report it writes is 10^6 bytes, the unit
+# BUST-11's 63.2 MB libcore.rmeta is in. A MiB figure is 1.048576x smaller.
 # BUST-11 measured libcore.rmeta at 63.2 MB on disk against a 2.9 MB rlib.
 LIBCORE_RMETA_MB = 63.2
 # A lazy index row per item: path hash (16 B) + a signature offset and length
@@ -202,14 +204,15 @@ def summary_markdown(payload):
         lines.append(f"**error** {payload['error']}")
         return "\n".join(lines) + "\n"
     lines.append("| point | kind | lines | bodies | bodies/MLOC | body B/line | HIR B/line "
-                 "| HIR folded B/line | type B/line | resident B/line | rss KB |")
+                 "| HIR folded B/line | type B/line | resident B/line | fn/keyword | rss KB |")
     lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for point in payload["points"]:
         lines.append(
             "| {label} | {kind} | {lines:,} | {bodies:,} | {bodies_per_mloc:.0f} | "
             "{body_bytes_per_line:.2f} | {hir_bytes_per_line:.2f} | "
             "{hir_bytes_per_line_folded:.2f} | "
-            "{type_bytes_per_line:.2f} | {resident_bytes_per_line:.1f} | {rss} |".format(
+            "{type_bytes_per_line:.2f} | {resident_bytes_per_line:.1f} | "
+            "{fns}+{hidden}/{raw} | {rss} |".format(
                 label=point["label"], kind=point["kind"], lines=point["lines"],
                 bodies=point["bodies"], bodies_per_mloc=point["bodies_per_mloc"],
                 body_bytes_per_line=point["body_bytes_per_line"],
@@ -217,6 +220,9 @@ def summary_markdown(payload):
                 hir_bytes_per_line_folded=point.get("hir_bytes_per_line_folded", 0.0),
                 type_bytes_per_line=point["type_bytes_per_line"],
                 resident_bytes_per_line=point["resident_bytes_per_line"],
+                fns=point["counts"]["fns"],
+                hidden=point["hidden_fns"],
+                raw=point["raw_fn_keywords"],
                 rss=point.get("peak_rss_kb") or "-",
             )
         )
@@ -226,6 +232,20 @@ def summary_markdown(payload):
                 "type_arena_bytes", "resident_bytes"):
         value = slopes.get(key)
         lines.append(f"| {key} | {'-' if value is None else format(value, '.3f')} |")
+    fits = (payload.get("verdict") or {}).get("fits") or {}
+    for name in ("real", "tier"):
+        entry = fits.get(name) or {}
+        if not entry:
+            continue
+        lines_, meta = entry["bytes_per_line"], entry["metadata_index_mb"]
+        arith = " + ".join(
+            f"{lines_.get(key) or 0:.2f}" for key in
+            ("body_arena_bytes", "hir_arena_bytes_folded", "type_arena_bytes")
+        )
+        lines += ["", f"{name} fit ({entry['points']} points), MB at 1M lines = "
+                      f"({arith}) x 1M / 1e6 + {meta:.2f} fixed = **{entry['total_mb']:.2f} vs "
+                      f"{entry['upper_mb']:.2f}** (folded, path per row)"]
+
     verdict = payload.get("verdict") or {}
     lines += ["", f"**{verdict.get('label', 'no verdict')}** — bodies + HIR + type arena + "
                   f"lazy metadata index project {verdict.get('total_mb', 0.0):.1f} MB at 1M lines "
@@ -348,6 +368,15 @@ def main(argv=None):
     payload["slope"] = slopes
     metadata = rmeta_measure(args, measured, log)
 
+    def fit(subset, key):
+        """Least squares over the subset; a single point is its own per-line rate."""
+        fitted = slope(subset, key)
+        if fitted is None and len(subset) == 1:
+            return subset[0][key] / subset[0]["lines"] if subset[0].get("lines") else None
+        return fitted
+
+    real = [p for p in measured if p["kind"] in ("bench", "registry")]
+    tiers = [p for p in measured if p["kind"] == "tier"]
     bodies_per_mloc = median([p["bodies_per_mloc"] for p in measured])
     bodies = median([p["bodies"] / p["lines"] for p in measured if p["lines"]])
     per_line = {
@@ -357,25 +386,30 @@ def main(argv=None):
         "hir_arena_bytes_folded": slopes["hir_arena_bytes_folded"],
         "type_arena_bytes": slopes["type_arena_bytes"],
         "metadata_index_bytes": (
-            max(metadata["index_mb"]) * 1024 * 1024 / 1_000_000.0
+            max(metadata["index_mb"])
             if metadata["index_mb"] else None
         ),
     }
     lines_at = 1_000_000
 
-    def project(hir_key):
+    def project(subset, hir_key):
+        """Per-arena bytes at 1M lines for one subset, plus the fixed metadata term."""
         projected = {}
         for key in ("body_arena_bytes", hir_key, "type_arena_bytes"):
-            projected[key] = (slopes[key] or 0.0) * lines_at
+            projected[key] = (fit(subset, key) or 0.0) * lines_at
         projected["metadata_index_bytes"] = (per_line["metadata_index_bytes"] or 0.0) * lines_at
         total = sum(projected.values())
         driver = max(projected, key=projected.get)
         return projected, total, driver, (projected[driver] / total if total else 0.0)
 
-    projected, total_bytes, drives, drives_share = project("hir_arena_bytes_folded")
-    folded_mb = total_bytes / (1024 * 1024)
-    upper_projected, upper_bytes, upper_drives, upper_share = project("hir_arena_bytes")
-    upper_mb = upper_bytes / (1024 * 1024)
+    # The gate is 1M lines of real source, so the real-crate fit is the verdict;
+    # the tier ladder is the scale check that says the cost is per line.
+    projected, total_bytes, drives, drives_share = project(real, "hir_arena_bytes_folded")
+    folded_mb = total_bytes / 1_000_000.0
+    upper_projected, upper_bytes, _, _ = project(real, "hir_arena_bytes")
+    upper_mb = upper_bytes / 1_000_000.0
+    tier_folded = project(tiers, "hir_arena_bytes_folded")
+    tier_upper = project(tiers, "hir_arena_bytes")
     total_mb = folded_mb
     verdict = {
         "label": ("UNDER budget" if folded_mb < args.ceiling_mb else "OVER budget"),
@@ -384,10 +418,35 @@ def main(argv=None):
         "upper_mb": round(upper_mb, 2),
         "drives": drives,
         "drives_share": drives_share,
-        "per_arena_mb": {key: round(value / (1024 * 1024), 2) for key, value in projected.items()},
-        "upper_per_arena_mb": {key: round(value / (1024 * 1024), 2)
+        "per_arena_mb": {key: round(value / 1_000_000.0, 2) for key, value in projected.items()},
+        "upper_per_arena_mb": {key: round(value / 1_000_000.0, 2)
                                for key, value in upper_projected.items()},
         "at_line": lines_at,
+        "unit": "MB is 10^6 bytes, the unit BUST-11's 63.2 MB libcore.rmeta is in",
+        "fits": {
+            "real": {
+                "points": len(real),
+                "bytes_per_line": {
+                    key: fit(real, key)
+                    for key in ("body_arena_bytes", "hir_arena_bytes",
+                                "hir_arena_bytes_folded", "type_arena_bytes")
+                },
+                "metadata_index_mb": round(per_line["metadata_index_bytes"] / 1_000_000.0, 2),
+                "total_mb": round(folded_mb, 2),
+                "upper_mb": round(upper_mb, 2),
+            },
+            "tier": {
+                "points": len(tiers),
+                "bytes_per_line": {
+                    key: fit(tiers, key)
+                    for key in ("body_arena_bytes", "hir_arena_bytes",
+                                "hir_arena_bytes_folded", "type_arena_bytes")
+                },
+                "metadata_index_mb": round(per_line["metadata_index_bytes"] / 1_000_000.0, 2),
+                "total_mb": round(tier_folded[1] / 1_000_000.0, 2),
+                "upper_mb": round(tier_upper[1] / 1_000_000.0, 2),
+            },
+        },
         "bodies_per_mloc": bodies_per_mloc,
         "per_unit": {
             "body_arena_bytes_per_body": median([p["body_arena_bytes_per_body"] for p in measured]),
@@ -405,7 +464,7 @@ def main(argv=None):
         body_bytes_per_body = verdict["per_unit"]["body_arena_bytes_per_body"]
         verdict["reasons"].append(
             f"body arenas reach the budget floor at "
-            f"{args.ceiling_mb * 1024 * 1024 / body_bytes_per_body:.0f} bodies: a design has to "
+            f"{args.ceiling_mb * 1_000_000.0 / body_bytes_per_body:.0f} bodies: a design has to "
             f"beat {body_bytes_per_body:.0f} B/body at the measured shape"
         )
     verdict["reasons"].append(
