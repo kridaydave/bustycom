@@ -266,12 +266,14 @@ jobs:
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
-    # ubuntu-24.04 runner at ~$0.008/min. Measured on the head: ~2.4 s of crate
-    # work per crate, so top-100 projects to ~6 min and ~$0.05 per push and
-    # top-1k to ~50-60 min and ~$0.45 weekly: ~$2.80/month, all projections
-    # until the first CI wall replaces them. The 10k tier is not a hosted job.
-    # Exit 3 (budget out) means raise the budget or the runner, never widen the
-    # timeout silently.
+    # ubuntu-24.04 runner at ~$0.008/min. Measured at run 47321017882, head
+    # 8fc5078: 100 crates in 132.0 s of crate wall, 1.32 s per case, 25.9 s
+    # inside cargo check, 140 s of job, 3 billed minutes, ~$0.024 per push.
+    # The 1k tier at that rate projects to ~23 billed minutes and ~$0.18 weekly,
+    # ~$1.70/month over forty pushes plus four sweeps; the first-run dependency
+    # build for a 1k graph is outside that projection and unmeasured. The 10k
+    # tier is not a hosted job. Exit 3 (budget out) means raise the budget or the
+    # runner, never widen the timeout silently.
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4

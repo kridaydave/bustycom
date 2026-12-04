@@ -53,14 +53,23 @@ silent change of unit.
 
 ## Cost
 
-One case per crate, sequential, one shared target dir. On a 2-core GitHub
-runner (~$0.008/billed minute) the top-100 tier projects to roughly 6 minutes
-and ~$0.05 per run, from a measured 2.5 s of crate work per crate plus the
-first-run dependency build. The 1k tier projects to about an hour and ~$0.45;
-the 10k tier is not a hosted-runner job. The report states the projection it
-used and labels it as one, and the wall budget is the plan's per-tier number in
-`coverage/plan.json`, not a literal in the workflow: a budget narrower than the
-tier's own projection exits 3 truncated every week and reads as a green step.
+One case per crate, sequential, one shared target dir, at a **measured 1.32 s of
+crate wall per case**: the top-100 tier compiled 100 crates in 132.0 s of crate
+wall, 25.9 s of it inside `cargo check` by cargo's own `--timings` clocks, in a
+140 s job (run 47321017882, `coverage.json`, head `8fc5078`). A 2-core
+ubuntu-24.04 runner bills that at 3 minutes, **~$0.024 per push**.
+
+The 1k tier is a projection at the same per-case rate: 1000 x 1.32 s = 22 min of
+crate wall, ~23 billed minutes, ~$0.18 weekly. It excludes the first-run
+dependency build for a 1k graph, which this run did not measure. The 10k tier at
+that rate is 220 min of crate wall and is not a hosted-runner job. Forty pushes a
+month plus four 1k sweeps is ~$1.70/month, all of it projection.
+
+The cost block in `coverage.json` carries its own `basis` line so a reader sees
+which clocks were summed and that job setup is outside them; the wall budget is
+the plan's per-tier number in `coverage/plan.json`, not a literal in the
+workflow, because a budget narrower than the tier's own projection exits 3
+truncated every week and reads as a green step.
 
 ## What it cannot see
 
