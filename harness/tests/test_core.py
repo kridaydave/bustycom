@@ -4,6 +4,7 @@ Nothing here needs rustc, cargo, or a profiling tool: a missing tool is itself a
 case the harness must report, so the tests use /bin/true and small stubs.
 """
 
+import importlib.util
 import json
 import os
 import shutil
@@ -1196,6 +1197,58 @@ class CodegenPeakTest(unittest.TestCase):
         self.assertEqual(got["peak_pass"], "codegen_crate")
         self.assertEqual(got["peak_rss_mb"], 191.0)
         self.assertEqual(got["total_row_mb"], 240.0)
+
+
+class RealSourceSchemaTest(unittest.TestCase):
+    """The driver reads one key set out of every `flat_ingest` report.
+
+    A key that leaves the list is a row that can leave a table without a word,
+    so the set is pinned here as well as exercised by the drop-a-key case.
+    """
+
+    KEYS = {
+        "lines", "bodies", "bodies_per_mloc",
+        "body_arena_bytes", "body_bytes_per_line", "body_arena_bytes_per_body",
+        "hir_arena_bytes", "hir_bytes_per_line", "hir_bytes_per_node",
+        "hir_arena_bytes_scaled", "hir_bytes_per_line_scaled", "hir_bytes_per_node_scaled",
+        "hir_nodes_without_paths",
+        "type_arena_bytes", "type_bytes_per_line",
+        "preds_bytes", "preds_bytes_per_line",
+        "def_index_bytes", "def_index_bytes_per_line",
+        "files_bytes", "files_bytes_per_line",
+        "strings_bytes", "strings_bytes_per_line",
+        "reserved_bytes", "reserved_bytes_per_line",
+        "stmts_per_body", "locals_per_body", "scopes_per_body",
+        "raw_fn_keywords", "raw_lets", "fn_keywords_attributed",
+        "unattributed_fns", "unattributed_lets",
+        "fn_keywords_reconcile", "let_keywords_reconcile",
+    }
+
+    def setUp(self):
+        path = os.path.join(ROOT, "scripts", "real_source.py")
+        spec = importlib.util.spec_from_file_location("real_source", path)
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.point = {key: 0 for key in self.KEYS}
+        self.point["store"] = {"types": 1}
+
+    def test_the_required_keys_are_exactly_the_pinned_set(self):
+        self.assertEqual(set(self.mod.REQUIRED_POINT_KEYS), self.KEYS)
+        self.assertEqual(tuple(self.mod.REQUIRED_STORE_KEYS), ("types",))
+        self.assertEqual(self.mod.validate_point(self.point, "mid"), "")
+
+    def test_a_point_missing_any_key_is_named_and_refused(self):
+        for key in sorted(self.KEYS):
+            point = dict(self.point)
+            del point[key]
+            why = self.mod.validate_point(point, "mid")
+            self.assertIn(f"`{key}`", why, f"dropping {key} went unremarked: {why!r}")
+        point = dict(self.point)
+        del point["store"]
+        self.assertIn("`store`", self.mod.validate_point(point, "mid"))
+        point = dict(self.point)
+        point["store"] = {}
+        self.assertIn("`types`", self.mod.validate_point(point, "mid"))
 
 
 if __name__ == "__main__":

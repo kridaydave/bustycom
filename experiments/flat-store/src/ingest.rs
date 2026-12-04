@@ -145,26 +145,29 @@ impl Report {
     /// HIR nodes when a path folds into the expression that holds it, which is
     /// what rustc's HIR does and this prototype does not: every path root here
     /// is its own arena row, so the pushed figure is an upper bound.
-    pub fn hir_nodes_folded(&self) -> u64 {
+    pub fn hir_nodes_without_paths(&self) -> u64 {
         self.counts.nodes().saturating_sub(self.counts.paths)
     }
 
     /// The HIR arena with one row per path removed, scaled from the same
     /// entries, so the rows that remain cost what they cost.
-    pub fn hir_bytes_folded(&self) -> usize {
+    pub fn hir_bytes_scaled(&self) -> usize {
         let nodes = self.counts.nodes();
         if nodes == 0 {
             return 0;
         }
-        (self.hir_bytes as u64 * self.hir_nodes_folded() / nodes) as usize
+        (self.hir_bytes as u64 * self.hir_nodes_without_paths() / nodes) as usize
     }
 
-    pub fn hir_bytes_per_line_folded(&self) -> f64 {
-        ratio(self.hir_bytes_folded() as u64, self.lines)
+    pub fn hir_bytes_per_line_scaled(&self) -> f64 {
+        ratio(self.hir_bytes_scaled() as u64, self.lines)
     }
 
-    pub fn hir_bytes_per_node_folded(&self) -> f64 {
-        ratio(self.hir_bytes_folded() as u64, self.hir_nodes_folded())
+    pub fn hir_bytes_per_node_scaled(&self) -> f64 {
+        ratio(
+            self.hir_bytes_scaled() as u64,
+            self.hir_nodes_without_paths(),
+        )
     }
 
     /// The fraction of tokens this layer could not see, because they sit inside
@@ -375,21 +378,25 @@ impl Report {
             self.body_arena_bytes_per_body(),
         );
         field_f64(&mut out, "hir_bytes_per_node", self.hir_bytes_per_node());
-        field_num(&mut out, "hir_nodes_folded", self.hir_nodes_folded());
         field_num(
             &mut out,
-            "hir_arena_bytes_folded",
-            self.hir_bytes_folded() as u64,
+            "hir_nodes_without_paths",
+            self.hir_nodes_without_paths(),
+        );
+        field_num(
+            &mut out,
+            "hir_arena_bytes_scaled",
+            self.hir_bytes_scaled() as u64,
         );
         field_f64(
             &mut out,
-            "hir_bytes_per_line_folded",
-            self.hir_bytes_per_line_folded(),
+            "hir_bytes_per_line_scaled",
+            self.hir_bytes_per_line_scaled(),
         );
         field_f64(
             &mut out,
-            "hir_bytes_per_node_folded",
-            self.hir_bytes_per_node_folded(),
+            "hir_bytes_per_node_scaled",
+            self.hir_bytes_per_node_scaled(),
         );
         field_num(&mut out, "macro_tokens", self.counts.macro_tokens);
         field_num(&mut out, "attr_tokens", self.counts.attr_tokens);
@@ -944,7 +951,16 @@ pub fn attribute(text: &str) -> Attribution {
                     }
                 }
                 if matches!(bytes.get(open), Some(b'(' | b'[' | b'{')) {
-                    index = balanced_end(bytes, open);
+                    let end = balanced_end(bytes, open);
+                    // A skipped group's code keywords are the counter's hidden
+                    // rows, but its comments and literals are trivia the lexer
+                    // never tokenizes, so they are attributed here or nowhere.
+                    let inner = trivia_in(bytes, open, end);
+                    out.comment_fns += inner.comment_fns;
+                    out.comment_lets += inner.comment_lets;
+                    out.literal_fns += inner.literal_fns;
+                    out.literal_lets += inner.literal_lets;
+                    index = end;
                     continue;
                 }
             }
@@ -973,6 +989,52 @@ pub fn attribute(text: &str) -> Attribution {
             }
             if bytes.get(open) == Some(&b'[') {
                 index = balanced_end(bytes, open);
+                continue;
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+/// The comment and literal keywords inside `bytes[lo..hi]`, and nothing else.
+///
+/// A skipped macro or attribute group is balanced whole, so its code keywords
+/// belong to the counter's hidden rows; the trivia inside it belongs to no row,
+/// which is why the scanner has to walk back through the group for it.
+fn trivia_in(bytes: &[u8], lo: usize, hi: usize) -> Attribution {
+    let mut out = Attribution::default();
+    let mut index = lo;
+    while index < hi.min(bytes.len()) {
+        if bytes[index..].starts_with(b"//") {
+            let end = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(hi, |offset| (index + offset).min(hi));
+            out.comment_fns += words_in(bytes, index, end, b"fn");
+            out.comment_lets += words_in(bytes, index, end, b"let");
+            index = end;
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            let start = index;
+            index = balanced_comment_end(bytes, index).min(hi);
+            out.comment_fns += words_in(bytes, start, index, b"fn");
+            out.comment_lets += words_in(bytes, start, index, b"let");
+            continue;
+        }
+        if let Some(quote) = string_open(bytes, index) {
+            let start = index;
+            index = string_end(bytes, quote).min(hi);
+            out.literal_fns += words_in(bytes, start, index, b"fn");
+            out.literal_lets += words_in(bytes, start, index, b"let");
+            continue;
+        }
+        if bytes[index] == b'\'' {
+            if let Some(end) = char_literal_end(bytes, index) {
+                out.literal_fns += words_in(bytes, index, end, b"fn");
+                out.literal_lets += words_in(bytes, index, end, b"let");
+                index = end.min(hi);
                 continue;
             }
         }

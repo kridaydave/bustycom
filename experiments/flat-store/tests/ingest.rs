@@ -131,29 +131,57 @@ fn the_report_is_one_json_object_and_says_what_it_cannot_see() {
         !json.contains("NaN") && !json.contains(":inf") && !json.contains("-inf"),
         "a report never carries a non-finite number"
     );
+    // Every key `scripts/real_source.py` reads: REQUIRED_POINT_KEYS there is
+    // this list, and the driver's schema test drops each one in turn to prove
+    // the check fails rather than the table losing a row.
     for key in [
         "\"lines\":",
         "\"items\":",
         "\"bodies\":",
         "\"body_arena_bytes\":",
+        "\"body_bytes_per_line\":",
+        "\"body_arena_bytes_per_body\":",
         "\"hir_arena_bytes\":",
+        "\"hir_bytes_per_line\":",
+        "\"hir_bytes_per_node\":",
+        "\"hir_arena_bytes_scaled\":",
+        "\"hir_bytes_per_line_scaled\":",
+        "\"hir_bytes_per_node_scaled\":",
+        "\"hir_nodes_without_paths\":",
         "\"type_arena_bytes\":",
+        "\"type_bytes_per_line\":",
         "\"preds_bytes\":",
+        "\"preds_bytes_per_line\":",
         "\"def_index_bytes\":",
+        "\"def_index_bytes_per_line\":",
         "\"files_bytes\":",
+        "\"files_bytes_per_line\":",
         "\"strings_bytes\":",
+        "\"strings_bytes_per_line\":",
         "\"reserved_bytes\":",
-        "\"comment_fns\":",
-        "\"comment_lets\":",
-        "\"fn_ptrs\":",
+        "\"reserved_bytes_per_line\":",
+        "\"stmts_per_body\":",
+        "\"locals_per_body\":",
+        "\"scopes_per_body\":",
+        "\"raw_fn_keywords\":",
+        "\"raw_lets\":",
         "\"fn_keywords_attributed\":",
+        "\"unattributed_fns\":",
+        "\"unattributed_lets\":",
+        "\"fn_keywords_reconcile\":",
+        "\"let_keywords_reconcile\":",
         "\"bodies_per_mloc\":",
         "\"unseen_token_share\":",
         "\"unseen\":[",
         "\"peak_rss_kb\":",
+        "\"store\":{",
     ] {
         assert!(json.contains(key), "the report has no {key}");
     }
+    assert!(
+        json.contains("\"types\":") && json.contains("\"store\":"),
+        "the driver divides the type row by the store's `types`"
+    );
     assert!(json.contains("macro bodies and macro invocations"));
     // No tabs or newlines can escape a JSON string unescaped.
     assert!(!json
@@ -233,7 +261,7 @@ fn the_arena_rows_partition_the_reservation() {
         "every reserved byte sits in exactly one row, or the total is missing one"
     );
     assert!(
-        report.hir_bytes_folded() <= report.hir_bytes,
+        report.hir_bytes_scaled() <= report.hir_bytes,
         "folding a path into its expression never adds bytes"
     );
     assert!(
@@ -264,8 +292,8 @@ fn every_raw_fn_and_let_keyword_is_attributed() {
         report.raw_lets,
         report.let_keywords_attributed()
     );
-    assert_eq!(report.fn_keywords_attributed(), report.raw_fn_keywords);
-    assert_eq!(report.let_keywords_attributed(), report.raw_lets);
+    // The two assertions above are the reconcile: repeating them as equality
+    // against the raw count is the same check twice, so they are not repeated.
 }
 
 #[test]
@@ -313,6 +341,31 @@ fn a_keyword_sits_in_exactly_one_attribution_bucket() {
     assert_eq!(report.literal_lets, 1);
     assert!(report.fn_keywords_reconcile());
     assert!(report.let_keywords_reconcile());
+}
+
+#[test]
+fn trivia_inside_a_skipped_macro_group_is_attributed() {
+    // The group's code keywords are hidden; the comment and the string inside
+    // it belong to the comment and literal rows, or to no row at all.
+    let src = "macro_rules! m { () => { // fn in a comment\n let x = \"fn let\"; } }\nfn f() {}\n";
+    let root = tree("macro-trivia", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.counts.hidden_lets, 1, "the macro's `let` is hidden");
+    assert_eq!(report.comment_fns, 1);
+    assert_eq!(report.literal_fns, 1);
+    assert_eq!(report.literal_lets, 1);
+    assert!(
+        report.fn_keywords_reconcile(),
+        "raw {}, attributed {}",
+        report.raw_fn_keywords,
+        report.fn_keywords_attributed()
+    );
+    assert!(
+        report.let_keywords_reconcile(),
+        "raw {}, attributed {}",
+        report.raw_lets,
+        report.let_keywords_attributed()
+    );
 }
 
 #[test]

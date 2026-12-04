@@ -352,6 +352,9 @@ struct Counter<'a, 's> {
     pending_cond: bool,
     pending_block: bool,
     pending_macro: bool,
+    /// A `let` has opened a pattern inside `if`/`while`: a brace here is the
+    /// pattern's group (`TypePath { .. }`), not the condition's block.
+    cond_let: bool,
 }
 
 impl<'a, 's> Counter<'a, 's> {
@@ -380,6 +383,7 @@ impl<'a, 's> Counter<'a, 's> {
             pending_cond: false,
             pending_block: false,
             pending_macro: false,
+            cond_let: false,
         }
     }
 
@@ -899,9 +903,15 @@ impl<'a, 's> Counter<'a, 's> {
         } else if self.pending_fn {
             self.pending_fn = false;
             (FrameKind::Fn, false)
+        } else if self.pending_cond && self.cond_let && (self.last_ident || self.path_seg) {
+            // `if let Type::Path(TypePath { .. }) = target {`: the pattern's
+            // brace groups the pattern; the condition's block is the brace after
+            // the `=`, which clears `cond_let`.
+            (FrameKind::Literal, false)
         } else if self.pending_cond || self.pending_block {
             self.pending_cond = false;
             self.pending_block = false;
+            self.cond_let = false;
             (FrameKind::Block, self.expect_operand)
         } else if self.last_ident || self.path_seg || (self.last_angle && !self.expect_operand) {
             (FrameKind::Literal, false)
@@ -1045,6 +1055,11 @@ impl<'a, 's> Counter<'a, 's> {
 
         match text {
             "let" => {
+                if self.pending_cond {
+                    // `if let`/`while let`: the pattern that follows can carry a
+                    // brace group, which is not the condition's block.
+                    self.cond_let = true;
+                }
                 if self.counts_statements() {
                     self.counts.locals += 1;
                     self.counts.pats += 1;
@@ -1064,6 +1079,7 @@ impl<'a, 's> Counter<'a, 's> {
                     self.expr(token);
                 }
                 self.pending_cond = true;
+                self.cond_let = false;
                 self.expect_operand = true;
                 self.last_ident = false;
                 self.last_angle = false;
@@ -1071,6 +1087,7 @@ impl<'a, 's> Counter<'a, 's> {
             }
             "else" => {
                 self.pending_cond = true;
+                self.cond_let = false;
                 self.expect_operand = true;
                 self.last_ident = false;
                 self.last_angle = false;
@@ -1209,6 +1226,7 @@ impl<'a, 's> Counter<'a, 's> {
                 self.last_angle = false;
             }
             "=" => {
+                self.cond_let = false;
                 self.expect_operand = true;
                 self.type_ctx = false;
                 self.path_seg = false;

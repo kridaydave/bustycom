@@ -17,6 +17,13 @@ because nothing is built. Anything that needs 100k+ real lines runs in CI.
 One JSON object on stdout, also written to `<out>/real-source.json`, plus a
 Markdown summary at `<out>/summary.md`. Exit 0 when every requested point was
 measured, 2 on a measurement error, 3 when the wall budget ran out.
+
+The budget is two results, never one boolean: `ok_real` is the real-crate fit at
+1M lines and `ok_tier` is the tier ladder's denser shape, where the same rows are
+over. The required `memory` job enforces `ok_real` with `--gate real`; the
+`memory-tier` job enforces `ok_tier` with `--gate tier` on the artifact the
+`memory` job uploaded, through `--regrade`, so the tier verdict is the same
+arithmetic read a second time and not a second measurement.
 """
 
 import argparse
@@ -53,11 +60,21 @@ INSTANTIATION_MULTIPLIER = (1.0, 25.2)
 # trait/outlives predicates and their interner, the def/sig/impl index and its
 # interners, and the fixed decoded-metadata term. The verdict is the sum of all
 # six, so no row can be left out of the arithmetic.
+# The HIR row's two shapes: `scaled` folds a path root into its expression, which
+# is what rustc's HIR does and this prototype does not, and `unscaled` keeps every
+# path as its own row. Only the scaled shape multiplies the arena; neither is a
+# measured byte count for HIR, and every table says so on the row.
+SHAPES = ("scaled", "unscaled")
+
 BUDGET_ROWS = {
-    "folded": ("files_bytes", "body_arena_bytes", "hir_arena_bytes_folded",
+    # `scaled` is the HIR arena with one row per path removed, capacity x
+    # (nodes - paths) / nodes: a model, never a measured byte count.
+    "scaled": ("files_bytes", "body_arena_bytes", "hir_arena_bytes_scaled",
                "type_arena_bytes", "preds_bytes", "def_index_bytes", "strings_bytes"),
-    "upper": ("files_bytes", "body_arena_bytes", "hir_arena_bytes", "type_arena_bytes",
-              "preds_bytes", "def_index_bytes", "strings_bytes"),
+    # `unscaled` keeps every path as its own row, which is what this prototype
+    # measures and therefore an upper bound on what rustc would hold.
+    "unscaled": ("files_bytes", "body_arena_bytes", "hir_arena_bytes", "type_arena_bytes",
+                 "preds_bytes", "def_index_bytes", "strings_bytes"),
 }
 
 
@@ -66,6 +83,44 @@ BUDGET_ROWS = {
 # the items of that crate and not of a neighbour the cache happens to hold.
 REGISTRY_NAMES = ("anyhow", "serde", "serde_json", "regex-syntax", "regex-automata", "syn")
 BENCH_LOCK = os.path.join(ROOT, "bench", "app", "Cargo.lock")
+
+
+# Every key the driver reads out of one `flat_ingest` report. A report that stops
+# emitting one fails here, named, instead of surfacing as a KeyError inside the
+# arithmetic or, worse, as a row that quietly leaves a table.
+REQUIRED_POINT_KEYS = (
+    "lines", "bodies", "bodies_per_mloc",
+    "body_arena_bytes", "body_bytes_per_line", "body_arena_bytes_per_body",
+    "hir_arena_bytes", "hir_bytes_per_line", "hir_bytes_per_node",
+    "hir_arena_bytes_scaled", "hir_bytes_per_line_scaled", "hir_bytes_per_node_scaled",
+    "hir_nodes_without_paths",
+    "type_arena_bytes", "type_bytes_per_line",
+    "preds_bytes", "preds_bytes_per_line",
+    "def_index_bytes", "def_index_bytes_per_line",
+    "files_bytes", "files_bytes_per_line",
+    "strings_bytes", "strings_bytes_per_line",
+    "reserved_bytes", "reserved_bytes_per_line",
+    "stmts_per_body", "locals_per_body", "scopes_per_body",
+    "raw_fn_keywords", "raw_lets", "fn_keywords_attributed",
+    "unattributed_fns", "unattributed_lets",
+    "fn_keywords_reconcile", "let_keywords_reconcile",
+)
+# The store row the driver divides by, from the point's nested `store` object.
+REQUIRED_STORE_KEYS = ("types",)
+
+
+def validate_point(data, label):
+    """Why this point cannot be read by the driver, or "" when it can."""
+    for key in REQUIRED_POINT_KEYS:
+        if key not in data:
+            return f"{label}: the ingest report has no `{key}`"
+    store = data.get("store")
+    if not isinstance(store, dict):
+        return f"{label}: the ingest report has no `store` object"
+    for key in REQUIRED_STORE_KEYS:
+        if key not in store:
+            return f"{label}: the ingest report's `store` has no `{key}`"
+    return ""
 
 
 def build(timeout):
@@ -187,6 +242,15 @@ def points_for(args, log):
     return points
 
 
+def value(point, key):
+    """`key` out of one point, dotted keys descending into its objects."""
+    head, _, tail = key.partition(".")
+    found = point.get(head) if isinstance(point, dict) else None
+    if tail:
+        return value(found or {}, tail)
+    return found
+
+
 def slope(points, key):
     """Least-squares bytes per line over every point that has the key.
 
@@ -194,8 +258,8 @@ def slope(points, key):
     nothing in a point (no predicates in a crate, say) belongs in the fit as the
     zero it is. Only a point that does not carry the key at all is left out.
     """
-    pairs = [(p["lines"], p[key]) for p in points
-             if p.get("lines") and p.get(key) is not None]
+    pairs = [(p["lines"], value(p, key)) for p in points
+             if p.get("lines") and value(p, key) is not None]
     if len(pairs) < 2:
         return None
     n = float(len(pairs))
@@ -329,8 +393,27 @@ def rmeta_measure(args, measured, log):
     }
 
 
+# The per-unit rows: key, label, and whether the value is a pooled least-squares
+# fit (which multiplies to its own B/line row) or a median over the points (which
+# does not, and is never quoted as if it did).
+PER_UNIT_ROWS = (
+    ("bodies_per_mloc_pooled", "bodies per MLOC", "pooled fit"),
+    ("bodies_per_mloc", "bodies per MLOC", "median"),
+    ("body_arena_bytes_per_body_pooled", "body B/body", "pooled fit"),
+    ("body_arena_bytes_per_body", "body B/body", "median"),
+    ("hir_bytes_per_node", "HIR B/node, path per row", "median"),
+    ("hir_bytes_per_node_scaled",
+     "HIR B/node, scaled (capacity x (nodes - paths) / nodes)", "median"),
+    ("stmts_per_body", "statements per body", "median"),
+    ("locals_per_body", "locals per body", "median"),
+    ("scopes_per_body", "scopes per body", "median"),
+    ("types_per_mloc", "types per MLOC", "median"),
+    ("type_arena_bytes_per_type", "type row B/type", "median"),
+)
+
+
 def summary_markdown(payload):
-    """The artifact: every row, both bases, and a verdict that names its basis."""
+    """The artifact: every row, both gates, and a verdict that names its basis."""
     lines = ["### real-source arenas", ""]
     if payload.get("error"):
         lines.append(f"**error** {payload['error']}")
@@ -339,14 +422,14 @@ def summary_markdown(payload):
     lines.append(f"bodies per MLOC: {'-' if body is None else format(body, '.0f')}")
     lines.append("")
     lines.append("| point | kind | lines | bodies | bodies/MLOC | body B/line | HIR B/line "
-                 "| HIR folded B/line | type B/line | preds B/line | defs B/line "
+                 "| HIR scaled B/line | type B/line | preds B/line | defs B/line "
                  "| strings B/line | reserved B/line | fn/raw + outside | rss KB |")
     lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for point in payload["points"]:
         lines.append(
             "| {label} | {kind} | {lines:,} | {bodies:,} | {bodies_per_mloc:.0f} | "
             "{body_bytes_per_line:.2f} | {hir_bytes_per_line:.2f} | "
-            "{hir_bytes_per_line_folded:.2f} | "
+            "{hir_bytes_per_line_scaled:.2f} | "
             "{type_bytes_per_line:.2f} | {preds_bytes_per_line:.2f} | "
             "{def_index_bytes_per_line:.2f} | {strings_bytes_per_line:.2f} | "
             "{reserved_bytes_per_line:.1f} | "
@@ -355,7 +438,7 @@ def summary_markdown(payload):
                 bodies=point["bodies"], bodies_per_mloc=point["bodies_per_mloc"],
                 body_bytes_per_line=point["body_bytes_per_line"],
                 hir_bytes_per_line=point["hir_bytes_per_line"],
-                hir_bytes_per_line_folded=point.get("hir_bytes_per_line_folded", 0.0),
+                hir_bytes_per_line_scaled=point.get("hir_bytes_per_line_scaled", 0.0),
                 type_bytes_per_line=point["type_bytes_per_line"],
                 preds_bytes_per_line=point["preds_bytes_per_line"],
                 def_index_bytes_per_line=point["def_index_bytes_per_line"],
@@ -369,41 +452,49 @@ def summary_markdown(payload):
         )
     slopes = payload.get("slope") or {}
     lines += ["", "| slope | bytes per line |", "|---|---:|"]
-    for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_folded",
+    for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_scaled",
                 "type_arena_bytes", "preds_bytes", "def_index_bytes", "files_bytes",
                 "strings_bytes", "reserved_bytes"):
         value = slopes.get(key)
         lines.append(f"| {key} | {'-' if value is None else format(value, '.3f')} |")
-    per_unit = (payload.get("verdict") or {}).get("per_unit") or {}
+    verdict = payload.get("verdict") or {}
+    per_unit = verdict.get("per_unit") or {}
     if per_unit:
+        count = per_unit.get("points") or len(payload["points"])
+        lines += ["", "| ratio | basis | value |", "|---|---|---:|"]
+        for key, label, basis in PER_UNIT_ROWS:
+            value = per_unit.get(key)
+            digits = ",.0f" if key.endswith("mloc") else ".2f"
+            lines.append(f"| {label} | {basis} over {count} points | "
+                         f"{'-' if value is None else format(value, digits)} |")
         bodies_line = per_unit.get("bodies_per_mloc_pooled") or 0.0
         body_line = per_unit.get("body_arena_bytes_per_body_pooled") or 0.0
-        lines += ["", "| per unit | value |", "|---|---:|"]
-        lines.append(f"| bodies per MLOC (pooled fit) | {bodies_line:,.0f} |")
-        lines.append(f"| body B/body (pooled fit) | {body_line:.1f} |")
         if bodies_line and body_line:
             product = bodies_line * body_line / 1_000_000.0
-            lines.append(f"| bodies/MLOC x B/body / 1e6 | {product:.2f} B/line "
-                         f"(row says {(slopes.get('body_arena_bytes') or 0.0):.2f}) |")
-        for key in ("hir_bytes_per_node", "hir_bytes_per_node_folded", "stmts_per_body",
-                    "locals_per_body", "scopes_per_body", "type_arena_bytes_per_type"):
-            value = per_unit.get(key)
-            lines.append(f"| {key} | {'-' if value is None else format(value, '.2f')} |")
-    fits = (payload.get("verdict") or {}).get("fits") or {}
+            lines.append(f"| bodies/MLOC x B/body / 1e6 (both pooled) | identity | "
+                         f"{product:.2f} B/line, row says "
+                         f"{(slopes.get('body_arena_bytes') or 0.0):.2f} |")
+    fits = verdict.get("fits") or {}
+    lines += ["", "| gate | enforced by | result | verdict |", "|---|---|---|---|"]
+    for name, jobs in (("real", "the required `memory` job (`--gate real`)"),
+                       ("tier", "the `memory-tier` job (`--gate tier`)")):
+        result = verdict.get(f"ok_{name}")
+        lines.append(f"| {name} | {jobs} | "
+                     f"{'-' if result is None else ('ok' if result else 'over')} | "
+                     f"{verdict.get('labels', {}).get(name, 'no verdict')} |")
     lines += ["", "| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs budget |",
               "|---|---|---|---:|---:|---:|"]
     for name in ("real", "tier"):
-        for shape in ("folded", "upper"):
+        for shape in SHAPES:
             for entry in fits.get(name, {}).get(shape) or []:
-                delta = entry["total_mb"] - payload["verdict"]["budget_mb"]
+                delta = entry["total_mb"] - verdict["budget_mb"]
                 lines.append(
                     f"| {name} ({entry['points']} points) | {shape} | {entry['basis']} | "
                     f"{entry['metadata_index_mb']:.2f} | {entry['total_mb']:.2f} | "
                     f"{'over by' if delta >= 0 else 'under by'} {abs(delta):.2f} |"
                 )
-    verdict = payload.get("verdict") or {}
     lines += ["", f"**{verdict.get('label', 'no verdict')}**."]
-    for shape in ("folded", "upper"):
+    for shape in SHAPES:
         for entry in (fits.get("real") or {}).get(shape) or []:
             arith = " + ".join(
                 f"{entry['per_arena_mb'].get(key) or 0:.2f}" for key in BUDGET_ROWS[shape]
@@ -428,6 +519,479 @@ def summary_markdown(payload):
     return "\n".join(lines)
 
 
+def decide(measured, metadata, ceiling_mb):
+    """The slopes, the fits, the per-unit ratios and both gates' verdicts.
+
+    Every published number is re-derived here, from the points alone, so
+    `--regrade` reads an artifact and recomputes it through the same arithmetic
+    instead of a second measurement that would agree only by luck.
+    """
+    slopes = {
+        key: slope(measured, key)
+        for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_scaled",
+                    "type_arena_bytes", "preds_bytes", "def_index_bytes", "files_bytes",
+                    "strings_bytes", "reserved_bytes")
+    }
+
+    def fit(subset, key):
+        """Least squares over the subset; a single point is its own per-line rate."""
+        fitted = slope(subset, key)
+        if fitted is None and len(subset) == 1:
+            return subset[0][key] / subset[0]["lines"] if subset[0].get("lines") else None
+        return fitted
+
+    lines_at = 1_000_000
+    bases = metadata.get("bases") or {}
+    basis_names = [name for name in ("model", "measured") if name in bases]
+
+    def arena_rows(subset, hir_key):
+        """Per-arena bytes at 1M lines for one subset: the rows partition the store."""
+        rows = {}
+        for key in BUDGET_ROWS["scaled" if hir_key == "hir_arena_bytes_scaled" else "unscaled"]:
+            # A negative fit is noise around zero, not a negative byte count: a
+            # row that the subset barely exercises reads as 0, never as a credit.
+            rows[key] = max(fit(subset, key) or 0.0, 0.0) * lines_at
+        return rows
+
+    def project(subset, hir_key, basis_name, shape):
+        """One subset on one metadata basis and HIR shape: arena rows plus the term."""
+        rows = arena_rows(subset, hir_key)
+        meta = bases[basis_name]["index_bytes"][1]
+        total = sum(rows.values()) + meta
+        driver = max(rows, key=rows.get)
+        return {
+            "shape": shape,
+            "basis": basis_name,
+            "points": len(subset),
+            "per_arena_mb": {key: round(value / 1_000_000.0, 2) for key, value in rows.items()},
+            "metadata_index_mb": round(meta / 1_000_000.0, 2),
+            "total_mb": round(total / 1_000_000.0, 2),
+            "drives": driver,
+            "drives_share": round(rows[driver] / total, 4) if total else 0.0,
+        }
+
+    real = [p for p in measured if p["kind"] in ("bench", "registry")]
+    tier = [p for p in measured if p["kind"] == "tier"]
+    fits = {}
+    for name, subset in (("real", real), ("tier", tier)):
+        if not subset:
+            # No points, no fit: an empty subset is absent from the table rather
+            # than projected as a row of zeros that reads like a measurement.
+            continue
+        fits[name] = {
+            "scaled": [project(subset, "hir_arena_bytes_scaled", b, "scaled")
+                       for b in basis_names],
+            "unscaled": [project(subset, "hir_arena_bytes", b, "unscaled")
+                         for b in basis_names],
+        }
+    slope_bodies = slope(measured, "bodies")
+    bodies_per_mloc_pooled = slope_bodies * 1_000_000.0 if slope_bodies else None
+    body_bytes_per_body_pooled = None
+    if slope_bodies and slopes["body_arena_bytes"] is not None:
+        body_bytes_per_body_pooled = slopes["body_arena_bytes"] / slope_bodies
+    bodies_per_mloc = median([p["bodies_per_mloc"] for p in measured])
+
+    # The budget at 1M lines of real source is the verdict and the tier ladder is
+    # the scale check that says the cost is per line. `ok_real` is the first and
+    # `ok_tier` the second, on every HIR shape and every metadata basis, because
+    # the basis alone can flip the verdict at tier shape and a number that names
+    # no basis settles nothing.
+    verdict = {
+        "budget_mb": ceiling_mb,
+        "at_line": lines_at,
+        "unit": "MB is 10^6 bytes, the unit BUST-11's 63.2 MB libcore.rmeta is in",
+        "bases": basis_names,
+        "fits": fits,
+        "bodies_per_mloc": bodies_per_mloc,
+        "per_unit": {
+            # Pooled ratios, so the row multiplies to its own slope: bodies/MLOC
+            # x B/body / 1e6 is the body_arena_bytes B/line row, exactly. The
+            # medians beside them are over points and multiply to nothing.
+            "bodies_per_mloc_pooled": bodies_per_mloc_pooled,
+            "bodies_per_mloc": bodies_per_mloc,
+            "body_arena_bytes_per_body_pooled": body_bytes_per_body_pooled,
+            "body_arena_bytes_per_body": median(
+                [p["body_arena_bytes_per_body"] for p in measured]),
+            "hir_bytes_per_node": median([p["hir_bytes_per_node"] for p in measured]),
+            "hir_bytes_per_node_scaled": median(
+                [p["hir_bytes_per_node_scaled"] for p in measured]),
+            "stmts_per_body": median([p["stmts_per_body"] for p in measured]),
+            "locals_per_body": median([p["locals_per_body"] for p in measured]),
+            "scopes_per_body": median([p["scopes_per_body"] for p in measured]),
+            "types_per_mloc": median([
+                ratio_of(p["store"]["types"] * 1_000_000.0, p["lines"]) for p in measured
+            ]),
+            "type_arena_bytes_per_type": median([
+                p["type_arena_bytes"] / p["store"]["types"] for p in measured if p["store"]["types"]
+            ]),
+            "points": len(measured),
+        },
+        "reasons": [],
+    }
+    real_scaled = fits["real"]["scaled"] if "real" in fits else []
+    tier_scaled = fits["tier"]["scaled"] if "tier" in fits else []
+    tier_unscaled = fits["tier"]["unscaled"] if "tier" in fits else []
+    worst_tier = max(tier_unscaled, key=lambda entry: entry["total_mb"]) if tier_unscaled else None
+    if worst_tier and tier_scaled:
+        shape = "over" if worst_tier["total_mb"] >= ceiling_mb else "under"
+        verdict["reasons"].append(
+            f"the tier ladder at 1M lines is {tier_scaled[0]['total_mb']:.2f} MB scaled and "
+            f"{worst_tier['total_mb']:.2f} MB with a path per row on the "
+            f"{worst_tier['basis']} basis: {shape} the budget by "
+            f"{abs(worst_tier['total_mb'] - ceiling_mb):.2f}, so the real-source "
+            f"margin does not carry to the denser shape"
+        )
+    outside_fns = sum(p["unattributed_fns"] for p in measured)
+    outside_lets = sum(p["unattributed_lets"] for p in measured)
+    raw_fns = sum(p["raw_fn_keywords"] for p in measured)
+    raw_lets = sum(p["raw_lets"] for p in measured)
+    if outside_fns or outside_lets:
+        verdict["unattributed"] = {
+            "fns": outside_fns, "lets": outside_lets,
+            "share": [round(outside_fns / raw_fns, 5) if raw_fns else 0.0,
+                      round(outside_lets / raw_lets, 5) if raw_lets else 0.0],
+            "points": sorted(p["label"] for p in measured
+                             if p["unattributed_fns"] or p["unattributed_lets"]),
+            "note": ("keywords in code that is neither an item, a body statement, a "
+                     "macro, an attribute, a comment nor a literal: counted as a row, "
+                     "not absorbed into the share"),
+        }
+        verdict["reasons"].append(
+            f"keyword attribution leaves {outside_fns} `fn` and {outside_lets} `let` "
+            f"occurrences outside every region the counter models "
+            f"({outside_fns / raw_fns:.2%} and {outside_lets / raw_lets:.2%} of raw "
+            f"keywords, on {', '.join(x for x in verdict['unattributed']['points'])}): "
+            f"the construction is not yet identified, so the share rows are bounded "
+            f"above and the reconcile flags it rather than passing"
+        )
+    body_bytes = (verdict["per_unit"]["body_arena_bytes_per_body_pooled"])
+    if body_bytes:
+        verdict["reasons"].append(
+            f"body arenas reach the budget floor at "
+            f"{ceiling_mb * 1_000_000.0 / body_bytes:.0f} bodies at the "
+            f"pooled {body_bytes:.1f} B/body: a design has to beat that"
+        )
+    verdict["reasons"].append(
+        "structural counts from real source, not the HIR rustc would build: macro bodies, "
+        "cfg and type inference are invisible here"
+    )
+    if real_scaled:
+        gauge = verdict["fits"]["real"]["scaled"][0]
+        verdict.update({
+            "total_mb": gauge["total_mb"],
+            "basis": gauge["basis"],
+            "drives": gauge["drives"],
+            "drives_share": gauge["drives_share"],
+            "per_arena_mb": gauge["per_arena_mb"],
+            "metadata_index_mb": gauge["metadata_index_mb"],
+            "unscaled_mb": fits["real"]["unscaled"][0]["total_mb"],
+            "unscaled_per_arena_mb": fits["real"]["unscaled"][0]["per_arena_mb"],
+        })
+    verdict["claims"] = claims(measured, real, tier, verdict)
+    ok_real, ok_tier = gates(verdict)
+    verdict["ok_real"], verdict["ok_tier"] = ok_real, ok_tier
+    verdict["labels"] = {name: _label(verdict, name, lines_at)
+                         for name in ("real", "tier")}
+    return {"slope": slopes, "verdict": verdict, "bodies_per_mloc": bodies_per_mloc}
+
+
+def claims(measured, real, tier, verdict):
+    """Every per-unit figure the README publishes, from these points alone.
+
+    Each figure carries its estimator: a `median` or a `range` is over the
+    points of one subset, and a `pooled` value is a least-squares slope over
+    them, which is the only kind that multiplies to a B/line row.
+    """
+    def per(subset, key, scale=1.0):
+        values = [p[key] * scale for p in subset if p.get(key) is not None]
+        if not values:
+            return None
+        return {"range": [min(values), max(values)], "median": median(values),
+                "points": len(values)}
+
+    def pooled(subset, numerator, denominator, scale=1.0):
+        """A pooled ratio: the slope of the row over the slope of its unit count."""
+        top, bottom = slope(subset, numerator), slope(subset, denominator)
+        if not top or not bottom:
+            return None
+        return top / bottom * scale
+
+    def nodes_per_line(subset):
+        values = [p["counts"]["nodes"] / p["lines"] for p in subset if p.get("lines")]
+        return {"range": [min(values), max(values)], "median": median(values),
+                "points": len(values)} if values else None
+
+    def path_share(subset):
+        values = [p["counts"]["paths"] / p["counts"]["nodes"] for p in subset
+                  if (p["counts"].get("nodes"))]
+        return {"range": [min(values), max(values)], "median": median(values),
+                "points": len(values)} if values else None
+
+    def types_per_mloc(subset):
+        values = [p["store"]["types"] / p["lines"] * 1_000_000.0 for p in subset
+                  if p.get("lines")]
+        return {"range": [min(values), max(values)], "median": median(values),
+                "points": len(values)} if values else None
+
+    def bytes_per_type(subset):
+        values = [p["type_arena_bytes"] / p["store"]["types"] for p in subset
+                  if p["store"].get("types")]
+        return {"range": [min(values), max(values)], "median": median(values),
+                "points": len(values)} if values else None
+
+    out = {}
+    for name, subset in (("real", real), ("tier", tier)):
+        if not subset:
+            continue
+        out[name] = {
+            "points": len(subset),
+            "bodies_per_mloc": per(subset, "bodies_per_mloc"),
+            "bodies_per_mloc_pooled": pooled(subset, "bodies", "lines", 1_000_000.0),
+            "body_bytes_per_body": per(subset, "body_arena_bytes_per_body"),
+            "body_bytes_per_body_pooled": pooled(subset, "body_arena_bytes", "bodies"),
+            "stmts_per_body": per(subset, "stmts_per_body"),
+            "hir_bytes_per_node": per(subset, "hir_bytes_per_node"),
+            "hir_bytes_per_node_scaled": per(subset, "hir_bytes_per_node_scaled"),
+            "nodes_per_line": nodes_per_line(subset),
+            "path_share": path_share(subset),
+            "types_per_mloc": types_per_mloc(subset),
+            "types_per_mloc_pooled": pooled(subset, "store.types", "lines", 1_000_000.0),
+            "type_bytes_per_type": bytes_per_type(subset),
+            "type_bytes_per_type_pooled": pooled(subset, "type_arena_bytes", "store.types"),
+        }
+    return out
+
+
+# One row's label, for the sentence naming what drives the total.
+ROW_LABELS = {
+    "files_bytes": "the file table",
+    "body_arena_bytes": "the body arenas",
+    "hir_arena_bytes_scaled": "the scaled HIR arena",
+    "hir_arena_bytes": "the path-per-row HIR arena",
+    "type_arena_bytes": "the type row",
+    "preds_bytes": "the predicates",
+    "def_index_bytes": "the def index",
+    "strings_bytes": "the string buffer",
+}
+
+
+def _range(row, digits):
+    """A range over the points: the estimator that shows a shape was measured."""
+    if not row:
+        return "-"
+    low, high = row["range"]
+    sep = "," if digits == 0 else ""
+    return f"{low:{sep}.{digits}f}–{high:{sep}.{digits}f}"
+
+
+def _median(row, digits):
+    if not row:
+        return "-"
+    return f"{row['median']:,.{digits}f}"
+
+
+def _pooled(value, digits):
+    return "-" if not value else f"{value:,.{digits}f}"
+
+
+def claims_markdown(payload):
+    """The README's published U6 section, rendered from the artifact.
+
+    Every number in it is re-derived by `decide()`, so the README cannot say
+    one thing and the artifact another: `scripts/check_claims.py` renders this
+    again from `real-source.json` and fails on a single character of drift.
+    """
+    verdict = payload.get("verdict") or {}
+    if payload.get("error"):
+        return f"**error** {payload['error']}\n"
+    claims = verdict.get("claims") or {}
+    real, tier = claims.get("real") or {}, claims.get("tier") or {}
+    fits = verdict.get("fits") or {}
+    budget = verdict.get("budget_mb") or BUDGET_MB
+    metadata = payload.get("metadata") or {}
+    bases = metadata.get("bases") or {}
+    model, measured = bases.get("model"), bases.get("measured")
+    lines = [f"`MB` is 10^6 bytes, the unit BUST-11's {LIBCORE_RMETA_MB:.1f} MB `libcore.rmeta` is "
+             f"in. The metadata row has two bases, and every run prints both because the basis "
+             f"alone can flip the verdict at the tier shape: the model's "
+             f"{LAZY_INDEX_ROW_BYTES} B index row over a 1–3 KB on-disk item gives "
+             f"{model['index_mb'][0]:.2f}–{model['index_mb'][1]:.2f} MB, and the measured on-disk "
+             f"{metadata.get('bytes_per_item_on_disk') or 0:,.0f} B/item gives "
+             f"{measured['index_mb'][1]:.2f} MB, "
+             f"{measured['index_mb'][1] / LIBCORE_RMETA_MB:.1%} of libcore's "
+             f"{LIBCORE_RMETA_MB:.1f} MB." if model and measured else "`MB` is 10^6 bytes.",
+             "", "| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the "
+                 f"{budget:.0f} MB budget |", "|---|---|---|---:|---:|---:|"]
+    for name, label in (("real", "real crates"), ("tier", "tier ladder")):
+        for shape in SHAPES:
+            for entry in fits.get(name, {}).get(shape) or []:
+                delta = entry["total_mb"] - budget
+                lines.append(
+                    f"| {label} ({entry['points']} points) | {shape} | {entry['basis']} | "
+                    f"{entry['metadata_index_mb']:.2f} | {entry['total_mb']:.2f} | "
+                    f"{'over by' if delta >= 0 else 'under by'} {abs(delta):.2f} |"
+                )
+    lines += ["", "| gate | enforced by | result |", "|---|---|---|"]
+    for name, jobs in (("real", "the required `memory` job"),
+                       ("tier", "the `memory-tier` job, red while it is over")):
+        result = verdict.get(f"ok_{name}")
+        lines.append(f"| {name} | {jobs} | "
+                     f"{'-' if result is None else ('ok' if result else 'over')} |")
+    for name, label in (("real", "real-crate"), ("tier", "tier ladder's")):
+        entry = (fits.get(name, {}).get("scaled") or [{}])[0]
+        rows = entry.get("per_arena_mb") or {}
+        if not rows:
+            continue
+        arith = " + ".join(f"{rows.get(key) or 0:.2f}" for key in BUDGET_ROWS["scaled"])
+        total = sum(rows.get(key) or 0 for key in BUDGET_ROWS["scaled"])
+        if name == "real":
+            lines += ["", f"The {label} rows at 1M lines, scaled HIR: {arith} = {total:.2f}, + "
+                          f"{entry['metadata_index_mb']:.2f} metadata = "
+                          f"**{entry['total_mb']:.2f} MB**, and {ROW_LABELS.get(entry['drives'], entry['drives'])} "
+                          f"drives {entry['drives_share']:.0%} of it."]
+        else:
+            lines.append(f"The {label} same rows sum to {total:.2f} before metadata: {arith}.")
+    real_scaled, real_unscaled = fits.get("real", {}).get("scaled") or [], []
+    tier_scaled = fits.get("tier", {}).get("scaled") or []
+    tier_unscaled = fits.get("tier", {}).get("unscaled") or []
+    if real_scaled and tier_scaled:
+        under = min(real_scaled, key=lambda entry: budget - entry["total_mb"])
+        worst_real = max(real_scaled, key=lambda entry: entry["total_mb"])
+        worst_tier = max(tier_unscaled, key=lambda entry: entry["total_mb"]) if tier_unscaled \
+            else max(tier_scaled, key=lambda entry: entry["total_mb"])
+        lines += ["",
+                  "**The verdict is split and both halves are load-bearing.** On real source the "
+                  "six components land at "
+                  + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
+                                 for entry in real_scaled)
+                  + f", under by {budget - worst_real['total_mb']:.2f} on the worst of those "
+                  f"bases. On the tier ladder's denser shape the same rows reach "
+                  + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
+                                 for entry in tier_scaled)
+                  + f", and with a path row per node {worst_tier['total_mb']:.2f} MB on the "
+                  f"{worst_tier['basis']} basis, over by "
+                  f"{worst_tier['total_mb'] - budget:.2f}. So the budget is met at the "
+                  f"real-source density and missed at the tier density, and the tier shape is what "
+                  f"a 10x claim has to survive: the required `memory` job gates the real fit, and "
+                  f"`memory-tier` gates the tier fit and stays red until that shape is fixed."]
+    real_scaled_rows = (fits.get("real", {}).get("scaled") or [{}])[0].get("per_arena_mb") or {}
+    if real:
+        lines.append(
+            "")
+        lines.append(
+            f"- **Bodies**: {_range(real['body_bytes_per_body'], 1)} B/body on real crates "
+            f"(median {_median(real['body_bytes_per_body'], 1)} over {real['points']} points; "
+            f"pooled fit {_pooled(real['body_bytes_per_body_pooled'], 1)}) against "
+            f"{_range(tier.get('body_bytes_per_body'), 1)} on the tier ladder "
+            f"(median {_median(tier.get('body_bytes_per_body'), 1)}; pooled fit "
+            f"{_pooled(tier.get('body_bytes_per_body_pooled'), 1)}). The median body holds "
+            f"{_median(real['stmts_per_body'], 1)} statements on real crates and "
+            f"{_median(tier.get('stmts_per_body'), 1)} on the tier. Bodies per MLOC: "
+            f"{_range(real['bodies_per_mloc'], 0)} on real crates (median "
+            f"{_median(real['bodies_per_mloc'], 0)}; pooled fit "
+            f"{_pooled(real['bodies_per_mloc_pooled'], 0)}) against "
+            f"{_range(tier.get('bodies_per_mloc'), 0)} on tiers (median "
+            f"{_median(tier.get('bodies_per_mloc'), 0)}; pooled fit "
+            f"{_pooled(tier.get('bodies_per_mloc_pooled'), 0)}), where the budget model assumed "
+            f"200,000. A range and a median are over the points, one per crate; a pooled fit is a "
+            f"least-squares slope over them and is the only estimator that multiplies to a B/line "
+            f"row, so the two are quoted side by side and neither replaces the other."
+        )
+        lines.append(
+            f"- **HIR**: {_range(real['hir_bytes_per_node'], 1)} B/node with a path per row on "
+            f"real crates (median {_median(real['hir_bytes_per_node'], 1)}), against "
+            f"{_range(tier.get('hir_bytes_per_node'), 1)} on tiers (median "
+            f"{_median(tier.get('hir_bytes_per_node'), 1)}). Nodes per line: "
+            f"{_range(real['nodes_per_line'], 2)} on real crates (median "
+            f"{_median(real['nodes_per_line'], 2)}) against {_range(tier.get('nodes_per_line'), 2)} "
+            f"on the tier (median {_median(tier.get('nodes_per_line'), 2)}), and paths are "
+            f"{_range(tier.get('path_share'), 3)} of the tier's counted nodes against "
+            f"{_range(real['path_share'], 3)} on real crates. The scaled row is the unscaled "
+            f"capacity times (nodes - paths) / nodes and nothing else: a model, never a measured "
+            f"byte count. It changes how many nodes the row holds and not what a node costs, "
+            f"so the per-node figure above is the same on either shape and the whole movement is "
+            f"the path share."
+        )
+        lines.append(
+            f"- **Types**: {_range(real['types_per_mloc'], 0)} declared types per MLOC on real "
+            f"crates (median {_median(real['types_per_mloc'], 0)}; pooled fit "
+            f"{_pooled(real['types_per_mloc_pooled'], 0)}) at "
+            f"{_range(real['type_bytes_per_type'], 1)} B per declared type (median "
+            f"{_median(real['type_bytes_per_type'], 1)}; pooled fit "
+            f"{_pooled(real['type_bytes_per_type_pooled'], 1)}). The pooled pair multiplies to "
+            f"{real_scaled_rows.get('type_arena_bytes') or 0:.2f} MB at 1M lines, under the 96 MB "
+            f"the budget model assumed for its 3M monomorphised types, because the count is tens "
+            f"of thousands of declared types per MLOC and not millions of instantiations. The "
+            f"median pair is not that pair: the pooled fit weights by lines and the median is one "
+            f"crate one vote, so the longest crates, which sit near the bottom of the range, pull "
+            f"the fit below the median."
+        )
+    unattributed = verdict.get("unattributed")
+    points_n = real.get("points") or len(payload.get("points") or [])
+    if unattributed:
+        lines.append(
+            f"- **Attribution**: every raw `fn` and `let` keyword is claimed by exactly one region "
+            f"— an item, a body statement, a skipped macro or attribute, a comment, a string or "
+            f"char literal, or an `fn(..)` pointer type in code — and whatever no region claims is "
+            f"its own row rather than a smaller share. On this run {unattributed['fns']:,} `fn` and "
+            f"{unattributed['lets']:,} `let` keywords ({unattributed['share'][0]:.2%} and "
+            f"{unattributed['share'][1]:.2%} of raw) land outside every modelled region, on "
+            f"{', '.join(unattributed['points'])}: the construction is not yet identified, so the "
+            f"share rows are bounded above and the run says so."
+        )
+    else:
+        lines.append(
+            f"- **Attribution**: every raw `fn` and `let` keyword is claimed by exactly one region "
+            f"— an item, a body statement, a skipped macro or attribute, a comment, a string or "
+            f"char literal, or an `fn(..)` pointer type in code — and whatever no region claims is "
+            f"its own row rather than a smaller share. On this run the unclaimed rows read 0 on all "
+            f"{points_n} points, so the share rows are exact and not bounded, and the reconcile "
+            f"fails the run the moment a keyword lands outside every region."
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def ratio_of(part, whole):
+    """`part` per `whole`, or None when there is no denominator."""
+    return None if not whole else part / whole
+
+
+def gates(verdict):
+    """`ok_real` and `ok_tier` as two results, None when a base has no points.
+
+    A gate is under budget only when every one of its fits is: every HIR shape
+    crossed with every metadata basis. One basis passing is not the gate.
+    """
+    def under(name):
+        rows = verdict["fits"].get(name) or {}
+        entries = [entry for shape in SHAPES for entry in rows.get(shape) or []]
+        if not entries:
+            return None
+        return all(entry["total_mb"] < verdict["budget_mb"] for entry in entries)
+    return under("real"), under("tier")
+
+
+def _label(verdict, name, lines_at):
+    """One sentence for one gate: what fits, on which shape and basis."""
+    rows = verdict["fits"].get(name) or {}
+    entries = [entry for shape in SHAPES for entry in rows.get(shape) or []]
+    if not entries:
+        return f"no {name} points in this run, so the {name} gate has no verdict"
+    budget = verdict["budget_mb"]
+    worst = max(entries, key=lambda entry: entry["total_mb"])
+    if worst["total_mb"] >= budget:
+        return (f"OVER budget on the {name} fit at {lines_at:,} lines: {worst['total_mb']:.2f} MB "
+                f"on the {worst['shape']} HIR shape and the {worst['basis']} metadata basis, "
+                f"over by {worst['total_mb'] - budget:.2f} against {budget:.0f} MB")
+    return (f"UNDER budget on the {name} fit at {lines_at:,} lines on every HIR shape and "
+            f"metadata basis: "
+            + ", ".join(f"{entry['total_mb']:.2f} MB ({entry['shape']}, {entry['basis']})"
+                        for entry in entries)
+            + f" against {budget:.0f} MB, under by {budget - worst['total_mb']:.2f} on the "
+            f"{worst['shape']} shape and {worst['basis']} basis")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="real_source", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -446,6 +1010,16 @@ def main(argv=None):
     ap.add_argument("--ceiling-mb", type=float, default=BUDGET_MB)
     ap.add_argument("--text", action="store_true")
     ap.add_argument("--progress", action="store_true")
+    ap.add_argument("--gate", choices=("real", "tier"), default="real",
+                    help="which budget result this run's exit code reports: `real` is the "
+                         "real-crate fit the required memory job enforces, `tier` is the "
+                         "tier ladder's denser shape the memory-tier job enforces")
+    ap.add_argument("--claims", action="store_true",
+                    help="print the README's real-source section instead of the summary, "
+                         "rendered from this run's own points")
+    ap.add_argument("--regrade",
+                    help="re-derive every number from an artifact's own points instead of "
+                         "measuring: the same arithmetic, read a second time")
     args = ap.parse_args(argv)
 
     started = time.monotonic()
@@ -485,6 +1059,23 @@ def main(argv=None):
         "bodies_per_mloc": None,
     }
 
+    if args.regrade:
+        path = args.regrade if os.path.isabs(args.regrade) else os.path.join(ROOT, args.regrade)
+        try:
+            with open(path) as f:
+                artifact = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            bad(f"cannot read the artifact to regrade: {path}: {exc}")
+        measured = artifact.get("points") or []
+        metadata = artifact.get("metadata") or {}
+        if len(measured) < 2 or not (metadata.get("bases") or {}):
+            bad(f"{path} holds no points or no metadata bases to re-derive from")
+        decided = decide(measured, metadata, args.ceiling_mb)
+        payload.update(decided)
+        payload["metadata"] = metadata
+        payload["regraded"] = os.path.relpath(path, ROOT)
+        return gate_exit(payload, out, args)
+
     failure = build(args.point_timeout_s)
     if failure:
         payload["error"] = failure["error"]
@@ -509,6 +1100,10 @@ def main(argv=None):
         data, error = run_point(src, args.point_timeout_s)
         if error:
             failures.append(error)
+            continue
+        schema = validate_point(data, label)
+        if schema:
+            failures.append(schema)
             continue
         data.update({"kind": kind, "label": label, "dir": src})
         if lines is not None:
@@ -537,201 +1132,38 @@ def main(argv=None):
         util_write(payload, out, args)
         return 2
 
-    slopes = {
-        key: slope(measured, key)
-        for key in ("body_arena_bytes", "hir_arena_bytes", "hir_arena_bytes_folded",
-                    "type_arena_bytes", "preds_bytes", "def_index_bytes", "files_bytes",
-                    "strings_bytes", "reserved_bytes")
-    }
-    if len(measured) < 2 or slopes["body_arena_bytes"] is None:
+    if len(measured) < 2 or slope(measured, "body_arena_bytes") is None:
         payload["error"] = ("the slope needs at least two points with lines and bytes; "
                             f"measured {len(measured)}")
         util_write(payload, out, args)
         return 2
-    payload["slope"] = slopes
-    metadata = rmeta_measure(args, measured, log)
-
-    def fit(subset, key):
-        """Least squares over the subset; a single point is its own per-line rate."""
-        fitted = slope(subset, key)
-        if fitted is None and len(subset) == 1:
-            return subset[0][key] / subset[0]["lines"] if subset[0].get("lines") else None
-        return fitted
-
-    lines_at = 1_000_000
-    bases = metadata["bases"]
-    basis_names = [name for name in ("model", "measured") if name in bases]
-
-    def arena_rows(subset, hir_key):
-        """Per-arena bytes at 1M lines for one subset: the rows partition the store."""
-        rows = {}
-        for key in BUDGET_ROWS["folded" if hir_key == "hir_arena_bytes_folded" else "upper"]:
-            # A negative fit is noise around zero, not a negative byte count: a
-            # row that the subset barely exercises reads as 0, never as a credit.
-            rows[key] = max(fit(subset, key) or 0.0, 0.0) * lines_at
-        return rows
-
-    def project(subset, hir_key, basis_name):
-        """One subset on one metadata basis: the arena rows plus the fixed term."""
-        rows = arena_rows(subset, hir_key)
-        meta = bases[basis_name]["index_bytes"][1]
-        total = sum(rows.values()) + meta
-        driver = max(rows, key=rows.get)
-        return {
-            "basis": basis_name,
-            "points": len(subset),
-            "per_arena_mb": {key: round(value / 1_000_000.0, 2) for key, value in rows.items()},
-            "metadata_index_mb": round(meta / 1_000_000.0, 2),
-            "total_mb": round(total / 1_000_000.0, 2),
-            "drives": driver,
-            "drives_share": round(rows[driver] / total, 4) if total else 0.0,
-        }
-
-    real = [p for p in measured if p["kind"] in ("bench", "registry")]
-    tier = [p for p in measured if p["kind"] == "tier"]
-    if not real:
+    if not any(p["kind"] in ("bench", "registry") for p in measured):
         payload["error"] = ("the gate is a real-crate fit at 1M lines and no real crate was "
                             "measured; a tier-only run has no verdict to give")
         util_write(payload, out, args)
         return 2
-    fits = {}
-    for name, subset in (("real", real), ("tier", tier)):
-        if not subset:
-            # No points, no fit: an empty subset is absent from the table rather
-            # than projected as a row of zeros that reads like a measurement.
-            continue
-        fits[name] = {
-            "folded": [project(subset, "hir_arena_bytes_folded", b) for b in basis_names],
-            "upper": [project(subset, "hir_arena_bytes", b) for b in basis_names],
-        }
-    slope_bodies = slope(measured, "bodies")
-    bodies_per_mloc_pooled = slope_bodies * 1_000_000.0 if slope_bodies else None
-    body_bytes_per_body_pooled = None
-    if slope_bodies and slopes["body_arena_bytes"] is not None:
-        body_bytes_per_body_pooled = slopes["body_arena_bytes"] / slope_bodies
-    bodies_per_mloc = median([p["bodies_per_mloc"] for p in measured])
+    metadata = rmeta_measure(args, measured, log)
+    decided = decide(measured, metadata, args.ceiling_mb)
+    payload.update(decided)
+    payload["metadata"] = metadata
+    return gate_exit(payload, out, args)
 
-    # The gate is 1M lines of real source: the real-crate fit is the verdict and
-    # the tier ladder is the scale check that says the cost is per line. Both are
-    # quoted on every metadata basis, because the basis alone can flip the
-    # verdict at tier shape and a number that names no basis settles nothing.
-    gauge = {"real": fits["real"]["folded"][0]}
-    over = [entry for entry in fits["real"]["folded"] if entry["total_mb"] >= args.ceiling_mb]
-    verdict = {
-        "budget_mb": args.ceiling_mb,
-        "at_line": lines_at,
-        "unit": "MB is 10^6 bytes, the unit BUST-11's 63.2 MB libcore.rmeta is in",
-        "bases": basis_names,
-        "fits": fits,
-        "bodies_per_mloc": bodies_per_mloc,
-        "total_mb": gauge["real"]["total_mb"],
-        "upper_mb": fits["real"]["upper"][0]["total_mb"],
-        "basis": gauge["real"]["basis"],
-        "drives": gauge["real"]["drives"],
-        "drives_share": gauge["real"]["drives_share"],
-        "per_arena_mb": gauge["real"]["per_arena_mb"],
-        "upper_per_arena_mb": fits["real"]["upper"][0]["per_arena_mb"],
-        "metadata_index_mb": gauge["real"]["metadata_index_mb"],
-        "per_unit": {
-            # Pooled ratios, so the row multiplies to its own slope: bodies/MLOC
-            # x B/body / 1e6 is the body_arena_bytes B/line row, exactly.
-            "bodies_per_mloc_pooled": bodies_per_mloc_pooled,
-            "body_arena_bytes_per_body_pooled": body_bytes_per_body_pooled,
-            "body_arena_bytes_per_body": median(
-                [p["body_arena_bytes_per_body"] for p in measured]),
-            "hir_bytes_per_node": median([p["hir_bytes_per_node"] for p in measured]),
-            "hir_bytes_per_node_folded": median(
-                [p["hir_bytes_per_node_folded"] for p in measured]),
-            "stmts_per_body": median([p["stmts_per_body"] for p in measured]),
-            "locals_per_body": median([p["locals_per_body"] for p in measured]),
-            "scopes_per_body": median([p["scopes_per_body"] for p in measured]),
-            "type_arena_bytes_per_type": median([
-                p["type_arena_bytes"] / p["store"]["types"] for p in measured if p["store"]["types"]
-            ]),
-        },
-        "reasons": [],
-    }
-    real_folded = fits["real"]["folded"]
-    tier_folded = fits["tier"]["folded"] if "tier" in fits else []
-    tier_upper = fits["tier"]["upper"] if "tier" in fits else []
-    worst_tier = max(tier_upper, key=lambda entry: entry["total_mb"]) if tier_upper else None
-    tier_over = [entry for entry in tier_upper if entry["total_mb"] >= args.ceiling_mb]
-    if over:
-        verdict["label"] = (
-            f"OVER budget on real source at 1M lines: {over[0]['total_mb']:.2f} MB on the "
-            f"{over[0]['basis']} metadata basis, over by "
-            f"{over[0]['total_mb'] - args.ceiling_mb:.2f} against {args.ceiling_mb:.0f} MB"
-        )
-        for entry in over:
-            verdict["reasons"].append(
-                f"real-crate fit on the {entry['basis']} metadata basis is "
-                f"{entry['total_mb']:.2f} MB at 1M lines, over the budget"
-            )
-    else:
-        verdict["label"] = (
-            f"UNDER budget on real source at 1M lines on every metadata basis: "
-            + ", ".join(
-                f"{entry['total_mb']:.2f} MB ({entry['basis']})" for entry in real_folded
-            )
-            + f" against {args.ceiling_mb:.0f} MB, under by "
-            f"{args.ceiling_mb - real_folded[0]['total_mb']:.2f} on the "
-            f"{real_folded[0]['basis']} basis"
-        )
-        if worst_tier and tier_folded:
-            shape = "over" if worst_tier in tier_over else "under"
-            verdict["reasons"].append(
-                f"the tier ladder at 1M lines is {tier_folded[0]['total_mb']:.2f} MB folded and "
-                f"{worst_tier['total_mb']:.2f} MB with a path per row on the "
-                f"{worst_tier['basis']} basis: {shape} the budget by "
-                f"{abs(worst_tier['total_mb'] - args.ceiling_mb):.2f}, so the real-source "
-                f"margin does not carry to the denser shape"
-            )
-    outside_fns = sum(p["unattributed_fns"] for p in measured)
-    outside_lets = sum(p["unattributed_lets"] for p in measured)
-    raw_fns = sum(p["raw_fn_keywords"] for p in measured)
-    raw_lets = sum(p["raw_lets"] for p in measured)
-    if outside_fns or outside_lets:
-        verdict["unattributed"] = {
-            "fns": outside_fns, "lets": outside_lets,
-            "share": [round(outside_fns / raw_fns, 5) if raw_fns else 0.0,
-                      round(outside_lets / raw_lets, 5) if raw_lets else 0.0],
-            "points": sorted(p["label"] for p in measured
-                             if p["unattributed_fns"] or p["unattributed_lets"]),
-            "note": ("keywords in code that is neither an item, a body statement, a "
-                     "macro, an attribute, a comment nor a literal: counted as a row, "
-                     "not absorbed into the share"),
-        }
-        verdict["reasons"].append(
-            f"keyword attribution leaves {outside_fns} `fn` and {outside_lets} `let` "
-            f"occurrences outside every region the counter models "
-            f"({outside_fns / raw_fns:.2%} and {outside_lets / raw_lets:.2%} of raw "
-            f"keywords, on {', '.join(x for x in verdict['unattributed']['points'])}): "
-            f"the construction is not yet identified, so the share rows are lower "
-            f"bounds and the reconcile flags it rather than passing"
-        )
-    if body_bytes_per_body_pooled:
-        verdict["reasons"].append(
-            f"body arenas reach the budget floor at "
-            f"{args.ceiling_mb * 1_000_000.0 / body_bytes_per_body_pooled:.0f} bodies at the "
-            f"pooled {body_bytes_per_body_pooled:.1f} B/body: a design has to beat that"
-        )
-    verdict["reasons"].append(
-        "structural counts from real source, not the HIR rustc would build: macro bodies, "
-        "cfg and type inference are invisible here"
-    )
 
-    payload.update({
-        "ok": not over,
-        "points": measured,
-        "slope": slopes,
-        "metadata": metadata,
-        "verdict": verdict,
-        "bodies_per_mloc": bodies_per_mloc,
-        "budget_s": args.budget_s,
-        "wall_s": round(time.monotonic() - started, 1),
-    })
+def gate_exit(payload, out, args):
+    """The selected gate's exit code: 0 pass, 2 over budget or no points."""
+    verdict = payload["verdict"]
+    result = {"real": verdict["ok_real"], "tier": verdict["ok_tier"]}[args.gate]
+    verdict["gate"] = args.gate
+    verdict["label"] = verdict["labels"][args.gate]
+    payload["ok"] = bool(result)
+    if result is None:
+        payload["error"] = (f"the {args.gate} gate has no points in this run, so it has "
+                            f"nothing to gate: gate a run that measured them")
+        payload["ok"] = False
+        util_write(payload, out, args)
+        return 2
     util_write(payload, out, args)
-    return 2 if over else 0
+    return 0 if result else 2
 
 
 def util_write(payload, out, args):
@@ -740,7 +1172,9 @@ def util_write(payload, out, args):
         f.write("\n")
     with open(os.path.join(out, "summary.md"), "w") as f:
         f.write(summary_markdown(payload))
-    if args.text:
+    if getattr(args, "claims", False):
+        sys.stdout.write(claims_markdown(payload))
+    elif args.text:
         sys.stdout.write(summary_markdown(payload))
     else:
         json.dump(payload, sys.stdout, indent=2)

@@ -40,54 +40,54 @@ is added to the total:
 |---|---|
 | files | the file table |
 | body arenas | body headers, statements, locals and scopes |
-| HIR, path folded into its expression | one row per counted node, a path root folded into its expression |
-| HIR, path per row | the same nodes with every path root keeping its own row: an upper bound |
+| HIR, scaled | one row per counted node with a path root folded into its expression: capacity x (nodes - paths) / nodes, a model |
+| HIR, path per row | the same nodes with every path root keeping its own row: measured, and an upper bound |
 | types | the type arena, arg slices, arg elems and both their interners |
 | predicates | trait and outlives predicates and their interner |
 | def index | defs, signatures, impl headers and their interners |
 | strings | the UTF-8 buffer and its interner |
 
-`MB` is 10^6 bytes, the unit the budget and BUST-11's 63.2 MB `libcore.rmeta` are in. The metadata
-row has two bases, and the verdict is quoted on both because the basis alone can flip it: the model's
-48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item
-gives 3.36 MB, 5.3% of libcore's 63.2 MB. Both figures are printed side by side in every run.
+The budget is two results and each names its base. `ok_real` is the real-crate fit at 1M lines on
+every HIR shape and metadata basis, and the required `memory` job enforces it. `ok_tier` is the same
+rows on the tier ladder's denser shape, enforced by the separate `memory-tier` job on the artifact
+`memory` uploaded, and it is red while that shape is over. One boolean cannot carry both: the
+required job must not go red for a shape the real-source fit passes, and the tier overage must not
+hide inside a passing job.
+
+Every number below is rendered from the run's own artifact by `scripts/real_source.py --claims`, and
+`scripts/check_claims.py` re-derives all of it from `real-source.json` and fails the job on a
+character of drift, so no sentence here can outlive the bytes it came from.
+
+<!-- real-source:claims (rendered from real-source.json by scripts/real_source.py; re-derived and compared by scripts/check_claims.py) -->
+
+`MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item gives 3.36 MB, 5.3% of libcore's 63.2 MB.
 
 | fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the 150 MB budget |
 |---|---|---|---:|---:|---:|
-| real crates (8 points) | folded | model | 2.96 | 71.10 | under by 78.90 |
-| real crates (8 points) | folded | measured | 3.36 | 71.50 | under by 78.50 |
-| real crates (8 points) | path per row | model | 2.96 | 89.86 | under by 60.14 |
-| real crates (8 points) | path per row | measured | 3.36 | 90.25 | under by 59.75 |
-| tier ladder (3 points) | folded | model | 2.96 | 154.00 | **over by 4.00** |
-| tier ladder (3 points) | folded | measured | 3.36 | 154.39 | **over by 4.39** |
-| tier ladder (3 points) | path per row | model | 2.96 | 213.54 | **over by 63.54** |
-| tier ladder (3 points) | path per row | measured | 3.36 | 213.94 | **over by 63.94** |
+| real crates (8 points) | scaled | model | 2.96 | 71.10 | under by 78.90 |
+| real crates (8 points) | scaled | measured | 3.36 | 71.50 | under by 78.50 |
+| real crates (8 points) | unscaled | model | 2.96 | 89.86 | under by 60.14 |
+| real crates (8 points) | unscaled | measured | 3.36 | 90.25 | under by 59.75 |
+| tier ladder (3 points) | scaled | model | 2.96 | 154.00 | over by 4.00 |
+| tier ladder (3 points) | scaled | measured | 3.36 | 154.39 | over by 4.39 |
+| tier ladder (3 points) | unscaled | model | 2.96 | 213.54 | over by 63.54 |
+| tier ladder (3 points) | unscaled | measured | 3.36 | 213.94 | over by 63.94 |
 
-The real-crate rows at 1M lines, folded HIR: files 0.01 + bodies 5.51 + HIR 52.28 + types 2.99 +
-predicates 0.22 + def index 5.72 + strings 1.41 = 68.14, + 2.96 metadata = **71.10 MB**. The tier
-ladder's same rows sum to 151.03 before metadata: 0.14 + 11.81 + 113.53 + 3.42 + 0.00 + 16.72 + 5.41.
+| gate | enforced by | result |
+|---|---|---|
+| real | the required `memory` job | ok |
+| tier | the `memory-tier` job, red while it is over | over |
 
-**The verdict is split and both halves are load-bearing.** On real source the six components land at
-71.10 MB on the model basis and 71.50 MB on the measured one — under by 78.90 and 78.50. On the
-generated tier's denser shape the same rows reach 154.00 and 154.39 MB, **over by 4.00 and 4.39**,
-and with a path row per node 213.54 and 213.94. So the budget is met at the real-source density and
-missed at the tier density, and the tier shape is what a 10× claim has to survive.
+The real-crate rows at 1M lines, scaled HIR: 0.01 + 5.51 + 52.28 + 2.99 + 0.22 + 5.72 + 1.41 = 68.14, + 2.96 metadata = **71.10 MB**, and the scaled HIR arena drives 74% of it.
+The tier ladder's same rows sum to 151.03 before metadata: 0.14 + 11.81 + 113.53 + 3.42 + 0.00 + 16.72 + 5.41.
 
-- **Bodies**: 78.7–220.0 B/body on real crates (median 127.8, pooled fit 115.5) against 115.4–144.4
-  on tiers; the median body holds 2.8 statements on real crates and 2.0 on tiers. Bodies per MLOC:
-  15,913–84,848 on real crates (median 52,301, pooled fit 106,030) against 102,600–104,534 on tiers,
-  where the budget model assumed 200,000.
-- **HIR**: 22.8–36.2 B/node folded on real crates (median 32.1) against 21.1–33.7 on tiers; what
-  moves is 0.83–2.45 nodes per line on real crates (median 1.94) against 3.20–3.26 on the tier, and
-  the paths are 24–30% of those nodes at the tier shape.
-- **Types**: 87.2 B per declared type at the measured scale, under the 96 MB the budget model
-  assumed for its 3M monomorphised types, because the count is ~22k at 1M lines (BUST-11).
-- **Attribution**: every raw `fn` and `let` keyword is claimed by exactly one region — an item, a
-  body statement, a skipped macro or attribute, a comment, a string or char literal, or an
-  `fn(..)` pointer type in code — and whatever no region claims is its own row rather than a
-  smaller share. On this run 36 `fn` and 43 `let` keywords (0.5% and 0.7% of raw) land outside
-  every modelled region, on anyhow, serde, regex-syntax, regex-automata and syn; the construction is
-  not yet identified, so the keyword rows are lower bounds and the run says so instead of passing.
+**The verdict is split and both halves are load-bearing.** On real source the six components land at 71.10 MB on the model basis and 71.50 MB on the measured basis, under by 78.50 on the worst of those bases. On the tier ladder's denser shape the same rows reach 154.00 MB on the model basis and 154.39 MB on the measured basis, and with a path row per node 213.94 MB on the measured basis, over by 63.94. So the budget is met at the real-source density and missed at the tier density, and the tier shape is what a 10x claim has to survive: the required `memory` job gates the real fit, and `memory-tier` gates the tier fit and stays red until that shape is fixed.
+
+- **Bodies**: 78.7–220.0 B/body on real crates (median 127.8 over 8 points; pooled fit 169.0) against 115.4–144.4 on the tier ladder (median 127.8; pooled fit 113.0). The median body holds 2.4 statements on real crates and 2.0 on the tier. Bodies per MLOC: 15,913–84,848 on real crates (median 49,937; pooled fit 32,615) against 102,600–104,534 on tiers (median 104,380; pooled fit 104,573), where the budget model assumed 200,000. A range and a median are over the points, one per crate; a pooled fit is a least-squares slope over them and is the only estimator that multiplies to a B/line row, so the two are quoted side by side and neither replaces the other.
+- **HIR**: 22.8–36.2 B/node with a path per row on real crates (median 31.4), against 21.1–33.7 on tiers (median 26.9). Nodes per line: 1.27–3.43 on real crates (median 2.56) against 4.87–4.97 on the tier (median 4.96), and paths are 0.344–0.344 of the tier's counted nodes against 0.122–0.382 on real crates. The scaled row is the unscaled capacity times (nodes - paths) / nodes and nothing else: a model, never a measured byte count. It changes how many nodes the row holds and not what a node costs, so the per-node figure above is the same on either shape and the whole movement is the path share.
+- **Types**: 12,204–123,339 declared types per MLOC on real crates (median 72,108; pooled fit 33,171) at 76.5–92.9 B per declared type (median 89.2; pooled fit 90.1). The pooled pair multiplies to 2.99 MB at 1M lines, under the 96 MB the budget model assumed for its 3M monomorphised types, because the count is tens of thousands of declared types per MLOC and not millions of instantiations. The median pair is not that pair: the pooled fit weights by lines and the median is one crate one vote, so the longest crates, which sit near the bottom of the range, pull the fit below the median.
+- **Attribution**: every raw `fn` and `let` keyword is claimed by exactly one region — an item, a body statement, a skipped macro or attribute, a comment, a string or char literal, or an `fn(..)` pointer type in code — and whatever no region claims is its own row rather than a smaller share. On this run the unclaimed rows read 0 on all 8 points, so the share rows are exact and not bounded, and the reconcile fails the run the moment a keyword lands outside every region.
+<!-- /real-source:claims -->
 
 ## Layout
 
@@ -102,6 +102,8 @@ missed at the tier density, and the tier shape is what a 10× claim has to survi
 | `mir` | body headers and flat statement, local and scope tables |
 | `store` | the `Store`: all arenas, marks, truncation, byte counters, cross-store equality |
 | `bytes` | plain `ArenaStats` / `InternerStats` / `StoreBytes` structs |
+| `scripts/real_source.py` | measures the points and renders this README's real-source section |
+| `scripts/check_claims.py` | re-derives every published number from the artifact, fails on drift |
 
 ### Arenas and ids
 
@@ -176,11 +178,11 @@ The synthetic at-scale test (`scale_arenas_at_one_million_lines`, ignored by def
 
 The type figure is the one to read against the corrected report: a 24-byte slot plus an interner slot
 of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capacity slack at 1M on
-this synthetic shape. The U6 table above reads 87.2 B per *declared* type on real source, which is a
-different count: it is the whole type row — slots, arg slices, arg elems and both interners — divided
-by the declared types the counter found, not by the monomorphised layouts this test builds. At the
-measured ~22 types per kLOC that is a few tens of MB at 1M lines, not the ~194 MB the old model
-assumed. The body numbers are what remain unmetered by any `-Z` flag.
+this synthetic shape. The U6 rows above are a different count: the real-source type row is the whole
+arena — slots, arg slices, arg elems and both interners — divided by the declared types the counter
+found (89.2 B/type at the median, 90.1 pooled), not by the monomorphised layouts this test builds.
+The count is 33,171 declared types per MLOC pooled, so the row is 2.99 MB at 1M lines, not the
+~194 MB the old model assumed. The body numbers are what remain unmetered by any `-Z` flag.
 
 ## Real-source ingest (U6)
 
@@ -226,7 +228,7 @@ against the ~150 MB budget). That run needs 100k+ lines, so it happens in CI, in
 ## Running
 
 ```bash
-cargo test                                  # 55 tests, ~2 s
+cargo test                                  # 71 tests, ~2 s
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```
@@ -236,6 +238,6 @@ cargo clippy --all-targets -- -D warnings
 - No real-crate ingestion: `tests/` builds synthetic stores at the measured shape, not mid or app.
 - No metadata arena yet: decoded dependency metadata is the other half of the constraint and is not
   modelled here.
-- Interner byte numbers are lower bounds (no hashbrown control bytes or allocator headers).
+- Interner byte numbers are a lower bound: they omit hashbrown's control bytes and allocator headers.
 - Memory outside the store — LLVM, query caches, the process floor — is out of scope; the truncation
   RSS test is the only allocator-level observation, and it measures the store's own tables only.

@@ -118,6 +118,39 @@ fn macro_bodies_are_skipped_and_invocations_are_one_expression() {
 }
 
 #[test]
+fn a_pattern_group_in_a_condition_is_not_the_block() {
+    // `TypePath { qself: None, .. }` inside an `if let` pattern is a brace
+    // group in the condition; only the brace after the `=` opens the block.
+    let (counts, _) = run(
+        "fn f(x: T) -> u8 { if let Type::Path(TypePath { qself: None, ref path }) = x { let y = 1; y } else { 0 } }",
+    );
+    assert_eq!(counts.blocks, 3, "fn body, condition block, else block");
+    assert_eq!(counts.locals, 2, "the `if let` binding and `let y`");
+    assert_eq!(
+        counts.stmts, 1,
+        "the one statement in the condition's block"
+    );
+
+    // The same shape in `while let`, and a pattern group inside `match`.
+    let (counts, _) = run("fn g() { while let Some(y) = z { let b = 2; } }");
+    assert_eq!(counts.blocks, 2, "fn body and loop body, once each");
+    assert_eq!(counts.locals, 2, "the `while let` binding and `let b`");
+
+    // A pattern group in a match arm is not a block either: the arm carrying
+    // `TypePath { .. }` counts exactly like one with a tuple pattern.
+    let (tuple, _) = run("fn h(v: V) { match v { Some(x) => { let c = 3; } _ => {} } }");
+    let (group, _) = run(
+        "fn h(v: V) { match v { path @ Type::Path(TypePath { qself: None }) => { let c = 3; } _ => {} } }",
+    );
+    assert_eq!(
+        group.blocks, tuple.blocks,
+        "the pattern group adds no block"
+    );
+    assert_eq!(group.stmts, tuple.stmts);
+    assert_eq!(group.locals, 1);
+}
+
+#[test]
 fn attributes_are_counted_once_and_not_walked() {
     let (counts, _) = run("#[cfg(feature = \"x\")]\n#[derive(Clone, Copy)]\nfn f() {}\n");
     assert_eq!(counts.attrs, 2);

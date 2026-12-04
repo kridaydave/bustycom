@@ -106,10 +106,10 @@ fn print_text(report: &flat_store::Report) {
         report.unseen_token_share()
     );
     println!(
-        "  HIR folded (a path row folded into its expression): {:.2} B/line, {:.1} B/node over {} nodes",
-        report.hir_bytes_per_line_folded(),
-        report.hir_bytes_per_node_folded(),
-        report.hir_nodes_folded()
+        "  HIR scaled (capacity x (nodes - paths) / nodes): {:.2} B/line, {:.1} B/node over {} nodes",
+        report.hir_bytes_per_line_scaled(),
+        report.hir_bytes_per_node_scaled(),
+        report.hir_nodes_without_paths()
     );
     println!(
         "  body arenas {:.2} B/line, {:.0} B/body; HIR {:.2} B/line, {:.1} B/node",
