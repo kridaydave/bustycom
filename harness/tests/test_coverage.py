@@ -302,6 +302,14 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(s["fraction_compiled_by_weight"], round(45.0 / 100.0, 4))
         self.assertTrue(any("wall time" in w for w in s["weak"]))
 
+    def test_a_row_with_no_rmeta_target_is_named_not_dropped(self):
+        rows = self.rows()
+        rows[-1] = {**rows[-1], "rmeta_bytes": None, "rmeta_source": "no-rmeta-target"}
+        s = coverage.summarize("top-10", rows, total=10, source="cache")
+        self.assertEqual(s["rmeta_source"],
+                         {"cargo-artifacts": 2, "no-rmeta-target": 1})
+        self.assertEqual(s["rmeta_bytes"], 4000)
+
     def test_the_byte_source_is_reported_per_row(self):
         s = coverage.summarize("top-10", self.rows(), total=10, source="cache")
         self.assertEqual(s["rmeta_source"], {"cargo-artifacts": 2})

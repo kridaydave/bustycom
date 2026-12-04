@@ -438,10 +438,11 @@ def summarize(tier: str, rows: list[dict], *, total: int, source: str,
         elif status == "unavailable":
             reason = row.get("reason") or "unknown"
             reasons[reason] = reasons.get(reason, 0) + 1
+        if row.get("rmeta_source"):
+            source = row["rmeta_source"]
+            rmeta_src[source] = rmeta_src.get(source, 0) + 1
         if row.get("rmeta_bytes"):
             rmeta_bytes += int(row["rmeta_bytes"])
-            source = row.get("rmeta_source") or "unknown"
-            rmeta_src[source] = rmeta_src.get(source, 0) + 1
     measured = sum(counts.values())
     testable = counts["compiled"] + counts["failed"]
     is_sample = sampled or size != total
