@@ -476,6 +476,88 @@ def costs_10x(root: str) -> dict:
             "cases": cases}
 
 
+def codegen(root: str) -> dict:
+    """Where the peak sits inside codegen, and whether it moves with codegen units.
+
+    Two questions, two case groups. The `mid`, `hello`, `tier10k` and `tier100k`
+    cases are `-Ztime-passes` probes: per-pass wall and `rss_start`/`rss_end`, so
+    the peak can be placed at a pass boundary inside `codegen_crate` instead of
+    read off the `total` row, which is not a peak. The `cgu` cases compile a wide
+    crate at `-Ccodegen-units=$CGU` at both opt levels with `-Csave-temps=y`, so
+    `sizes` counts the CGU objects and their bitcode: a CGU sweep whose object
+    count does not move is not a sweep, and the driver refuses it.
+
+    The sweep crate is not the fixture tier. The fixture's leaf functions are
+    `#[inline]`, and at `-Copt-level=3` the partitioner merges inlined leaves back
+    into one CGU, so every cap measures one object and the sweep prices a cap it
+    never applied -- the 10k tier does exactly that (1 object at 16 caps, both
+    opt levels). `scripts/codegen_peak.py` writes a `#[inline(never)]` wide crate
+    that keeps 1/16/64/256 objects at both opt levels, and the driver's gate says
+    so when it does not.
+
+    The tiers are generated, never committed: `scripts/codegen_peak.py` writes
+    `bench/fixture/<tier>/src/lib.rs` from `fixtures/tiers.json` first.
+    """
+    defs = fixture.definitions(root)
+    out = "/tmp/busty-codegen"
+    edition = defs.get("edition", "2024")
+    cases = [{"group": "floor", "variant": "rustc_version", "run": ["rustc", "--version"],
+              "reps": 7, "warmup": 0, "timeout_s": 60,
+              "note": "the fixed process floor every peak here is measured against"}]
+    sources = {
+        "mid": _bench("mid", root) + "/src/lib.rs",
+        "hello": _bench("hello", root) + "/main.rs",
+        "tier10k": fixture.dest(root, defs["tiers"][0]["name"]) + "/src/lib.rs",
+        "tier100k": fixture.dest(root, defs["tiers"][1]["name"]) + "/src/lib.rs",
+    }
+    for group, src in sources.items():
+        for opt in ("0", "3"):
+            crate_type = ["--crate-type", "lib"] if group != "hello" else []
+            d = f"{out}/{group}-opt{opt}"
+            cases.append({
+                "group": group, "variant": f"time_passes-opt{opt}", "kind": "probe",
+                "run": ["rustc", "--edition", edition, "--crate-name", f"codegen_{group}",
+                        *crate_type, src, "--out-dir", d, "-C", f"opt-level={opt}",
+                        "-Ztime-passes", "-Ztime-passes-format=json"],
+                # hello links a binary, the rest write an rlib: the byte record has
+                # to name what the case actually emits or it is a zero, not a size.
+                "out_dir": d, "sizes": ["codegen_hello"] if group == "hello" else ["*.rlib"],
+                "reps": 1, "warmup": 0, "timeout_s": 1800,
+                # 2 MB: the 100k tier prints ~2,300 `time: {...}` rows (one drop_ast
+                # per module), so the codegen rows are in the middle and a 200 KB
+                # head+tail capture cuts them out. The assertion names `total`, the
+                # row rustc prints last, so it reads what the capture cannot lose.
+                "capture": 2_000_000,
+                "expect_stderr": '"pass":"total"',
+                "note": "per-pass boundaries: where inside codegen the peak sits",
+            })
+    wide = f"{out}/wide/src/lib.rs"
+    for cgu in ("1", "16", "64", "256"):
+        for opt in ("0", "3"):
+            d = f"{out}/cgu{cgu}-opt{opt}"
+            cases.append({
+                "group": f"cgu{cgu}", "variant": f"time_passes-opt{opt}", "kind": "probe",
+                "run": ["rustc", "--edition", edition, "--crate-name", "codegen_wide",
+                        "--crate-type", "lib", wide, "--out-dir", d,
+                        "-C", f"opt-level={opt}", "-C", f"codegen-units={cgu}",
+                        "-Csave-temps=y", "-Ztime-passes", "-Ztime-passes-format=json"],
+                # `*.rcgu.o` is the CGU count on disk and `*.rcgu.bc` the bitcode it
+                # took; both are exact bytes, so the curve is a byte fact, not a timer.
+                "out_dir": d, "sizes": ["*.rcgu.o", "*.rcgu.bc"],
+                "reps": 2, "warmup": 0, "timeout_s": 1800,
+                "capture": 2_000_000,
+                "expect_stderr": '"pass":"total"',
+                "note": "does the peak move when codegen units are capped",
+            })
+    return {"name": "codegen", "slug": "codegen", "order": "interleaved",
+            "toolchain": "stable",
+            "notes": "Codegen peak by pass boundary and by codegen-unit count on a "
+                     "generated `#[inline(never)]` wide crate; generate both with "
+                     "scripts/codegen_peak.py first.",
+            "defaults": {"reps": 1, "warmup": 0, "timeout_s": 1800},
+            "cases": cases}
+
+
 def full(root: str) -> dict:
     merged = []
     for builder in (compile, runtime, cargo):
@@ -498,4 +580,5 @@ def quick(root: str) -> dict:
 
 BUILTINS = {"generated": generated, "bench": bench, "compile": compile, "meta": meta,
             "runtime": runtime, "cargo": cargo, "tools": tools, "numbers": numbers,
-            "costs": costs, "costs-10x": costs_10x, "full": full, "quick": quick}
+            "costs": costs, "costs-10x": costs_10x, "codegen": codegen,
+            "full": full, "quick": quick}

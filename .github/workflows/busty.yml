@@ -78,6 +78,45 @@ jobs:
         run: |
           if [ -f memory/summary.md ]; then cat memory/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
+  codegen:
+    runs-on: ubuntu-24.04
+    needs: selftest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Where the codegen peak sits, and whether the CGU cap moves it
+        # Per-pass boundaries from -Ztime-passes JSON at 10k and 100k, and the
+        # -Ccodegen-units sweep that C3 and U7 stand on. The driver fails when the
+        # CGU count on disk does not move with the cap: a sweep that never applied
+        # the cap prices a knob it did not turn. Wall is recorded and never gated.
+        run: ./scripts/codegen_peak.py --out codegen --budget-s 1800 --progress
+
+      - name: Keep the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: busty-codegen-${{ github.sha }}
+          path: |
+            codegen/
+            runs/
+            doctor.json
+          retention-days: 90
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f codegen/summary.md ]; then cat codegen/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
   benchmark:
     runs-on: ubuntu-24.04
     needs: selftest
