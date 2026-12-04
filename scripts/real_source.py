@@ -22,9 +22,11 @@ tier gate has no measured 1,000,000-line rung.
 The budget is two results, never one boolean: `ok_real` is the real-crate fit at
 1M lines and `ok_tier` is the tier ladder's denser shape, where the same rows are
 over. The required `memory` job enforces `ok_real` with `--gate real`; the
-`memory-tier` job enforces `ok_tier` with `--gate tier` on the artifact the
-`memory` job uploaded, through `--regrade`, so the tier verdict is the same
-arithmetic read a second time and not a second measurement.
+tier gate is a step inside the same `memory` job: it enforces `ok_tier` with
+`--gate tier` on the artifact that job just wrote, through `--regrade`, so the
+tier verdict is the same arithmetic read a second time and not a second
+measurement. It is a step rather than a job because a private repository on the
+free plan has no branch protection, so a separate job could never be required.
 
 A 1,000,000-line figure is a reading or it is named as a projection. A subset
 that carries its own point measured at exactly that line count reports
@@ -35,7 +37,8 @@ rung it was carried from, and it carries a backtest: the same model fitted on th
 rungs below the largest one, predicting it, with the error printed beside the
 fit. The tier gate does not compare an extrapolation with the budget: `--gate
 tier` exits 4 (`indeterminate`) when the artifact has no 1,000,000-line tier
-point, and the `memory-tier` job is red rather than honest-looking.
+point, and the `memory` job fails on the tier step rather than passing on a
+projection.
 """
 
 import argparse
@@ -638,7 +641,7 @@ def summary_markdown(payload):
     fits = verdict.get("fits") or {}
     lines += ["", "| gate | enforced by | result | verdict |", "|---|---|---|---|"]
     for name, jobs in (("real", "the required `memory` job (`--gate real`)"),
-                       ("tier", "the `memory-tier` job (`--gate tier`)")):
+                       ("tier", "the tier step in the `memory` job (`--gate tier`)")):
         result = verdict.get("ok_real") if name == "real" else tier_result(verdict)
         lines.append(f"| {name} | {jobs} | "
                      f"{'-' if result is None else ('met' if result else 'missed')} | "
@@ -647,7 +650,7 @@ def summary_markdown(payload):
     if slack_gate:
         result = slack_gate.get("ok")
         lines.append(f"| HIR slack <= {slack_gate.get('ceiling_pct', HIR_SLACK_CEILING_PCT):.0f}% "
-                     f"| the `memory-tier` job (`--gate tier`) | "
+                     f"| the tier step in the `memory` job (`--gate tier`) | "
                      f"{'-' if result is None else ('met' if result else 'missed')} | "
                      f"at every ladder point |")
     row_gates = verdict.get("hir_gates") or {}
@@ -656,13 +659,13 @@ def summary_markdown(payload):
         arena_gate = row_gates.get("arena_mb") or {}
         for row in bytes_gate.get("points") or []:
             lines.append(f"| HIR row <= {bytes_gate.get('ceiling', HIR_ROW_BYTES_CEILING):.0f} B/node "
-                         f"| the `memory-tier` job (`--gate tier`) | "
+                         f"| the tier step in the `memory` job (`--gate tier`) | "
                          f"{'met' if row['ok'] else 'missed'}: "
                          f"{row['hir_bytes_per_node_live']:.2f} B/node live | {row['label']} |")
         arena_state = ("-" if arena_gate.get("ok") is None else
                        ("met" if arena_gate.get("ok") else "missed"))
         lines.append(f"| scaled HIR row <= {arena_gate.get('ceiling', HIR_ARENA_MB_CEILING):.0f} MB | "
-                     f"the `memory-tier` job (`--gate tier`) | {arena_state}: "
+                     f"the tier step in the `memory` job (`--gate tier`) | {arena_state}: "
                      f"{arena_gate.get('measured') if arena_gate.get('measured') is not None else '-'} MB "
                      f"committed at 1M | every ladder point |")
     lines += ["", "| fit | reading | HIR | metadata basis | metadata MB | total MB at 1M lines "
@@ -1317,7 +1320,7 @@ def claims_markdown(payload):
                 )
     lines += ["", "| gate | enforced by | reading | result |", "|---|---|---|---|"]
     for name, jobs in (("real", "the required `memory` job"),
-                       ("tier", "the `memory-tier` job")):
+                       ("tier", "the tier step in the `memory` job")):
         result = verdict.get(f"ok_{name}")
         state = verdict.get(f"{name}_gate") or "absent"
         show = ("indeterminate" if result is None and state == "indeterminate" else
@@ -1396,12 +1399,12 @@ def claims_markdown(payload):
                   + (f"under the {budget:.0f} MB budget by "
                      f"{budget - worst_tier['total_mb']:.2f}: both densities clear it, the "
                      f"real-crate figure under the required `memory` job and the tier figure under "
-                     f"`memory-tier`, and the tier shape is a measured number executing the gate it "
+                     f"the same job, and the tier shape is a measured number executing the gate it "
                      f"was written for." if tier_met else
                      f"over the {budget:.0f} MB budget by "
                      f"{worst_tier['total_mb'] - budget:.2f}: the budget is met at the real-source "
                      f"density and missed at the tier density, and the tier shape is what a 10x "
-                     f"claim has to survive, so `memory-tier` stays red until that shape is "
+                     f"claim has to survive, so the tier step stays red until that shape is "
                      f"fixed.")
                   + ("" if tier_scaled[0]["reading"] == "measured" else
                      " The tier half is not a measurement at 1,000,000 lines: it is an "
@@ -1586,7 +1589,7 @@ def main(argv=None):
     ap.add_argument("--gate", choices=("real", "tier"), default="real",
                     help="which budget result this run's exit code reports: `real` is the "
                          "real-crate fit the required memory job enforces, `tier` is the "
-                         "tier ladder's denser shape the memory-tier job enforces")
+                         "tier ladder's denser shape the memory job's tier step enforces")
     ap.add_argument("--claims", action="store_true",
                     help="print the README's real-source section instead of the summary, "
                          "rendered from this run's own points")
