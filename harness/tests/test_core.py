@@ -148,9 +148,11 @@ class PeaksTest(unittest.TestCase):
         # A host with no readable smaps_rollup returns zero for every Pss. The
         # sampler then sees a live tree but records no Pss, and the gate must
         # fail that row instead of excusing it as a process too short to poll.
-        original = ex._pss_kb
+        orig_self, orig_read = ex._pss_kb, ex._pss_read
         ex._pss_kb = lambda pid: 0
-        self.addCleanup(setattr, ex, "_pss_kb", original)
+        ex._pss_read = lambda pid: (0, "unreadable")
+        self.addCleanup(setattr, ex, "_pss_kb", orig_self)
+        self.addCleanup(setattr, ex, "_pss_read", orig_read)
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 1}, "cases": [
@@ -159,12 +161,40 @@ class PeaksTest(unittest.TestCase):
         self.assertGreater(row["tree_samples"], 0)
         self.assertEqual(row["pss_samples"], 0)
         self.assertFalse(row["pss_supported"])
+        # An empty or unreadable rollup is the transient short-process case,
+        # not a live process refusing measurement; only Pss denial counts.
+        self.assertEqual(row["pss_denied"], 0)
         self.assertIsNone(row["tree_pss_kb"])
         self.assertNotIn("poll interval", row["tree_pss_unmeasured"])
         self.assertIn("not readable", row["tree_pss_unmeasured"])
         got = gate.check(rows, expected=["short/sleep"])
         self.assertFalse(got["ok"])
         self.assertIn("tree_pss_kb is null", got["failed"][0])
+
+    def test_a_target_that_denies_pss_fails_despite_a_readable_self(self):
+        # The harness can read its own Pss, so pss_supported is true, but this
+        # target refuses every smaps_rollup read (dumpability or ownership).
+        # That is a broken measurement, not a process too short to poll, and
+        # the gate must reject it rather than label it a poll-interval miss.
+        orig_read = ex._pss_read
+        ex._pss_read = lambda pid: (0, "denied") \
+            if pid != os.getpid() else orig_read(pid)
+        self.addCleanup(setattr, ex, "_pss_read", orig_read)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 1}, "cases": [
+            {"group": "short", "variant": "sleep", "run": ["/bin/sh", "-c", "sleep 0.05"]}]}, tmp)
+        row = rows[0]
+        self.assertGreater(row["tree_samples"], 0)
+        self.assertEqual(row["pss_samples"], 0)
+        self.assertTrue(row["pss_supported"])
+        self.assertGreater(row["pss_denied"], 0)
+        self.assertIsNone(row["tree_pss_kb"])
+        self.assertNotIn("poll interval", row["tree_pss_unmeasured"])
+        self.assertIn("refused the Pss read", row["tree_pss_unmeasured"])
+        got = gate.check(rows, expected=["short/sleep"])
+        self.assertFalse(got["ok"])
+        self.assertIn("Pss was denied", got["failed"][0])
 
     def test_a_killed_process_still_fails_the_gate(self):
         tmp = tempfile.mkdtemp()
@@ -764,7 +794,8 @@ class GateTest(unittest.TestCase):
         row = {"case": "10k/rlib", "group": "10k", "variant": "rlib", "rep": 1,
                "status": "ok", "exit": 0, "timed_out": False, "err_head": "",
                "maxrss_kb": 300_000, "tree_pss_kb": 290_000,
-               "pss_samples": 7, "tree_samples": 7, "pss_supported": True,
+               "pss_samples": 7, "tree_samples": 7, "pss_denied": 0,
+               "pss_supported": True,
                "sizes": {"*.rlib": {"bytes": 4096, "files": 1}}}
         row.update(kw)
         return row
@@ -806,7 +837,17 @@ class GateTest(unittest.TestCase):
         # but never read a Pss, so null is a broken measurement, not a short
         # process, and the host capability flag refuses the exemption.
         row = self.row(tree_pss_kb=None, pss_samples=0, tree_samples=9,
-                       pss_supported=False)
+                       pss_supported=False, pss_denied=9)
+        got = gate.check([row], expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertIn("tree_pss_kb is null", got["failed"][0])
+
+    def test_a_target_that_denied_the_pss_read_still_fails(self):
+        # The host exposes Pss and the harness can read its own, but the target
+        # refused the read (dumpability or ownership). That is still a broken
+        # measurement, so a readable self must not carry the exemption.
+        row = self.row(tree_pss_kb=None, pss_samples=0, tree_samples=9,
+                       pss_supported=True, pss_denied=9)
         got = gate.check([row], expected=["10k/rlib"])
         self.assertFalse(got["ok"])
         self.assertIn("tree_pss_kb is null", got["failed"][0])

@@ -41,12 +41,14 @@ def pss_unmeasured(row) -> bool:
     Only a process that exited 0 with its exact `ru_maxrss` qualifies: polling
     cannot observe a process shorter than its interval, and `ru_maxrss` is the
     exact peak for it, so null PSS is the honest record. The host must also
-    expose Pss at all (`pss_supported`): when `smaps_rollup` is absent or
-    unreadable every reading is zero, which is a broken measurement and fails.
-    A row with a sample (`pss_samples` > 0), a nonzero exit, or no exact maxrss
-    keeps the old rule and fails too.
+    expose Pss at all (`pss_supported`) and the target must not have refused
+    the read (`pss_denied == 0`): a host without `smaps_rollup`, or a target
+    that denies it, makes every reading zero, which is a broken measurement and
+    fails. A row with a sample (`pss_samples` > 0), a nonzero exit, or no exact
+    maxrss keeps the old rule and fails too.
     """
     return (row.get("pss_samples") == 0
+            and row.get("pss_denied") == 0
             and row.get("pss_supported")
             and row.get("exit") == 0
             and row.get("status") == "ok"
@@ -116,6 +118,7 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
                           "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                           "tree_pss_kb": row.get("tree_pss_kb"),
                           "pss_samples": row.get("pss_samples"),
+                          "pss_denied": row.get("pss_denied"),
                           "tree_samples": row.get("tree_samples"),
                           "pss_supported": row.get("pss_supported"), "sizes": {},
                           "failures": [], "declined": declined_rows[key]})
@@ -125,6 +128,13 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
         if row.get("status") != "ok" or row.get("exit") != 0:
             detail = row.get("fail") or f"exit={row.get('exit')}"
             reasons.append(f"failed: {row.get('status')} ({detail})")
+        # A live process that refused its Pss read leaves the tree PSS
+        # incomplete even when siblings gave one; that is a broken measurement,
+        # not a process too short to poll, and never an honest null.
+        if row.get("pss_denied"):
+            reasons.append(
+                f"tree_pss_kb could not be read for {row['pss_denied']} live "
+                f"process(es): Pss was denied (dumpability or ownership)")
         for peak in PEAKS:
             if row.get(peak):
                 continue
@@ -150,6 +160,7 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
                  "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                  "tree_pss_kb": row.get("tree_pss_kb"),
                  "pss_samples": row.get("pss_samples"),
+                 "pss_denied": row.get("pss_denied"),
                  "tree_samples": row.get("tree_samples"),
                  "pss_supported": row.get("pss_supported"),
                  "sizes": {p: (s or {}).get("files") for p, s in (row.get("sizes") or {}).items()},

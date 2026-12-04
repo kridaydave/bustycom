@@ -16,7 +16,9 @@ a 6 ms `rustc --version` the row says so: `tree_pss_kb` is null, never a
 fabricated zero, and `pss_samples` counts what the sampler actually read.
 `tree_samples` counts the readings that saw the tree alive at all, and
 `pss_supported` records whether this host exposes `Pss`; both let the gate tell
-a process too short to poll from a kernel that cannot report Pss.
+a process too short to poll from a kernel that cannot report Pss. `pss_denied`
+counts live processes that refused the read itself (dumpability or ownership),
+so a target that hides its Pss is a broken measurement, never a short process.
 """
 
 import os
@@ -51,23 +53,55 @@ def _rss_kb(pid: int) -> int:
     return _vm_kb(pid, _RSS, "status")
 
 
+def _pss_read(pid: int) -> tuple[int, str]:
+    """(Pss kB, failure) for one process.
+
+    failure is "" when the read succeeded, "gone" when the process vanished
+    before it (a process too short to observe), "denied" when the kernel
+    refused the read for a live process (dumpability or ownership), or
+    "empty" for a transient read with no Pss line, such as a process mid-exec.
+    Only "denied" is a target refusing measurement; the others are a process
+    the poller could not catch in time, which the gate treats as unmeasured.
+    """
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return 0, "gone"
+    except PermissionError:
+        return 0, "denied"
+    except OSError:
+        return 0, "empty"
+    m = _PSS.search(text)
+    return (int(m.group(1)) if m else 0), ("" if m else "empty")
+
+
 def _pss_kb(pid: int) -> int:
     # smaps_rollup exists since Linux 4.14; an unreadable or absent file is
     # zero, which the caller reports as "not sampled" rather than a false 0.
-    return _vm_kb(pid, _PSS, "smaps_rollup")
+    return _pss_read(pid)[0]
 
 
-def _tree_kb(root_pid: int) -> tuple[int, int]:
-    """(summed VmRSS kB, summed Pss kB) over root_pid and its descendants."""
-    rss, pss, seen, stack = 0, 0, set(), [root_pid]
+def _tree_walk(root_pid: int) -> tuple[int, int, dict[str, int]]:
+    """(summed VmRSS kB, summed Pss kB, Pss read failures) over the tree."""
+    rss, pss, seen, stack, failures = 0, 0, set(), [root_pid], {}
     while stack:
         pid = stack.pop()
         if pid in seen:
             continue
         seen.add(pid)
         rss += _rss_kb(pid)
-        pss += _pss_kb(pid)
+        value, why = _pss_read(pid)
+        pss += value
+        if why:
+            failures[why] = failures.get(why, 0) + 1
         stack.extend(_children(pid))
+    return rss, pss, failures
+
+
+def _tree_kb(root_pid: int) -> tuple[int, int]:
+    """(summed VmRSS kB, summed Pss kB) over root_pid and its descendants."""
+    rss, pss, _ = _tree_walk(root_pid)
     return rss, pss
 
 
@@ -102,15 +136,23 @@ class _Sampler(threading.Thread):
         # finished inside one poll interval; a row with samples but no Pss was
         # seen and the kernel still reported nothing, which is a read failure.
         self.tree_samples = 0
+        # How many live processes refused the Pss read itself (dumpability or
+        # ownership). That is a broken measurement and must not be excused as a
+        # process too short to poll; a transient empty read is not a denial.
+        self.pss_denied = 0
         self.stop = threading.Event()
 
     def run(self):
         started = time.perf_counter()
         while not self.stop.is_set():
-            rss, pss = _tree_kb(self.pid)
+            rss, pss, failures = _tree_walk(self.pid)
             self.peak = max(self.peak, rss)
             if rss:
                 self.tree_samples += 1
+                # Only a permission denial is a target refusing measurement; a
+                # vanished or mid-exec child reports "gone" or "empty" and is
+                # the short-process case the exemption exists for.
+                self.pss_denied += failures.get("denied", 0)
             if pss:
                 self.pss_seen = True
                 self.pss_samples += 1
@@ -190,6 +232,7 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         return text
 
     pss_samples = sampler.pss_samples if sampler else None
+    pss_denied = sampler.pss_denied if sampler else None
     # Whether this kernel exposes Pss at all. A host without smaps_rollup makes
     # every PSS reading zero; that is a broken measurement, not a short process,
     # so the gate refuses the exemption when this is false.
@@ -208,17 +251,26 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         "tree_pss_kb": sampler.peak_pss if sampler and sampler.pss_seen else None,
         "pss_samples": pss_samples,
         "tree_samples": sampler.tree_samples if sampler else None,
+        "pss_denied": pss_denied,
         "pss_supported": pss_supported,
         "exit": os.waitstatus_to_exitcode(status) if status is not None else None,
         "timed_out": timed_out,
     }
     if pss_samples == 0:
-        rec["tree_pss_unmeasured"] = (
-            f"the process tree exited inside one poll interval "
-            f"({wall_ms:.1f} ms wall), so no Pss sample landed; "
-            f"ru_maxrss is the exact peak" if pss_supported else
-            "Pss is not readable on this host (/proc/<pid>/smaps_rollup "
-            "reported no Pss), so the tree PSS could not be measured")
+        if pss_supported is False:
+            rec["tree_pss_unmeasured"] = (
+                "Pss is not readable on this host (/proc/<pid>/smaps_rollup "
+                "reported no Pss), so the tree PSS could not be measured")
+        elif pss_denied:
+            rec["tree_pss_unmeasured"] = (
+                f"the process tree was seen alive ({sampler.tree_samples} readings) "
+                f"but refused the Pss read ({pss_denied} denied), so the tree PSS "
+                f"could not be measured")
+        else:
+            rec["tree_pss_unmeasured"] = (
+                f"the process tree exited inside one poll interval "
+                f"({wall_ms:.1f} ms wall), so no Pss sample landed; "
+                f"ru_maxrss is the exact peak")
     rec["stdout"] = slurp(out_file)
     rec["stderr"] = slurp(err_file)
     return finish(rec, capture_head)

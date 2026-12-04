@@ -253,6 +253,7 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         "maxrss_kb": res.get("maxrss_kb"), "tree_rss_kb": res.get("tree_rss_kb") or 0,
         "tree_pss_kb": res.get("tree_pss_kb"),
         "pss_samples": res.get("pss_samples"),
+        "pss_denied": res.get("pss_denied"),
         "tree_samples": res.get("tree_samples"),
         "pss_supported": res.get("pss_supported"),
         # The flags that change what rustc was asked to do, straight from argv.
