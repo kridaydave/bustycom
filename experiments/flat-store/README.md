@@ -24,6 +24,28 @@ That does not make 10× reachable on its own. The constraint moves to the arenas
 reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
 test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
 
+## What real source measures (U6)
+
+`scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached
+crates. Per-unit costs reproduce exactly; the unit *counts* are what real source moves.
+
+| slope | real crates (7 points) | tier ladder (3 points) | at 1M lines, real | at 1M, tier |
+|---|---:|---:|---:|---:|
+| body arenas | 4.40 B/line | 11.81 B/line | 4.4 MB | 11.8 MB |
+| HIR, path folded into its expression | 48.77 B/line | 113.53 B/line | 48.8 MB | 113.5 MB |
+| HIR, path per row | 61.27 B/line | 173.07 B/line | 61.3 MB | 173.1 MB |
+| type arena | 1.50 B/line | 3.42 B/line | 1.5 MB | 3.4 MB |
+| lazy decoded-metadata index | 4.59 MB fixed | 4.59 MB fixed | 4.6 MB | 4.6 MB |
+| **total against the 150 MB budget** | | | **56.7 MB (38%)** | **127.4 MB (85%)** |
+
+- **Bodies**: 79–220 B/body on real crates (median 108) against the synthetic 288; the model
+  assumed 8 statements per body, real source has 2.0. Bodies per MLOC: 15,913–84,848 on real
+  crates (median 47,572), 102,600–104,534 on tiers, against the 200,000 the budget model assumed.
+- **HIR**: 14.7–28.2 B/node folded (median 20.9) reproduces the 21.0 B/node fit exactly; what
+  moves is 1.31–3.44 nodes per line on real crates (median 2.36) against 4.9 on the tier.
+- **Metadata**: on-disk `.rmeta` is 350–1,227 B/item measured (mean 661); at 48 B per index row a
+  per-item lazy decode holds 7.3% resident, so libcore's 63.2 MB decays to 4.59 MB (model).
+
 ## Layout
 
 | module | what it holds |
