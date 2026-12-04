@@ -26,25 +26,68 @@ test below reports body and HIR arena bytes as its headline and the type arena a
 
 ## What real source measures (U6)
 
-`scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached
-crates. Per-unit costs reproduce exactly; the unit *counts* are what real source moves.
+`scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached crates,
+pins every registry point to the version `bench/app/Cargo.lock` resolves, and writes one JSON object
+and one Markdown table per run. Per-unit costs reproduce exactly; the unit *counts* are what real
+source moves.
 
-| slope | real crates (7 points) | tier ladder (3 points) | at 1M lines, real | at 1M, tier |
-|---|---:|---:|---:|---:|
-| body arenas | 4.40 B/line | 11.81 B/line | 4.4 MB | 11.8 MB |
-| HIR, path folded into its expression | 48.77 B/line | 113.53 B/line | 48.8 MB | 113.5 MB |
-| HIR, path per row | 61.27 B/line | 173.07 B/line | 71.77 MB total | 192.90 MB total (over) |
-| type arena | 1.50 B/line | 3.42 B/line | 1.5 MB | 3.4 MB |
-| lazy decoded-metadata index | 4.59 MB fixed | 4.59 MB fixed | 4.6 MB | 4.6 MB |
-| **total against the 150 MB budget** (MB = 10^6 B, +4.59 MB metadata) | | | **59.26 MB (39.5%)** | **133.35 MB (88.9%)** |
+The rows partition the store's reservation. Every arena and the interner table that indexes it sits
+in exactly one row, `reserved_bytes` is their sum, and the total at 1M lines is that sum plus the
+metadata term once — so no arena can fall out of the arithmetic and a row that is added to the table
+is added to the total:
 
-- **Bodies**: 79–220 B/body on real crates (median 108) against the synthetic 288; the model
-  assumed 8 statements per body, real source has 2.0. Bodies per MLOC: 15,913–84,848 on real
-  crates (median 47,572), 102,600–104,534 on tiers, against the 200,000 the budget model assumed.
-- **HIR**: 14.7–28.2 B/node folded (median 20.9) reproduces the 21.0 B/node fit exactly; what
-  moves is 1.31–3.44 nodes per line on real crates (median 2.36) against 4.9 on the tier.
-- **Metadata**: on-disk `.rmeta` is 350–1,227 B/item measured (mean 661); at 48 B per index row a
-  per-item lazy decode holds 7.3% resident, so libcore's 63.2 MB decays to 4.59 MB (model).
+| row | what it holds |
+|---|---|
+| files | the file table |
+| body arenas | body headers, statements, locals and scopes |
+| HIR, path folded into its expression | one row per counted node, a path root folded into its expression |
+| HIR, path per row | the same nodes with every path root keeping its own row: an upper bound |
+| types | the type arena, arg slices, arg elems and both their interners |
+| predicates | trait and outlives predicates and their interner |
+| def index | defs, signatures, impl headers and their interners |
+| strings | the UTF-8 buffer and its interner |
+
+`MB` is 10^6 bytes, the unit the budget and BUST-11's 63.2 MB `libcore.rmeta` are in. The metadata
+row has two bases, and the verdict is quoted on both because the basis alone can flip it: the model's
+48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item
+gives 3.36 MB, 5.3% of libcore's 63.2 MB. Both figures are printed side by side in every run.
+
+| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the 150 MB budget |
+|---|---|---|---:|---:|---:|
+| real crates (8 points) | folded | model | 2.96 | 71.10 | under by 78.90 |
+| real crates (8 points) | folded | measured | 3.36 | 71.50 | under by 78.50 |
+| real crates (8 points) | path per row | model | 2.96 | 89.86 | under by 60.14 |
+| real crates (8 points) | path per row | measured | 3.36 | 90.25 | under by 59.75 |
+| tier ladder (3 points) | folded | model | 2.96 | 154.00 | **over by 4.00** |
+| tier ladder (3 points) | folded | measured | 3.36 | 154.39 | **over by 4.39** |
+| tier ladder (3 points) | path per row | model | 2.96 | 213.54 | **over by 63.54** |
+| tier ladder (3 points) | path per row | measured | 3.36 | 213.94 | **over by 63.94** |
+
+The real-crate rows at 1M lines, folded HIR: files 0.01 + bodies 5.51 + HIR 52.28 + types 2.99 +
+predicates 0.22 + def index 5.72 + strings 1.41 = 68.14, + 2.96 metadata = **71.10 MB**. The tier
+ladder's same rows sum to 151.03 before metadata: 0.14 + 11.81 + 113.53 + 3.42 + 0.00 + 16.72 + 5.41.
+
+**The verdict is split and both halves are load-bearing.** On real source the six components land at
+71.10 MB on the model basis and 71.50 MB on the measured one — under by 78.90 and 78.50. On the
+generated tier's denser shape the same rows reach 154.00 and 154.39 MB, **over by 4.00 and 4.39**,
+and with a path row per node 213.54 and 213.94. So the budget is met at the real-source density and
+missed at the tier density, and the tier shape is what a 10× claim has to survive.
+
+- **Bodies**: 78.7–220.0 B/body on real crates (median 127.8, pooled fit 115.5) against 115.4–144.4
+  on tiers; the median body holds 2.8 statements on real crates and 2.0 on tiers. Bodies per MLOC:
+  15,913–84,848 on real crates (median 52,301, pooled fit 106,030) against 102,600–104,534 on tiers,
+  where the budget model assumed 200,000.
+- **HIR**: 22.8–36.2 B/node folded on real crates (median 32.1) against 21.1–33.7 on tiers; what
+  moves is 0.83–2.45 nodes per line on real crates (median 1.94) against 3.20–3.26 on the tier, and
+  the paths are 24–30% of those nodes at the tier shape.
+- **Types**: 87.2 B per declared type at the measured scale, under the 96 MB the budget model
+  assumed for its 3M monomorphised types, because the count is ~22k at 1M lines (BUST-11).
+- **Attribution**: every raw `fn` and `let` keyword is claimed by exactly one region — an item, a
+  body statement, a skipped macro or attribute, a comment, a string or char literal, or an
+  `fn(..)` pointer type in code — and whatever no region claims is its own row rather than a
+  smaller share. On this run 36 `fn` and 43 `let` keywords (0.5% and 0.7% of raw) land outside
+  every modelled region, on anyhow, serde, regex-syntax, regex-automata and syn; the construction is
+  not yet identified, so the keyword rows are lower bounds and the run says so instead of passing.
 
 ## Layout
 
@@ -90,8 +133,11 @@ test allocates a 64 MB statement table and asserts the process RSS falls after t
 
 `Store::bytes()` returns a `StoreBytes`: one `ArenaStats { entries, len_bytes, capacity_bytes,
 ever_allocated_bytes }` per arena, plus an `InternerBytes` estimate per hash table. `capacity_bytes` is
-resident memory; `ever_allocated_bytes` is cumulative and never decreases, so it answers "what would
-this table hand out across a whole compilation" after every phase has rolled back. Interner numbers are
+**reserved** capacity, not resident memory: it is what the arena's backing allocation holds, at or
+above `len_bytes`, and `reserved_bytes` sums it with the interner estimates rather than calling the
+total resident. `len_bytes` is the payload the store actually holds. `ever_allocated_bytes` is
+cumulative and never decreases, so it answers "what would this table hand out across a whole
+compilation" after every phase has rolled back. Interner numbers are
 a lower bound: they count reserved key/value slots and the interner's own side vectors, and omit
 hashbrown's control bytes and allocator headers. Strings are stored once in the UTF-8 buffer and
 indexed by content hash, so a string is not duplicated in a boxed key; its buffer bytes are the
@@ -129,7 +175,10 @@ The synthetic at-scale test (`scale_arenas_at_one_million_lines`, ignored by def
 | type arena + its interner table (secondary) | 52.0 MB over 1M types = **54.5 B/type** (24 B slot) |
 
 The type figure is the one to read against the corrected report: a 24-byte slot plus an interner slot
-of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capacity slack at 1M. At the
+of roughly 18 bytes at scale is ~42 B/type asymptotically, ~54 B/type with capacity slack at 1M on
+this synthetic shape. The U6 table above reads 87.2 B per *declared* type on real source, which is a
+different count: it is the whole type row — slots, arg slices, arg elems and both interners — divided
+by the declared types the counter found, not by the monomorphised layouts this test builds. At the
 measured ~22 types per kLOC that is a few tens of MB at 1M lines, not the ~194 MB the old model
 assumed. The body numbers are what remain unmetered by any `-Z` flag.
 
