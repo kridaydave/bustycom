@@ -413,6 +413,12 @@ def costs_10x(root: str) -> dict:
     case is `rustc --version`: its `maxrss_kb` is the process floor every tier's
     slope is measured against. Wall is recorded and never gated -- a busy host
     cannot claim it, and peak RSS and byte counts survive one.
+
+    One pool is measured on the 100k tier at one, two and four codegen workers
+    (CGU 16), with `/bin/true` through the same fork+wait4 path as the
+    instrument's floor: `harness/core/pool.py` turns those three peaks into `K`
+    and `n* = W(1+K)`. The 500k `time_passes` case keeps its 10 ms RSS series,
+    so the GAP's peak is placed in the pass that held it.
     """
     defs = fixture.definitions(root)
     out = "/tmp/busty-fixture"
@@ -452,7 +458,42 @@ def costs_10x(root: str) -> dict:
                 case["kind"] = "probe"
                 case["capture"] = 4_000_000
                 case["expect_stderr"] = '"pass":"total"'
+                if name == "500k":
+                    # The 500k GAP is 78.7% and mid-pass: the peak has to be read
+                    # against the pass it happened in, not only against the highest
+                    # boundary. The series is what places it; the table is what
+                    # names it. One build carries both.
+                    case["rss_keep"] = 1_000_000
+                    case["note"] += "; the 10 ms whole-tree RSS series is kept"
             cases.append(case)
+    # The default shape is 16 codegen units and four workers, so whether feeding
+    # a backend one item at a time pays is decided by one pool's per-worker cost
+    # against a single unit's MIR share. Three peaks give it: one, two and four
+    # codegen workers on the 100k tier at the default opt level, the same shape
+    # `100k/time_passes` starts codegen from. `/bin/true` runs through the same
+    # fork+wait4 path in the same run: that is the instrument's floor, and a peak
+    # near it is the instrument rather than the arm.
+    tier_100k = next((t for t in defs["tiers"] if t["name"] == "100k"), None)
+    if tier_100k:
+        name, lines = tier_100k["name"], int(tier_100k["lines"])
+        src = fixture.dest(root, name) + "/src/lib.rs"
+        for w in (1, 2, 4):
+            d = f"{out}/{name}/pool-w{w}"
+            cases.append({
+                "group": name, "variant": f"pool-w{w}",
+                "run": ["rustc", "--edition", edition, "--crate-name", f"fixture_{name}",
+                        "--crate-type", "lib", src, "-o", f"{d}/fixture-{name}.rlib",
+                        "-C", "codegen-units=16", "-Z", f"threads={w}"],
+                "out_dir": d, "sizes": ["*.rlib"],
+                "reps": 3, "warmup": 1, "timeout_s": 1800,
+                "note": f"{lines} generated lines, one pool at {w} codegen worker(s), CGU 16",
+            })
+        d = f"{out}/{name}/pool-floor"
+        cases.append({
+            "group": name, "variant": "pool-floor", "run": ["/bin/true"],
+            "out_dir": d, "reps": 7, "warmup": 0, "timeout_s": 60,
+            "note": "the instrument floor: /bin/true through the same fork+wait4 path",
+        })
     first = defs["tiers"][0]["name"]
     d = f"{out}/{first}/incremental"
     cases.append({
@@ -470,8 +511,10 @@ def costs_10x(root: str) -> dict:
     })
     return {"name": "costs-10x", "slug": "costs10x", "order": "interleaved",
             "toolchain": "stable",
-            "notes": "Peak RSS and PSS plus artifact bytes on a generated crate; "
-                     "generate the tiers with scripts/memory_tiers.py first.",
+            "notes": "Peak RSS and PSS plus artifact bytes on a generated crate, "
+                     "one pool at 1/2/4 codegen workers on the 100k tier, and the "
+                     "500k whole-tree RSS series; generate the tiers with "
+                     "scripts/memory_tiers.py first.",
             "defaults": {"reps": 3, "warmup": 1, "timeout_s": 1800},
             "cases": cases}
 

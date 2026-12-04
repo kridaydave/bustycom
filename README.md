@@ -72,7 +72,9 @@ gitignored; only the generator and the tier definitions are committed.
 ```bash
 ./scripts/gen_fixture.py --tier 100k     # bench/fixture/100k/src/lib.rs
 ./scripts/gen_fixture.py --list          # tiers, seed, fanout
-./busty plan costs-10x --text           # one case per tier: peak RSS, PSS, bytes
+./busty plan costs-10x --text           # one case per tier: peak RSS, PSS, bytes;
+                                        # plus one pool at 1/2/4 codegen workers on
+                                        # 100k, and the 500k whole-tree RSS series
 ./scripts/memory_tiers.py --out memory   # CI: generate, measure, gate, stop at the ceiling
 ./busty plan codegen --text              # per-pass boundaries, and the CGU cap sweep
 ./scripts/codegen_peak.py --out codegen  # CI: where the codegen peak sits, by pass and by CGU

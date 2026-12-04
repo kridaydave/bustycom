@@ -28,10 +28,86 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from harness.core import fixture, gate, util  # noqa: E402
+from harness.core import fixture, gate, pool, util  # noqa: E402
 
 PLAN = "costs-10x"
 FLOOR_CASE = "floor/rustc_version"
+POOL_GROUP = "100k"
+POOL_VARIANTS = (("pool-w1", 1), ("pool-w2", 2), ("pool-w4", 4))
+SERIES_GROUP = "500k"
+
+
+def _variant_median(summary, group, variant, key="rss_mb"):
+    entry = (summary.get(group) or {}).get(variant) or {}
+    return _median(entry, key)
+
+
+def _variant_range_kb(summary, group, variant):
+    desc = ((summary.get(group) or {}).get(variant) or {}).get("rss_mb") or {}
+    lo, hi = desc.get("min"), desc.get("max")
+    if lo is None or hi is None:
+        return None
+    return (round(lo * 1024), round(hi * 1024))
+
+
+def _frontend_kb(run_path):
+    """`X`: the process RSS when `codegen_crate` starts, or None when unmeasured."""
+    numbers = util.read_json(os.path.join(run_path, "numbers.json"), {}) or {}
+    probes = numbers.get("probes") or {}
+    table = (probes.get("time_passes_by_case") or {}).get(f"{POOL_GROUP}/time_passes") or {}
+    for row in table.get("passes") or []:
+        if row.get("pass") == "codegen_crate" and row.get("rss_start_kb"):
+            return int(row["rss_start_kb"])
+    return None
+
+
+def _pool_report(summary, floor_kb, run_path):
+    """Both per-worker readings and both K, from the 100k pool's three peaks."""
+    peaks = {}
+    for variant, workers in POOL_VARIANTS:
+        mb = _variant_median(summary, POOL_GROUP, variant)
+        if mb is not None:
+            peaks[workers] = round(mb * 1024)
+    instrument = _variant_median(summary, POOL_GROUP, "pool-floor")
+    instrument_kb = None if instrument is None else round(instrument * 1024)
+    spreads = {}
+    for variant, workers in POOL_VARIANTS:
+        spread = _variant_range_kb(summary, POOL_GROUP, variant)
+        if spread is not None:
+            spreads[workers] = spread
+    return pool.report(peaks, floor_kb, _frontend_kb(run_path),
+                       instrument_floor_kb=instrument_kb, spreads_kb=spreads)
+
+
+def _series(rows, numbers, group):
+    """The kept RSS series, and the pass the peak sits in: the highest rss_start."""
+    kept = [r for r in rows if r.get("rss_series_path")]
+    if not kept:
+        return None
+    heaviest = max(kept, key=lambda r: r.get("tree_rss_kb") or 0)
+    probes = numbers.get("probes") or {}
+    table = (probes.get("time_passes_by_case") or {}).get(f"{group}/time_passes") or {}
+    passes = table.get("passes") or []
+    boundary = max((p for p in passes if p.get("rss_end_kb")),
+                   key=lambda p: p["rss_end_kb"], default=None)
+    inside = max((p for p in passes if p.get("rss_start_kb")),
+                 key=lambda p: p["rss_start_kb"], default=None)
+    return {
+        "case": f"{group}/time_passes",
+        "path": heaviest.get("rss_series_path"),
+        "tree_peak_kb": heaviest.get("tree_rss_kb"),
+        "tree_peak_mb": None if not heaviest.get("tree_rss_kb")
+        else round(heaviest["tree_rss_kb"] / 1024, 1),
+        "peak_at_s": heaviest.get("rss_peak_at_s"),
+        "highest_boundary": None if not boundary else {
+            "pass": boundary.get("pass"), "rss_end_kb": boundary.get("rss_end_kb")},
+        # The pass the peak is inside: the one that starts with the most resident,
+        # because no boundary reaches the peak and only the pool is that large.
+        "inside": None if not inside else {
+            "pass": inside.get("pass"), "rss_start_kb": inside.get("rss_start_kb")},
+        "gap_kb": None if not boundary else
+        max(0, (heaviest.get("tree_rss_kb") or 0) - boundary["rss_end_kb"]),
+    }
 
 
 def _busty(*argv, timeout=None):
@@ -140,6 +216,37 @@ def _summary(payload) -> str:
                      f"{_mb(rlib.get('tree_pss_kb'))} | "
                      f"{'-' if gap is None else f'{gap:.1f} MB'} | "
                      f"{size(rlib, '*.rlib')} | {size(meta, '*.rmeta')} |")
+    pool_rep = next((t.get("pool") for t in payload.get("tiers") or [] if t.get("pool")), None)
+    if pool_rep:
+        pw, share = pool_rep.get("per_worker") or {}, pool_rep.get("share_mb")
+        lines += ["", "### the pool (100k, 16 codegen units, 1/2/4 workers)", "",
+                  "| Workers | peak RSS | per worker |", "|---:|---:|---:|"]
+        for w in (1, 2, 4):
+            per = (f"marginal {_mb(pw.get('marginal_kb'))} · "
+                   f"standalone {_mb(pw.get('standalone_kb'))}" if w == 4 else "")
+            lines.append(f"| {w} | {_mb(pw['peaks_kb'].get(str(w)))} | {per} |")
+        lines.append(f"| `/bin/true` (instrument floor) | "
+                     f"{_mb(pw.get('instrument_floor_kb'))} | |")
+        lines.append(f"| `rustc --version` (empty pool) | {_mb(pw.get('pool_floor_kb'))} | |")
+        lines += ["", f"one codegen unit's MIR share `(X − floor)/16` = **{share} MB** "
+                      f"(`X` = {pool_rep.get('frontend_mb')} MB at `codegen_crate` start)"]
+        for name, reading in (pool_rep.get("readings") or {}).items():
+            per = pw.get("marginal_mb" if name == "marginal" else "standalone_mb")
+            lines += ["", f"- **{name}** {per} MB per worker → K {reading.get('K')}, "
+                          f"n* = W(1+K) = {reading.get('n_star')}: {reading.get('verdict')}"]
+        lines += ["", f"the plan uses **{pool_rep.get('recommend')}** — {pool_rep.get('why')}"]
+    series = next((t.get("series") for t in payload.get("tiers") or [] if t.get("series")), None)
+    if series:
+        boundary = series.get("highest_boundary") or {}
+        inside = series.get("inside") or {}
+        lines += ["", "### the 500k RSS series", "",
+                  f"tree peak **{_mb(series.get('tree_peak_kb'))}** at "
+                  f"{series.get('peak_at_s')} s, highest boundary "
+                  f"{_mb(boundary.get('rss_end_kb'))} (`{boundary.get('pass')}`); "
+                  f"the peak is inside `{inside.get('pass')}` "
+                  f"(rss_start {_mb(inside.get('rss_start_kb'))}); "
+                  f"GAP **{_mb(series.get('gap_kb'))}**. "
+                  f"The series is at `{series.get('path')}`."]
     for name, declined in (payload.get("declined") or {}).items():
         lines += ["", f"- **{name} declined** — {declined}"]
     for variant, table in (payload.get("slope") or {}).items():
@@ -296,6 +403,29 @@ def main(argv=None):
                   "run": run.get("run"), "path": run["path"], "commands": commands.get(name),
                   "cases": peaks, "peak_mb": round(peak_kb / 1024, 1) if peak_kb else None,
                   "gate": gated}
+        if name == POOL_GROUP:
+            # K is the 100k tier's whole point here: a pool that measured no peak,
+            # or an X the pass table did not carry, is a red result and not a
+            # missing row.
+            pool_report = _pool_report(summary, floor_kb, run["path"])
+            record["pool"] = pool_report
+            if (pool_report.get("decided") or {}).get("K") is None:
+                failures.append(
+                    f"{name}: K is unavailable: per-worker "
+                    f"{pool_report['per_worker'].get('marginal_mb')} MB marginal / "
+                    f"{pool_report['per_worker'].get('standalone_mb')} MB standalone "
+                    f"against a {pool_report.get('share_mb')} MB MIR share")
+                tiers.append(record)
+                break
+        if name == SERIES_GROUP:
+            numbers = util.read_json(os.path.join(run["path"], "numbers.json"), {}) or {}
+            series = _series(rows, numbers, name)
+            record["series"] = series
+            if not series:
+                failures.append(f"{name}: the time_passes case kept no RSS series, so "
+                                f"the pass the GAP sits in is unnamed")
+                tiers.append(record)
+                break
         tiers.append(record)
         if not gated["ok"]:
             failures.extend(gated["failed"])
@@ -311,6 +441,9 @@ def main(argv=None):
                             f"nothing ({gated['counts']})")
             break
         for variant, case in peaks.items():
+            if variant.startswith("pool-"):
+                # The pool and its floor are one tier's K, not a rung on the ladder.
+                continue
             if case.get("case") in spent or not case.get("maxrss_kb"):
                 continue
             size = next(iter((case.get("sizes") or {}).values()), {})

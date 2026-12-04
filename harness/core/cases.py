@@ -12,6 +12,7 @@ Fields beyond the command itself, all optional:
   incremental    a directory kept as `-C incremental=<dir>` across the case's reps
   expect_stderr  a regex or substring the captured stderr must match, or the case fails
   summarize      the measureme `summarize` argv a self_profile probe shells out to
+  rss_keep       how many 10 ms whole-tree samples to keep as a series, not just the peak
 
 A plan names its `toolchain`: "stable" (the default, run with RUSTC_BOOTSTRAP=1
 so -Z flags work) or "nightly" (rustup's +nightly is spliced into every rust
@@ -59,6 +60,9 @@ class Case:
         # Probes are rustc too, so their peak matters; a shell case is not measured.
         self.monitor_tree = bool(c.get("monitor_tree", c["kind"] in ("cmd", "probe")))
         self.capture = int(c.get("capture", 0))
+        # How many 10 ms whole-tree samples to keep, not just the peak: a peak
+        # with no series cannot say which pass held it.
+        self.rss_keep = max(0, int(c.get("rss_keep", 0)))
         self.binaries = c.get("binaries") or []
         self.tree = c.get("tree")  # directory whose total bytes is out_bytes
         self.note = c.get("note", "")
@@ -110,7 +114,7 @@ class Case:
                "kind": self.kind, "timeout_s": self.timeout_s,
                "compare_with": self.compare_with,
                "env": toolchain_flags(self.run_cmd)}
-        for key in ("sizes", "out_dir", "incremental", "expect_stderr"):
+        for key in ("sizes", "out_dir", "incremental", "expect_stderr", "rss_keep"):
             if getattr(self, key):
                 out[key] = getattr(self, key)
         return out

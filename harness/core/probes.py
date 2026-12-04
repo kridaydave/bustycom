@@ -29,6 +29,7 @@ def parse_time_passes(stderr: str) -> list:
             # The project's unit as well as the decimal one: kB/1024, so a row
             # can be subtracted from a `ru_maxrss` or a sampled tree peak without
             # a unit change nobody sees. rustc prints bytes.
+            "rss_start_kb": int(item.get("rss_start", 0)) // 1024,
             "rss_end_kb": int(item.get("rss_end", 0)) // 1024,
         })
     passes.sort(key=lambda p: p["seconds"] or 0, reverse=True)
