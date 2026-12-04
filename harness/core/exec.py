@@ -1,99 +1,39 @@
 """One measured process run.
 
 fork + execvpe + wait4, so wall time, CPU, and max RSS come from the same
-sample. A background thread polls /proc for tree-wide RSS and PSS when asked.
+sample. A background thread polls /proc for tree-wide RSS and PSS when asked,
+every 10 ms, and the samples and the GAP they expose live in `sampler.py`.
 
-Two peaks, two meanings:
+Three peaks, three meanings:
   maxrss_kb     the exact per-process high-water mark from wait4 (ru_maxrss)
-  tree_rss_kb   the sum of VmRSS over the process tree, sampled: shared pages
-                count once per process, so a parallel build is overstated
+  tree_rss_kb   the sum of VmRSS over the process tree, sampled at 10 ms: shared
+                pages count once per process, so a parallel build is overstated
   tree_pss_kb   the sum of Pss from smaps_rollup over the tree, sampled: shared
                 pages are split by mapping, so it does not overstate a build
+and `rss_gap` says how far the sampled tree peak sits above the per-process
+figure, which is memory `ru_maxrss` cannot report at all.
 """
 
 import os
-import re
+import resource
 import signal
 import subprocess
-import threading
+import sys
 import time
 
-_RSS = re.compile(r"^VmRSS:\s+(\d+) kB", re.MULTILINE)
-_PSS = re.compile(r"^Pss:\s+(\d+) kB", re.MULTILINE)
+from . import sampler as smp
 
-
-def _children(pid: int) -> list[int]:
-    try:
-        with open(f"/proc/{pid}/task/{pid}/children") as f:
-            return [int(x) for x in f.read().split()]
-    except (OSError, ValueError):
-        return []
-
-
-def _vm_kb(pid: int, pattern: re.Pattern, name: str) -> int:
-    try:
-        with open(f"/proc/{pid}/{name}") as f:
-            m = pattern.search(f.read())
-        return int(m.group(1)) if m else 0
-    except OSError:
-        return 0
-
-
-def _rss_kb(pid: int) -> int:
-    return _vm_kb(pid, _RSS, "status")
-
-
-def _pss_kb(pid: int) -> int:
-    # smaps_rollup exists since Linux 4.14; an unreadable or absent file is
-    # zero, which the caller reports as "not sampled" rather than a false 0.
-    return _vm_kb(pid, _PSS, "smaps_rollup")
-
-
-def _tree_kb(root_pid: int) -> tuple[int, int]:
-    """(summed VmRSS kB, summed Pss kB) over root_pid and its descendants."""
-    rss, pss, seen, stack = 0, 0, set(), [root_pid]
-    while stack:
-        pid = stack.pop()
-        if pid in seen:
-            continue
-        seen.add(pid)
-        rss += _rss_kb(pid)
-        pss += _pss_kb(pid)
-        stack.extend(_children(pid))
-    return rss, pss
-
-
-def tree_rss_kb(root_pid: int) -> int:
-    return _tree_kb(root_pid)[0]
-
-
-def tree_pss_kb(root_pid: int) -> int:
-    return _tree_kb(root_pid)[1]
-
-
-class _Sampler(threading.Thread):
-    daemon = True
-
-    def __init__(self, pid: int):
-        super().__init__()
-        self.pid, self.peak, self.peak_pss = pid, 0, 0
-        # A tree smaller than a page of PSS is still a real peak; only "never
-        # sampled" is reported as 0, so a tiny process does not look unmeasured.
-        self.pss_seen = False
-        self.stop = threading.Event()
-
-    def run(self):
-        while not self.stop.is_set():
-            rss, pss = _tree_kb(self.pid)
-            self.peak = max(self.peak, rss)
-            if pss:
-                self.pss_seen = True
-            self.peak_pss = max(self.peak_pss, pss)
-            self.stop.wait(0.02)
+# Kept as module-level names: `case` code and the tests read them here.
+_children = smp.children
+_rss_kb = smp.rss_kb
+_pss_kb = smp.pss_kb
+tree_rss_kb = smp.tree_rss_kb
+tree_pss_kb = smp.tree_pss_kb
+_Sampler = smp.TreeSampler
 
 
 def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
-        capture_head=0):
+        capture_head=0, rss_interval_s=None, rss_keep=0, series_path=None):
     """Run cmd once. Never raises for a failing command: failures are data."""
     env = dict(os.environ if env is None else env)
     out_file = f"/tmp/busty-{os.getpid()}-{time.time_ns()}.out"
@@ -127,7 +67,7 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
 
     sampler = None
     if monitor_tree:
-        sampler = _Sampler(pid)
+        sampler = smp.TreeSampler(pid, rss_interval_s or smp.DEFAULT_INTERVAL_S, rss_keep)
         sampler.start()
     status = ru = None
     timed_out = False
@@ -162,19 +102,38 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
                 pass
         return text
 
+    maxrss = ru.ru_maxrss if ru else None
     rec = {
         "wall_ms": round(wall_ms, 4),
         "user_ms": round(ru.ru_utime * 1000, 4) if ru else None,
         "sys_ms": round(ru.ru_stime * 1000, 4) if ru else None,
         "cpu_ms": round((ru.ru_utime + ru.ru_stime) * 1000, 4) if ru else None,
         # Exact per-process peak, straight from the kernel's accounting.
-        "maxrss_kb": ru.ru_maxrss if ru else None,
+        "maxrss_kb": maxrss,
         # Sampled tree peaks; RSS double counts shared pages, PSS does not.
         "tree_rss_kb": sampler.peak if sampler and sampler.peak > 1024 else 0,
         "tree_pss_kb": sampler.peak_pss if sampler and sampler.pss_seen else 0,
+        # The floor this instrument adds to every child: `fork` hands the child
+        # the parent's resident set as copy-on-write pages, and `ru_maxrss` counts
+        # them, so a child that allocates nothing still reports about this much.
+        # Reported, never subtracted silently; the case floor in the plan is what
+        # a peak is read against.
+        "fork_floor_kb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "exit": os.waitstatus_to_exitcode(status) if status is not None else None,
         "timed_out": timed_out,
     }
+    if sampler:
+        rec["tree_rss_peak_kb"] = rec["tree_rss_kb"]
+        rec["rss_samples"] = sampler.samples
+        rec["rss_interval_s"] = round(sampler.interval_s, 4)
+        rec["rss_peak_at_s"] = sampler.peak_at_s
+        rec["rss_gap"] = smp.gap(rec["tree_rss_kb"], maxrss)
+        if series_path:
+            try:
+                sampler.write_series(series_path)
+                rec["rss_series_path"] = series_path
+            except OSError as exc:
+                rec["rss_series_error"] = str(exc)
     rec["stdout"] = slurp(out_file)
     rec["stderr"] = slurp(err_file)
     return finish(rec, capture_head)
@@ -189,11 +148,11 @@ def finish(rec: dict, capture_head: int = 0) -> dict:
     # The tail as well as the head: a compiler's last words before an abort are at
     # the end of stderr, and an abort message at the start of a long log is not
     # something rustc writes. Without this a memory abort is invisible.
-    rec["stderr_tail"] = err[-400:] if capture_head and len(err) > 400 else ""
+    rec["stderr_tail"] = err[-400:] if capture_head and len(err) > capture_head else ""
     return rec
 
 
-def run_quick(cmd, timeout=10) -> tuple[int, str]:
+def run_quick(cmd, timeout=10) -> tuple:
     """Best-effort probe used by doctor/inventory. Never raises."""
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,

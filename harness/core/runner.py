@@ -13,7 +13,7 @@ import time
 
 from . import artifacts as art
 from . import exec as ex
-from . import host, probes, stats, util
+from . import host, probes, sampler as smp, stats, util
 from .store import Store
 
 
@@ -126,7 +126,7 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             run.add_sample(_row(run, case, rep, {"status": "build_failed", "exit": 1}, 0))
             continue
         _prepare(case, plan.root, env_extra, policy_env)
-        capture_n = capture or (65000 if case.kind == "probe" else max(case.capture, 4096))
+        capture_n = capture or max(case.capture, 65000 if case.kind == "probe" else 4096)
         if case.expect_stderr:
             capture_n = max(capture_n, 200_000)  # the assertion reads captured stderr
         profile_seen = None
@@ -258,6 +258,8 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         "err_head": (res.get("stderr_head") or "")[:400] if res.get("exit") else "",
         "err_tail": (res.get("stderr_tail") or "")[-400:] if res.get("exit") else "",
     }
+    if res.get("rss_accounted_kb"):
+        row["rss_accounted_kb"] = res["rss_accounted_kb"]
     if sizes is not None:
         row["sizes"] = sizes
     if incr is not None:
@@ -304,7 +306,17 @@ def _probe(case, res, run, numbers, root: str, seen=None) -> str:
         return _self_profile(case, run, numbers, seen, root)
     if case.variant == "time_passes":
         passes = probes.parse_time_passes(err)
+        # Keyed by group as well: a tier plan runs one table per tier, and a tier
+        # that overwrote another's table would price the wrong crate.
         numbers["probes"]["time_passes"] = {"passes": passes, "count": len(passes)}
+        numbers["probes"].setdefault("time_passes_by_group", {})[
+            f"{case.group}/{case.variant}"] = {"passes": passes, "count": len(passes)}
+        # The highest row is the highest number any pass boundary reaches, and the
+        # GAP is measured against it from this same build — not from a separate
+        # rep, which is how a peak and a boundary stop describing one process.
+        ends = [p["rss_end_kb"] for p in passes if p.get("rss_end_kb")]
+        if ends:
+            res["rss_accounted_kb"] = max(ends)
     elif case.variant == "type_sizes":
         numbers["probes"]["type_sizes"] = probes.parse_type_sizes(out + err)
     elif case.variant == "codegen_stats":
@@ -436,6 +448,13 @@ def summarize(rows) -> dict:
                 "cache_bytes": stats.describe([r["incr_bytes"] for r in incr_rows]),
                 "dep_graph_bytes": stats.describe([r["incr_dep_graph_bytes"] for r in incr_rows]),
             }
+        paired = [r for r in rs if r.get("rss_accounted_kb") and r.get("tree_rss_kb")]
+        if paired:
+            # The GAP: how far the 10 ms whole-tree sample sits above the highest
+            # number the pass table itself reaches, in one sample of one build.
+            widest = max(paired, key=lambda r: r["tree_rss_kb"])
+            entry["rss_gap"] = smp.gap(widest["tree_rss_kb"], widest.get("maxrss_kb"),
+                                       widest["rss_accounted_kb"])
         failed_reps = [r["rep"] for r in rs
                        if r.get("status") in ("probe_failed", "expect_failed")]
         if failed_reps:

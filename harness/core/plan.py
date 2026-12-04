@@ -426,16 +426,29 @@ def costs_10x(root: str) -> dict:
         for variant, extra, artifact, glob in (
             ("rlib", [], f"fixture-{name}.rlib", "*.rlib"),
             ("metadata", ["--emit", "metadata"], f"fixture-{name}.rmeta", "*.rmeta"),
+            # The pass table and the sampled peak have to come from one build: a
+            # peak from one rep minus a boundary from another is partly rep-to-rep
+            # noise, which is the defect M2 found. This variant is the case the
+            # GAP is measured on, so its stderr is captured whole: a 210 KB table
+            # behind a 200 KB capture loses the row the peak is in.
+            ("time_passes",
+             ["--emit", "metadata", "-Z", "time-passes", "-Z", "time-passes-format=json"],
+             f"fixture-{name}.tp.rmeta", "*.rmeta"),
         ):
             d = f"{out}/{name}/{variant}"
-            cases.append({
+            case = {
                 "group": name, "variant": variant,
                 "run": ["rustc", "--edition", edition, "--crate-name", f"fixture_{name}",
                         "--crate-type", "lib", src, "-o", f"{d}/{artifact}"] + extra,
                 "out_dir": d, "sizes": [glob],
                 "reps": 3, "warmup": 1, "timeout_s": 1800,
                 "note": f"{lines} generated lines",
-            })
+            }
+            if variant == "time_passes":
+                case["kind"] = "probe"
+                case["capture"] = 4_000_000
+                case["expect_stderr"] = '"pass":"total"'
+            cases.append(case)
     first = defs["tiers"][0]["name"]
     d = f"{out}/{first}/incremental"
     cases.append({

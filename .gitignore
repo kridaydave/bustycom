@@ -10,3 +10,4 @@ baselines/
 bench/fixture/
 # CI memory artifact directory
 memory/
+experiments/flat-bundle/out/
