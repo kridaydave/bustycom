@@ -50,7 +50,7 @@ def block(text):
 
 
 def stored_vs_derived(stored, derived):
-    """Every fit total and both gates, the artifact's own claim against ours."""
+    """Every fit total and every gate, the artifact's own claim against ours."""
     out = []
     for name in ("real", "tier"):
         for shape in real_source.SHAPES:
@@ -61,20 +61,44 @@ def stored_vs_derived(stored, derived):
                     out.append(f"{name}/{shape}: stored basis {a.get('basis')}, "
                                f"derived {b.get('basis')}")
                     continue
+                if a.get("reading") != b.get("reading"):
+                    out.append(f"{name}/{shape} on the {a.get('basis')} basis: stored reading "
+                               f"{a.get('reading')}, derived {b.get('reading')} from the "
+                               f"artifact's own points")
                 if a.get("total_mb") != b.get("total_mb"):
                     out.append(f"{name}/{shape} on the {a.get('basis')} basis: stored "
                                f"{a.get('total_mb')} MB, derived {b.get('total_mb')} MB from "
                                f"the artifact's own points")
-                for key in ("hir_committed_mb", "hir_live_mb"):
+                for key in ("hir_committed_mb", "hir_live_mb", "total_live_mb",
+                            "metadata_index_mb", "extrapolation_factor"):
                     if a.get(key) != b.get(key):
                         out.append(f"{name}/{shape} {key} on the {a.get('basis')} basis: "
                                    f"stored {a.get(key)}, derived {b.get(key)} from the "
                                    f"artifact's own points")
+                if a.get("model") != b.get("model"):
+                    out.append(f"{name}/{shape} model on the {a.get('basis')} basis: stored "
+                               f"{a.get('model')!r}, derived {b.get('model')!r}")
+                if a.get("row_bytes") != b.get("row_bytes"):
+                    out.append(f"{name}/{shape} row_bytes on the {a.get('basis')} basis: the "
+                               f"stored live/reserved pairs differ from the ones this run reads "
+                               f"out of the points")
+                was_test = a.get("backtest") or {}
+                now_test = b.get("backtest") or {}
+                for model in ("through_origin", "with_intercept"):
+                    for row in ("total_mb", "hir_committed_mb", "hir_live_mb"):
+                        if (was_test.get(model) or {}).get(row) != (now_test.get(model) or {}).get(row):
+                            out.append(f"{name}/{shape} backtest {model}/{row}: stored "
+                                       f"{(was_test.get(model) or {}).get(row)}, derived "
+                                       f"{(now_test.get(model) or {}).get(row)}")
             if len(was) != len(now):
                 out.append(f"{name}/{shape}: stored {len(was)} fits, derived {len(now)}")
-    for key in ("ok_real", "ok_tier", "ok_tier_slack"):
+    for key in ("ok_real", "ok_tier", "ok_tier_slack", "tier_gate", "real_gate"):
         if stored.get(key) != derived.get(key):
             out.append(f"{key}: stored {stored.get(key)}, derived {derived.get(key)}")
+    was_rungs = stored.get("rungs") or {}
+    now_rungs = derived.get("rungs") or {}
+    if was_rungs != now_rungs:
+        out.append(f"rungs: stored {was_rungs}, derived {now_rungs}")
     was_slack = stored.get("hir_slack") or {}
     now_slack = derived.get("hir_slack") or {}
     if was_slack.get("ceiling_pct") != now_slack.get("ceiling_pct"):
@@ -163,6 +187,7 @@ def main(argv=None):
         "points": len(measured),
         "ok_real": derived.get("ok_real"),
         "ok_tier": derived.get("ok_tier"),
+        "tier_gate": derived.get("tier_gate"),
         "claims_lines": len(rendered.splitlines()),
         "failed": problems,
         "lines": [f"**{p}**" for p in problems] + ["```diff", *diff, "```"] if diff else problems,

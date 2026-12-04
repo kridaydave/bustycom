@@ -54,6 +54,17 @@ rows on the tier ladder's denser shape, enforced by the separate `memory-tier` j
 required job must not go red for a shape the real-source fit passes, and the tier overage must not
 hide inside a passing job.
 
+**A 1,000,000-line figure is a reading or it says what it is.** When a subset carries its own
+point measured at exactly 1,000,000 lines, the rows are that point's bytes on both bases — the
+payload its arenas hold (`len_bytes`) and the reservation they cost (`capacity_bytes` plus the
+interner tables) — and the entry says `measured`. When it does not, every figure past the largest
+measured rung is labelled `extrapolated`, states the model that carried it and the largest rung it
+was carried from, and carries a backtest: the same model fitted on the rungs below the largest one,
+asked to predict that rung, with its error printed beside the fit. The tier gate reads only a
+measured rung: an artifact with no 1,000,000-line tier point exits 4 (`indeterminate`) instead of
+comparing an extrapolation with the budget, so a ladder that stops at 500k can never read as `ok`.
+The real-crate gate is necessarily extrapolated and is labelled so on every row.
+
 Every number below is rendered from the run's own artifact by `scripts/real_source.py --claims`, and
 `scripts/check_claims.py` re-derives all of it from `real-source.json` and fails the job on a
 character of drift, so no sentence here can outlive the bytes it came from.

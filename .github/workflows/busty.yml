@@ -84,16 +84,22 @@ jobs:
         # Structural counts from real source, not the HIR rustc would build. Every
         # point is a tree of `.rs` files: the generated tiers at tier scale, the
         # bench crates, and real crates of different shapes out of the cache.
-        # `--gate real` is the result this required job enforces: the real-crate
-        # fit at 1M lines on every HIR shape and metadata basis. The tier ladder's
-        # denser shape is measured here and gated by `memory-tier`, not by this
-        # job, because it is over and must not go green here. A missing pinned
-        # crate or an over-budget real fit exits 2, and a budget that runs out
-        # exits 3. The registry pins come from bench/app/Cargo.lock, so the source
+        # `--tiers` reaches 1m on purpose: the tier gate reads a point measured at
+        # 1,000,000 lines and refuses to compare an extrapolation with the budget,
+        # so a ladder that stopped lower would leave `memory-tier` indeterminate
+        # (exit 4) instead of giving it a number to pass. `--gate real` is the
+        # result this required job enforces: the real-crate fit at 1M lines on
+        # every HIR shape and metadata basis, whose 1M figure is necessarily
+        # extrapolated and is labelled so, with the fit's backtest residual beside
+        # it. The tier ladder's denser shape is measured here and gated by
+        # `memory-tier`, not by this job, because it is over and must not go green
+        # here. A missing pinned crate or an over-budget real fit exits 2, a budget
+        # that runs out exits 3, and a tier gate with no 1,000,000-line point exits
+        # 4. The registry pins come from bench/app/Cargo.lock, so the source
         # measured is the artifact compared.
         run: |
           ./scripts/real_source.py --out memory/real \
-            --tiers 10k,100k,500k --crates mid,app \
+            --tiers 10k,100k,500k,1m --crates mid,app \
             --rmeta-dir bench/app/target --budget-s 900 --progress --gate real
 
       - name: Re-derive every published number from the artifact
