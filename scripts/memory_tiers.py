@@ -238,6 +238,9 @@ def main(argv=None):
             declined[name] = ceiling["reason"]
             continue
         lines = by_tier[name]
+        if not expected.get(name):
+            failures.append(f"{name}: the plan scheduled no cases for this tier")
+            break
         log(f"generate {name}")
         generated = fixture.generate(ROOT, name)
         log(f"run {name}")
@@ -269,6 +272,12 @@ def main(argv=None):
         tiers.append(record)
         if not gated["ok"]:
             failures.extend(gated["failed"])
+            break
+        if not peak_kb:
+            # A tier that measured nothing must not be recorded as measured: the
+            # empty table row is the same silent no-op this plan exists to expose.
+            failures.append(f"{name}: no case recorded a peak RSS, so the tier measured "
+                            f"nothing ({gated['counts']})")
             break
         for variant, case in peaks.items():
             if case.get("case") in spent or not case.get("maxrss_kb"):

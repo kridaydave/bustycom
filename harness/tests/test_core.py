@@ -663,6 +663,32 @@ class GateTest(unittest.TestCase):
         self.assertEqual(list(got["declined_rows"]), ["10k/rlib rep 1"])
         self.assertEqual(got["counts"]["declined"], 1)
 
+    def test_a_memory_abort_is_found_at_the_end_of_a_long_stderr(self):
+        stderr = "warning: unused\n" * 400 + "memory allocation of 8 bytes failed\n"
+        rec = ex.finish({"stdout": "", "stderr": stderr}, capture_head=4096)
+        self.assertTrue(rec["stderr_tail"].endswith("bytes failed\n"))
+        self.assertNotIn("memory allocation", rec["stderr_head"])
+        row = {"exit": 134, "timed_out": False,
+               "err_head": rec["stderr_head"][:400], "err_tail": rec["stderr_tail"]}
+        self.assertIn("memory allocation", gate.exhaustion(row))
+
+    def test_an_ok_row_that_merely_mentions_out_of_memory_is_not_a_ceiling(self):
+        row = self.row(exit=1, err_head="error: probe said out of memory and cannot allocate memory")
+        self.assertEqual(gate.exhaustion(row), "")
+        self.assertFalse(gate.check([row])["ok"])
+
+    def test_a_glob_that_recorded_files_but_no_bytes_fails(self):
+        got = gate.check([self.row(sizes={"*.rlib": {"bytes": None, "files": 3}})])
+        self.assertFalse(got["ok"])
+        self.assertIn("recorded no bytes", got["failed"][0])
+
+    def test_a_declined_row_carries_the_same_keys_as_an_ok_row(self):
+        got = gate.check([self.row(exit=137, maxrss_kb=None, tree_pss_kb=None)],
+                         expected=["10k/rlib"])
+        ok = gate.check([self.row()])["cases"][0]
+        self.assertIn("sizes", got["cases"][0])
+        self.assertEqual(set(got["cases"][0]) - {"declined"}, set(ok))
+
     def test_the_floor_cannot_be_declined(self):
         # `rustc --version` never needs the runner's memory: a killed floor sample
         # is a broken measurement, so the floor gate refuses the decline.

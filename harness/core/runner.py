@@ -254,6 +254,7 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         "exit": res.get("exit"), "timed_out": res.get("timed_out", False),
         "out_bytes": out_bytes, "ts": round(time.time(), 3),
         "err_head": (res.get("stderr_head") or "")[:400] if res.get("exit") else "",
+        "err_tail": (res.get("stderr_tail") or "")[-400:] if res.get("exit") else "",
     }
     if sizes is not None:
         row["sizes"] = sizes

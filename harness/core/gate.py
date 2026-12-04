@@ -16,7 +16,10 @@ success, and neither reaches a slope.
 
 PEAKS = ("maxrss_kb", "tree_pss_kb")
 
-_ALLOC = ("memory allocation of", "cannot allocate memory", "out of memory")
+# rustc's abort line, verbatim: `memory allocation of 8 bytes failed`. Anchored on
+# both halves so a compile error or a probe assertion that merely mentions memory
+# is not excused as a ceiling.
+_ALLOC = ("memory allocation of ", "bytes failed")
 
 
 def exhaustion(row) -> str:
@@ -31,12 +34,13 @@ def exhaustion(row) -> str:
     if row.get("timed_out"):
         return ""
     exit_code = row.get("exit")
-    head = (row.get("err_head") or "").lower()
+    # The head and the tail both, because rustc's abort line is its last output and
+    # the head of a long stderr is wherever the compile started.
+    text = ((row.get("err_head") or "") + " " + (row.get("err_tail") or "")).lower()
     if exit_code in (137, -9):
         return f"exit {exit_code} (killed)"
-    for needle in _ALLOC:
-        if needle in head:
-            return f"{needle!r} in stderr"
+    if all(needle in text for needle in _ALLOC):
+        return "memory allocation abort in stderr"
     return ""
 
 
@@ -78,8 +82,8 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
             counted["declined"] += 1
             cases.append({"case": case, "status": row.get("status"), "rep": row.get("rep"),
                           "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
-                          "tree_pss_kb": row.get("tree_pss_kb"), "failures": [],
-                          "declined": declined_rows[key]})
+                          "tree_pss_kb": row.get("tree_pss_kb"), "sizes": {},
+                          "failures": [], "declined": declined_rows[key]})
             continue
         reasons = []
         if row.get("status") != "ok" or row.get("exit") != 0:
@@ -89,8 +93,11 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
             if not row.get(peak):
                 reasons.append(f"{peak} is null")
         for pattern, size in (row.get("sizes") or {}).items():
-            if not (size or {}).get("files"):
+            size = size or {}
+            if not size.get("files"):
                 reasons.append(f"sizes glob {pattern!r} matched nothing")
+            if not size.get("bytes"):
+                reasons.append(f"sizes glob {pattern!r} recorded no bytes")
         entry = {"case": case, "status": row.get("status"), "rep": row.get("rep"),
                  "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                  "tree_pss_kb": row.get("tree_pss_kb"),
