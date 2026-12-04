@@ -248,9 +248,14 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         "rep": rep, "status": res.get("status", "ok"),
         "wall_ms": res.get("wall_ms"), "user_ms": res.get("user_ms"),
         "sys_ms": res.get("sys_ms"), "cpu_ms": res.get("cpu_ms"),
-        # ru_maxrss: exact, per process. tree_pss_kb: sampled, shared pages split.
+        # ru_maxrss: exact, per process. tree_pss_kb: sampled, shared pages split;
+        # null when the poller never observed a process shorter than its interval.
         "maxrss_kb": res.get("maxrss_kb"), "tree_rss_kb": res.get("tree_rss_kb") or 0,
-        "tree_pss_kb": res.get("tree_pss_kb") or 0,
+        "tree_pss_kb": res.get("tree_pss_kb"),
+        "pss_samples": res.get("pss_samples"),
+        "pss_denied": res.get("pss_denied"),
+        "tree_samples": res.get("tree_samples"),
+        "pss_supported": res.get("pss_supported"),
         # The flags that change what rustc was asked to do, straight from argv.
         "env": toolchain_flags(case.run_cmd),
         "exit": res.get("exit"), "timed_out": res.get("timed_out", False),
@@ -268,6 +273,8 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         row["incr_dep_graph_bytes"] = incr["dep_graph_bytes"]
     if expect is not None:
         row["expect"] = expect
+    if res.get("tree_pss_unmeasured"):
+        row["tree_pss_unmeasured"] = res["tree_pss_unmeasured"]
     if fail:
         row["fail"] = fail
     return row

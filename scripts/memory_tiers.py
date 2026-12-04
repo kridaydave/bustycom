@@ -317,7 +317,10 @@ def main(argv=None):
             points.setdefault(variant, []).append({
                 "tier": name, "lines": lines,
                 "bytes": size.get("bytes") or 0,
-                "rss_kb": case["maxrss_kb"], "pss_kb": case.get("tree_pss_kb") or 0,
+                "rss_kb": case["maxrss_kb"],
+                # Null stays null: an unmeasured PSS endpoint must not enter the
+                # slope as a zero and invent a pss_kb_per_line.
+                "pss_kb": case.get("tree_pss_kb"),
             })
 
         # Only now, with this tier gated, decide whether anything larger is
