@@ -18,6 +18,8 @@ sys.path.insert(0, ROOT)
 
 from harness.core import artifacts as art         # noqa: E402
 from harness.core import exec as ex               # noqa: E402
+from harness.core import fixture                  # noqa: E402
+from harness.core import gate                     # noqa: E402
 from harness.core import plan as plan_mod         # noqa: E402
 from harness.core import probes, runner, stats    # noqa: E402
 from harness.core import cases as cases_mod       # noqa: E402
@@ -521,6 +523,293 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(st.resolve("latest"), run.path)
         self.assertEqual(st.load("latest").name, run.name)
         self.assertTrue(os.path.basename(st.baselines) == "baselines")
+
+
+class FixtureTest(unittest.TestCase):
+    """The memory fixture: same seed, same bytes; the cost centres are present."""
+
+    def gen(self, lines=2000, seed=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return fixture.generate(ROOT, None, lines=lines, dest_dir=tmp,
+                                seed=seed or 20261203), tmp
+
+    def test_the_same_seed_is_byte_identical(self):
+        one, _ = self.gen()
+        two, _ = self.gen()
+        self.assertEqual(one["sha256"], two["sha256"])
+        self.assertEqual(one["lines"], 2000)
+        self.assertGreater(one["files"], 3)
+
+    def test_a_different_seed_changes_the_bytes(self):
+        one, _ = self.gen()
+        two, _ = self.gen(seed=7)
+        self.assertNotEqual(one["sha256"], two["sha256"])
+
+    def test_the_line_count_is_exact(self):
+        for lines in (1200, 2000, 5000):
+            got, path = self.gen(lines=lines)
+            total = 0
+            for dirpath, _, names in os.walk(path):
+                for name in names:
+                    if name.endswith(".rs"):
+                        with open(os.path.join(dirpath, name)) as f:
+                            total += len(f.read().splitlines())
+            self.assertEqual(total, lines)
+            self.assertEqual(got["lines"], lines)
+
+    def test_the_crate_carries_the_cost_centres(self):
+        got, path = self.gen(lines=20000)
+        texts = {}
+        for dirpath, _, names in os.walk(os.path.join(path, "src")):
+            for name in names:
+                if name.endswith(".rs"):
+                    full = os.path.join(dirpath, name)
+                    with open(full) as f:
+                        texts[os.path.relpath(full, path)] = f.read()
+        leaves = [t for p, t in texts.items() if os.path.basename(p).startswith("m")
+                  and os.path.basename(p) != "mod.rs"]
+        self.assertEqual(len(leaves), got["leaves"])
+        for text in leaves:
+            # one marker type, one bounded impl, three monomorphised widths
+            self.assertIn("impl Kernel for Mark", text)
+            self.assertEqual(text.count("Cell::<Mark"), 3 * got["items"])
+            self.assertIn("#[inline]", text)
+        prelude = texts[os.path.join("src", "prelude.rs")]
+        self.assertIn("#[inline(always)]", prelude)
+        self.assertIn("impl<K: Kernel> Carrier<K> for u64", prelude)
+        # a module tree deeper than the level lib.rs declares
+        deepest = max(len(p.split(os.sep)) for p in texts)
+        self.assertGreaterEqual(deepest, 5)
+        # every module declared is a file that exists, and vice versa
+        declared = 0
+        for p, text in texts.items():
+            declared += text.count("pub mod ")
+        self.assertEqual(declared, len(texts) - 1)  # every file but lib.rs is declared once
+
+    def test_a_fanout_below_two_or_no_items_is_bad_input(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with self.assertRaises(SystemExit):
+            fixture.generate(ROOT, None, lines=1200, dest_dir=tmp, fanout=1)
+        with self.assertRaises(SystemExit):
+            fixture.generate(ROOT, None, lines=1200, dest_dir=tmp, leaf_items=0)
+
+    def test_a_malformed_field_is_bad_input_not_a_traceback(self):
+        # `definitions` is the shape check: a bad file is one JSON object and
+        # exit 2, never a ValueError traceback out of the driver.
+        base = {"name": "t", "seed": 20261203, "fanout": 8, "leaf_items": 8,
+                "ceiling_mb": 5500, "tiers": [{"name": "10k", "lines": 10000}]}
+        for field, value in (("seed", 0), ("fanout", True), ("leaf_items", "many"),
+                             ("tiers", [])):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            os.makedirs(os.path.join(tmp, "fixtures"))
+            with open(os.path.join(tmp, "fixtures", "tiers.json"), "w") as f:
+                json.dump(dict(base, **{field: value}), f)
+            with self.assertRaises(SystemExit) as caught:
+                fixture.definitions(tmp)
+            self.assertIn("tiers.json", str(caught.exception))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "fixtures"))
+        with open(os.path.join(tmp, "fixtures", "tiers.json"), "w") as f:
+            f.write("[1, 2]")
+        with self.assertRaises(SystemExit):
+            fixture.definitions(tmp)
+
+    def test_the_tier_definitions_are_ascending(self):
+        defs = fixture.definitions(ROOT)
+        names = [t["name"] for t in defs["tiers"]]
+        lines = [int(t["lines"]) for t in defs["tiers"]]
+        self.assertEqual(lines, sorted(lines))
+        for required in ("10k", "100k", "500k"):
+            self.assertIn(required, names)
+        self.assertEqual(names[-1], "1m")
+        self.assertGreaterEqual(int(defs["fanout"]), 2)
+        self.assertGreater(int(defs["ceiling_mb"]), 0)
+
+
+class GateTest(unittest.TestCase):
+    """The memory gate: both peaks present, every glob matched, nothing quietly missing."""
+
+    def row(self, **kw):
+        row = {"case": "10k/rlib", "group": "10k", "variant": "rlib", "rep": 1,
+               "status": "ok", "exit": 0, "timed_out": False, "err_head": "",
+               "maxrss_kb": 300_000, "tree_pss_kb": 290_000,
+               "sizes": {"*.rlib": {"bytes": 4096, "files": 1}}}
+        row.update(kw)
+        return row
+
+    def test_a_clean_row_passes(self):
+        got = gate.check([self.row()], expected=["10k/rlib"])
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["counts"], {"ok": 1, "failed": 0, "declined": 0})
+
+    def test_a_null_peak_fails(self):
+        got = gate.check([self.row(maxrss_kb=None)], expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertIn("maxrss_kb is null", got["failed"][0])
+        got = gate.check([self.row(tree_pss_kb=0)], expected=["10k/rlib"])
+        self.assertIn("tree_pss_kb is null", got["failed"][0])
+
+    def test_a_glob_that_matched_nothing_fails(self):
+        got = gate.check([self.row(sizes={"*.rlib": {"bytes": 0, "files": 0}})])
+        self.assertFalse(got["ok"])
+        self.assertIn("matched nothing", got["failed"][0])
+
+    def test_a_failed_case_fails(self):
+        got = gate.check([self.row(status="probe_failed", exit=None, maxrss_kb=None,
+                                  tree_pss_kb=None, fail="no table")])
+        self.assertFalse(got["ok"])
+        self.assertIn("probe_failed", got["failed"][0])
+
+    def test_a_declined_case_is_recorded_not_gated(self):
+        got = gate.check([self.row()], expected=["10k/rlib", "1m/rlib"],
+                         declined={"1m/rlib": "projected 7000 MB, above the ceiling"})
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["counts"]["declined"], 1)
+        self.assertEqual(got["declined"]["1m/rlib"], "projected 7000 MB, above the ceiling")
+
+    def test_a_case_the_plan_scheduled_and_nothing_recorded_fails(self):
+        got = gate.check([self.row()], expected=["10k/rlib", "10k/metadata"])
+        self.assertFalse(got["ok"])
+        self.assertIn("no sample was recorded", got["failed"][0])
+
+    def test_a_compiler_killed_for_memory_is_the_one_declined_metric(self):
+        rows = [self.row(exit=137, maxrss_kb=None, tree_pss_kb=None)]
+        spent = gate.exhausted_cases(rows)
+        self.assertEqual(list(spent), ["10k/rlib"])
+        self.assertIn("killed", spent["10k/rlib"])
+        got = gate.check(rows, expected=["10k/rlib"])
+        self.assertTrue(got["ok"])
+        self.assertEqual(list(got["declined_rows"]), ["10k/rlib rep 1"])
+        self.assertEqual(got["counts"]["declined"], 1)
+
+    def test_a_memory_abort_is_found_at_the_end_of_a_long_stderr(self):
+        stderr = "warning: unused\n" * 400 + "memory allocation of 8 bytes failed\n"
+        rec = ex.finish({"stdout": "", "stderr": stderr}, capture_head=4096)
+        self.assertTrue(rec["stderr_tail"].endswith("bytes failed\n"))
+        self.assertNotIn("memory allocation", rec["stderr_head"])
+        row = {"exit": 134, "timed_out": False,
+               "err_head": rec["stderr_head"][:400], "err_tail": rec["stderr_tail"]}
+        self.assertIn("memory allocation", gate.exhaustion(row))
+
+    def test_an_ok_row_that_merely_mentions_out_of_memory_is_not_a_ceiling(self):
+        row = self.row(exit=1, err_head="error: probe said out of memory and cannot allocate memory")
+        self.assertEqual(gate.exhaustion(row), "")
+        self.assertFalse(gate.check([row])["ok"])
+
+    def test_a_glob_that_recorded_files_but_no_bytes_fails(self):
+        got = gate.check([self.row(sizes={"*.rlib": {"bytes": None, "files": 3}})])
+        self.assertFalse(got["ok"])
+        self.assertIn("recorded no bytes", got["failed"][0])
+
+    def test_an_incremental_row_with_a_zero_dep_graph_fails(self):
+        # `incremental_stats` returns zeros for a missing cache, so an incremental
+        # case that wrote nothing must fail rather than pass as a measured floor.
+        row = self.row(incr_dir="/tmp/x/cache", incr_bytes=0, incr_dep_graph_bytes=0)
+        got = gate.check([row])
+        self.assertFalse(got["ok"])
+        self.assertIn("incremental dep graph recorded no bytes", got["failed"][0])
+
+    def test_a_declined_row_carries_the_same_keys_as_an_ok_row(self):
+        got = gate.check([self.row(exit=137, maxrss_kb=None, tree_pss_kb=None)],
+                         expected=["10k/rlib"])
+        ok = gate.check([self.row()])["cases"][0]
+        self.assertIn("sizes", got["cases"][0])
+        self.assertEqual(set(got["cases"][0]) - {"declined"}, set(ok))
+
+    def test_the_floor_cannot_be_declined(self):
+        # `rustc --version` never needs the runner's memory: a killed floor sample
+        # is a broken measurement, so the floor gate refuses the decline.
+        row = self.row(case="floor/rustc_version", group="floor",
+                       variant="rustc_version", exit=137, maxrss_kb=None, tree_pss_kb=None)
+        self.assertTrue(gate.check([row], expected=["floor/rustc_version"])["ok"])
+        got = gate.check([row], expected=["floor/rustc_version"], declinable=False)
+        self.assertFalse(got["ok"])
+        self.assertIn("exit=137", got["failed"][0])
+
+    def test_a_bare_abort_is_a_failure_not_a_ceiling(self):
+        # rustc aborts with SIGABRT on a stack overflow and prints no allocation
+        # text; that is a compiler crash, not the runner's memory.
+        row = self.row(exit=134, err_head="thread 'rustc' has overflowed its stack")
+        self.assertEqual(gate.exhausted_cases([row]), {})
+        self.assertFalse(gate.check([row])["ok"])
+
+    def test_a_sibling_rep_is_not_excused_by_its_case_being_declined(self):
+        rows = [self.row(exit=137, maxrss_kb=None, tree_pss_kb=None),
+                self.row(rep=2, exit=1, err_head="error: expected one of `!`")]
+        got = gate.check(rows, expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertEqual(list(got["declined_rows"]), ["10k/rlib rep 1"])
+        self.assertEqual(len(got["failed"]), 1)
+        self.assertIn("rep 2", got["failed"][0])
+
+    def test_a_timeout_or_a_compile_error_is_not_a_declined_metric(self):
+        # The runner records status=ok for any nonzero exit, so the exit code and
+        # stderr decide this, and neither of these is a memory ceiling.
+        for row in (self.row(exit=None, timed_out=True, maxrss_kb=None),
+                    self.row(exit=1, err_head="error: expected one of `!`")):
+            self.assertEqual(gate.exhausted_cases([row]), {})
+            self.assertFalse(gate.check([row])["ok"])
+
+    def test_an_allocation_failure_declines_only_its_own_row(self):
+        rows = [self.row(exit=134, err_head="memory allocation of 8 bytes failed"),
+                self.row(case="10k/metadata", variant="metadata",
+                         sizes={"*.rmeta": {"bytes": 0, "files": 0}})]
+        spent = gate.exhausted_cases(rows)
+        got = gate.check(rows, expected=["10k/rlib", "10k/metadata"])
+        self.assertEqual(list(spent), ["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertTrue(any("matched nothing" in f for f in got["failed"]))
+
+    def test_slope_reads_bytes_per_line_and_the_floor_crossing(self):
+        points = [
+            {"tier": "10k", "lines": 10_000, "bytes": 100_000, "rss_kb": 60_000, "pss_kb": 55_000},
+            {"tier": "100k", "lines": 100_000, "bytes": 1_000_000, "rss_kb": 240_000, "pss_kb": 200_000},
+        ]
+        got = gate.slope(points, floor_kb=30_000)
+        self.assertEqual(got["pairs"][0]["bytes_per_line"], 10.0)
+        self.assertEqual(got["pairs"][0]["rss_kb_per_line"], 2.0)
+        self.assertEqual(got["overall"]["bytes_per_line"], 10.0)
+        # 30_000 kB of floor at 2 kB per line: the floor dominates below 15k lines.
+        self.assertEqual(got["floor_cross_lines"], 15_000)
+
+
+class MemoryPlanTest(unittest.TestCase):
+    def test_the_plan_measures_every_tier_with_both_peaks_and_bytes(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        names = [t["name"] for t in fixture.definitions(ROOT)["tiers"]]
+        self.assertEqual({c.group for c in p.cases}, set(names) | {"floor"})
+        for name in names:
+            variants = {c.variant: c for c in p.cases if c.group == name}
+            self.assertIn("rlib", variants)
+            self.assertIn("metadata", variants)
+            for case in variants.values():
+                self.assertTrue(case.sizes, f"{case.id} must record artifact bytes")
+                self.assertIn("--crate-type", case.run_cmd)
+        self.assertTrue(any(c.incremental for c in p.cases))
+        floor = [c for c in p.cases if c.group == "floor"][0]
+        self.assertEqual(floor.run_cmd, ["rustc", "--version"])
+
+    def test_the_incremental_case_is_warm_only(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        incr = [c for c in p.cases if c.incremental]
+        self.assertTrue(incr)
+        for case in incr:
+            # A `pre` that wipes the cache ahead of the case would make every
+            # measured rep cold, so the case is warm-only: one warmup brings it in.
+            self.assertEqual(case.pre, [])
+            self.assertGreaterEqual(case.warmup, 1)
+            self.assertGreaterEqual(case.reps, 5)
+
+    def test_the_plan_does_not_gate_wall_or_run_heavy_cases_locally(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        # Every case carries its own timeout, so a hung runner cannot wedge the job.
+        self.assertTrue(all(c.timeout_s >= 60 for c in p.cases))
+        # Peaks are what a busy host can still claim: a run only needs one rep for them.
+        self.assertTrue(all(1 <= c.reps <= 7 for c in p.cases))
 
 
 if __name__ == "__main__":

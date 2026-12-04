@@ -31,8 +31,13 @@ def parse_time_passes(stderr: str) -> list:
     return passes
 
 
-def check_expect(pattern: str, text: str) -> dict:
-    """A probe assertion: a substring or regex the captured stderr must match."""
+def check_expect(pattern: str, text: str, total: int = None) -> dict:
+    """A probe assertion: a substring or regex the captured stderr must match.
+
+    `text` is the head and the tail of stderr joined, so a line rustc writes last
+    is seen even when the buffer is longer than the capture; `total` is the whole
+    stderr's length for the failure message, since the joined text is not all of it.
+    """
     text = text or ""
     out = {"pattern": pattern, "ok": True, "reason": ""}
     if pattern in text:

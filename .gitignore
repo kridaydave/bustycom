@@ -6,3 +6,7 @@ results/artifacts/
 # harness output
 runs/
 baselines/
+# generated memory fixtures: only the generator and fixtures/tiers.json are committed
+bench/fixture/
+# CI memory artifact directory
+memory/

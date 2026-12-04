@@ -186,6 +186,10 @@ def finish(rec: dict, capture_head: int = 0) -> dict:
     rec["stdout_bytes"], rec["stderr_bytes"] = len(out), len(err)
     rec["stdout_head"] = out[:capture_head] if capture_head else ""
     rec["stderr_head"] = err[:capture_head] if capture_head else ""
+    # The tail as well as the head: a compiler's last words before an abort are at
+    # the end of stderr, and an abort message at the start of a long log is not
+    # something rustc writes. Without this a memory abort is invisible.
+    rec["stderr_tail"] = err[-400:] if capture_head and len(err) > 400 else ""
     return rec
 
 

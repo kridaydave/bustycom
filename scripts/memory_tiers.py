@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Measure the memory tiers in CI, gate the peaks, and stop at the runner's ceiling.
+
+For each tier, ascending by line count: generate the crate from
+`fixtures/tiers.json`, run the `costs-10x` plan against that one tier, then gate
+every case -- both peaks present, every sizes glob matched, no failure that is
+not a declined metric. Wall time is never read here.
+
+The only declined metric is a case the kernel killed for memory: its reason is
+recorded and nothing else is excused, so a missing PSS or a compile error still
+fails the job. A larger tier is only attempted while the measured slope says its
+peak RSS stays under the ceiling -- the last measured point plus the last
+measured rss_kb-per-line, never the line count alone. The first tier that uses
+the runner's memory becomes the recorded ceiling and every larger tier is
+declined with that measured reason.
+
+One JSON object on stdout, also written to `<out>/gate.json`. Exit 0 every gated
+tier passed, 2 a case failed for a reason that is not a declined metric, 3 a
+budget ran out.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from harness.core import fixture, gate, util  # noqa: E402
+
+PLAN = "costs-10x"
+FLOOR_CASE = "floor/rustc_version"
+
+
+def _busty(*argv, timeout=None):
+    cmd = [os.path.join(ROOT, "busty")] + list(argv)
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+
+
+def _json(stdout):
+    try:
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def plan_cases():
+    """The expanded plan: case ids and the exact argv each one runs."""
+    done = _busty("plan", PLAN, "--json")
+    data = _json(done.stdout)
+    if data is None:
+        raise SystemExit(f"busty plan {PLAN} printed no JSON: {done.stderr.strip()[:400]}")
+    return data
+
+
+def _rows(path):
+    return util.read_jsonl(os.path.join(path, "samples.jsonl"))
+
+
+def _summary_json(path):
+    return util.read_json(os.path.join(path, "summary.json"), {}) or {}
+
+
+def _median(entry, key):
+    value = (entry.get(key) or {}).get("median")
+    return None if value is None else value
+
+
+def _case_peaks(summary, group):
+    out = {}
+    for variant, entry in (summary.get(group) or {}).items():
+        sizes = {pattern: {"bytes": _median(size, "bytes"), "files": _median(size, "files")}
+                 for pattern, size in (entry.get("sizes") or {}).items()}
+        rss_mb, pss_mb = _median(entry, "rss_mb"), _median(entry, "tree_pss_mb")
+        out[variant] = {
+            "case": f"{group}/{variant}",
+            "n": entry.get("n"), "n_ok": entry.get("n_ok"),
+            "maxrss_kb": None if rss_mb is None else round(rss_mb * 1024),
+            "tree_pss_kb": None if pss_mb is None else round(pss_mb * 1024),
+            "sizes": sizes,
+        }
+        incr = entry.get("incremental")
+        if incr:
+            out[variant]["incremental"] = {
+                "cache_bytes": _median(incr, "cache_bytes"),
+                "dep_graph_bytes": _median(incr, "dep_graph_bytes"),
+            }
+    return out
+
+
+def _project(points, lines):
+    """The next tier's peak RSS from the last two measured points, or None."""
+    points = sorted((p for p in points if p.get("lines")), key=lambda p: p["lines"])
+    if len(points) < 2:
+        return None
+    a, b = points[-2], points[-1]
+    delta = b["lines"] - a["lines"]
+    if not delta or not b.get("rss_kb"):
+        return None
+    slope = (b["rss_kb"] - a["rss_kb"]) / delta
+    return b["rss_kb"] + slope * (lines - b["lines"])
+
+
+def _mb(kb):
+    return "-" if not kb else f"{kb / 1024:.1f} MB"
+
+
+def _bytes(n):
+    if not n:
+        return "-"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def _summary(payload) -> str:
+    """Markdown for the workflow's job summary: peaks, bytes, and the slope."""
+    lines = ["### memory tiers", ""]
+    if payload.get("floor_kb"):
+        lines += [f"floor {_mb(payload['floor_kb'])} (`rustc --version`, exact `ru_maxrss`)"
+                  f" · ceiling {payload.get('ceiling_mb')} MB", ""]
+    lines.append("| Tier | Lines | rlib peak RSS | rlib peak PSS | rlib bytes | rmeta bytes |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for tier in payload.get("tiers") or []:
+        rlib = (tier.get("cases") or {}).get("rlib") or {}
+        meta = (tier.get("cases") or {}).get("metadata") or {}
+
+        def size(case, glob):
+            return _bytes(((case.get("sizes") or {}).get(glob) or {}).get("bytes"))
+
+        lines.append(f"| {tier['tier']} | {tier['lines']:,} | {_mb(rlib.get('maxrss_kb'))} | "
+                     f"{_mb(rlib.get('tree_pss_kb'))} | {size(rlib, '*.rlib')} | "
+                     f"{size(meta, '*.rmeta')} |")
+    for name, declined in (payload.get("declined") or {}).items():
+        lines += ["", f"- **{name} declined** — {declined}"]
+    for variant, table in (payload.get("slope") or {}).items():
+        overall = table.get("overall")
+        if not overall:
+            continue
+        lines += ["", f"{variant}: {overall['bytes_per_line']} bytes/line, "
+                      f"{overall['rss_kb_per_line']} kB/line between {overall['from']} and "
+                      f"{overall['to']}" +
+                      (f"; the fixed floor stops dominating at {table['floor_cross_lines']:,} "
+                       f"lines" if table.get("floor_cross_lines") else "")]
+    for tier in payload.get("tiers") or []:
+        for key, why in ((tier.get("gate") or {}).get("declined_rows") or {}).items():
+            lines += ["", f"- {key} {why}"]
+    for failure in payload.get("failed") or []:
+        lines += ["", f"**failed** {failure}"]
+    if payload.get("error"):
+        lines += ["", f"**error** {payload['error']}"]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="memory_tiers", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tiers", help="comma-separated tier names; default: every tier in "
+                                    "fixtures/tiers.json, ascending")
+    ap.add_argument("--budget-s", type=float, default=900, help="wall budget per tier run")
+    ap.add_argument("--out", default="memory")
+    ap.add_argument("--ceiling-mb", type=float)
+    ap.add_argument("--progress", action="store_true")
+    args = ap.parse_args(argv)
+
+    def log(message):
+        if args.progress:
+            print(message, file=sys.stderr, flush=True)
+
+    out = os.path.join(ROOT, args.out)
+    os.makedirs(out, exist_ok=True)
+    ceiling_mb = args.ceiling_mb or 5500.0
+
+    def finish(payload, code):
+        payload["ceiling_mb"] = ceiling_mb
+        util.write_json(os.path.join(out, "gate.json"), payload)
+        with open(os.path.join(out, "summary.md"), "w") as f:
+            f.write(_summary(payload))
+        json.dump(payload, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        sys.exit(code)
+
+    def bad(message, **extra):
+        # Bad input is one JSON object and exit 2, never a bare stderr line.
+        finish({"ok": False, "error": message, **extra}, 2)
+
+    try:
+        defs = fixture.definitions(ROOT)
+        ceiling_mb = args.ceiling_mb or float(defs.get("ceiling_mb") or 5500)
+        names = [t["name"] for t in defs["tiers"]]
+        if args.tiers:
+            wanted = [t.strip() for t in args.tiers.split(",") if t.strip()]
+            names = [n for n in names if n in wanted]
+            missing = [n for n in wanted if n not in names]
+            if missing:
+                raise SystemExit(f"busty: no such tier: {', '.join(missing)}")
+        by_tier = {t["name"]: int(t["lines"]) for t in defs["tiers"]}
+        cases = plan_cases()
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            bad(exc.code)
+        raise
+
+    expected, commands = {}, {}
+    for case in cases.get("cases") or []:
+        group = case.get("group")
+        if group in by_tier:
+            expected.setdefault(group, []).append(case["id"])
+            commands.setdefault(group, {})[case.get("variant")] = case.get("run")
+
+    util.write_json(os.path.join(out, "plan.json"), cases)
+
+    # The floor first: `rustc --version` alone. Its exact per-process peak is what
+    # every tier's slope has to outweigh, so it is gated like any other case.
+    log("floor")
+    done = _busty("run", "--plan", PLAN, "--only", "floor", "--budget-s", "120", "--json")
+    floor_run = _json(done.stdout)
+    if done.returncode == 3:
+        finish({"ok": False, "error": "the floor run ran out of its 120 s budget"}, 3)
+    if not (floor_run or {}).get("path"):
+        bad("the floor run produced no run directory",
+            detail=(floor_run or {}).get("error") or (done.stderr or "").strip()[-800:])
+    floor_rows = _rows(floor_run["path"])
+    # The floor cannot decline: `rustc --version` never needs the runner's memory,
+    # so a killed floor sample is a broken measurement, not a ceiling. Every rep the
+    # plan scheduled has to be present as well, or the floor is averaged over
+    # whatever survived.
+    floor_reps = next((int(c.get("reps") or 0) for c in cases.get("cases") or []
+                       if c.get("id") == FLOOR_CASE), 0)
+    floor_gate = gate.check(floor_rows, expected=[FLOOR_CASE], declinable=False)
+    if not floor_gate["ok"] or floor_gate["declined_rows"] or             (floor_reps and floor_gate["counts"]["ok"] < floor_reps):
+        failed = list(floor_gate["failed"])
+        for key, why in floor_gate["declined_rows"].items():
+            failed.append(f"{key}: {why} (the floor cannot be declined)")
+        if floor_reps and floor_gate["counts"]["ok"] < floor_reps:
+            failed.append(f"{FLOOR_CASE}: {floor_gate['counts']['ok']} of {floor_reps} "
+                          f"floor reps recorded")
+        finish({"ok": False, "error": "the floor case failed the gate",
+                "failed": failed, "floor": floor_gate}, 2)
+    floor_kb = round(sum(r["maxrss_kb"] for r in floor_rows if r.get("maxrss_kb"))
+                     / len([r for r in floor_rows if r.get("maxrss_kb")]))
+
+    tiers, declined, points, failures = [], {}, {}, []
+    ceiling, budget_out = None, False
+    for name in names:
+        if ceiling is not None:
+            declined[name] = ceiling["reason"]
+            continue
+        lines = by_tier[name]
+        if not expected.get(name):
+            failures.append(f"{name}: the plan scheduled no cases for this tier")
+            break
+        log(f"generate {name}")
+        try:
+            generated = fixture.generate(ROOT, name)
+        except SystemExit as exc:
+            # A tier that cannot be generated is bad input: one JSON object and
+            # exit 2, not a bare stderr line with plan.json written and no gate.json.
+            if isinstance(exc.code, str):
+                failures.append(f"{name}: {exc.code}")
+                break
+            raise
+        log(f"run {name}")
+        done = _busty("run", "--plan", PLAN, "--only", name, "--budget-s",
+                      str(args.budget_s), "--json")
+        run = _json(done.stdout)
+        if not (run or {}).get("path"):
+            failures.append(f"{name}: busty run produced no run directory: "
+                            f"{(run or {}).get('error') or (done.stderr or '').strip()[:300]}")
+            break
+        if done.returncode == 3:
+            failures.append(f"{name}: the {args.budget_s:g} s budget ran out "
+                            f"({run.get('counts')})")
+            budget_out = True
+            break
+        util.write_json(os.path.join(out, f"run-{name}.json"), run)
+        rows, summary = _rows(run["path"]), _summary_json(run["path"])
+        # The gate decides per row: a sample the kernel killed for memory is a
+        # declined metric, every other failure this tier recorded is real and must
+        # not be excused by a ceiling.
+        spent = gate.exhausted_cases(rows)
+        gated = gate.check(rows, expected=expected.get(name, []))
+        peaks = _case_peaks(summary, name)
+        peak_kb = max((p.get("maxrss_kb") or 0) for p in peaks.values()) if peaks else 0
+        record = {"tier": name, "lines": lines, "generated": generated,
+                  "run": run.get("run"), "path": run["path"], "commands": commands.get(name),
+                  "cases": peaks, "peak_mb": round(peak_kb / 1024, 1) if peak_kb else None,
+                  "gate": gated}
+        tiers.append(record)
+        if not gated["ok"]:
+            failures.extend(gated["failed"])
+            break
+        if not gated["counts"]["ok"]:
+            failures.append(f"{name}: every case was declined, so the tier measured "
+                            f"nothing to success ({gated['counts']})")
+            break
+        if not peak_kb:
+            # A tier that measured nothing must not be recorded as measured: the
+            # empty table row is the same silent no-op this plan exists to expose.
+            failures.append(f"{name}: no case recorded a peak RSS, so the tier measured "
+                            f"nothing ({gated['counts']})")
+            break
+        for variant, case in peaks.items():
+            if case.get("case") in spent or not case.get("maxrss_kb"):
+                continue
+            size = next(iter((case.get("sizes") or {}).values()), {})
+            points.setdefault(variant, []).append({
+                "tier": name, "lines": lines,
+                "bytes": size.get("bytes") or 0,
+                "rss_kb": case["maxrss_kb"], "pss_kb": case.get("tree_pss_kb") or 0,
+            })
+
+        # Only now, with this tier gated, decide whether anything larger is
+        # runnable: either this tier already used the runner's memory, or the
+        # measured slope says the next one would.
+        bigger = [n for n in names if by_tier[n] > lines and n not in declined]
+        reason = None
+        if spent:
+            reason = f"died allocating ({next(iter(spent.values()))}); larger tiers declined"
+        elif peak_kb and peak_kb / 1024 >= ceiling_mb:
+            reason = (f"peaked at {record['peak_mb']} MB, at or above the {ceiling_mb:g} MB "
+                      f"the runner can hold; larger tiers declined")
+        elif bigger:
+            projected = _project(points.get("rlib", []), by_tier[bigger[0]])
+            if projected and projected / 1024 >= ceiling_mb:
+                reason = (f"{bigger[0]} declined: projected {round(projected / 1024, 1)} MB "
+                          f"from the measured {record['peak_mb']} MB at {lines} lines, above "
+                          f"the {ceiling_mb:g} MB ceiling")
+        if reason:
+            ceiling = {"tier": name, "lines": lines, "peak_mb": record["peak_mb"],
+                       "ceiling_mb": ceiling_mb, "reason": reason}
+            if record["peak_mb"] and record["peak_mb"] >= ceiling_mb:
+                record["at_ceiling"] = True
+            for larger in bigger:
+                declined[larger] = reason
+
+    # The loop stops at the first tier that fails, so the tiers below it were never
+    # run: naming them keeps "not measured" from reading as a measured tier, and
+    # keeps the ceiling decision honest when it never got made.
+    attempted = {tier["tier"] for tier in tiers}
+    not_attempted = [n for n in names if n not in attempted and n not in declined]
+    if failures and not_attempted:
+        stopped = tiers[-1]["tier"] if tiers else "the first tier"
+        failures.append(f"{', '.join(not_attempted)}: not attempted, the run stopped at {stopped}")
+
+    slopes = {variant: gate.slope(pts, floor_kb=floor_kb)
+              for variant, pts in sorted(points.items())}
+    payload = {"ok": not failures, "floor_kb": floor_kb, "declined": declined,
+               "not_attempted": not_attempted, "tiers": tiers, "slope": slopes,
+               "failed": failures}
+    finish(payload, 3 if budget_out else (0 if payload["ok"] else 2))
+
+
+if __name__ == "__main__":
+    main()
