@@ -232,8 +232,10 @@ def main(argv=None):
     floor_reps = next((int(c.get("reps") or 0) for c in cases.get("cases") or []
                        if c.get("id") == FLOOR_CASE), 0)
     floor_gate = gate.check(floor_rows, expected=[FLOOR_CASE], declinable=False)
-    if not floor_gate["ok"] or (floor_reps and floor_gate["counts"]["ok"] < floor_reps):
+    if not floor_gate["ok"] or floor_gate["declined_rows"] or             (floor_reps and floor_gate["counts"]["ok"] < floor_reps):
         failed = list(floor_gate["failed"])
+        for key, why in floor_gate["declined_rows"].items():
+            failed.append(f"{key}: {why} (the floor cannot be declined)")
         if floor_reps and floor_gate["counts"]["ok"] < floor_reps:
             failed.append(f"{FLOOR_CASE}: {floor_gate['counts']['ok']} of {floor_reps} "
                           f"floor reps recorded")
@@ -253,7 +255,15 @@ def main(argv=None):
             failures.append(f"{name}: the plan scheduled no cases for this tier")
             break
         log(f"generate {name}")
-        generated = fixture.generate(ROOT, name)
+        try:
+            generated = fixture.generate(ROOT, name)
+        except SystemExit as exc:
+            # A tier that cannot be generated is bad input: one JSON object and
+            # exit 2, not a bare stderr line with plan.json written and no gate.json.
+            if isinstance(exc.code, str):
+                failures.append(f"{name}: {exc.code}")
+                break
+            raise
         log(f"run {name}")
         done = _busty("run", "--plan", PLAN, "--only", name, "--budget-s",
                       str(args.budget_s), "--json")

@@ -595,6 +595,29 @@ class FixtureTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fixture.generate(ROOT, None, lines=1200, dest_dir=tmp, leaf_items=0)
 
+    def test_a_malformed_field_is_bad_input_not_a_traceback(self):
+        # `definitions` is the shape check: a bad file is one JSON object and
+        # exit 2, never a ValueError traceback out of the driver.
+        base = {"name": "t", "seed": 20261203, "fanout": 8, "leaf_items": 8,
+                "ceiling_mb": 5500, "tiers": [{"name": "10k", "lines": 10000}]}
+        for field, value in (("seed", 0), ("fanout", True), ("leaf_items", "many"),
+                             ("tiers", [])):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            os.makedirs(os.path.join(tmp, "fixtures"))
+            with open(os.path.join(tmp, "fixtures", "tiers.json"), "w") as f:
+                json.dump(dict(base, **{field: value}), f)
+            with self.assertRaises(SystemExit) as caught:
+                fixture.definitions(tmp)
+            self.assertIn("tiers.json", str(caught.exception))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "fixtures"))
+        with open(os.path.join(tmp, "fixtures", "tiers.json"), "w") as f:
+            f.write("[1, 2]")
+        with self.assertRaises(SystemExit):
+            fixture.definitions(tmp)
+
     def test_the_tier_definitions_are_ascending(self):
         defs = fixture.definitions(ROOT)
         names = [t["name"] for t in defs["tiers"]]
@@ -769,6 +792,17 @@ class MemoryPlanTest(unittest.TestCase):
         self.assertTrue(any(c.incremental for c in p.cases))
         floor = [c for c in p.cases if c.group == "floor"][0]
         self.assertEqual(floor.run_cmd, ["rustc", "--version"])
+
+    def test_the_incremental_case_is_warm_only(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        incr = [c for c in p.cases if c.incremental]
+        self.assertTrue(incr)
+        for case in incr:
+            # A `pre` that wipes the cache ahead of the case would make every
+            # measured rep cold, so the case is warm-only: one warmup brings it in.
+            self.assertEqual(case.pre, [])
+            self.assertGreaterEqual(case.warmup, 1)
+            self.assertGreaterEqual(case.reps, 5)
 
     def test_the_plan_does_not_gate_wall_or_run_heavy_cases_locally(self):
         p = plan_mod.load("costs-10x", ROOT)

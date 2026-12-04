@@ -93,7 +93,7 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         built[case.id] = res["exit"] == 0
         if not built[case.id]:
             run.artifact(os.path.join(case.id.replace("/", "_"), "build.err"),
-                         res.get("stderr_head", ""))
+                         _stderr(res))
             log(f"build failed {case.id}")
 
     # Warmup pass, once per case, before any measured sample.
@@ -146,7 +146,8 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
         sizes = art.glob_sizes(case.out_dir_path(plan.root), case.sizes) if case.sizes else None
         incr = art.incremental_stats(_abs(case.incremental, plan.root)) \
             if case.incremental else None
-        expect = (probes.check_expect(case.expect_stderr, res.get("stderr_head", ""))
+        expect = (probes.check_expect(case.expect_stderr, _stderr(res),
+                                      total=res.get("stderr_bytes"))
                   if case.expect_stderr else None)
         probe_fail = (_probe(case, res, run, numbers, plan.root, profile_seen)
                       if case.kind == "probe" else None)
@@ -269,6 +270,12 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
     return row
 
 
+def _stderr(res) -> str:
+    """Head and tail of stderr joined: `-Z time-passes` and an abort print last."""
+    head, tail = res.get("stderr_head") or "", res.get("stderr_tail") or ""
+    return head + ("\n" + tail if tail else "")
+
+
 def _out_bytes(case, root: str) -> int:
     total = 0
     for path in case.binaries:
@@ -289,7 +296,7 @@ def _artifacts(case, rep, res, run):
 
 def _probe(case, res, run, numbers, root: str, seen=None) -> str:
     """Record a probe's numbers. Returns a failure reason, or "" when it wrote them."""
-    out, err = res.get("stdout_head", ""), res.get("stderr_head", "")
+    out, err = res.get("stdout_head", ""), _stderr(res)
     run.artifact(os.path.join(case.id.replace("/", "_"), "stdout.txt"), out)
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
     if case.variant == "self_profile":

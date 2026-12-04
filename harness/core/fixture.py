@@ -133,31 +133,64 @@ pub fn run() -> u64 {{
 """
 
 
+def _int(value, what: str) -> int:
+    """A plan field that has to be a bare integer, or the documented bad input."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise SystemExit(f"busty: {DEFINITIONS} {what} must be an integer, got {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise SystemExit(f"busty: {DEFINITIONS} {what} must be an integer, got {value!r}")
+
+
 def definitions(root: str) -> dict:
-    """`fixtures/tiers.json`, validated: a seed, a fanout, and named line counts."""
+    """`fixtures/tiers.json`, validated: a seed, a fanout, and named line counts.
+
+    Every field is checked by shape here, so a malformed file is one JSON object
+    and exit 2 through the CLI rather than a bare `ValueError` traceback: `lines`,
+    `fanout`, `leaf_items` and `seed` have to be bare integers, `ceiling_mb` a
+    number, and a tier a name with a positive line count.
+    """
     path = os.path.join(root, DEFINITIONS)
     try:
         with open(path) as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
         raise SystemExit(f"busty: cannot read {DEFINITIONS}: {exc}")
+    if not isinstance(data, dict):
+        raise SystemExit(f"busty: {DEFINITIONS} must be one JSON object")
     tiers = data.get("tiers") or []
-    if not tiers:
+    if not isinstance(tiers, list) or not tiers:
         raise SystemExit(f"busty: {DEFINITIONS} names no tiers")
     seen = set()
     for tier in tiers:
-        name, lines = str(tier.get("name") or ""), int(tier.get("lines") or 0)
-        if not name or lines <= 0:
-            raise SystemExit(f"busty: tier {tier!r} needs a name and a positive line count")
+        if not isinstance(tier, dict):
+            raise SystemExit(f"busty: tier {tier!r} must be an object")
+        name = str(tier.get("name") or "")
+        if not name:
+            raise SystemExit(f"busty: tier {tier!r} needs a name")
+        lines = _int(tier.get("lines") or 0, f"tier {name!r} lines")
+        if lines <= 0:
+            raise SystemExit(f"busty: tier {name!r} needs a positive line count")
         if name in seen:
             raise SystemExit(f"busty: duplicate tier {name!r} in {DEFINITIONS}")
         seen.add(name)
-    if int(data.get("fanout") or 0) < 2:
+    if _int(data.get("fanout") or 0, "fanout") < 2:
         raise SystemExit(f"busty: {DEFINITIONS} needs fanout >= 2")
-    if int(data.get("leaf_items") or 0) < 1:
+    if _int(data.get("leaf_items") or 0, "leaf_items") < 1:
         raise SystemExit(f"busty: {DEFINITIONS} needs leaf_items >= 1")
-    if int(data.get("seed") or 0) == 0:
+    if _int(data.get("seed") or 0, "seed") == 0:
         raise SystemExit(f"busty: {DEFINITIONS} needs a non-zero seed")
+    ceiling = data.get("ceiling_mb")
+    if ceiling is not None:
+        if isinstance(ceiling, bool):
+            raise SystemExit(f"busty: {DEFINITIONS} ceiling_mb must be a number, got {ceiling!r}")
+        try:
+            ceiling = float(ceiling)
+        except (TypeError, ValueError):
+            raise SystemExit(f"busty: {DEFINITIONS} ceiling_mb must be a number, got {ceiling!r}")
+        if ceiling <= 0:
+            raise SystemExit(f"busty: {DEFINITIONS} ceiling_mb must be positive")
     return data
 
 

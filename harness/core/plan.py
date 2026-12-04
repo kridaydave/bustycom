@@ -384,7 +384,11 @@ def costs_10x(root: str) -> dict:
                 "--crate-type", "lib", fixture.dest(root, first) + "/src/lib.rs",
                 "-o", f"{d}/fixture-{first}.rlib"],
         "incremental": f"{d}/cache", "out_dir": d, "sizes": ["*.rlib"],
-        "reps": 2, "warmup": 0, "timeout_s": 1800,
+        # `costs` measures its incremental case the same way: the warmup creates the
+        # cache once and every measured rep is a warm increment, so the dep-graph
+        # floor is neither a cold build nor a cold/warm blend. No `pre`: that runs
+        # before every measured rep and would make all of them cold.
+        "reps": 7, "warmup": 1, "timeout_s": 1800,
         "note": "one incremental cache across the reps: the dep-graph floor",
     })
     return {"name": "costs-10x", "slug": "costs10x", "order": "interleaved",

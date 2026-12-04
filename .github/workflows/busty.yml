@@ -29,7 +29,10 @@ jobs:
   memory:
     runs-on: ubuntu-24.04
     needs: selftest
-    timeout-minutes: 120
+    # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
+    # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
+    # gate.json, so the exit-3 contract would never be reachable.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,8 +47,8 @@ jobs:
 
       - name: Generate the tiers, measure the peaks, gate them
         # Peak RSS and byte counts only. Wall is recorded and never gated: a
-        # shared runner cannot claim it, and 10x of every peak we have measured
-        # is smaller than rustc's own process floor, so the crate has to be big.
+        # shared runner cannot claim it. A tenth of every hello and mid peak is
+        # below rustc's own process floor, so the crate has to be big.
         run: ./scripts/memory_tiers.py --out memory --budget-s 1800 --progress
 
       - name: Keep the peaks

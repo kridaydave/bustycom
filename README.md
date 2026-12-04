@@ -55,9 +55,14 @@ and `AGENTS.md`.
 
 ## Memory fixture
 
-Ten times of every peak we have measured is smaller than rustc's own process
-floor (30.4 MB for `rustc --version`), so a memory claim cannot be made on hello
-or mid. `fixtures/tiers.json` names line counts that can express it — 10k, 100k,
+A 10x memory target is a tenth of a measured peak, and a tenth of every hello
+and mid peak we have measured (67.7-206.6 MB) is below rustc's own process floor
+(30.4 MB for `rustc --version`, 36% of the default hello peak and 17% of mid's).
+Equivalently, 10 x the floor is 304 MB, larger than all of them, so a 10x claim
+on those inputs would be a number inside the floor. That does not extend to
+`cargo build --timings` at 308.4 MB, just past 10 x floor.
+
+`fixtures/tiers.json` names line counts that can express it — 10k, 100k,
 500k, and 1m only if the runner can hold it — and `scripts/gen_fixture.py` emits
 each one, byte for byte the same for the same seed: many distinct monomorphised
 types, generic-heavy code, trait bounds and impls, a fanout-8 module tree, and
