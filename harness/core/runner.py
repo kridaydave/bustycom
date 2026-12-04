@@ -135,10 +135,18 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
             if directory:
                 profile_seen = art.snapshot(_abs(directory, _cwd(case, plan.root)))
         t0 = time.time()
+        series_path = None
+        if case.rss_keep:
+            # The series belongs to one rep and one case; a shared name would let
+            # the last rep overwrite the one a reader came for.
+            series_path = run.p(os.path.join(
+                "rss", f"{case.id.replace('/', '_')}_rep{rep + 1}.csv"))
+            os.makedirs(os.path.dirname(series_path), exist_ok=True)
         res = ex.run(_command(case, plan.root), cwd=_cwd(case, plan.root),
                      env=_env(case, env_extra, policy_env),
                      timeout=case.timeout_s,
-                     monitor_tree=case.monitor_tree, capture_head=capture_n)
+                     monitor_tree=case.monitor_tree, capture_head=capture_n,
+                     rss_keep=case.rss_keep, series_path=series_path)
         elapsed = time.time() - t0
         durations[case.id] = (durations.get(case.id, elapsed) + elapsed) / 2 \
             if case.id in durations else elapsed
@@ -263,6 +271,12 @@ def _row(run, case, rep, res, out_bytes, *, sizes=None, incr=None, expect=None,
         "err_head": (res.get("stderr_head") or "")[:400] if res.get("exit") else "",
         "err_tail": (res.get("stderr_tail") or "")[-400:] if res.get("exit") else "",
     }
+    # When the peak landed and where its series is kept, so a peak is never an
+    # unattributed number: the time places it inside a pass, the series shows it.
+    if res.get("rss_peak_at_s") is not None:
+        row["rss_peak_at_s"] = res["rss_peak_at_s"]
+    if res.get("rss_series_path"):
+        row["rss_series_path"] = os.path.relpath(res["rss_series_path"], run.path)
     if res.get("rss_accounted_kb"):
         row["rss_accounted_kb"] = res["rss_accounted_kb"]
     if sizes is not None:

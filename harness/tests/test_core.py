@@ -24,6 +24,7 @@ from harness.core import gate                     # noqa: E402
 from harness.core import plan as plan_mod         # noqa: E402
 from harness.core import probes, runner, stats    # noqa: E402
 from harness.core import cases as cases_mod       # noqa: E402
+from harness.core import pool                     # noqa: E402
 from harness.core.store import Store              # noqa: E402
 
 
@@ -1017,6 +1018,11 @@ class MemoryPlanTest(unittest.TestCase):
             self.assertIn("rlib", variants)
             self.assertIn("metadata", variants)
             for case in variants.values():
+                if case.variant == "pool-floor":
+                    # The instrument floor is `/bin/true`: it writes no artifact,
+                    # and its exact `ru_maxrss` is the measurement.
+                    self.assertEqual(case.run_cmd, ["/bin/true"])
+                    continue
                 self.assertTrue(case.sizes, f"{case.id} must record artifact bytes")
                 self.assertIn("--crate-type", case.run_cmd)
         self.assertTrue(any(c.incremental for c in p.cases))
@@ -1249,6 +1255,83 @@ class RealSourceSchemaTest(unittest.TestCase):
         point = dict(self.point)
         point["store"] = {}
         self.assertIn("`types`", self.mod.validate_point(point, "mid"))
+
+
+class PoolTest(unittest.TestCase):
+    """K is two per-worker readings, and only the marginal one is a derivative."""
+
+    def test_the_two_readings_are_not_the_same_number(self):
+        pw = pool.per_worker({1: 900_000, 2: 950_000, 4: 1_050_000}, 27_000,
+                             instrument_floor_kb=9_000)
+        self.assertEqual(pw["marginal_kb"], 50_000)
+        self.assertEqual(pw["standalone_kb"], 235_500)
+        self.assertEqual(pw["instrument_floor_kb"], 9_000)
+        self.assertFalse(pw["peaks_inside_instrument_floor"]["4"])
+
+    def test_a_peak_inside_the_instrument_floor_is_the_instrument(self):
+        pw = pool.per_worker({1: 8_000, 2: 8_100, 4: 8_200}, 27_000,
+                             instrument_floor_kb=9_000)
+        self.assertTrue(pw["peaks_inside_instrument_floor"]["4"])
+
+    def test_k_and_the_crossover(self):
+        got = pool.crossover(50_000, 48_312.5)
+        self.assertLess(got["n_star"], 16)
+        self.assertTrue(got["saves"])
+        self.assertEqual(got["saving_mb"], pool.Y_MB)
+        got = pool.crossover(235_500, 48_312.5)
+        self.assertGreater(got["n_star"], 16)
+        self.assertFalse(got["saves"])
+        self.assertEqual(got["saving_mb"], 0.0)
+
+    def test_a_zero_share_is_unavailable_not_a_fabricated_k(self):
+        got = pool.crossover(50_000, 0)
+        self.assertIsNone(got["K"])
+        self.assertIsNone(got["n_star"])
+
+    def test_the_report_names_the_marginal_reading(self):
+        got = pool.report({1: 900_000, 2: 950_000, 4: 1_050_000}, 27_000, 800_000,
+                          instrument_floor_kb=9_000)
+        self.assertEqual(got["recommend"], "marginal")
+        self.assertEqual(got["share_kb"], round((800_000 - 27_000) / 16))
+        self.assertLess(got["readings"]["marginal"]["n_star"],
+                        got["readings"]["standalone"]["n_star"])
+
+    def test_a_negative_marginal_cannot_decide_and_falls_back(self):
+        got = pool.report(
+            {1: 1_141_652, 2: 1_184_612, 4: 1_085_160}, 27_369, 701_864,
+            instrument_floor_kb=44_344,
+            spreads_kb={1: (1_133_260, 1_147_016), 4: (1_073_044, 1_098_056)})
+        self.assertEqual(got["recommend"], "standalone")
+        self.assertTrue(got["decided"]["provisional"])
+        self.assertIn("negative", got["decided"]["caveat"])
+        self.assertFalse(got["per_worker"]["marginal_claimable"])
+        self.assertGreater(got["readings"]["standalone"]["K"], 3)
+
+    def test_a_marginal_inside_the_spread_cannot_decide(self):
+        got = pool.report(
+            {1: 900_000, 2: 900_500, 4: 905_000}, 27_000, 800_000,
+            spreads_kb={1: (890_000, 910_000), 4: (895_000, 915_000)})
+        self.assertEqual(got["recommend"], "standalone")
+        self.assertTrue(got["decided"]["provisional"])
+
+    def test_the_costs_10x_plan_carries_the_pool_and_the_500k_series(self):
+        p = plan_mod.load("costs-10x", ROOT)
+        cases = {c.id: c for c in p.cases}
+        for w in (1, 2, 4):
+            self.assertIn(f"100k/pool-w{w}", cases)
+            self.assertIn(f"threads={w}", cases[f"100k/pool-w{w}"].run_cmd)
+            self.assertIn("codegen-units=16", cases[f"100k/pool-w{w}"].run_cmd)
+        self.assertEqual(cases["100k/pool-floor"].run_cmd, ["/bin/true"])
+        self.assertGreater(cases["500k/time_passes"].rss_keep, 0)
+
+    def test_a_case_keeps_its_rss_series_only_when_asked(self):
+        off = cases_mod.Case({"run": ["/bin/true"], "kind": "cmd", "reps": 1,
+                              "timeout_s": 60}, 0)
+        self.assertEqual(off.rss_keep, 0)
+        on = cases_mod.Case({"run": ["/bin/true"], "kind": "cmd", "reps": 1,
+                             "timeout_s": 60, "rss_keep": 64}, 0)
+        self.assertEqual(on.rss_keep, 64)
+        self.assertEqual(on.describe()["rss_keep"], 64)
 
 
 if __name__ == "__main__":
