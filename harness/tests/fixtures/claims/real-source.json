@@ -1,0 +1,2824 @@
+{
+ "points": [
+  {
+   "files": 86,
+   "span_width_clamped": 0,
+   "lines": 10000,
+   "source_bytes": 246192,
+   "counts": {
+    "tokens": 75854,
+    "items": 1782,
+    "fns": 1029,
+    "fn_decls": 3,
+    "blocks": 1028,
+    "bodies": 1026,
+    "stmts": 2047,
+    "locals": 1648,
+    "exprs": 22926,
+    "pats": 2912,
+    "tys": 2300,
+    "paths": 16757,
+    "adts": 313,
+    "preds": 9,
+    "traits": 2,
+    "impls": 314,
+    "mods": 85,
+    "uses": 39,
+    "macros": 0,
+    "attrs": 1339,
+    "nodes": 48724
+   },
+   "store": {
+    "types": 638,
+    "args": 7,
+    "arg_elems": 11,
+    "preds": 9,
+    "impls": 314,
+    "defs": 1782,
+    "sigs": 1029,
+    "hir": 48724,
+    "bodies": 1026,
+    "stmts": 2047,
+    "locals": 1648,
+    "scopes": 1028,
+    "files": 86,
+    "strings": 772
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 688,
+     "reserved_bytes": 688
+    },
+    "body": {
+     "len_bytes": 89500,
+     "reserved_bytes": 89500
+    },
+    "hir": {
+     "len_bytes": 779584,
+     "reserved_bytes": 779584
+    },
+    "types": {
+     "len_bytes": 25788,
+     "reserved_bytes": 39220
+    },
+    "preds": {
+     "len_bytes": 216,
+     "reserved_bytes": 216
+    },
+    "def_index": {
+     "len_bytes": 127408,
+     "reserved_bytes": 133712
+    },
+    "strings": {
+     "len_bytes": 31426,
+     "reserved_bytes": 41472
+    }
+   },
+   "reserved_bytes": 1084392,
+   "payload_bytes": 975658,
+   "body_arena_bytes": 89500,
+   "hir_arena_bytes": 779584,
+   "type_arena_bytes": 39220,
+   "arg_bytes": 308,
+   "preds_bytes": 216,
+   "def_index_bytes": 133712,
+   "files_bytes": 688,
+   "strings_bytes": 41472,
+   "bodies": 1026,
+   "body_bytes_per_line": 8.95,
+   "hir_bytes_per_line": 77.9584,
+   "type_bytes_per_line": 3.922,
+   "reserved_bytes_per_line": 108.4392,
+   "arg_bytes_per_line": 0.0308,
+   "preds_bytes_per_line": 0.0216,
+   "def_index_bytes_per_line": 13.3712,
+   "files_bytes_per_line": 0.0688,
+   "strings_bytes_per_line": 4.1472,
+   "body_arena_bytes_per_body": 87.232,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 31967,
+   "hir_arena_bytes_scaled": 511472,
+   "hir_bytes_per_line_scaled": 51.1472,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 0,
+   "attr_tokens": 4247,
+   "hidden_fns": 0,
+   "hidden_lets": 0,
+   "comment_fns": 0,
+   "comment_lets": 0,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 1029,
+   "raw_lets": 1648,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 1029,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 1648,
+   "unseen_token_share": 5.5989,
+   "bodies_per_mloc": 102600.0,
+   "stmts_per_body": 1.9951,
+   "locals_per_body": 1.6062,
+   "scopes_per_body": 1.0019,
+   "peak_rss_kb": 4564,
+   "wall_ms": 15,
+   "hir_len_bytes": 779584,
+   "hir_capacity_bytes": 779584,
+   "hir_slack_pct": 0.0,
+   "kind": "tier",
+   "label": "10k",
+   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/10k"
+  },
+  {
+   "files": 858,
+   "span_width_clamped": 0,
+   "lines": 100000,
+   "source_bytes": 2521971,
+   "counts": {
+    "tokens": 771958,
+    "items": 18086,
+    "fns": 10441,
+    "fn_decls": 3,
+    "blocks": 10440,
+    "bodies": 10438,
+    "stmts": 20871,
+    "locals": 16820,
+    "exprs": 233838,
+    "pats": 29604,
+    "tys": 23232,
+    "paths": 170789,
+    "adts": 3193,
+    "preds": 9,
+    "traits": 2,
+    "impls": 3194,
+    "mods": 857,
+    "uses": 399,
+    "macros": 0,
+    "attrs": 13631,
+    "nodes": 496420
+   },
+   "store": {
+    "types": 6398,
+    "args": 7,
+    "arg_elems": 11,
+    "preds": 9,
+    "impls": 3194,
+    "defs": 18086,
+    "sigs": 10441,
+    "hir": 496420,
+    "bodies": 10438,
+    "stmts": 20871,
+    "locals": 16820,
+    "scopes": 10440,
+    "files": 858,
+    "strings": 7664
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 6864,
+     "reserved_bytes": 6864
+    },
+    "body": {
+     "len_bytes": 911580,
+     "reserved_bytes": 911580
+    },
+    "hir": {
+     "len_bytes": 7942720,
+     "reserved_bytes": 7942720
+    },
+    "types": {
+     "len_bytes": 256188,
+     "reserved_bytes": 311604
+    },
+    "preds": {
+     "len_bytes": 216,
+     "reserved_bytes": 216
+    },
+    "def_index": {
+     "len_bytes": 1293264,
+     "reserved_bytes": 1536144
+    },
+    "strings": {
+     "len_bytes": 322712,
+     "reserved_bytes": 417792
+    }
+   },
+   "reserved_bytes": 11126920,
+   "payload_bytes": 9940512,
+   "body_arena_bytes": 911580,
+   "hir_arena_bytes": 7942720,
+   "type_arena_bytes": 311604,
+   "arg_bytes": 308,
+   "preds_bytes": 216,
+   "def_index_bytes": 1536144,
+   "files_bytes": 6864,
+   "strings_bytes": 417792,
+   "bodies": 10438,
+   "body_bytes_per_line": 9.1158,
+   "hir_bytes_per_line": 79.4272,
+   "type_bytes_per_line": 3.116,
+   "reserved_bytes_per_line": 111.2692,
+   "arg_bytes_per_line": 0.0031,
+   "preds_bytes_per_line": 0.0022,
+   "def_index_bytes_per_line": 15.3614,
+   "files_bytes_per_line": 0.0686,
+   "strings_bytes_per_line": 4.1779,
+   "body_arena_bytes_per_body": 87.3328,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 325631,
+   "hir_arena_bytes_scaled": 5210096,
+   "hir_bytes_per_line_scaled": 52.101,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 0,
+   "attr_tokens": 43231,
+   "hidden_fns": 0,
+   "hidden_lets": 0,
+   "comment_fns": 0,
+   "comment_lets": 0,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 10441,
+   "raw_lets": 16820,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 10441,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 16820,
+   "unseen_token_share": 5.6002,
+   "bodies_per_mloc": 104380.0,
+   "stmts_per_body": 1.9995,
+   "locals_per_body": 1.6114,
+   "scopes_per_body": 1.0002,
+   "peak_rss_kb": 24856,
+   "wall_ms": 142,
+   "hir_len_bytes": 7942720,
+   "hir_capacity_bytes": 7942720,
+   "hir_slack_pct": 0.0,
+   "kind": "tier",
+   "label": "100k",
+   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/100k"
+  },
+  {
+   "files": 4287,
+   "span_width_clamped": 0,
+   "lines": 500000,
+   "source_bytes": 12720336,
+   "counts": {
+    "tokens": 3865686,
+    "items": 90544,
+    "fns": 52270,
+    "fn_decls": 3,
+    "blocks": 52269,
+    "bodies": 52267,
+    "stmts": 104529,
+    "locals": 84249,
+    "exprs": 1171212,
+    "pats": 148233,
+    "tys": 116261,
+    "paths": 855363,
+    "adts": 15993,
+    "preds": 9,
+    "traits": 2,
+    "impls": 15994,
+    "mods": 4286,
+    "uses": 1999,
+    "macros": 0,
+    "attrs": 68260,
+    "nodes": 2486142
+   },
+   "store": {
+    "types": 31998,
+    "args": 7,
+    "arg_elems": 11,
+    "preds": 9,
+    "impls": 15994,
+    "defs": 90544,
+    "sigs": 52270,
+    "hir": 2486142,
+    "bodies": 52267,
+    "stmts": 104529,
+    "locals": 84249,
+    "scopes": 52269,
+    "files": 4287,
+    "strings": 38293
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 34296,
+     "reserved_bytes": 34296
+    },
+    "body": {
+     "len_bytes": 4565100,
+     "reserved_bytes": 4565100
+    },
+    "hir": {
+     "len_bytes": 39778272,
+     "reserved_bytes": 39778272
+    },
+    "types": {
+     "len_bytes": 1280188,
+     "reserved_bytes": 1704244
+    },
+    "preds": {
+     "len_bytes": 216,
+     "reserved_bytes": 216
+    },
+    "def_index": {
+     "len_bytes": 6474576,
+     "reserved_bytes": 6998048
+    },
+    "strings": {
+     "len_bytes": 1649584,
+     "reserved_bytes": 2654208
+    }
+   },
+   "reserved_bytes": 55734384,
+   "payload_bytes": 49815680,
+   "body_arena_bytes": 4565100,
+   "hir_arena_bytes": 39778272,
+   "type_arena_bytes": 1704244,
+   "arg_bytes": 308,
+   "preds_bytes": 216,
+   "def_index_bytes": 6998048,
+   "files_bytes": 34296,
+   "strings_bytes": 2654208,
+   "bodies": 52267,
+   "body_bytes_per_line": 9.1302,
+   "hir_bytes_per_line": 79.5565,
+   "type_bytes_per_line": 3.4085,
+   "reserved_bytes_per_line": 111.4688,
+   "arg_bytes_per_line": 0.0006,
+   "preds_bytes_per_line": 0.0004,
+   "def_index_bytes_per_line": 13.9961,
+   "files_bytes_per_line": 0.0686,
+   "strings_bytes_per_line": 5.3084,
+   "body_arena_bytes_per_body": 87.3419,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 1630779,
+   "hir_arena_bytes_scaled": 26092464,
+   "hir_bytes_per_line_scaled": 52.1849,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 0,
+   "attr_tokens": 216489,
+   "hidden_fns": 0,
+   "hidden_lets": 0,
+   "comment_fns": 0,
+   "comment_lets": 0,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 52270,
+   "raw_lets": 84249,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 52270,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 84249,
+   "unseen_token_share": 5.6003,
+   "bodies_per_mloc": 104534.0,
+   "stmts_per_body": 1.9999,
+   "locals_per_body": 1.6119,
+   "scopes_per_body": 1.0,
+   "peak_rss_kb": 113968,
+   "wall_ms": 724,
+   "hir_len_bytes": 39778272,
+   "hir_capacity_bytes": 39778272,
+   "hir_slack_pct": 0.0,
+   "kind": "tier",
+   "label": "500k",
+   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/500k"
+  },
+  {
+   "files": 8570,
+   "span_width_clamped": 0,
+   "lines": 1000000,
+   "source_bytes": 25541619,
+   "counts": {
+    "tokens": 7730877,
+    "items": 181069,
+    "fns": 104529,
+    "fn_decls": 3,
+    "blocks": 104528,
+    "bodies": 104526,
+    "stmts": 209047,
+    "locals": 168492,
+    "exprs": 2342337,
+    "pats": 296444,
+    "tys": 232488,
+    "paths": 1710646,
+    "adts": 31985,
+    "preds": 9,
+    "traits": 2,
+    "impls": 31986,
+    "mods": 8569,
+    "uses": 3998,
+    "macros": 0,
+    "attrs": 136511,
+    "nodes": 4972031
+   },
+   "store": {
+    "types": 63982,
+    "args": 7,
+    "arg_elems": 11,
+    "preds": 9,
+    "impls": 31986,
+    "defs": 181069,
+    "sigs": 104529,
+    "hir": 4972031,
+    "bodies": 104526,
+    "stmts": 209047,
+    "locals": 168492,
+    "scopes": 104528,
+    "files": 8570,
+    "strings": 76559
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 68560,
+     "reserved_bytes": 68560
+    },
+    "body": {
+     "len_bytes": 9129628,
+     "reserved_bytes": 9129628
+    },
+    "hir": {
+     "len_bytes": 79552496,
+     "reserved_bytes": 79552496
+    },
+    "types": {
+     "len_bytes": 2559548,
+     "reserved_bytes": 3408180
+    },
+    "preds": {
+     "len_bytes": 216,
+     "reserved_bytes": 216
+    },
+    "def_index": {
+     "len_bytes": 12947836,
+     "reserved_bytes": 13995248
+    },
+    "strings": {
+     "len_bytes": 3322598,
+     "reserved_bytes": 5308416
+    }
+   },
+   "reserved_bytes": 111462744,
+   "payload_bytes": 99649502,
+   "body_arena_bytes": 9129628,
+   "hir_arena_bytes": 79552496,
+   "type_arena_bytes": 3408180,
+   "arg_bytes": 308,
+   "preds_bytes": 216,
+   "def_index_bytes": 13995248,
+   "files_bytes": 68560,
+   "strings_bytes": 5308416,
+   "bodies": 104526,
+   "body_bytes_per_line": 9.1296,
+   "hir_bytes_per_line": 79.5525,
+   "type_bytes_per_line": 3.4082,
+   "reserved_bytes_per_line": 111.4627,
+   "arg_bytes_per_line": 0.0003,
+   "preds_bytes_per_line": 0.0002,
+   "def_index_bytes_per_line": 13.9952,
+   "files_bytes_per_line": 0.0686,
+   "strings_bytes_per_line": 5.3084,
+   "body_arena_bytes_per_body": 87.3431,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 3261385,
+   "hir_arena_bytes_scaled": 52182160,
+   "hir_bytes_per_line_scaled": 52.1822,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 0,
+   "attr_tokens": 432951,
+   "hidden_fns": 0,
+   "hidden_lets": 0,
+   "comment_fns": 0,
+   "comment_lets": 0,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 104529,
+   "raw_lets": 168492,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 104529,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 168492,
+   "unseen_token_share": 5.6003,
+   "bodies_per_mloc": 104526.0,
+   "stmts_per_body": 2.0,
+   "locals_per_body": 1.612,
+   "scopes_per_body": 1.0,
+   "peak_rss_kb": 225524,
+   "wall_ms": 1453,
+   "hir_len_bytes": 79552496,
+   "hir_capacity_bytes": 79552496,
+   "hir_slack_pct": 0.0,
+   "kind": "tier",
+   "label": "1m",
+   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/1m"
+  },
+  {
+   "files": 3,
+   "span_width_clamped": 0,
+   "lines": 478,
+   "source_bytes": 13261,
+   "counts": {
+    "tokens": 3517,
+    "items": 52,
+    "fns": 28,
+    "fn_decls": 3,
+    "blocks": 49,
+    "bodies": 25,
+    "stmts": 92,
+    "locals": 29,
+    "exprs": 636,
+    "pats": 88,
+    "tys": 113,
+    "paths": 578,
+    "adts": 4,
+    "preds": 4,
+    "traits": 2,
+    "impls": 8,
+    "mods": 2,
+    "uses": 5,
+    "macros": 2,
+    "attrs": 7,
+    "nodes": 1559
+   },
+   "store": {
+    "types": 21,
+    "args": 10,
+    "arg_elems": 17,
+    "preds": 4,
+    "impls": 8,
+    "defs": 52,
+    "sigs": 28,
+    "hir": 1559,
+    "bodies": 25,
+    "stmts": 92,
+    "locals": 29,
+    "scopes": 49,
+    "files": 3,
+    "strings": 39
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 24,
+     "reserved_bytes": 24
+    },
+    "body": {
+     "len_bytes": 2744,
+     "reserved_bytes": 2744
+    },
+    "hir": {
+     "len_bytes": 24944,
+     "reserved_bytes": 24944
+    },
+    "types": {
+     "len_bytes": 1228,
+     "reserved_bytes": 1832
+    },
+    "preds": {
+     "len_bytes": 96,
+     "reserved_bytes": 96
+    },
+    "def_index": {
+     "len_bytes": 3632,
+     "reserved_bytes": 3712
+    },
+    "strings": {
+     "len_bytes": 1509,
+     "reserved_bytes": 2464
+    }
+   },
+   "reserved_bytes": 35816,
+   "payload_bytes": 31089,
+   "body_arena_bytes": 2744,
+   "hir_arena_bytes": 24944,
+   "type_arena_bytes": 1832,
+   "arg_bytes": 616,
+   "preds_bytes": 96,
+   "def_index_bytes": 3712,
+   "files_bytes": 24,
+   "strings_bytes": 2464,
+   "bodies": 25,
+   "body_bytes_per_line": 5.7406,
+   "hir_bytes_per_line": 52.1841,
+   "type_bytes_per_line": 3.8326,
+   "reserved_bytes_per_line": 74.9289,
+   "arg_bytes_per_line": 1.2887,
+   "preds_bytes_per_line": 0.2008,
+   "def_index_bytes_per_line": 7.7657,
+   "files_bytes_per_line": 0.0502,
+   "strings_bytes_per_line": 5.1548,
+   "body_arena_bytes_per_body": 109.76,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 981,
+   "hir_arena_bytes_scaled": 15696,
+   "hir_bytes_per_line_scaled": 32.8368,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 1135,
+   "attr_tokens": 50,
+   "hidden_fns": 9,
+   "hidden_lets": 21,
+   "comment_fns": 0,
+   "comment_lets": 0,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 37,
+   "raw_lets": 50,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 37,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 50,
+   "unseen_token_share": 33.6935,
+   "bodies_per_mloc": 52301.2552,
+   "stmts_per_body": 3.68,
+   "locals_per_body": 1.16,
+   "scopes_per_body": 1.96,
+   "peak_rss_kb": 2408,
+   "wall_ms": 2,
+   "hir_len_bytes": 24944,
+   "hir_capacity_bytes": 24944,
+   "hir_slack_pct": 0.0,
+   "kind": "bench",
+   "label": "mid",
+   "dir": "/home/runner/work/bustycom/bustycom/bench/mid/src"
+  },
+  {
+   "files": 2,
+   "span_width_clamped": 0,
+   "lines": 165,
+   "source_bytes": 4679,
+   "counts": {
+    "tokens": 1050,
+    "items": 24,
+    "fns": 14,
+    "fn_decls": 0,
+    "blocks": 24,
+    "bodies": 14,
+    "stmts": 29,
+    "locals": 15,
+    "exprs": 243,
+    "pats": 29,
+    "tys": 41,
+    "paths": 200,
+    "adts": 1,
+    "preds": 1,
+    "traits": 0,
+    "impls": 1,
+    "mods": 1,
+    "uses": 7,
+    "macros": 0,
+    "attrs": 5,
+    "nodes": 566
+   },
+   "store": {
+    "types": 13,
+    "args": 11,
+    "arg_elems": 14,
+    "preds": 1,
+    "impls": 1,
+    "defs": 24,
+    "sigs": 14,
+    "hir": 566,
+    "bodies": 14,
+    "stmts": 29,
+    "locals": 15,
+    "scopes": 24,
+    "files": 2,
+    "strings": 20
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 16,
+     "reserved_bytes": 16
+    },
+    "body": {
+     "len_bytes": 1224,
+     "reserved_bytes": 1224
+    },
+    "hir": {
+     "len_bytes": 9056,
+     "reserved_bytes": 9056
+    },
+    "types": {
+     "len_bytes": 928,
+     "reserved_bytes": 1160
+    },
+    "preds": {
+     "len_bytes": 24,
+     "reserved_bytes": 24
+    },
+    "def_index": {
+     "len_bytes": 1616,
+     "reserved_bytes": 1696
+    },
+    "strings": {
+     "len_bytes": 810,
+     "reserved_bytes": 1232
+    }
+   },
+   "reserved_bytes": 14408,
+   "payload_bytes": 11970,
+   "body_arena_bytes": 1224,
+   "hir_arena_bytes": 9056,
+   "type_arena_bytes": 1160,
+   "arg_bytes": 552,
+   "preds_bytes": 24,
+   "def_index_bytes": 1696,
+   "files_bytes": 16,
+   "strings_bytes": 1232,
+   "bodies": 14,
+   "body_bytes_per_line": 7.4182,
+   "hir_bytes_per_line": 54.8848,
+   "type_bytes_per_line": 7.0303,
+   "reserved_bytes_per_line": 87.3212,
+   "arg_bytes_per_line": 3.3455,
+   "preds_bytes_per_line": 0.1455,
+   "def_index_bytes_per_line": 10.2788,
+   "files_bytes_per_line": 0.097,
+   "strings_bytes_per_line": 7.4667,
+   "body_arena_bytes_per_body": 87.4286,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 366,
+   "hir_arena_bytes_scaled": 5856,
+   "hir_bytes_per_line_scaled": 35.4909,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 135,
+   "attr_tokens": 24,
+   "hidden_fns": 0,
+   "hidden_lets": 0,
+   "comment_fns": 0,
+   "comment_lets": 0,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 14,
+   "raw_lets": 15,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 14,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 15,
+   "unseen_token_share": 15.1429,
+   "bodies_per_mloc": 84848.4848,
+   "stmts_per_body": 2.0714,
+   "locals_per_body": 1.0714,
+   "scopes_per_body": 1.7143,
+   "peak_rss_kb": 2380,
+   "wall_ms": 1,
+   "hir_len_bytes": 9056,
+   "hir_capacity_bytes": 9056,
+   "hir_slack_pct": 0.0,
+   "kind": "bench",
+   "label": "app",
+   "dir": "/home/runner/work/bustycom/bustycom/bench/app/src"
+  },
+  {
+   "files": 12,
+   "span_width_clamped": 0,
+   "lines": 3928,
+   "source_bytes": 141675,
+   "counts": {
+    "tokens": 35898,
+    "items": 364,
+    "fns": 143,
+    "fn_decls": 6,
+    "blocks": 252,
+    "bodies": 137,
+    "stmts": 173,
+    "locals": 91,
+    "exprs": 1825,
+    "pats": 350,
+    "tys": 565,
+    "paths": 1698,
+    "adts": 21,
+    "preds": 213,
+    "traits": 11,
+    "impls": 75,
+    "mods": 17,
+    "uses": 78,
+    "macros": 12,
+    "attrs": 200,
+    "nodes": 4975
+   },
+   "store": {
+    "types": 257,
+    "args": 100,
+    "arg_elems": 118,
+    "preds": 213,
+    "impls": 75,
+    "defs": 364,
+    "sigs": 143,
+    "hir": 4975,
+    "bodies": 137,
+    "stmts": 172,
+    "locals": 91,
+    "scopes": 251,
+    "files": 12,
+    "strings": 157
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 96,
+     "reserved_bytes": 96
+    },
+    "body": {
+     "len_bytes": 10096,
+     "reserved_bytes": 10116
+    },
+    "hir": {
+     "len_bytes": 79600,
+     "reserved_bytes": 79600
+    },
+    "types": {
+     "len_bytes": 13952,
+     "reserved_bytes": 23872
+    },
+    "preds": {
+     "len_bytes": 5112,
+     "reserved_bytes": 5112
+    },
+    "def_index": {
+     "len_bytes": 24760,
+     "reserved_bytes": 27088
+    },
+    "strings": {
+     "len_bytes": 6435,
+     "reserved_bytes": 9344
+    }
+   },
+   "reserved_bytes": 155228,
+   "payload_bytes": 120091,
+   "body_arena_bytes": 10116,
+   "hir_arena_bytes": 79600,
+   "type_arena_bytes": 23872,
+   "arg_bytes": 4416,
+   "preds_bytes": 5112,
+   "def_index_bytes": 27088,
+   "files_bytes": 96,
+   "strings_bytes": 9344,
+   "bodies": 137,
+   "body_bytes_per_line": 2.5754,
+   "hir_bytes_per_line": 20.2648,
+   "type_bytes_per_line": 6.0774,
+   "reserved_bytes_per_line": 39.5183,
+   "arg_bytes_per_line": 1.1242,
+   "preds_bytes_per_line": 1.3014,
+   "def_index_bytes_per_line": 6.8961,
+   "files_bytes_per_line": 0.0244,
+   "strings_bytes_per_line": 2.3788,
+   "body_arena_bytes_per_body": 73.8394,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 3277,
+   "hir_arena_bytes_scaled": 52432,
+   "hir_bytes_per_line_scaled": 13.3483,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 24173,
+   "attr_tokens": 1780,
+   "hidden_fns": 9,
+   "hidden_lets": 7,
+   "comment_fns": 51,
+   "comment_lets": 41,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 7,
+   "raw_fn_keywords": 210,
+   "raw_lets": 139,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 210,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 139,
+   "unseen_token_share": 72.2965,
+   "bodies_per_mloc": 34877.8004,
+   "stmts_per_body": 1.2628,
+   "locals_per_body": 0.6642,
+   "scopes_per_body": 1.8394,
+   "peak_rss_kb": 2708,
+   "wall_ms": 8,
+   "hir_len_bytes": 79600,
+   "hir_capacity_bytes": 79600,
+   "hir_slack_pct": 0.0,
+   "kind": "registry",
+   "label": "anyhow-1.0.105",
+   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anyhow-1.0.105/src"
+  },
+  {
+   "files": 24,
+   "span_width_clamped": 0,
+   "lines": 17237,
+   "source_bytes": 535530,
+   "counts": {
+    "tokens": 84610,
+    "items": 1843,
+    "fns": 909,
+    "fn_decls": 89,
+    "blocks": 1194,
+    "bodies": 820,
+    "stmts": 917,
+    "locals": 236,
+    "exprs": 9625,
+    "pats": 2738,
+    "tys": 4178,
+    "paths": 8550,
+    "adts": 130,
+    "preds": 928,
+    "traits": 23,
+    "impls": 330,
+    "mods": 24,
+    "uses": 98,
+    "macros": 48,
+    "attrs": 470,
+    "nodes": 27851
+   },
+   "store": {
+    "types": 2126,
+    "args": 855,
+    "arg_elems": 1114,
+    "preds": 928,
+    "impls": 330,
+    "defs": 1843,
+    "sigs": 909,
+    "hir": 27851,
+    "bodies": 820,
+    "stmts": 917,
+    "locals": 236,
+    "scopes": 1194,
+    "files": 24,
+    "strings": 348
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 192,
+     "reserved_bytes": 192
+    },
+    "body": {
+     "len_bytes": 52908,
+     "reserved_bytes": 52908
+    },
+    "hir": {
+     "len_bytes": 445616,
+     "reserved_bytes": 445616
+    },
+    "types": {
+     "len_bytes": 116856,
+     "reserved_bytes": 195072
+    },
+    "preds": {
+     "len_bytes": 22272,
+     "reserved_bytes": 22272
+    },
+    "def_index": {
+     "len_bytes": 128212,
+     "reserved_bytes": 170096
+    },
+    "strings": {
+     "len_bytes": 15990,
+     "reserved_bytes": 24832
+    }
+   },
+   "reserved_bytes": 910988,
+   "payload_bytes": 672242,
+   "body_arena_bytes": 52908,
+   "hir_arena_bytes": 445616,
+   "type_arena_bytes": 195072,
+   "arg_bytes": 39424,
+   "preds_bytes": 22272,
+   "def_index_bytes": 170096,
+   "files_bytes": 192,
+   "strings_bytes": 24832,
+   "bodies": 820,
+   "body_bytes_per_line": 3.0694,
+   "hir_bytes_per_line": 25.8523,
+   "type_bytes_per_line": 11.3171,
+   "reserved_bytes_per_line": 52.8507,
+   "arg_bytes_per_line": 2.2872,
+   "preds_bytes_per_line": 1.2921,
+   "def_index_bytes_per_line": 9.8681,
+   "files_bytes_per_line": 0.0111,
+   "strings_bytes_per_line": 1.4406,
+   "body_arena_bytes_per_body": 64.522,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 19301,
+   "hir_arena_bytes_scaled": 308816,
+   "hir_bytes_per_line_scaled": 17.9159,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 19101,
+   "attr_tokens": 5354,
+   "hidden_fns": 86,
+   "hidden_lets": 27,
+   "comment_fns": 118,
+   "comment_lets": 40,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 1113,
+   "raw_lets": 303,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 1113,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 303,
+   "unseen_token_share": 28.9032,
+   "bodies_per_mloc": 47572.0833,
+   "stmts_per_body": 1.1183,
+   "locals_per_body": 0.2878,
+   "scopes_per_body": 1.4561,
+   "peak_rss_kb": 4292,
+   "wall_ms": 21,
+   "hir_len_bytes": 445616,
+   "hir_capacity_bytes": 445616,
+   "hir_slack_pct": 0.0,
+   "kind": "registry",
+   "label": "serde-1.0.229",
+   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src"
+  },
+  {
+   "files": 37,
+   "span_width_clamped": 0,
+   "lines": 18387,
+   "source_bytes": 550767,
+   "counts": {
+    "tokens": 87507,
+    "items": 2030,
+    "fns": 1092,
+    "fn_decls": 40,
+    "blocks": 1945,
+    "bodies": 1052,
+    "stmts": 1897,
+    "locals": 481,
+    "exprs": 17718,
+    "pats": 3635,
+    "tys": 4152,
+    "paths": 13299,
+    "adts": 91,
+    "preds": 637,
+    "traits": 17,
+    "impls": 231,
+    "mods": 43,
+    "uses": 204,
+    "macros": 26,
+    "attrs": 774,
+    "nodes": 42731
+   },
+   "store": {
+    "types": 1480,
+    "args": 712,
+    "arg_elems": 807,
+    "preds": 637,
+    "impls": 231,
+    "defs": 2030,
+    "sigs": 1092,
+    "hir": 42731,
+    "bodies": 1052,
+    "stmts": 1897,
+    "locals": 481,
+    "scopes": 1945,
+    "files": 37,
+    "strings": 735
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 296,
+     "reserved_bytes": 296
+    },
+    "body": {
+     "len_bytes": 81968,
+     "reserved_bytes": 81968
+    },
+    "hir": {
+     "len_bytes": 683696,
+     "reserved_bytes": 683696
+    },
+    "types": {
+     "len_bytes": 85212,
+     "reserved_bytes": 113152
+    },
+    "preds": {
+     "len_bytes": 15288,
+     "reserved_bytes": 15288
+    },
+    "def_index": {
+     "len_bytes": 139160,
+     "reserved_bytes": 175840
+    },
+    "strings": {
+     "len_bytes": 31628,
+     "reserved_bytes": 41472
+    }
+   },
+   "reserved_bytes": 1111712,
+   "payload_bytes": 923624,
+   "body_arena_bytes": 81968,
+   "hir_arena_bytes": 683696,
+   "type_arena_bytes": 113152,
+   "arg_bytes": 35328,
+   "preds_bytes": 15288,
+   "def_index_bytes": 175840,
+   "files_bytes": 296,
+   "strings_bytes": 41472,
+   "bodies": 1052,
+   "body_bytes_per_line": 4.4579,
+   "hir_bytes_per_line": 37.1837,
+   "type_bytes_per_line": 6.1539,
+   "reserved_bytes_per_line": 60.4618,
+   "arg_bytes_per_line": 1.9214,
+   "preds_bytes_per_line": 0.8315,
+   "def_index_bytes_per_line": 9.5633,
+   "files_bytes_per_line": 0.0161,
+   "strings_bytes_per_line": 2.2555,
+   "body_arena_bytes_per_body": 77.9163,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 29432,
+   "hir_arena_bytes_scaled": 470912,
+   "hir_bytes_per_line_scaled": 25.6111,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 8554,
+   "attr_tokens": 4206,
+   "hidden_fns": 30,
+   "hidden_lets": 22,
+   "comment_fns": 37,
+   "comment_lets": 165,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 1159,
+   "raw_lets": 668,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 1159,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 668,
+   "unseen_token_share": 14.5817,
+   "bodies_per_mloc": 57214.3362,
+   "stmts_per_body": 1.8032,
+   "locals_per_body": 0.4572,
+   "scopes_per_body": 1.8489,
+   "peak_rss_kb": 4660,
+   "wall_ms": 22,
+   "hir_len_bytes": 683696,
+   "hir_capacity_bytes": 683696,
+   "hir_slack_pct": 0.0,
+   "kind": "registry",
+   "label": "serde_json-1.0.154",
+   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src"
+  },
+  {
+   "files": 33,
+   "span_width_clamped": 0,
+   "lines": 58506,
+   "source_bytes": 1658440,
+   "counts": {
+    "tokens": 338126,
+    "items": 1950,
+    "fns": 943,
+    "fn_decls": 12,
+    "blocks": 2126,
+    "bodies": 931,
+    "stmts": 4403,
+    "locals": 998,
+    "exprs": 129760,
+    "pats": 3836,
+    "tys": 3364,
+    "paths": 19918,
+    "adts": 125,
+    "preds": 47,
+    "traits": 4,
+    "impls": 144,
+    "mods": 43,
+    "uses": 128,
+    "macros": 1,
+    "attrs": 630,
+    "nodes": 163231
+   },
+   "store": {
+    "types": 714,
+    "args": 309,
+    "arg_elems": 428,
+    "preds": 47,
+    "impls": 144,
+    "defs": 1950,
+    "sigs": 943,
+    "hir": 163231,
+    "bodies": 931,
+    "stmts": 4403,
+    "locals": 998,
+    "scopes": 2126,
+    "files": 33,
+    "strings": 1099
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 264,
+     "reserved_bytes": 264
+    },
+    "body": {
+     "len_bytes": 115336,
+     "reserved_bytes": 115336
+    },
+    "hir": {
+     "len_bytes": 2611696,
+     "reserved_bytes": 2611696
+    },
+    "types": {
+     "len_bytes": 40160,
+     "reserved_bytes": 56576
+    },
+    "preds": {
+     "len_bytes": 1128,
+     "reserved_bytes": 1128
+    },
+    "def_index": {
+     "len_bytes": 128640,
+     "reserved_bytes": 168112
+    },
+    "strings": {
+     "len_bytes": 48335,
+     "reserved_bytes": 82944
+    }
+   },
+   "reserved_bytes": 3036056,
+   "payload_bytes": 2845007,
+   "body_arena_bytes": 115336,
+   "hir_arena_bytes": 2611696,
+   "type_arena_bytes": 56576,
+   "arg_bytes": 17664,
+   "preds_bytes": 1128,
+   "def_index_bytes": 168112,
+   "files_bytes": 264,
+   "strings_bytes": 82944,
+   "bodies": 931,
+   "body_bytes_per_line": 1.9714,
+   "hir_bytes_per_line": 44.6398,
+   "type_bytes_per_line": 0.967,
+   "reserved_bytes_per_line": 51.8931,
+   "arg_bytes_per_line": 0.3019,
+   "preds_bytes_per_line": 0.0193,
+   "def_index_bytes_per_line": 2.8734,
+   "files_bytes_per_line": 0.0045,
+   "strings_bytes_per_line": 1.4177,
+   "body_arena_bytes_per_body": 123.884,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 143313,
+   "hir_arena_bytes_scaled": 2293008,
+   "hir_bytes_per_line_scaled": 39.1927,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 37275,
+   "attr_tokens": 4034,
+   "hidden_fns": 0,
+   "hidden_lets": 24,
+   "comment_fns": 1,
+   "comment_lets": 129,
+   "literal_fns": 4,
+   "literal_lets": 0,
+   "fn_ptrs": 0,
+   "raw_fn_keywords": 948,
+   "raw_lets": 1151,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 948,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 1151,
+   "unseen_token_share": 12.217,
+   "bodies_per_mloc": 15912.8978,
+   "stmts_per_body": 4.7293,
+   "locals_per_body": 1.072,
+   "scopes_per_body": 2.2836,
+   "peak_rss_kb": 8592,
+   "wall_ms": 60,
+   "hir_len_bytes": 2611696,
+   "hir_capacity_bytes": 2611696,
+   "hir_slack_pct": 0.0,
+   "kind": "registry",
+   "label": "regex-syntax-0.8.12",
+   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-syntax-0.8.12/src"
+  },
+  {
+   "files": 72,
+   "span_width_clamped": 0,
+   "lines": 66034,
+   "source_bytes": 2608279,
+   "counts": {
+    "tokens": 206989,
+    "items": 3586,
+    "fns": 2341,
+    "fn_decls": 60,
+    "blocks": 4730,
+    "bodies": 2281,
+    "stmts": 6399,
+    "locals": 1964,
+    "exprs": 49144,
+    "pats": 7256,
+    "tys": 7827,
+    "paths": 40935,
+    "adts": 262,
+    "preds": 285,
+    "traits": 13,
+    "impls": 476,
+    "mods": 105,
+    "uses": 245,
+    "macros": 15,
+    "attrs": 1576,
+    "nodes": 115147
+   },
+   "store": {
+    "types": 2307,
+    "args": 1023,
+    "arg_elems": 1458,
+    "preds": 285,
+    "impls": 476,
+    "defs": 3586,
+    "sigs": 2341,
+    "hir": 115147,
+    "bodies": 2281,
+    "stmts": 6399,
+    "locals": 1964,
+    "scopes": 4730,
+    "files": 72,
+    "strings": 1451
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 576,
+     "reserved_bytes": 576
+    },
+    "body": {
+     "len_bytes": 220312,
+     "reserved_bytes": 220312
+    },
+    "hir": {
+     "len_bytes": 1842352,
+     "reserved_bytes": 1842352
+    },
+    "types": {
+     "len_bytes": 130848,
+     "reserved_bytes": 205824
+    },
+    "preds": {
+     "len_bytes": 6840,
+     "reserved_bytes": 6840
+    },
+    "def_index": {
+     "len_bytes": 257888,
+     "reserved_bytes": 339472
+    },
+    "strings": {
+     "len_bytes": 67054,
+     "reserved_bytes": 87040
+    }
+   },
+   "reserved_bytes": 2702416,
+   "payload_bytes": 2327526,
+   "body_arena_bytes": 220312,
+   "hir_arena_bytes": 1842352,
+   "type_arena_bytes": 205824,
+   "arg_bytes": 50176,
+   "preds_bytes": 6840,
+   "def_index_bytes": 339472,
+   "files_bytes": 576,
+   "strings_bytes": 87040,
+   "bodies": 2281,
+   "body_bytes_per_line": 3.3363,
+   "hir_bytes_per_line": 27.9001,
+   "type_bytes_per_line": 3.1169,
+   "reserved_bytes_per_line": 40.9246,
+   "arg_bytes_per_line": 0.7599,
+   "preds_bytes_per_line": 0.1036,
+   "def_index_bytes_per_line": 5.1409,
+   "files_bytes_per_line": 0.0087,
+   "strings_bytes_per_line": 1.3181,
+   "body_arena_bytes_per_body": 96.5857,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 74212,
+   "hir_arena_bytes_scaled": 1187392,
+   "hir_bytes_per_line_scaled": 17.9815,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 17715,
+   "attr_tokens": 9756,
+   "hidden_fns": 37,
+   "hidden_lets": 33,
+   "comment_fns": 19,
+   "comment_lets": 1783,
+   "literal_fns": 0,
+   "literal_lets": 0,
+   "fn_ptrs": 2,
+   "raw_fn_keywords": 2399,
+   "raw_lets": 3780,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 2399,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 3780,
+   "unseen_token_share": 13.2717,
+   "bodies_per_mloc": 34542.8113,
+   "stmts_per_body": 2.8053,
+   "locals_per_body": 0.861,
+   "scopes_per_body": 2.0737,
+   "peak_rss_kb": 8028,
+   "wall_ms": 66,
+   "hir_len_bytes": 1842352,
+   "hir_capacity_bytes": 1842352,
+   "hir_slack_pct": 0.0,
+   "kind": "registry",
+   "label": "regex-automata-0.4.19",
+   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-automata-0.4.19/src"
+  },
+  {
+   "files": 55,
+   "span_width_clamped": 0,
+   "lines": 51803,
+   "source_bytes": 1743412,
+   "counts": {
+    "tokens": 355413,
+    "items": 5815,
+    "fns": 3038,
+    "fn_decls": 18,
+    "blocks": 6237,
+    "bodies": 3020,
+    "stmts": 9434,
+    "locals": 1920,
+    "exprs": 61934,
+    "pats": 10686,
+    "tys": 12703,
+    "paths": 62261,
+    "adts": 74,
+    "preds": 1476,
+    "traits": 25,
+    "impls": 1707,
+    "mods": 98,
+    "uses": 736,
+    "macros": 56,
+    "attrs": 5452,
+    "nodes": 162833
+   },
+   "store": {
+    "types": 4149,
+    "args": 1273,
+    "arg_elems": 1581,
+    "preds": 1476,
+    "impls": 1707,
+    "defs": 5815,
+    "sigs": 3038,
+    "hir": 162833,
+    "bodies": 3020,
+    "stmts": 9434,
+    "locals": 1920,
+    "scopes": 6237,
+    "files": 55,
+    "strings": 1264
+   },
+   "reserved_by_row": {
+    "files": {
+     "len_bytes": 440,
+     "reserved_bytes": 440
+    },
+    "body": {
+     "len_bytes": 294864,
+     "reserved_bytes": 294864
+    },
+    "hir": {
+     "len_bytes": 2605328,
+     "reserved_bytes": 2605328
+    },
+    "types": {
+     "len_bytes": 213020,
+     "reserved_bytes": 381952
+    },
+    "preds": {
+     "len_bytes": 35424,
+     "reserved_bytes": 35424
+    },
+    "def_index": {
+     "len_bytes": 429916,
+     "reserved_bytes": 461344
+    },
+    "strings": {
+     "len_bytes": 58124,
+     "reserved_bytes": 95232
+    }
+   },
+   "reserved_bytes": 3874584,
+   "payload_bytes": 3359128,
+   "body_arena_bytes": 294864,
+   "hir_arena_bytes": 2605328,
+   "type_arena_bytes": 381952,
+   "arg_bytes": 70656,
+   "preds_bytes": 35424,
+   "def_index_bytes": 461344,
+   "files_bytes": 440,
+   "strings_bytes": 95232,
+   "bodies": 3020,
+   "body_bytes_per_line": 5.692,
+   "hir_bytes_per_line": 50.293,
+   "type_bytes_per_line": 7.3732,
+   "reserved_bytes_per_line": 74.7946,
+   "arg_bytes_per_line": 1.3639,
+   "preds_bytes_per_line": 0.6838,
+   "def_index_bytes_per_line": 8.9057,
+   "files_bytes_per_line": 0.0085,
+   "strings_bytes_per_line": 1.8383,
+   "body_arena_bytes_per_body": 97.6371,
+   "hir_bytes_per_node": 16.0,
+   "hir_nodes_without_paths": 100572,
+   "hir_arena_bytes_scaled": 1609152,
+   "hir_bytes_per_line_scaled": 31.0629,
+   "hir_bytes_per_node_scaled": 16.0,
+   "macro_tokens": 26905,
+   "attr_tokens": 68159,
+   "hidden_fns": 95,
+   "hidden_lets": 13,
+   "comment_fns": 176,
+   "comment_lets": 266,
+   "literal_fns": 2,
+   "literal_lets": 3,
+   "fn_ptrs": 11,
+   "raw_fn_keywords": 3322,
+   "raw_lets": 2202,
+   "fn_keywords_reconcile": 1,
+   "fn_keywords_attributed": 3322,
+   "unattributed_fns": 0,
+   "unattributed_lets": 0,
+   "let_keywords_reconcile": 1,
+   "let_keywords_attributed": 2202,
+   "unseen_token_share": 26.7475,
+   "bodies_per_mloc": 58297.782,
+   "stmts_per_body": 3.1238,
+   "locals_per_body": 0.6358,
+   "scopes_per_body": 2.0652,
+   "peak_rss_kb": 9936,
+   "wall_ms": 67,
+   "hir_len_bytes": 2605328,
+   "hir_capacity_bytes": 2605328,
+   "hir_slack_pct": 0.0,
+   "kind": "registry",
+   "label": "syn-3.0.10",
+   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/syn-3.0.10/src"
+  }
+ ],
+ "metadata": {
+  "libcore_rmeta_mb": 63.2,
+  "lazy_index_row_bytes": 48,
+  "measured_on_disk": [
+   {
+    "file": "libanyhow-c6c035a904f490db.rmeta",
+    "label": "anyhow-1.0.105",
+    "version": "1.0.105",
+    "bytes": 446581,
+    "items": 364,
+    "candidates": 1,
+    "bytes_per_item": 1226.9
+   },
+   {
+    "file": "libregex_automata-e8704925c7382f31.rmeta",
+    "label": "regex-automata-0.4.19",
+    "version": "0.4.19",
+    "bytes": 3380308,
+    "items": 3586,
+    "candidates": 1,
+    "bytes_per_item": 942.6
+   },
+   {
+    "file": "libregex_syntax-0487cdf7c8d6fbcc.rmeta",
+    "label": "regex-syntax-0.8.12",
+    "version": "0.8.12",
+    "bytes": 4648389,
+    "items": 1950,
+    "candidates": 1,
+    "bytes_per_item": 2383.8
+   },
+   {
+    "file": "libserde-f9e06171a9cac977.rmeta",
+    "label": "serde-1.0.229",
+    "version": "1.0.229",
+    "bytes": 842337,
+    "items": 1843,
+    "candidates": 1,
+    "bytes_per_item": 457.0
+   },
+   {
+    "file": "libserde_json-01bd468dfb109430.rmeta",
+    "label": "serde_json-1.0.154",
+    "version": "1.0.154",
+    "bytes": 1756516,
+    "items": 2030,
+    "candidates": 1,
+    "bytes_per_item": 865.3
+   },
+   {
+    "file": "libsyn-6bdb14ef650fb4b2.rmeta",
+    "label": "syn-3.0.10",
+    "version": "3.0.10",
+    "bytes": 2298510,
+    "items": 5815,
+    "candidates": 1,
+    "bytes_per_item": 395.3
+   }
+  ],
+  "bytes_per_item_on_disk": 903.95,
+  "bases": {
+   "model": {
+    "index_bytes": [
+     987500,
+     2962500
+    ],
+    "index_mb": [
+     0.99,
+     2.96
+    ],
+    "resident_fraction": [
+     0.0156,
+     0.0469
+    ],
+    "per_item_bytes": 3072
+   },
+   "measured": {
+    "index_bytes": [
+     3355938,
+     3355938
+    ],
+    "index_mb": [
+     3.36,
+     3.36
+    ],
+    "resident_fraction": [
+     0.0531,
+     0.0531
+    ],
+    "per_item_bytes": 904
+   }
+  },
+  "basis": "measured",
+  "index_bytes": [
+   3355938,
+   3355938
+  ],
+  "index_mb": [
+   3.36,
+   3.36
+  ],
+  "resident_fraction": [
+   0.0531,
+   0.0531
+  ],
+  "note": "a per-item lazy decode keeps an index row resident, not the decoded item body; the model basis is 48 B over a 1-3 KB item and the measured basis is the on-disk per-item size, present only where a target dir holds .rmeta"
+ },
+ "ceiling_mb": 150.0,
+ "verdict": {
+  "budget_mb": 150.0,
+  "at_line": 1000000,
+  "unit": "MB is 10^6 bytes, the unit BUST-11's 63.2 MB libcore.rmeta is in",
+  "bases": [
+   "model",
+   "measured"
+  ],
+  "fits": {
+   "real": {
+    "scaled": [
+     {
+      "shape": "scaled",
+      "basis": "model",
+      "points": 8,
+      "reading": "extrapolated",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes_scaled": 28.39,
+       "type_arena_bytes": 2.99,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.94,
+       "strings_bytes": 1.41
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes_scaled": 28.39,
+       "type_arena_bytes": 1.78,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.1,
+       "strings_bytes": 0.94
+      },
+      "hir_committed_mb": 28.39,
+      "hir_live_mb": 28.39,
+      "metadata_index_mb": 2.96,
+      "total_mb": 44.25,
+      "total_live_mb": 41.72,
+      "drives": "hir_arena_bytes_scaled",
+      "drives_share": 0.6417,
+      "row_bytes": null,
+      "measured_at": {
+       "largest_rung": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       }
+      },
+      "extrapolation_factor": 15.1437,
+      "model": "least-squares slope over 8 points at 165-66,034 lines projected through the origin (no intercept) to 1,000,000 lines, 15.1437x the largest measured rung",
+      "backtest": {
+       "fit_on": {
+        "points": 7,
+        "lines": [
+         165,
+         58506
+        ]
+       },
+       "predict": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 6.31,
+         "measured_mb": 5.01,
+         "error_pct": 25.99
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 2.43,
+         "measured_mb": 1.19,
+         "error_pct": 104.44
+        },
+        "hir_live_mb": {
+         "predicted_mb": 2.43,
+         "measured_mb": 1.19,
+         "error_pct": 104.44
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 6.28,
+         "measured_mb": 5.01,
+         "error_pct": 25.42
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 2.32,
+         "measured_mb": 1.19,
+         "error_pct": 95.1
+        },
+        "hir_live_mb": {
+         "predicted_mb": 2.32,
+         "measured_mb": 1.19,
+         "error_pct": 95.1
+        }
+       }
+      }
+     },
+     {
+      "shape": "scaled",
+      "basis": "measured",
+      "points": 8,
+      "reading": "extrapolated",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes_scaled": 28.39,
+       "type_arena_bytes": 2.99,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.94,
+       "strings_bytes": 1.41
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes_scaled": 28.39,
+       "type_arena_bytes": 1.78,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.1,
+       "strings_bytes": 0.94
+      },
+      "hir_committed_mb": 28.39,
+      "hir_live_mb": 28.39,
+      "metadata_index_mb": 3.36,
+      "total_mb": 44.64,
+      "total_live_mb": 42.12,
+      "drives": "hir_arena_bytes_scaled",
+      "drives_share": 0.636,
+      "row_bytes": null,
+      "measured_at": {
+       "largest_rung": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       }
+      },
+      "extrapolation_factor": 15.1437,
+      "model": "least-squares slope over 8 points at 165-66,034 lines projected through the origin (no intercept) to 1,000,000 lines, 15.1437x the largest measured rung",
+      "backtest": {
+       "fit_on": {
+        "points": 7,
+        "lines": [
+         165,
+         58506
+        ]
+       },
+       "predict": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 6.71,
+         "measured_mb": 5.4,
+         "error_pct": 24.1
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 2.43,
+         "measured_mb": 1.19,
+         "error_pct": 104.44
+        },
+        "hir_live_mb": {
+         "predicted_mb": 2.43,
+         "measured_mb": 1.19,
+         "error_pct": 104.44
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 6.68,
+         "measured_mb": 5.4,
+         "error_pct": 23.57
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 2.32,
+         "measured_mb": 1.19,
+         "error_pct": 95.1
+        },
+        "hir_live_mb": {
+         "predicted_mb": 2.32,
+         "measured_mb": 1.19,
+         "error_pct": 95.1
+        }
+       }
+      }
+     }
+    ],
+    "unscaled": [
+     {
+      "shape": "unscaled",
+      "basis": "model",
+      "points": 8,
+      "reading": "extrapolated",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes": 39.05,
+       "type_arena_bytes": 2.99,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.94,
+       "strings_bytes": 1.41
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes": 39.05,
+       "type_arena_bytes": 1.78,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.1,
+       "strings_bytes": 0.94
+      },
+      "hir_committed_mb": 39.05,
+      "hir_live_mb": 39.05,
+      "metadata_index_mb": 2.96,
+      "total_mb": 54.91,
+      "total_live_mb": 52.38,
+      "drives": "hir_arena_bytes",
+      "drives_share": 0.7112,
+      "row_bytes": null,
+      "measured_at": {
+       "largest_rung": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       }
+      },
+      "extrapolation_factor": 15.1437,
+      "model": "least-squares slope over 8 points at 165-66,034 lines projected through the origin (no intercept) to 1,000,000 lines, 15.1437x the largest measured rung",
+      "backtest": {
+       "fit_on": {
+        "points": 7,
+        "lines": [
+         165,
+         58506
+        ]
+       },
+       "predict": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 7.06,
+         "measured_mb": 5.66,
+         "error_pct": 24.66
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 3.18,
+         "measured_mb": 1.84,
+         "error_pct": 72.47
+        },
+        "hir_live_mb": {
+         "predicted_mb": 3.18,
+         "measured_mb": 1.84,
+         "error_pct": 72.47
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 7.03,
+         "measured_mb": 5.66,
+         "error_pct": 24.15
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 3.07,
+         "measured_mb": 1.84,
+         "error_pct": 66.4
+        },
+        "hir_live_mb": {
+         "predicted_mb": 3.07,
+         "measured_mb": 1.84,
+         "error_pct": 66.4
+        }
+       }
+      }
+     },
+     {
+      "shape": "unscaled",
+      "basis": "measured",
+      "points": 8,
+      "reading": "extrapolated",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes": 39.05,
+       "type_arena_bytes": 2.99,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.94,
+       "strings_bytes": 1.41
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.01,
+       "body_arena_bytes": 3.41,
+       "hir_arena_bytes": 39.05,
+       "type_arena_bytes": 1.78,
+       "preds_bytes": 0.13,
+       "def_index_bytes": 4.1,
+       "strings_bytes": 0.94
+      },
+      "hir_committed_mb": 39.05,
+      "hir_live_mb": 39.05,
+      "metadata_index_mb": 3.36,
+      "total_mb": 55.3,
+      "total_live_mb": 52.78,
+      "drives": "hir_arena_bytes",
+      "drives_share": 0.7062,
+      "row_bytes": null,
+      "measured_at": {
+       "largest_rung": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       }
+      },
+      "extrapolation_factor": 15.1437,
+      "model": "least-squares slope over 8 points at 165-66,034 lines projected through the origin (no intercept) to 1,000,000 lines, 15.1437x the largest measured rung",
+      "backtest": {
+       "fit_on": {
+        "points": 7,
+        "lines": [
+         165,
+         58506
+        ]
+       },
+       "predict": {
+        "label": "regex-automata-0.4.19",
+        "lines": 66034
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 7.46,
+         "measured_mb": 6.06,
+         "error_pct": 23.06
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 3.18,
+         "measured_mb": 1.84,
+         "error_pct": 72.47
+        },
+        "hir_live_mb": {
+         "predicted_mb": 3.18,
+         "measured_mb": 1.84,
+         "error_pct": 72.47
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 7.43,
+         "measured_mb": 6.06,
+         "error_pct": 22.58
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 3.07,
+         "measured_mb": 1.84,
+         "error_pct": 66.4
+        },
+        "hir_live_mb": {
+         "predicted_mb": 3.07,
+         "measured_mb": 1.84,
+         "error_pct": 66.4
+        }
+       }
+      }
+     }
+    ]
+   },
+   "tier": {
+    "scaled": [
+     {
+      "shape": "scaled",
+      "basis": "model",
+      "points": 4,
+      "reading": "measured",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes_scaled": 52.18,
+       "type_arena_bytes": 3.41,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 14.0,
+       "strings_bytes": 5.31
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes_scaled": 52.18,
+       "type_arena_bytes": 2.56,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 12.95,
+       "strings_bytes": 3.32
+      },
+      "hir_committed_mb": 52.18,
+      "hir_live_mb": 52.18,
+      "metadata_index_mb": 2.96,
+      "total_mb": 87.05,
+      "total_live_mb": 83.17,
+      "drives": "hir_arena_bytes_scaled",
+      "drives_share": 0.5994,
+      "row_bytes": {
+       "files_bytes": {
+        "live_bytes": 68560,
+        "reserved_bytes": 68560
+       },
+       "body_arena_bytes": {
+        "live_bytes": 9129628,
+        "reserved_bytes": 9129628
+       },
+       "hir_arena_bytes_scaled": {
+        "live_bytes": 52182160,
+        "reserved_bytes": 52182160
+       },
+       "type_arena_bytes": {
+        "live_bytes": 2559548,
+        "reserved_bytes": 3408180
+       },
+       "preds_bytes": {
+        "live_bytes": 216,
+        "reserved_bytes": 216
+       },
+       "def_index_bytes": {
+        "live_bytes": 12947836,
+        "reserved_bytes": 13995248
+       },
+       "strings_bytes": {
+        "live_bytes": 3322598,
+        "reserved_bytes": 5308416
+       }
+      },
+      "measured_at": {
+       "label": "1m",
+       "lines": 1000000
+      },
+      "model": null,
+      "backtest": {
+       "fit_on": {
+        "points": 3,
+        "lines": [
+         10000,
+         500000
+        ]
+       },
+       "predict": {
+        "label": "1m",
+        "lines": 1000000
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 87.11,
+         "measured_mb": 87.05,
+         "error_pct": 0.06
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 52.21,
+         "measured_mb": 52.18,
+         "error_pct": 0.05
+        },
+        "hir_live_mb": {
+         "predicted_mb": 52.21,
+         "measured_mb": 52.18,
+         "error_pct": 0.05
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 87.08,
+         "measured_mb": 87.05,
+         "error_pct": 0.03
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 52.2,
+         "measured_mb": 52.18,
+         "error_pct": 0.03
+        },
+        "hir_live_mb": {
+         "predicted_mb": 52.2,
+         "measured_mb": 52.18,
+         "error_pct": 0.03
+        }
+       }
+      }
+     },
+     {
+      "shape": "scaled",
+      "basis": "measured",
+      "points": 4,
+      "reading": "measured",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes_scaled": 52.18,
+       "type_arena_bytes": 3.41,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 14.0,
+       "strings_bytes": 5.31
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes_scaled": 52.18,
+       "type_arena_bytes": 2.56,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 12.95,
+       "strings_bytes": 3.32
+      },
+      "hir_committed_mb": 52.18,
+      "hir_live_mb": 52.18,
+      "metadata_index_mb": 3.36,
+      "total_mb": 87.45,
+      "total_live_mb": 83.57,
+      "drives": "hir_arena_bytes_scaled",
+      "drives_share": 0.5967,
+      "row_bytes": {
+       "files_bytes": {
+        "live_bytes": 68560,
+        "reserved_bytes": 68560
+       },
+       "body_arena_bytes": {
+        "live_bytes": 9129628,
+        "reserved_bytes": 9129628
+       },
+       "hir_arena_bytes_scaled": {
+        "live_bytes": 52182160,
+        "reserved_bytes": 52182160
+       },
+       "type_arena_bytes": {
+        "live_bytes": 2559548,
+        "reserved_bytes": 3408180
+       },
+       "preds_bytes": {
+        "live_bytes": 216,
+        "reserved_bytes": 216
+       },
+       "def_index_bytes": {
+        "live_bytes": 12947836,
+        "reserved_bytes": 13995248
+       },
+       "strings_bytes": {
+        "live_bytes": 3322598,
+        "reserved_bytes": 5308416
+       }
+      },
+      "measured_at": {
+       "label": "1m",
+       "lines": 1000000
+      },
+      "model": null,
+      "backtest": {
+       "fit_on": {
+        "points": 3,
+        "lines": [
+         10000,
+         500000
+        ]
+       },
+       "predict": {
+        "label": "1m",
+        "lines": 1000000
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 87.5,
+         "measured_mb": 87.45,
+         "error_pct": 0.06
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 52.21,
+         "measured_mb": 52.18,
+         "error_pct": 0.05
+        },
+        "hir_live_mb": {
+         "predicted_mb": 52.21,
+         "measured_mb": 52.18,
+         "error_pct": 0.05
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 87.48,
+         "measured_mb": 87.45,
+         "error_pct": 0.03
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 52.2,
+         "measured_mb": 52.18,
+         "error_pct": 0.03
+        },
+        "hir_live_mb": {
+         "predicted_mb": 52.2,
+         "measured_mb": 52.18,
+         "error_pct": 0.03
+        }
+       }
+      }
+     }
+    ],
+    "unscaled": [
+     {
+      "shape": "unscaled",
+      "basis": "model",
+      "points": 4,
+      "reading": "measured",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes": 79.55,
+       "type_arena_bytes": 3.41,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 14.0,
+       "strings_bytes": 5.31
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes": 79.55,
+       "type_arena_bytes": 2.56,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 12.95,
+       "strings_bytes": 3.32
+      },
+      "hir_committed_mb": 79.55,
+      "hir_live_mb": 79.55,
+      "metadata_index_mb": 2.96,
+      "total_mb": 114.43,
+      "total_live_mb": 110.54,
+      "drives": "hir_arena_bytes",
+      "drives_share": 0.6952,
+      "row_bytes": {
+       "files_bytes": {
+        "live_bytes": 68560,
+        "reserved_bytes": 68560
+       },
+       "body_arena_bytes": {
+        "live_bytes": 9129628,
+        "reserved_bytes": 9129628
+       },
+       "hir_arena_bytes": {
+        "live_bytes": 79552496,
+        "reserved_bytes": 79552496
+       },
+       "type_arena_bytes": {
+        "live_bytes": 2559548,
+        "reserved_bytes": 3408180
+       },
+       "preds_bytes": {
+        "live_bytes": 216,
+        "reserved_bytes": 216
+       },
+       "def_index_bytes": {
+        "live_bytes": 12947836,
+        "reserved_bytes": 13995248
+       },
+       "strings_bytes": {
+        "live_bytes": 3322598,
+        "reserved_bytes": 5308416
+       }
+      },
+      "measured_at": {
+       "label": "1m",
+       "lines": 1000000
+      },
+      "model": null,
+      "backtest": {
+       "fit_on": {
+        "points": 3,
+        "lines": [
+         10000,
+         500000
+        ]
+       },
+       "predict": {
+        "label": "1m",
+        "lines": 1000000
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 114.49,
+         "measured_mb": 114.43,
+         "error_pct": 0.06
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 79.59,
+         "measured_mb": 79.55,
+         "error_pct": 0.05
+        },
+        "hir_live_mb": {
+         "predicted_mb": 79.59,
+         "measured_mb": 79.55,
+         "error_pct": 0.05
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 114.46,
+         "measured_mb": 114.43,
+         "error_pct": 0.03
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 79.57,
+         "measured_mb": 79.55,
+         "error_pct": 0.03
+        },
+        "hir_live_mb": {
+         "predicted_mb": 79.57,
+         "measured_mb": 79.55,
+         "error_pct": 0.03
+        }
+       }
+      }
+     },
+     {
+      "shape": "unscaled",
+      "basis": "measured",
+      "points": 4,
+      "reading": "measured",
+      "target_line": 1000000,
+      "per_arena_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes": 79.55,
+       "type_arena_bytes": 3.41,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 14.0,
+       "strings_bytes": 5.31
+      },
+      "per_arena_live_mb": {
+       "files_bytes": 0.07,
+       "body_arena_bytes": 9.13,
+       "hir_arena_bytes": 79.55,
+       "type_arena_bytes": 2.56,
+       "preds_bytes": 0.0,
+       "def_index_bytes": 12.95,
+       "strings_bytes": 3.32
+      },
+      "hir_committed_mb": 79.55,
+      "hir_live_mb": 79.55,
+      "metadata_index_mb": 3.36,
+      "total_mb": 114.82,
+      "total_live_mb": 110.94,
+      "drives": "hir_arena_bytes",
+      "drives_share": 0.6929,
+      "row_bytes": {
+       "files_bytes": {
+        "live_bytes": 68560,
+        "reserved_bytes": 68560
+       },
+       "body_arena_bytes": {
+        "live_bytes": 9129628,
+        "reserved_bytes": 9129628
+       },
+       "hir_arena_bytes": {
+        "live_bytes": 79552496,
+        "reserved_bytes": 79552496
+       },
+       "type_arena_bytes": {
+        "live_bytes": 2559548,
+        "reserved_bytes": 3408180
+       },
+       "preds_bytes": {
+        "live_bytes": 216,
+        "reserved_bytes": 216
+       },
+       "def_index_bytes": {
+        "live_bytes": 12947836,
+        "reserved_bytes": 13995248
+       },
+       "strings_bytes": {
+        "live_bytes": 3322598,
+        "reserved_bytes": 5308416
+       }
+      },
+      "measured_at": {
+       "label": "1m",
+       "lines": 1000000
+      },
+      "model": null,
+      "backtest": {
+       "fit_on": {
+        "points": 3,
+        "lines": [
+         10000,
+         500000
+        ]
+       },
+       "predict": {
+        "label": "1m",
+        "lines": 1000000
+       },
+       "through_origin": {
+        "total_mb": {
+         "predicted_mb": 114.88,
+         "measured_mb": 114.82,
+         "error_pct": 0.06
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 79.59,
+         "measured_mb": 79.55,
+         "error_pct": 0.05
+        },
+        "hir_live_mb": {
+         "predicted_mb": 79.59,
+         "measured_mb": 79.55,
+         "error_pct": 0.05
+        }
+       },
+       "with_intercept": {
+        "total_mb": {
+         "predicted_mb": 114.85,
+         "measured_mb": 114.82,
+         "error_pct": 0.03
+        },
+        "hir_committed_mb": {
+         "predicted_mb": 79.57,
+         "measured_mb": 79.55,
+         "error_pct": 0.03
+        },
+        "hir_live_mb": {
+         "predicted_mb": 79.57,
+         "measured_mb": 79.55,
+         "error_pct": 0.03
+        }
+       }
+      }
+     }
+    ]
+   }
+  },
+  "bodies_per_mloc": 57756.0591,
+  "per_unit": {
+   "bodies_per_mloc_pooled": 105958.92145056563,
+   "bodies_per_mloc": 57756.0591,
+   "body_arena_bytes_per_body_pooled": 87.30432037461787,
+   "body_arena_bytes_per_body": 87.3425,
+   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node_scaled": 16.0,
+   "stmts_per_body": 1.9999500000000001,
+   "locals_per_body": 1.0716999999999999,
+   "scopes_per_body": 1.77685,
+   "types_per_mloc": 63989.0,
+   "type_arena_bytes_per_type": 83.23809523809524,
+   "points": 12
+  },
+  "reasons": [
+   "the HIR row's slack is 0.0% at 10k, 0.0% at 100k, 0.0% at 500k, 0.0% at 1m against a 10% ceiling: met at every ladder point",
+   "the tier ladder at 1M lines is 87.05 MB scaled and 114.82 MB with a path per row on the measured basis: under the budget by 35.18, so the real-source margin does not carry to the denser shape",
+   "body arenas reach the budget floor at 1718128 bodies at the pooled 87.3 B/body: a design has to beat that",
+   "structural counts from real source, not the HIR rustc would build: macro bodies, cfg and type inference are invisible here",
+   "the tier's 1,000,000-line rung is measured (the point 1m at 1,000,000 lines), so the tier total is a byte count and the fit's backtest residual rides beside it",
+   "the real-crate 1,000,000-line figure is extrapolated from crates of at most 66,034 lines; the fit's backtest residual says how far that model has missed before"
+  ],
+  "hir_slack": {
+   "ceiling_pct": 10.0,
+   "points": [
+    {
+     "label": "10k",
+     "lines": 10000,
+     "hir_len_bytes": 779584,
+     "hir_capacity_bytes": 779584,
+     "hir_slack_pct": 0.0,
+     "ok": true
+    },
+    {
+     "label": "100k",
+     "lines": 100000,
+     "hir_len_bytes": 7942720,
+     "hir_capacity_bytes": 7942720,
+     "hir_slack_pct": 0.0,
+     "ok": true
+    },
+    {
+     "label": "500k",
+     "lines": 500000,
+     "hir_len_bytes": 39778272,
+     "hir_capacity_bytes": 39778272,
+     "hir_slack_pct": 0.0,
+     "ok": true
+    },
+    {
+     "label": "1m",
+     "lines": 1000000,
+     "hir_len_bytes": 79552496,
+     "hir_capacity_bytes": 79552496,
+     "hir_slack_pct": 0.0,
+     "ok": true
+    }
+   ],
+   "ok": true
+  },
+  "ok_tier_slack": true,
+  "hir_gates": {
+   "row_bytes": {
+    "ceiling": 16.0,
+    "points": [
+     {
+      "label": "10k",
+      "nodes": 48724,
+      "hir_bytes_per_node_live": 16.0,
+      "ok": true
+     },
+     {
+      "label": "100k",
+      "nodes": 496420,
+      "hir_bytes_per_node_live": 16.0,
+      "ok": true
+     },
+     {
+      "label": "500k",
+      "nodes": 2486142,
+      "hir_bytes_per_node_live": 16.0,
+      "ok": true
+     },
+     {
+      "label": "1m",
+      "nodes": 4972031,
+      "hir_bytes_per_node_live": 16.0,
+      "ok": true
+     }
+    ],
+    "ok": true
+   },
+   "arena_mb": {
+    "ceiling": 92.0,
+    "measured": 52.18,
+    "ok": true
+   }
+  },
+  "total_mb": 44.25,
+  "basis": "model",
+  "drives": "hir_arena_bytes_scaled",
+  "drives_share": 0.6417,
+  "per_arena_mb": {
+   "files_bytes": 0.01,
+   "body_arena_bytes": 3.41,
+   "hir_arena_bytes_scaled": 28.39,
+   "type_arena_bytes": 2.99,
+   "preds_bytes": 0.13,
+   "def_index_bytes": 4.94,
+   "strings_bytes": 1.41
+  },
+  "metadata_index_mb": 2.96,
+  "unscaled_mb": 54.91,
+  "unscaled_per_arena_mb": {
+   "files_bytes": 0.01,
+   "body_arena_bytes": 3.41,
+   "hir_arena_bytes": 39.05,
+   "type_arena_bytes": 2.99,
+   "preds_bytes": 0.13,
+   "def_index_bytes": 4.94,
+   "strings_bytes": 1.41
+  },
+  "claims": {
+   "real": {
+    "points": 8,
+    "bodies_per_mloc": {
+     "range": [
+      15912.8978,
+      84848.4848
+     ],
+     "median": 49936.66925,
+     "points": 8
+    },
+    "bodies_per_mloc_pooled": 32615.132893274847,
+    "body_bytes_per_body": {
+     "range": [
+      64.522,
+      123.884
+     ],
+     "median": 92.00715,
+     "points": 8
+    },
+    "body_bytes_per_body_pooled": 104.59551251837773,
+    "stmts_per_body": {
+     "range": [
+      1.1183,
+      4.7293
+     ],
+     "median": 2.43835,
+     "points": 8
+    },
+    "hir_bytes_per_node": {
+     "range": [
+      16.0,
+      16.0
+     ],
+     "median": 16.0,
+     "points": 8
+    },
+    "hir_bytes_per_node_scaled": {
+     "range": [
+      16.0,
+      16.0
+     ],
+     "median": 16.0,
+     "points": 8
+    },
+    "nodes_per_line": {
+     "range": [
+      1.2665478615071284,
+      3.43030303030303
+     ],
+     "median": 2.5569831249295802,
+     "points": 8
+    },
+    "path_share": {
+     "range": [
+      0.12202339016485839,
+      0.3823610693164162
+     ],
+     "median": 0.34733171156134024,
+     "points": 8
+    },
+    "types_per_mloc": {
+     "range": [
+      12203.876525484566,
+      123339.3281893601
+     ],
+     "median": 72107.78868110843,
+     "points": 8
+    },
+    "types_per_mloc_pooled": 33170.73568920954,
+    "type_bytes_per_type": {
+     "range": [
+      76.45405405405405,
+      92.88715953307393
+     ],
+     "median": 89.22396719015705,
+     "points": 8
+    },
+    "type_bytes_per_type_pooled": 90.12227064620484
+   },
+   "tier": {
+    "points": 4,
+    "bodies_per_mloc": {
+     "range": [
+      102600.0,
+      104534.0
+     ],
+     "median": 104453.0,
+     "points": 4
+    },
+    "bodies_per_mloc_pooled": 104546.20348813462,
+    "body_bytes_per_body": {
+     "range": [
+      87.232,
+      87.3431
+     ],
+     "median": 87.33735,
+     "points": 4
+    },
+    "body_bytes_per_body_pooled": 87.34424155417436,
+    "stmts_per_body": {
+     "range": [
+      1.9951,
+      2.0
+     ],
+     "median": 1.9997,
+     "points": 4
+    },
+    "hir_bytes_per_node": {
+     "range": [
+      16.0,
+      16.0
+     ],
+     "median": 16.0,
+     "points": 4
+    },
+    "hir_bytes_per_node_scaled": {
+     "range": [
+      16.0,
+      16.0
+     ],
+     "median": 16.0,
+     "points": 4
+    },
+    "nodes_per_line": {
+     "range": [
+      4.8724,
+      4.972284
+     ],
+     "median": 4.9681155,
+     "points": 4
+    },
+    "path_share": {
+     "range": [
+      0.34391675560298823,
+      0.34405376796725523
+     ],
+     "median": 0.344046843478766,
+     "points": 4
+    },
+    "types_per_mloc": {
+     "range": [
+      63799.99999999999,
+      63996.0
+     ],
+     "median": 63981.0,
+     "points": 4
+    },
+    "types_per_mloc_pooled": 63984.38099906058,
+    "type_bytes_per_type": {
+     "range": [
+      48.70334479524851,
+      61.47335423197492
+     ],
+     "median": 53.264373938347234,
+     "points": 4
+    },
+    "type_bytes_per_type_pooled": 53.4403506962141
+   }
+  },
+  "rungs": {
+   "real": {
+    "target_line": 1000000,
+    "reading": "unmeasured",
+    "why": "the largest measured rung is regex-automata-0.4.19 at 66,034 lines",
+    "largest_measured": {
+     "label": "regex-automata-0.4.19",
+     "lines": 66034
+    }
+   },
+   "tier": {
+    "target_line": 1000000,
+    "reading": "measured",
+    "why": "the point 1m at 1,000,000 lines"
+   }
+  },
+  "real_gate": "extrapolated",
+  "tier_gate": "measured",
+  "ok_real": true,
+  "ok_tier": true,
+  "labels": {
+   "real": "UNDER budget on the real fit at 1,000,000 lines on every HIR shape and metadata basis: 44.25 MB (scaled, model), 44.64 MB (scaled, measured), 54.91 MB (unscaled, model), 55.30 MB (unscaled, measured) against 150 MB, under by 94.70 on the unscaled shape and measured basis; the figure is unmeasured: the largest measured rung is regex-automata-0.4.19 at 66,034 lines, and the row carries its model and backtest residual",
+   "tier": "UNDER budget on the tier fit at 1,000,000 lines on every HIR shape and metadata basis: 87.05 MB (scaled, model), 87.45 MB (scaled, measured), 114.43 MB (unscaled, model), 114.82 MB (unscaled, measured) against 150 MB, under by 35.18 on the unscaled shape and measured basis; the HIR slack ceiling of 10% is met at every ladder point"
+  },
+  "gate": "real",
+  "label": "UNDER budget on the real fit at 1,000,000 lines on every HIR shape and metadata basis: 44.25 MB (scaled, model), 44.64 MB (scaled, measured), 54.91 MB (unscaled, model), 55.30 MB (unscaled, measured) against 150 MB, under by 94.70 on the unscaled shape and measured basis; the figure is unmeasured: the largest measured rung is regex-automata-0.4.19 at 66,034 lines, and the row carries its model and backtest residual"
+ }
+}

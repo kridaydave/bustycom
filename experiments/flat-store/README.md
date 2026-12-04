@@ -76,9 +76,13 @@ The tier's rung is that reading: a generated `1m` crate of 8,570 files and exact
 `flat_ingest` — an ingest of a crate at the size the row claims, not a fit carried past the last
 measured point.
 
-Every number below is rendered from the run's own artifact by `scripts/real_source.py --claims`, and
-`scripts/check_claims.py` re-derives all of it from `real-source.json` and fails the job on a
-character of drift, so no sentence here can outlive the bytes it came from.
+Every number below is rendered from the run's own artifacts by `scripts/real_source.py --claims`, and
+`scripts/check_claims.py` re-derives all of it twice — from the real-crate ingest
+(`memory/real/real-source.json`) and from the tier regrade the tier gate reads
+(`memory/tier/real-source.json`) — failing the job on a character of drift in either, so no sentence
+here can outlive the bytes it came from and a tier row cannot move without the job going red.
+`harness/tests/test_claims.py` pins that: it moves one tier row, one published number and one artifact
+out from under the check and asserts all three fail.
 
 <!-- real-source:claims (rendered from real-source.json by scripts/real_source.py; re-derived and compared by scripts/check_claims.py) -->
 `MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item gives 3.36 MB, 5.3% of libcore's 63.2 MB.

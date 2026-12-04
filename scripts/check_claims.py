@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
-"""Re-derive every published number from the artifact and fail on any drift.
+"""Re-derive every published number from both artifacts and fail on any drift.
 
 The README's real-source section is rendered, not written: `scripts/real_source.py`
 owns the arithmetic and `claims_markdown` owns the prose, so a number can only be
-right when both agree with `real-source.json`. This script reads the artifact,
+right when all of them agree with the artifacts. This script reads each artifact,
 recomputes every figure through the same `decide()`, renders the section again,
 and compares it to the one the README carries between its markers, character for
 character. A value, a unit or a basis that drifts fails the run and prints the
 diff, which is the only way seven numeric defects in two reports stop being
 review's work.
 
-It also re-checks the artifact against itself: the fits, totals and the two
-`ok_*` results stored in it have to equal the ones this run derives from its
+One block is published from two artifacts and is checked against both: the
+real-crate ingest (`--artifact`, default `memory/real/real-source.json`) and the
+tier regrade the tier gate reads (`--tier-artifact`, default
+`memory/tier/real-source.json`). Reading only the first left every tier row
+unverified — #18 moved each body by 8 B and the tier total with it, and the check
+stayed green. A missing tier artifact is a failure, not a skip; `--no-tier-artifact`
+is the explicit way to check one artifact on a local run.
+
+It also re-checks the primary artifact against itself: the fits, totals and the
+two `ok_*` results stored in it have to equal the ones this run derives from its
 points, so a change to the arithmetic cannot pass with a stale artifact.
 
-  ./scripts/check_claims.py --artifact memory/real/real-source.json
+  ./scripts/check_claims.py --artifact memory/real/real-source.json \\
+      --tier-artifact memory/tier/real-source.json
 
-Exit 0 when every published number re-derives, 2 on any disagreement or an
-unreadable artifact. One JSON object on stdout unless `--text`.
+Exit 0 when every published number re-derives from every artifact, 2 on any
+disagreement, a missing tier artifact, or an unreadable one. One JSON object on
+stdout unless `--text`.
 """
 
 import argparse
@@ -124,6 +134,12 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--artifact", default=os.path.join(ROOT, "memory", "real",
                                                        "real-source.json"))
+    ap.add_argument("--tier-artifact",
+                    default=os.path.join(ROOT, "memory", "tier", "real-source.json"),
+                    help="the artifact the tier gate read; the published block is re-derived "
+                         "from this one as well, so a tier row that moves fails here too")
+    ap.add_argument("--no-tier-artifact", action="store_true",
+                    help="check --artifact alone; for a local run with no tier regrade")
     ap.add_argument("--readme", default=os.path.join(ROOT, "experiments", "flat-store",
                                                      "README.md"))
     ap.add_argument("--text", action="store_true")
@@ -140,24 +156,29 @@ def main(argv=None):
             sys.stdout.write("\n")
         sys.exit(code)
 
-    try:
-        with open(args.artifact) as f:
-            artifact = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        done({"ok": False, "error": f"cannot read the artifact: {args.artifact}: {exc}"}, 2)
-    measured = artifact.get("points") or []
-    metadata = artifact.get("metadata") or {}
-    if len(measured) < 2 or not (metadata.get("bases") or {}):
-        done({"ok": False,
-              "error": f"{args.artifact} holds no points or no metadata bases, so it carries "
-                       f"no number this script can re-derive"}, 2)
+    def load(path):
+        """(points, metadata, derived verdict) for one artifact, or a message."""
+        try:
+            with open(path) as f:
+                artifact = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, f"cannot read the artifact {os.path.relpath(path, ROOT)}: {exc}"
+        measured = artifact.get("points") or []
+        metadata = artifact.get("metadata") or {}
+        if len(measured) < 2 or not (metadata.get("bases") or {}):
+            return None, (f"{os.path.relpath(path, ROOT)} holds no points or no metadata "
+                          f"bases, so it carries no number this script can re-derive")
+        ceiling = artifact.get("ceiling_mb") or real_source.BUDGET_MB
+        return (measured, metadata, artifact,
+                real_source.decide(measured, metadata, ceiling)["verdict"]), None
 
-    ceiling = artifact.get("ceiling_mb") or real_source.BUDGET_MB
-    derived = real_source.decide(measured, metadata, ceiling)["verdict"]
+    primary, err = load(args.artifact)
+    if primary is None:
+        done({"ok": False, "error": err}, 2)
+    measured, metadata, artifact, derived = primary
 
     problems = stored_vs_derived(artifact.get("verdict") or {}, derived)
 
-    rendered = real_source.claims_markdown({"verdict": derived, "metadata": metadata})
     try:
         with open(args.readme) as f:
             readme = f.read()
@@ -167,28 +188,53 @@ def main(argv=None):
     if span is None:
         problems.append(f"{args.readme} carries no real-source claims block: the markers "
                         f"`{BEGIN}` and `{END}` have to bracket the section")
-        published, diff = "", []
+        published = ""
     else:
         published = readme[span[0]:span[1]].strip("\n")
+
+    # The block is re-derived from every artifact the job published it from: the
+    # real-crate ingest and the tier regrade the second gate read. One block, two
+    # artifacts, so a tier row that moves cannot pass on the real-crate check.
+    sources = [("real", args.artifact, (measured, metadata, derived))]
+    if args.no_tier_artifact:
+        sources = sources
+    else:
+        tier, tier_err = load(args.tier_artifact)
+        if tier is None:
+            problems.append(f"{tier_err}; the block's tier rows are then unchecked, so this "
+                            f"fails until the tier artifact exists (or --no-tier-artifact says "
+                            f"one artifact was meant)")
+        else:
+            sources.append(("tier", args.tier_artifact, (tier[0], tier[1], tier[3])))
+
+    diff = []
+    claims_lines = 0
+    for label, path, (_, meta, verdict) in sources:
+        rendered = real_source.claims_markdown({"verdict": verdict, "metadata": meta})
+        claims_lines = max(claims_lines, len(rendered.splitlines()))
         wanted = rendered.strip("\n")
-        diff = [line for line in difflib.unified_diff(
+        if wanted == published:
+            continue
+        rel = os.path.relpath(path, ROOT)
+        problems.append(f"the README's real-source section does not match the block "
+                        f"re-derived from the {label} artifact {rel}; each line below is a "
+                        f"published number that moved")
+        diff += [line for line in difflib.unified_diff(
             wanted.splitlines(), published.splitlines(),
-            fromfile=f"re-derived from {os.path.relpath(args.artifact, ROOT)}",
-            tofile=os.path.relpath(args.readme, ROOT), lineterm="")
-        ] if wanted != published else []
-        if diff:
-            problems.append("the README's real-source section does not match the artifact "
-                            "re-derivation; each line below is a published number that moved")
+            fromfile=f"re-derived from the {label} artifact {rel}",
+            tofile=os.path.relpath(args.readme, ROOT), lineterm="")]
 
     payload = {
         "ok": not problems,
         "artifact": os.path.relpath(args.artifact, ROOT),
+        "tier_artifact": None if args.no_tier_artifact else os.path.relpath(
+            args.tier_artifact, ROOT),
         "readme": os.path.relpath(args.readme, ROOT),
         "points": len(measured),
         "ok_real": derived.get("ok_real"),
         "ok_tier": derived.get("ok_tier"),
         "tier_gate": derived.get("tier_gate"),
-        "claims_lines": len(rendered.splitlines()),
+        "claims_lines": claims_lines,
         "failed": problems,
         "lines": [f"**{p}**" for p in problems] + ["```diff", *diff, "```"] if diff else problems,
     }
