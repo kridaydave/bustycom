@@ -1239,6 +1239,15 @@ def _reading_label(entry):
             f"({largest.get('lines', 0):,} lines)")
 
 
+def _reading_prose(entry):
+    """The reading as a clause: no nested brackets in the verdict sentence."""
+    if entry.get("reading") == "measured":
+        return "measured at 1,000,000 lines"
+    largest = (entry.get("measured_at") or {}).get("largest_rung") or {}
+    return (f"extrapolated {entry.get('extrapolation_factor', 0):.1f}x from a largest rung of "
+            f"{largest.get('lines', 0):,} lines")
+
+
 def _backtest_sentence(entry, name):
     """The fit's own out-of-sample error, printed beside the fit that carries it."""
     test = entry.get("backtest")
@@ -1373,13 +1382,13 @@ def claims_markdown(payload):
             else max(tier_scaled, key=lambda entry: entry["total_mb"])
         lines += ["",
                   "**The verdict is split and both halves are load-bearing.** On real source "
-                  f"({_reading_label(real_scaled[0]).replace('**', '')}) the six components land "
+                  f"({_reading_prose(real_scaled[0])}) the six components land "
                   "at "
                   + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
                                  for entry in real_scaled)
                   + f", under by {budget - worst_real['total_mb']:.2f} on the worst of those "
                   f"bases. On the tier ladder's denser shape "
-                  f"({_reading_label(tier_scaled[0]).replace('**', '')}) the same rows reach "
+                  f"({_reading_prose(tier_scaled[0])}) the same rows reach "
                   + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
                                  for entry in tier_scaled)
                   + f", and with a path row per node {worst_tier['total_mb']:.2f} MB on the "
