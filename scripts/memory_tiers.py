@@ -145,6 +145,9 @@ def _summary(payload) -> str:
                       f"{overall['to']}" +
                       (f"; the fixed floor stops dominating at {table['floor_cross_lines']:,} "
                        f"lines" if table.get("floor_cross_lines") else "")]
+    for tier in payload.get("tiers") or []:
+        for key, why in ((tier.get("gate") or {}).get("declined_rows") or {}).items():
+            lines += ["", f"- {key} {why}"]
     for failure in payload.get("failed") or []:
         lines += ["", f"**failed** {failure}"]
     if payload.get("error"):
@@ -242,10 +245,11 @@ def main(argv=None):
             break
         util.write_json(os.path.join(out, f"run-{name}.json"), run)
         rows, summary = _rows(run["path"]), _summary_json(run["path"])
-        # A case the kernel killed for memory is a declined metric; every other
-        # failure this tier recorded is real and must not be excused by a ceiling.
+        # The gate decides per row: a sample the kernel killed for memory is a
+        # declined metric, every other failure this tier recorded is real and must
+        # not be excused by a ceiling.
         spent = gate.exhausted_cases(rows)
-        gated = gate.check(rows, expected=expected.get(name, []), declined=spent)
+        gated = gate.check(rows, expected=expected.get(name, []))
         peaks = _case_peaks(summary, name)
         peak_kb = max((p.get("maxrss_kb") or 0) for p in peaks.values()) if peaks else 0
         record = {"tier": name, "lines": lines, "generated": generated,

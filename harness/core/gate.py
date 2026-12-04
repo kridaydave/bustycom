@@ -6,21 +6,28 @@ sum of `Pss` over the process tree, so both survive a busy runner. A case fails
 the gate when either peak is null, when a glob its plan asked for matched no
 file, or when it failed for a reason that is not a declined metric.
 
-A declined case is one the plan or the driver chose not to measure (a tier past
-the runner's ceiling, for example). It is recorded with its reason and is not a
-success: it never reaches a slope.
+A declined metric is one case that died asking the kernel for memory: the
+kernel's SIGKILL, or an abort whose stderr names the allocation. That is decided
+per row, never per case, so a sibling rep of the same case still has to pass
+every check. `declined` also takes cases that were never run at all (a tier past
+the runner's ceiling, say), by id with a reason; neither kind of decline is a
+success, and neither reaches a slope.
 """
 
 PEAKS = ("maxrss_kb", "tree_pss_kb")
 
-# A process that died asking the kernel for memory: the kernel's SIGKILL, or an
-# abort whose stderr says so. A timeout is not one of these, and neither is a
-# rustc panic (101) or an ordinary nonzero exit.
 _ALLOC = ("memory allocation of", "cannot allocate memory", "out of memory")
 
 
 def exhaustion(row) -> str:
-    """Why this sample looks like a memory ceiling, or "" when it does not."""
+    """Why this sample died asking for memory, or "" when it did not.
+
+    The runner records `status: "ok"` for any nonzero exit -- only a probe
+    assertion changes the status -- so the exit code and the captured stderr
+    decide this. A timeout is never it, and an abort counts only when its stderr
+    names the allocation: rustc aborts on a stack overflow too, with no
+    allocation text, and that is a compiler crash, not a ceiling.
+    """
     if row.get("timed_out"):
         return ""
     exit_code = row.get("exit")
@@ -30,18 +37,14 @@ def exhaustion(row) -> str:
     for needle in _ALLOC:
         if needle in head:
             return f"{needle!r} in stderr"
-    if exit_code in (134, -6):
-        return f"exit {exit_code} (abort)"
     return ""
 
 
 def exhausted_cases(rows) -> dict:
-    """{case id: declined reason} for the cases that died asking for memory.
+    """{case id: declined reason} for the cases with a row that died for memory.
 
-    The runner records `status: ok` for a compile that exited nonzero -- only a
-    probe assertion changes the status -- so the exit code and stderr, never the
-    status, decide this. A case that ran out of memory is a declined metric; any
-    other failure must still fail the gate.
+    The driver uses this to decide that a tier has reached the runner's memory;
+    `check` still inspects every row itself, so this never excuses a sibling rep.
     """
     out = {}
     for row in rows:
@@ -57,10 +60,21 @@ def check(rows, *, expected=(), declined=None) -> dict:
     declined = dict(declined or {})
     cases, failures, seen = [], [], set()
     counted = {"ok": 0, "failed": 0, "declined": 0}
+    declined_rows = {}
     for row in rows:
         case = row.get("case")
         seen.add(case)
         if case in declined:
+            continue
+        spent = exhaustion(row)
+        if spent:
+            key = f"{case} rep {row.get('rep')}"
+            declined_rows[key] = f"declined: rustc died asking the kernel for memory ({spent})"
+            counted["declined"] += 1
+            cases.append({"case": case, "status": row.get("status"), "rep": row.get("rep"),
+                          "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
+                          "tree_pss_kb": row.get("tree_pss_kb"), "failures": [],
+                          "declined": declined_rows[key]})
             continue
         reasons = []
         if row.get("status") != "ok" or row.get("exit") != 0:
@@ -87,9 +101,9 @@ def check(rows, *, expected=(), declined=None) -> dict:
         if case not in seen and case not in declined:
             failures.append(f"{case}: the plan scheduled it and no sample was recorded")
             counted["failed"] += 1
-    counted["declined"] = len(declined)
+    counted["declined"] += len(declined)
     return {"ok": not failures, "cases": cases, "failed": failures,
-            "declined": declined, "counts": counted}
+            "declined": declined, "declined_rows": declined_rows, "counts": counted}
 
 
 def slope(points, *, floor_kb=None) -> dict:

@@ -658,7 +658,26 @@ class GateTest(unittest.TestCase):
         spent = gate.exhausted_cases(rows)
         self.assertEqual(list(spent), ["10k/rlib"])
         self.assertIn("killed", spent["10k/rlib"])
-        self.assertTrue(gate.check(rows, expected=["10k/rlib"], declined=spent)["ok"])
+        got = gate.check(rows, expected=["10k/rlib"])
+        self.assertTrue(got["ok"])
+        self.assertEqual(list(got["declined_rows"]), ["10k/rlib rep 1"])
+        self.assertEqual(got["counts"]["declined"], 1)
+
+    def test_a_bare_abort_is_a_failure_not_a_ceiling(self):
+        # rustc aborts with SIGABRT on a stack overflow and prints no allocation
+        # text; that is a compiler crash, not the runner's memory.
+        row = self.row(exit=134, err_head="thread 'rustc' has overflowed its stack")
+        self.assertEqual(gate.exhausted_cases([row]), {})
+        self.assertFalse(gate.check([row])["ok"])
+
+    def test_a_sibling_rep_is_not_excused_by_its_case_being_declined(self):
+        rows = [self.row(exit=137, maxrss_kb=None, tree_pss_kb=None),
+                self.row(rep=2, exit=1, err_head="error: expected one of `!`")]
+        got = gate.check(rows, expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertEqual(list(got["declined_rows"]), ["10k/rlib rep 1"])
+        self.assertEqual(len(got["failed"]), 1)
+        self.assertIn("rep 2", got["failed"][0])
 
     def test_a_timeout_or_a_compile_error_is_not_a_declined_metric(self):
         # The runner records status=ok for any nonzero exit, so the exit code and
@@ -668,12 +687,12 @@ class GateTest(unittest.TestCase):
             self.assertEqual(gate.exhausted_cases([row]), {})
             self.assertFalse(gate.check([row])["ok"])
 
-    def test_an_allocation_failure_declines_only_its_own_case(self):
+    def test_an_allocation_failure_declines_only_its_own_row(self):
         rows = [self.row(exit=134, err_head="memory allocation of 8 bytes failed"),
                 self.row(case="10k/metadata", variant="metadata",
                          sizes={"*.rmeta": {"bytes": 0, "files": 0}})]
         spent = gate.exhausted_cases(rows)
-        got = gate.check(rows, expected=["10k/rlib", "10k/metadata"], declined=spent)
+        got = gate.check(rows, expected=["10k/rlib", "10k/metadata"])
         self.assertEqual(list(spent), ["10k/rlib"])
         self.assertFalse(got["ok"])
         self.assertTrue(any("matched nothing" in f for f in got["failed"]))
