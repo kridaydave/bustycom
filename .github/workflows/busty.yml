@@ -84,22 +84,80 @@ jobs:
         # Structural counts from real source, not the HIR rustc would build. Every
         # point is a tree of `.rs` files: the generated tiers at tier scale, the
         # bench crates, and real crates of different shapes out of the cache.
-        # `--gate real` is the result this required job enforces: the real-crate
-        # fit at 1M lines on every HIR shape and metadata basis. The tier ladder's
-        # denser shape is measured here and gated by `memory-tier`, not by this
-        # job, because it is over and must not go green here. A missing pinned
-        # crate or an over-budget real fit exits 2, and a budget that runs out
-        # exits 3. The registry pins come from bench/app/Cargo.lock, so the source
+        # `--tiers` reaches 1m on purpose: the tier step below reads a point
+        # measured at 1,000,000 lines and refuses to compare an extrapolation with
+        # the budget, so a ladder that stopped lower would leave that step
+        # indeterminate (exit 4) instead of giving it a number to pass. `--gate
+        # real` is the result this command enforces: the real-crate fit at 1M lines
+        # on every HIR shape and metadata basis, whose 1M figure is necessarily
+        # extrapolated and is labelled so, with the fit's backtest residual beside
+        # it. A missing pinned crate or an over-budget real fit exits 2, a budget
+        # that runs out exits 3, and a tier gate with no 1,000,000-line point exits
+        # 4. The registry pins come from bench/app/Cargo.lock, so the source
         # measured is the artifact compared.
         run: |
           ./scripts/real_source.py --out memory/real \
-            --tiers 10k,100k,500k --crates mid,app \
+            --tiers 10k,100k,500k,1m --crates mid,app \
             --rmeta-dir bench/app/target --budget-s 900 --progress --gate real
 
       - name: Re-derive every published number from the artifact
         # The README's real-source section is rendered from this JSON, so a digit
         # that drifts between the two fails here instead of in review.
         run: ./scripts/check_claims.py --artifact memory/real/real-source.json --text
+
+      - name: Gate the tier ladder's measured 1,000,000-line rung
+        # A step, not a job, and the reason is a platform limit rather than a
+        # taste: `gh api repos/kridaydave/bustycom/branches/master/protection`
+        # returns 403 "Upgrade to GitHub Pro or make this repository public",
+        # so a private repo on the free plan has no required-check list and a
+        # separate `memory-tier` job could never block a merge (it carried
+        # `continue-on-error` for exactly that reason). Inside this job a red
+        # tier fails `memory`, which is the check every merge already waits on.
+        #
+        # The work is the same arithmetic read a second time, not a second
+        # measurement: it regrades the artifact this job just wrote, so the tier
+        # verdict and the rows above come from one ingest. `--gate tier` fits the
+        # measured 1,000,000-line rung or exits 4 (`indeterminate`) when the
+        # artifact carries none, so a ladder that stops at 500k can never read as
+        # `ok`. Cost inside this job: 0.4 s against a ~17 min budget.
+        run: |
+          set +e
+          ./scripts/real_source.py --regrade memory/real/real-source.json \
+            --gate tier --out memory/tier --text
+          tier_code=$?
+          TIER_CODE=$tier_code python3 - <<'PY'
+          import json
+          import os
+          tier_code = int(os.environ["TIER_CODE"])
+          tier = {}
+          try:
+              with open("memory/tier/real-source.json") as f:
+                  tier = json.load(f)
+          except (OSError, ValueError):
+              tier = {}
+          verdict = tier.get("verdict") or {}
+          path = "memory/gate.json"
+          try:
+              with open(path) as f:
+                  gate = json.load(f)
+          except (OSError, ValueError):
+              gate = {}
+          gate["real_source_tier"] = {
+              "exit_code": tier_code,
+              "ok": tier.get("ok"),
+              "error": tier.get("error"),
+              "gate": verdict.get("gate"),
+              "reading": verdict.get("tier_gate"),
+              "label": verdict.get("label"),
+              "rungs": verdict.get("rungs", {}).get("tier"),
+              "fits": verdict.get("fits", {}).get("tier"),
+              "artifact": "memory/tier/real-source.json",
+          }
+          with open(path, "w") as f:
+              json.dump(gate, f, indent=2)
+              f.write("\n")
+          PY
+          exit $tier_code
 
       - name: Keep the peaks
         if: always()
@@ -117,6 +175,7 @@ jobs:
         run: |
           if [ -f memory/summary.md ]; then cat memory/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f memory/real/summary.md ]; then cat memory/real/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f memory/tier/summary.md ]; then cat memory/tier/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
   codegen:
     runs-on: ubuntu-24.04
@@ -156,51 +215,6 @@ jobs:
         if: always()
         run: |
           if [ -f codegen/summary.md ]; then cat codegen/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
-
-  memory-tier:
-    runs-on: ubuntu-24.04
-    needs: memory
-    # Required, beside `selftest`, `benchmark` and `memory`, on the tightening
-    # condition its predecessor named: the tier ladder clears the 150 MB budget
-    # (86.66 MB scaled, 114.05 MB with a path row per node on the measured
-    # basis) and the HIR row's slack reads 0.00% at every ladder point against a
-    # 10% ceiling. It was advisory while that shape was over by 27.90 MB and the
-    # slack row was red by design; a red check everybody clicks past is not a
-    # gate, and a shape that clears the bar gets the stricter one.
-    #
-    # The gate is the budget, the slack ceiling and the packed row together, and
-    # it refuses a fit through a row that reserves more than it holds: the HIR
-    # arena is reserved to its counted node count, so that row is held bytes and
-    # can be quoted as a shape. The rows still carrying slack — types, strings
-    # and the def index, whose row counts are only known after interning — are
-    # printed per row in the job summary rather than folded into the total.
-    #
-    # It re-reads the artifact `memory` measured rather than paying for a second
-    # run, so the two jobs are two verdicts over one measurement and not two
-    # measurements.
-    continue-on-error: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - uses: actions/download-artifact@v4
-        # The artifact's own root holds `memory/`, so it extracts at the workspace
-        # root and its paths stay the ones the upload wrote; a `path: memory` would
-        # put the JSON at `memory/memory/real/real-source.json`.
-        with:
-          name: busty-memory-${{ github.sha }}
-
-      - name: Gate the tier ladder's denser shape
-        run: |
-          ./scripts/real_source.py --regrade memory/real/real-source.json \
-            --gate tier --out memory/tier --text
-
-      - name: Summarize
-        if: always()
-        run: |
-          if [ -f memory/tier/summary.md ]; then cat memory/tier/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
 
   benchmark:

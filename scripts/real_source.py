@@ -16,14 +16,29 @@ because nothing is built. Anything that needs 100k+ real lines runs in CI.
 
 One JSON object on stdout, also written to `<out>/real-source.json`, plus a
 Markdown summary at `<out>/summary.md`. Exit 0 when every requested point was
-measured, 2 on a measurement error, 3 when the wall budget ran out.
+measured, 2 on a measurement error, 3 when the wall budget ran out, 4 when the
+tier gate has no measured 1,000,000-line rung.
 
 The budget is two results, never one boolean: `ok_real` is the real-crate fit at
 1M lines and `ok_tier` is the tier ladder's denser shape, where the same rows are
 over. The required `memory` job enforces `ok_real` with `--gate real`; the
-`memory-tier` job enforces `ok_tier` with `--gate tier` on the artifact the
-`memory` job uploaded, through `--regrade`, so the tier verdict is the same
-arithmetic read a second time and not a second measurement.
+tier gate is a step inside the same `memory` job: it enforces `ok_tier` with
+`--gate tier` on the artifact that job just wrote, through `--regrade`, so the
+tier verdict is the same arithmetic read a second time and not a second
+measurement. It is a step rather than a job because a private repository on the
+free plan has no branch protection, so a separate job could never be required.
+
+A 1,000,000-line figure is a reading or it is named as a projection. A subset
+that carries its own point measured at exactly that line count reports
+`measured` rows on both bases (arena payload and arena reservation plus the
+interning tables). Otherwise every figure past that subset's largest rung is
+labelled `extrapolated`, the entry states its model and the largest measured
+rung it was carried from, and it carries a backtest: the same model fitted on the
+rungs below the largest one, predicting it, with the error printed beside the
+fit. The tier gate does not compare an extrapolation with the budget: `--gate
+tier` exits 4 (`indeterminate`) when the artifact has no 1,000,000-line tier
+point, and the `memory` job fails on the tier step rather than passing on a
+projection.
 """
 
 import argparse
@@ -100,6 +115,89 @@ BUDGET_ROWS = {
     "unscaled": ("files_bytes", "body_arena_bytes", "hir_arena_bytes", "type_arena_bytes",
                  "preds_bytes", "def_index_bytes", "strings_bytes"),
 }
+
+# The seven budget rows, by the ingest's own `reserved_by_row` names. The store
+# composes each row itself (arena bytes plus the interning table that indexes it)
+# and prints both sides, so the driver never re-derives the grouping: `live` is
+# what the row's arenas hold and `reserved` is what it costs, which is the number
+# every total has been quoted on. The HIR row's scaled twin is the only
+# arithmetic here, and it is the same (nodes - paths) / nodes fold in integers
+# that the ingest applies to its own scaled row.
+ROW_REPORT_NAMES = {
+    "files_bytes": "files",
+    "body_arena_bytes": "body",
+    "hir_arena_bytes": "hir",
+    "hir_arena_bytes_scaled": "hir",
+    "type_arena_bytes": "types",
+    "preds_bytes": "preds",
+    "def_index_bytes": "def_index",
+    "strings_bytes": "strings",
+}
+
+
+def row_pair(point, row):
+    """One budget row at one point as {"live", "reserved"} bytes, or None.
+
+    Both sides come out of the point's own `reserved_by_row` block, which the
+    ingest writes from the store's counters: `len_bytes` is what the row's arenas
+    hold and `reserved_bytes` is their capacity plus the interning table that
+    indexes them. A point without the block has no reading and returns None: a
+    missing row is never a zero.
+    """
+    rows = point.get("reserved_by_row")
+    if not isinstance(rows, dict):
+        return None
+    found = rows.get(ROW_REPORT_NAMES[row])
+    if not isinstance(found, dict):
+        return None
+    try:
+        live = int(found["len_bytes"])
+        reserved = int(found["reserved_bytes"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if row == "hir_arena_bytes_scaled":
+        nodes = value(point, "counts.nodes") or 0
+        if not nodes:
+            return None
+        without = int(point.get("hir_nodes_without_paths") or 0)
+        live = live * without // nodes
+        reserved = reserved * without // nodes
+    return {"live": live, "reserved": reserved}
+
+
+def row_bytes(point, shape):
+    """The seven budget rows for one shape at one point, or None if one is absent."""
+    rows = {}
+    for key in BUDGET_ROWS[shape]:
+        pair = row_pair(point, key)
+        if pair is None:
+            return None
+        rows[key] = pair
+    return rows
+
+
+def line_of(pairs):
+    """Least squares with an intercept over (x, y): (slope, intercept), or None."""
+    if len(pairs) < 2:
+        return None
+    n = float(len(pairs))
+    sx = sum(x for x, _ in pairs)
+    sy = sum(y for _, y in pairs)
+    sxx = sum(x * x for x, _ in pairs)
+    sxy = sum(x * y for x, y in pairs)
+    denominator = n * sxx - sx * sx
+    if denominator == 0:
+        return None
+    slope = (n * sxy - sx * sy) / denominator
+    return slope, (sy - slope * sx) / n
+
+
+def residual(predicted, measured):
+    """One backtest reading: what the model said, what the rung measured, the error."""
+    error = round(100.0 * (predicted - measured) / measured, 2) if measured else None
+    return {"predicted_mb": round(predicted / 1_000_000.0, 2),
+            "measured_mb": round(measured / 1_000_000.0, 2),
+            "error_pct": error}
 
 
 # The registry points, read from the bench crate's lockfile: the source label and
@@ -536,7 +634,7 @@ def summary_markdown(payload):
     fits = verdict.get("fits") or {}
     lines += ["", "| gate | enforced by | result | verdict |", "|---|---|---|---|"]
     for name, jobs in (("real", "the required `memory` job (`--gate real`)"),
-                       ("tier", "the `memory-tier` job (`--gate tier`)")):
+                       ("tier", "the tier step in the `memory` job (`--gate tier`)")):
         result = verdict.get("ok_real") if name == "real" else tier_result(verdict)
         lines.append(f"| {name} | {jobs} | "
                      f"{'-' if result is None else ('met' if result else 'missed')} | "
@@ -545,7 +643,7 @@ def summary_markdown(payload):
     if slack_gate:
         result = slack_gate.get("ok")
         lines.append(f"| HIR slack <= {slack_gate.get('ceiling_pct', HIR_SLACK_CEILING_PCT):.0f}% "
-                     f"| the `memory-tier` job (`--gate tier`) | "
+                     f"| the tier step in the `memory` job (`--gate tier`) | "
                      f"{'-' if result is None else ('met' if result else 'missed')} | "
                      f"at every ladder point |")
     row_gates = verdict.get("hir_gates") or {}
@@ -554,24 +652,25 @@ def summary_markdown(payload):
         arena_gate = row_gates.get("arena_mb") or {}
         for row in bytes_gate.get("points") or []:
             lines.append(f"| HIR row <= {bytes_gate.get('ceiling', HIR_ROW_BYTES_CEILING):.0f} B/node "
-                         f"| the `memory-tier` job (`--gate tier`) | "
+                         f"| the tier step in the `memory` job (`--gate tier`) | "
                          f"{'met' if row['ok'] else 'missed'}: "
                          f"{row['hir_bytes_per_node_live']:.2f} B/node live | {row['label']} |")
         arena_state = ("-" if arena_gate.get("ok") is None else
                        ("met" if arena_gate.get("ok") else "missed"))
         lines.append(f"| scaled HIR row <= {arena_gate.get('ceiling', HIR_ARENA_MB_CEILING):.0f} MB | "
-                     f"the `memory-tier` job (`--gate tier`) | {arena_state}: "
+                     f"the tier step in the `memory` job (`--gate tier`) | {arena_state}: "
                      f"{arena_gate.get('measured') if arena_gate.get('measured') is not None else '-'} MB "
                      f"committed at 1M | every ladder point |")
-    lines += ["", "| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs budget |",
-              "|---|---|---|---:|---:|---:|"]
+    lines += ["", "| fit | reading | HIR | metadata basis | metadata MB | total MB at 1M lines "
+                  "| vs budget |", "|---|---|---|---|---:|---:|---:|"]
     for name in ("real", "tier"):
         for shape in SHAPES:
             for entry in fits.get(name, {}).get(shape) or []:
                 delta = entry["total_mb"] - verdict["budget_mb"]
                 lines.append(
-                    f"| {name} ({entry['points']} points) | {shape} | {entry['basis']} | "
-                    f"{entry['metadata_index_mb']:.2f} | {entry['total_mb']:.2f} | "
+                    f"| {name} ({entry['points']} points) | {_reading_label(entry)} | {shape} | "
+                    f"{entry['basis']} | {entry['metadata_index_mb']:.2f} | "
+                    f"{entry['total_mb']:.2f} | "
                     f"{'over by' if delta >= 0 else 'under by'} {abs(delta):.2f} |"
                 )
     slack = verdict.get("hir_slack") or {}
@@ -668,78 +767,188 @@ def decide(measured, metadata, ceiling_mb):
     bases = metadata.get("bases") or {}
     basis_names = [name for name in ("model", "measured") if name in bases]
 
-    def arena_rows(subset, hir_key):
-        """Per-arena bytes at 1M lines for one subset: the rows partition the store."""
+    def row_keys(shape):
+        return BUDGET_ROWS["scaled" if shape == "scaled" else "unscaled"]
+
+    def fit_pairs(pairs):
+        """Least squares over (x, y); a single point is its own per-line rate."""
+        fitted = slope_of(pairs)
+        if fitted is None and len(pairs) == 1:
+            return pairs[0][1] / pairs[0][0] if pairs[0][0] else None
+        return fitted
+
+    def arena_rows(subset, shape):
+        """Reserved bytes per row at 1M lines: the least-squares projection."""
         rows = {}
-        for key in BUDGET_ROWS["scaled" if hir_key == "hir_arena_bytes_scaled" else "unscaled"]:
+        for key in row_keys(shape):
             # A negative fit is noise around zero, not a negative byte count: a
             # row that the subset barely exercises reads as 0, never as a credit.
             rows[key] = max(fit(subset, key) or 0.0, 0.0) * lines_at
         return rows
 
-    def hir_live_row(point, shape):
-        """One point's HIR bytes on the live basis, in the fit's own shape.
+    def live_rows(subset, shape):
+        """Live bytes per row at 1M lines: the same fit on each row's payload.
 
-        `unscaled` is the row as pushed; `scaled` folds a path root into the
-        expression that holds it, so the live twin applies the same fold
-        (nodes - paths) / nodes the capacity row applies. Same nodes, same fold,
-        only the numerator moves from reserved to held.
+        None when a point of the subset carries no per-arena block: the live
+        side is then not readable for the whole series, and a row that silently
+        left the fit would be a hole in the pair rather than a reading.
         """
-        live = point.get("hir_len_bytes")
-        if live is None:
-            return None
-        if shape == "unscaled":
-            return float(live)
-        nodes = value(point, "counts.nodes") or 0
-        without = point.get("hir_nodes_without_paths") or 0
-        if not nodes:
-            return None
-        return live * without / nodes
+        rows = {}
+        for key in row_keys(shape):
+            pairs = []
+            for point in subset:
+                pair = row_pair(point, key)
+                if pair is None or not point.get("lines"):
+                    return None
+                pairs.append((point["lines"], pair["live"]))
+            rows[key] = max(fit_pairs(pairs) or 0.0, 0.0) * lines_at
+        return rows
 
-    def hir_live_fit(subset, shape):
-        pairs = [(p["lines"], hir_live_row(p, shape)) for p in subset if p.get("lines")]
-        pairs = [(x, y) for x, y in pairs if y is not None]
-        fitted = slope_of(pairs)
-        if fitted is None and len(pairs) == 1:
-            return pairs[0][1] / pairs[0][0]
-        return fitted
+    def rung_state(subset):
+        """('measured'|'unmeasured'|'absent', point, why) at `lines_at` lines.
 
-    def project(subset, hir_key, basis_name, shape):
-        """One subset on one metadata basis and HIR shape: arena rows plus the term."""
-        rows = arena_rows(subset, hir_key)
+        A rung exists only when a point was measured at exactly that many lines
+        and carries both bases' blocks. Anything else is unmeasured: a figure
+        for that rung is then an extrapolation and is labelled as one.
+        """
+        if not subset:
+            return "absent", None, "this run has no points in the subset"
+        at = next((p for p in subset if p.get("lines") == lines_at), None)
+        if at is None:
+            largest = max(subset, key=lambda p: p["lines"])
+            return ("unmeasured", None,
+                    f"the largest measured rung is {largest['label']} at "
+                    f"{largest['lines']:,} lines")
+        if any(row_bytes(at, shape) is None for shape in SHAPES):
+            return ("unmeasured", at,
+                    f"the point {at['label']} at {at['lines']:,} lines carries no per-arena "
+                    f"block, so neither basis can be read from it")
+        return "measured", at, f"the point {at['label']} at {at['lines']:,} lines"
+
+    def backtest(subset, hir_key, shape, basis_name):
+        """Fit on the rungs below the largest, predict it, and keep the residual.
+
+        The driver's model is a least-squares slope projected through the origin,
+        so that is the model backtested; the intercept variant is printed beside
+        it because a reader computing `y = mx + c` gets that number. The residual
+        is quoted beside the fit, never instead of it, and a measured rung is
+        backtested too so the fit can be seen against a rung it did not see.
+        """
+        if len(subset) < 3:
+            return None
+        largest = max(subset, key=lambda p: p["lines"])
+        lower = [p for p in subset if p["lines"] < largest["lines"]]
+        if len(lower) < 2:
+            return None
+        got = row_bytes(largest, shape)
+        if got is None or any(row_pair(p, key) is None for p in lower for key in row_keys(shape)):
+            return None
         meta = bases[basis_name]["index_bytes"][1]
+        at = largest["lines"]
+        out = {
+            "fit_on": {"points": len(lower),
+                       "lines": [min(p["lines"] for p in lower),
+                                 max(p["lines"] for p in lower)]},
+            "predict": {"label": largest["label"], "lines": at},
+        }
+        for name, intercept in (("through_origin", False), ("with_intercept", True)):
+            predicted, predicted_live = {}, {}
+            for key in row_keys(shape):
+                for side, bucket in (("reserved", predicted), ("live", predicted_live)):
+                    fitted = line_of([(p["lines"], row_pair(p, key)[side]) for p in lower])
+                    bucket[key] = (0.0 if fitted is None else
+                                   max(fitted[0] * at + (fitted[1] if intercept else 0.0), 0.0))
+            out[name] = {
+                "total_mb": residual(sum(predicted.values()) + meta,
+                                     sum(got[k]["reserved"] for k in got) + meta),
+                "hir_committed_mb": residual(predicted[hir_key], got[hir_key]["reserved"]),
+                "hir_live_mb": residual(predicted_live[hir_key], got[hir_key]["live"]),
+            }
+        return out
+
+    def project(subset, hir_key, basis_name, shape, at_rung=None):
+        """One subset on one metadata basis and HIR shape: arena rows plus the term.
+
+        When the subset carries its own point at `lines_at`, the rows are that
+        point's measured bytes and the entry says `measured`. Otherwise the rows
+        are a least-squares projection: the entry says `extrapolated`, names the
+        model and the largest measured rung, and carries the backtest residual
+        of the same model fitted without that rung.
+        """
+        meta = bases[basis_name]["index_bytes"][1]
+        pairs = row_bytes(at_rung, shape) if at_rung is not None else None
+        if pairs is not None:
+            rows = {key: float(pair["reserved"]) for key, pair in pairs.items()}
+            lives = {key: float(pair["live"]) for key, pair in pairs.items()}
+            reading = "measured"
+        else:
+            rows = arena_rows(subset, shape)
+            lives = live_rows(subset, shape)
+            reading = "extrapolated"
         total = sum(rows.values()) + meta
+        total_live = None if lives is None else sum(lives.values()) + meta
         driver = max(rows, key=rows.get)
-        live = hir_live_fit(subset, shape)
-        return {
+        entry = {
             "shape": shape,
             "basis": basis_name,
             "points": len(subset),
+            "reading": reading,
+            "target_line": lines_at,
             "per_arena_mb": {key: round(value / 1_000_000.0, 2) for key, value in rows.items()},
-            # The HIR row as the pair it is: the same fit on the committed
-            # (capacity) bytes and on the live (held) bytes. Every other row is
-            # capacity only, which is why the pair is on the fit rather than on
-            # the total: 48 MB of this tier is slack, not shape.
+            "per_arena_live_mb": (None if lives is None else
+                                  {key: round(value / 1_000_000.0, 2)
+                                   for key, value in lives.items()}),
+            # The HIR row as the pair it is: the committed (capacity) bytes and
+            # the live (held) bytes, from the same reading. 48 MB of the tier
+            # is slack, not shape, and a single number cannot say that.
             "hir_committed_mb": round(rows[hir_key] / 1_000_000.0, 2),
-            "hir_live_mb": round(max(live or 0.0, 0.0) * lines_at / 1_000_000.0, 2),
+            "hir_live_mb": (None if lives is None else
+                            round(lives[hir_key] / 1_000_000.0, 2)),
             "metadata_index_mb": round(meta / 1_000_000.0, 2),
             "total_mb": round(total / 1_000_000.0, 2),
+            "total_live_mb": None if total_live is None else round(total_live / 1_000_000.0, 2),
             "drives": driver,
             "drives_share": round(rows[driver] / total, 4) if total else 0.0,
+            "row_bytes": (None if pairs is None else
+                          {key: {"live_bytes": pair["live"],
+                                 "reserved_bytes": pair["reserved"]}
+                           for key, pair in pairs.items()}),
         }
+        if pairs is not None:
+            entry["measured_at"] = {"label": at_rung["label"], "lines": at_rung["lines"]}
+            entry["model"] = None
+        else:
+            largest = max(subset, key=lambda p: p["lines"])
+            entry["measured_at"] = {"largest_rung": {"label": largest["label"],
+                                                     "lines": largest["lines"]}}
+            entry["extrapolation_factor"] = round(lines_at / largest["lines"], 4)
+            entry["model"] = (
+                f"least-squares slope over {len(subset)} points at "
+                f"{min(p['lines'] for p in subset):,}-{max(p['lines'] for p in subset):,} "
+                f"lines projected through the origin (no intercept) to {lines_at:,} lines, "
+                f"{entry['extrapolation_factor']:g}x the largest measured rung")
+        entry["backtest"] = backtest(subset, hir_key, shape, basis_name)
+        return entry
 
     real = [p for p in measured if p["kind"] in ("bench", "registry")]
     tier = [p for p in measured if p["kind"] == "tier"]
     fits = {}
+    rungs = {}
     for name, subset in (("real", real), ("tier", tier)):
         if not subset:
             # No points, no fit: an empty subset is absent from the table rather
             # than projected as a row of zeros that reads like a measurement.
             continue
+        state, at, why = rung_state(subset)
+        rungs[name] = {"target_line": lines_at, "reading": state, "why": why}
+        if state != "measured":
+            rungs[name]["largest_measured"] = {
+                "label": max(subset, key=lambda p: p["lines"])["label"],
+                "lines": max(subset, key=lambda p: p["lines"])["lines"]}
         fits[name] = {
-            "scaled": [project(subset, "hir_arena_bytes_scaled", b, "scaled")
+            "scaled": [project(subset, "hir_arena_bytes_scaled", b, "scaled", at)
                        for b in basis_names],
-            "unscaled": [project(subset, "hir_arena_bytes", b, "unscaled")
+            "unscaled": [project(subset, "hir_arena_bytes", b, "unscaled", at)
                          for b in basis_names],
         }
     slope_bodies = slope(measured, "bodies")
@@ -886,6 +1095,34 @@ def decide(measured, metadata, ceiling_mb):
             "unscaled_per_arena_mb": fits["real"]["unscaled"][0]["per_arena_mb"],
         })
     verdict["claims"] = claims(measured, real, tier, verdict)
+    verdict["rungs"] = rungs
+    verdict["real_gate"] = ("measured" if rungs.get("real", {}).get("reading") == "measured"
+                            else "extrapolated")
+    # The tier gate is a measurement or it is nothing: a fit through the rungs
+    # below 1M cannot say whether 1M fits, so the gate reports `indeterminate`
+    # rather than an ok earned by an extrapolated number.
+    verdict["tier_gate"] = {"measured": "measured",
+                            "unmeasured": "indeterminate"}.get(
+                                rungs.get("tier", {}).get("reading", "absent"), "absent")
+    tier_rung = rungs.get("tier") or {}
+    if tier_rung:
+        if tier_rung["reading"] == "measured":
+            verdict["reasons"].append(
+                f"the tier's 1,000,000-line rung is measured ({tier_rung['why']}), so the tier "
+                f"total is a byte count and the fit's backtest residual rides beside it"
+            )
+        else:
+            verdict["reasons"].append(
+                f"the tier's 1,000,000-line rung is UNMEASURED ({tier_rung['why']}): every "
+                f"tier figure at 1,000,000 lines is an extrapolation labelled `extrapolated`, "
+                f"and the tier gate is indeterminate"
+            )
+    if rungs.get("real", {}).get("reading") != "measured":
+        verdict["reasons"].append(
+            "the real-crate 1,000,000-line figure is extrapolated from crates of at most "
+            f"{rungs.get('real', {}).get('largest_measured', {}).get('lines', 0):,} lines; the "
+            f"fit's backtest residual says how far that model has missed before"
+        )
     ok_real, ok_tier = gates(verdict)
     verdict["ok_real"], verdict["ok_tier"] = ok_real, ok_tier
     verdict["labels"] = {name: _label(verdict, name, lines_at)
@@ -988,6 +1225,45 @@ def _median(row, digits):
     return f"{row['median']:,.{digits}f}"
 
 
+def _reading_label(entry):
+    """How one fit entry got its 1M figure: a measured rung or an extrapolation."""
+    if entry.get("reading") == "measured":
+        at = entry.get("measured_at") or {}
+        return f"**measured** at {at.get('lines', 0):,} lines"
+    largest = (entry.get("measured_at") or {}).get("largest_rung") or {}
+    return (f"extrapolated {entry.get('extrapolation_factor', 0):.1f}x from the largest rung "
+            f"({largest.get('lines', 0):,} lines)")
+
+
+def _reading_prose(entry):
+    """The reading as a clause: no nested brackets in the verdict sentence."""
+    if entry.get("reading") == "measured":
+        return "measured at 1,000,000 lines"
+    largest = (entry.get("measured_at") or {}).get("largest_rung") or {}
+    return (f"extrapolated {entry.get('extrapolation_factor', 0):.1f}x from a largest rung of "
+            f"{largest.get('lines', 0):,} lines")
+
+
+def _backtest_sentence(entry, name):
+    """The fit's own out-of-sample error, printed beside the fit that carries it."""
+    test = entry.get("backtest")
+    if not test:
+        return None
+    predict = test.get("predict") or {}
+    on = test.get("fit_on") or {}
+    origin = (test.get("through_origin") or {}).get("total_mb") or {}
+    inter = (test.get("with_intercept") or {}).get("total_mb") or {}
+    hir_origin = (test.get("through_origin") or {}).get("hir_committed_mb") or {}
+    return (f"The {name} fit's backtest holds out its largest rung ({predict.get('label', '?')} at "
+            f"{predict.get('lines', 0):,} lines), fits the {on.get('points', 0)} below it, and "
+            f"predicts that rung's total at {origin.get('predicted_mb', 0):.2f} MB against "
+            f"{origin.get('measured_mb', 0):.2f} MB measured "
+            f"({origin.get('error_pct', 0):+.2f}% through the origin; "
+            f"{inter.get('error_pct', 0):+.2f}% with an intercept, which reads "
+            f"{inter.get('predicted_mb', 0):.2f} MB). The HIR row's committed residual is "
+            f"{hir_origin.get('error_pct', 0):+.2f}% there.")
+
+
 def u16_files():
     """How many files, and how many bytes of width, a packed span can address."""
     return 65_535
@@ -1023,23 +1299,26 @@ def claims_markdown(payload):
              f"{measured['index_mb'][1]:.2f} MB, "
              f"{measured['index_mb'][1] / LIBCORE_RMETA_MB:.1%} of libcore's "
              f"{LIBCORE_RMETA_MB:.1f} MB." if model and measured else "`MB` is 10^6 bytes.",
-             "", "| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the "
-                 f"{budget:.0f} MB budget |", "|---|---|---|---:|---:|---:|"]
+             "", "| fit | reading | HIR | metadata basis | metadata MB | total MB at 1M lines | "
+                 f"vs the {budget:.0f} MB budget |", "|---|---|---|---|---:|---:|---:|"]
     for name, label in (("real", "real crates"), ("tier", "tier ladder")):
         for shape in SHAPES:
             for entry in fits.get(name, {}).get(shape) or []:
                 delta = entry["total_mb"] - budget
                 lines.append(
-                    f"| {label} ({entry['points']} points) | {shape} | {entry['basis']} | "
-                    f"{entry['metadata_index_mb']:.2f} | {entry['total_mb']:.2f} | "
+                    f"| {label} ({entry['points']} points) | {_reading_label(entry)} | {shape} | "
+                    f"{entry['basis']} | {entry['metadata_index_mb']:.2f} | "
+                    f"{entry['total_mb']:.2f} | "
                     f"{'over by' if delta >= 0 else 'under by'} {abs(delta):.2f} |"
                 )
-    lines += ["", "| gate | enforced by | result |", "|---|---|---|"]
+    lines += ["", "| gate | enforced by | reading | result |", "|---|---|---|---|"]
     for name, jobs in (("real", "the required `memory` job"),
-                       ("tier", "the `memory-tier` job, red while it is over")):
+                       ("tier", "the tier step in the `memory` job")):
         result = verdict.get(f"ok_{name}")
-        lines.append(f"| {name} | {jobs} | "
-                     f"{'-' if result is None else ('ok' if result else 'over')} |")
+        state = verdict.get(f"{name}_gate") or "absent"
+        show = ("indeterminate" if result is None and state == "indeterminate" else
+                "-" if result is None else ("ok" if result else "over"))
+        lines.append(f"| {name} | {jobs} | {state} | {show} |")
     for name, label in (("real", "real-crate"), ("tier", "tier ladder's")):
         entry = (fits.get(name, {}).get("scaled") or [{}])[0]
         rows = entry.get("per_arena_mb") or {}
@@ -1052,6 +1331,10 @@ def claims_markdown(payload):
                           f"{entry['metadata_index_mb']:.2f} metadata = "
                           f"**{entry['total_mb']:.2f} MB**, and {ROW_LABELS.get(entry['drives'], entry['drives'])} "
                           f"drives {entry['drives_share']:.0%} of it."]
+        elif entry["reading"] == "measured":
+            here = entry.get("measured_at") or {}
+            lines.append(f"The tier's seven rows at {here.get('lines', 0):,} lines are measured, "
+                         f"scaled HIR, and sum to {total:.2f} before metadata: {arith}.")
         else:
             lines.append(f"The {label} same rows sum to {total:.2f} before metadata: {arith}.")
     tier_pair = (fits.get("tier") or {}).get("scaled") or []
@@ -1061,38 +1344,64 @@ def claims_markdown(payload):
         missed = [row["label"] for row in slack.get("points") or [] if not row["ok"]]
         each = ", ".join("{}% at {}".format(row["hir_slack_pct"], row["label"])
                          for row in slack.get("points") or [])
+        measured = entry.get("reading") == "measured"
         lines += ["", f"The tier's scaled HIR row is a pair at 1M lines, not a number: "
                   f"**{entry.get('hir_committed_mb') or 0.0:.2f} MB committed** (capacity) "
-                  f"against **{entry.get('hir_live_mb') or 0.0:.2f} MB live** from the same "
-                  f"fit. Its slack is {each} against a "
+                  f"against **{entry.get('hir_live_mb') or 0.0:.2f} MB live** "
+                  + ("measured at that rung. " if measured else "from the same fit. ")
+                  + f"Its slack is {each} against a "
                   f"{slack.get('ceiling_pct', HIR_SLACK_CEILING_PCT):.0f}% ceiling, "
-                  + (f"missed at {', '.join(missed)}: the row the fit multiplies is a "
-                     f"reservation, so the fit is quoted on the live basis until the arena "
-                     f"reserves or chunks." if missed else
+                  + (f"missed at {', '.join(missed)}: "
+                     + ("the measured row is a reservation" if measured else
+                        "the row the fit multiplies is a reservation")
+                     + f", so it is quoted on the live basis until the arena "
+                       f"reserves or chunks." if missed else
                      "met at every ladder point.")]
+    for name, label in (("real", "real-crate"), ("tier", "tier")):
+        sentence = _backtest_sentence((fits.get(name, {}).get("scaled") or [{}])[0], label)
+        if sentence:
+            lines += ["", sentence]
+    tier_rung = (verdict.get("rungs") or {}).get("tier") or {}
+    if tier_rung and tier_rung.get("reading") != "measured":
+        lines += ["", f"**The tier's 1,000,000-line rung is unmeasured** "
+                      f"({tier_rung.get('why', 'no point at that line count')}). Every tier "
+                      f"figure at 1,000,000 lines in this table is an extrapolation from the "
+                      f"fit stated on its row, and the tier gate is `indeterminate`: no budget "
+                      f"comparison is made from an extrapolated total."]
     real_scaled, real_unscaled = fits.get("real", {}).get("scaled") or [], []
     tier_scaled = fits.get("tier", {}).get("scaled") or []
     tier_unscaled = fits.get("tier", {}).get("unscaled") or []
     if real_scaled and tier_scaled:
-        under = min(real_scaled, key=lambda entry: budget - entry["total_mb"])
         worst_real = max(real_scaled, key=lambda entry: entry["total_mb"])
         worst_tier = max(tier_unscaled, key=lambda entry: entry["total_mb"]) if tier_unscaled \
             else max(tier_scaled, key=lambda entry: entry["total_mb"])
+        tier_met = worst_tier["total_mb"] < budget
         lines += ["",
-                  "**The verdict is split and both halves are load-bearing.** On real source the "
-                  "six components land at "
+                  "**The verdict is split by density and both halves are load-bearing.** On real "
+                  f"source ({_reading_prose(real_scaled[0])}) the six components land at "
                   + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
                                  for entry in real_scaled)
-                  + f", under by {budget - worst_real['total_mb']:.2f} on the worst of those "
-                  f"bases. On the tier ladder's denser shape the same rows reach "
+                  + f", {'under' if budget - worst_real['total_mb'] >= 0 else 'over'} by "
+                  f"{abs(budget - worst_real['total_mb']):.2f} on the worst of those bases. On the "
+                  f"tier ladder's denser shape ({_reading_prose(tier_scaled[0])}) the same rows "
+                  "reach "
                   + " and ".join(f"{entry['total_mb']:.2f} MB on the {entry['basis']} basis"
                                  for entry in tier_scaled)
                   + f", and with a path row per node {worst_tier['total_mb']:.2f} MB on the "
-                  f"{worst_tier['basis']} basis, over by "
-                  f"{worst_tier['total_mb'] - budget:.2f}. So the budget is met at the "
-                  f"real-source density and missed at the tier density, and the tier shape is what "
-                  f"a 10x claim has to survive: the required `memory` job gates the real fit, and "
-                  f"`memory-tier` gates the tier fit and stays red until that shape is fixed."]
+                  f"{worst_tier['basis']} basis, "
+                  + (f"under the {budget:.0f} MB budget by "
+                     f"{budget - worst_tier['total_mb']:.2f}: both densities clear it, the "
+                     f"real-crate figure under the required `memory` job and the tier figure under "
+                     f"the same job, and the tier shape is a measured number executing the gate it "
+                     f"was written for." if tier_met else
+                     f"over the {budget:.0f} MB budget by "
+                     f"{worst_tier['total_mb'] - budget:.2f}: the budget is met at the real-source "
+                     f"density and missed at the tier density, and the tier shape is what a 10x "
+                     f"claim has to survive, so the tier step stays red until that shape is "
+                     f"fixed.")
+                  + ("" if tier_scaled[0]["reading"] == "measured" else
+                     " The tier half is not a measurement at 1,000,000 lines: it is an "
+                     "extrapolation and is labelled as such.")]
     real_scaled_rows = (fits.get("real", {}).get("scaled") or [{}])[0].get("per_arena_mb") or {}
     if real:
         lines.append(
@@ -1196,10 +1505,12 @@ def hir_slack_rows(points):
 
 
 def gates(verdict):
-    """`ok_real` and `ok_tier` as two results, None when a base has no points.
+    """`ok_real` and `ok_tier` as two results, None when a base has no verdict.
 
     A gate is under budget only when every one of its fits is: every HIR shape
-    crossed with every metadata basis. One basis passing is not the gate.
+    crossed with every metadata basis. One basis passing is not the gate. The
+    tier gate additionally needs its 1,000,000-line rung measured: `None` there
+    means indeterminate, never a pass earned by an extrapolated total.
     """
     def under(name):
         rows = verdict["fits"].get(name) or {}
@@ -1207,17 +1518,25 @@ def gates(verdict):
         if not entries:
             return None
         return all(entry["total_mb"] < verdict["budget_mb"] for entry in entries)
-    return under("real"), under("tier")
+    tier = under("tier") if verdict.get("tier_gate") == "measured" else None
+    return under("real"), tier
 
 
 def _label(verdict, name, lines_at):
-    """One sentence for one gate: what fits, on which shape and basis."""
+    """One sentence for one gate: what fits, on which reading, shape and basis."""
     rows = verdict["fits"].get(name) or {}
     entries = [entry for shape in SHAPES for entry in rows.get(shape) or []]
     if not entries:
         return f"no {name} points in this run, so the {name} gate has no verdict"
     budget = verdict["budget_mb"]
     worst = max(entries, key=lambda entry: entry["total_mb"])
+    rung = (verdict.get("rungs") or {}).get(name) or {}
+    reading = rung.get("reading", "absent")
+    if name == "tier" and verdict.get("tier_gate") != "measured":
+        return (f"INDETERMINATE at {lines_at:,} lines: {rung.get('why', 'no tier points')}, so "
+                f"there is no measured reading to compare with {budget:.0f} MB; the extrapolated "
+                f"total is {worst['total_mb']:.2f} MB on the {worst['shape']} HIR shape and the "
+                f"{worst['basis']} basis and it is labelled extrapolated, never ok")
     slack = verdict.get("hir_slack") or {}
     tail = ""
     if name == "tier" and slack.get("points"):
@@ -1227,6 +1546,9 @@ def _label(verdict, name, lines_at):
                    "missed at " + ", ".join("{:.1f}% at {}".format(row["hir_slack_pct"],
                                                                    row["label"])
                                             for row in missed)))
+    if reading != "measured":
+        tail += (f"; the figure is {reading}: {rung.get('why', 'no point at that line count')}, "
+                 f"and the row carries its model and backtest residual")
     if worst["total_mb"] >= budget:
         return (f"OVER budget on the {name} fit at {lines_at:,} lines: {worst['total_mb']:.2f} MB "
                 f"on the {worst['shape']} HIR shape and the {worst['basis']} metadata basis, "
@@ -1260,7 +1582,7 @@ def main(argv=None):
     ap.add_argument("--gate", choices=("real", "tier"), default="real",
                     help="which budget result this run's exit code reports: `real` is the "
                          "real-crate fit the required memory job enforces, `tier` is the "
-                         "tier ladder's denser shape the memory-tier job enforces")
+                         "tier ladder's denser shape the memory job's tier step enforces")
     ap.add_argument("--claims", action="store_true",
                     help="print the README's real-source section instead of the summary, "
                          "rendered from this run's own points")
@@ -1433,11 +1755,13 @@ def pairless_points(points):
 
 
 def gate_exit(payload, out, args):
-    """The selected gate's exit code: 0 pass, 2 over budget or no points.
+    """The selected gate's exit code: 0 pass, 2 over budget or no points, 4 no reading.
 
     A run whose points carry no HIR pair is red here as well: the row cannot be
     printed as (live, committed), and a row that prints one number is the defect
-    this instrument exists to remove.
+    this instrument exists to remove. Exit 4 is the tier gate's third result: the
+    artifact carries no point measured at 1,000,000 lines, so the gate is
+    indeterminate and refuses to compare an extrapolation with the budget.
     """
     verdict = payload["verdict"]
     verdict["gate"] = args.gate
@@ -1456,6 +1780,14 @@ def gate_exit(payload, out, args):
     result = verdict["ok_real"] if args.gate == "real" else tier_result(verdict)
     payload["ok"] = bool(result)
     if result is None:
+        if args.gate == "tier" and verdict.get("tier_gate") == "indeterminate":
+            payload["error"] = (
+                "the tier gate is indeterminate: "
+                + (verdict["rungs"]["tier"].get("why") or "no 1,000,000-line point")
+                + ", so no measured 1,000,000-line reading exists to compare with the budget. "
+                  "The extrapolated figures are labelled `extrapolated` and are not a verdict")
+            util_write(payload, out, args)
+            return 4
         payload["error"] = (f"the {args.gate} gate has no points in this run, so it has "
                             f"nothing to gate: gate a run that measured them")
         payload["ok"] = False

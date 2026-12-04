@@ -4,7 +4,9 @@ Nothing here needs rustc, cargo, or a profiling tool: a missing tool is itself a
 case the harness must report, so the tests use /bin/true and small stubs.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1297,6 +1299,180 @@ class RealSourceSchemaTest(unittest.TestCase):
         point = dict(self.point)
         point["store"] = {}
         self.assertIn("`types`", self.mod.validate_point(point, "mid"))
+
+
+class RealSourceRungTest(unittest.TestCase):
+    """A 1,000,000-line figure is a measurement or it is named as a projection.
+
+    The tier gate earns `ok` only from a point measured at exactly that line
+    count. A ladder that stops lower is `indeterminate` at the gate, its figures
+    say `extrapolated` and carry their model, and the fit carries the residual of
+    the same model asked to predict its own largest rung.
+    """
+
+    ARENA_COEFF = {
+        "files": 0.07, "bodies": 0.10, "stmts": 0.40, "locals": 0.10, "scopes": 0.05,
+        "types": 0.15, "arg_slices": 0.05, "arg_elems": 0.05, "preds": 0.02,
+        "defs": 0.50, "sigs": 0.10, "impls": 0.05, "strings": 0.10,
+    }
+    INTERN_COEFF = {"types": 0.10, "args": 0.05, "preds": 0.001, "defs": 0.20,
+                    "sigs": 0.10, "strings": 0.05}
+
+    def setUp(self):
+        path = os.path.join(ROOT, "scripts", "real_source.py")
+        spec = importlib.util.spec_from_file_location("real_source", path)
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def point(self, kind, label, lines, slack=0.05):
+        """One ingest report, self-consistent between its rows and its arenas."""
+        arenas = {}
+        for name, coeff in self.ARENA_COEFF.items():
+            live = int(coeff * lines)
+            arenas[name] = {"entries": 1, "len_bytes": live,
+                            "capacity_bytes": int(live * (1.0 + slack)) + 1,
+                            "ever_allocated_bytes": int(live * (1.0 + slack)) + 1}
+        nodes = 5 * lines
+        arenas["hir"] = {"entries": nodes, "len_bytes": 80 * lines,
+                         "capacity_bytes": 160 * lines,
+                         "ever_allocated_bytes": 160 * lines}
+        interners = {name: {"entries": 1, "capacity": 2, "estimate_bytes": int(c * lines) + 1}
+                     for name, c in self.INTERN_COEFF.items()}
+        point = {
+            "kind": kind, "label": label, "lines": lines, "files": 7,
+            "bodies": max(lines // 20, 1), "bodies_per_mloc": 50_000.0,
+            "counts": {"nodes": nodes, "paths": 2 * lines},
+            "store": {"types": max(lines // 100, 1)},
+            "arenas": arenas, "interners": interners,
+            "hir_nodes_without_paths": nodes - 2 * lines,
+            "body_arena_bytes_per_body": float(int(0.65 * lines) // max(lines // 20, 1)),
+            "hir_bytes_per_node": 16.0, "hir_bytes_per_node_scaled": 10.56,
+            "stmts_per_body": 2.0, "locals_per_body": 1.0, "scopes_per_body": 1.8,
+            "raw_fn_keywords": 100, "raw_lets": 100,
+            "unattributed_fns": 0, "unattributed_lets": 0,
+            "fn_keywords_attributed": 100,
+        }
+        point["hir_len_bytes"] = arenas["hir"]["len_bytes"]
+        point["hir_capacity_bytes"] = arenas["hir"]["capacity_bytes"]
+        point["hir_slack_pct"] = round(
+            100.0 * (point["hir_capacity_bytes"] - point["hir_len_bytes"])
+            / point["hir_capacity_bytes"], 2)
+        # The store prints the seven rows itself; this fixture builds the same
+        # block from its arenas so the driver has one source for both bases.
+        rows = {
+            "files": ({"files": 1}, ()),
+            "body": ({"bodies": 1, "stmts": 1, "locals": 1, "scopes": 1}, ()),
+            "hir": ({"hir": 1}, ()),
+            "types": ({"types": 1, "arg_slices": 1, "arg_elems": 1}, ("types", "args")),
+            "preds": ({"preds": 1}, ("preds",)),
+            "def_index": ({"defs": 1, "sigs": 1, "impls": 1}, ("defs", "sigs")),
+            "strings": ({"strings": 1}, ("strings",)),
+        }
+        point["reserved_by_row"] = {}
+        for name, (groups, tables) in rows.items():
+            point["reserved_by_row"][name] = {
+                "len_bytes": sum(arenas[a]["len_bytes"] for a in groups),
+                "reserved_bytes": (sum(arenas[a]["capacity_bytes"] for a in groups)
+                                   + sum(interners[t]["estimate_bytes"] for t in tables)),
+            }
+        for key in self.mod.BUDGET_ROWS["scaled"] + self.mod.BUDGET_ROWS["unscaled"]:
+            point[key] = self.mod.row_pair(point, key)["reserved"]
+        point["body_bytes_per_line"] = point["body_arena_bytes"] / lines
+        point["hir_bytes_per_line"] = point["hir_arena_bytes"] / lines
+        point["hir_bytes_per_line_scaled"] = point["hir_arena_bytes_scaled"] / lines
+        point["type_bytes_per_line"] = point["type_arena_bytes"] / lines
+        point["preds_bytes_per_line"] = point["preds_bytes"] / lines
+        point["def_index_bytes_per_line"] = point["def_index_bytes"] / lines
+        point["files_bytes_per_line"] = point["files_bytes"] / lines
+        point["strings_bytes_per_line"] = point["strings_bytes"] / lines
+        point["reserved_bytes_per_line"] = sum(
+            point[key] for key in self.mod.BUDGET_ROWS["scaled"]) / lines
+        return point
+
+    def metadata(self):
+        return {"bases": {"model": {"index_bytes": [990_000, 2_960_000],
+                                    "index_mb": [0.99, 2.96]}},
+                "bytes_per_item_on_disk": 904}
+
+    def ladder(self, rungs=(10_000, 100_000, 500_000)):
+        points = [self.point("bench", "mid", 2_000), self.point("bench", "app", 4_000)]
+        for lines in rungs:
+            label = {10_000: "10k", 100_000: "100k", 500_000: "500k",
+                     1_000_000: "1m"}[lines]
+            points.append(self.point("tier", label, lines))
+        return points
+
+    def args(self, out):
+        return type("Args", (), {"gate": "tier", "text": False, "claims": False,
+                                 "regrade": None})()
+
+    def test_an_unmeasured_rung_cannot_produce_ok_tier(self):
+        verdict = self.mod.decide(self.ladder(), self.metadata(), 150.0)["verdict"]
+        self.assertEqual(verdict["rungs"]["tier"]["reading"], "unmeasured")
+        self.assertEqual(verdict["tier_gate"], "indeterminate")
+        self.assertIsNone(verdict["ok_tier"])
+        for shape in self.mod.SHAPES:
+            for entry in verdict["fits"]["tier"][shape]:
+                self.assertEqual(entry["reading"], "extrapolated")
+                self.assertIn("least-squares slope", entry["model"])
+                self.assertEqual(entry["measured_at"]["largest_rung"]["lines"], 500_000)
+                self.assertFalse(entry["row_bytes"], "an extrapolation has no measured rows")
+                test = entry["backtest"]
+                self.assertIsNotNone(test)
+                self.assertEqual(test["fit_on"]["points"], 2)
+                self.assertEqual(test["predict"]["lines"], 500_000)
+                self.assertIn("error_pct", test["through_origin"]["total_mb"])
+
+    def test_the_indeterminate_gate_exits_four_and_keeps_its_error(self):
+        decided = self.mod.decide(self.ladder(), self.metadata(), 150.0)
+        payload = {"ok": False, "points": self.ladder(), "verdict": decided["verdict"]}
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.mod.gate_exit(payload, tmp, self.args(tmp))
+        self.assertEqual(code, 4)
+        stored = json.load(open(os.path.join(tmp, "real-source.json")))
+        self.assertIn("indeterminate", stored["error"])
+        self.assertFalse(stored["ok"])
+
+    def test_a_measured_rung_is_the_verdict_and_carries_both_bases(self):
+        points = self.ladder((10_000, 100_000, 500_000, 1_000_000))
+        verdict = self.mod.decide(points, self.metadata(), 150.0)["verdict"]
+        self.assertEqual(verdict["rungs"]["tier"]["reading"], "measured")
+        self.assertEqual(verdict["tier_gate"], "measured")
+        self.assertIsNotNone(verdict["ok_tier"])
+        at = next(p for p in points if p["lines"] == 1_000_000)
+        for shape in self.mod.SHAPES:
+            for entry in verdict["fits"]["tier"][shape]:
+                self.assertEqual(entry["reading"], "measured")
+                self.assertIsNone(entry["model"])
+                self.assertEqual(set(entry["row_bytes"]), set(self.mod.BUDGET_ROWS[shape]))
+                for pair in entry["row_bytes"].values():
+                    self.assertGreater(pair["live_bytes"], 0)
+                    self.assertGreaterEqual(pair["reserved_bytes"], pair["live_bytes"])
+            # The total is that point's own bytes plus the metadata term, not a fit.
+            entry = verdict["fits"]["tier"][shape][0]
+            rows = self.mod.row_bytes(at, shape)
+            self.assertEqual(entry["total_mb"],
+                             round((sum(r["reserved"] for r in rows.values())
+                                    + 2_960_000) / 1_000_000.0, 2))
+            self.assertEqual(entry["backtest"]["predict"]["lines"], 1_000_000)
+            self.assertEqual(entry["backtest"]["fit_on"]["points"], 3)
+        # The two shapes are two rows at the same rung, not one row printed twice.
+        scaled = verdict["fits"]["tier"]["scaled"][0]
+        unscaled = verdict["fits"]["tier"]["unscaled"][0]
+        self.assertLess(scaled["hir_committed_mb"], unscaled["hir_committed_mb"])
+        self.assertEqual(unscaled["hir_committed_mb"],
+                         round(at["hir_arena_bytes"] / 1_000_000.0, 2))
+
+    def test_a_rung_without_its_arena_block_is_unmeasured_not_zero(self):
+        points = self.ladder((10_000, 100_000, 500_000, 1_000_000))
+        bare = next(p for p in points if p["lines"] == 1_000_000)
+        del bare["reserved_by_row"]
+        verdict = self.mod.decide(points, self.metadata(), 150.0)["verdict"]
+        self.assertEqual(verdict["rungs"]["tier"]["reading"], "unmeasured")
+        self.assertEqual(verdict["tier_gate"], "indeterminate")
+        self.assertIsNone(verdict["ok_tier"])
 
 
 class PoolTest(unittest.TestCase):
