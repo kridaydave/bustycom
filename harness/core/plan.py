@@ -431,9 +431,13 @@ def costs_10x(root: str) -> dict:
             # noise, which is the defect M2 found. This variant is the case the
             # GAP is measured on, so its stderr is captured whole: a 210 KB table
             # behind a 200 KB capture loses the row the peak is in.
+            # The whole pipeline, not `--emit metadata`: the gap M2 measured is in
+            # the rlib build, where codegen and the linker run, and a metadata-only
+            # table stops before either of them. Same command as `rlib` plus the
+            # table, so the accounting and the peak describe one process.
             ("time_passes",
-             ["--emit", "metadata", "-Z", "time-passes", "-Z", "time-passes-format=json"],
-             f"fixture-{name}.tp.rmeta", "*.rmeta"),
+             ["-Z", "time-passes", "-Z", "time-passes-format=json"],
+             f"fixture-{name}.tp.rlib", "*.rlib"),
         ):
             d = f"{out}/{name}/{variant}"
             case = {
