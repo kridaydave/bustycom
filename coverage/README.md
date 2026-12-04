@@ -35,8 +35,21 @@ One of four outcomes is recorded per crate:
 
 Only `failed` is an exclusion. A crate that fails because a dependency is
 missing from the local cache is `unavailable`, because it says nothing about the
-compiler. The report prints both denominators: the fraction of every crate in
-the tier, and the fraction of the crates the host could actually test.
+compiler; a crate whose *dependency's code* fails to compile is `failed`, and
+the report says how many exclusions were the crate's own code and how many were
+a dependency's.
+
+Every fraction prints its denominator, and they answer different questions:
+`of_tier` (compiled / the tier's ranks, a lower bound when the run measured a
+sample), `of_run` (compiled / the crates this run measured) and `of_testable`
+(compiled / the crates the host could actually reach). A run that measured a
+sample of its tier, or that the host truncated or bounded, gets a provisional
+verdict: a sample never clears the bar.
+
+The weight is cargo `--timings` unit seconds for the crate's own compile units,
+build scripts excluded. Each row records where its weight came from and the
+report counts them, so a wall-time fallback is a labelled caution rather than a
+silent change of unit.
 
 ## Cost
 
@@ -45,7 +58,9 @@ runner (~$0.008/billed minute) the top-100 tier projects to roughly 6 minutes
 and ~$0.05 per run, from a measured 2.5 s of crate work per crate plus the
 first-run dependency build. The 1k tier projects to about an hour and ~$0.45;
 the 10k tier is not a hosted-runner job. The report states the projection it
-used and labels it as one.
+used and labels it as one, and the wall budget is the plan's per-tier number in
+`coverage/plan.json`, not a literal in the workflow: a budget narrower than the
+tier's own projection exits 3 truncated every week and reads as a green step.
 
 ## What it cannot see
 
