@@ -214,10 +214,20 @@ def main(argv=None):
         finish({"ok": False, "error": "the floor run printed no JSON",
                 "stderr": (done.stderr or "")[-800:]}, 2)
     floor_rows = _rows(floor_run["path"])
-    floor_gate = gate.check(floor_rows, expected=[FLOOR_CASE])
-    if not floor_gate["ok"]:
+    # The floor cannot decline: `rustc --version` never needs the runner's memory,
+    # so a killed floor sample is a broken measurement, not a ceiling. Every rep the
+    # plan scheduled has to be present as well, or the floor is averaged over
+    # whatever survived.
+    floor_reps = next((int(c.get("reps") or 0) for c in cases.get("cases") or []
+                       if c.get("id") == FLOOR_CASE), 0)
+    floor_gate = gate.check(floor_rows, expected=[FLOOR_CASE], declinable=False)
+    if not floor_gate["ok"] or (floor_reps and floor_gate["counts"]["ok"] < floor_reps):
+        failed = list(floor_gate["failed"])
+        if floor_reps and floor_gate["counts"]["ok"] < floor_reps:
+            failed.append(f"{FLOOR_CASE}: {floor_gate['counts']['ok']} of {floor_reps} "
+                          f"floor reps recorded")
         finish({"ok": False, "error": "the floor case failed the gate",
-                "failed": floor_gate["failed"], "floor": floor_gate}, 2)
+                "failed": failed, "floor": floor_gate}, 2)
     floor_kb = round(sum(r["maxrss_kb"] for r in floor_rows if r.get("maxrss_kb"))
                      / len([r for r in floor_rows if r.get("maxrss_kb")]))
 

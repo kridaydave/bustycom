@@ -55,8 +55,13 @@ def exhausted_cases(rows) -> dict:
     return out
 
 
-def check(rows, *, expected=(), declined=None) -> dict:
-    """Every measured row carries both peaks and the bytes its plan asked for."""
+def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
+    """Every measured row carries both peaks and the bytes its plan asked for.
+
+    `declinable=False` refuses the memory decline itself: the floor case runs
+    `rustc --version`, which cannot legitimately need the runner's memory, so a
+    killed floor sample is a broken measurement and must fail, not pass quietly.
+    """
     declined = dict(declined or {})
     cases, failures, seen = [], [], set()
     counted = {"ok": 0, "failed": 0, "declined": 0}
@@ -66,7 +71,7 @@ def check(rows, *, expected=(), declined=None) -> dict:
         seen.add(case)
         if case in declined:
             continue
-        spent = exhaustion(row)
+        spent = exhaustion(row) if declinable else ""
         if spent:
             key = f"{case} rep {row.get('rep')}"
             declined_rows[key] = f"declined: rustc died asking the kernel for memory ({spent})"

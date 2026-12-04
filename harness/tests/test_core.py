@@ -663,6 +663,16 @@ class GateTest(unittest.TestCase):
         self.assertEqual(list(got["declined_rows"]), ["10k/rlib rep 1"])
         self.assertEqual(got["counts"]["declined"], 1)
 
+    def test_the_floor_cannot_be_declined(self):
+        # `rustc --version` never needs the runner's memory: a killed floor sample
+        # is a broken measurement, so the floor gate refuses the decline.
+        row = self.row(case="floor/rustc_version", group="floor",
+                       variant="rustc_version", exit=137, maxrss_kb=None, tree_pss_kb=None)
+        self.assertTrue(gate.check([row], expected=["floor/rustc_version"])["ok"])
+        got = gate.check([row], expected=["floor/rustc_version"], declinable=False)
+        self.assertFalse(got["ok"])
+        self.assertIn("exit=137", got["failed"][0])
+
     def test_a_bare_abort_is_a_failure_not_a_ceiling(self):
         # rustc aborts with SIGABRT on a stack overflow and prints no allocation
         # text; that is a compiler crash, not the runner's memory.
