@@ -870,22 +870,29 @@ pub fn attribute(text: &str) -> Attribution {
         }
         if bytes[index..].starts_with(b"/*") {
             let start = index;
-            index += 2;
-            let mut depth = 1usize;
-            while index < bytes.len() && depth > 0 {
-                if bytes[index..].starts_with(b"/*") {
-                    depth += 1;
-                    index += 2;
-                } else if bytes[index..].starts_with(b"*/") {
-                    depth -= 1;
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
+            index = balanced_comment_end(bytes, index);
             out.comment_fns += words_in(bytes, start, index, b"fn");
             out.comment_lets += words_in(bytes, start, index, b"let");
             continue;
+        }
+        // A literal before an identifier, whatever its prefix: `"`, `b"`, `r"`,
+        // `r#"`, `br"`, `br#"`. `r"C:\"` is one literal, not an `r` and then a
+        // string whose closing quote the backslash escapes.
+        if let Some(open) = string_open(bytes, index) {
+            let start = index;
+            index = string_end(bytes, open);
+            out.literal_fns += words_in(bytes, start, index, b"fn");
+            out.literal_lets += words_in(bytes, start, index, b"let");
+            continue;
+        }
+        if bytes[index] == b'\'' {
+            // A char literal holds the word; a lifetime is code.
+            if let Some(end) = char_literal_end(bytes, index) {
+                out.literal_fns += words_in(bytes, index, end, b"fn");
+                out.literal_lets += words_in(bytes, index, end, b"let");
+                index = end;
+                continue;
+            }
         }
         // A macro invocation or definition: `ident!` then a balanced group whose
         // keywords the counter counts as hidden, never as anything here.
@@ -894,6 +901,7 @@ pub fn attribute(text: &str) -> Attribution {
             while index < bytes.len() && is_ident(bytes[index]) {
                 index += 1;
             }
+            let word = &bytes[start..index];
             let mut bang = index;
             while bytes
                 .get(bang)
@@ -927,9 +935,9 @@ pub fn attribute(text: &str) -> Attribution {
                 }
             }
             // A bare `fn` in code: a pointer type when a group follows it, which
-            // is what makes it not an item. The rows count the items; this row
-            // counts the rest, so the two together are the raw count.
-            if &bytes[start..index] == b"fn" {
+            // is what makes it not an item. The identifier was consumed whole, so
+            // the `fn` in `myfn(` never reaches this arm as a word of its own.
+            if word == b"fn" {
                 let mut after = index;
                 while bytes
                     .get(after)
@@ -941,7 +949,6 @@ pub fn attribute(text: &str) -> Attribution {
                     out.fn_ptrs += 1;
                 }
             }
-            index = start + 1;
             continue;
         }
         // An attribute: `#[...]` or `#![...]`, likewise hidden.
@@ -955,35 +962,40 @@ pub fn attribute(text: &str) -> Attribution {
                 continue;
             }
         }
-        if bytes[index] == b'"'
-            || bytes[index..].starts_with(b"r#")
-            || bytes[index..].starts_with(b"br")
-        {
-            let start = index;
-            index = literal_end(bytes, index);
-            out.literal_fns += words_in(bytes, start, index, b"fn");
-            out.literal_lets += words_in(bytes, start, index, b"let");
-            continue;
-        }
-        if bytes[index] == b'\'' {
-            // A char literal holds the word; a lifetime is code.
-            if let Some(end) = char_literal_end(bytes, index) {
-                out.literal_fns += words_in(bytes, index, end, b"fn");
-                out.literal_lets += words_in(bytes, index, end, b"let");
-                index = end;
-                continue;
-            }
-        }
         index += 1;
     }
     out
 }
 
 /// The index just past the group that opens at `open`.
+///
+/// Delimiters inside a string, char or comment are not this group's, so `m!("(")`
+/// closes at its own `)` instead of running to end of file on the quoted one.
 fn balanced_end(bytes: &[u8], open: usize) -> usize {
     let mut depth = 0usize;
     let mut index = open;
     while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            index = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| index + offset);
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            index = balanced_comment_end(bytes, index);
+            continue;
+        }
+        if let Some(quote) = string_open(bytes, index) {
+            index = string_end(bytes, quote);
+            continue;
+        }
+        if bytes[index] == b'\'' {
+            if let Some(end) = char_literal_end(bytes, index) {
+                index = end;
+                continue;
+            }
+        }
         match bytes[index] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
@@ -999,59 +1011,81 @@ fn balanced_end(bytes: &[u8], open: usize) -> usize {
     bytes.len()
 }
 
-/// The index just past a string literal that starts at `index`.
-fn literal_end(bytes: &[u8], index: usize) -> usize {
-    // `r#..."#`, `br#..."#`: the hash count is the number of `#` before the quote.
-    let mut cursor = index;
-    if bytes.get(cursor) == Some(&b'b') {
-        cursor += 1;
-    }
-    if bytes.get(cursor) == Some(&b'r') {
-        cursor += 1;
-        let mut hashes = 0usize;
-        while bytes.get(cursor) == Some(&b'#') {
-            hashes += 1;
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&b'"') {
-            return index + 1;
-        }
-        cursor += 1;
-        while cursor < bytes.len() {
-            if bytes[cursor] == b'"'
-                && bytes[cursor + 1..]
-                    .iter()
-                    .take(hashes)
-                    .filter(|b| **b == b'#')
-                    .count()
-                    == hashes
-            {
-                return cursor + 1 + hashes;
-            }
-            cursor += 1;
-        }
-        return bytes.len();
-    }
-    if bytes.get(cursor) != Some(&b'"') {
-        return index + 1;
-    }
-    cursor += 1;
-    while cursor < bytes.len() {
-        match bytes[cursor] {
-            b'\\' => cursor += 2,
-            b'"' => return cursor + 1,
-            _ => cursor += 1,
-        }
-    }
-    bytes.len()
-}
-
 /// Occurrences of `keyword` on a word boundary in the raw bytes: the number a
 /// plain `grep -c` gives, so the counter's rows can be reconciled against it.
 fn raw_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
     (0..bytes.len())
         .filter(|&at| word_at(bytes, at, keyword))
         .count() as u64
+}
+
+/// The index just past the `/* */` block that opens at `index`.
+fn balanced_comment_end(bytes: &[u8], index: usize) -> usize {
+    let mut cursor = index + 2;
+    let mut depth = 1usize;
+    while cursor < bytes.len() && depth > 0 {
+        if bytes[cursor..].starts_with(b"/*") {
+            depth += 1;
+            cursor += 2;
+        } else if bytes[cursor..].starts_with(b"*/") {
+            depth -= 1;
+            cursor += 2;
+        } else {
+            cursor += 1;
+        }
+    }
+    cursor
+}
+
+/// The index of the quote that opens the literal starting at `index`, if any.
+fn string_open(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    if bytes.get(cursor) == Some(&b'b') {
+        cursor += 1;
+    }
+    if bytes.get(cursor) == Some(&b'r') {
+        cursor += 1;
+        while bytes.get(cursor) == Some(&b'#') {
+            cursor += 1;
+        }
+    }
+    (bytes.get(cursor) == Some(&b'"')).then_some(cursor)
+}
+
+/// The index just past the string literal whose opening quote is at `quote`.
+fn string_end(bytes: &[u8], quote: usize) -> usize {
+    // The hash count is the number of `#` between the `r`/`pound` prefix and the
+    // quote; it also ends the literal, so `r#"..."#` is closed by `"#`.
+    let mut hashes = 0usize;
+    let mut back = quote;
+    while back > 0 && bytes[back - 1] == b'#' {
+        hashes += 1;
+        back -= 1;
+    }
+    let raw = back > 0 && bytes[back - 1] == b'r';
+    let mut cursor = quote + 1;
+    while cursor < bytes.len() {
+        if raw {
+            if bytes[cursor] == b'"'
+                && bytes[cursor + 1..]
+                    .iter()
+                    .take(hashes)
+                    .filter(|byte| **byte == b'#')
+                    .count()
+                    == hashes
+            {
+                return cursor + 1 + hashes;
+            }
+            cursor += 1;
+        } else {
+            match bytes[cursor] {
+                b'\\' => cursor += 2,
+                b'"' => return cursor + 1,
+                _ => cursor += 1,
+            }
+        }
+    }
+    bytes.len()
 }
 
 /// The index just past a char literal at `index`, or None for a lifetime.

@@ -314,3 +314,50 @@ fn a_keyword_sits_in_exactly_one_attribution_bucket() {
     assert!(report.fn_keywords_reconcile());
     assert!(report.let_keywords_reconcile());
 }
+
+#[test]
+fn an_identifier_ending_in_fn_is_not_a_function_pointer() {
+    let src = "fn myfn() {}\n";
+    let root = tree("suffix", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.raw_fn_keywords, 1);
+    assert_eq!(
+        report.fn_ptrs, 0,
+        "`myfn(` is one keyword and it is an item"
+    );
+    assert!(report.fn_keywords_reconcile());
+
+    // A real pointer next to an item still lands in its own row.
+    let src = "fn myfn() {}\ntype P = fn();\n";
+    let root = tree("suffix-pointer", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.fn_ptrs, 1);
+    assert!(report.fn_keywords_reconcile());
+}
+
+#[test]
+fn a_quoted_delimiter_does_not_run_a_macro_to_eof() {
+    let src = "macro_rules! m { ($s:literal) => {} }\nm!(\"(\");\ntype P = fn();\n";
+    let root = tree("quoted-delim", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(
+        report.fn_ptrs, 1,
+        "the pointer after the invocation is code, not macro text"
+    );
+    assert!(report.fn_keywords_reconcile());
+    assert_eq!(report.literal_fns, 0, "the quoted paren holds no keyword");
+}
+
+#[test]
+fn a_raw_string_prefix_is_a_literal_before_it_is_an_identifier() {
+    let src = "const S: &str = r\"C:\\\";\nfn f() {}\n";
+    let root = tree("raw-string", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.raw_fn_keywords, 1);
+    assert_eq!(
+        report.literal_fns, 0,
+        "the backslash does not escape the closing quote"
+    );
+    assert_eq!(report.counts.fns, 1);
+    assert!(report.fn_keywords_reconcile());
+}
