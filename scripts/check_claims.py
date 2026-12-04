@@ -65,11 +65,33 @@ def stored_vs_derived(stored, derived):
                     out.append(f"{name}/{shape} on the {a.get('basis')} basis: stored "
                                f"{a.get('total_mb')} MB, derived {b.get('total_mb')} MB from "
                                f"the artifact's own points")
+                for key in ("hir_committed_mb", "hir_live_mb"):
+                    if a.get(key) != b.get(key):
+                        out.append(f"{name}/{shape} {key} on the {a.get('basis')} basis: "
+                                   f"stored {a.get(key)}, derived {b.get(key)} from the "
+                                   f"artifact's own points")
             if len(was) != len(now):
                 out.append(f"{name}/{shape}: stored {len(was)} fits, derived {len(now)}")
-    for key in ("ok_real", "ok_tier"):
+    for key in ("ok_real", "ok_tier", "ok_tier_slack"):
         if stored.get(key) != derived.get(key):
             out.append(f"{key}: stored {stored.get(key)}, derived {derived.get(key)}")
+    was_slack = stored.get("hir_slack") or {}
+    now_slack = derived.get("hir_slack") or {}
+    if was_slack.get("ceiling_pct") != now_slack.get("ceiling_pct"):
+        out.append(f"hir_slack ceiling: stored {was_slack.get('ceiling_pct')}, "
+                   f"derived {now_slack.get('ceiling_pct')}")
+    was_points = {row.get("label"): row for row in was_slack.get("points") or []}
+    for row in now_slack.get("points") or []:
+        was_row = was_points.pop(row.get("label"), None)
+        if was_row is None:
+            out.append(f"hir_slack: the artifact has no row for {row.get('label')}")
+            continue
+        for key in ("hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct", "ok"):
+            if was_row.get(key) != row.get(key):
+                out.append(f"hir_slack {row.get('label')} {key}: stored "
+                           f"{was_row.get(key)}, derived {row.get(key)}")
+    for label in was_points:
+        out.append(f"hir_slack: the artifact's {label} row is not in this run's points")
     return out
 
 

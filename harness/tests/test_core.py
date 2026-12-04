@@ -1218,6 +1218,7 @@ class RealSourceSchemaTest(unittest.TestCase):
         "hir_arena_bytes", "hir_bytes_per_line", "hir_bytes_per_node",
         "hir_arena_bytes_scaled", "hir_bytes_per_line_scaled", "hir_bytes_per_node_scaled",
         "hir_nodes_without_paths",
+        "hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct", "span_width_clamped",
         "type_arena_bytes", "type_bytes_per_line",
         "preds_bytes", "preds_bytes_per_line",
         "def_index_bytes", "def_index_bytes_per_line",
@@ -1242,6 +1243,46 @@ class RealSourceSchemaTest(unittest.TestCase):
         self.assertEqual(set(self.mod.REQUIRED_POINT_KEYS), self.KEYS)
         self.assertEqual(tuple(self.mod.REQUIRED_STORE_KEYS), ("types",))
         self.assertEqual(self.mod.validate_point(self.point, "mid"), "")
+
+    def test_the_hir_row_is_emitted_as_a_live_and_committed_pair(self):
+        point = {"arenas": {"hir": {"entries": 8922, "len_bytes": 178_440,
+                                    "capacity_bytes": 327_680,
+                                    "ever_allocated_bytes": 327_680}}}
+        pair, why = self.mod.hir_pair(point, "mid")
+        self.assertEqual(why, "")
+        self.assertEqual(pair["hir_len_bytes"], 178_440)
+        self.assertEqual(pair["hir_capacity_bytes"], 327_680)
+        # Slack is committed-relative: the share of the reservation not held.
+        self.assertEqual(pair["hir_slack_pct"], round(100.0 * (327_680 - 178_440) / 327_680, 2))
+        self.assertEqual(tuple(sorted(pair)), tuple(sorted(self.mod.HIR_PAIR_KEYS)))
+
+    def test_a_point_without_the_arenas_block_cannot_emit_the_pair(self):
+        for point in ({}, {"arenas": {}}, {"arenas": {"hir": {}}},
+                      {"arenas": {"hir": {"entries": 1}}}):
+            pair, why = self.mod.hir_pair(point, "mid")
+            self.assertIsNone(pair, f"{point!r} produced {pair!r}")
+            self.assertIn("mid", why)
+            self.assertTrue(why, "a missing pair has to say why it is missing")
+
+    def test_the_slack_ceiling_names_the_points_that_miss_it(self):
+        def point(label, live, capacity):
+            return {"label": label, "lines": 1, "hir_len_bytes": live,
+                    "hir_capacity_bytes": capacity,
+                    "hir_slack_pct": round(100.0 * (capacity - live) / capacity, 2)}
+        rows = self.mod.hir_slack_rows([point("10k", 974_480, 1_310_720),
+                                        point("100k", 9_928_400, 10_485_760)])
+        self.assertEqual([row["ok"] for row in rows], [False, True])
+        self.assertEqual(rows[0]["hir_slack_pct"], 25.65)
+
+    def test_a_point_without_either_half_of_the_pair_is_named_at_the_gate(self):
+        complete = {"label": "100k", "hir_len_bytes": 1, "hir_capacity_bytes": 1,
+                    "hir_slack_pct": 0.0}
+        self.assertEqual(self.mod.pairless_points([complete]), [])
+        for key in self.mod.HIR_PAIR_KEYS:
+            point = dict(complete)
+            del point[key]
+            self.assertEqual(self.mod.pairless_points([complete, point]), ["100k"],
+                             f"a point without `{key}` printed as a pair")
 
     def test_a_point_missing_any_key_is_named_and_refused(self):
         for key in sorted(self.KEYS):

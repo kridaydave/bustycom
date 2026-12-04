@@ -24,8 +24,8 @@ fn spans_are_file_local_and_carry_width() {
     assert_eq!(in_a.width, 5);
     assert_eq!(in_a.lo, 10);
     assert_ne!(in_a, in_b, "same lo and width, different file");
-    assert_eq!(store.file_name(in_a.file), "a.rs");
-    assert_eq!(store.file(in_b.file).size, 50);
+    assert_eq!(store.file_name(in_a.file_id()), "a.rs");
+    assert_eq!(store.file(in_b.file_id()).size, 50);
 }
 
 #[test]
@@ -53,12 +53,12 @@ fn hir_nodes_store_width_not_absolute_position() {
     let node = store.push_hir(HirKind::Expr, span, def);
     let stored = store.hir(node).span;
 
-    assert_eq!(stored.file, file);
+    assert_eq!(stored.file_id(), file);
     assert_eq!(stored.lo, 32);
     assert_eq!(stored.width, 7);
     assert_eq!(stored.end(), 39);
 
-    let moved = Span::new(store.add_file("moved.rs", 256), stored.lo, stored.width);
+    let moved = Span::new(store.add_file("moved.rs", 256), stored.lo, stored.width as u32);
     assert_eq!(moved.width, stored.width, "moving files keeps the width");
     let _ = store.prim_ty(PrimTy::Bool);
 }

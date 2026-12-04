@@ -147,12 +147,20 @@ fn entry_sizes_are_the_prototypes_byte_costs() {
     }
 
     assert_eq!(size_of::<TyId>(), 4, "ids are 32-bit");
-    assert_eq!(size_of::<Span>(), 12, "span is (file, lo, width)");
+    assert_eq!(size_of::<Span>(), 8, "span is (lo: u32, file: u16, width: u16)");
     assert!(
         size_of::<TyData>() <= 32,
         "type slot within the budget model"
     );
-    assert!(size_of::<HirData>() <= 24, "HIR node density");
+    // C1's pack, pinned exactly rather than bounded: kind + span + def is 13
+    // bytes of fields and 16 once the row is aligned, so the 3 bytes of tail
+    // padding are part of what every ladder point is priced on. A change that
+    // moves this number moves the tier's HIR row, and that is a decision.
+    assert_eq!(
+        size_of::<HirData>(),
+        16,
+        "HIR row: 13 B of fields, 16 aligned (20 before C1)"
+    );
 }
 
 #[test]

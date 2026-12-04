@@ -92,6 +92,10 @@ pub struct Report {
     /// `fn` in type position, `fn(u8) -> u8`: a function-pointer type is not an
     /// item, and the raw count cannot tell them apart.
     pub fn_ptrs: u64,
+    /// Spans whose width exceeded the packed row's `u16` and were clamped. Zero
+    /// on every tree measured so far; printed because a clamp that nobody counts
+    /// is a silent one.
+    pub span_width_clamped: u64,
     pub peak_rss_kb: Option<u64>,
     pub wall_ms: u64,
 }
@@ -238,6 +242,7 @@ impl Report {
         out.push('{');
         field_str(&mut out, "root", &self.root);
         field_num(&mut out, "files", self.files);
+        field_num(&mut out, "span_width_clamped", self.span_width_clamped);
         field_num(&mut out, "lines", self.lines);
         field_num(&mut out, "source_bytes", self.source_bytes);
 
@@ -523,6 +528,8 @@ struct Ingest<'s> {
     unknown: crate::id::TyId,
     empty_args: crate::id::ArgsId,
     pod_unit: crate::id::TyId,
+    /// Spans whose width the packed row could not hold, clamped to its `u16`.
+    width_clamped: u64,
 }
 
 impl<'s> Ingest<'s> {
@@ -600,11 +607,7 @@ impl<'s> Sink for Ingest<'s> {
     }
 
     fn body(&mut self, body: &Body) {
-        let span = Span::new(
-            self.file,
-            body.lo,
-            body.width.min(self.file_bytes.saturating_sub(body.lo)),
-        );
+        let span = self.span(body.lo, body.width);
         let owner = self.def_for(body.item);
         let stmt_start = self.store.counts().stmts as u32;
         for _ in 0..body.stmts {
@@ -631,9 +634,21 @@ impl<'s> Sink for Ingest<'s> {
     }
 
     fn node(&mut self, kind: NodeKind, lo: u32, width: u32) {
-        let span = Span::new(self.file, lo, width.min(self.file_bytes.saturating_sub(lo)));
+        let span = self.span(lo, width);
         let owner = self.current;
         self.store.push_hir(hir_kind(kind), span, owner);
+    }
+}
+
+impl<'s> Ingest<'s> {
+    /// One span in the current file, bounded by the file, and counted when the
+    /// packed row cannot hold its width.
+    fn span(&mut self, lo: u32, width: u32) -> Span {
+        let width = width.min(self.file_bytes.saturating_sub(lo));
+        if width > u16::MAX as u32 {
+            self.width_clamped += 1;
+        }
+        Span::new(self.file, lo, width)
     }
 }
 
@@ -673,6 +688,19 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
     let mut files = Vec::new();
     collect_rs(root, &mut files)?;
     files.sort();
+    if files.len() > u16::MAX as usize {
+        // The packed span addresses a file by a u16. Truncating an id would fold
+        // two files into one silently, so this is a named refusal and not a
+        // clamp: nothing measured is anywhere near it, and a tree that is needs
+        // the escape row (a wider file id) rather than a wrong span.
+        return Err(format!(
+            "{} files under {}: a span addresses at most {} files, so this tree is outside \
+             the packed span's escape row",
+            files.len(),
+            root.display(),
+            u16::MAX
+        ));
+    }
 
     let mut store = Store::new();
     let mut counts = Counts::default();
@@ -689,6 +717,7 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
     let mut literal_fns = 0u64;
     let mut literal_lets = 0u64;
     let mut fn_ptrs = 0u64;
+    let mut span_width_clamped = 0u64;
 
     for path in &files {
         let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -724,9 +753,11 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
             unknown,
             empty_args,
             pod_unit: unit,
+            width_clamped: 0,
         };
         let file_counts = count::count(&text, &module, &mut sink);
         counts.add(file_counts);
+        span_width_clamped += sink.width_clamped;
     }
 
     let store_counts = store.counts();
@@ -781,6 +812,7 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         literal_fns,
         literal_lets,
         fn_ptrs,
+        span_width_clamped,
         peak_rss_kb: peak_rss_kb(),
         wall_ms: start.elapsed().as_millis() as u64,
     };

@@ -485,6 +485,14 @@ impl Store {
     }
 
     pub fn add_file(&mut self, name: &str, size: u32) -> FileId {
+        // The packed span addresses a file by a u16, so the table cannot outgrow
+        // one: a 65,536th file would be aliased onto file 0 by `Span::new`. The
+        // ingest refuses such a tree with a named error first; this is the
+        // backstop for every other caller.
+        assert!(
+            self.files.len() <= u16::MAX as usize,
+            "the packed span addresses at most 65535 files, and this table is full"
+        );
         let name = self.strings.intern(name);
         self.files.push(SourceFile { name, size })
     }
