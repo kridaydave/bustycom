@@ -86,6 +86,9 @@ pub struct Report {
     /// counter never sees but the raw count includes.
     pub comment_fns: u64,
     pub comment_lets: u64,
+    /// `fn` and `let` keywords inside a string or char literal, likewise.
+    pub literal_fns: u64,
+    pub literal_lets: u64,
     /// `fn` in type position, `fn(u8) -> u8`: a function-pointer type is not an
     /// item, and the raw count cannot tell them apart.
     pub fn_ptrs: u64,
@@ -178,7 +181,11 @@ impl Report {
     /// a comment, or a function-pointer type: exactly, or one of the rows is
     /// wrong and the check fails.
     pub fn fn_keywords_attributed(&self) -> u64 {
-        self.counts.fns + self.counts.hidden_fns + self.comment_fns + self.fn_ptrs
+        self.counts.fns
+            + self.counts.hidden_fns
+            + self.comment_fns
+            + self.literal_fns
+            + self.fn_ptrs
     }
 
     pub fn fn_keywords_reconcile(&self) -> bool {
@@ -188,7 +195,7 @@ impl Report {
     /// The same accounting for `let`: `locals` counts bodies only, `hidden_lets`
     /// the skipped regions, `comment_lets` the trivia.
     pub fn let_keywords_attributed(&self) -> u64 {
-        self.counts.locals + self.counts.hidden_lets + self.comment_lets
+        self.counts.locals + self.counts.hidden_lets + self.comment_lets + self.literal_lets
     }
 
     pub fn let_keywords_reconcile(&self) -> bool {
@@ -378,6 +385,8 @@ impl Report {
         field_num(&mut out, "hidden_lets", self.counts.hidden_lets);
         field_num(&mut out, "comment_fns", self.comment_fns);
         field_num(&mut out, "comment_lets", self.comment_lets);
+        field_num(&mut out, "literal_fns", self.literal_fns);
+        field_num(&mut out, "literal_lets", self.literal_lets);
         field_num(&mut out, "fn_ptrs", self.fn_ptrs);
         field_num(&mut out, "raw_fn_keywords", self.raw_fn_keywords);
         field_num(&mut out, "raw_lets", self.raw_lets);
@@ -656,6 +665,8 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
     let mut raw_lets = 0u64;
     let mut comment_fns = 0u64;
     let mut comment_lets = 0u64;
+    let mut literal_fns = 0u64;
+    let mut literal_lets = 0u64;
     let mut fn_ptrs = 0u64;
 
     for path in &files {
@@ -674,9 +685,12 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
             .count() as u64;
         raw_fn_keywords += raw_keyword(text.as_bytes(), b"fn");
         raw_lets += raw_keyword(text.as_bytes(), b"let");
-        comment_fns += comment_keyword(text.as_bytes(), b"fn");
-        comment_lets += comment_keyword(text.as_bytes(), b"let");
-        fn_ptrs += fn_pointer_keyword(text.as_bytes());
+        let attribution = attribute(&text);
+        comment_fns += attribution.comment_fns;
+        comment_lets += attribution.comment_lets;
+        literal_fns += attribution.literal_fns;
+        literal_lets += attribution.literal_lets;
+        fn_ptrs += attribution.fn_ptrs;
         let file = store.add_file(&rel, u32::try_from(bytes).unwrap_or(u32::MAX));
         let module = module_for(&rel);
 
@@ -743,6 +757,8 @@ pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
         raw_lets,
         comment_fns,
         comment_lets,
+        literal_fns,
+        literal_lets,
         fn_ptrs,
         peak_rss_kb: peak_rss_kb(),
         wall_ms: start.elapsed().as_millis() as u64,
@@ -807,13 +823,39 @@ fn word_at(bytes: &[u8], index: usize, keyword: &[u8]) -> bool {
     before_ok && after_ok
 }
 
-/// Keyword occurrences inside `//` line comments and nested `/* */` blocks.
+/// Where the raw `fn` and `let` keyword occurrences of one file sit.
 ///
-/// The lexer skips a comment whole, so a keyword in one is in neither the rows
-/// nor the hidden regions, and the raw keyword count has to be told which part
-/// of the gap belongs here.
-fn comment_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
-    let mut count = 0u64;
+/// The four rows partition the raw count: a keyword is in a comment, in a
+/// string or char literal, in a type-level `fn(..)` in code, or in none of the
+/// three — and that last bucket is what the counter's own rows have to cover.
+/// The classification walks the bytes once, so a keyword in a comment is never
+/// also a function pointer, and a keyword inside a skipped macro or attribute is
+/// counted by the counter as hidden rather than here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attribution {
+    pub comment_fns: u64,
+    pub comment_lets: u64,
+    pub literal_fns: u64,
+    pub literal_lets: u64,
+    /// `fn` in type position in code: `fn(u8) -> u8` is not an item.
+    pub fn_ptrs: u64,
+}
+
+/// How many `keyword` words sit in `bytes[lo..hi]`.
+fn words_in(bytes: &[u8], lo: usize, hi: usize, keyword: &[u8]) -> u64 {
+    (lo..hi.min(bytes.len()))
+        .filter(|&at| word_at(bytes, at, keyword))
+        .count() as u64
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Classify every raw `fn` and `let` occurrence of `text` into one bucket.
+pub fn attribute(text: &str) -> Attribution {
+    let bytes = text.as_bytes();
+    let mut out = Attribution::default();
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index..].starts_with(b"//") {
@@ -821,13 +863,12 @@ fn comment_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .map_or(bytes.len(), |offset| index + offset);
-            for at in index..end {
-                if word_at(bytes, at, keyword) {
-                    count += 1;
-                }
-            }
+            out.comment_fns += words_in(bytes, index, end, b"fn");
+            out.comment_lets += words_in(bytes, index, end, b"let");
             index = end;
-        } else if bytes[index..].starts_with(b"/*") {
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
             let start = index;
             index += 2;
             let mut depth = 1usize;
@@ -842,56 +883,186 @@ fn comment_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
                     index += 1;
                 }
             }
-            for at in start..index {
-                if word_at(bytes, at, keyword) {
-                    count += 1;
+            out.comment_fns += words_in(bytes, start, index, b"fn");
+            out.comment_lets += words_in(bytes, start, index, b"let");
+            continue;
+        }
+        // A macro invocation or definition: `ident!` then a balanced group whose
+        // keywords the counter counts as hidden, never as anything here.
+        if is_ident(bytes[index]) {
+            let start = index;
+            while index < bytes.len() && is_ident(bytes[index]) {
+                index += 1;
+            }
+            let mut bang = index;
+            while bytes
+                .get(bang)
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+            {
+                bang += 1;
+            }
+            if bytes.get(bang) == Some(&b'!') && bytes.get(bang + 1) != Some(&b'=') {
+                let mut open = bang + 1;
+                while bytes
+                    .get(open)
+                    .is_some_and(|byte| byte.is_ascii_whitespace())
+                {
+                    open += 1;
+                }
+                // `macro_rules! name { ... }` names the macro before its group.
+                if bytes.get(open).is_some_and(|byte| is_ident(*byte)) {
+                    while bytes.get(open).is_some_and(|byte| is_ident(*byte)) {
+                        open += 1;
+                    }
+                    while bytes
+                        .get(open)
+                        .is_some_and(|byte| byte.is_ascii_whitespace())
+                    {
+                        open += 1;
+                    }
+                }
+                if matches!(bytes.get(open), Some(b'(' | b'[' | b'{')) {
+                    index = balanced_end(bytes, open);
+                    continue;
                 }
             }
-        } else {
-            index += 1;
-        }
-    }
-    count
-}
-
-/// `fn` in type position: a function-pointer type like `fn(u8) -> u8` is not an
-/// item, so the row for `fn` items cannot claim its keyword.
-fn fn_pointer_keyword(bytes: &[u8]) -> u64 {
-    let mut count = 0u64;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if word_at(bytes, index, b"fn") {
-            let mut after = index + 2;
-            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                after += 1;
+            // A bare `fn` in code: a pointer type when a group follows it, which
+            // is what makes it not an item. The rows count the items; this row
+            // counts the rest, so the two together are the raw count.
+            if &bytes[start..index] == b"fn" {
+                let mut after = index;
+                while bytes
+                    .get(after)
+                    .is_some_and(|byte| byte.is_ascii_whitespace())
+                {
+                    after += 1;
+                }
+                if bytes.get(after) == Some(&b'(') {
+                    out.fn_ptrs += 1;
+                }
             }
-            if bytes.get(after) == Some(&b'(') {
-                count += 1;
+            index = start + 1;
+            continue;
+        }
+        // An attribute: `#[...]` or `#![...]`, likewise hidden.
+        if bytes[index] == b'#' {
+            let mut open = index + 1;
+            if bytes.get(open) == Some(&b'!') {
+                open += 1;
+            }
+            if bytes.get(open) == Some(&b'[') {
+                index = balanced_end(bytes, open);
+                continue;
             }
         }
-        index += 1;
-    }
-    count
-}
-
-fn raw_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
-    let mut count = 0u64;
-    let mut index = 0usize;
-    while index + keyword.len() <= bytes.len() {
-        if &bytes[index..index + keyword.len()] == keyword {
-            let before_ok = index == 0
-                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
-            let after = bytes.get(index + keyword.len()).copied();
-            let after_ok = after.is_none_or(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
-            if before_ok && after_ok {
-                count += 1;
-                index += keyword.len();
+        if bytes[index] == b'"'
+            || bytes[index..].starts_with(b"r#")
+            || bytes[index..].starts_with(b"br")
+        {
+            let start = index;
+            index = literal_end(bytes, index);
+            out.literal_fns += words_in(bytes, start, index, b"fn");
+            out.literal_lets += words_in(bytes, start, index, b"let");
+            continue;
+        }
+        if bytes[index] == b'\'' {
+            // A char literal holds the word; a lifetime is code.
+            if let Some(end) = char_literal_end(bytes, index) {
+                out.literal_fns += words_in(bytes, index, end, b"fn");
+                out.literal_lets += words_in(bytes, index, end, b"let");
+                index = end;
                 continue;
             }
         }
         index += 1;
     }
-    count
+    out
+}
+
+/// The index just past the group that opens at `open`.
+fn balanced_end(bytes: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// The index just past a string literal that starts at `index`.
+fn literal_end(bytes: &[u8], index: usize) -> usize {
+    // `r#..."#`, `br#..."#`: the hash count is the number of `#` before the quote.
+    let mut cursor = index;
+    if bytes.get(cursor) == Some(&b'b') {
+        cursor += 1;
+    }
+    if bytes.get(cursor) == Some(&b'r') {
+        cursor += 1;
+        let mut hashes = 0usize;
+        while bytes.get(cursor) == Some(&b'#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'"') {
+            return index + 1;
+        }
+        cursor += 1;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'"'
+                && bytes[cursor + 1..]
+                    .iter()
+                    .take(hashes)
+                    .filter(|b| **b == b'#')
+                    .count()
+                    == hashes
+            {
+                return cursor + 1 + hashes;
+            }
+            cursor += 1;
+        }
+        return bytes.len();
+    }
+    if bytes.get(cursor) != Some(&b'"') {
+        return index + 1;
+    }
+    cursor += 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => cursor += 2,
+            b'"' => return cursor + 1,
+            _ => cursor += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Occurrences of `keyword` on a word boundary in the raw bytes: the number a
+/// plain `grep -c` gives, so the counter's rows can be reconciled against it.
+fn raw_keyword(bytes: &[u8], keyword: &[u8]) -> u64 {
+    (0..bytes.len())
+        .filter(|&at| word_at(bytes, at, keyword))
+        .count() as u64
+}
+
+/// The index just past a char literal at `index`, or None for a lifetime.
+fn char_literal_end(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index + 1;
+    if bytes.get(cursor) == Some(&b'\\') {
+        cursor += 2;
+    } else {
+        cursor += 1;
+    }
+    (bytes.get(cursor) == Some(&b'\'')).then_some(cursor + 1)
 }
 
 fn peak_rss_kb() -> Option<u64> {

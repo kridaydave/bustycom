@@ -281,3 +281,36 @@ fn a_keyword_no_row_claims_fails_the_reconcile() {
         "a raw keyword with no row is a failure, not a rounded check"
     );
 }
+
+#[test]
+fn a_keyword_sits_in_exactly_one_attribution_bucket() {
+    // The reviewer's case: a `fn(u8)` in a comment is a comment, not a pointer,
+    // and the raw count sees it once.
+    let src = "// fn(u8)\nfn f() {}\n";
+    let root = tree("buckets", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.raw_fn_keywords, 2);
+    assert_eq!(report.comment_fns, 1);
+    assert_eq!(
+        report.fn_ptrs, 0,
+        "a commented pointer is a comment and nothing else"
+    );
+    assert!(report.fn_keywords_reconcile());
+
+    // A pointer inside a skipped macro body is hidden, not a pointer row.
+    let src = "macro_rules! m { () => { type P = fn(u8); } }\n";
+    let root = tree("buckets-macro", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert!(report.counts.hidden_fns > 0, "the macro's `fn` is hidden");
+    assert_eq!(report.fn_ptrs, 0, "and it is not also a function pointer");
+    assert!(report.fn_keywords_reconcile());
+
+    // A keyword inside a string literal is a literal, not code.
+    let src = "fn f() { let s = \"fn let\"; }\n";
+    let root = tree("buckets-literal", &[("src/lib.rs", src)]);
+    let report = measure(&root).expect("ingest");
+    assert_eq!(report.literal_fns, 1);
+    assert_eq!(report.literal_lets, 1);
+    assert!(report.fn_keywords_reconcile());
+    assert!(report.let_keywords_reconcile());
+}
