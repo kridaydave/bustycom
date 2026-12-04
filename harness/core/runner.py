@@ -151,11 +151,12 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
                   if case.expect_stderr else None)
         probe_fail = (_probe(case, res, run, numbers, plan.root, profile_seen)
                       if case.kind == "probe" else None)
-        reasons = [r for r in (probe_fail, expect.get("reason") if expect and not expect["ok"] else None) if r]
+        reasons = [r for r in (expect.get("reason") if expect and not expect["ok"] else None,
+                               probe_fail) if r]
         row = _row(run, case, rep, res, out_bytes, sizes=sizes, incr=incr, expect=expect,
                    fail=reasons[0] if reasons else "",)
         if reasons:
-            row["status"] = "probe_failed" if probe_fail else "expect_failed"
+            row["status"] = "expect_failed" if reasons[0].startswith("expect_stderr") else "probe_failed"
         if capture_n and (capture or res["exit"] != 0 or case.capture):
             _artifacts(case, rep, res, run)
         run.add_sample(row)
@@ -308,6 +309,23 @@ def _probe(case, res, run, numbers, root: str, seen=None) -> str:
         numbers["probes"]["type_sizes"] = probes.parse_type_sizes(out + err)
     elif case.variant == "codegen_stats":
         numbers["probes"]["codegen_stats"] = probes.parse_codegen_stats(out + err)
+    elif case.variant.startswith("meta_stats"):
+        table = probes.parse_meta_stats(err)
+        # The .rmeta on disk is the byte count the index budget is checked against;
+        # the section table is what decides index versus bodies. Either missing is
+        # a failure, because a probe that records nothing must not read as zero.
+        table["rmeta_bytes"] = _out_bytes(case, root)
+        # Keyed by group: one meta plan prices hello, mid and every generated tier,
+        # and a tier that overwrote another's table would be a silent no-op.
+        numbers["probes"].setdefault("meta_stats", {})[f"{case.group}/{case.variant}"] = table
+        if not table["sections"]:
+            return (f"meta_stats: -Zmeta-stats printed no section table "
+                    f"({len(err)} bytes of stderr captured)")
+        if not table["total_bytes"]:
+            return "meta_stats: the section table totals 0 bytes"
+        if table["rmeta_bytes"] == 0:
+            return "meta_stats: the case wrote no .rmeta, so there is nothing to price"
+        return ""
     else:
         numbers["probes"][case.variant] = {"stdout_bytes": len(out), "stderr_bytes": len(err)}
     return ""

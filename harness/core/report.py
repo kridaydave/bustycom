@@ -101,6 +101,31 @@ def write_report(run, summary: dict, plan) -> str:
             lines.append(f"| {p['pass']} | {p['seconds']:.3f} |")
         lines.append("")
 
+    images = (numbers.get("probes") or {}).get("meta_stats") or {}
+    if images:
+        lines += ["## metadata image", "",
+                  "| crate / variant | .rmeta bytes | section total | `mir` bytes | index bytes | `mir` % | sections |",
+                  "|---|---:|---:|---:|---:|---:|---:|"]
+        for group in sorted(images):
+            t = images[group]
+            lines.append(f"| `{group}` | {util.human_bytes(t.get('rmeta_bytes'))} | "
+                         f"{util.human_bytes(t.get('total_bytes'))} | "
+                         f"{util.human_bytes(t.get('mir_bytes'))} | "
+                         f"{util.human_bytes(t.get('index_bytes'))} | "
+                         f"{t.get('mir_share_pct')} | {t.get('section_count')} |")
+        lines.append("")
+        widest = max(images.values(), key=lambda t: t.get("total_bytes") or 0)
+        if widest.get("sections"):
+            lines += ["| section | bytes |", "|---|---:|"]
+            for name, size in sorted(widest["sections"].items(), key=lambda kv: -kv[1]):
+                lines.append(f"| `{name}` | {size} |")
+            lines.append(f"section names and bytes as `-Zmeta-stats` printed them, "
+                         f"for the widest image measured ({widest.get('rmeta_bytes')} B). "
+                         f"`mir` is bodies; the rest is the index a dependent walks. "
+                         f"-Zprint-codegen-stats-json is absent on stable 1.96, so no "
+                         f"codegen-side split is recorded.")
+            lines.append("")
+
     sp = (numbers.get("probes") or {}).get("self_profile")
     if sp and sp.get("queries"):
         lines += ["## self-profile, ranked by self time", "",
