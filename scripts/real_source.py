@@ -46,11 +46,6 @@ LAZY_INDEX_ROW_BYTES = 48
 INSTANTIATION_MULTIPLIER = (1.0, 25.2)
 
 
-def busty(*argv, timeout=None):
-    cmd = [os.path.join(ROOT, "busty")] + list(argv)
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
-
-
 def build(timeout):
     """Build the ingest binary once; it is the whole instrument."""
     done = subprocess.run(
