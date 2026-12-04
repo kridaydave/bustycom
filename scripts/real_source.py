@@ -62,6 +62,14 @@ HIR_SLACK_CEILING_PCT = 10.0
 # The keys the pair lands on in every point, read out of the ingest report's own
 # `arenas.hir` block: the store counts both sides, so nothing here is modelled.
 HIR_PAIR_KEYS = ("hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct")
+# C1's pack: the HIR row is kind + span {file, lo, width} + def, 13 bytes of
+# fields and 16 once aligned, so the live cost of a node is exactly that width
+# and anything above it is the slack the ceiling above bounds. The tier's scaled
+# row at 1M lines was 113.53 MB committed before the pack and 90.82 after it, so
+# 92.0 is the ceiling with the 1.3% of headroom a re-fit needs; a row that comes
+# back above it means the pack did not land where the layout says it does.
+HIR_ROW_BYTES_CEILING = 16.0
+HIR_ARENA_MB_CEILING = 92.0
 # BUST-11's measured multiplier: monomorphised layouts per declared type, 1.0
 # (low) to 25.2 (the generic-position probe). Model, used only for the note.
 INSTANTIATION_MULTIPLIER = (1.0, 25.2)
@@ -112,7 +120,7 @@ REQUIRED_POINT_KEYS = (
     "files_bytes", "files_bytes_per_line",
     "strings_bytes", "strings_bytes_per_line",
     "reserved_bytes", "reserved_bytes_per_line",
-    "hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct",
+    "hir_len_bytes", "hir_capacity_bytes", "hir_slack_pct", "span_width_clamped",
     "stmts_per_body", "locals_per_body", "scopes_per_body",
     "raw_fn_keywords", "raw_lets", "fn_keywords_attributed",
     "unattributed_fns", "unattributed_lets",
@@ -524,9 +532,9 @@ def summary_markdown(payload):
     lines += ["", "| gate | enforced by | result | verdict |", "|---|---|---|---|"]
     for name, jobs in (("real", "the required `memory` job (`--gate real`)"),
                        ("tier", "the `memory-tier` job (`--gate tier`)")):
-        result = verdict.get(f"ok_{name}")
+        result = verdict.get("ok_real") if name == "real" else tier_result(verdict)
         lines.append(f"| {name} | {jobs} | "
-                     f"{'-' if result is None else ('ok' if result else 'over')} | "
+                     f"{'-' if result is None else ('met' if result else 'missed')} | "
                      f"{verdict.get('labels', {}).get(name, 'no verdict')} |")
     slack_gate = verdict.get("hir_slack") or {}
     if slack_gate:
@@ -535,6 +543,21 @@ def summary_markdown(payload):
                      f"| the `memory-tier` job (`--gate tier`) | "
                      f"{'-' if result is None else ('met' if result else 'missed')} | "
                      f"at every ladder point |")
+    row_gates = verdict.get("hir_gates") or {}
+    if row_gates:
+        bytes_gate = row_gates.get("row_bytes") or {}
+        arena_gate = row_gates.get("arena_mb") or {}
+        for row in bytes_gate.get("points") or []:
+            lines.append(f"| HIR row <= {bytes_gate.get('ceiling', HIR_ROW_BYTES_CEILING):.0f} B/node "
+                         f"| the `memory-tier` job (`--gate tier`) | "
+                         f"{'met' if row['ok'] else 'missed'}: "
+                         f"{row['hir_bytes_per_node_live']:.2f} B/node live | {row['label']} |")
+        arena_state = ("-" if arena_gate.get("ok") is None else
+                       ("met" if arena_gate.get("ok") else "missed"))
+        lines.append(f"| scaled HIR row <= {arena_gate.get('ceiling', HIR_ARENA_MB_CEILING):.0f} MB | "
+                     f"the `memory-tier` job (`--gate tier`) | {arena_state}: "
+                     f"{arena_gate.get('measured') if arena_gate.get('measured') is not None else '-'} MB "
+                     f"committed at 1M | every ladder point |")
     lines += ["", "| fit | HIR | metadata basis | metadata MB | total MB at 1M lines | vs budget |",
               "|---|---|---|---:|---:|---:|"]
     for name in ("real", "tier"):
@@ -566,6 +589,13 @@ def summary_markdown(payload):
                      f"against **{entry.get('hir_live_mb') or 0:.2f} MB live** from the same "
                      f"fit: the pair is what the row is, and only the committed half is what "
                      f"the tier's total spends.")
+    points = payload.get("points") or []
+    if points:
+        widest = max((point.get("files") or 0) for point in points)
+        clamped = sum(point.get("span_width_clamped") or 0 for point in points)
+        lines.append(f"Escape rows: the packed span addresses {u16_files():,} files and the widest "
+                     f"point measured {widest:,}; a span wider than {u16_files():,} B is clamped, "
+                     f"and {clamped} row(s) were clamped across {len(points)} points.")
     lines += ["", f"**{verdict.get('label', 'no verdict')}**."]
     for shape in SHAPES:
         for entry in (fits.get("real") or {}).get(shape) or []:
@@ -757,6 +787,27 @@ def decide(measured, metadata, ceiling_mb):
                f"multiplies is a reservation and not the shape"
                if missed else "met at every ladder point")
         )
+    row_points = []
+    for point in tier:
+        live = point.get("hir_len_bytes")
+        nodes = value(point, "counts.nodes") or 0
+        if live is None or not nodes:
+            continue
+        row_points.append({
+            "label": point["label"],
+            "nodes": nodes,
+            "hir_bytes_per_node_live": round(live / nodes, 2),
+            # Compared on the integers: the width is exact, and a float compare
+            # at exactly 16.0 is the one comparison an equality gate gets wrong.
+            "ok": live <= HIR_ROW_BYTES_CEILING * nodes,
+        })
+    arena_mb = tier_scaled[0]["per_arena_mb"].get("hir_arena_bytes_scaled") if tier_scaled else None
+    verdict["hir_gates"] = {
+        "row_bytes": {"ceiling": HIR_ROW_BYTES_CEILING, "points": row_points,
+                      "ok": None if not row_points else all(row["ok"] for row in row_points)},
+        "arena_mb": {"ceiling": HIR_ARENA_MB_CEILING, "measured": arena_mb,
+                     "ok": None if arena_mb is None else arena_mb <= HIR_ARENA_MB_CEILING},
+    }
     worst_tier = max(tier_unscaled, key=lambda entry: entry["total_mb"]) if tier_unscaled else None
     if worst_tier and tier_scaled:
         shape = "over" if worst_tier["total_mb"] >= ceiling_mb else "under"
@@ -916,6 +967,11 @@ def _median(row, digits):
     return f"{row['median']:,.{digits}f}"
 
 
+def u16_files():
+    """How many files, and how many bytes of width, a packed span can address."""
+    return 65_535
+
+
 def _pooled(value, digits):
     return "-" if not value else f"{value:,.{digits}f}"
 
@@ -977,6 +1033,22 @@ def claims_markdown(payload):
                           f"drives {entry['drives_share']:.0%} of it."]
         else:
             lines.append(f"The {label} same rows sum to {total:.2f} before metadata: {arith}.")
+    tier_pair = (fits.get("tier") or {}).get("scaled") or []
+    if tier_pair:
+        entry = tier_pair[0]
+        slack = verdict.get("hir_slack") or {}
+        missed = [row["label"] for row in slack.get("points") or [] if not row["ok"]]
+        each = ", ".join("{}% at {}".format(row["hir_slack_pct"], row["label"])
+                         for row in slack.get("points") or [])
+        lines += ["", f"The tier's scaled HIR row is a pair at 1M lines, not a number: "
+                  f"**{entry.get('hir_committed_mb') or 0.0:.2f} MB committed** (capacity) "
+                  f"against **{entry.get('hir_live_mb') or 0.0:.2f} MB live** from the same "
+                  f"fit. Its slack is {each} against a "
+                  f"{slack.get('ceiling_pct', HIR_SLACK_CEILING_PCT):.0f}% ceiling, "
+                  + (f"missed at {', '.join(missed)}: the row the fit multiplies is a "
+                     f"reservation, so the fit is quoted on the live basis until the arena "
+                     f"reserves or chunks." if missed else
+                     "met at every ladder point.")]
     real_scaled, real_unscaled = fits.get("real", {}).get("scaled") or [], []
     tier_scaled = fits.get("tier", {}).get("scaled") or []
     tier_unscaled = fits.get("tier", {}).get("unscaled") or []
@@ -1320,6 +1392,19 @@ def main(argv=None):
     return gate_exit(payload, out, args)
 
 
+def tier_result(verdict):
+    """The tier gate as the job enforces it: budget, slack ceiling, row gates.
+
+    One function, so the exit code and the table cannot disagree about what the
+    gate is. None means the run carried nothing to decide it with.
+    """
+    row_gates = verdict.get("hir_gates") or {}
+    parts = [verdict.get("ok_tier"), verdict.get("ok_tier_slack"),
+             (row_gates.get("row_bytes") or {}).get("ok"),
+             (row_gates.get("arena_mb") or {}).get("ok")]
+    return None if any(part is None for part in parts) else all(parts)
+
+
 def pairless_points(points):
     """Points that cannot print the HIR row as a pair, by label."""
     return [point.get("label", "?") for point in points
@@ -1345,13 +1430,9 @@ def gate_exit(payload, out, args):
         verdict["label"] = "no HIR pair in this run, so the row has no verdict"
         util_write(payload, out, args)
         return 2
-    if args.gate == "real":
-        result = verdict["ok_real"]
-    else:
-        # The tier gate is the budget and the slack ceiling together: a fit that
-        # clears 150 MB by reserving 40% more than it holds is not a shape.
-        parts = [verdict["ok_tier"], verdict["ok_tier_slack"]]
-        result = None if any(part is None for part in parts) else all(parts)
+    # The tier gate is the budget, the slack ceiling and the packed row together:
+    # a fit that clears 150 MB by reserving 40% more than it holds is not a shape.
+    result = verdict["ok_real"] if args.gate == "real" else tier_result(verdict)
     payload["ok"] = bool(result)
     if result is None:
         payload["error"] = (f"the {args.gate} gate has no points in this run, so it has "

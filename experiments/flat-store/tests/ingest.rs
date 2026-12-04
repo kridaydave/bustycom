@@ -108,13 +108,13 @@ fn every_span_points_inside_the_file_it_names() {
     let (store, report) = measure_with_store(&root).expect("ingest");
     let mut checked = 0usize;
     for (_id, hir) in store.hir_nodes() {
-        let len = store.file_len(hir.span.file);
+        let len = store.file_len(hir.span.file_id());
         assert!(
-            hir.span.lo + hir.span.width <= len,
+            hir.span.end() <= len,
             "span {}..{} is outside a {len} byte file ({:?})",
             hir.span.lo,
             hir.span.end(),
-            store.file_path(hir.span.file)
+            store.file_path(hir.span.file_id())
         );
         checked += 1;
     }
