@@ -40,10 +40,14 @@ def pss_unmeasured(row) -> bool:
 
     Only a process that exited 0 with its exact `ru_maxrss` qualifies: polling
     cannot observe a process shorter than its interval, and `ru_maxrss` is the
-    exact peak for it, so null PSS is the honest record. A row with a sample
-    (`pss_samples` > 0), a nonzero exit, or no exact maxrss keeps the old rule.
+    exact peak for it, so null PSS is the honest record. The host must also
+    expose Pss at all (`pss_supported`): when `smaps_rollup` is absent or
+    unreadable every reading is zero, which is a broken measurement and fails.
+    A row with a sample (`pss_samples` > 0), a nonzero exit, or no exact maxrss
+    keeps the old rule and fails too.
     """
     return (row.get("pss_samples") == 0
+            and row.get("pss_supported")
             and row.get("exit") == 0
             and row.get("status") == "ok"
             and bool(row.get("maxrss_kb"))
@@ -111,7 +115,9 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
             cases.append({"case": case, "status": row.get("status"), "rep": row.get("rep"),
                           "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                           "tree_pss_kb": row.get("tree_pss_kb"),
-                          "pss_samples": row.get("pss_samples"), "sizes": {},
+                          "pss_samples": row.get("pss_samples"),
+                          "tree_samples": row.get("tree_samples"),
+                          "pss_supported": row.get("pss_supported"), "sizes": {},
                           "failures": [], "declined": declined_rows[key]})
             continue
         reasons = []
@@ -144,6 +150,8 @@ def check(rows, *, expected=(), declined=None, declinable=True) -> dict:
                  "exit": row.get("exit"), "maxrss_kb": row.get("maxrss_kb"),
                  "tree_pss_kb": row.get("tree_pss_kb"),
                  "pss_samples": row.get("pss_samples"),
+                 "tree_samples": row.get("tree_samples"),
+                 "pss_supported": row.get("pss_supported"),
                  "sizes": {p: (s or {}).get("files") for p, s in (row.get("sizes") or {}).items()},
                  "failures": reasons}
         if unmeasured:
@@ -175,7 +183,9 @@ def slope(points, *, floor_kb=None) -> dict:
 
     def rate(a, b, key):
         delta = b["lines"] - a["lines"]
-        if not delta:
+        # A missing measurement is not a zero: an endpoint the sampler never
+        # priced leaves that rate unavailable, while the others still report.
+        if not delta or a.get(key) is None or b.get(key) is None:
             return None
         return round((b[key] - a[key]) / delta, 6)
 

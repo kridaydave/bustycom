@@ -14,6 +14,9 @@ A process shorter than one poll interval cannot be sampled at all. The sampler
 polls eagerly (1 ms for the first 20 ms, then 20 ms), and when even that misses
 a 6 ms `rustc --version` the row says so: `tree_pss_kb` is null, never a
 fabricated zero, and `pss_samples` counts what the sampler actually read.
+`tree_samples` counts the readings that saw the tree alive at all, and
+`pss_supported` records whether this host exposes `Pss`; both let the gate tell
+a process too short to poll from a kernel that cannot report Pss.
 """
 
 import os
@@ -95,6 +98,10 @@ class _Sampler(threading.Thread):
         # How many readings actually carried a Pss, so a run the poller missed
         # is evidence instead of a zero that impersonates a measurement.
         self.pss_samples = 0
+        # How many readings saw the tree alive at all. A row with zero of these
+        # finished inside one poll interval; a row with samples but no Pss was
+        # seen and the kernel still reported nothing, which is a read failure.
+        self.tree_samples = 0
         self.stop = threading.Event()
 
     def run(self):
@@ -102,6 +109,8 @@ class _Sampler(threading.Thread):
         while not self.stop.is_set():
             rss, pss = _tree_kb(self.pid)
             self.peak = max(self.peak, rss)
+            if rss:
+                self.tree_samples += 1
             if pss:
                 self.pss_seen = True
                 self.pss_samples += 1
@@ -181,6 +190,10 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         return text
 
     pss_samples = sampler.pss_samples if sampler else None
+    # Whether this kernel exposes Pss at all. A host without smaps_rollup makes
+    # every PSS reading zero; that is a broken measurement, not a short process,
+    # so the gate refuses the exemption when this is false.
+    pss_supported = _pss_kb(os.getpid()) > 0 if sampler else None
     rec = {
         "wall_ms": round(wall_ms, 4),
         "user_ms": round(ru.ru_utime * 1000, 4) if ru else None,
@@ -194,6 +207,8 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         # harness did not measure must never look like one it did.
         "tree_pss_kb": sampler.peak_pss if sampler and sampler.pss_seen else None,
         "pss_samples": pss_samples,
+        "tree_samples": sampler.tree_samples if sampler else None,
+        "pss_supported": pss_supported,
         "exit": os.waitstatus_to_exitcode(status) if status is not None else None,
         "timed_out": timed_out,
     }
@@ -201,7 +216,9 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         rec["tree_pss_unmeasured"] = (
             f"the process tree exited inside one poll interval "
             f"({wall_ms:.1f} ms wall), so no Pss sample landed; "
-            f"ru_maxrss is the exact peak")
+            f"ru_maxrss is the exact peak" if pss_supported else
+            "Pss is not readable on this host (/proc/<pid>/smaps_rollup "
+            "reported no Pss), so the tree PSS could not be measured")
     rec["stdout"] = slurp(out_file)
     rec["stderr"] = slurp(err_file)
     return finish(rec, capture_head)

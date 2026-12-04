@@ -122,6 +122,8 @@ class PeaksTest(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         for row in rows:
             self.assertIn("pss_samples", row)
+            self.assertTrue(row["pss_supported"])
+            self.assertIn("tree_samples", row)
             if row["pss_samples"] == 0:
                 self.assertIsNone(row["tree_pss_kb"])
                 self.assertIn("poll interval", row["tree_pss_unmeasured"])
@@ -139,7 +141,30 @@ class PeaksTest(unittest.TestCase):
         for row in rows:
             self.assertGreater(row["pss_samples"], 0)
             self.assertGreater(row["tree_pss_kb"], 0)
+            self.assertTrue(row["pss_supported"])
         self.assertTrue(gate.check(rows, expected=["short/sleep"])["ok"])
+
+    def test_an_unreadable_pss_is_a_failed_measurement_not_a_short_process(self):
+        # A host with no readable smaps_rollup returns zero for every Pss. The
+        # sampler then sees a live tree but records no Pss, and the gate must
+        # fail that row instead of excusing it as a process too short to poll.
+        original = ex._pss_kb
+        ex._pss_kb = lambda pid: 0
+        self.addCleanup(setattr, ex, "_pss_kb", original)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        result, meta, rows = run_plan({"name": "p", "defaults": {"reps": 1}, "cases": [
+            {"group": "short", "variant": "sleep", "run": ["/bin/sh", "-c", "sleep 0.05"]}]}, tmp)
+        row = rows[0]
+        self.assertGreater(row["tree_samples"], 0)
+        self.assertEqual(row["pss_samples"], 0)
+        self.assertFalse(row["pss_supported"])
+        self.assertIsNone(row["tree_pss_kb"])
+        self.assertNotIn("poll interval", row["tree_pss_unmeasured"])
+        self.assertIn("not readable", row["tree_pss_unmeasured"])
+        got = gate.check(rows, expected=["short/sleep"])
+        self.assertFalse(got["ok"])
+        self.assertIn("tree_pss_kb is null", got["failed"][0])
 
     def test_a_killed_process_still_fails_the_gate(self):
         tmp = tempfile.mkdtemp()
@@ -739,6 +764,7 @@ class GateTest(unittest.TestCase):
         row = {"case": "10k/rlib", "group": "10k", "variant": "rlib", "rep": 1,
                "status": "ok", "exit": 0, "timed_out": False, "err_head": "",
                "maxrss_kb": 300_000, "tree_pss_kb": 290_000,
+               "pss_samples": 7, "tree_samples": 7, "pss_supported": True,
                "sizes": {"*.rlib": {"bytes": 4096, "files": 1}}}
         row.update(kw)
         return row
@@ -758,7 +784,7 @@ class GateTest(unittest.TestCase):
     def test_an_unmeasured_pss_after_a_clean_short_exit_passes(self):
         # The process exited 0 with its exact ru_maxrss before a Pss sample
         # landed: null PSS is honest and does not by itself fail the row.
-        row = self.row(tree_pss_kb=None, pss_samples=0,
+        row = self.row(tree_pss_kb=None, pss_samples=0, tree_samples=0,
                        tree_pss_unmeasured="the process tree exited inside one poll interval")
         got = gate.check([row], expected=["10k/rlib"])
         self.assertTrue(got["ok"], got["failed"])
@@ -770,13 +796,23 @@ class GateTest(unittest.TestCase):
         # that is not a memory decline, and its exact maxrss still grounds the
         # floor, so declinable=False does not turn the honest null into a failure.
         row = self.row(case="floor/rustc_version", group="floor", variant="rustc_version",
-                       tree_pss_kb=None, pss_samples=0,
+                       tree_pss_kb=None, pss_samples=0, tree_samples=0,
                        tree_pss_unmeasured="the process tree exited inside one poll interval")
         self.assertTrue(gate.check([row], expected=["floor/rustc_version"],
                                    declinable=False)["ok"])
 
+    def test_an_unreadable_pss_on_a_live_process_still_fails(self):
+        # smaps_rollup was unreadable: the sampler saw the process (tree_samples)
+        # but never read a Pss, so null is a broken measurement, not a short
+        # process, and the host capability flag refuses the exemption.
+        row = self.row(tree_pss_kb=None, pss_samples=0, tree_samples=9,
+                       pss_supported=False)
+        got = gate.check([row], expected=["10k/rlib"])
+        self.assertFalse(got["ok"])
+        self.assertIn("tree_pss_kb is null", got["failed"][0])
+
     def test_an_unmeasured_pss_does_not_excuse_a_missing_maxrss(self):
-        row = self.row(maxrss_kb=None, tree_pss_kb=None, pss_samples=0,
+        row = self.row(maxrss_kb=None, tree_pss_kb=None, pss_samples=0, tree_samples=0,
                        tree_pss_unmeasured="the process tree exited inside one poll interval")
         got = gate.check([row], expected=["10k/rlib"])
         self.assertFalse(got["ok"])
@@ -785,7 +821,7 @@ class GateTest(unittest.TestCase):
     def test_a_sampled_case_with_a_zero_pss_still_fails(self):
         # The sampler saw the process and read no Pss: that is a broken
         # measurement, not a process too short to poll.
-        row = self.row(tree_pss_kb=0, pss_samples=3)
+        row = self.row(tree_pss_kb=0, pss_samples=3, tree_samples=9)
         got = gate.check([row], expected=["10k/rlib"])
         self.assertFalse(got["ok"])
         self.assertIn("tree_pss_kb is null", got["failed"][0])
@@ -912,6 +948,21 @@ class GateTest(unittest.TestCase):
         self.assertEqual(got["overall"]["bytes_per_line"], 10.0)
         # 30_000 kB of floor at 2 kB per line: the floor dominates below 15k lines.
         self.assertEqual(got["floor_cross_lines"], 15_000)
+
+    def test_slope_leaves_pss_unavailable_when_an_endpoint_was_not_measured(self):
+        # The tier driver keeps an unmeasured tree PSS as null; the slope must
+        # report no PSS rate rather than subtract a fabricated zero, while the
+        # RSS and byte rates the rows did measure stay.
+        points = [
+            {"tier": "10k", "lines": 10_000, "bytes": 100_000, "rss_kb": 60_000, "pss_kb": None},
+            {"tier": "100k", "lines": 100_000, "bytes": 1_000_000, "rss_kb": 240_000, "pss_kb": 200_000},
+        ]
+        got = gate.slope(points, floor_kb=30_000)
+        self.assertIsNone(got["pairs"][0]["pss_kb_per_line"])
+        self.assertIsNone(got["overall"]["pss_kb_per_line"])
+        self.assertEqual(got["pairs"][0]["rss_kb_per_line"], 2.0)
+        self.assertEqual(got["pairs"][0]["bytes_per_line"], 10.0)
+        self.assertEqual(got["overall"]["rss_kb_per_line"], 2.0)
 
 
 class MemoryPlanTest(unittest.TestCase):
