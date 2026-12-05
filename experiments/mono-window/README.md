@@ -48,14 +48,14 @@ Each row is a difference between two cells of the construction sweep, and carrie
 | what moves | kB per unit | difference kB | cells' widest spread kB | clears it | basis |
 |---|---:|---:|---:|---|---|
 | an instance, in the window | 1.9627 | 11,776.0 | 136.0 | yes | 6,000 instances against 0, at 12,000 roots |
-| an instance, at 12,000 instances | 1.0044 | 12,052.5 | 32.0 | yes | 12,000 instances against 0, at 12,000 roots |
-| a plain root | 4.5483 | 27,289.6 | 1,124.0 | yes | 12,000 roots against 6,000, at 3,000 instances |
-| a statement of an instance's body | 0.5264 | 75,806.7 | 420.0 | yes | 32 against 8 statements, at 6,000 instances |
-| a distinct type argument, depth 3 held | 0.9346 | 471.0 | 456.0 | yes | 512 against 8 distinct arguments, at 6,000 instances |
-| a distinct type argument, depth 5 held | 6.6855 | 36,689.9 | 2,172.0 | yes | 6,000 against 512 distinct arguments, at 6,000 instances |
+| an instance, at 12,000 instances | 1.0043 | 12,052.0 | 32.0 | yes | 12,000 instances against 0, at 12,000 roots |
+| a plain root | 4.5475 | 27,285.0 | 1,124.0 | yes | 12,000 roots against 6,000, at 3,000 instances |
+| a statement of an instance's body | 0.5264 | 75,798.0 | 420.0 | yes | 32 against 8 statements, at 6,000 instances |
+| a distinct type argument, depth 3 held | 0.9405 | 474.0 | 456.0 | yes | 512 against 8 distinct arguments, at 6,000 instances |
+| a distinct type argument, depth 5 held | 6.6862 | 36,694.0 | 2,172.0 | yes | 6,000 against 512 distinct arguments, at 6,000 instances |
 | a level of type nesting, at 8 distinct types | -208.2133 | -624.6 | 2,480.0 | inside spread | depth 4 against depth 1, at 6,000 instances |
 
-The distinct-type rows are the index's own axis: at a fixed instance count and a fixed type depth, hundreds of distinct type arguments move the window by less than a megabyte, and a level of nesting at eight distinct arguments is inside its cells' spread. What cost the memory is the number of instances and the size of their bodies, which is the two rows at the top of that table.
+The distinct-type rows are the index's own axis, and they price the *type*, not the count of them: at a fixed instance count and a fixed type depth, the whole move from 8 to 512 distinct arguments is 474.0 kB (0.941 kB each, and it clears its cells' spread by a hair), while at depth 5 — where each argument is several interned nodes — the same kind of move costs 6.686 kB per argument, 7.1 times more. What cost the memory in this window is not the number of distinct types either: it is the number of instances and the size of the bodies they clone, the two rows at the top of that table.
 
 ### Where each rung was measured, and what may be claimed from it
 
@@ -65,7 +65,7 @@ The distinct-type rows are the index's own axis: at a fixed instance count and a
 | 500,000 | 085ca4e9b572 | busy | false | 2,100 |
 | 1,000,000 | 085ca4e9b572 | busy | false | 2,540 |
 
-Every tier rung ran on the free Colab CPU runtime (container 085ca4e9b572, 2 cores, 12,976 MB of RAM) — the host shape the front-end map was measured on, so the windows are comparable — and the construction sweeps ran on the device. RSS and bytes only: on a busy host these are claimable and wall time is not, which is why no wall time appears.
+Every tier rung ran on the free Colab CPU runtime (container 085ca4e9b572, 2 cores, 12,975 MB of RAM) — the host shape the front-end map was measured on, so the windows are comparable — and the construction sweeps ran on the device. RSS and bytes only: on a busy host these are claimable and wall time is not, which is why no wall time appears.
 
 ### Artifacts
 

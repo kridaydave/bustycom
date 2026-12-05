@@ -140,23 +140,65 @@ class MonoSplitTest(unittest.TestCase):
                 mod.EXP = tmp
                 mod.build()
 
-    def test_a_fresh_run_that_moved_a_window_fails_the_fresh_check(self):
-        """`reproduce.sh` checks $WORK against the record; a moved cell must fail it."""
+    def _fresh(self, tmp, move_kb=0):
+        for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
+            shutil.copy(os.path.join(EXP, name), tmp)
+        for tier in TIERS:
+            with open(os.path.join(EXP, "cells-tier-%d.json" % tier)) as f:
+                data = json.load(f)
+            if tier == 250000 and move_kb:
+                for rep in data["arms"]["tiny"]["reps"]:
+                    rep["ledger"]["window_kb"] += move_kb
+            with open(os.path.join(tmp, "cells-tier-%d.json" % tier), "w") as f:
+                json.dump(data, f)
+
+    def test_the_fresh_check_passes_a_faithful_run_and_fails_a_moved_window(self):
+        """`reproduce.sh` compares the fresh run at the noise the host can hold.
+
+        A gate that only ever fails is as useless as one that never does: the
+        faithful copy must pass, and a window moved by more than its rep spread
+        must fail.
+        """
+        for move_kb, want in ((0, 0), (40000, 2)):
+            with tempfile.TemporaryDirectory() as cells:
+                self._fresh(cells, move_kb)
+                run = subprocess.run(
+                    [sys.executable, os.path.join(EXP, "scripts", "split.py"),
+                     "--cells", cells, "--agrees",
+                     os.path.join(EXP, "split.json"), "--rungs", "250000,500000"],
+                    capture_output=True, text=True)
+                self.assertEqual(run.returncode, want, run.stdout[-800:] + run.stderr[-800:])
+
+    def test_a_flipped_claimability_changes_the_page(self):
+        """can_claim_differences is a reading: flipping one must move the page."""
+        mod = _module()
         with tempfile.TemporaryDirectory() as cells:
-            for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
-                shutil.copy(os.path.join(EXP, name), cells)
-            for tier in TIERS:
-                with open(os.path.join(EXP, "cells-tier-%d.json" % tier)) as f:
-                    data = json.load(f)
-                if tier == 250000:
-                    for rep in data["arms"]["tiny"]["reps"]:
-                        rep["ledger"]["window_kb"] += 40000
-                with open(os.path.join(cells, "cells-tier-%d.json" % tier), "w") as f:
-                    json.dump(data, f)
-            run = subprocess.run(
-                [sys.executable, os.path.join(EXP, "scripts", "split.py"),
-                 "--cells", cells, "--out", EXP, "--check"], capture_output=True, text=True)
-            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self._fresh(cells)
+            with open(os.path.join(cells, "cells-tier-250000.json")) as f:
+                data = json.load(f)
+            data["arms"]["tiny"]["runtime_noise"]["claimable"] = True
+            with open(os.path.join(cells, "cells-tier-250000.json"), "w") as f:
+                json.dump(data, f)
+            mod.EXP = cells
+            changed = mod.build()
+        self.assertNotEqual(mod.page(changed), mod.page(_committed()))
+
+    def test_the_cell_counts_in_the_page_are_derived(self):
+        """The artifacts table's counts come from the cells, not from a literal."""
+        mod = _module()
+        with tempfile.TemporaryDirectory() as cells:
+            self._fresh(cells)
+            with open(os.path.join(cells, "cells-types.json")) as f:
+                data = json.load(f)
+            data["cells"].append(dict(data["cells"][0], label=data["cells"][0]["label"] + "-copy"))
+            with open(os.path.join(cells, "cells-types.json"), "w") as f:
+                json.dump(data, f)
+            mod.EXP = cells
+            changed = mod.build()
+        index = {e["file"]: e["what"] for e in changed["artifact_index"]}
+        self.assertIn("7 cells", index["cells-types.json"])
+        self.assertIn("6 cells", {e["file"]: e["what"] for e in _committed()["artifact_index"]}
+                      ["cells-types.json"])
 
     def test_the_three_arms_are_the_same_crate(self):
         """Same lines, same leaves, same items — or the subtraction is a category error."""

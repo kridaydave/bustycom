@@ -70,7 +70,7 @@ def load(path):
             return json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
         print(json.dumps({"error": "cannot read %s: %s"
-                          % (os.path.relpath(path, ROOT), exc)}))
+                          % (os.path.relpath(path, ROOT), exc)}), file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -89,6 +89,7 @@ def sweep_rows(paths):
                 "distinct": d.get("distinct"), "depth": d.get("depth"),
                 "stmts": d.get("stmts"),
                 "window_mb": round(kb(avg(cell, "window_kb")), 2),
+                "window_kb": round(avg(cell, "window_kb"), 1),
                 "rep_spread_kb": round(spread_kb(cell, "window_kb"), 1),
                 "instances_counted": (cell.get("count") or {}).get("mono_items_instance"),
                 "noise_level": (cell.get("runtime_noise") or {}).get("level"),
@@ -111,7 +112,7 @@ def tier_row(lines):
     missing = [a for a in ("generic", "tiny", "nongen") if a not in arms]
     out = {"lines": lines, "arms": {}, "instances": {}, "window_mb": {},
            "window_source": {}, "instances_counted": {}, "rep_spread_kb": {},
-           "noise": {}, "host": {}}
+           "noise": {}, "claimable": {}, "host": {}, "host_memtotal_mb": {}}
     for name, arm in arms.items():
         window = avg(arm, "window_kb")
         out["arms"][name] = None if window is None else round(kb(window), 2)
@@ -121,7 +122,9 @@ def tier_row(lines):
         out["rep_spread_kb"][name] = (round(spread_kb(arm, "window_kb"), 1)
                                       if window is not None else None)
         out["noise"][name] = (arm.get("runtime_noise") or {}).get("level")
+        out.setdefault("claimable", {})[name] = (arm.get("runtime_noise") or {}).get("claimable")
         out["host"][name] = (arm.get("runtime") or {}).get("hostname")
+        out.setdefault("host_memtotal_mb", {})[name] = (arm.get("runtime") or {}).get("memtotal_mb")
         out["rustc"] = arm.get("rustc", {}).get("verbose")
     out["missing_arms"] = missing
     return out
@@ -145,7 +148,7 @@ def build():
         """One per-unit row: the delta, the units it is spread over, and the
         widest rep spread of the two cells it came from. A row whose delta does
         not clear its own spread says so instead of being quoted as a cost."""
-        delta_kb = (cell["window_mb"] - base["window_mb"]) * 1024.0
+        delta_kb = cell["window_kb"] - base["window_kb"]
         spread = max(cell["rep_spread_kb"], base["rep_spread_kb"])
         return {"what": what, "basis": basis, "delta_kb": round(delta_kb, 1),
                 "units": n_units, "kb_per_unit": round(delta_kb / n_units, 4),
@@ -238,7 +241,8 @@ def build():
         "generic", "")
     hosts = [h for h in (top.get("host") or {}).values() if h]
     top["host_name"] = hosts[0] if hosts else "--"
-    top["host_mem_mb"] = 13286924 / 1024.0
+    mems = [m for m in (top.get("host_memtotal_mb") or {}).values() if m]
+    top["host_mem_mb"] = mems[0] if mems else None
 
     store = load(STORE)["point"]
     top["store_type_share_pct"] = round(store["type_arena_bytes"] / (1 << 20) / gen * 100.0, 2)
@@ -253,9 +257,12 @@ def build():
                 {"file": "cells-tier-250000.json", "what": "three arms at 250k: window ledger, every rep, the pass table, the mono-item census"},
                 {"file": "cells-tier-500000.json", "what": "the same at 500k"},
                 {"file": "cells-tier-1000000.json", "what": "the same at 1M, plus the generic arm's census at that rung"},
-                {"file": "cells-12k.json", "what": "the construction sweep at 12,000 roots: 12 cells"},
-                {"file": "cells-types.json", "what": "the distinct-type axis at fixed type depth: 6 cells"},
-                {"file": "cells-types5.json", "what": "the distinct-type axis at depth 5: 3 cells"},
+                {"file": "cells-12k.json", "what": "the construction sweep at 12,000 roots: %d cells"
+                 % len([r for r in sweeps if r["rung"] == "12k"])},
+                {"file": "cells-types.json", "what": "the distinct-type axis at fixed type depth: %d cells"
+                 % len([r for r in sweeps if r["rung"] == "types"])},
+                {"file": "cells-types5.json", "what": "the distinct-type axis at depth 5: %d cells"
+                 % len([r for r in sweeps if r["rung"] == "types5"])},
                 {"file": "split.json", "what": "the split, the per-unit rows, the store rows and the noise block — this page is rendered from it"},
                 {"file": "scripts/gen_cell.py", "what": "one sweep cell: instances, distinct type arguments, plain roots, statements"},
                 {"file": "scripts/arms.py", "what": "one cell or arm: the `-Ztime-passes` ledger, `ru_maxrss`, the sampler and the census"},
@@ -423,11 +430,17 @@ def page(split):
             row["what"], n(row["kb_per_unit"], 4), n(row["delta_kb"], 1),
             n(row["spread_kb"], 1), "yes" if row["clears"] else "inside spread", row["basis"]))
     out.append("")
-    out.append("The distinct-type rows are the index's own axis: at a fixed instance count and a "
-               "fixed type depth, hundreds of distinct type arguments move the window by less than a "
-               "megabyte, and a level of nesting at eight distinct arguments is inside its cells' "
-               "spread. What cost the memory is the number of instances and the size of their "
-               "bodies, which is the two rows at the top of that table.")
+    d3 = next(r for r in u if r["what"].endswith("depth 3 held"))
+    d5 = next(r for r in u if r["what"].endswith("depth 5 held"))
+    out.append("The distinct-type rows are the index's own axis, and they price the *type*, not the "
+               "count of them: at a fixed instance count and a fixed type depth, the whole move from "
+               "8 to 512 distinct arguments is %s kB (%s kB each, and it clears its cells' spread by "
+               "a hair), while at depth 5 — where each argument is several interned nodes — the same "
+               "kind of move costs %s kB per argument, %s times more. What cost the memory in this "
+               "window is not the number of distinct types either: it is the number of instances and "
+               "the size of the bodies they clone, the two rows at the top of that table."
+               % (n(d3["delta_kb"], 1), n(d3["kb_per_unit"], 3), n(d5["kb_per_unit"], 3),
+                  n(d5["kb_per_unit"] / d3["kb_per_unit"], 1)))
     out.append("")
     out.append("### Where each rung was measured, and what may be claimed from it")
     out.append("")
@@ -442,7 +455,7 @@ def page(split):
         out.append("| %s | %s | %s | %s | %s |" % (
             format(int(lines), ","), host[0] if host else "--",
             "/".join(noise) if noise else "--",
-            "false" if not any((t.get("claimable") or {}).values()) else "true",
+            "false" if not any(v for v in (t.get("claimable") or {}).values()) else "true",
             n(max(spreads), 0) if spreads else "n/a"))
     out.append("")
     out.append("Every tier rung ran on the free Colab CPU runtime (%s, 2 cores, %s MB of RAM) — the "
@@ -478,6 +491,55 @@ def page(split):
     return "\n".join(out) + "\n"
 
 
+def agree(fresh_dir, record, rungs, rel_tol=0.01):
+    """The fresh run against the record, at the tolerance the host can hold.
+
+    A re-run is not a re-render: two reps of one arm differ by up to their own
+    spread, so an exact comparison would fail every honest reproduction. Each
+    value must instead sit within the larger of (a) the widest rep spread either
+    copy recorded for the arms involved and (b) `rel_tol` of the recorded value.
+    A window that moved by more than its own noise fails, and so does a missing
+    rung.
+    """
+    out = {"checked": [], "failed": []}
+    for lines in rungs:
+        key = str(lines)
+        if key not in record.get("tiers", {}):
+            out["failed"].append({"tier": key, "error": "not in the record"})
+            continue
+        globals()["EXP"] = fresh_dir
+        try:
+            fresh = tier_row(lines)
+        except SystemExit:
+            out["failed"].append({"tier": key, "error": "no fresh artifact"})
+            continue
+        rec = record["tiers"][key]
+        for name in ("generic", "tiny", "nongen"):
+            f, r = fresh["arms"].get(name), rec["arms"].get(name)
+            if f is None or r is None:
+                continue  # a carried window has no fresh measurement to compare
+            spread = max(fresh["rep_spread_kb"].get(name) or 0,
+                         rec["rep_spread_kb"].get(name) or 0) / 1024.0
+            tol = max(spread, abs(r) * rel_tol)
+            row = {"tier": key, "field": "window %s" % name, "fresh": f, "record": r,
+                   "delta_mb": round(f - r, 3), "tolerance_mb": round(tol, 3),
+                   "agrees": abs(f - r) <= tol}
+            out["checked"].append(row)
+            if not row["agrees"]:
+                out["failed"].append(row)
+        for name in ("generic", "tiny"):
+            f, r = fresh["instances"].get(name), rec["instances"].get(name)
+            if f is None or r is None:
+                continue
+            tol = max(1, int(abs(r) * 0.005))
+            row = {"tier": key, "field": "instances %s" % name, "fresh": f, "record": r,
+                   "delta": f - r, "tolerance": tol, "agrees": abs(f - r) <= tol}
+            out["checked"].append(row)
+            if not row["agrees"]:
+                out["failed"].append(row)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="split", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -485,8 +547,27 @@ def main(argv=None):
                     help="where split.json and README.md are read from and written to")
     ap.add_argument("--cells", help="where the cell artifacts are read from (default: --out)")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--agrees", metavar="RECORD",
+                    help="compare the cells in --cells with a recorded split.json, within "
+                         "each value's own noise; needs --rungs")
+    ap.add_argument("--rungs", help="comma separated tiers for --agrees")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
+    if args.agrees:
+        if not args.rungs:
+            print(json.dumps({"error": "--agrees needs --rungs"}))
+            return 2
+        rungs = [int(r) for r in args.rungs.split(",") if r.strip()]
+        with open(args.agrees) as f:
+            record = json.load(f)
+        result = agree(args.cells or EXP, record, rungs)
+        print(json.dumps(result))
+        if result["failed"]:
+            print(json.dumps({"error": "the fresh run does not agree with the record",
+                              "failed": result["failed"]}), file=sys.stderr)
+            return 2
+        return 0
+
     if args.cells:
         globals()["EXP"] = args.cells
 

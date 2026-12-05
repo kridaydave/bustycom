@@ -10,6 +10,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 61.13,
+   "window_kb": 62600.0,
    "rep_spread_kb": 16,
    "instances_counted": 0,
    "noise_level": "busy",
@@ -26,6 +27,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 64.3,
+   "window_kb": 65841.0,
    "rep_spread_kb": 1124,
    "instances_counted": 3000,
    "noise_level": "busy",
@@ -42,6 +44,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 72.63,
+   "window_kb": 74376.0,
    "rep_spread_kb": 136,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -58,6 +61,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 72.9,
+   "window_kb": 74652.0,
    "rep_spread_kb": 32,
    "instances_counted": 12000,
    "noise_level": "busy",
@@ -74,6 +78,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 71.68,
+   "window_kb": 73396.0,
    "rep_spread_kb": 800,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -90,6 +95,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 70.88,
+   "window_kb": 72582.0,
    "rep_spread_kb": 28,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -106,6 +112,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 71.4,
+   "window_kb": 73116.0,
    "rep_spread_kb": 40,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -122,6 +129,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 110.18,
+   "window_kb": 112828.0,
    "rep_spread_kb": 8,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -138,6 +146,7 @@
    "depth": null,
    "stmts": 8,
    "window_mb": 75.84,
+   "window_kb": 77664.0,
    "rep_spread_kb": 368,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -154,6 +163,7 @@
    "depth": null,
    "stmts": 32,
    "window_mb": 149.87,
+   "window_kb": 153462.0,
    "rep_spread_kb": 420,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -170,6 +180,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 37.65,
+   "window_kb": 38556.0,
    "rep_spread_kb": 24,
    "instances_counted": 3000,
    "noise_level": "busy",
@@ -186,6 +197,7 @@
    "depth": null,
    "stmts": 2,
    "window_mb": 64.3,
+   "window_kb": 65841.0,
    "rep_spread_kb": 1124,
    "instances_counted": 3000,
    "noise_level": "busy",
@@ -202,6 +214,7 @@
    "depth": 3,
    "stmts": 2,
    "window_mb": 70.59,
+   "window_kb": 72286.0,
    "rep_spread_kb": 20,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -218,6 +231,7 @@
    "depth": 3,
    "stmts": 2,
    "window_mb": 71.62,
+   "window_kb": 73340.0,
    "rep_spread_kb": 1608,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -234,6 +248,7 @@
    "depth": 3,
    "stmts": 2,
    "window_mb": 71.05,
+   "window_kb": 72760.0,
    "rep_spread_kb": 456,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -250,6 +265,7 @@
    "depth": 1,
    "stmts": 2,
    "window_mb": 71.89,
+   "window_kb": 73612.0,
    "rep_spread_kb": 376,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -266,6 +282,7 @@
    "depth": 2,
    "stmts": 2,
    "window_mb": 70.46,
+   "window_kb": 72156.0,
    "rep_spread_kb": 744,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -282,6 +299,7 @@
    "depth": 4,
    "stmts": 2,
    "window_mb": 71.28,
+   "window_kb": 72988.0,
    "rep_spread_kb": 2480,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -298,6 +316,7 @@
    "depth": 5,
    "stmts": 2,
    "window_mb": 73.32,
+   "window_kb": 75076.0,
    "rep_spread_kb": 312,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -314,6 +333,7 @@
    "depth": 5,
    "stmts": 2,
    "window_mb": 92.53,
+   "window_kb": 94748.0,
    "rep_spread_kb": 744,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -330,6 +350,7 @@
    "depth": 5,
    "stmts": 2,
    "window_mb": 109.15,
+   "window_kb": 111770.0,
    "rep_spread_kb": 2172,
    "instances_counted": 6000,
    "noise_level": "busy",
@@ -354,9 +375,9 @@
   {
    "what": "an instance, at 12,000 instances",
    "basis": "12,000 instances against 0, at 12,000 roots",
-   "delta_kb": 12052.5,
+   "delta_kb": 12052.0,
    "units": 12000,
-   "kb_per_unit": 1.0044,
+   "kb_per_unit": 1.0043,
    "spread_kb": 32,
    "clears": true,
    "cells": [
@@ -367,9 +388,9 @@
   {
    "what": "a plain root",
    "basis": "12,000 roots against 6,000, at 3,000 instances",
-   "delta_kb": 27289.6,
+   "delta_kb": 27285.0,
    "units": 6000,
-   "kb_per_unit": 4.5483,
+   "kb_per_unit": 4.5475,
    "spread_kb": 1124,
    "clears": true,
    "cells": [
@@ -380,7 +401,7 @@
   {
    "what": "a statement of an instance's body",
    "basis": "32 against 8 statements, at 6,000 instances",
-   "delta_kb": 75806.7,
+   "delta_kb": 75798.0,
    "units": 144000,
    "kb_per_unit": 0.5264,
    "spread_kb": 420,
@@ -393,9 +414,9 @@
   {
    "what": "a distinct type argument, depth 3 held",
    "basis": "512 against 8 distinct arguments, at 6,000 instances",
-   "delta_kb": 471.0,
+   "delta_kb": 474.0,
    "units": 504,
-   "kb_per_unit": 0.9346,
+   "kb_per_unit": 0.9405,
    "spread_kb": 456,
    "clears": true,
    "cells": [
@@ -406,9 +427,9 @@
   {
    "what": "a distinct type argument, depth 5 held",
    "basis": "6,000 against 512 distinct arguments, at 6,000 instances",
-   "delta_kb": 36689.9,
+   "delta_kb": 36694.0,
    "units": 5488,
-   "kb_per_unit": 6.6855,
+   "kb_per_unit": 6.6862,
    "spread_kb": 2172,
    "clears": true,
    "cells": [
@@ -522,10 +543,20 @@
     "nongen": "busy",
     "tiny": "busy"
    },
+   "claimable": {
+    "generic": false,
+    "nongen": false,
+    "tiny": false
+   },
    "host": {
     "generic": "085ca4e9b572",
     "nongen": "085ca4e9b572",
     "tiny": "085ca4e9b572"
+   },
+   "host_memtotal_mb": {
+    "generic": 12975,
+    "nongen": 12975,
+    "tiny": 12975
    },
    "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
    "missing_arms": [],
@@ -578,10 +609,20 @@
     "nongen": "busy",
     "tiny": "busy"
    },
+   "claimable": {
+    "generic": false,
+    "nongen": false,
+    "tiny": false
+   },
    "host": {
     "generic": "085ca4e9b572",
     "nongen": "085ca4e9b572",
     "tiny": "085ca4e9b572"
+   },
+   "host_memtotal_mb": {
+    "generic": 12975,
+    "nongen": 12975,
+    "tiny": 12975
    },
    "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
    "missing_arms": [],
@@ -634,9 +675,19 @@
     "tiny": "busy",
     "generic": null
    },
+   "claimable": {
+    "nongen": false,
+    "tiny": false,
+    "generic": null
+   },
    "host": {
     "nongen": "085ca4e9b572",
     "tiny": "085ca4e9b572",
+    "generic": null
+   },
+   "host_memtotal_mb": {
+    "nongen": 12975,
+    "tiny": 12975,
     "generic": null
    },
    "rustc": null,
@@ -660,7 +711,7 @@
    "map_share_of_resident_pct": 17.2,
    "clones_carried": true,
    "host_name": "085ca4e9b572",
-   "host_mem_mb": 12975.51171875,
+   "host_mem_mb": 12975,
    "store_type_share_pct": 0.33,
    "set_bytes_per_instance": 1249.0,
    "clones_bytes_per_instance": 711.0
