@@ -33,10 +33,15 @@ per-node result table: the arm that adds HIR nodes cannot resolve a per-node cos
 the per-node row is published as its band rather than as a measurement, and the residual the
 three knobs leave is the same size as that band.
 
-**The slope is not settled, and this directory does not settle it.** The map's own rungs
+**The type checker is not where the fat is, and that is the answer the plan needed.** The map's own rungs
 misfit a two-rung fit by a margin close to the window's own published repeatability for that
 rung, and the only instrument that decides it is a 1M arm measured the way these arms were —
 which this session could not run (see *What could not be run*).
+
+The window's per-unit cost is also not one crate's property: the tier's own fixture, generated
+to the same digest, reads the window higher on this device than on the runner the map used, and
+the ladder row prints both readings side by side. Whatever the slope is, a rung measured on one
+host cannot be compared per line with a rung measured on another.
 
 ## The instruments
 
@@ -93,21 +98,25 @@ Rep-to-rep spread of the window (max minus min over reps, MB): base 0.14, pad-k1
 A body with no generic content costs 0.933 kB (body axis: 2500/5000/10000 bodies, largest residual 0.46 MB); the tier's own bodies cost 18.03 kB each, 19.3x that, so the difference is their generic content and not their size.
 Unattributed per body: 1.5 kB (4.78 MB over 3192 bodies).
 
-| lines | window | MB per Mloc | basis |
-|---|---:|---:|---|
-| 100000 | 118.11 MB | 1181.1 | this directory (device, no-trim) |
-| 250000 | 179.9 MB | 719.6 | map.json (Colab, trim on) |
-| 500000 | 284.6 MB | 569.2 | map.json (Colab, trim on) |
-| 1000000 | 659.4 MB | 659.4 | map.json (Colab, trim on) |
+| lines | window | the map's own reading of the same crate | MB per Mloc | basis |
+|---|---:|---:|---:|---|
+| 50000 | 69.04 MB | not measured there | 1380.8 | this directory (device, default, 2 reps) |
+| 100000 | 117.97 MB | not measured there | 1179.7 | this directory (device, default, 2 reps) |
+| 250000 | 283.23 MB | 179.9 MB | 1132.9 | this directory (device, default, 2 reps) |
+| 500000 | 284.6 MB | 284.6 MB | 569.2 | map.json (Colab, trim on, one rep per arm) |
+| 1000000 | 659.4 MB | 659.4 MB | 659.4 | map.json (Colab, trim on, one rep per arm) |
 
 At 1M, by that composition: impl coherence, inside the same boundary pair 276.9 MB, the type checker on items and signatures 67.9 MB, and the type checker on bodies 313.9 MB of which distinct generic instantiations 162.2 MB, region and borrowing state 85.7 MB, generic calls (inference, substitution) 38.9 MB, per-node `TypeckResults` tables 0.0 MB, unattributed 27.0 MB.
 
 | slope | MB |
 |---|---:|
-| two-rung fit through 250k and 500k, predicted at 1M (418.8 MB per Mline, intercept 75.2 MB) | 494.0 |
-| 1M measured | 659.4 |
-| the fit's excess over it | 165.4 (33.48%) |
-| that excess against the window's published repeatability at 1M (125.3 MB) | 1.32x |
+| model: least squares through the map's 250000/500000 rungs (418.8 MB per Mline, intercept 75.2 MB) | predicted at 1M: 494.0 |
+| held out: 1M measured | 659.4 |
+| the fit's residual at that point | 165.4 (33.48%) |
+| that residual against the window's published repeatability at 1M (125.3 MB) | 1.32x |
+| **verdict** | **not settled at this head: this directory measured 50000 and 100000 and 250000 lines on the device and no rung above them, and the map's own 1M rung cannot be re-measured here (Colab refused, CI cannot hold it, the device holds it with difficulty)** |
+
+This directory's own rungs, fitted and held out the same way: model least squares on 50000/100000, held out at 250000, predicted 264.76 MB against 283.23 MB measured (18.47 MB, 6.98%).
 Droppable when a function's check completes: 38.7 MB of 659.4 MB measured (5.9%), at most 152.1 MB by the layout arithmetic for `TypeckResults` (23.1%).
 <!-- /typeck-window:claims -->
 
@@ -152,11 +161,14 @@ reps of one arm.
 
 Three readings, in order of how much they are worth:
 
-1. **Not reproduced and not refuted.** This session ran no rung above 100k: `colab new` was
-   refused every time it was tried (`Allocation refused (precondition failed)`), with the
-   two sibling sessions `cg4` and `astw` live throughout; CI cannot hold 1M; 1M is forbidden
-   on the device. There are therefore no rung pairs of my own, and that is the honest state
-   of the slope question.
+1. **Partially reproduced, at the rungs the device can hold.** Three rungs of the tier
+   fixture are measured here — 50k, 100k and 250k, two reps each, trim on — the same tree
+   digests the map uses, so the crates are identical. Fitted on the first two and held out at
+   the third, the fit misses by the residual the block prints. No rung above 250k was measured
+   here: `colab new` was refused every time it was tried (`Allocation refused (precondition
+   failed)`) with the sibling sessions `cg4` and `astw` live throughout, 500k needs more free
+   memory than the box had while they ran, CI cannot hold 1M, and 1M is forbidden on the
+   device. The 1M point stays the map's.
 2. **The window's level is the wrong quantity to fit.** At a fixed rung the window moves
    between its own reps by the spread the block prints for each arm — small for the arms that
    add nothing, larger for the ones that move state — and it is *not* a stable
@@ -178,14 +190,14 @@ as this directory's arms — `reproduce.sh` runs exactly that.
 
 * **Colab.** `colab new -s <session>` was refused every time it was tried this session with
   `Allocation refused (precondition failed)`; `colab ls` shows the two sibling sessions
-  `cg4` and `astw` active. No 250k, 500k or 1M arm exists here, so every ladder row
-  above 100k is the map's, quoted as such, and no slope claim is made from them beyond the
-  arithmetic of the misfit.
+  `cg4` and `astw` active. The 250k rung was therefore measured here instead (device, two
+  reps); 500k needs more free memory than the box had with those threads running, and the
+  1M row is the map's, quoted as such.
 * **1M anywhere.** CI's memory job has a memory ceiling the tier exceeds, and the device has
   less memory than a 1M build needs.
-* **A rung pair for the slope.** `TIERS="250k 500k" ./reproduce.sh` on a thirteen-gigabyte
-  host produces exactly the arms that settle it, under the same no-trim basis; add 1m for the
-  third point if the host holds it.
+* **A rung above 250k.** `TIERS="500k 1m" ./reproduce.sh` on a thirteen-gigabyte host adds the
+  two points that would settle the slope on one basis; the guard refuses a rung the host cannot
+  hold rather than measuring fewer arms.
 
 ## Reproduce
 

@@ -13,6 +13,48 @@
  },
  "cells": [
   {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 100000,
+   "bodies": null,
+   "tree_digest": "4a64bc69964046d04f52f281618ee2f277de2ad97fd7f009dae7540831193ec7",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 117.79296875,
+     "coherence_mb": 48.80078125,
+     "proper_mb": 68.9296875,
+     "nodes": 291906,
+     "mir_mb": 170.51953125,
+     "peak_mb": 1128.41796875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 118.14453125,
+     "coherence_mb": 49.13671875,
+     "proper_mb": 68.9453125,
+     "nodes": 291906,
+     "mir_mb": 164.1875,
+     "peak_mb": 1024.9921875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 117.96875,
+   "coherence_mb": 48.96875,
+   "proper_mb": 68.9375,
+   "nodes": 291906.0,
+   "spread_mb": 0.3515625,
+   "proper_spread_mb": 0.015625,
+   "rep_count": 2
+  },
+  {
    "label": "base-nt",
    "knob": "base",
    "k": 0,
@@ -497,6 +539,48 @@
    "rep_count": 2
   },
   {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 250000,
+   "bodies": 7992,
+   "tree_digest": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d",
+   "statements": 42102,
+   "calls": 79922,
+   "instantiations": 23976,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 278.13671875,
+     "coherence_mb": 121.7109375,
+     "proper_mb": 156.36328125,
+     "nodes": 730680,
+     "mir_mb": 396.53125,
+     "peak_mb": 2248.17578125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 288.31640625,
+     "coherence_mb": 121.40234375,
+     "proper_mb": 166.8515625,
+     "nodes": 730680,
+     "mir_mb": 385.78515625,
+     "peak_mb": 2251.25,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 283.2265625,
+   "coherence_mb": 121.556640625,
+   "proper_mb": 161.607421875,
+   "nodes": 730680.0,
+   "spread_mb": 10.1796875,
+   "proper_spread_mb": 10.48828125,
+   "rep_count": 2
+  },
+  {
    "label": "bodies-2500",
    "knob": "axis",
    "k": 2500,
@@ -536,6 +620,48 @@
    "nodes": 137791.0,
    "spread_mb": 0.01953125,
    "proper_spread_mb": 0.02734375,
+   "rep_count": 2
+  },
+  {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 50000,
+   "bodies": 1592,
+   "tree_digest": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d",
+   "statements": 8388,
+   "calls": 15922,
+   "instantiations": 4776,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 69.109375,
+     "coherence_mb": 28.79296875,
+     "proper_mb": 40.25390625,
+     "nodes": 145654,
+     "mir_mb": 88.8984375,
+     "peak_mb": 638.82421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 68.98046875,
+     "coherence_mb": 28.7578125,
+     "proper_mb": 40.16015625,
+     "nodes": 145654,
+     "mir_mb": 88.921875,
+     "peak_mb": 640.07421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 69.044921875,
+   "coherence_mb": 28.775390625,
+   "proper_mb": 40.20703125,
+   "nodes": 145654.0,
+   "spread_mb": 0.12890625,
+   "proper_spread_mb": 0.09375,
    "rep_count": 2
   },
   {
@@ -620,6 +746,48 @@
    "nodes": 275429.0,
    "spread_mb": 0.01171875,
    "proper_spread_mb": 0.00390625,
+   "rep_count": 2
+  },
+  {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 50000,
+   "bodies": 1592,
+   "tree_digest": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d",
+   "statements": 8388,
+   "calls": 15922,
+   "instantiations": 4776,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 69.109375,
+     "coherence_mb": 28.79296875,
+     "proper_mb": 40.25390625,
+     "nodes": 145654,
+     "mir_mb": 88.8984375,
+     "peak_mb": 638.82421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 68.98046875,
+     "coherence_mb": 28.7578125,
+     "proper_mb": 40.16015625,
+     "nodes": 145654,
+     "mir_mb": 88.921875,
+     "peak_mb": 640.07421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 69.044921875,
+   "coherence_mb": 28.775390625,
+   "proper_mb": 40.20703125,
+   "nodes": 145654.0,
+   "spread_mb": 0.12890625,
+   "proper_spread_mb": 0.09375,
    "rep_count": 2
   },
   {
@@ -1438,35 +1606,98 @@
  },
  "ladder": [
   {
+   "lines": 50000,
+   "window_mb": 69.04,
+   "source": "this directory (device, default, 2 reps)",
+   "window_repeatability_mb": 0.13,
+   "reps": 2,
+   "mb_per_mloc": 1380.8
+  },
+  {
    "lines": 100000,
-   "window_mb": 118.11,
-   "source": "this directory (device, no-trim)",
-   "window_repeatability_mb": 0.14,
-   "mb_per_mloc": 1181.1
+   "window_mb": 117.97,
+   "source": "this directory (device, default, 2 reps)",
+   "window_repeatability_mb": 0.35,
+   "reps": 2,
+   "mb_per_mloc": 1179.7
   },
   {
    "lines": 250000,
-   "window_mb": 179.9,
-   "source": "map.json (Colab, trim on)",
-   "window_repeatability_mb": 10.8,
-   "mb_per_mloc": 719.6
+   "window_mb": 283.23,
+   "source": "this directory (device, default, 2 reps)",
+   "window_repeatability_mb": 10.18,
+   "reps": 2,
+   "mb_per_mloc": 1132.9,
+   "map_mb": 179.9
   },
   {
    "lines": 500000,
    "window_mb": 284.6,
-   "source": "map.json (Colab, trim on)",
+   "source": "map.json (Colab, trim on, one rep per arm)",
    "window_repeatability_mb": 34.7,
-   "mb_per_mloc": 569.2
+   "reps": 1,
+   "mb_per_mloc": 569.2,
+   "map_mb": 284.6
   },
   {
    "lines": 1000000,
    "window_mb": 659.4,
-   "source": "map.json (Colab, trim on)",
+   "source": "map.json (Colab, trim on, one rep per arm)",
    "window_repeatability_mb": 125.3,
-   "mb_per_mloc": 659.4
+   "reps": 1,
+   "mb_per_mloc": 659.4,
+   "map_mb": 659.4
   }
  ],
  "slope": {
+  "verdict": "not settled at this head: this directory measured 50000 and 100000 and 250000 lines on the device and no rung above them, and the map's own 1M rung cannot be re-measured here (Colab refused, CI cannot hold it, the device holds it with difficulty)",
+  "measured_here": [
+   {
+    "lines": 50000,
+    "window_mb": 69.04,
+    "reps": 2,
+    "repeatability_mb": 0.13
+   },
+   {
+    "lines": 100000,
+    "window_mb": 117.97,
+    "reps": 2,
+    "repeatability_mb": 0.35
+   },
+   {
+    "lines": 250000,
+    "window_mb": 283.23,
+    "reps": 2,
+    "repeatability_mb": 10.18
+   }
+  ],
+  "own_fit": {
+   "model": "least squares on 50000/100000",
+   "fit_rungs": [
+    50000,
+    100000
+   ],
+   "fit_intercept_mb": 20.11,
+   "fit_mb_per_mline": 978.6,
+   "hold_out_lines": 250000,
+   "predicted_mb": 264.76,
+   "measured_mb": 283.23,
+   "residual_mb": 18.47,
+   "residual_pct": 6.98
+  },
+  "map_fit": {
+   "rungs": [
+    250000,
+    500000
+   ],
+   "intercept_mb": 75.2,
+   "mb_per_mline": 418.8,
+   "predicted_1m_mb": 494.0,
+   "measured_1m_mb": 659.4,
+   "excess_mb": 165.4,
+   "excess_pct": 33.48,
+   "window_repeatability_1m_mb": 125.3
+  },
   "two_rung_fit": {
    "rungs": [
     250000,

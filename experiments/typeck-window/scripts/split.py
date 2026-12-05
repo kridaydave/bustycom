@@ -343,26 +343,93 @@ def build(args):
     }
 
 
-    # ---- the ladder: the map's rungs, and what they are per unit ----------
+    # ---- the ladder: what this directory measured, and the map's rungs -----
+    # A rung this directory measured is quoted from its own cells, with the
+    # allocator basis and the host on the row; a rung it did not measure is quoted
+    # from the map and labelled as the map's. Per-Mloc is a density, never a slope.
+    measured = {}
+    for key, c in sorted(summary.items()):
+        if c["knob"] == "base" and c["rep_count"] >= 1:
+            # one row per rung: the trim-on arm where both exist, so a rung is quoted
+            # on one basis and the row says which
+            if c["lines"] not in measured or c["allocator"] == "default":
+                measured[c["lines"]] = c
     ladder = []
-    for line in sorted(int(k) for k in fmap["rungs"]):
-        mb = fmap["slopes"]["type checking: `Ty` interner, inference tables, "
-                             "`TypeckResults`"]["mb_by_lines"][str(line)]
-        row = fmap["rungs"][str(line)]
-        hir = row["rows"]
-        ladder.append({"lines": line, "window_mb": mb, "source": "map.json (Colab, trim on)",
-                       "window_repeatability_mb": abs(row["repeatability"]["window_diffs_mb"]["typeck"])})
-    ladder.insert(0, {"lines": base_nt["lines"], "window_mb": round(base_nt["window_mb"], 2),
-                      "source": "this directory (device, no-trim)", "window_repeatability_mb":
-                      round(base_nt["spread_mb"], 2)})
+    for line in sorted(set(list(measured) + [int(k) for k in fmap["rungs"]])):
+        if line in measured:
+            c = measured[line]
+            ladder.append({"lines": line, "window_mb": round(c["window_mb"], 2),
+                           "source": "this directory (device, %s, %d rep%s)"
+                                     % (c["allocator"], c["rep_count"],
+                                        "" if c["rep_count"] == 1 else "s"),
+                           "window_repeatability_mb": round(c["spread_mb"], 2),
+                           "reps": c["rep_count"]})
+        else:
+            mb = fmap["slopes"]["type checking: `Ty` interner, inference tables, "
+                                 "`TypeckResults`"]["mb_by_lines"][str(line)]
+            row = fmap["rungs"][str(line)]
+            ladder.append({"lines": line, "window_mb": mb,
+                           "source": "map.json (Colab, trim on, one rep per arm)",
+                           "window_repeatability_mb":
+                           abs(row["repeatability"]["window_diffs_mb"]["typeck"]),
+                           "reps": 1})
+    map_key = ("type checking: `Ty` interner, inference tables, `TypeckResults`")
     for row in ladder:
         row["mb_per_mloc"] = round(row["window_mb"] / (row["lines"] / 1e6), 1)
+        if str(row["lines"]) in fmap["slopes"][map_key]["mb_by_lines"]:
+            row["map_mb"] = fmap["slopes"][map_key]["mb_by_lines"][str(row["lines"])]
 
-    fit2 = fit_ols([250000, 500000],
-                   [r["window_mb"] for r in ladder if r["lines"] in (250000, 500000)])
+    # ---- the slope: the fit, its model, and the residual beside it ---------
+    # A fit never carries a gate here. The row is the model, the held-out point,
+    # the residual, and the rungs this directory actually measured.
+    def fit_holdout(rows):
+        if len(rows) < 3:
+            return None
+        train, hold = rows[:-1], rows[-1]
+        fit = fit_ols([r["lines"] for r in train], [r["window_mb"] for r in train])
+        if not fit:
+            return None
+        pred = fit["intercept_mb"] + fit["slope_mb_per_unit"] * hold["lines"]
+        return {"model": "least squares on %s" % "/".join(str(r["lines"]) for r in train),
+                "fit_rungs": [r["lines"] for r in train],
+                "fit_intercept_mb": round(fit["intercept_mb"], 2),
+                "fit_mb_per_mline": round(fit["slope_mb_per_unit"] * 1e6, 2),
+                "hold_out_lines": hold["lines"],
+                "predicted_mb": round(pred, 2),
+                "measured_mb": hold["window_mb"],
+                "residual_mb": round(hold["window_mb"] - pred, 2),
+                "residual_pct": round(100.0 * (hold["window_mb"] - pred) / pred, 2)}
+
+    here = [r for r in ladder if r["source"].startswith("this directory")]
+    own_fit = fit_holdout(here) if len(here) >= 3 else None
+    # the map's own series, read from the map: a fit that mixed this host's rung into
+    # the map's would be a fit of two hosts
+    mrows = [{"lines": int(k), "window_mb": v,
+              "window_repeatability_mb": abs(
+                  fmap["rungs"][k]["repeatability"]["window_diffs_mb"]["typeck"])}
+             for k, v in sorted(fmap["slopes"][map_key]["mb_by_lines"].items(),
+                                key=lambda kv: int(kv[0]))]
+    fit2 = fit_ols([r["lines"] for r in mrows[:2]], [r["window_mb"] for r in mrows[:2]])
     pred_1m = fit2["intercept_mb"] + fit2["slope_mb_per_unit"] * 1000000
-    measured_1m = window_1m
+    measured_1m = [r for r in mrows if r["lines"] == 1000000][0]["window_mb"]
     slope = {
+        "verdict": ("not settled at this head: this directory measured %s lines on the device "
+                    "and no rung above them, and the map's own 1M rung cannot be re-measured "
+                    "here (Colab refused, CI cannot hold it, the device holds it with difficulty)"
+                    % (" and ".join("%s" % r["lines"] for r in here) if here else "no rung")),
+        "measured_here": [{"lines": r["lines"], "window_mb": r["window_mb"], "reps": r["reps"],
+                           "repeatability_mb": r["window_repeatability_mb"]} for r in here],
+        "own_fit": own_fit,
+        "map_fit": {"rungs": [250000, 500000],
+                    "intercept_mb": round(fit2["intercept_mb"], 2),
+                    "mb_per_mline": round(fit2["slope_mb_per_unit"] * 1e6, 2),
+                    "predicted_1m_mb": round(pred_1m, 2),
+                    "measured_1m_mb": measured_1m,
+                    "excess_mb": round(measured_1m - pred_1m, 2),
+                    "excess_pct": round(100.0 * (measured_1m - pred_1m) / pred_1m, 2),
+                    "window_repeatability_1m_mb": [r for r in mrows
+                                                   if r["lines"] == 1000000][0]
+                    ["window_repeatability_mb"]},
         "two_rung_fit": {"rungs": [250000, 500000],
                          "intercept_mb": round(fit2["intercept_mb"], 2),
                          "mb_per_mline": round(fit2["slope_mb_per_unit"] * 1e6, 2)},
@@ -370,9 +437,11 @@ def build(args):
         "measured_1m_mb": measured_1m,
         "excess_mb": round(measured_1m - pred_1m, 2),
         "excess_pct": round(100.0 * (measured_1m - pred_1m) / pred_1m, 2),
-        "window_repeatability_1m_mb": ladder[-1]["window_repeatability_mb"],
-        "excess_over_repeatability": round((measured_1m - pred_1m)
-                                          / ladder[-1]["window_repeatability_mb"], 2),
+        "window_repeatability_1m_mb": [r for r in mrows
+                                       if r["lines"] == 1000000][0]["window_repeatability_mb"],
+        "excess_over_repeatability": round(
+            (measured_1m - pred_1m)
+            / [r for r in mrows if r["lines"] == 1000000][0]["window_repeatability_mb"], 2),
     }
 
     live = []
@@ -493,11 +562,13 @@ def render(split):
     out.append("Unattributed per body: %s kB (%s MB over %d bodies)."
                % (round(1000.0 * un["mb"] / base["bodies"], 2), un["mb"], base["bodies"]))
     out.append("")
-    out.append("| lines | window | MB per Mloc | basis |")
-    out.append("|---|---:|---:|---|")
+    out.append("| lines | window | the map's own reading of the same crate | MB per Mloc | basis |")
+    out.append("|---|---:|---:|---:|---|")
     for row in split["ladder"]:
-        out.append("| %d | %s MB | %s | %s |" % (row["lines"], row["window_mb"],
-                                                 row["mb_per_mloc"], row["source"]))
+        out.append("| %d | %s MB | %s | %s | %s |"
+                   % (row["lines"], row["window_mb"],
+                      ("%s MB" % row["map_mb"]) if row.get("map_mb") else "not measured there",
+                      row["mb_per_mloc"], row["source"]))
     out.append("")
     a = split["attribution_1m"]
     top = [p for p in a["parts"] if not p["component"].startswith("of which")]
@@ -513,14 +584,26 @@ def render(split):
     out.append("")
     out.append("| slope | MB |")
     out.append("|---|---:|")
-    out.append("| two-rung fit through 250k and 500k, predicted at 1M (%s MB per Mline, intercept %s MB) | %s |"
-               % (sl["two_rung_fit"]["mb_per_mline"], sl["two_rung_fit"]["intercept_mb"],
-                  sl["predicted_1m_mb"]))
-    out.append("| 1M measured | %s |" % sl["measured_1m_mb"])
-    out.append("| the fit's excess over it | %s (%s%%) |" % (sl["excess_mb"], sl["excess_pct"]))
-    out.append("| that excess against the window's published repeatability at 1M (%s MB) | %sx |"
-               % (sl["window_repeatability_1m_mb"], sl["excess_over_repeatability"]))
-
+    mf = sl["map_fit"]
+    out.append("| model: least squares through the map's %s rungs (%s MB per Mline, intercept "
+               "%s MB) | predicted at 1M: %s |"
+               % ("/".join(str(r) for r in mf["rungs"]), mf["mb_per_mline"],
+                  mf["intercept_mb"], mf["predicted_1m_mb"]))
+    out.append("| held out: 1M measured | %s |" % mf["measured_1m_mb"])
+    out.append("| the fit's residual at that point | %s (%s%%) |"
+               % (mf["excess_mb"], mf["excess_pct"]))
+    out.append("| that residual against the window's published repeatability at 1M (%s MB) | %sx |"
+               % (mf["window_repeatability_1m_mb"], sl["excess_over_repeatability"]))
+    out.append("| **verdict** | **%s** |" % sl["verdict"])
+    if sl["own_fit"]:
+        of = sl["own_fit"]
+        out.append("")
+        out.append("This directory's own rungs, fitted and held out the same way: model "
+                   "least squares on %s, held out at %d, predicted %s MB against %s MB measured "
+                   "(%s MB, %s%%)."
+                   % ("/".join(str(r) for r in of["fit_rungs"]), of["hold_out_lines"],
+                      of["predicted_mb"], of["measured_mb"], of["residual_mb"],
+                      of["residual_pct"]))
     out.append("Droppable when a function's check completes: %s MB of %s MB measured "
                "(%s%%), at most %s MB by the layout arithmetic for `TypeckResults` (%s%%)."
                % (a["droppable_measured_mb"], a["window_mb_1m"],
