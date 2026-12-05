@@ -29,13 +29,13 @@ cell that moves without the other.
 
 | | |
 |---|---|
-| Host | poopmachine, Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz, 2 cores / 4 threads |
+| Host | poopmachine, Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz |
 | Kernel | 7.2.15-4-omarchy |
 | Compiler | rustc 1.96.1 (31fca3adb 2026-06-26), LLVM 22.1.2 |
 | Flags | `-Copt-level=3 -Clto=thin -Ccodegen-units=16` (cargo `--release`, set in `Cargo.toml`) |
 | Noise | `busty doctor`: `noise.level: busy`, `can_claim_differences: false`; `powersave` governor, clock 3400 MHz at the start of the one session whose record is kept (section 7). The load across sessions and the device-drop count of the measurement thread are in no committed artifact: the rows here span load1 5.41–6.56, and ledger row GC-12 records the gap |
 | Pinning | every run `taskset -c 2` |
-| Repeats | interleaved rounds, variant order flipped each round, each call the minimum of that variant's inner repeats in the round (3 in every session but the three short ones, which used 1); 24–86 paired samples per cell, pooled over the sessions |
+| Repeats | interleaved rounds, variant order flipped each round, each call the minimum of that variant's inner repeats in the round (3 calls per variant per round in the sustained sessions; the opening session ran every stage with 1 call per round); 24–86 paired samples per cell, pooled over the sessions |
 | Memory | peak RSS per cell from a fresh process (`VmHWM`) |
 
 **The wall numbers here are not claimable on this host.** They are reported because the
@@ -184,8 +184,8 @@ in different places, and the thing that moves both is specialisation.
 instantiations 2–16 = (270,959 − 256,223) / 15). That is the measured price of
 buying the runtime back one instantiation at a time. Judgement (±2×, arithmetic on that
 measured 982 B): specialising 100 hot instantiations costs ~96–161 KB of
-text and no heap worth counting; specialising 10,000 costs ~9.8–16.5 MB, the same order as
-the metadata this compiler already writes for one crate. The trade is a threshold —
+text and no heap worth counting; specialising 10,000 costs ~9.8–16.5 MB, which is why the
+trade is a threshold —
 specialise the hot ones, leave the rest polymorphic — not a slope.
 
 ## 6. What this means for the bar
@@ -221,8 +221,8 @@ specialise the hot ones, leave the rest polymorphic — not a slope.
   wins by crossing a call boundary the others cannot.
 - Shape `B` at 44–65 paired samples cannot resolve a 5% effect. "Not measurable" means
   "below this host's resolution", not "zero".
-- `busty doctor` flagged the `powersave` governor. The clock read 3400 MHz (= max) at the start of
-  every session; the one session record kept (`results/generics-cost.json`) shows 630 MHz
+- `busty doctor` flagged the `powersave` governor. The one session record
+  kept (`results/generics-cost.json`) opened at 3400 MHz (= max) and closed at 630 MHz,
   at its end, which is the governor idling after the run, and the per-stage rows record
   no frequency inside a session at all. So the honest claim is the start reading, not
   "before and after".
@@ -232,7 +232,7 @@ specialise the hot ones, leave the rest polymorphic — not a slope.
 ```bash
 cd experiments/generics-cost
 ./reproduce.sh                           # fingerprints (exit 2 on a mismatch), then 7 rounds
-ROUNDS=41 ./reproduce.sh                 # the record's longest session, ~1 min
+ROUNDS=41 ./reproduce.sh                 # the record's longest session
 python3 derive.py --check --mutate       # the experiment README's figures
 python3 report.py --check --mutate       # this page
 cargo build --release                    # -Copt-level=3 -Clto=thin -Ccodegen-units=16

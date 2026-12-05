@@ -100,7 +100,7 @@ def page(data):
     o.append("")
     o.append("| | |")
     o.append("|---|---|")
-    o.append(f"| Host | poopmachine, {bench['host']['cpu']}, 2 cores / 4 threads |")
+    o.append(f"| Host | poopmachine, {bench['host']['cpu']} |")
     o.append(f"| Kernel | {bench['host']['kernel']} |")
     o.append(f"| Compiler | {bench['host']['rustc']}, LLVM {inspect['llvm']} |")
     o.append("| Flags | `-Copt-level=3 -Clto=thin -Ccodegen-units=16` (cargo `--release`, set in "
@@ -113,10 +113,12 @@ def page(data):
              "committed artifact: the rows here span load1 "
              f"{min(loads):.2f}–{max(loads):.2f}, and ledger row GC-12 records the gap |")
     o.append("| Pinning | every run `taskset -c 2` |")
+    one_inner = [r for r in data["timing"] if r.get("inner") == 1]
     o.append(f"| Repeats | interleaved rounds, variant order flipped each round, each call the "
-             f"minimum of that variant's inner repeats in the round (3 in every session but the "
-             f"three short ones, which used 1); {min(rounds)}–{max(rounds)} paired samples per "
-             f"cell, pooled over the sessions |")
+             f"minimum of that variant's inner repeats in the round (3 calls per variant per round "
+             f"in the sustained sessions; "
+             f"{('the opening session ran every stage with 1 call per round' if len({r['stage'] for r in one_inner}) == 6 else str(len(one_inner)) + ' records used 1')}); "
+             f"{min(rounds)}–{max(rounds)} paired samples per cell, pooled over the sessions |")
     o.append("| Memory | peak RSS per cell from a fresh process (`VmHWM`) |")
     o.append("")
     o.append("**The wall numbers here are not claimable on this host.** They are reported because the")
@@ -337,8 +339,8 @@ def page(data):
     o.append(f"measured {per_extra:.0f} B): specialising 100 hot instantiations costs "
              f"~{100 * per_extra / 1024:.0f}–{100 * first_four / 1024:.0f} KB of")
     o.append("text and no heap worth counting; specialising 10,000 costs "
-             f"~{10_000 * per_extra / 1e6:.1f}–{10_000 * first_four / 1e6:.1f} MB, the same order as")
-    o.append("the metadata this compiler already writes for one crate. The trade is a threshold —")
+             f"~{10_000 * per_extra / 1e6:.1f}–{10_000 * first_four / 1e6:.1f} MB, which is why the")
+    o.append("trade is a threshold —")
     o.append("specialise the hot ones, leave the rest polymorphic — not a slope.")
     o.append("")
 
@@ -386,10 +388,10 @@ def page(data):
              f"{max(data['ratios'][f'B/{s}/k0/dyn'][3] for s in ('mix', 'thin'))} paired samples "
              f"cannot resolve a 5% effect. \"Not measurable\" means")
     o.append("  \"below this host's resolution\", not \"zero\".")
-    o.append(f"- `busty doctor` flagged the `{inspect['governor']}` governor. The clock read "
-             f"{bench['host']['freq_mhz_before']} MHz (= max) at the start of")
-    o.append(f"  every session; the one session record kept (`results/generics-cost.json`) shows "
-             f"{bench['host']['freq_mhz_after']} MHz")
+    o.append(f"- `busty doctor` flagged the `{inspect['governor']}` governor. The one session record")
+    o.append(f"  kept (`results/generics-cost.json`) opened at "
+             f"{bench['host']['freq_mhz_before']} MHz (= max) and closed at "
+             f"{bench['host']['freq_mhz_after']} MHz,")
     o.append("  at its end, which is the governor idling after the run, and the per-stage rows record")
     o.append("  no frequency inside a session at all. So the honest claim is the start reading, not")
     o.append("  \"before and after\".")
@@ -400,7 +402,7 @@ def page(data):
     o.append("```bash")
     o.append("cd experiments/generics-cost")
     o.append("./reproduce.sh                           # fingerprints (exit 2 on a mismatch), then 7 rounds")
-    o.append("ROUNDS=41 ./reproduce.sh                 # the record's longest session, ~1 min")
+    o.append("ROUNDS=41 ./reproduce.sh                 # the record's longest session")
     o.append("python3 derive.py --check --mutate       # the experiment README's figures")
     o.append("python3 report.py --check --mutate       # this page")
     o.append("cargo build --release                    # -Copt-level=3 -Clto=thin -Ccodegen-units=16")
