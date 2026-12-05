@@ -47,12 +47,30 @@ need_mb() {
 
 # fingerprint <tree> <rung>: exit 2 unless the tree is the crate the cell recorded.
 fingerprint() {
-  python3 "$HERE/scripts/fingerprint.py" --tree "$1" --expect "$(expected_digest "$2")" || exit 2
+  local want
+  want=$(expected_digest "$2")
+  if [ -z "$want" ]; then
+    echo "no digest recorded for rung $2 in split.json: that is not a pass" >&2
+    exit 2
+  fi
+  python3 "$HERE/scripts/fingerprint.py" --tree "$1" --expect "$want" || exit 2
+}
+
+rung_lines() {
+  case "$1" in
+    50k) echo 50000 ;;
+    100k) echo 100000 ;;
+    250k) echo 250000 ;;
+    500k) echo 500000 ;;
+    750k) echo 750000 ;;
+    1m) echo 1000000 ;;
+    *) echo "" ;;
+  esac
 }
 
 expected_digest() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprints"].get(sys.argv[2],""))' \
-    "$HERE/split.json" "$1"
+    "$HERE/split.json" "$(rung_lines "$1")"
 }
 
 TIERS="${TIERS:-50k 100k}"

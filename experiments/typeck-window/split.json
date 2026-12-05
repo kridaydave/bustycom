@@ -1182,10 +1182,16 @@
    "unit": "HIR node"
   },
   "per_instantiation": {
-   "mb": 177.232421875,
+   "mb": 155.076171875,
    "units": 51072,
-   "kb_per_unit": 3.553532268170426,
-   "unit": "distinct instantiation"
+   "kb_per_unit": 3.109296679197995,
+   "unit": "distinct instantiation",
+   "corrected_for": {
+    "calls_in_arm": 102144,
+    "call_cost_mb": 22.16,
+    "raw_mb": 177.232421875,
+    "raw_kb_per_unit": 3.553532268170426
+   }
   },
   "per_generic_call": {
    "mb": 11.078125,
@@ -1290,10 +1296,10 @@
   },
   {
    "component": "of which distinct generic instantiations",
-   "mb": 33.23,
-   "share_of_window": 28.1,
+   "mb": 29.08,
+   "share_of_window": 24.6,
    "basis": "measured (paired arm)",
-   "how": "9576 instantiations x 3.55 kB, `types` minus `ctrl`",
+   "how": "9576 instantiations x 3.11 kB, `types` minus `ctrl`",
    "droppable_after_check": "no"
   },
   {
@@ -1316,16 +1322,16 @@
    "component": "of which per-node `TypeckResults` tables",
    "mb": 0.0,
    "share_of_window": 0.0,
-   "basis": "measured bound (paired arm)",
-   "how": "291906 nodes x 0.0 B, `ctrl` minus `pad`; the layout arithmetic gives 20.3 MB",
+   "basis": "not resolvable (band 3.6 MB)",
+   "how": "291906 nodes: `ctrl` minus `pad` is -3.6 MB over 344736 added nodes, so the arm's band includes zero; the layout arithmetic gives 20.3 MB",
    "droppable_after_check": "yes"
   },
   {
    "component": "of which unattributed",
-   "mb": 0.63,
-   "share_of_window": 0.5,
-   "basis": "residual",
-   "how": "what the three knobs and the stub arm leave",
+   "mb": 4.78,
+   "share_of_window": 4.1,
+   "basis": "residual (band 3.6 MB)",
+   "how": "what the three knobs leave; the per-node arm's own band is the size of it, so no instrument here separates the two",
    "droppable_after_check": "no"
   }
  ],
@@ -1358,8 +1364,8 @@
    },
    {
     "component": "of which distinct generic instantiations",
-    "mb": 185.3,
-    "share_of_window": 28.1,
+    "mb": 162.2,
+    "share_of_window": 24.6,
     "basis": "measured (paired arm)",
     "droppable_after_check": "no"
    },
@@ -1381,14 +1387,14 @@
     "component": "of which per-node `TypeckResults` tables",
     "mb": 0.0,
     "share_of_window": 0.0,
-    "basis": "measured bound (paired arm)",
+    "basis": "not resolvable (band 3.6 MB)",
     "droppable_after_check": "yes"
    },
    {
     "component": "of which unattributed",
-    "mb": 3.3,
-    "share_of_window": 0.5,
-    "basis": "residual",
+    "mb": 27.0,
+    "share_of_window": 4.1,
+    "basis": "residual (band 3.6 MB)",
     "droppable_after_check": "no"
    }
   ],

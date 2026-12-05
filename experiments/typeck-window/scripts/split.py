@@ -205,8 +205,22 @@ def build(args):
     per_node = per_unit(ctrl_nt, pad_nt, "proper_mb", "HIR node", "nodes")
     per_inst = per_unit(types_nt, ctrl_nt, "proper_mb", "distinct instantiation",
                         "instantiations")
+    # `types` is not one dimension: every added instantiation arrives inside a
+    # `Cell::<..>::filled(..).total()` statement, so the arm adds two generic calls
+    # per instantiation as well. The call cost is priced by its own arm and taken
+    # out here, or the instantiation row would be paid for twice.
+    per_inst_raw = dict(per_inst)
+    calls_in_types = (types_nt.get("calls") or 0) - (ctrl_nt.get("calls") or 0)
     per_call = per_unit(infer_nt, ctrl_nt, "proper_mb", "generic call", "calls")
     per_sink = per_unit(obl_nt, ctrl_nt, "proper_mb", "impl-selecting call", "sinks")
+    call_cost_in_types_mb = calls_in_types * (per_call["kb_per_unit"] or 0) / 1024.0
+    if per_inst["mb"] is not None and per_inst["units"]:
+        per_inst["mb"] = per_inst["mb"] - call_cost_in_types_mb
+        per_inst["kb_per_unit"] = per_inst["mb"] * 1024.0 / per_inst["units"]
+        per_inst["corrected_for"] = {"calls_in_arm": calls_in_types,
+                                     "call_cost_mb": round(call_cost_in_types_mb, 2),
+                                     "raw_mb": per_inst_raw["mb"],
+                                     "raw_kb_per_unit": per_inst_raw["kb_per_unit"]}
     loans_delta = delta(base_nt, loans_nt, "proper_mb") if loans_nt else None
 
     # ---- the body axis, cross-check ---------------------------------------
@@ -253,8 +267,15 @@ def build(args):
     per_inst_mb = (base_nt["instantiations"] or 0) * (per_inst["kb_per_unit"] or 0) / 1024.0
     per_call_mb = (base_nt["calls"] or 0) * (per_call["kb_per_unit"] or 0) / 1024.0
     region_mb = loans_delta if loans_delta is not None else 0.0  # base minus loans
-    node_mb = max(0.0, (base_nt["nodes"] or 0) * (per_node["kb_per_unit"] or 0) / 1024.0)
-    body_residual = bodies_proper - per_inst_mb - region_mb - per_call_mb - node_mb
+    # The per-node arm's own answer is negative (adding nodes does not grow the
+    # window at this density), so its row publishes the *band* rather than a
+    # floored zero, and the residual is taken against the arm's own sign: a clamp
+    # here would make the composition close by construction.
+    node_raw_mb = (base_nt["nodes"] or 0) * (per_node["kb_per_unit"] or 0) / 1024.0
+    node_mb = max(0.0, node_raw_mb)
+    node_band_mb = (abs(per_node["mb"] or 0.0)
+                    if per_node["mb"] is not None else 0.0)
+    body_residual = bodies_proper - per_inst_mb - region_mb - per_call_mb
     tyckres_mb = (base_nt["nodes"] or 0) * TYCKRES_BYTES_PER_NODE / (1024.0 * 1024.0)
 
     def row(component, mb, basis, how, droppable):
@@ -282,12 +303,15 @@ def build(args):
             "%d calls x %.2f kB, `infer` minus `ctrl`"
             % (base_nt["calls"], per_call["kb_per_unit"] or 0), "yes"),
         row("of which per-node `TypeckResults` tables", node_mb,
-            "measured bound (paired arm)",
-            "%d nodes x %.1f B, `ctrl` minus `pad`; the layout arithmetic gives %.1f MB"
-            % (base_nt["nodes"], max(0.0, (per_node["kb_per_unit"] or 0) * 1024.0), tyckres_mb),
+            "not resolvable (band %.1f MB)" % node_band_mb,
+            "%d nodes: `ctrl` minus `pad` is %.1f MB over %d added nodes, so the arm's band "
+            "includes zero; the layout arithmetic gives %.1f MB"
+            % (base_nt["nodes"], per_node["mb"] or 0.0, per_node["units"] or 0, tyckres_mb),
             "yes"),
         row("of which unattributed", body_residual,
-            "residual", "what the three knobs and the stub arm leave", "no"),
+            "residual (band %.1f MB)" % node_band_mb,
+            "what the three knobs leave; the per-node arm's own band is the size of it, so no "
+            "instrument here separates the two", "no"),
     ]
     total_window = window
     droppable_mb = per_call_mb + node_mb
@@ -417,31 +441,37 @@ def render(split):
     out.append("| **the window the map calls type checking** | **%s** | **100.0%%** | "
                "measured (pass boundaries, all reps) |" % split["composition_total_mb"])
     out.append("")
-    out.append("| per-unit cost | kB per unit | measured from |")
-    out.append("|---|---:|---|")
+    out.append("| per-unit cost | cost per unit | measured from |")
+    out.append("|---|---|---|")
     pu = split["per_unit"]
-    out.append("| one HIR node | not resolvable (band %s) | `ctrl` minus `pad`, %d nodes, "
-               "%.1f MB; the layout arithmetic is 73 B/node |"
-               % (round(abs((pu["per_node"]["kb_per_unit"] or 0)) * 1024.0, 1),
-                  pu["per_node"]["units"], pu["per_node"]["mb"]))
-    out.append("| one distinct generic instantiation | %s | `types` minus `ctrl`, %d instantiations, "
+    out.append("| one HIR node | not resolvable: %.1f MB over %d added nodes, band %.1f MB | "
+               "`ctrl` minus `pad`; the layout arithmetic for `TypeckResults` is 73 B/node |"
+               % (pu["per_node"]["mb"], pu["per_node"]["units"],
+                  abs(pu["per_node"]["mb"])))
+    corr = pu["per_instantiation"].get("corrected_for") or {}
+    out.append("| one distinct generic instantiation | %s kB (%.1f kB before taking out the "
+               "%d calls the arm also adds, %s MB) | `types` minus `ctrl`, %d instantiations, "
                "%.1f MB |" % (round(pu["per_instantiation"]["kb_per_unit"] or 0, 2),
+                              round(corr.get("raw_kb_per_unit") or 0, 2),
+                              corr.get("calls_in_arm") or 0, corr.get("call_cost_mb") or 0,
                               pu["per_instantiation"]["units"], pu["per_instantiation"]["mb"]))
-    out.append("| one generic call | %s | `infer` minus `ctrl`, %d calls, %.1f MB |"
+    out.append("| one generic call | %s kB | `infer` minus `ctrl`, %d calls, %.1f MB |"
                % (round(pu["per_generic_call"]["kb_per_unit"] or 0, 2),
                   pu["per_generic_call"]["units"], pu["per_generic_call"]["mb"]))
-    out.append("| one impl-selecting call with a projection | %s | `obl` minus `ctrl`, %d calls, "
-               "%.1f MB |" % (round(pu["per_sink_call"]["kb_per_unit"] or 0, 2),
-                              pu["per_sink_call"]["units"], pu["per_sink_call"]["mb"]))
+    out.append("| one impl-selecting call with a projection | %s kB | `obl` minus `ctrl`, "
+               "%d calls, %.1f MB |" % (round(pu["per_sink_call"]["kb_per_unit"] or 0, 2),
+                                         pu["per_sink_call"]["units"], pu["per_sink_call"]["mb"]))
     out.append("")
     fit = split["body_axis"]["fit"]
-    out.append("A body with no generic content costs %s kB in this window (body axis, %s crates, "
-               "largest residual %s MB); the tier's own bodies cost %.1f kB each, so the "
-               "difference is their generic content, not their size."
-               % (fit["kb_per_body"], "/".join(str(b) for b in fit["fit_bodies"]),
-                  round(fit["max_abs_residual_mb"], 2),
-                  1000.0 * split["composition"][2]["mb"] / base["bodies"]))
+    plain_kb = fit["kb_per_body"]
+    tier_kb = split["composition"][2]["mb"] * 1024.0 / base["bodies"]
     out.append("")
+    out.append("A body with no generic content costs %s kB (body axis: %s bodies, largest "
+               "residual %s MB); the tier's own bodies cost %s kB each, %sx that, so the "
+               "difference is their generic content and not their size."
+               % (plain_kb, "/".join(str(b) for b in fit["fit_bodies"]),
+                  round(fit["max_abs_residual_mb"], 2), round(tier_kb, 2),
+                  round(tier_kb / plain_kb, 1)))
     out.append("Unattributed per body: %s kB (%s MB over %d bodies)."
                % (round(1000.0 * un["mb"] / base["bodies"], 2), un["mb"], base["bodies"]))
     out.append("")

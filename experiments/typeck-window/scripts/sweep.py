@@ -145,6 +145,9 @@ def main(argv=None):
                           "--rustc", args.rustc, "--timeout", str(args.timeout)]
                          + (["--no-trim"] if args.no_trim else [])
                          + (["--expect-digest", expect] if expect else []))
+        if rc == 2 or not os.path.exists(cell_path):
+            print(json.dumps({"error": "window.py refused cell %s (exit %d)" % (label, rc)}))
+            return 2
         with open(cell_path) as f:
             cell = json.load(f)
         cell["gen"] = made

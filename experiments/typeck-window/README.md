@@ -6,7 +6,8 @@ holds `Ty`, inference state, `TypeckResults` and the region and trait obligation
 builds, and it is the window a rewrite has to decide to *keep* or *discard* per function.
 
 `noise.level: busy` on the device (a shared two-core box, another thread building
-throughout the session); `can_claim_differences: false`. RSS and byte counts only, never
+throughout the session); each cell records the level it was taken at, and
+`can_claim_differences: false`. RSS and byte counts only, never
 wall. Every arm here ran with glibc's trim disabled (`MALLOC_TRIM_THRESHOLD_=-1` and a
 one-gigabyte mmap threshold), so a window is what a phase *added*, and no window is net of
 the allocator handing pages back.
@@ -17,9 +18,9 @@ the allocator handing pages back.
 anything in it could be priced, and both change what the map's number means:
 
 1. **`coherence_checking` shares the boundary pair.** It runs between lowering and type
-   checking, and its growth lands inside what the map calls type checking — two fifths of
-   the window at the tier's own density, and four times what the type checker spends on
-   items and signatures.
+   checking, and its growth lands inside what the map calls type checking — at the tier's
+   own density it is the largest single component of the window, and larger than what the
+   type checker spends on items and signatures.
 2. **The window's level is not a function of the crate's size, and its response to nodes is
    not resolvable.** A crate with the same items and nodes but half again the lines reads
    the same window (the `pad` arm), and a crate with more than twice the nodes reads the
@@ -27,14 +28,14 @@ anything in it could be priced, and both change what the map's number means:
    not grow per node.
 
 **What it is, then**: per-body generic work and per-impl coherence. What it is *not* is a
-per-node result table. Three knobs and one by-value crate account for the bodies to within
-half a percent, so the split closes instead of leaving a residual to explain.
+per-node result table: the arm that adds HIR nodes cannot resolve a per-node cost at all, so
+the per-node row is published as its band rather than as a measurement, and the residual the
+three knobs leave is the same size as that band.
 
 **The slope is not settled, and this directory does not settle it.** The map's own rungs
-misfit a two-rung fit by an amount that is only one and a third times the window's own
-published repeatability for that rung, and the only instrument that decides it is a 1M arm
-measured the way these arms were — which this session could not run (see *What could not be
-run*).
+misfit a two-rung fit by a margin close to the window's own published repeatability for that
+rung, and the only instrument that decides it is a 1M arm measured the way these arms were —
+which this session could not run (see *What could not be run*).
 
 ## The instruments
 
@@ -44,7 +45,7 @@ run*).
 | `-Zinput-stats` | HIR node counts by class, kept as counts and not only as bytes | measured |
 | 20 ms `VmRSS` series (this directory's runner) | the shape inside the window, not only its maximum | measured |
 | paired arms at one rung | one dimension changed per arm, same items and bodies | measured |
-| the body axis (`mir-split`'s `gen_shape.py`) | a fixed statement count, bodies swept a hundredfold apart | measured |
+| the body axis (`mir-split`'s `gen_shape.py`) | a fixed statement count, bodies swept eightfold apart | measured |
 
 The arms are the repository's own tier fixture plus one substitution per body:
 
@@ -71,23 +72,23 @@ re-checks against `harness/core/fixture.py` on every `./busty selftest`.
 | impl coherence, inside the same boundary pair | 49.65 | 42.0% | measured (its own pass row) |
 | the type checker on items and signatures | 12.21 | 10.3% | measured (stub arm) |
 | the type checker on bodies | 56.2 | 47.6% | measured (base - stub) |
-| &nbsp;&nbsp;&nbsp;&nbsp;of which distinct generic instantiations | 33.23 | 28.1% | measured (paired arm) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which distinct generic instantiations | 29.08 | 24.6% | measured (paired arm) |
 | &nbsp;&nbsp;&nbsp;&nbsp;of which region and borrowing state | 15.41 | 13.0% | measured (paired crate) |
 | &nbsp;&nbsp;&nbsp;&nbsp;of which generic calls (inference, substitution) | 6.92 | 5.9% | measured (paired arm) |
-| &nbsp;&nbsp;&nbsp;&nbsp;of which per-node `TypeckResults` tables | 0.0 | 0.0% | measured bound (paired arm) |
-| &nbsp;&nbsp;&nbsp;&nbsp;of which unattributed | 0.63 | 0.5% | residual |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which per-node `TypeckResults` tables | 0.0 | 0.0% | not resolvable (band 3.6 MB) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which unattributed | 4.78 | 4.1% | residual (band 3.6 MB) |
 | **the window the map calls type checking** | **118.11** | **100.0%** | measured (pass boundaries, all reps) |
 
-| per-unit cost | kB per unit | measured from |
-|---|---:|---|
-| one HIR node | not resolvable (band 11.0) | `ctrl` minus `pad`, 344736 nodes, -3.6 MB; the layout arithmetic is 73 B/node |
-| one distinct generic instantiation | 3.55 | `types` minus `ctrl`, 51072 instantiations, 177.2 MB |
-| one generic call | 0.22 | `infer` minus `ctrl`, 51072 calls, 11.1 MB |
-| one impl-selecting call with a projection | 1.03 | `obl` minus `ctrl`, 51072 calls, 51.1 MB |
+| per-unit cost | cost per unit | measured from |
+|---|---|---|
+| one HIR node | not resolvable: -3.6 MB over 344736 added nodes, band 3.6 MB | `ctrl` minus `pad`; the layout arithmetic for `TypeckResults` is 73 B/node |
+| one distinct generic instantiation | 3.11 kB (3.5 kB before taking out the 102144 calls the arm also adds, 22.16 MB) | `types` minus `ctrl`, 51072 instantiations, 155.1 MB |
+| one generic call | 0.22 kB | `infer` minus `ctrl`, 51072 calls, 11.1 MB |
+| one impl-selecting call with a projection | 1.03 kB | `obl` minus `ctrl`, 51072 calls, 51.1 MB |
 
-A body with no generic content costs 0.933 kB in this window (body axis, 2500/5000/10000 crates, largest residual 0.46 MB); the tier's own bodies cost 17.6 kB each, so the difference is their generic content, not their size.
 
-Unattributed per body: 0.2 kB (0.63 MB over 3192 bodies).
+A body with no generic content costs 0.933 kB (body axis: 2500/5000/10000 bodies, largest residual 0.46 MB); the tier's own bodies cost 18.03 kB each, 19.3x that, so the difference is their generic content and not their size.
+Unattributed per body: 1.5 kB (4.78 MB over 3192 bodies).
 
 | lines | window | MB per Mloc | basis |
 |---|---:|---:|---|
@@ -96,7 +97,7 @@ Unattributed per body: 0.2 kB (0.63 MB over 3192 bodies).
 | 500000 | 284.6 MB | 569.2 | map.json (Colab, trim on) |
 | 1000000 | 659.4 MB | 659.4 | map.json (Colab, trim on) |
 
-At 1M, by that composition: impl coherence, inside the same boundary pair 276.9 MB, the type checker on items and signatures 67.9 MB, and the type checker on bodies 313.9 MB of which distinct generic instantiations 185.3 MB, region and borrowing state 85.7 MB, generic calls (inference, substitution) 38.9 MB, per-node `TypeckResults` tables 0.0 MB, unattributed 3.3 MB.
+At 1M, by that composition: impl coherence, inside the same boundary pair 276.9 MB, the type checker on items and signatures 67.9 MB, and the type checker on bodies 313.9 MB of which distinct generic instantiations 162.2 MB, region and borrowing state 85.7 MB, generic calls (inference, substitution) 38.9 MB, per-node `TypeckResults` tables 0.0 MB, unattributed 27.0 MB.
 
 | slope | MB |
 |---|---:|
@@ -107,16 +108,20 @@ At 1M, by that composition: impl coherence, inside the same boundary pair 276.9 
 Droppable when a function's check completes: 38.7 MB of 659.4 MB measured (5.9%), at most 152.1 MB by the layout arithmetic for `TypeckResults` (23.1%).
 <!-- /typeck-window:claims -->
 
-`ctrl` versus `pad` is the load-bearing negative result: three hundred and forty-four
-thousand added HIR nodes move the window by less than the two reps of either arm differ.
-`TypeckResults`' layout arithmetic — the per-entry figure `m3-typeck-residency.md` publishes
-— is far above the per-node band this arm resolves, and the arm does not reproduce it.
+`ctrl` versus `pad` is the load-bearing negative result. On the type checker's own part of
+the window it is negative — three hundred and forty-four thousand added HIR nodes come out
+*below* the `pad` arm — and its band is wider than the delta, so the arm's answer is "no
+per-node cost resolved", not "no per-node cost". `TypeckResults`' layout arithmetic — the
+per-entry figure `m3-typeck-residency.md` publishes — sits above that band, and this crate
+does not reproduce it. (On the whole window the same pair is a different number, because
+coherence's own rep spread is larger; the block prints the `proper` figure and says so.)
 
-The body axis says the same thing from the other side: a plain six-statement body with no
-generic content costs about a kilobyte, while the tier's generic-heavy bodies cost
-seventeen times that. Bodies are not expensive because there are many of them, or because
-they have many nodes; they are expensive because each one instantiates distinct generic
-types. That is the row a rewrite can move, and it is three quarters of the body's cost.
+The body axis says the same thing from the other side, and the block prints both operands of
+it: a plain six-statement body with no generic content costs about a kilobyte, the tier's
+generic-heavy bodies cost more than an order of magnitude more, and the difference between
+those two numbers is what a body's *content* costs. Bodies are not expensive because there
+are many of them, or because they have many nodes; they are expensive because each one
+instantiates distinct generic types.
 
 ## What a rewrite can drop when a function's check completes
 
@@ -127,8 +132,8 @@ only diagnostics name, one node per diagnostic. Everything else in the window �
 interner and the generic instantiations MIR and mono read, the region and borrowing data
 the types carry, and impl coherence — has to survive the check or be rebuilt later.
 
-So the drop is a small fraction of the window measured, and at most about a quarter of it
-by the layout arithmetic; the headline rows print both. **A rewrite should not look here for
+So the drop is a small fraction of the window measured, and its upper estimate is still under
+a quarter of it by the layout arithmetic; the headline rows print both. **A rewrite should not look here for
 its type-checking budget.** What this window offers instead is its *position*: it is the
 last front-end phase, so every window after it carries its state, and shortening how long
 that state lives lowers the peak more than thinning the state does.
@@ -137,7 +142,7 @@ that state lives lowers the peak more than thinning the state does.
 
 The map's rung series is in the block above with its sources, and so is the arithmetic of
 the misfit: a least-squares line through the first two Colab rungs predicts the third, and
-misses by a margin that is one and a third times the only repeatability figure published for
+misses, and the block prints the excess against the only repeatability figure published for
 that window — which itself is the *profiled versus unprofiled arm* difference at 1M, not two
 reps of one arm.
 
@@ -149,17 +154,18 @@ Three readings, in order of how much they are worth:
    on the device. There are therefore no rung pairs of my own, and that is the honest state
    of the slope question.
 2. **The window's level is the wrong quantity to fit.** At a fixed rung the window is
-   reproducible to a fraction of a megabyte between reps, but it is *not* a stable function
+   reproducible between reps to within a rounding of the reading, but it is *not* a stable function
    of type checking's content: the same crate with three hundred and forty-four thousand more
    nodes reads the same window. A series whose per-node response is zero and whose per-item
    response tracks generic content can misfit a two-point line without any superlinear term
    in type checking.
-3. **The device rung is not comparable to the Colab rungs per line.** Different host: this
-   box reports the window larger for the same crate shape, so its per-Mloc figure is a host
-   difference, not a slope.
+3. **The device rung is not comparable to the Colab rungs per line.** Two things differ at
+   once: the host (this box reports the window larger for the same crate shape) and the
+   allocator basis (this directory disables trim, the map's rungs did not). Its per-Mloc
+   figure is therefore a different measurement, not a slope.
 
 The plan sentence is therefore corrected rather than confirmed: the window's composition is
-now measured and its slope is a fit whose misfit is one and a third times its own published
+now measured and its slope is a fit whose misfit is the same size as its own published
 repeatability. Settle it with a 250k and a 500k arm recorded under the same allocator basis
 as this directory's arms — `reproduce.sh` runs exactly that.
 

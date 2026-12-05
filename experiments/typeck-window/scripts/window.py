@@ -255,6 +255,9 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=3000)
     args = ap.parse_args(argv)
 
+    if args.reps < 1:
+        print(json.dumps({"error": "busty: --reps must be >= 1, got %d" % args.reps}))
+        return 2
     src = os.path.join(args.tree, "src", "lib.rs")
     if not os.path.exists(src):
         print(json.dumps({"error": "no src/lib.rs in %s" % args.tree}))

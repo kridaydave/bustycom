@@ -51,11 +51,15 @@ def main(argv=None):
     ap.add_argument("--suffix", default="")
     args = ap.parse_args(argv)
 
+    bodies = [int(b) for b in args.bodies.split(",") if b.strip()]
+    if not bodies:
+        print(json.dumps({"error": "busty: --bodies named no cell"}))
+        return 2
     window = load_window()
     result = {"axis": "bodies", "stmts": args.stmts, "shape": args.shape,
               "runtime": window.FE_ARMS.runtime(), "runtime_noise": window.host.noise(),
               "cells": []}
-    for bodies in [int(b) for b in args.bodies.split(",") if b.strip()]:
+    for bodies in bodies:
         label = "bodies-%d%s" % (bodies, args.suffix)
         tree = os.path.join(args.out, "trees", "axis-" + label)
         gen = subprocess.run([sys.executable, GEN, "--shape", args.shape, "--items",

@@ -102,7 +102,16 @@ class TypeckWindowTest(unittest.TestCase):
         outside = re.sub(r"```.*?```", "", outside, flags=re.S)
         outside = re.sub(r"`[^`]*`", "", outside)
         outside = re.sub(r"\[[^\]]*\]\([^)]*\)", "", outside)
-        bad = re.findall(r"\d[\d,.]*\s*(?:MB|kB|GB|B/node|%)", outside)
+        # A gate that only matches digits misses the prose that carries a number as
+        # a word ("three quarters", "seventeen times"), which is how an ungated ratio
+        # survived a review round. Both forms are forbidden outside the block.
+        words = (r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+                 r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+                 r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|"
+                 r"thousand|dozen")
+        bad = re.findall(r"(?:\d[\d,.]*|\b(?:%s)\b)\s*(?:[a-z]+\s+){0,2}"
+                         r"(?:MB|kB|GB|B/node|%%|percent|per cent|times|fold|"
+                         r"quarters?|thirds?|fifths?|halves?|tenths?)" % words, outside.lower())
         self.assertEqual(bad, [], "numbers published outside the rendered block: %r" % bad)
 
     def test_one_edited_published_number_fails_the_check(self):

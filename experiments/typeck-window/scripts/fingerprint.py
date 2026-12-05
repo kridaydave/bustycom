@@ -32,12 +32,16 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="fingerprint", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tree", required=True)
-    ap.add_argument("--expect")
+    ap.add_argument("--expect", help="the digest the tree must have; an empty value is a failure")
     args = ap.parse_args(argv)
     if not os.path.isdir(args.tree):
         print(json.dumps({"error": "no tree at %s" % args.tree}))
         return 2
     got = tree_digest(args.tree)
+    if args.expect is not None and not args.expect.strip():
+        print(json.dumps({"error": "no recorded digest was passed: that is not a pass",
+                          "tree": args.tree}))
+        return 2
     if args.expect and got != args.expect:
         print(json.dumps({"error": "tree digest %s is not %s" % (got, args.expect),
                           "tree": args.tree}))
