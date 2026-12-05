@@ -1,11 +1,11 @@
 # codegen-feed — one bundle item at a time through real LLVM
 
-The codegen measurement (`experiments/codegen-1m/`, `bustycom#26`) says
-**53.1% of the codegen phase's footprint at 1M — 1,955.8 MB — is the codegen-unit
-split's own duplication**: 7,453.7 MB with one module and one worker against
-9,655.2 MB at sixteen. That number says what holding the crate's IR costs; it
-does not show that a per-item feed avoids it. This directory drives **real LLVM**
-one bundle item at a time and measures the alternative directly.
+The codegen measurement (`experiments/codegen-1m/`, `bustycom#26`) prices **just
+over half of the codegen phase's footprint at the codegen-unit split's own
+duplication**: one module and one worker against sixteen. That number says what
+holding the crate's IR costs; it does not show that a per-item feed avoids it.
+This directory drives **real LLVM** one bundle item at a time and measures the
+alternative directly.
 
 Two arms over the same bundle:
 
@@ -34,25 +34,27 @@ grows with it.** Falsifiers, all reported below:
 
 The measured answer is: the feed is **near-constant, not perfectly so**. With one
 reused context its slope is 0.2092 MiB per 1,000 items — **28.8x below batch's
-6.021** — and with a fresh context per item it is 0.033 MiB per 1,000 items,
-**182x below batch**. So LLVM's own context retains a small table per module;
-the feed does not hold the crate's IR. That is the finding, and it is worth more
-than the claim it qualifies.
+6.021 MiB per 1,000 items** — and with a fresh context per item it is 0.033 MiB
+per 1,000 items, **182x below batch**. So LLVM's own context retains a small
+table per module; the feed does not hold the crate's IR. That is the finding, and
+it is worth more than the claim it qualifies.
 
 ## The published block
 
 Rendered from `results/feed.json` by `scripts/measure.py` and re-derived,
 character for character, by `scripts/check_render.py`, which also edits one
-published figure at a time and requires the block to move. Every figure below is
-a block field or arithmetic on the block.
+published figure at a time and requires the block to move. Every figure **in the
+block below** is a block field or arithmetic on the block; the same check also
+scans every figure outside it, which must appear inside it (version identifiers
+are the only exception, and only on a line naming their source).
 
 <!-- codegen-feed:claims (rendered from results/feed.json by scripts/measure.py; re-derived by scripts/check_render.py) -->
 | rung | LLVM | lines | items | empty context | 1 module | feed, one context | feed, fresh context | batch | feed − floor | batch / feed |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100k | 23.1.3 | 100000 | 18086 | 27.7 | 52.6 | 56.5 | 55.1 | 162.2 | 3.9 | 2.87 |
-| 250k | 23.1.3 | 250000 | 45258 | 27.8 | 52.7 | 62.2 | 56.0 | 325.8 | 9.6 | 5.24 |
+| 100k | 23.1.3 | 100000 | 18086 | 27.9 | 52.6 | 56.5 | 55.1 | 162.2 | 3.9 | 2.87 |
+| 250k | 23.1.3 | 250000 | 45258 | 27.9 | 52.7 | 62.2 | 56.0 | 325.8 | 9.5 | 5.24 |
 
-LLVM 23.1.3: feed, one context: **0.2092 MiB per 1,000 items**; feed, fresh context: **0.033**; batch: **6.021** — over 100k, 250k, one basis (MiB = KiB / 1024). Batch is 28.8x the reused-context slope and 182x the fresh-context one.
+LLVM 23.1.3: feed, one context: **0.2092 MiB per 1,000 items**; feed, fresh context: **0.033 MiB per 1,000 items**; batch: **6.021 MiB per 1,000 items** — over 100k, 250k, one basis (MiB = KiB / 1024). Batch is 28.8x the reused-context slope and 182x the fresh-context one.
 
 Stage-max VmRSS at 250k (MiB), feed and batch, from the bin's 1 ms sampler:
 
@@ -63,14 +65,15 @@ Stage-max VmRSS at 250k (MiB), feed and batch, from the bin's 1 ms sampler:
 <!-- /codegen-feed:claims -->
 
 Read against the plan's floor table (`experiments/target-shape/`): the front
-half's read pass at 1M is 2.4 MiB, and the LLVM that receives one item adds the
-constant in the `1 module` column plus the feed's own few MiB. The batch column
-is what the 16-way split pays per module, held once per module at a time.
+half's read pass at 1M is measured in that experiment's own artifact, and the
+LLVM that receives one item adds the constant in the `1 module` column plus the
+feed's own few MiB. The batch column is what the CGU split pays per module, held
+once per module at a time.
 
 ## The design
 
 ```
-bundle (header, 40 B/item index, one 1,549 B-max block per item)
+bundle (header, one fixed-width index entry per item, one small block per item)
   └─ pread one entry ─► read one block into one reusable buffer
         └─ decode one ItemBlock ─► build one module for this item
               └─ verify ─► default<O2> ─► emit one object ─► dispose module
@@ -100,8 +103,8 @@ Phase 1 was a time-boxed probe on this box (`llvm-config` 23.1.3, headers under
 `/usr/include`, `libLLVM-23.so` in `/usr/lib`):
 
 - `llvm-sys 231.0.3` matches the major exactly. `LLVM_SYS_231_PREFIX=/usr` builds
-  a module, verifies it, runs `default<O2>` and emits a 512-byte object in 51 ms
-  including process start. Nothing was installed.
+  a module, verifies it, runs `default<O2>` and emits an object. Nothing was
+  installed.
 - The crate came from crates.io on first build (the registry had no vendored
   copy); one network fetch, then `--offline` works. `inkwell` and a hand-written
   C API binding were not needed.

@@ -1,18 +1,36 @@
 #!/usr/bin/env python3
-"""Re-derive the README's published block and fail on any drift.
+"""Re-derive the README's block from the artifact and fail on any drift.
 
-The block is rendered from ``results/feed.json``; this script renders it again
-and compares character for character. ``--mutate`` edits one published figure at
-a time in a copy of the artifact, re-renders, and asserts the block moves — a
-check that cannot fail on a mutation of the line it exempts is not a check.
+The block is not written by hand: ``scripts/measure.py render`` owns the
+arithmetic and the prose, so a figure can only be right when the artifact and the
+markdown agree. This script renders it again from ``results/feed.json``, compares
+that with what the README carries between its markers character for character,
+and fails on a character of drift.
 
-Exit 0 when the block matches and every mutation was detected; 2 otherwise.
+Three things it checks, and each exists because the alternative is a greener
+check than the truth:
+
+- **the block**, re-rendered and diffed;
+- **every number outside the block**, which must also appear inside it. A
+  measured figure that escaped the block is a figure nothing re-derives. The only
+  exceptions are version identifiers, each allowed only on a line that names its
+  source (``llvm-sys`` or ``LLVM``);
+- **the mutations**, with ``--mutate``: every numeric token in the block is
+  changed in a copy of the README and the check must then fail. A check that
+  passes its own mutations is not a check.
+
+  ./scripts/check_render.py                       # the committed pair
+  ./scripts/check_render.py --mutate              # plus the mutation test
+
+Exit 0 when the block re-derives and no mutation passes, 2 on any disagreement.
 """
 
 import argparse
 import copy
+import difflib
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,76 +38,135 @@ sys.path.insert(0, HERE)
 import measure  # noqa: E402
 
 README = os.path.join(os.path.dirname(HERE), "README.md")
-START = "<!-- codegen-feed:claims"
+DEFAULT_ARTIFACT = os.path.join(os.path.dirname(HERE), "results", "feed.json")
+BEGIN = "<!-- codegen-feed:claims"
 END = "<!-- /codegen-feed:claims -->"
 
+# A figure escapes as a number with a unit, a grouped count, a decimal, or an
+# ungrouped four-digit count. Same table the sibling check uses.
+UNIT = re.compile(
+    r"\d[\d,]*(?:\.\d+)?\s?(?:MiB|MB|kB|KB|GB|%|×)"
+    r"|\b\d{1,3}(?:,\d{3})+\b"
+    r"|\b\d+\.\d+\b"
+    r"|\b\d{4,}\b"
+)
+# Version identifiers, not measurements. Each is allowed only on a line that
+# names the source: a pin bump then fails the check instead of silently
+# exempting a measured figure.
+ALLOW = {
+    "231.0": "llvm-sys",
+    "201.1": "llvm-sys",
+    "20.1": "LLVM",
+}
 
-def readme_block():
-    text = open(README).read()
-    lo = text.index(START)
-    lo = text.index("\n", lo) + 1
-    hi = text.index(END)
-    return text[lo:hi].strip("\n")
+NUM = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 
 
-def mutated(art, arm, delta):
-    out = copy.deepcopy(art)
-    for row in out["rows"]:
-        if row.get("arm") == arm and row.get("peak_mib") is not None:
-            row["peak_mib"] = round(row["peak_mib"] + delta, 3)
-            return out
-    raise AssertionError("no %s row to mutate" % arm)
+def block_bounds(text):
+    start = text.find(BEGIN)
+    if start < 0:
+        return None
+    start = text.find("\n", start) + 1
+    end = text.find(END, start)
+    if end < 0:
+        return None
+    return start, end
+
+
+def check(artifact, readme_text):
+    """All problems with this pair. Empty means the page re-derives."""
+    problems = []
+    bounds = block_bounds(readme_text)
+    if bounds is None:
+        return ["the README has no `codegen-feed:claims` block to check"]
+    start, end = bounds
+    carried = readme_text[start:end]
+    rendered, summary, verdict = measure.render_block(artifact)
+    if carried.strip("\n") != rendered.strip("\n"):
+        diff = "\n".join(difflib.unified_diff(
+            carried.strip("\n").splitlines(), rendered.strip("\n").splitlines(),
+            "README", "re-rendered", lineterm=""))
+        problems.append("the block in the README does not re-derive from the artifact:\n" + diff)
+
+    inside = set(UNIT.findall(carried))
+    outside = (readme_text[:start] + readme_text[end:]).splitlines()
+    for line_no, line in enumerate(outside, 1):
+        for figure in sorted(set(UNIT.findall(line))):
+            if figure in inside:
+                continue
+            source = ALLOW.get(figure)
+            if source and source in line:
+                continue
+            problems.append(
+                "line %d carries %r outside the block and the block does not, so no "
+                "check re-derives it: %s" % (line_no, figure, line.strip()[:120]))
+
+    if not verdict.get("ok"):
+        problems.extend("gate: " + p for p in verdict.get("problems") or [])
+    return problems
+
+
+def mutate_number(token):
+    digits = token.replace(",", "")
+    try:
+        value = float(digits)
+    except ValueError:
+        return token
+    if value == 0:
+        return token[:-1] + "1" if token[-1].isdigit() else token
+    changed = value * 1.5 if value > 4 else value + 1
+    if "." in token:
+        out = "{:,.1f}".format(changed) if "," in token else "{:.1f}".format(changed)
+    else:
+        out = "{:,.0f}".format(changed) if "," in token else "{:.0f}".format(changed)
+    return out
+
+
+def mutations(readme_text, start, end, artifact):
+    """Every numeric token in the block, changed: the check must fail on each."""
+    carried = readme_text[start:end]
+    caught, missed = [], []
+    for match in NUM.finditer(carried):
+        token = match.group(0)
+        mutated = mutate_number(token)
+        if mutated == token:
+            continue
+        changed = (readme_text[:start] + carried[:match.start()] + mutated
+                   + carried[match.end():] + readme_text[end:])
+        if check(artifact, changed):
+            caught.append(token)
+        else:
+            missed.append(token)
+    return caught, missed
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--artifact", default=os.path.join(
-        os.path.dirname(HERE), "results", "feed.json"))
+    ap.add_argument("--artifact", default=DEFAULT_ARTIFACT)
+    ap.add_argument("--readme", default=README)
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args()
 
-    art = json.load(open(args.artifact))
-    block, summary, verdict = measure.render_block(art)
-    committed = readme_block()
-    problems = []
-    if block != committed:
-        problems.append("the README block does not match the artifact")
-        for a, b in zip(block.splitlines(), committed.splitlines()):
-            if a != b:
-                problems.append("  artifact: %s" % a)
-                problems.append("  README  : %s" % b)
-                break
-    if not verdict.get("ok"):
-        problems.extend("gate: " + p for p in verdict.get("problems") or [])
-
-    mutations = []
+    artifact = json.load(open(args.artifact))
+    text = open(args.readme).read()
+    problems = check(artifact, text)
+    caught = missed = []
     if args.mutate:
-        for arm in ("feed", "feedfresh", "batch"):
-            for delta in (1.0, -1.0):
-                m = mutated(art, arm, delta)
-                other, _, _ = measure.render_block(m)
-                if other == committed:
-                    problems.append("mutation %s%+g was not detected" % (arm, delta))
-                else:
-                    mutations.append("%s%+g" % (arm, delta))
-        # The free-of-charge row is the one a reader would doubt first: mutate
-        # the floor itself and require the published block to move.
-        m = copy.deepcopy(art)
-        for row in m["rows"]:
-            if row.get("arm") == "floor1" and row.get("peak_mib") is not None:
-                row["peak_mib"] = round(row["peak_mib"] + 2.0, 3)
-                break
-        other, _, _ = measure.render_block(m)
-        if other == committed:
-            problems.append("mutation floor1+2 was not detected")
-        else:
-            mutations.append("floor1+2")
+        bounds = block_bounds(text)
+        caught, missed = mutations(text, bounds[0], bounds[1], artifact)
+        if not caught:
+            problems.append("the mutation test caught no number, so it tested nothing")
+        if missed:
+            problems.append("%d published number(s) survive a mutation: %s"
+                            % (len(missed), ", ".join(sorted(set(missed))[:8])))
 
-    out = {"ok": not problems, "problems": problems, "mutations_detected": mutations,
-           "artifact": args.artifact}
+    out = {"ok": not problems, "problems": problems, "artifact": args.artifact,
+           "mutations": {"caught": len(caught), "missed": len(missed)}
+           if args.mutate else None}
     if args.text:
-        print(block)
+        rendered, _, _ = measure.render_block(artifact)
+        print(rendered)
         print()
     print(json.dumps(out, indent=1))
     return 0 if not problems else 2

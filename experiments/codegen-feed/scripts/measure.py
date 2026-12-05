@@ -483,7 +483,7 @@ def render_block(art):
                        if ff.get("mib_per_kitem") and bs.get("mib_per_kitem") else None)
         lines.append("")
         lines.append("LLVM %s: feed, one context: **%s MiB per 1,000 items**; feed, fresh context: "
-                     "**%s**; batch: **%s** — over %s, one basis (MiB = KiB / 1024). "
+                     "**%s MiB per 1,000 items**; batch: **%s MiB per 1,000 items** — over %s, one basis (MiB = KiB / 1024). "
                      "Batch is %s the reused-context slope and %s the fresh-context one."
                      % (llvm or "—", fs.get("mib_per_kitem", "—"),
                         ff.get("mib_per_kitem", "—"), bs.get("mib_per_kitem", "—"),

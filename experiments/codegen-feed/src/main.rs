@@ -795,6 +795,17 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
         } else if !budget_hit && flags.context == ContextMode::Reuse {
             LLVMContextDispose(ctx);
         }
+        if budget_hit {
+            if !builder.is_null() {
+                LLVMDisposeBuilder(builder);
+            }
+            if !module.is_null() {
+                LLVMDisposeModule(module);
+            }
+            if !ctx.is_null() {
+                LLVMContextDispose(ctx);
+            }
+        }
 
         LLVMDisposePassBuilderOptions(opts);
         let peak_kb = vm_hwm_kb();
@@ -939,8 +950,8 @@ fn floor(args: &[String]) -> ExitCode {
     let started = Instant::now();
     unsafe {
         let opts = LLVMCreatePassBuilderOptions();
+        let ctx = LLVMContextCreate();
         if flags.trivial > 0 {
-            let ctx = LLVMContextCreate();
             let name = CString::new("floor").unwrap();
             let module = llvm.new_module(ctx, &name);
             let builder = LLVMCreateBuilderInContext(ctx);
@@ -968,8 +979,8 @@ fn floor(args: &[String]) -> ExitCode {
             set_stage(ST_DROP);
             LLVMDisposeBuilder(builder);
             LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
         }
+        LLVMContextDispose(ctx);
         LLVMDisposePassBuilderOptions(opts);
         let peak_kb = vm_hwm_kb();
         let elapsed = started.elapsed().as_secs_f64();

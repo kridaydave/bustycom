@@ -79,6 +79,7 @@ cargo = os.path.join(REPO, "experiments/codegen-feed/Cargo.toml")
 text = open(cargo).read().replace(
     'llvm-sys = "231.0.3"',
     'llvm-sys = { version = "201.1.1", features = ["prefer-dynamic"] }')
+assert "201.1.1" in text, "the llvm-sys pin moved; update this swap before running"
 open(cargo, "w").write(text)
 for lock in ("experiments/codegen-feed/Cargo.lock",):
     try:
