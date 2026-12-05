@@ -1,11 +1,13 @@
 # frontend-1m — what rustc holds before codegen, at 1,000,000 lines
 
-The 1M-line fixture peaks at **8,393.9 MB** (`ru_maxrss`, `wait4`, kB/1024) and **6,093.5 MB** of
-that is resident before `codegen_crate` starts — 72.6% of the peak. `codegen_crate` and the LLVM work
-inside it own the other **2,300.4 MB**, which BUST-47 (its own pull request) measures and this
-directory does not touch.
-The pre-codegen 6 GB is what this directory decomposes, by phase and, where an instrument can name
-them, by object class.
+The 1M-line fixture peaks at **8,393.9 MB** on a plain build (`ru_maxrss`, `wait4`, kB/1024) and at
+8,492.5 MB with the pass table on, which is the arm this map is measured from (both inside the 2.30%
+rep spread below). Resident **before `codegen_crate` starts** is **5,787.5 MB**; the pre-codegen
+*peak* is **6,093.5 MB**, reached at the end of the CGU partition 305.9 MB later, and that is 71.75%
+of the ledger arm's peak. Everything after that boundary — the **2,606.4 MB** from codegen's start to
+the process peak — is `codegen_crate` and the LLVM work inside it, which BUST-47 (its own pull
+request) measures and this directory does not touch. The pre-codegen 6 GB is what this directory
+decomposes, by phase and, where an instrument can name them, by object class.
 
 Everything here is measured; nothing is carried in from a projection. Where a number is a difference
 of two measurements it says so, and every row says which instrument took it. The one model in the
@@ -36,21 +38,22 @@ moves by 59.3 MB and 1,901.6 MB on the same pairs. Every window's pair is in `re
 | `wait4 ru_maxrss` + a 20 ms `VmRSS` sampler | the process peak and its curve | measured |
 | `-Zself-profile` | an event per query | **dropped from the map**: see below |
 
-`-Zself-profile` was in the first 1M arm and is not in the map. At 2,000 lines it writes 132 KB of
-profile data and omits every codegen pass from its own inventory, so it cannot witness a table's
-completeness; with `-Zself-profile-events=all` it records them and writes 34 MB at 2,000 lines; and
-at 1M it costs **+1,901.6 MB of peak** (10,394.1 MB against 8,492.5 MB without it). A map measured
-with it is a map of a perturbed process. The arms carry both measurements: `frontend` has the
-profiler, `frontend_no_profile` does not, and the map is built from the second.
+`-Zself-profile` was in the first 1M arm and is not in the map, for a reason that is in the artifact:
+at 1M it writes a **1,710 MB** profile file and costs **+1,901.6 MB of peak** (10,394.1 MB against
+8,492.5 MB without it). A map measured with it is a map of a perturbed process. It is also not a
+completeness witness: at every rung its inventory has **55 of the 57 pass names** and is missing
+exactly `codegen_to_LLVM_IR` and `total` — `codegen_crate`, `LLVM_passes`, `serialize_dep_graph` and
+`finish_ongoing_codegen` are all there — so a check against its inventory would report a boundary row
+missing that the table has. `map.json` carries that count per rung. The arms hold both measurements:
+`frontend` has the profiler, `frontend_no_profile` does not, and the map is built from the second —
+which is also the pair the window repeatability is read from.
 
 ## The capture size that makes the table complete
 
 A `-Ztime-passes` table at tier scale is not 200 KB. On the memory job's 4-thread runner the 500k
 table is **20,334,402 B and 228,548 rows**, because lowering prints one `drop_ast` row per module;
 the 4 MB head capture the tier case allows sees **44,947 rows and `codegen_rows_in_table: 0`**.
-`capture-cut-500k.json` is that measurement (rep 1 of that artifact; the plan records 45,027 lines for
-a neighbouring rep, which is the same cut counted in lines rather than rows), re-derived from the
-whole table the run kept
+`capture-cut-500k.json` is that measurement, re-derived from the whole table the run kept
 (`runs/20261205T081752Z-costs10x/artifacts/500k_time_passes/stderr_full_rep1.txt`, CI run
 47497980635, `sha256 8089fd1c…`): the defect reproduces exactly, and the fix is to keep the whole
 stderr as its own artifact rather than size a capture.
@@ -63,8 +66,9 @@ and has to be kept whole.
 Completeness is asserted in the artifact, not assumed. For every rung `map.json` carries:
 
 * `rows_present` and `rows_in_file` — equal, or a row silently failed to parse;
-* `codegen_rows_in_table` — the count of `codegen_crate` / `codegen_to_LLVM_IR` rows, non-zero, so
-  the table provably reached the boundary this map is about;
+* `codegen_rows_in_table` — the count of codegen-phase rows (`codegen_crate`, `codegen_to_LLVM_IR`,
+  `LLVM_passes`, `finish_ongoing_codegen`; 4 at every rung), non-zero, so the table provably reached
+  the boundary this map is about;
 * `stderr_bytes` and `stderr_sha256` — the table is the whole stderr the process wrote, so no size
   cap decided what is in it;
 * the full `pass_names` list, so a rung's inventory can be compared with another's.
@@ -84,7 +88,7 @@ instrument on this toolchain names, and they are listed as windows rather than d
 The 1M rung is measured on the Colab runtime; 250k and 500k are measured on the same runtime with the
 same arm, so the slope is one series.
 
-### 1,000,000 lines: pre-codegen peak 6093.5 MB (72.59% of the 8393.9 MB process peak)
+### 1,000,000 lines: pre-codegen peak 6093.5 MB (71.75% of this arm's 8492.5 MB peak; the plain build of the same tier peaks at 8393.9 MB)
 
 #### The ledger (measured, telescopes to the peak)
 
@@ -130,8 +134,9 @@ same tier's `rlib` arm.
 **What the front end's 6 GB is, in one sentence:** a third of it (2,018.7 MB, 33.1%) is MIR build and
 borrow checking, a quarter of it (1,424.2 MB, 23.4%) is the expanded AST of which only 381.1 MB is
 node structs — the rest is the slice backing, idents and spans the node count does not name — and
-after those two, monomorphisation collection (994.4 MB, 16.3%) and type checking (659.4 MB, 10.8%)
-are the only other classes above 400 MB.
+after those two, monomorphisation collection (994.4 MB, 16.3%) and type checking (659.4 MB, 10.8%) are
+the only other windows above 250 MB — HIR is 487.1 MB of nodes inside a lowering window that nets to
+355.5 MB because dropping the AST pays for most of it.
 
 ## Slope per class
 
@@ -180,22 +185,31 @@ it and the AST residual far above that.
 ## What the flat store already covers
 
 The store's own arenas for the same 1,000,000-line ingest are 111.46 MB reserved / 99.65 MB payload
-(`store-1m.json`, from the `memory` job's tier point in CI run 47497980635). Compared with the rows
-above, on the same crate and the same lines:
+(`store-1m.json`, from the `memory` job's tier point in CI run 47497980635), and this block is
+rendered from it and the rows above rather than typed in:
 
-| front-end class | rustc at 1M | store row for it | what a rewrite would have to newly design |
-|---|---:|---:|---|
-| expanded AST | 1,424.2 MB (381.1 of it nodes) | none | whether to stream the parse and hold no AST at all, or give the AST an explicit row; today the AST is a rustc front-end object with no store equivalent |
-| MIR build + borrow checking | 2,018.7 MB | 9.13 MB of bodies (`body_arena_bytes`) | the 2 GB window is 20 kB per body against a 9 MB body row, so what the store holds is the bodies and not the borrow-check state; the rewrite must decide what of borrowck survives into an indexed row |
-| typeck (`Ty` + inference + `TypeckResults`) | 659.4 MB | 3.41 MB types + 0.0002 MB predicates | inference tables and `TypeckResults` have no row; a per-body row for them is new design, not a re-encoding |
-| HIR | 487.1 MB of nodes | 79.55 MB (`hir_arena_bytes`, 16 B per node against rustc's 50.5) | nothing new: the store already holds HIR more thinly than rustc holds it |
-| resolve / name resolution | 347.9 MB | 14.0 MB (`def_index_bytes`) | nothing new at the class level; spans and defs are already indexed |
-| monomorphisation collection | 994.4 MB | none | instances and symbol names are codegen-side state the store does not model at all |
-| symbol/CGU partition | 158.1 MB | none | belongs to the codegen phase a rewrite moves out of process |
-| lints/misc, parse, floor | 135.4 MB live | `files` + `strings` (5.38 MB) | nothing that changes the budget |
+| front-end class | rustc at 1M (MB) | store row | store (MB) | rustc / store | what a rewrite must newly design |
+|---|---:|---|---:|---:|---|
+| the rustc process itself | 32.5 | none | -- | -- | the store's process is a separate program; this floor is rustc's |
+| source text, token streams, the source map's line tables | 1.7 | `files_bytes`, `strings_bytes` | 5.38 | 0.3x | `files` holds the file table and `strings` the text; token streams are not held at all |
+| expanded AST | 1424.2 | none | -- | -- | the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row |
+| name resolution | 347.9 | `def_index_bytes` | 14.0 | 24.8x | `def_index` holds defs, signatures and impl headers, with spans resolved through it |
+| HIR lowering, net | 355.5 | `hir_arena_bytes` | 79.55 | 4.5x | HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc |
+| type checking | 659.4 | `type_arena_bytes`, `preds_bytes` | 3.41 | 193.4x | `types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row |
+| MIR build and borrow checking | 2018.7 | `body_arena_bytes` | 9.13 | 221.1x | `body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored |
+| lints, privacy, and the leftover analysis passes | 101.2 | none | -- | -- | lint and privacy state is rustc's, and has no store row |
+| monomorphisation collection | 994.4 | none | -- | -- | monomorphisation instances and symbol names are codegen-side state; nothing in the store models them |
+| symbol table and CGU partition | 158.1 | none | -- | -- | CGU and symbol tables belong to the codegen phase a rewrite moves out of process |
+| rmeta encode | -305.9 | none | -- | -- | decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts |
 
-One sentence per class, as above: **covered** means the store has a row and the question is
-re-encoding; **new design** means the store has no row and the rewrite has to invent one.
+Store totals for the same 1,000,000-line ingest: **111.46 MB reserved / 99.65 MB payload**; HIR row 79.55 MB over its own 3,261,385 counted nodes (24.4 B per node), bodies 9.13 MB over 104,526 bodies (87.0 B per body).
+
+Read the ratio column as "how many times the store's row is thinner than rustc's residency for that
+class", not as a per-object comparison: the store counts a folded path root per expression
+(3,261,385 counted nodes) where `-Zinput-stats` counts every HIR node (10,112,036), so its 24.4 B per
+counted node and rustc's 50.5 B per HIR node are different denominators and the whole-row ratio is the
+honest one. One sentence per class is the last column: **covered** means the store has a row and the
+work is re-encoding; **new design** means it has none and the rewrite has to invent one.
 
 ## Artifacts, and how to reproduce them
 

@@ -174,7 +174,75 @@ def _row(cls, kb, peak_kb, window, live, instrument, label, named, **extra):
     return row
 
 
-def rung(arms):
+# The store row that covers a window, and what a rewrite must newly design where
+# it does not. The percentages and ratios are computed from `store-1m.json` and
+# the map's own rows; nothing here is typed in.
+STORE_ROW = {
+    "expand": [],                 # the store keeps no AST
+    "mir": ["body_arena_bytes"],
+    "typeck": ["type_arena_bytes", "preds_bytes"],
+    "lower": ["hir_arena_bytes"],
+    "resolve": ["def_index_bytes"],
+    "mono": [],
+    "symbols": [],
+    "misc": [],
+    "parse": ["files_bytes", "strings_bytes"],
+    "floor": [],
+    "metadata": [],
+}
+
+
+def coverage(live_rows, all_rows, store):
+    """Per class: its bytes, the store row that covers it, and the ratio.
+
+    A class the store has no row for is reported with a `null` store figure
+    rather than a zero, and the `new` sentence says what a rewrite must decide.
+    The store's own node and body counts are carried beside its bytes so a
+    per-node figure is never quoted against a different denominator.
+    """
+    if not store:
+        return None
+    point = store.get("point") or {}
+    counts = {"hir_arena_bytes": point.get("hir_nodes_without_paths"),
+              "body_arena_bytes": point.get("bodies")}
+    # One row per window: the store's rows are per class, so a window split into
+    # a named part and a residual (the AST, the HIR) is summed back for the
+    # comparison and the split stays in the class table above.
+    windows, order = {}, []
+    for row in all_rows:
+        w = row["window"]
+        if w not in windows:
+            windows[w] = {"mb": 0.0, "live_at_peak": row["live_at_peak"], "class": []}
+            order.append(w)
+        windows[w]["mb"] = round(windows[w]["mb"] + row["mb"], 1)
+        windows[w]["class"].append(row["class"])
+    out = []
+    for w in order:
+        agg = windows[w]
+        keys = STORE_ROW.get(w)
+        if keys is None:
+            continue
+        store_mb = (round(sum(point.get(k) or 0 for k in keys) / 1e6, 2) if keys else None)
+        cover, note = classify(w)
+        entry = {"class": WINDOW_TEXT[w].split(":")[0], "mb": agg["mb"], "window": w,
+                 "live_at_peak": agg["live_at_peak"],
+                 "store_rows": keys, "store_mb": store_mb,
+                 "store_covered": bool(keys),
+                 "ratio": (round(agg["mb"] / store_mb, 1) if store_mb else None),
+                 "note": note}
+        if keys and len(keys) == 1 and keys[0] in counts and counts[keys[0]]:
+            entry["store_count"] = counts[keys[0]]
+            entry["store_bytes_per_item"] = round((point[keys[0]] / counts[keys[0]]), 1)
+        out.append(entry)
+    return {"source": store.get("source"), "point": {
+        k: point.get(k) for k in ("lines", "files", "reserved_bytes", "payload_bytes",
+                                  "hir_arena_bytes", "hir_nodes_without_paths",
+                                  "body_arena_bytes", "bodies", "type_arena_bytes",
+                                  "def_index_bytes", "strings_bytes", "files_bytes",
+                                  "preds_bytes")}, "rows": out}
+
+
+def rung(arms, store=None):
     # The ledger's arm is the one without `-Zself-profile`: that instrument
     # records an event per query and inflates the peak (measured at 1M: 10,394 MB
     # with it, 8,390 MB without). Where a rung was measured both ways, the map
@@ -245,6 +313,7 @@ def rung(arms):
                   "peak_diff_mb": round(mb(front["ru_maxrss_kb"]) - mb(profiled["ru_maxrss_kb"]), 1)}
     rlib = arms["arms"].get("rlib") or {}
     meta = arms["arms"].get("metadata") or {}
+    sp = (profiled or {}).get("self_profile") or {}
     live_rows = [r for r in rows if r["live_at_peak"]]
     summed = sum(r["mb"] for r in live_rows)
     out = {
@@ -255,8 +324,9 @@ def rung(arms):
         "ledger": led,
         "rows": rows,
         "pre_codegen_peak_mb": mb(peak_kb),
-        "pre_codegen_peak_pct_of_process_peak": round(
-            100.0 * peak_kb / rlib["ru_maxrss_kb"], 2) if rlib.get("ru_maxrss_kb") else None,
+        "pre_codegen_peak_pct_of_ledger_arm_peak": round(
+            100.0 * peak_kb / front["ru_maxrss_kb"], 2) if front.get("ru_maxrss_kb") else None,
+        "ledger_arm_peak_mb": mb(front["ru_maxrss_kb"]),
         "process_peak_mb": mb(rlib["ru_maxrss_kb"]) if rlib.get("ru_maxrss_kb") else None,
         "process_peak_arm": "rlib",
         "sampler_agreement_pct": (round(100.0 * abs(front["sampler_peak_kb"]
@@ -271,13 +341,16 @@ def rung(arms):
         "remainder_mb": round(mb(peak_kb) - summed, 1),
         "unattributed_by_class_mb": round(sum(r["mb"] for r in live_rows
                                               if not r["named_class"]), 1),
+        "coverage": coverage(live_rows, rows, store),
         "transient_rows_mb": round(sum(r["mb"] for r in rows if not r["live_at_peak"]), 1),
         "metadata_sections": (meta.get("meta_stats") or {}).get("sections"),
         "metadata_sections_total_bytes": (meta.get("meta_stats") or {}).get("total_bytes"),
         "self_profile": {
-            "labels": len((front.get("self_profile") or {}).get("labels") or []),
-            "table_names_missing_from_self_profile":
-                (front.get("self_profile") or {}).get("table_names_missing"),
+            "arm": "frontend" if profiled is not None else None,
+            "labels": len(sp.get("labels") or []),
+            "profile_bytes": sp.get("bytes"),
+            "table_names_present": len(sp.get("table_names_present") or []),
+            "table_names_missing": sp.get("table_names_missing"),
         },
         "ledger_arm": key,
         "repeatability": repeat,
@@ -324,10 +397,14 @@ def baseline_peaks(paths, lines="1000000"):
 
 def build(args):
     rungs = {}
+    store = None
+    if args.store and os.path.exists(args.store):
+        with open(args.store) as f:
+            store = json.load(f)
     for spec in args.arms:
         tier, path = spec.split("=", 1)
         with open(path) as f:
-            rungs[int(tier)] = rung(json.load(f))
+            rungs[int(tier)] = rung(json.load(f), store)
     tiers = sorted(rungs)
     base = rungs[tiers[-1]]
     slopes = {}
@@ -377,13 +454,11 @@ def build(args):
         "level": "shared vCPU: free Colab CPU runtime, 2 cores, one rep per arm",
         "can_claim_differences": False,
         "claimable": "RSS (kB/1024) and byte counts; wall is recorded and never claimed",
-        "sampler_vs_wait4_pct": {str(t): round(100.0 * abs(
-            rungs[t]["ledger"]["pre_codegen_peak_kb"]) and 0.0, 2) for t in tiers},
+        "sampler_vs_wait4_pct": {},
         "cross_check": None,
     }
     for t in tiers:
-        run = rungs[t]
-        d = run.get("sampler_agreement_pct")
+        d = rungs[t].get("sampler_agreement_pct")
         if d is not None:
             noise["sampler_vs_wait4_pct"][str(t)] = d
     if args.baseline_logs:
@@ -422,9 +497,11 @@ def render_table(built):
     """
     top = str(built["tiers"][-1])
     run = built["rungs"][top]
-    out = ["### %s lines: pre-codegen peak %s MB (%s%% of the %s MB process peak)"
+    out = ["### %s lines: pre-codegen peak %s MB (%s%% of this arm's %s MB peak; the plain build of "
+           "the same tier peaks at %s MB)"
            % ("{:,}".format(int(top)), run["pre_codegen_peak_mb"],
-              run["pre_codegen_peak_pct_of_process_peak"], run["process_peak_mb"]), "",
+              run["pre_codegen_peak_pct_of_ledger_arm_peak"], run["ledger_arm_peak_mb"],
+              run["process_peak_mb"]), "",
            "#### The ledger (measured, telescopes to the peak)", "",
            render_ledger(run), "",
            "#### The classes", "",
@@ -443,6 +520,35 @@ def render_table(built):
                % (run["sum_of_live_rows_mb"], run["pre_codegen_peak_mb"],
                   run["remainder_mb"], run["unattributed_by_class_mb"],
                   run["transient_rows_mb"]))
+    return "\n".join(out) + "\n"
+
+
+def render_coverage(built):
+    """The store-coverage block, rendered from the artifact and `store-1m.json`."""
+    run = built["rungs"][str(built["tiers"][-1])]
+    cov = run.get("coverage")
+    if not cov:
+        return "_no store artifact was given, so this block has nothing to render_\n"
+    p = cov["point"]
+    out = ["| front-end class | rustc at 1M (MB) | store row | store (MB) | rustc / store | what a rewrite must newly design |",
+           "|---|---:|---|---:|---:|---|"]
+    for row in cov["rows"]:
+        store = ", ".join("`%s`" % k for k in row["store_rows"]) if row["store_rows"] else "none"
+        out.append("| %s | %s | %s | %s | %s | %s |" % (
+            row["class"].split(" -- ")[0].split(":")[0][:60], row["mb"], store,
+            row["store_mb"] if row["store_mb"] is not None else "--",
+            ("%sx" % row["ratio"]) if row["ratio"] else "--",
+            row["note"]))
+    out.append("")
+    out.append("Store totals for the same 1,000,000-line ingest: **%s MB reserved / %s MB payload**; "
+               "HIR row %s MB over its own %s counted nodes (%s B per node), bodies %s MB over %s bodies "
+               "(%s B per body)."
+               % (round(p["reserved_bytes"] / 1e6, 2), round(p["payload_bytes"] / 1e6, 2),
+                  round(p["hir_arena_bytes"] / 1e6, 2),
+                  "{:,}".format(p["hir_nodes_without_paths"]),
+                  round(p["hir_arena_bytes"] / p["hir_nodes_without_paths"], 1),
+                  round(p["body_arena_bytes"] / 1e6, 2), "{:,}".format(p["bodies"]),
+                  round(p["body_arena_bytes"] / p["bodies"], 0)))
     return "\n".join(out) + "\n"
 
 
@@ -495,7 +601,8 @@ def main(argv=None):
         diffs = []
         for key in sorted(set(old.get("rungs", {})) | set(built.get("rungs", {}))):
             o, n = old["rungs"].get(key, {}), built["rungs"].get(key, {})
-            for field in ("pre_codegen_peak_mb", "process_peak_mb", "sum_of_rows_mb"):
+            for field in ("pre_codegen_peak_mb", "process_peak_mb", "sum_of_live_rows_mb",
+                          "ledger_arm_peak_mb"):
                 if o.get(field) != n.get(field):
                     diffs.append("%s %s: %s -> %s" % (key, field, o.get(field), n.get(field)))
             orows = {r["class"]: r.get("mb") for r in o.get("rows", [])}
@@ -516,6 +623,7 @@ def main(argv=None):
     with open(os.path.join(args.out, "table.md"), "w") as f:
         f.write(render_table(built))
         f.write("\n" + render_slopes(built))
+        f.write("\n" + render_coverage(built))
     print(json.dumps({"map": path, "tiers": built["tiers"]}))
     return 0
 

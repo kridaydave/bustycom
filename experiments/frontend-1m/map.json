@@ -403,7 +403,8 @@
     }
    ],
    "pre_codegen_peak_mb": 1608.0,
-   "pre_codegen_peak_pct_of_process_peak": 67.32,
+   "pre_codegen_peak_pct_of_ledger_arm_peak": 68.86,
+   "ledger_arm_peak_mb": 2335.2,
    "process_peak_mb": 2388.6,
    "process_peak_arm": "rlib",
    "sampler_agreement_pct": 0.312,
@@ -413,6 +414,163 @@
    "sum_of_live_rows_mb": 1608.0,
    "remainder_mb": 0.0,
    "unattributed_by_class_mb": 1391.1,
+   "coverage": {
+    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "point": {
+     "lines": 1000000,
+     "files": 8570,
+     "reserved_bytes": 111462744,
+     "payload_bytes": 99649502,
+     "hir_arena_bytes": 79552496,
+     "hir_nodes_without_paths": 3261385,
+     "body_arena_bytes": 9129628,
+     "bodies": 104526,
+     "type_arena_bytes": 3408180,
+     "def_index_bytes": 13995248,
+     "strings_bytes": 5308416,
+     "files_bytes": 68560,
+     "preds_bytes": 216
+    },
+    "rows": [
+     {
+      "class": "the rustc process itself",
+      "mb": 32.5,
+      "window": "floor",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the store's process is a separate program; this floor is rustc's"
+     },
+     {
+      "class": "source text, token streams, the source map's line tables",
+      "mb": 1.7,
+      "window": "parse",
+      "live_at_peak": true,
+      "store_rows": [
+       "files_bytes",
+       "strings_bytes"
+      ],
+      "store_mb": 5.38,
+      "store_covered": true,
+      "ratio": 0.3,
+      "note": "`files` holds the file table and `strings` the text; token streams are not held at all"
+     },
+     {
+      "class": "expanded AST",
+      "mb": 375.2,
+      "window": "expand",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row"
+     },
+     {
+      "class": "name resolution",
+      "mb": 91.3,
+      "window": "resolve",
+      "live_at_peak": true,
+      "store_rows": [
+       "def_index_bytes"
+      ],
+      "store_mb": 14.0,
+      "store_covered": true,
+      "ratio": 6.5,
+      "note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it"
+     },
+     {
+      "class": "HIR lowering, net",
+      "mb": 112.1,
+      "window": "lower",
+      "live_at_peak": true,
+      "store_rows": [
+       "hir_arena_bytes"
+      ],
+      "store_mb": 79.55,
+      "store_covered": true,
+      "ratio": 1.4,
+      "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+      "store_count": 3261385,
+      "store_bytes_per_item": 24.4
+     },
+     {
+      "class": "type checking",
+      "mb": 179.9,
+      "window": "typeck",
+      "live_at_peak": true,
+      "store_rows": [
+       "type_arena_bytes",
+       "preds_bytes"
+      ],
+      "store_mb": 3.41,
+      "store_covered": true,
+      "ratio": 52.8,
+      "note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row"
+     },
+     {
+      "class": "MIR build and borrow checking",
+      "mb": 483.0,
+      "window": "mir",
+      "live_at_peak": true,
+      "store_rows": [
+       "body_arena_bytes"
+      ],
+      "store_mb": 9.13,
+      "store_covered": true,
+      "ratio": 52.9,
+      "note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+      "store_count": 104526,
+      "store_bytes_per_item": 87.3
+     },
+     {
+      "class": "lints, privacy, and the leftover analysis passes",
+      "mb": 26.7,
+      "window": "misc",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "lint and privacy state is rustc's, and has no store row"
+     },
+     {
+      "class": "monomorphisation collection",
+      "mb": 260.3,
+      "window": "mono",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them"
+     },
+     {
+      "class": "symbol table and CGU partition",
+      "mb": 45.3,
+      "window": "symbols",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"
+     },
+     {
+      "class": "rmeta encode",
+      "mb": -53.7,
+      "window": "metadata",
+      "live_at_peak": false,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"
+     }
+    ]
+   },
    "transient_rows_mb": -53.7,
    "metadata_sections": {
     "tables": 11025139,
@@ -445,8 +603,14 @@
    },
    "metadata_sections_total_bytes": 24766931,
    "self_profile": {
-    "labels": 0,
-    "table_names_missing_from_self_profile": null
+    "arm": "frontend",
+    "labels": 1793,
+    "profile_bytes": 427993012,
+    "table_names_present": 55,
+    "table_names_missing": [
+     "codegen_to_LLVM_IR",
+     "total"
+    ]
    },
    "ledger_arm": "frontend_no_profile",
    "repeatability": {
@@ -939,7 +1103,8 @@
     }
    ],
    "pre_codegen_peak_mb": 3108.0,
-   "pre_codegen_peak_pct_of_process_peak": 70.53,
+   "pre_codegen_peak_pct_of_ledger_arm_peak": 69.43,
+   "ledger_arm_peak_mb": 4476.2,
    "process_peak_mb": 4406.9,
    "process_peak_arm": "rlib",
    "sampler_agreement_pct": 0.572,
@@ -949,6 +1114,163 @@
    "sum_of_live_rows_mb": 3108.1,
    "remainder_mb": -0.1,
    "unattributed_by_class_mb": 2673.9,
+   "coverage": {
+    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "point": {
+     "lines": 1000000,
+     "files": 8570,
+     "reserved_bytes": 111462744,
+     "payload_bytes": 99649502,
+     "hir_arena_bytes": 79552496,
+     "hir_nodes_without_paths": 3261385,
+     "body_arena_bytes": 9129628,
+     "bodies": 104526,
+     "type_arena_bytes": 3408180,
+     "def_index_bytes": 13995248,
+     "strings_bytes": 5308416,
+     "files_bytes": 68560,
+     "preds_bytes": 216
+    },
+    "rows": [
+     {
+      "class": "the rustc process itself",
+      "mb": 32.5,
+      "window": "floor",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the store's process is a separate program; this floor is rustc's"
+     },
+     {
+      "class": "source text, token streams, the source map's line tables",
+      "mb": 1.7,
+      "window": "parse",
+      "live_at_peak": true,
+      "store_rows": [
+       "files_bytes",
+       "strings_bytes"
+      ],
+      "store_mb": 5.38,
+      "store_covered": true,
+      "ratio": 0.3,
+      "note": "`files` holds the file table and `strings` the text; token streams are not held at all"
+     },
+     {
+      "class": "expanded AST",
+      "mb": 718.0,
+      "window": "expand",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row"
+     },
+     {
+      "class": "name resolution",
+      "mb": 178.1,
+      "window": "resolve",
+      "live_at_peak": true,
+      "store_rows": [
+       "def_index_bytes"
+      ],
+      "store_mb": 14.0,
+      "store_covered": true,
+      "ratio": 12.7,
+      "note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it"
+     },
+     {
+      "class": "HIR lowering, net",
+      "mb": 234.3,
+      "window": "lower",
+      "live_at_peak": true,
+      "store_rows": [
+       "hir_arena_bytes"
+      ],
+      "store_mb": 79.55,
+      "store_covered": true,
+      "ratio": 2.9,
+      "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+      "store_count": 3261385,
+      "store_bytes_per_item": 24.4
+     },
+     {
+      "class": "type checking",
+      "mb": 284.6,
+      "window": "typeck",
+      "live_at_peak": true,
+      "store_rows": [
+       "type_arena_bytes",
+       "preds_bytes"
+      ],
+      "store_mb": 3.41,
+      "store_covered": true,
+      "ratio": 83.5,
+      "note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row"
+     },
+     {
+      "class": "MIR build and borrow checking",
+      "mb": 1011.1,
+      "window": "mir",
+      "live_at_peak": true,
+      "store_rows": [
+       "body_arena_bytes"
+      ],
+      "store_mb": 9.13,
+      "store_covered": true,
+      "ratio": 110.7,
+      "note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+      "store_count": 104526,
+      "store_bytes_per_item": 87.3
+     },
+     {
+      "class": "lints, privacy, and the leftover analysis passes",
+      "mb": 53.7,
+      "window": "misc",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "lint and privacy state is rustc's, and has no store row"
+     },
+     {
+      "class": "monomorphisation collection",
+      "mb": 505.6,
+      "window": "mono",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them"
+     },
+     {
+      "class": "symbol table and CGU partition",
+      "mb": 88.5,
+      "window": "symbols",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"
+     },
+     {
+      "class": "rmeta encode",
+      "mb": -137.7,
+      "window": "metadata",
+      "live_at_peak": false,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"
+     }
+    ]
+   },
    "transient_rows_mb": -137.7,
    "metadata_sections": {
     "tables": 22058311,
@@ -981,8 +1303,14 @@
    },
    "metadata_sections_total_bytes": 49903759,
    "self_profile": {
-    "labels": 0,
-    "table_names_missing_from_self_profile": null
+    "arm": "frontend",
+    "labels": 1871,
+    "profile_bytes": 855526178,
+    "table_names_present": 55,
+    "table_names_missing": [
+     "codegen_to_LLVM_IR",
+     "total"
+    ]
    },
    "ledger_arm": "frontend_no_profile",
    "repeatability": {
@@ -1475,7 +1803,8 @@
     }
    ],
    "pre_codegen_peak_mb": 6093.5,
-   "pre_codegen_peak_pct_of_process_peak": 72.59,
+   "pre_codegen_peak_pct_of_ledger_arm_peak": 71.75,
+   "ledger_arm_peak_mb": 8492.5,
    "process_peak_mb": 8393.9,
    "process_peak_arm": "rlib",
    "sampler_agreement_pct": 0.003,
@@ -1485,6 +1814,163 @@
    "sum_of_live_rows_mb": 6093.6,
    "remainder_mb": -0.1,
    "unattributed_by_class_mb": 5225.4,
+   "coverage": {
+    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "point": {
+     "lines": 1000000,
+     "files": 8570,
+     "reserved_bytes": 111462744,
+     "payload_bytes": 99649502,
+     "hir_arena_bytes": 79552496,
+     "hir_nodes_without_paths": 3261385,
+     "body_arena_bytes": 9129628,
+     "bodies": 104526,
+     "type_arena_bytes": 3408180,
+     "def_index_bytes": 13995248,
+     "strings_bytes": 5308416,
+     "files_bytes": 68560,
+     "preds_bytes": 216
+    },
+    "rows": [
+     {
+      "class": "the rustc process itself",
+      "mb": 32.5,
+      "window": "floor",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the store's process is a separate program; this floor is rustc's"
+     },
+     {
+      "class": "source text, token streams, the source map's line tables",
+      "mb": 1.7,
+      "window": "parse",
+      "live_at_peak": true,
+      "store_rows": [
+       "files_bytes",
+       "strings_bytes"
+      ],
+      "store_mb": 5.38,
+      "store_covered": true,
+      "ratio": 0.3,
+      "note": "`files` holds the file table and `strings` the text; token streams are not held at all"
+     },
+     {
+      "class": "expanded AST",
+      "mb": 1424.2,
+      "window": "expand",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row"
+     },
+     {
+      "class": "name resolution",
+      "mb": 347.9,
+      "window": "resolve",
+      "live_at_peak": true,
+      "store_rows": [
+       "def_index_bytes"
+      ],
+      "store_mb": 14.0,
+      "store_covered": true,
+      "ratio": 24.8,
+      "note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it"
+     },
+     {
+      "class": "HIR lowering, net",
+      "mb": 355.5,
+      "window": "lower",
+      "live_at_peak": true,
+      "store_rows": [
+       "hir_arena_bytes"
+      ],
+      "store_mb": 79.55,
+      "store_covered": true,
+      "ratio": 4.5,
+      "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+      "store_count": 3261385,
+      "store_bytes_per_item": 24.4
+     },
+     {
+      "class": "type checking",
+      "mb": 659.4,
+      "window": "typeck",
+      "live_at_peak": true,
+      "store_rows": [
+       "type_arena_bytes",
+       "preds_bytes"
+      ],
+      "store_mb": 3.41,
+      "store_covered": true,
+      "ratio": 193.4,
+      "note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row"
+     },
+     {
+      "class": "MIR build and borrow checking",
+      "mb": 2018.7,
+      "window": "mir",
+      "live_at_peak": true,
+      "store_rows": [
+       "body_arena_bytes"
+      ],
+      "store_mb": 9.13,
+      "store_covered": true,
+      "ratio": 221.1,
+      "note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+      "store_count": 104526,
+      "store_bytes_per_item": 87.3
+     },
+     {
+      "class": "lints, privacy, and the leftover analysis passes",
+      "mb": 101.2,
+      "window": "misc",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "lint and privacy state is rustc's, and has no store row"
+     },
+     {
+      "class": "monomorphisation collection",
+      "mb": 994.4,
+      "window": "mono",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them"
+     },
+     {
+      "class": "symbol table and CGU partition",
+      "mb": 158.1,
+      "window": "symbols",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"
+     },
+     {
+      "class": "rmeta encode",
+      "mb": -305.9,
+      "window": "metadata",
+      "live_at_peak": false,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"
+     }
+    ]
+   },
    "transient_rows_mb": -305.9,
    "metadata_sections": {
     "tables": 55683142,
@@ -1517,8 +2003,14 @@
    },
    "metadata_sections_total_bytes": 111663640,
    "self_profile": {
-    "labels": 0,
-    "table_names_missing_from_self_profile": null
+    "arm": "frontend",
+    "labels": 3733,
+    "profile_bytes": 1710160175,
+    "table_names_present": 55,
+    "table_names_missing": [
+     "codegen_to_LLVM_IR",
+     "total"
+    ]
    },
    "ledger_arm": "frontend_no_profile",
    "repeatability": {

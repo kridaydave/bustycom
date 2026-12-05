@@ -71,12 +71,20 @@ class FrontendMapTest(unittest.TestCase):
             os.unlink(path)
         self.assertNotEqual(changed, _committed())
 
-    def test_the_readme_block_is_rendered_from_the_artifact(self):
-        rendered = _map_module().render_table(_committed()).strip()
+    def test_every_readme_block_is_rendered_from_the_artifact(self):
+        # Three blocks, three renderers: the map, the slopes and the store
+        # coverage. A check that re-renders only the first leaves the other two
+        # free to drift, which is exactly what happened once.
+        mod = _map_module()
+        committed = _committed()
         with open(os.path.join(EXP, "README.md")) as f:
             readme = f.read()
-        self.assertIn(rendered, readme,
-                      "the README's map block is not map.json's block")
+        for name, render in (("map", mod.render_table),
+                             ("slopes", mod.render_slopes),
+                             ("coverage", mod.render_coverage)):
+            self.assertIn(render(committed).strip(), readme,
+                          "the README's %s block is not map.json's %s block"
+                          % (name, name))
 
     def test_the_block_names_every_artifact_it_is_rendered_from(self):
         with open(os.path.join(EXP, "README.md")) as f:
@@ -84,6 +92,16 @@ class FrontendMapTest(unittest.TestCase):
         for name in ("arms-250000.json", "arms-500000.json", "arms-1000000.json",
                      "store-1m.json", "capture-cut-500k.json"):
             self.assertIn(name, readme, "the README does not name %s" % name)
+
+    def test_a_moved_slope_or_coverage_number_fails(self):
+        committed = _committed()
+        mod = _map_module()
+        blocks = [mod.render_slopes(committed), mod.render_coverage(committed)]
+        self.assertTrue(all(blocks), "a renderer produced nothing")
+        moved = json.loads(json.dumps(committed))
+        top = moved["slopes"]["MIR build and borrow checking: bodies, CFGs, borrow sets"]
+        top["mb_per_mloc"] += 1.0
+        self.assertNotIn(mod.render_slopes(moved).strip(), mod.render_slopes(committed).strip())
 
     def test_the_ledger_reconciles_to_the_peak(self):
         for tier in TIERS:
