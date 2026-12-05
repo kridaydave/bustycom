@@ -12,6 +12,8 @@ experiment directory, breaks exactly one thing, and requires exit 2:
   and a value another block already holds;
 - a log missing, empty, or carrying no `RESULT` row (fail, never skip);
 - an evidence file with no trim header, so the trimming sentence would be typed;
+- a ledger row (BS-3/BS-5) quoting a figure the page does not print, or one whose
+  operands do not divide to it;
 - a predicate asked about an empty subject (the `NoSubject` self-check);
 - the check missing from the job every merge waits on.
 
@@ -32,6 +34,7 @@ CHECKER = os.path.join(HERE, "check_1m_baseline.py")
 EXPERIMENT = os.path.join(ROOT, "experiments", "1m-baseline")
 README = os.path.join(EXPERIMENT, "README.md")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
+LEDGER = os.path.join(ROOT, "docs", "claim-ledger.md")
 LOGS = ("01-runtime-specs-and-toolchain.log", "02-fixture-fingerprints.log",
         "03-750k-arms.log", "03-1m-arms.log", "04-1m-rlib-rep1.log",
         "04b-1m-rlib-rep2.log")
@@ -120,6 +123,33 @@ class Gate(unittest.TestCase):
                   "# the pass table")
         code, output = self.gate()
         self.assert_fails(code, output, "carries no trim header")
+
+    def test_ledger_row_drifting_from_the_page_fails(self):
+        ledger = os.path.join(self.tmp, "claim-ledger.md")
+        shutil.copyfile(LEDGER, ledger)
+        with open(ledger, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("195,604 kB ÷ 8,518,232 kB** at 1M (2.30%)", text)
+        with open(ledger, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("195,604 kB ÷ 8,518,232 kB** at 1M (2.30%)",
+                                      "195,604 kB ÷ 8,518,232 kB** at 1M (2.31%)", 1))
+        code, output = self.gate(None, None, "--ledger", ledger)
+        self.assert_fails(code, output, "drifted from the page")
+
+    def test_ledger_row_without_its_operands_fails(self):
+        ledger = os.path.join(self.tmp, "claim-ledger.md")
+        shutil.copyfile(LEDGER, ledger)
+        with open(ledger, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(ledger, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("98,768 kB ÷ 6,558,884 kB** at 750k (1.51%)",
+                                      "**1.51%** at 750k", 1))
+        code, output = self.gate(None, None, "--ledger", ledger)
+        self.assert_fails(code, output, "BS-3")
+
+    def test_missing_ledger_fails(self):
+        code, output = self.gate(None, None, "--ledger", os.path.join(self.tmp, "absent.md"))
+        self.assert_fails(code, output, "is missing")
 
     def test_missing_log_fails_rather_than_skipping(self):
         for name in LOGS + EVIDENCE:

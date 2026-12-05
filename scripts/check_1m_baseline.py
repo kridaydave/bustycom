@@ -21,6 +21,10 @@ D-20/D-21). Four rules follow from that, and each is enforced below:
   that could see an empty subject is asked to fail on one (`self_test`);
 - **each percentage prints the operands it divides**, in one unit, and the
   check fails when they do not divide to it;
+- **the ledger rows that quote the page (BS-3, BS-5) are read too**: a row free
+  to drift from the page is how this defect crossed in the first place, so a row
+  that quotes a figure the page does not print, or whose operands do not divide
+  to the figure it quotes, fails;
 - **the prose carries no figure at all**: every number lives in a block that
   re-derives it from a log, and the prose points at the block. A rule of
   "the token appears in some block" was not enough -- a prose copy sat outside
@@ -46,6 +50,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DEFAULT_EXPERIMENT = os.path.join(ROOT, "experiments", "1m-baseline")
 DEFAULT_README = os.path.join(DEFAULT_EXPERIMENT, "README.md")
+DEFAULT_LEDGER = os.path.join(ROOT, "docs", "claim-ledger.md")
 
 # The date the run happened, from the BUST-39 report. No log carries a
 # timestamp, so this is the one figure in the blocks that is typed rather than
@@ -56,6 +61,11 @@ MEASURED_ON = "2026-12-04"
 TARGET_MULTIPLE = "10×"
 
 SECTIONS = ("runtime", "fixture", "arms", "peak", "ceiling")
+# The ledger rows that quote this page's spreads and deltas. A row free to
+# drift from the page is how D-20/D-21 crossed in the first place, so the check
+# reads them: the row cannot quote a figure the page does not print, and the
+# figure it quotes has to divide from the operands the row prints beside it.
+LEDGER_ROWS = ("BS-3", "BS-5")
 BEGIN = ("<!-- 1m-baseline:%s rendered from logs/ and evidence/ by "
          "scripts/check_1m_baseline.py; re-derived and compared by the same script -->")
 END = "<!-- /1m-baseline:%s -->"
@@ -685,7 +695,33 @@ def prose_figures(text, spans):
     return found
 
 
-def check(readme, m):
+def ledger_row(text, rid):
+    for line in text.splitlines():
+        if line.startswith("| %s |" % rid):
+            return line
+    raise NoSubject("docs/claim-ledger.md carries no %s row to compare with the page" % rid)
+
+
+def ledger_problems(rendered, ledger_text):
+    """The ledger's quoted figures, against the page they quote."""
+    problems = []
+    cells = {}
+    for rid in LEDGER_ROWS:
+        cells[rid] = ledger_row(ledger_text, rid).split("|")[2]
+        problems += ["docs/claim-ledger.md %s quotes %s" % (rid, problem)
+                     for problem in basis_problems(cells[rid])]
+    quoted = " ".join(cells.values())
+    normal = lambda values: {v.replace("\u2212", "-").strip() for v in values}
+    have = normal(PERCENT.findall(quoted))
+    for value in sorted(normal(PERCENT.findall(rendered["arms"]))):
+        if value not in have:
+            problems.append("the page prints %s%% and the ledger's %s rows quote only %s, so the"
+                            " row has drifted from the page"
+                            % (value, "/".join(LEDGER_ROWS), ", ".join(sorted(have))))
+    return problems
+
+
+def check(readme, m, ledger_text=None):
     """The page against a re-render of its own logs."""
     problems = []
     rendered = render_all(m)
@@ -709,6 +745,8 @@ def check(readme, m):
                         " nothing re-derives it" % (token, number))
     problems += basis_problems("\n".join(readme[start:end] for start, end in spans.values()))
     problems += invariants(m)
+    if ledger_text is not None:
+        problems += ledger_problems(rendered, ledger_text)
     return problems
 
 
@@ -746,7 +784,7 @@ def invariants(m):
     return problems
 
 
-def mutations(readme, m):
+def mutations(readme, m, ledger_text=None):
     """Every numeric token in the blocks, changed: the check must fail on each."""
     caught, missed = [], []
     spans = [block(readme, key) for key in SECTIONS]
@@ -761,7 +799,7 @@ def mutations(readme, m):
                 continue
             changed = (readme[:start] + carried[:match.start()] + mutated
                        + carried[match.end():] + readme[end:])
-            if check(changed, m):
+            if check(changed, m, ledger_text):
                 caught.append(token)
             else:
                 missed.append(token)
@@ -804,6 +842,8 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--readme", default=DEFAULT_README)
     parser.add_argument("--root", default=DEFAULT_EXPERIMENT)
+    parser.add_argument("--ledger", default=DEFAULT_LEDGER,
+                        help="docs/claim-ledger.md, whose BS-3/BS-5 rows quote this page")
     parser.add_argument("--mutate", action="store_true")
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--text", action="store_true")
@@ -824,6 +864,7 @@ def main(argv=None):
         return 2
     try:
         readme = read_text(args.readme, os.path.relpath(args.readme, ROOT))
+        ledger_text = read_text(args.ledger, os.path.relpath(args.ledger, ROOT))
     except NoSubject as exc:
         emit({"ok": False, "error": str(exc)}, "FAIL: %s" % exc)
         return 2
@@ -836,16 +877,16 @@ def main(argv=None):
             return 2
         with open(args.readme, "w", encoding="utf-8") as handle:
             handle.write(text)
-        problems = check(text, m)
+        problems = check(text, m, ledger_text)
         emit({"ok": not problems, "written": list(SECTIONS), "problems": problems},
              "wrote %d blocks%s" % (len(SECTIONS),
                                    "" if not problems else "\n" + "\n".join(problems)))
         return 0 if not problems else 2
 
-    problems = self_test() + check(readme, m)
+    problems = self_test() + check(readme, m, ledger_text)
     caught, missed = [], []
     if args.mutate:
-        caught, missed = mutations(readme, m)
+        caught, missed = mutations(readme, m, ledger_text)
         if not caught:
             problems.append("the mutation test caught no number, so it tested nothing")
         if missed:
