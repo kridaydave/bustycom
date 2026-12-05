@@ -136,6 +136,21 @@ class GenericsCostTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("raw.jsonl derives", out)
 
+    def test_two_arms_with_different_digests_are_an_error(self):
+        """The page says every arm produced the same bytes; a set that holds two values must fail."""
+        path = os.path.join(self.copy, "results", "raw.jsonl")
+        with open(path) as fh:
+            recs = [json.loads(line) for line in fh if line.strip()]
+        for rec in recs:
+            if rec["kind"] == "timing" and rec["stage"] == "B/mix":
+                rec["digest"] += 1
+                break
+        with open(path, "w") as fh:
+            fh.write("\n".join(json.dumps(r) for r in recs) + "\n")
+        code, out = run(self.copy, "--check")
+        self.assertEqual(code, 2, out)
+        self.assertIn("different digests", out)
+
     def test_the_build_record_carries_the_sha_it_was_measured_at(self):
         with open(os.path.join(EXP, "results", "inspection.json")) as fh:
             inspect = json.load(fh)

@@ -135,6 +135,11 @@ def figures():
     digests = {}
     for rec in timing:
         digests.setdefault(rec["stage"], set()).add(rec["digest"])
+    # "every arm produces the same digest" is a claim about every stage with a digest: a
+    # stage whose arms disagree is a defect, not a set to print.
+    for stage, seen in digests.items():
+        if len(seen) != 1:
+            bad.append(f"{stage}: the arms produced {len(seen)} different digests {sorted(seen)}")
     loads = [float(r["load"][0]) for r in timing if r.get("load")]
 
     data = {

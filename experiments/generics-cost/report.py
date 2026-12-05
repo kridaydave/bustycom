@@ -69,9 +69,10 @@ def page(data):
     o.append("# E1 — what the dialect costs at runtime")
     o.append("")
     o.append("The 10× programme's remaining language decision is polymorphic generics: dictionary")
-    o.append("passing instead of monomorphisation. BUST-11 put the type index at 15–29 MB at 1M lines,")
-    o.append("so the index no longer forces that call — which makes the runtime price the only price")
-    o.append("left to weigh. Nobody had measured it here. This is that measurement.")
+    o.append("passing instead of monomorphisation. BUST-11 put the type index at 15–29 MB at 1M lines")
+    o.append("(upstream, not re-measured here — ledger FS-17), so the index no longer forces that call,")
+    o.append("which makes the runtime price the only price left to weigh. Nobody had measured it here.")
+    o.append("This is that measurement.")
     o.append("")
     o.append(f"**Headline: the dialect costs up to {max(dispatch):.2f}× on dispatch-dominated loops,")
     o.append(f"{min(full):.2f}–{max(full):.2f}× when allocation dominates, and at most {max(codec):.0%} when")
@@ -99,21 +100,23 @@ def page(data):
     o.append("")
     o.append("| | |")
     o.append("|---|---|")
-    o.append(f"| Host | poopmachine, {bench['host']['cpu']}, 2 cores / 4 threads, 7.7 GB |")
+    o.append(f"| Host | poopmachine, {bench['host']['cpu']}, 2 cores / 4 threads |")
     o.append(f"| Kernel | {bench['host']['kernel']} |")
     o.append(f"| Compiler | {bench['host']['rustc']}, LLVM {inspect['llvm']} |")
     o.append("| Flags | `-Copt-level=3 -Clto=thin -Ccodegen-units=16` (cargo `--release`, set in "
              "`Cargo.toml`) |")
     o.append(f"| Noise | `busty doctor`: `noise.level: {inspect['noise']}`, "
              f"`can_claim_differences: false`; `{inspect['governor']}` governor, clock "
-             f"{bench['host']['freq_mhz_before']} MHz at each session's start (section 7). The load "
+             f"{bench['host']['freq_mhz_before']} MHz at the start of the one session whose record is "
+             f"kept (section 7). The load "
              "across sessions and the device-drop count of the measurement thread are in no "
              "committed artifact: the rows here span load1 "
              f"{min(loads):.2f}–{max(loads):.2f}, and ledger row GC-12 records the gap |")
     o.append("| Pinning | every run `taskset -c 2` |")
-    o.append(f"| Repeats | interleaved rounds, variant order flipped each round, min of 3 calls per "
-             f"variant per round; {min(rounds)}–{max(rounds)} paired samples per cell, pooled over "
-             f"the sessions |")
+    o.append(f"| Repeats | interleaved rounds, variant order flipped each round, each call the "
+             f"minimum of that variant's inner repeats in the round (3 in every session but the "
+             f"three short ones, which used 1); {min(rounds)}–{max(rounds)} paired samples per "
+             f"cell, pooled over the sessions |")
     o.append("| Memory | peak RSS per cell from a fresh process (`VmHWM`) |")
     o.append("")
     o.append("**The wall numbers here are not claimable on this host.** They are reported because the")
@@ -268,7 +271,14 @@ def page(data):
 
     o.append("## 5. Memory")
     o.append("")
-    o.append("**Peak RSS is identical across arms in every shape** (measured, `VmHWM`, exact):")
+    spreads, deltas = [], []
+    for st in ("A/full", "A/proc", "B/mix", "B/thin"):
+        vals = [rss[f"{st}/k0/{a}"] for a in ("mono", "dyn", "dict")]
+        spreads.append(max(vals) / min(vals))
+        deltas.append(max(vals) - min(vals))
+    o.append(f"**Peak RSS is the same across arms in every shape** — the widest spread is "
+             f"{max(spreads):.3f} and the widest gap {max(deltas) * 1024:.0f} kB, which is "
+             f"allocator page traffic, not an effect of the arm (measured, `VmHWM`):")
     o.append("")
     o.append("| Stage | mono | dyn | dict | noinline |")
     o.append("|---|---:|---:|---:|---:|")
@@ -279,11 +289,17 @@ def page(data):
                  f"{rss[f'{stage}/k0/dict']:.2f} MB | "
                  f"{f'{ni:.2f} MB' if ni is not None else '—'} |")
     o.append("")
-    o.append("Shape A reproduces to the page on a fresh build "
+    a_cells = [(f"A/{stage}/k0/{arm}", rss[f"A/{stage}/k0/{arm}"],
+                fresh_rss[f"A/{stage}/k0/{arm}"])
+               for stage in ("full", "proc") for arm in ("mono", "dyn", "dict")
+               if f"A/{stage}/k0/{arm}" in rss and f"A/{stage}/k0/{arm}" in fresh_rss]
+    a_move = max(abs(now - was) / was for _, was, now in a_cells)
+    o.append(f"Shape A moves by at most {a_move:.1%} cell by cell on a fresh build "
              f"(`experiments/generics-cost/results/reproduce-2026-12-05/` measures "
-             f"{fresh_rss['A/full/k0/mono']:.2f} MB and "
+             f"{fresh_rss['A/full/k0/mono']:.2f} MB on `A/full` and "
              f"{min(fresh_rss[f'A/proc/k0/{a}'] for a in ('mono', 'dyn', 'dict')):.2f}–"
-             f"{max(fresh_rss[f'A/proc/k0/{a}'] for a in ('mono', 'dyn', 'dict')):.2f} MB); shape B's")
+             f"{max(fresh_rss[f'A/proc/k0/{a}'] for a in ('mono', 'dyn', 'dict')):.2f} MB on "
+             f"`A/proc`); shape B's")
     o.append("absolute values do not, and are a recorded reading rather than a reproducible one — the")
     o.append("same rows measured "
              f"{min(fresh_rss[f'B/mix/k0/{a}'] for a in ('mono', 'dyn', 'dict')):.2f}–"
@@ -317,12 +333,13 @@ def page(data):
              f"({first_four:,.0f} B for the first four,")
     o.append("instantiations 2–16 = "
              f"({text['only-mono16']:,} − {text['only-mono1']:,}) / 15). That is the measured price of")
-    o.append("buying the runtime back one instantiation at a time. Judgement (±2×): specialising 100 hot")
-    o.append(f"instantiations costs ~{100 * per_extra / 1024:.0f}–{100 * first_four / 1024:.0f} KB of "
-             f"text and no heap worth counting; specialising the")
-    o.append(f"~3M distinct types the index counts costs ~{3e6 * per_extra / 1e9:.1f} GB of text, which "
-             f"is out of reach. The")
-    o.append("trade is a threshold — specialise the hot ones, leave the rest polymorphic — not a slope.")
+    o.append("buying the runtime back one instantiation at a time. Judgement (±2×, arithmetic on that")
+    o.append(f"measured {per_extra:.0f} B): specialising 100 hot instantiations costs "
+             f"~{100 * per_extra / 1024:.0f}–{100 * first_four / 1024:.0f} KB of")
+    o.append("text and no heap worth counting; specialising 10,000 costs "
+             f"~{10_000 * per_extra / 1e6:.1f}–{10_000 * first_four / 1e6:.1f} MB, the same order as")
+    o.append("the metadata this compiler already writes for one crate. The trade is a threshold —")
+    o.append("specialise the hot ones, leave the rest polymorphic — not a slope.")
     o.append("")
 
     o.append("## 6. What this means for the bar")
@@ -391,9 +408,8 @@ def page(data):
     o.append("python3 analyse.py --raw results/work/raw.jsonl --out results/work/summary.json")
     o.append("```")
     o.append("")
-    o.append("The crate is `experiments/generics-cost/` and is self-contained: no dependencies,"
-             " `cargo build`")
-    o.append("in about 30 s cold on this host (5 s warm), `collect.py` about 10 s for the whole matrix.")
+    o.append("The crate is `experiments/generics-cost/` and is self-contained: no dependencies, so")
+    o.append("`cargo build` and the whole matrix are seconds, not minutes.")
     o.append("")
     o.append("## 9. What moved when it was committed")
     o.append("")

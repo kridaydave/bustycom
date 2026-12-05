@@ -3,9 +3,10 @@
 # E1 — what the dialect costs at runtime
 
 The 10× programme's remaining language decision is polymorphic generics: dictionary
-passing instead of monomorphisation. BUST-11 put the type index at 15–29 MB at 1M lines,
-so the index no longer forces that call — which makes the runtime price the only price
-left to weigh. Nobody had measured it here. This is that measurement.
+passing instead of monomorphisation. BUST-11 put the type index at 15–29 MB at 1M lines
+(upstream, not re-measured here — ledger FS-17), so the index no longer forces that call,
+which makes the runtime price the only price left to weigh. Nobody had measured it here.
+This is that measurement.
 
 **Headline: the dialect costs up to 2.58× on dispatch-dominated loops,
 1.27–1.54× when allocation dominates, and at most 3% when
@@ -28,13 +29,13 @@ cell that moves without the other.
 
 | | |
 |---|---|
-| Host | poopmachine, Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz, 2 cores / 4 threads, 7.7 GB |
+| Host | poopmachine, Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz, 2 cores / 4 threads |
 | Kernel | 7.2.15-4-omarchy |
 | Compiler | rustc 1.96.1 (31fca3adb 2026-06-26), LLVM 22.1.2 |
 | Flags | `-Copt-level=3 -Clto=thin -Ccodegen-units=16` (cargo `--release`, set in `Cargo.toml`) |
-| Noise | `busty doctor`: `noise.level: busy`, `can_claim_differences: false`; `powersave` governor, clock 3400 MHz at each session's start (section 7). The load across sessions and the device-drop count of the measurement thread are in no committed artifact: the rows here span load1 5.41–6.56, and ledger row GC-12 records the gap |
+| Noise | `busty doctor`: `noise.level: busy`, `can_claim_differences: false`; `powersave` governor, clock 3400 MHz at the start of the one session whose record is kept (section 7). The load across sessions and the device-drop count of the measurement thread are in no committed artifact: the rows here span load1 5.41–6.56, and ledger row GC-12 records the gap |
 | Pinning | every run `taskset -c 2` |
-| Repeats | interleaved rounds, variant order flipped each round, min of 3 calls per variant per round; 24–86 paired samples per cell, pooled over the sessions |
+| Repeats | interleaved rounds, variant order flipped each round, each call the minimum of that variant's inner repeats in the round (3 in every session but the three short ones, which used 1); 24–86 paired samples per cell, pooled over the sessions |
 | Memory | peak RSS per cell from a fresh process (`VmHWM`) |
 
 **The wall numbers here are not claimable on this host.** They are reported because the
@@ -147,7 +148,7 @@ again.
 
 ## 5. Memory
 
-**Peak RSS is identical across arms in every shape** (measured, `VmHWM`, exact):
+**Peak RSS is the same across arms in every shape** — the widest spread is 1.013 and the widest gap 84 kB, which is allocator page traffic, not an effect of the arm (measured, `VmHWM`):
 
 | Stage | mono | dyn | dict | noinline |
 |---|---:|---:|---:|---:|
@@ -156,7 +157,7 @@ again.
 | B/mix (50k items) | 9.94 MB | 9.94 MB | 9.94 MB | — |
 | B/thin (200k items) | 20.52 MB | 20.59 MB | 20.58 MB | — |
 
-Shape A reproduces to the page on a fresh build (`experiments/generics-cost/results/reproduce-2026-12-05/` measures 9.94 MB and 6.11–6.13 MB); shape B's
+Shape A moves by at most 0.9% cell by cell on a fresh build (`experiments/generics-cost/results/reproduce-2026-12-05/` measures 9.94 MB on `A/full` and 6.11–6.13 MB on `A/proc`); shape B's
 absolute values do not, and are a recorded reading rather than a reproducible one — the
 same rows measured 8.52–8.58 MB (`B/mix`) and 18.99–19.05 MB (`B/thin`) where the table has 9.94 and 20.52.
 What the table is used for, that the arms are equal, does reproduce: the fresh spread is
@@ -181,10 +182,11 @@ in different places, and the thing that moves both is specialisation.
 
 ≈ **982 B of text per extra instantiation** of this pipeline (1,653 B for the first four,
 instantiations 2–16 = (270,959 − 256,223) / 15). That is the measured price of
-buying the runtime back one instantiation at a time. Judgement (±2×): specialising 100 hot
-instantiations costs ~96–161 KB of text and no heap worth counting; specialising the
-~3M distinct types the index counts costs ~2.9 GB of text, which is out of reach. The
-trade is a threshold — specialise the hot ones, leave the rest polymorphic — not a slope.
+buying the runtime back one instantiation at a time. Judgement (±2×, arithmetic on that
+measured 982 B): specialising 100 hot instantiations costs ~96–161 KB of
+text and no heap worth counting; specialising 10,000 costs ~9.8–16.5 MB, the same order as
+the metadata this compiler already writes for one crate. The trade is a threshold —
+specialise the hot ones, leave the rest polymorphic — not a slope.
 
 ## 6. What this means for the bar
 
@@ -238,8 +240,8 @@ python3 collect.py --rounds 41 --inner 3 --out results/work/raw.jsonl
 python3 analyse.py --raw results/work/raw.jsonl --out results/work/summary.json
 ```
 
-The crate is `experiments/generics-cost/` and is self-contained: no dependencies, `cargo build`
-in about 30 s cold on this host (5 s warm), `collect.py` about 10 s for the whole matrix.
+The crate is `experiments/generics-cost/` and is self-contained: no dependencies, so
+`cargo build` and the whole matrix are seconds, not minutes.
 
 ## 9. What moved when it was committed
 
