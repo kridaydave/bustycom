@@ -14,6 +14,9 @@ check than the truth:
 - **every number outside the block**, which must also appear inside it: a
   measured figure that escaped the block is a figure nothing re-derives, and
   moving a rule over the whole page beats a rule plus a carve-out;
+- **every printed multiple**, which must print both its operands in one unit: a
+  ratio that divides a MiB numerator by a decimal-MB denominator reads as one
+  basis while dividing two;
 - **the mutations**, with `--mutate`: every numeric token in the block is changed
   in a copy of the README and the check must then fail. A check that passes its
   own mutations is not a check.
@@ -51,6 +54,46 @@ UNIT = re.compile(
     r"|\b\d+\.\d+\b"                                    # a decimal
     r"|\b\d{4,}\b"                                        # an ungrouped count
 )
+# A printed multiple is a ratio, and a ratio line has to print both operands in
+# one unit. D-18 was the other shape — a MiB numerator over a decimal-MB
+# denominator, which reads as one basis while dividing two — so the check needs
+# the operands to be visible, in the same unit, on the line that states the value.
+MULTIPLE = re.compile(r"\d[\d,]*(?:\.\d+)?\s*×")
+OPERANDS = re.compile(r"(?P<a>[\d,.]+)\s*(?P<ua>MiB|MB|kB|GB)\s*÷\s*"
+                      r"(?P<b>[\d,.]+)\s*(?P<ub>MiB|MB|kB|GB)")
+
+
+def basis_problems(carried):
+    """Every printed multiple prints both operands, in one unit."""
+    problems = []
+    for number, line in enumerate(carried.splitlines(), 1):
+        if not MULTIPLE.search(line):
+            continue
+        operands = OPERANDS.search(line)
+        if not operands:
+            problems.append("block line %d prints a multiple with no `A MiB ÷ B MiB` beside "
+                            "it: %s" % (number, line.strip()[:120]))
+        elif operands.group("ua") != operands.group("ub"):
+            problems.append("block line %d divides %s by %s, so the ratio mixes bases: %s"
+                            % (number, operands.group("ua"), operands.group("ub"),
+                               line.strip()[:120]))
+    return problems
+
+
+def basis_self_test():
+    """The basis check must fail on the line it exists for."""
+    mixed = "| under rustc's pre-codegen set | 62.29× | 6,093.5 MiB ÷ 97.8 MB (the peak converted) |"
+    bare = "| under rustc's pre-codegen set | 62.29× | 6,093 ÷ 97.8 |"
+    clean = "| under rustc's pre-codegen set | 65.32× | 6,093.5 MiB ÷ 93.3 MiB |"
+    problems = []
+    if not basis_problems(bare):
+        problems.append("the basis check accepted a multiple with no operands")
+    if basis_problems(clean):
+        problems.append("the basis check rejected a multiple with one basis: %s"
+                        % basis_problems(clean)[0])
+    if not any("mixes bases" in p for p in basis_problems(mixed)):
+        problems.append("the basis check accepted a line whose operands carry different units")
+    return problems
 
 
 def load_measure():
@@ -92,6 +135,7 @@ def check(artifact, readme_text, measure):
         if figure not in inside:
             problems.append("the prose carries %r and the block does not, so no check "
                             "re-derives it" % figure)
+    problems += basis_problems(carried)
     return problems
 
 
@@ -156,6 +200,7 @@ def main(argv=None):
     bounds = block(readme_text)
     caught = missed = []
     if args.mutate and bounds:
+        problems += basis_self_test()
         caught, missed = mutations(readme_text, bounds[0], bounds[1], measure, artifact)
         if not caught:
             problems.append("the mutation test caught no number, so it tested nothing")
