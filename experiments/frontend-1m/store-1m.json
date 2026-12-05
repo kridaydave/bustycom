@@ -1,6 +1,6 @@
 {
  "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
- "note": "the flat store's own arenas for the same 1,000,000-line ingest; bytes are 10^6",
+ "note": "the flat store's own arenas for the same 1,000,000-line ingest; bytes are 10^6. Two HIR bases: `hir_arena_bytes` is a path row per node (the upper bound, and the basis the readme's coverage table uses), `hir_arena_bytes_scaled` folds a path root into its expression (the model). `reserved_bytes_scaled` is the reservation on the second basis.",
  "point": {
   "label": "1m",
   "lines": 1000000,
@@ -17,7 +17,9 @@
   "arg_bytes": 308,
   "preds_bytes": 216,
   "bodies": 104526,
-  "hir_nodes_without_paths": 3261385
+  "hir_nodes_without_paths": 3261385,
+  "hir_arena_bytes_scaled": 52182160,
+  "reserved_bytes_scaled": 84092408
  },
  "reserved_by_row": {
   "files": {

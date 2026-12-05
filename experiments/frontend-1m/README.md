@@ -186,8 +186,9 @@ it and the AST residual far above that.
 ## What the flat store already covers
 
 The store's own arenas for the same 1,000,000-line ingest are 111.46 MB reserved / 99.65 MB payload
-(`store-1m.json`, from the `memory` job's tier point in CI run 47497980635), and this block is
-rendered from it and the rows above rather than typed in:
+on its path-per-node HIR basis and 84.09 MB reserved on its scaled one (`store-1m.json`, from the
+`memory` job's tier point in CI run 47497980635); this table uses the first because it is the upper
+bound, and it is rendered from that artifact and the rows above rather than typed in:
 
 | front-end class | rustc at 1M (MB) | store row | store (MB) | rustc / store | what a rewrite must newly design |
 |---|---:|---|---:|---:|---|
@@ -203,7 +204,7 @@ rendered from it and the rows above rather than typed in:
 | symbol table and CGU partition | 158.1 | none | -- | -- | CGU and symbol tables belong to the codegen phase a rewrite moves out of process |
 | rmeta encode | -305.9 | none | -- | -- | decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts |
 
-Store totals for the same 1,000,000-line ingest: **111.46 MB reserved / 99.65 MB payload**; HIR row 79.55 MB over its own 3,261,385 counted nodes (24.4 B per node), bodies 9.13 MB over 104,526 bodies (87.0 B per body).
+Store totals for the same 1,000,000-line ingest: **111.46 MB reserved / 99.65 MB payload** on the path-per-node HIR basis this table uses, and **84.09 MB reserved** on the scaled (folded-path) basis; HIR row 79.55 MB over its own 3,261,385 counted nodes (24.4 B per node), bodies 9.13 MB over 104,526 bodies (87.0 B per body).
 
 Read the ratio column as "how many times the store's row is thinner than rustc's residency for that
 class", not as a per-object comparison: the store counts a folded path root per expression

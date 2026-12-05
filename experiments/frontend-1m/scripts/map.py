@@ -236,7 +236,8 @@ def coverage(live_rows, all_rows, store):
         out.append(entry)
     return {"source": store.get("source"), "point": {
         k: point.get(k) for k in ("lines", "files", "reserved_bytes", "payload_bytes",
-                                  "hir_arena_bytes", "hir_nodes_without_paths",
+                                  "hir_arena_bytes", "hir_arena_bytes_scaled",
+                                  "reserved_bytes_scaled", "hir_nodes_without_paths",
                                   "body_arena_bytes", "bodies", "type_arena_bytes",
                                   "def_index_bytes", "strings_bytes", "files_bytes",
                                   "preds_bytes")}, "rows": out}
@@ -540,10 +541,13 @@ def render_coverage(built):
             ("%sx" % row["ratio"]) if row["ratio"] else "--",
             row["note"]))
     out.append("")
-    out.append("Store totals for the same 1,000,000-line ingest: **%s MB reserved / %s MB payload**; "
+    out.append("Store totals for the same 1,000,000-line ingest: **%s MB reserved / %s MB payload** "
+               "on the path-per-node HIR basis this table uses, and **%s MB reserved** on the scaled "
+               "(folded-path) basis; "
                "HIR row %s MB over its own %s counted nodes (%s B per node), bodies %s MB over %s bodies "
                "(%s B per body)."
                % (round(p["reserved_bytes"] / 1e6, 2), round(p["payload_bytes"] / 1e6, 2),
+                  round(p["reserved_bytes_scaled"] / 1e6, 2),
                   round(p["hir_arena_bytes"] / 1e6, 2),
                   "{:,}".format(p["hir_nodes_without_paths"]),
                   round(p["hir_arena_bytes"] / p["hir_nodes_without_paths"], 1),
