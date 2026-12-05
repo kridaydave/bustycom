@@ -39,7 +39,7 @@ The three shares hold across rungs - 500,000 lines: 45.7/30.4/23.8; 250,000 line
 
 ### What a per-item feed removes, in the window's own bytes
 
-A per-item feed never holds the pending instance list and never holds every instance's MIR at once, so it removes both parts this directory measures as the instance set and the clones: **543.34 MB of 994.43 MB, 54.6% of the window**. It does not remove the floor (451.09 MB, 45.4%), which is the collector walking the crate's own roots and which any design that visits an item's body to find its callees pays, and it does not touch the type index, because the type index is not in this window's delta: it is resident when the window opens, inside the opening boundary, and the store's own row for it at this rung is 3.25 MB.
+A per-item feed never holds the pending instance list and never holds every instance's MIR at once, so it removes both parts this directory measures as the instance set and the clones: **543.34 MB of 994.43 MB, 54.6% of the window**. The floor (451.09 MB, 45.4%) is not removed but is not paid the same way either: it is the walk's own per-item work — the collector forces every reachable item's optimized MIR when it visits it (`instance_mir` to `optimized_mir`) and holds it to codegen — so a pipeline that visits items one at a time pays one item's body where this one pays every item's (the two axes are priced at 12,000 roots in `cells-body.json`, and the reading is `docs/mono-per-item.md`), and it does not touch the type index, because the type index is not in this window's delta: it is resident when the window opens, inside the opening boundary, and the store's own row for it at this rung is 3.25 MB.
 
 ### What one instance, one root and one type argument cost
 
@@ -83,7 +83,9 @@ Every tier rung ran on the free Colab CPU runtime (container 085ca4e9b572, 2 cor
 | `scripts/sweep.py` | one rung of the construction sweep, reps interleaved across cells |
 | `scripts/tier_probe.py` | the tier's three arms, interleaved, refusing a crate mismatch |
 | `scripts/remote.py` | runs `tier_probe.py` on a Colab session with this checkout's own files |
+| `cells-body.json` | the same rung with only the body axis and the MIR optimizer moving: what the floor is made of, and how much of it is per item |
 | `scripts/split.py` | reduces everything into `split.json` and renders this page; `--check` re-derives and compares |
+| `scripts/walk_shape.py` | the body and optimizer arms at 12,000 roots, reps interleaved, refusing an arm with no window |
 | `reproduce.sh` | renders the tiers, checks parity, re-runs, and checks the fresh run against the record |
 
 ### Reproducing it

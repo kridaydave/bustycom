@@ -35,6 +35,12 @@ for rung in 12k types types5; do
   python3 "$HERE/scripts/sweep.py" --rung "$rung" --out "$WORK" --reps "$REPS"
 done
 
+echo "=== the floor's own axes: body size and the MIR optimizer, at 12,000 roots ==="
+python3 "$HERE/scripts/walk_shape.py" --out "$WORK" --reps "$REPS" --expect-arms 6 || {
+  echo "the walk-shape run refused: an arm with no window is a red result, not a zero" >&2
+  exit 3
+}
+
 for tier in $TIERS; do
   echo "=== tier $tier: three arms ==="
   python3 "$HERE/scripts/tier_probe.py" --lines "$tier" --out "$WORK" --reps "$REPS" || {
@@ -49,6 +55,12 @@ python3 "$HERE/scripts/split.py" --out "$HERE" --check || {
   exit 2
 }
 
+echo "=== the fresh walk-shape arms against the record, within their own noise ==="
+python3 "$HERE/scripts/walk_shape.py" --out "$WORK" --agrees "$HERE/cells-body.json" || {
+  echo "the fresh body/optimizer arms do not reproduce the record" >&2
+  exit 2
+}
+
 echo "=== the fresh run against the record, within its own noise ==="
 rungs=$(echo "$TIERS" | tr ' ' ',')
 python3 "$HERE/scripts/split.py" --cells "$WORK" --agrees "$HERE/split.json" \
@@ -58,10 +70,17 @@ python3 "$HERE/scripts/split.py" --cells "$WORK" --agrees "$HERE/split.json" \
 }
 
 echo "=== copying the fresh artifacts in, then re-checking ==="
-cp "$WORK"/cells-12k.json "$WORK"/cells-types.json "$WORK"/cells-types5.json "$HERE/"
+cp "$WORK"/cells-12k.json "$WORK"/cells-types.json "$WORK"/cells-types5.json \
+   "$WORK"/cells-body.json "$HERE/"
 for tier in $TIERS; do
   cp "$WORK/cells-tier-$tier.json" "$HERE/"
 done
 python3 "$HERE/scripts/split.py" --out "$HERE"
 python3 "$HERE/scripts/split.py" --out "$HERE" --check
+echo "=== the per-item note against its artifacts ==="
+python3 "$HERE/scripts/per_item_doc.py" --write
+python3 "$HERE/scripts/per_item_doc.py" --check || {
+  echo "docs/mono-per-item.md does not re-derive from the artifacts" >&2
+  exit 2
+}
 echo "reproduced"

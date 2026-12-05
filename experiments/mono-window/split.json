@@ -501,8 +501,16 @@
    "what": "runs `tier_probe.py` on a Colab session with this checkout's own files"
   },
   {
+   "file": "cells-body.json",
+   "what": "the same rung with only the body axis and the MIR optimizer moving: what the floor is made of, and how much of it is per item"
+  },
+  {
    "file": "scripts/split.py",
    "what": "reduces everything into `split.json` and renders this page; `--check` re-derives and compares"
+  },
+  {
+   "file": "scripts/walk_shape.py",
+   "what": "the body and optimizer arms at 12,000 roots, reps interleaved, refusing an arm with no window"
   },
   {
    "file": "reproduce.sh",
