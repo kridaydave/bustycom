@@ -42,7 +42,7 @@ disk rather than away from memory; `-Zpolonius=next` substitutes a different bor
    body rows from its own ingest; `split.json` names both under `inputs`.
 
 Every cell records its host, its `noise.level` and whether its differences are claimable
-(`can_claim_differences`). All of them were measured on the device — 2 cores, 7.7 GB — one arm at a
+(`can_claim_differences`). All of them were measured on the device — 2 cores, 4 threads, 7.7 GB — one arm at a
 time: the 250k rung peaks at 2,584 MB and the 500k rung at 2,554 MB, and the 500k rung's 52,000-body
 pair was dropped rather than measured because the next-largest cell predicts a 5,108 MB peak, over
 the 4,500 MB cap. The artifact names that pair.
@@ -197,7 +197,7 @@ The repository's own tier fixture at 250000 lines, generated twice — as it is,
 | borrow-check state, **estimate**: the delta minus them | 3.30 | 0.80% |
 | **MIR bodies**: at least | **393.3** | **at least 97.5%** |
 
-34141 bodies counted from the dump (the store's own ingest counts 26,131: it does not count derived `clone` bodies or the module `run`s), 12.1 kB per body. The delta is 10.1 MB against a rep spread of 9.00 MB on the two cells — it clears its own floor 1.13 times, so it is a small effect measured at the edge, not a large one.
+34141 bodies counted from the dump (the store's own ingest counts 26132 for this fixture's rung: it does not count derived `clone` bodies or the module `run`s), 12.1 kB per body. The delta is 10.1 MB against a rep spread of 9.00 MB on the two cells — it clears its own floor 1.13 times, so it is a small effect measured at the edge, not a large one.
 
 The front-end map's own 250k window is 483.0 MB for the same crate, so this measurement sits -79.6 MB (-16.5%) from it — the map's arm ran on a Colab host with the profiler's neighbours, this one on the device.
 
@@ -206,7 +206,7 @@ The front-end map's own 250k window is 483.0 MB for the same crate, so this meas
 | MIR bodies | 1968.2 | 97.5% |
 | borrow-check state | 50.5 | 2.50% |
 
-The 1M row is a share transfer, not a measurement at 1M: the split was measured at 250000 lines and the window at 1M is the map's. The sweep below is what supports carrying a share across scales — the per-body rates move less than 4% between the 250k and 500k rungs.
+The 1M row is a share transfer, not a measurement at 1M: the split was measured at 250000 lines and the window at 1M is the map's. The sweep below is what supports carrying a share across scales — the anchor per-body rate moves 0.00% between the highest two rungs.
 
 ### The split, from the construction
 
@@ -228,7 +228,7 @@ At 1M the window is at least 1968.2 MB of bodies and at most 50.5 MB of borrow-c
 
 **(a) MIR stored per function in the flat store and read on demand.** The 1968.2 MB of body residency becomes the store's 9.13 MB of rows plus one function's working set (12.1 kB at the tier's own weight): **removes 1959.1 MB, 97.0% of the window** — if the rows replace the bodies rather than sit beside them, which is a design decision this measurement does not make.
 
-**(b) borrow-check state not retained past its function's check.** **Removes at most 50.5 MB, 2.50% of the window** (the estimate is 16.1 MB). That is the state the marker references create; the temporary reborrows inside `Cell::total` are in both arms and are not separated, so this is a floor for the borrow half, not a ceiling — and it is the smaller half by an order of magnitude.
+**(b) borrow-check state not retained past its function's check.** **Removes at least 16.1 MB and at most 50.5 MB, 0.80-2.50% of the window.** The lower end prices the MIR statements the marker references materialise; the upper end is the raw window difference, all of the state those references create. The temporary reborrows inside `Cell::total` are in both arms and are not separated, so the *whole* borrow-check half is larger than either end by an amount this measurement does not resolve — and even the upper end is two orders of magnitude smaller than the body half.
 
 **(c) both.** **Removes at least 2009.6 MB, 99.5% of the window.** The design sentence this measurement supports: at the tier's own density the MIR window is body storage — at least 97.5% of it — so a rewrite that keeps bodies in the flat store and reads them on demand removes nearly all of it, and dropping borrow-check state per function is worth at most a few percent. The construction says why that share is not a constant: a body that borrows on every statement pays 20-36% of its window in borrow state, and real bodies do not borrow that often.
 
@@ -236,16 +236,16 @@ At 1M the window is at least 1968.2 MB of bodies and at most 50.5 MB of borrow-c
 
 Same crate, one flag each. A split would be a flag that makes the window measure one half without the other.
 
-| flag | ran | window MB | delta MB | what it does |
+| flag | ran | window kB | delta kB | what it does |
 |---|---|---:|---:|---|
-| `baseline` | yes | 38.4 | 0.00 | no extra flag: the measurement's own control |
-| `always-encode-mir` | yes | 38.4 | 0.00 | keep the MIR of every function in the crate metadata, i.e. past borrow checking |
-| `dump-mir-all` | yes | 53.3 | 14.9 | write every body's MIR at every pass to disk; keeps MIR, adds I/O |
-| `nll-facts` | yes | 39.9 | 1.60 | dump the NLL borrowck facts (the borrow-check state's inputs) to disk |
-| `polonius-next` | yes | 39.6 | 1.30 | the datalog borrow checker: a different borrow-check state, not a split |
-| `mir-opt-level-0` | yes | 38.4 | 0.00 | no MIR optimisation passes; they run after this window, not inside it |
+| `baseline` | yes | 39276 | 0 | no extra flag: the measurement's own control |
+| `always-encode-mir` | yes | 39288 | 12 | keep the MIR of every function in the crate metadata, i.e. past borrow checking |
+| `dump-mir-all` | yes | 54548 | 15272 | write every body's MIR at every pass to disk; keeps MIR, adds I/O |
+| `nll-facts` | yes | 40872 | 1596 | dump the NLL borrowck facts (the borrow-check state's inputs) to disk |
+| `polonius-next` | yes | 40592 | 1316 | the datalog borrow checker: a different borrow-check state, not a split |
+| `mir-opt-level-0` | yes | 39324 | 48 | no MIR optimisation passes; they run after this window, not inside it |
 | `no-analysis` | yes | -- | -- | skip type checking and analysis: the window's opening boundary disappears |
-| `unpretty-mir` | yes | 38.4 | 0.00 | print MIR after analysis; it runs the whole window and prints its output |
+| `unpretty-mir` | yes | 39320 | 44 | print MIR after analysis; it runs the whole window and prints its output |
 
 ### Noise
 

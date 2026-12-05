@@ -182,10 +182,10 @@ def main(argv=None):
                 print(json.dumps({"error": "gen_shape failed for %s" % label}))
                 return 2
             fp = json.loads(gen.stdout)
-            want = expected.get((body, shape, n, m))
-            if want and fp["tree_digest"] != want:
+            want_digest = expected.get((body, shape, n, m))
+            if want_digest and fp["tree_digest"] != want_digest:
                 print(json.dumps({"error": "%s digests %s, the committed cell says %s"
-                                  % (label, fp["tree_digest"], want)}))
+                                  % (label, fp["tree_digest"], want_digest)}))
                 return 2
             cell_out = os.path.join(outdir, "cells-%s-%s.json" % (args.rung, label))
             p = run([sys.executable, ARMS, "--tree", tree, "--items", str(n),

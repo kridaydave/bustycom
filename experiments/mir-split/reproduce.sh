@@ -46,8 +46,11 @@ for rung in $RUNGS; do
   fi
   python3 "$HERE/scripts/sweep.py" --rung "$rung" --out "$WORK" --reps "$REPS" \
     --rustc "$RUSTC" "${expect[@]}"
-  cp "$WORK/cells-$rung.json" "$HERE/cells-$rung.json"
-  rung_args+=(--rung "$rung=$HERE/cells-$rung.json")
+  # point the check at the FRESH cells, and copy nothing into the repository
+  # until the check has passed: a drifted run must fail before it overwrites
+  # the committed artifact, not after (a reproduction that replaces the
+  # artifact it compares against can never fail).
+  rung_args+=(--rung "$rung=$WORK/cells-$rung.json")
 done
 
 echo "=== flags: does any 1.96.1 flag split the window? ==="
@@ -65,10 +68,17 @@ fi
 echo "=== the tier's own fixture, in both shapes ==="
 python3 "$HERE/scripts/tier_probe.py" --lines 250000 --reps "$REPS" --out "$WORK/tier" \
   --rustc "$RUSTC" --expect-digest a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d
-cp "$WORK/tier/cells-tier-250000.json" "$HERE/cells-tier-250k.json"
-
 echo "=== the split, re-derived ==="
-tier_args=(--tier-cells "$HERE/cells-tier-250k.json")
-python3 "$HERE/scripts/split.py" "${rung_args[@]}" "${flag_args[@]}" "${tier_args[@]}" --out "$HERE"
+tier_args=(--tier-cells "$WORK/tier/cells-tier-250000.json")
 echo "=== the published block against the fresh artifact ==="
-python3 "$HERE/scripts/split.py" "${rung_args[@]}" "${flag_args[@]}" "${tier_args[@]}" --out "$HERE" --check
+python3 "$HERE/scripts/split.py" "${rung_args[@]}" "${flag_args[@]}" "${tier_args[@]}" \
+  --out "$WORK/out" --check
+
+echo "=== the check passed; the fresh artifacts are the record ==="
+for rung in $RUNGS; do
+  cp "$WORK/cells-$rung.json" "$HERE/cells-$rung.json"
+done
+cp "$WORK/tier/cells-tier-250000.json" "$HERE/cells-tier-250k.json"
+cp "$WORK/flags/flags.json" "$HERE/flags.json"
+python3 "$HERE/scripts/split.py" "${rung_args[@]}" "${flag_args[@]}" "${tier_args[@]}" \
+  --out "$HERE" --insert

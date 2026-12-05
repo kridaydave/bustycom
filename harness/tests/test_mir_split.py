@@ -85,18 +85,31 @@ class MirSplitTest(unittest.TestCase):
         self.assertEqual(want, mod.render(committed))
 
     def test_one_edited_published_number_fails_the_check(self):
-        # the check is only a gate if an edit inside the block makes it fail
+        # the check is only a gate if an edit inside the block makes the block
+        # the check compares differ from the one the artifact renders
         mod = _module()
         committed = _committed()
         with open(os.path.join(EXP, "README.md")) as f:
             text = f.read()
-        start, end = text.find(mod.BEGIN), text.find(mod.END)
-        block = text[start:end]
-        edited = block.replace("%s" % json.loads(json.dumps(committed["split"]["bodies_mb"])),
-                               "0.0", 1)
-        self.assertNotEqual(edited, block, "the block does not print the split's body MB")
-        self.assertNotEqual(text[:start] + edited + text[end:],
-                            text[:start] + mod.render(committed) + text[end:])
+        block = mod.block(text)
+        self.assertIsNotNone(block)
+        printed = "%s" % committed["tier_probe"]["window_loan_mb"]
+        self.assertIn(printed, block, "the block does not print the tier window")
+        edited = text.replace(printed, "999.9", 1)
+        self.assertNotEqual(edited, text)
+        self.assertNotEqual(mod.block(edited), mod.render(committed))
+        # and running the check itself against the edited document exits 2
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "README.md"), "w") as f:
+                f.write(edited)
+            argv = []
+            for r in RUNGS:
+                argv += ["--rung", "%s=%s" % (r, CELLS[r])]
+            argv += ["--flags", FLAGS, "--tier-cells", TIER, "--out", tmp, "--check"]
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(argv), 2)
 
     def test_every_committed_rung_is_in_the_published_block(self):
         mod = _module()
@@ -128,6 +141,26 @@ class MirSplitTest(unittest.TestCase):
             os.unlink(path)
         self.assertNotEqual(changed["split_1m"]["bodies_mb"],
                             _committed()["split_1m"]["bodies_mb"])
+
+    def test_the_fixture_generator_default_path_is_unchanged(self):
+        # the loans=False switch must not have moved the crate every other
+        # measurement in the repository is quoted on: both renders of the same
+        # 20,000-line tier are pinned here by digest.
+        import sys
+        sys.path.insert(0, ROOT)
+        spec = importlib.util.spec_from_file_location(
+            "fe_arms", os.path.join(ROOT, "experiments", "frontend-1m", "scripts", "arms.py"))
+        fe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fe)
+        from harness.core import fixture
+        want = {True: "c2424e20c485bb50db620ff9bc756e5e8954686fffb346edc664edba03bdd848",
+                False: "d21553f9e365706103f614627bd2b25b657635f3831f0541d02205a96345aa5f"}
+        with tempfile.TemporaryDirectory() as tmp:
+            for loans, digest in want.items():
+                tree = os.path.join(tmp, "loans-%s" % loans)
+                fixture.generate(ROOT, None, lines=20000, dest_dir=tree, loans=loans)
+                self.assertEqual(fe.tree_fingerprint(tree)["tree_digest"], digest,
+                                 "the loans=%s fixture moved" % loans)
 
     def test_the_split_names_the_artifact_it_read(self):
         mod = _module()

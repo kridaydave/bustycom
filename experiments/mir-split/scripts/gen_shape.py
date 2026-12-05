@@ -7,7 +7,7 @@ per-function state. No flag on 1.96.1 separates them, so this directory
 separates them by construction: the same crate, body for body and statement for
 statement, in two shapes that differ only in whether the body lends a reference.
 
-  loan     every statement takes `&m` (two loans per statement)
+  loan     every statement takes `&m` (one loan per statement)
   noloan   the same statement with `m` passed by value (`Mark` is `Copy`)
 
 `Mark` is `Copy`, so both shapes type-check identically and mean the same thing

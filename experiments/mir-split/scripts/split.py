@@ -705,12 +705,14 @@ def render(built):
             _n(probe["window_noloan_mb"]),
             _n(round(100.0 * probe["window_noloan_kb"] / probe["window_loan_kb"], 1))))
         out.append("")
-        out.append("%d bodies counted from the dump (the store's own ingest counts 26,131: it "
-                   "does not count derived `clone` bodies or the module `run`s), %s kB per body. "
+        out.append("%d bodies counted from the dump (the store's own ingest counts %d for this "
+                   "fixture's rung: it does not count derived `clone` bodies or the module "
+                   "`run`s), %s kB per body. "
                    "The delta is %s MB against a rep spread of %s MB on the two cells — it "
                    "clears its own floor %s times, so it is a small effect measured at the "
                    "edge, not a large one."
-                   % (int(round(probe["bodies"])), _n(probe["loan_kb_per_body"]),
+                   % (int(round(probe["bodies"])), tier_bodies("250k"),
+                      _n(probe["loan_kb_per_body"]),
                       _n(probe["delta_mb"]), _n(mb(probe["noise_floor_kb"])),
                       _n(probe["delta_over_floor"])))
         out.append("")
@@ -727,11 +729,12 @@ def render(built):
             out.append("| MIR bodies | %s | %s%% |" % (_n(one["bodies_mb"]), _n(one["bodies_pct"])))
             out.append("| borrow-check state | %s | %s%% |" % (_n(one["borrow_mb"]), _n(one["borrow_pct"])))
             out.append("")
+            drift = _rate_drift(built)
             out.append("The 1M row is a share transfer, not a measurement at 1M: the split "
                        "was measured at %d lines and the window at 1M is the map's. The sweep "
-                       "below is what supports carrying a share across scales — the per-body "
-                       "rates move less than 4%% between the 250k and 500k rungs."
-                       % probe["lines"])
+                       "below is what supports carrying a share across scales — the anchor "
+                       "per-body rate moves %s%% between the highest two rungs."
+                       % (probe["lines"], _n(drift["pct"]) if drift else "--"))
     out.append("")
     out.append("### The split, from the construction")
     out.append("")
@@ -798,11 +801,15 @@ def render(built):
                       _n(round(bodies - store_mb, 1)), pct(bodies - store_mb)))
         out.append("")
         out.append("**(b) borrow-check state not retained past its function's check.** "
-                   "**Removes at most %s MB, %s%% of the window** (the estimate is %s MB). That is the state the marker "
-                   "references create; the temporary reborrows inside `Cell::total` are in "
-                   "both arms and are not separated, so this is a floor for the borrow half, "
-                   "not a ceiling — and it is the smaller half by an order of magnitude."
-                   % (_n(borrow), pct(borrow), _n(one.get("borrow_estimate_mb"))))
+                   "**Removes at least %s MB and at most %s MB, %s-%s%% of the window.** The "
+                   "lower end prices the MIR statements the marker references materialise; the "
+                   "upper end is the raw window difference, all of the state those references "
+                   "create. The temporary reborrows inside `Cell::total` are in both arms and "
+                   "are not separated, so the *whole* borrow-check half is larger than either "
+                   "end by an amount this measurement does not resolve — and even the upper "
+                   "end is two orders of magnitude smaller than the body half."
+                   % (_n(one.get("borrow_estimate_mb")), _n(borrow),
+                      pct(one.get("borrow_estimate_mb") or 0), pct(borrow)))
         out.append("")
         out.append("**(c) both.** **Removes at least %s MB, %s%% of the window.** The design "
                    "sentence this measurement supports: at the tier's own density the MIR "
@@ -821,13 +828,13 @@ def render(built):
         out.append("Same crate, one flag each. A split would be a flag that makes the "
                    "window measure one half without the other.")
         out.append("")
-        out.append("| flag | ran | window MB | delta MB | what it does |")
+        out.append("| flag | ran | window kB | delta kB | what it does |")
         out.append("|---|---|---:|---:|---|")
         for r in built["flags"]["rows"]:
             out.append("| `%s` | %s | %s | %s | %s |" % (
                 r["flag"], "yes" if r.get("ran") else "**no**",
-                _n(mb(r["window_kb"])) if r.get("window_kb") is not None else "--",
-                _n(mb(r["window_delta_kb"])) if r.get("window_delta_kb") is not None else "--",
+                _n(r["window_kb"]) if r.get("window_kb") is not None else "--",
+                _n(r["window_delta_kb"]) if r.get("window_delta_kb") is not None else "--",
                 r["why"]))
         out.append("")
     out.append("### Noise")
@@ -839,6 +846,20 @@ def render(built):
                    "compares." % (rung["rung"], n["level"], _n(n["rep_spread_pct_max"]),
                                   _n(round(n["noise_floor_abs_kb"] / 1024.0, 2))))
     return "\n".join(out) + "\n"
+
+
+def _rate_drift(built):
+    """How far the anchor per-body rate moves between the top two rungs, as a percent."""
+    if len(built["rungs"]) < 2:
+        return None
+    a, b = built["rungs"][-2], built["rungs"][-1]
+    vals = []
+    for shape in ("loan", "noloan"):
+        x = ((a["rates"].get(shape) or {}).get("anchor") or {}).get("kb_per_body")
+        y = ((b["rates"].get(shape) or {}).get("anchor") or {}).get("kb_per_body")
+        if x and y:
+            vals.append(abs(100.0 * (y - x) / x))
+    return {"pct": round(max(vals), 2) if vals else None, "rungs": [a["rung"], b["rung"]]}
 
 
 def _lean_share(built):
