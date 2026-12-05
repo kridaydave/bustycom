@@ -172,7 +172,7 @@ def derive(cells):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="walk_shape", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default=".")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--only", help="restrict to these labels (comma separated)")
     ap.add_argument("--expect-arms", type=int,
@@ -266,14 +266,22 @@ def main(argv=None):
     out = {"rung": "12k", "cells": [cells[lab] for lab, _, _ in plan]}
     out["derived"] = derive(out["cells"])
 
-    # The gate: an arm with no window, or a non-zero exit, is a red result and
-    # never a zero to be averaged away.
-    bad = [c["label"] for c in out["cells"]
-           if any(r["exit_code"] != 0 for r in c["reps"])
-           or not any(r["ledger"]["window_kb"] is not None for r in c["reps"])]
+    # The gate: an arm with no window, a non-zero exit, or a census of zero is a
+    # red result and never a zero to be averaged away. The census is part of the
+    # measurement -- every per-item rate on the page divides by it.
+    bad = []
+    for c in out["cells"]:
+        if any(r["exit_code"] != 0 for r in c["reps"]):
+            bad.append({"arm": c["label"], "why": "a window rep exited non-zero"})
+        elif not any(r["ledger"]["window_kb"] is not None for r in c["reps"]):
+            bad.append({"arm": c["label"], "why": "no window in any rep"})
+        elif (c.get("count") or {}).get("exit_code") != 0:
+            bad.append({"arm": c["label"], "why": "the count arm exited non-zero"})
+        elif not (c.get("count") or {}).get("mono_items_total"):
+            bad.append({"arm": c["label"], "why": "the census is zero"})
     if bad:
         out["failed_arms"] = bad
-        print(json.dumps({"error": "arms produced no window or failed", "arms": bad}))
+        print(json.dumps({"error": "an arm did not measure", "arms": bad}))
         return 2
 
     path = os.path.join(args.out, "cells-body.json")

@@ -58,6 +58,10 @@ def _walk_shape():
     return mod
 
 
+class Refused(Exception):
+    """An artifact the page needs reports nothing, or reports the wrong crate."""
+
+
 def _load(*parts):
     with open(os.path.join(ROOT, *parts)) as f:
         return json.load(f)
@@ -96,15 +100,14 @@ def inputs():
     }
     census = out["tier"]["arms"]["nongen"]["count"]["mono_items_total"]
     if not census:
-        raise SystemExit(json.dumps({"error": "the 1M no-instance arm reports no mono items"}))
+        raise Refused("the 1M no-instance arm reports no mono items")
     # The 2-statement arm has to be the crate the sweep already published, or the
     # body axis is being read against a different control than the page says.
     control = [c for c in out["sweep12k"]["cells"] if c["label"] == "n0-p12000-d1-s2"][0]
     arm = [c for c in out["body"]["cells"] if c["label"] == "p12000-s2"][0]
     if control["fixture"]["tree_digest"] != arm["fixture"]["tree_digest"]:
-        raise SystemExit(json.dumps({"error": "the 2-statement arm is not the sweep's control tree",
-                                     "sweep": control["fixture"]["tree_digest"],
-                                     "arm": arm["fixture"]["tree_digest"]}))
+        raise Refused("the 2-statement arm is not the sweep's control tree: %s against %s"
+                      % (control["fixture"]["tree_digest"][:12], arm["fixture"]["tree_digest"][:12]))
     return out
 
 
@@ -176,24 +179,25 @@ def page(art):
       "about one that is handed the item. A batch collector holds all of it at once; this note is "
       "about the other kind." % (n(f["map_window_mb"]), n(f["window_mb"]), n(f["share_pct"], 1)))
     A("")
-    A("**The answer: it does not dissolve, and it does not stay crate-wide either. It reappears as a "
-      "per-item constant, and the constant is one item's MIR — not one item's instantiation set.** "
-      "The %s MB is the live state at the end of the collector's window: every reachable item's "
-      "optimized MIR, which the walk is the first to demand and codegen reads again, plus the "
-      "collector's own record maps. The part of that a streaming pipeline must hold at once is one "
-      "item's body: %s kB per mono item on average at 1M (%s MB over the arm's own census of %s "
-      "items), against a bar of a tenth of this crate's own peak. The crate-wide part — the two-way usage graph, the "
-      "visited set and the mono item list — is %s MB by layout arithmetic on the same census "
-      "(judgement, ±2x: %s to %s MB), %s%% of the window, and it exists to let a *batch* pass decide "
-      "CGU placement."
-      % (n(f["window_mb"]), n(f["per_item_kb"]), n(f["window_mb"]), i(f["census"]),
+    A("**The answer: it survives as per-item work, not as crate-wide state — and this repository "
+      "cannot price one item's worth of it.** Every byte of the %s MB is created per item as the walk "
+      "visits it and kept only because the pipeline is two-phase, so a pipeline that disposes each "
+      "item before the next does not accumulate it; but the two per-item figures that exist are both "
+      "averages of a *net* RSS window, and the rate itself moves as the heap grows (section 4). "
+      "Quoting %s kB as \"one item's cost\" — the window over the arm's own census of %s items — would "
+      "be exactly the error this note corrects. The crate-wide part is the part that can be priced: "
+      "the two-way usage graph, the visited set and the mono item list are %s MiB by layout arithmetic "
+      "on the same census (judgement, ±2x: %s to %s MiB), %s%% of the window, and they exist to let a "
+      "*batch* pass decide CGU placement."
+      % (n(f["window_mb"]), n(f["per_item_kb"]), i(f["census"]),
          n(f["rec_mb"], 1), n(f["rec_mb"] / 2, 1), n(f["rec_mb"] * 2, 1), n(f["rec_share_pct"], 1)))
     A("")
-    A("What is *not* settled here, and is said plainly below: no instrument on rustc 1.96.1 splits "
-      "the %s MB between the interned bodies and the record maps, and no prototype in this repository "
-      "monomorphises, so \"one item's MIR, transiently\" is a reading of the per-item rate plus an "
-      "argument from the collector's own source, not a measurement of a monomorphising per-item "
-      "pipeline." % n(f["window_mb"]))
+    A("What is *not* settled here: no instrument on rustc 1.96.1 splits the %s MB between the interned "
+      "bodies and the record maps, no prototype in this repository monomorphises, and **the largest "
+      "single item's body — the number a per-item budget actually spends — is measured nowhere.** "
+      "That a per-item pipeline holds one item's MIR rather than every item's is an argument from the "
+      "collector's own source and from the %s%% optimizer share in section 4, labelled as an argument "
+      "wherever the note relies on it." % (n(f["window_mb"]), n(d["mir0"]["p12000-s2"]["share_pct"], 1)))
     A("")
 
     A("## 1. What the walk is over")
@@ -233,26 +237,27 @@ def page(art):
     A("| structure | bytes at 1M | who holds it | alive for | per-item or crate-wide |")
     A("|---|---:|---|---|---|")
     A("| every reachable item's optimized MIR, interned by `optimized_mir` when the walk asks for it | "
-      "not separately measured; the window (%s MB) bounds it, %s kB per mono item on average | rustc's "
+      "not separately measured; the window (%s MB) bounds it, %s kB per mono item is that window's *average*, not one item's size | rustc's "
       "query cache, keyed by `DefId` | the walk to the end of compilation — codegen asks for the same "
       "body again | per item, retained crate-wide only because the pipeline is two-phase |"
       % (n(f["window_mb"]), n(f["per_item_kb"])))
-    A("| the instance set and the instances' MIR clones | %s MB + %s MB, measured by removing "
-      "instantiations | the collector | the walk to codegen | per instance (%s B each), and gone "
-      "entirely in a pipeline with no instance set |"
+    A("| the instance set and the instances' MIR clones | %s MB + %s MB — the set measured by removing "
+      "instantiations at 1M, the clones **carried** to 1M from the share measured at 250k and 500k | "
+      "the collector | the walk to codegen | per instance (%s B each), and gone entirely in a pipeline "
+      "with no instance set |"
       % (n(f["set_mb"]), n(f["clones_mb"]), t(f["set_bytes"], 0)))
-    A("| `visited` + the sorted `Vec<MonoItem>` + `CodegenUnit.items` | %s MB (judgement, ±2x) | "
+    A("| `visited` + the sorted `Vec<MonoItem>` + `CodegenUnit.items` | %s MiB (judgement, ±2x) | "
       "`SharedState` during the walk, then the query result and the CGUs | the walk to the end of "
       "compilation | one record per item; crate-wide count |"
       % n(f["rec_visited_mb"] + f["rec_vec_mb"], 1))
-    A("| `usage_map` (`used_map` + `user_map`) | %s MB (judgement, ±2x) | `collect_and_partition_mono_items` "
+    A("| `usage_map` (`used_map` + `user_map`) | %s MiB (judgement, ±2x) | `collect_and_partition_mono_items` "
       "as a local | the walk to the end of `partition_and_assert_distinct_symbols` | crate-wide: a "
       "dependency graph over items |" % n(f["rec_maps_mb"], 1))
     A("| the per-item `MonoItems` index map and the MIR scan that fills it | one item's callees | the "
       "walk thread | one item, dropped at its end | per item, transient already |")
     A("")
     A("The two judgement rows are the whole of what a per-item pipeline would still need if it wanted "
-      "the collector's records, and together they are %s MB: %s%% of the window, ±2x either way. The "
+      "the collector's records, and together they are %s MiB: %s%% of the window, ±2x either way. The "
       "row above them is the window." % (n(f["rec_mb"], 1), n(f["rec_share_pct"], 1)))
     A("")
 
@@ -261,17 +266,22 @@ def page(art):
     A("1. **It dissolves** — the walk exists only to feed a batch collector. *No.* The bytes are "
       "created inside the window, and the walk's per-item work is forcing each body's optimized MIR; "
       "any codegen path demands that body. Nothing about a per-item pipeline makes it free.")
-    A("2. **It survives as a per-item constant.** *Yes.* %s kB per mono item on average at 1M, and the "
-      "constant is one item's **MIR**, not one item's instantiation set: the %s MB arm has no "
-      "instantiation in it at all." % (n(f["per_item_kb"]), n(f["window_mb"])))
+    A("2. **It survives as a per-item constant.** *Yes in kind; its size is not measured here.* The "
+      "unit is one item, and the instantiation half of the candidate is refuted outright: the %s MB arm "
+      "has no instantiation in it at all, so what a per-item pipeline holds of it is one item's body, "
+      "not one item's instantiation set. That the body is what it holds is an argument from the source "
+      "read in section 1; how large one body is, nothing here measures, and the average of %s kB is a "
+      "property of the window, not of an item."
+      % (n(f["window_mb"]), n(f["per_item_kb"])))
     A("3. **It survives as crate-wide state** — the hole stays open and 10x needs a different "
       "mechanism. *No, but it is the closest of the three to being right.* rustc really does hold it "
       "crate-wide, and that is why the %s MB is live at the peak rather than transient. What keeps it "
       "from being a rewrite's obligation is that the crate-wide part is the collector's bookkeeping: "
-      "%s MB by arithmetic, and replaceable by an index of %s B per item — the number the streaming "
-      "prototype actually writes at 1M (%s bytes over %s items)."
+      "%s MiB by arithmetic, and replaceable by an index of %s B per item — the number the streaming "
+      "prototype actually writes at 1M (%s bytes over %s items — its own crate and its own item count, "
+      "so a rate from a different program rather than a share of %s)."
       % (n(f["window_mb"]), n(f["rec_mb"], 1), n(f["index_per_item_b"], 1), i(f["index_bytes"]),
-         i(f["items_1m"])))
+         i(f["items_1m"]), n(f["window_mb"])))
     A("")
     A("The residue that does *not* evaporate is the one nobody has priced: a pipeline that wants to "
       "inline across items needs *some* whole-crate dependency index, and the collector's is not the "
@@ -313,6 +323,15 @@ def page(art):
          "clears the two arms' %s kB spread" % i(pairs["p12000-s2>p12000-s32"]["spread_kb"])
          if pairs["p12000-s2>p12000-s32"]["clears"] else "inside the arms' own spread",
          t(arms["p12000-s2"]["peak_mib"], 1), t(arms["p12000-s32"]["peak_mib"], 1)))
+    A("")
+    A("**And the per-item rate moves with it**: %s kB per mono item at 1 statement, %s at 2, %s at 8 "
+      "and %s at 32, at a fixed item count. So no figure in this note is \"one item's cost\" — not the "
+      "%s kB average at 1M and not any of these four — and none is quoted as if it were. What the arms "
+      "support is the direction: the collector's growth is created per item and kept, and its per-item "
+      "price depends on the heap it is paid into."
+      % (n(arms["p12000-s1"]["per_item_kb"]), n(arms["p12000-s2"]["per_item_kb"]),
+         n(arms["p12000-s8"]["per_item_kb"]), n(arms["p12000-s32"]["per_item_kb"]),
+         n(f["per_item_kb"])))
     A("")
     A("Two consequences for how the %s MB may be read. It is a **live-at-the-end** figure, so it is "
       "the right quantity for a peak budget: every byte of it is still resident when codegen starts. "
@@ -374,8 +393,9 @@ def page(art):
     A("")
     A("| number | artifact | rung |")
     A("|---|---|---|")
-    A("| %s MB window, %s MB no-instance floor, %s MB set, %s MB clones | "
-      "`experiments/mono-window/split.json` | 1,000,000 lines, Colab CPU runtime |"
+    A("| %s MB window, %s MB no-instance floor, %s MB set, %s MB clones (clones **carried** from the "
+      "map's generic window) | `experiments/mono-window/split.json` | 1,000,000 lines, Colab CPU "
+      "runtime, with the 250k and 500k rungs behind the clone share |"
       % (n(f["map_window_mb"]), n(f["window_mb"]), n(f["set_mb"]), n(f["clones_mb"])))
     A("| %s mono items and the open/close/partition boundaries | `experiments/mono-window/cells-tier-1000000.json` | "
       "1,000,000 lines, Colab CPU runtime |" % i(f["census"]))
@@ -407,7 +427,11 @@ def main(argv=None):
     if not (args.write or args.check):
         print(json.dumps({"error": "pass --write or --check"}))
         return 2
-    text = page(inputs())
+    try:
+        text = page(inputs())
+    except Refused as why:
+        print(json.dumps({"error": str(why)}))
+        return 2
     if args.write:
         with open(PAGE, "w") as f:
             f.write(text)

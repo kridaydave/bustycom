@@ -64,6 +64,44 @@ class MonoPerItemDocTest(unittest.TestCase):
         art["split"]["tiers"]["1000000"]["set_mb"] += 1.0
         self.assertNotEqual(mod.page(art), _page())
 
+    def test_moving_the_prototype_index_moves_the_page(self):
+        mod = _module()
+        art = mod.inputs()
+        one_m = [r for r in art["shape"]["summary"]["per_rung"] if r["tier"] == "1m"][0]
+        one_m["index_bytes"] += 1000000
+        self.assertNotEqual(mod.page(art), _page())
+
+    def test_moving_the_llvm_feed_slope_moves_the_page(self):
+        mod = _module()
+        art = mod.inputs()
+        art["feed"]["summary"]["slopes"]["feed"]["mib_per_kitem"] *= 2
+        self.assertNotEqual(mod.page(art), _page())
+
+    def test_moving_the_store_type_arena_moves_the_page(self):
+        mod = _module()
+        art = mod.inputs()
+        art["store"]["point"]["type_arena_bytes"] += 1000000
+        self.assertNotEqual(mod.page(art), _page())
+
+    def test_a_control_that_is_not_the_sweep_tree_is_refused(self):
+        mod = _module()
+        real = mod._load
+
+        def fake(*parts):
+            if parts[-1] == "cells-12k.json":
+                art = json.loads(json.dumps(real(*parts)))
+                for cell in art["cells"]:
+                    cell["fixture"]["tree_digest"] = "0" * 64
+                return art
+            return real(*parts)
+
+        mod._load = fake
+        try:
+            with self.assertRaises(mod.Refused):
+                mod.inputs()
+        finally:
+            mod._load = real
+
     def test_an_empty_census_is_refused(self):
         """A job that measures nothing is red: the page must not render a rate over 0."""
         mod = _module()
@@ -78,7 +116,7 @@ class MonoPerItemDocTest(unittest.TestCase):
 
         mod._load = fake
         try:
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(mod.Refused):
                 mod.inputs()
         finally:
             mod._load = real
