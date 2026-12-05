@@ -269,7 +269,9 @@ def build():
                 {"file": "scripts/sweep.py", "what": "one rung of the construction sweep, reps interleaved across cells"},
                 {"file": "scripts/tier_probe.py", "what": "the tier's three arms, interleaved, refusing a crate mismatch"},
                 {"file": "scripts/remote.py", "what": "runs `tier_probe.py` on a Colab session with this checkout's own files"},
+                {"file": "cells-body.json", "what": "the same rung with only the body axis and the MIR optimizer moving: what the floor is made of, and how much of it is per item"},
                 {"file": "scripts/split.py", "what": "reduces everything into `split.json` and renders this page; `--check` re-derives and compares"},
+                {"file": "scripts/walk_shape.py", "what": "the body and optimizer arms at 12,000 roots, reps interleaved, refusing an arm with no window"},
                 {"file": "reproduce.sh", "what": "renders the tiers, checks parity, re-runs, and checks the fresh run against the record"},
             ], "tiers": {str(k): v for k, v in tiers.items()},
             "inputs": {"map": os.path.relpath(MAP, ROOT), "store": os.path.relpath(STORE, ROOT),
@@ -408,12 +410,15 @@ def page(split):
     out.append("")
     out.append("A per-item feed never holds the pending instance list and never holds every "
                "instance's MIR at once, so it removes both parts this directory measures as the "
-               "instance set and the clones: **%s MB of %s MB, %s%% of the window**. It does not "
-               "remove the floor (%s MB, %s%%), which is the collector walking the crate's own "
-               "roots and which any design that visits an item's body to find its callees pays, and "
-               "it does not touch the type index, because the type index is not in this window's "
-               "delta: it is resident when the window opens, inside the opening boundary, and the "
-               "store's own row for it at this rung is %s MB."
+               "instance set and the clones: **%s MB of %s MB, %s%% of the window**. The floor "
+               "(%s MB, %s%%) is not removed but is not paid the same way either: it is the walk's "
+               "own per-item work — the collector forces every reachable item's optimized MIR when "
+               "it visits it (`instance_mir` to `optimized_mir`) and holds it to codegen — so a "
+               "pipeline that visits items one at a time pays one item's body where this one pays "
+               "every item's (the two axes are priced at 12,000 roots in `cells-body.json`, and the "
+               "reading is `docs/mono-per-item.md`), and it does not touch the type index, because "
+               "the type index is not in this window's delta: it is resident when the window opens, "
+               "inside the opening boundary, and the store's own row for it at this rung is %s MB."
                % (n(feed_mb), n(gen), n(feed_share, 1), n(top.get("floor_mb")),
                   n(top.get("floor_share_pct"), 1), n(store["type_arena_bytes"] / (1 << 20))))
     out.append("")
