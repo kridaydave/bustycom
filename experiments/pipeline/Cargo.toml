@@ -1,0 +1,14 @@
+[package]
+name = "pipeline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "One process: the streaming front half feeding a per-item LLVM emit, composed peak per stage"
+
+[dependencies]
+flat-store = { path = "../flat-store" }
+bundle = { path = "../flat-bundle/bundle" }
+target-shape = { path = "../target-shape" }
+llvm-sys = "231.0.3"
+
+[workspace]

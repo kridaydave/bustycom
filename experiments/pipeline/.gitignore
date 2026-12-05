@@ -1,0 +1,8 @@
+results/work/
+results-device/work/
+results/verify/
+__pycache__/
+*.pyc
+target/
+results/artifacts/
+results-device/
