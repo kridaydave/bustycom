@@ -32,6 +32,7 @@ wall budget ran out.
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -49,6 +50,8 @@ SHAPES = ("path-row", "folded")
 # The measured rustc 1M rlib peak, two reps, both exit 0: experiments/1m-baseline
 # (PR #19). MiB on this side too, so a ratio is never mixed-basis.
 RUSTC_PEAK_MIB = (8318.6, 8509.6)
+# A tenth of rustc's 1M peak, in MiB: the bar a 10x goal sets (claim-ledger PG-2).
+BAR_MIB = (831.9, 851.0)
 MIB = float(2 ** 20)
 # M2 asked for 10 ms and this is the sampler the rustc captures already use.
 SAMPLE_INTERVAL_S = 0.010
@@ -301,6 +304,7 @@ def _row(name, lines, shape, rep, rec, report, sha):
         row["overhead_mib"] = None
         row["overhead_vs_published_mib"] = None
         row["peak_basis_ratio"] = None
+        row["peak_basis_denominator"] = PEAK_BASIS_DENOMINATOR
         row["arena_basis_ratio"] = None
         row["arena_basis_ratio_published_row"] = None
     return row
@@ -515,7 +519,15 @@ def compare_fingerprints(committed, measured):
             "the comparison had no subject: %d committed tiers and %d committed rows matched "
             "this run's, so nothing was checked" % (len(compared["tiers"]),
                                                     len(compared["rows"])))
-    return problems, compared
+    # `drift` and `fatal` are separate because they are reported separately: a
+    # fingerprint mismatch means the tree or the ingest moved, and everything else
+    # (a row the artifact does not carry, a comparison with no subject) is a broken
+    # check. `problems` is what fails the run; `drift` is what reproduce.sh names.
+    drift = [p for p in problems if ".sha256" in p or ".files" in p or ".lines" in p
+             or ".bytes:" in p or ".reserved_bytes" in p or ".payload_bytes" in p
+             or ".hir_bytes" in p]
+    fatal = [p for p in problems if p not in drift]
+    return problems, drift, fatal, compared
 
 
 def tier_names(text):
@@ -588,15 +600,18 @@ def main(argv=None):
 
     if args.mode == "verify":
         committed = json.load(open(args.artifact))
-        mismatches, compared = compare_fingerprints(committed.get("fingerprint", {}), fp)
-        problems += mismatches
+        broken, drift, fatal, compared = compare_fingerprints(
+            committed.get("fingerprint", {}), fp)
+        problems += broken
         payload["verify"] = {"artifact": args.artifact,
                              "compared": compared,
+                             "drift": drift,
+                             "fatal": fatal,
                              "committed_rungs": [
                                  {"tier": r["tier"], "shape": r["shape"],
                                   "process_peak_mib": r["process_peak_mib"]}
                                  for r in committed.get("summary", {}).get("per_rung", [])],
-                             "mismatches": mismatches}
+                             "mismatches": drift}
     # A budget stop is exit 3 even though it also leaves rows missing: 3 is the
     # documented "the plan did not finish", and the missing rows are named in
     # its problems. Before this, 2 always won and 3 was unreachable.
@@ -653,7 +668,7 @@ def render(payload):
                    % (e["lines"], e["shape"], e["process_peak_mib"],
                       "%.1f" % e["tree_pss_mib"] if e["tree_pss_mib"] else "-",
                       e["arena_mb"],
-                      "%.2f" % e["metadata_bytes"] / 1e6 if False else "%6.2f" % (e["metadata_bytes"] / 1e6) if e.get("metadata_bytes") else "-",
+                      ("%.2f" % (e["metadata_bytes"] / 1e6)) if e.get("metadata_bytes") else "-",
                       e["overhead_mib"],
                       e["peak_basis_ratio"][0], e["peak_basis_ratio"][1],
                       "%6.1f-%-8.1f" % tuple(published) if published else "- (no published row)"))
@@ -686,6 +701,207 @@ def render(payload):
     problems = payload["verdict"]["problems"]
     out.append("verdict: %s" % ("ok" if not problems else "; ".join(problems[:5])))
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Published ratios are rendered, never typed.
+#
+# Three rounds of review found the same defect class: a ratio in prose that
+# divided one unit by another and looked like a measurement. The READMEs no longer
+# carry hand-written ratios. They carry these blocks, rendered from the artifact,
+# and every ratio line in a block spells out both operands and their units so a
+# reader (and `scripts/check_ratios.py`) can see that the basis is one.
+
+CLAIMS_BEGIN = ("<!-- store-peak:claims (rendered from experiments/store-peak/peak.json "
+                "by scripts/store_peak.py; re-derived and compared by scripts/check_ratios.py) -->")
+CLAIMS_END = "<!-- /store-peak:claims -->"
+PROCESS_BEGIN = ("<!-- store-peak:process (rendered from experiments/store-peak/peak.json "
+                 "by scripts/store_peak.py; re-derived and compared by scripts/check_ratios.py) -->")
+PROCESS_END = "<!-- /store-peak:process -->"
+BLOCKS = {"claims": (CLAIMS_BEGIN, CLAIMS_END), "process": (PROCESS_BEGIN, PROCESS_END)}
+
+# The ratio token a prose sentence carries: "37.7-38.5x", "3.77x", "12.9%".
+RATIO_TOKEN = re.compile(r"\d+(?:\.\d+)?(?:[–-]\d+(?:\.\d+)?)?\s*(?:×|x(?![a-z])|%)")
+# A ratio cell has to state both operands and their units, and the two units have
+# to be the same: "8,318.6 MiB ÷ 220.8 MiB", "113.98 MB = 108.70 MiB" is a
+# conversion and is allowed only where it says so.
+OPERANDS = re.compile(r"(?P<a>[\d,.]+)\s*(?P<ua>MiB|MB|kB|GB)\s*(?P<op>÷|−|-)\s*"
+                      r"(?P<b>[\d,.]+)\s*(?P<ub>MiB|MB|kB|GB)")
+
+
+def _rung(payload, tier, shape):
+    for entry in payload["summary"]["per_rung"]:
+        if entry["tier"] == tier and entry["shape"] == shape:
+            return entry
+    raise KeyError(f"{tier}/{shape} is not in the artifact")
+
+
+def _mib(decimal_mb):
+    return decimal_mb * 1e6 / MIB
+
+
+def render_claims(payload):
+    """The 1M headline, the full rung table and the slope, from the artifact."""
+    tiers = payload["instrument"]["tiers"]
+    last = tiers[-1]
+    row = _rung(payload, last, "path-row")
+    fold = _rung(payload, last, "folded")
+    lo, hi = RUSTC_PEAK_MIB
+    bar_lo, bar_hi = BAR_MIB
+    out = []
+    out.append("Every figure below is a field of `experiments/store-peak/peak.json`; the "
+               "ratio cells print both operands and their units, and each pair of operands "
+               "is in one basis.")
+    out.append("")
+    out.append("| basis | %s, path row per node | %s, path folded |" % (last.upper(), last.upper()))
+    out.append("|---|---:|---:|")
+    out.append("| **store process peak** (`ru_maxrss` from wait4, kB ÷ 1024) | "
+               "**%.1f MiB** | %.1f MiB |" % (row["process_peak_mib"], fold["process_peak_mib"]))
+    out.append("| tree PSS peak (10 ms sampler) | %.1f MiB | %.1f MiB |"
+               % (row["tree_pss_mib"], fold["tree_pss_mib"]))
+    out.append("| **peak ÷ rustc's 1M peak** | **%.1f–%.1f×** (8,318.6 MiB ÷ %.1f MiB) | "
+               "%.1f–%.1f× (8,318.6 MiB ÷ %.1f MiB) |"
+               % (row["peak_basis_ratio"][0], row["peak_basis_ratio"][1],
+                  row["process_peak_mib"], fold["peak_basis_ratio"][0],
+                  fold["peak_basis_ratio"][1], fold["process_peak_mib"]))
+    out.append("| store arenas, `reserved`, decimal MB | %.2f MB | %.2f MB |"
+               % (row["arena_mb"], fold["arena_mb"]))
+    if row.get("metadata_bytes"):
+        out.append("| + the %.2f MB metadata index term the published rows add | %.2f MB | "
+                   "%.2f MB |" % (row["metadata_bytes"] / 1e6,
+                                  row["published_row_mb"], fold["published_row_mb"]))
+        out.append("| **arena row ÷ rustc's 1M peak** (MiB both sides, after ÷ 1.048576) | "
+                   "%.1f–%.1f× (%.2f MB = %.2f MiB ÷ 8,318.6 MiB) | %.1f–%.1f× (%.2f MB = "
+                   "%.2f MiB ÷ 8,318.6 MiB) |"
+                   % (row["arena_basis_ratio_published_row"][0],
+                      row["arena_basis_ratio_published_row"][1],
+                      row["published_row_mb"], _mib(row["published_row_mb"]),
+                      fold["arena_basis_ratio_published_row"][0],
+                      fold["arena_basis_ratio_published_row"][1],
+                      fold["published_row_mb"], _mib(fold["published_row_mb"])))
+    out.append("| **overhead** = peak − arenas (MiB − MiB) | **%.1f MiB** (%.1f MiB − %.2f MiB) | "
+               "%.1f MiB (%.1f MiB − %.2f MiB) |"
+               % (row["overhead_mib"], row["process_peak_mib"], _mib(row["arena_mb"]),
+                  fold["overhead_mib"], fold["process_peak_mib"], _mib(fold["arena_mb"])))
+    out.append("| peak ÷ the %.1f–%.1f MiB bar (MiB ÷ MiB) | %.2f–%.2f× under (%.1f MiB ÷ "
+               "%.1f MiB) | %.2f–%.2f× under (%.1f MiB ÷ %.1f MiB) |"
+               % (bar_lo, bar_hi, bar_lo / row["process_peak_mib"],
+                  bar_hi / row["process_peak_mib"], bar_lo, row["process_peak_mib"],
+                  bar_lo / fold["process_peak_mib"], bar_hi / fold["process_peak_mib"],
+                  bar_lo, fold["process_peak_mib"]))
+    out.append("")
+    out.append("| lines | shape | process peak (MiB) | tree PSS (MiB) | arenas (MB) | "
+               "overhead (MiB, peak − arenas) | peak ÷ rustc's 1M peak | arena row ÷ rustc's "
+               "1M peak |")
+    out.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for entry in payload["summary"]["per_rung"]:
+        published = entry.get("arena_basis_ratio_published_row")
+        out.append("| %s | %s | %.1f | %.1f | %.2f | %.1f (%.1f MiB − %.2f MiB) | %.1f–%.1f× "
+                   "(8,318.6 MiB ÷ %.1f MiB) | %s |"
+                   % (format(entry["lines"], ","), entry["shape"], entry["process_peak_mib"],
+                      entry["tree_pss_mib"], entry["arena_mb"], entry["overhead_mib"],
+                      entry["process_peak_mib"], _mib(entry["arena_mb"]),
+                      entry["peak_basis_ratio"][0], entry["peak_basis_ratio"][1],
+                      entry["process_peak_mib"],
+                      ("%.1f–%.1f× (%.2f MB = %.2f MiB ÷ 8,318.6 MiB)"
+                       % (published[0], published[1], entry["published_row_mb"],
+                          _mib(entry["published_row_mb"]))) if published else "— (no published row)"))
+    out.append("")
+    out.append("| shape | peak per MLOC | intercept | held out 1M: measured / fit | residual |")
+    out.append("|---|---:|---:|---:|---:|")
+    for shape, fit in payload["summary"]["slope"].items():
+        if not fit:
+            continue
+        held = fit.get("held_out") or {}
+        out.append("| %s | %.1f MiB | %.1f MiB | %.1f MiB / %.1f MiB | %+.2f%% (%.1f MiB ÷ %.1f MiB "
+                   "− 1) |"
+                   % (shape, fit["slope_mib_per_mloc"], fit["intercept_mib"],
+                      held.get("measured_mib", 0), held.get("predicted_mib", 0),
+                      held.get("residual_pct", 0), held.get("predicted_mib", 0),
+                      held.get("measured_mib", 0)))
+    out.append("")
+    out.append("A ratio is MiB over MiB or MB over MB and never one over the other; the arena row "
+               "is decimal MB converted by 1.048576 to MiB before it is divided, and the converted "
+               "operand is printed in the cell.")
+    return "\n".join(out)
+
+
+def render_process(payload):
+    """The paragraph the flat-store README carries about the store's process."""
+    row = _rung(payload, payload["instrument"]["tiers"][-1], "path-row")
+    fold = _rung(payload, payload["instrument"]["tiers"][-1], "folded")
+    return ("The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, "
+            "ingest plus query, `ru_maxrss` reads **%.1f MiB** with a path row per node and "
+            "%.1f MiB folded; divided by rustc's measured 1M peak that is **%.1f–%.1f×** "
+            "(8,318.6 MiB ÷ %.1f MiB) and %.1f–%.1f× (8,318.6 MiB ÷ %.1f MiB), beside the "
+            "%.1f–%.1f× and %.1f–%.1f× the arena rows above give. Quote the peak-basis pair for a "
+            "memory claim and the arena row for a store-shape claim: the difference is %.1f MiB and "
+            "%.1f MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count."
+            % (row["process_peak_mib"], fold["process_peak_mib"],
+               row["peak_basis_ratio"][0], row["peak_basis_ratio"][1], row["process_peak_mib"],
+               fold["peak_basis_ratio"][0], fold["peak_basis_ratio"][1], fold["process_peak_mib"],
+               row["arena_basis_ratio_published_row"][0], row["arena_basis_ratio_published_row"][1],
+               fold["arena_basis_ratio_published_row"][0],
+               fold["arena_basis_ratio_published_row"][1],
+               row["overhead_mib"], fold["overhead_mib"]))
+
+
+def render_blocks(payload):
+    return {"claims": render_claims(payload), "process": render_process(payload)}
+
+
+def replace_block(text, name, body):
+    begin, end = BLOCKS[name]
+    start = text.index(begin) + len(begin)
+    stop = text.index(end)
+    return text[:start] + "\n" + body.strip("\n") + "\n" + text[stop:]
+
+
+def block_body(text, name):
+    """The rendered content between a block's markers, or None when it is absent."""
+    begin, end = BLOCKS[name]
+    if begin not in text or end not in text:
+        return None
+    start = text.index(begin) + len(begin)
+    return text[start:text.index(end)].strip("\n")
+
+
+def basis_problems(name, body):
+    """Every ratio in a block must print both operands in one unit.
+
+    A line that carries a ratio token and no `A MiB ÷ B MiB` (or MB ÷ MB, MiB −
+    MiB) expression beside it is exactly the defect three reviews found, so it is
+    a failure rather than a style note.
+    """
+    problems = []
+    for number, line in enumerate(body.splitlines(), 1):
+        if not RATIO_TOKEN.search(line):
+            continue
+        operands = OPERANDS.search(line)
+        if not operands:
+            problems.append("%s block line %d carries a ratio with no operands: %s"
+                            % (name, number, line.strip()[:120]))
+        elif operands.group("ua") != operands.group("ub"):
+            problems.append("%s block line %d divides %s by %s: %s"
+                            % (name, number, operands.group("ua"), operands.group("ub"),
+                               line.strip()[:120]))
+    return problems
+
+
+def outside_ratios(text):
+    """Ratio tokens outside every rendered block, which are numbers nobody derives."""
+    stripped = text
+    for begin, end in BLOCKS.values():
+        while begin in stripped and end in stripped:
+            start = stripped.index(begin)
+            stop = stripped.index(end, start) + len(end)
+            stripped = stripped[:start] + stripped[stop:]
+    found = []
+    for number, line in enumerate(stripped.splitlines(), 1):
+        if RATIO_TOKEN.search(line):
+            found.append("line %d of the page outside any rendered block: %s"
+                         % (number, line.strip()[:120]))
+    return found
 
 
 if __name__ == "__main__":

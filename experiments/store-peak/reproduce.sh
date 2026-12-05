@@ -54,10 +54,11 @@ try:
 except (OSError, ValueError):
     print("FAILED: the run wrote no readable peak.json", file=sys.stderr)
     raise SystemExit(0)
+verify = data.get("verify") or {}
 problems = (data.get("verdict") or {}).get("problems") or []
-mismatches = (data.get("verify") or {}).get("mismatches") or []
-drift = [p for p in problems if p in mismatches]
-other = [p for p in problems if p not in mismatches]
+drift = verify.get("drift") or []
+fatal = verify.get("fatal") or []
+other = [p for p in problems if p not in drift]
 if drift:
     print("FINGERPRINT MISMATCH: the tree or the ingest moved, so the committed "
           "peaks in peak.json do not describe what this run measured:", file=sys.stderr)

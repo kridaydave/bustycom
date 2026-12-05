@@ -17,6 +17,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import check_ratios  # noqa: E402
 import store_peak  # noqa: E402
 
 # The measured 1M rows this instrument has to reproduce from the store's own
@@ -57,8 +58,6 @@ class MiBAndDecimalMB(unittest.TestCase):
 
     def test_peak_is_kb_over_1024(self):
         self.assertAlmostEqual(store_peak.mib_of_kb(226_056), 220.7578125)
-        self.assertEqual(store_peak.process_peak if hasattr(store_peak, "process_peak")
-                         else 1, 1)
 
     def test_a_decimal_mb_row_converts_before_it_is_subtracted(self):
         # 111.46 MB is 106.30 MiB, not 111.46 MiB: the 4.86% a mixed-basis
@@ -170,23 +169,27 @@ class Fingerprint(unittest.TestCase):
     def test_identical_fingerprints_compare_clean(self):
         rows = [row("1m", "path-row", 1), row("1m", "folded", 2, reserved=RESERVED_1M_FOLDED)]
         fp = store_peak.fingerprint(rows, self.fixtures())
-        problems, compared = store_peak.compare_fingerprints(fp, fp)
+        problems, drift, fatal, compared = store_peak.compare_fingerprints(fp, fp)
         self.assertEqual(problems, [])
+        self.assertEqual((drift, fatal), ([], []))
         self.assertEqual(compared["tiers"], ["1m"])
 
     def test_a_moved_fixture_fails_and_names_the_field(self):
         rows = [row("1m", "path-row", 1)]
         committed = store_peak.fingerprint(rows, self.fixtures())
         measured = store_peak.fingerprint(rows, self.fixtures(sha="deadbeef"))
-        problems, _ = store_peak.compare_fingerprints(committed, measured)
+        problems, drift, fatal, _ = store_peak.compare_fingerprints(committed, measured)
         self.assertTrue(any("1m.sha256" in p for p in problems), problems)
+        self.assertTrue(any("1m.sha256" in p for p in drift), drift)
+        self.assertEqual(fatal, [])
 
     def test_a_moved_arena_byte_fails_and_names_the_row(self):
         committed = store_peak.fingerprint([row("1m", "path-row", 1)], self.fixtures())
         measured = store_peak.fingerprint([row("1m", "path-row", 1, reserved=111_000_000)],
                                           self.fixtures())
-        problems, _ = store_peak.compare_fingerprints(committed, measured)
+        problems, drift, _, _ = store_peak.compare_fingerprints(committed, measured)
         self.assertTrue(any("reserved_bytes" in p for p in problems), problems)
+        self.assertTrue(any("reserved_bytes" in p for p in drift), drift)
 
     def test_the_coverage_line_counts_rows_from_the_artifact_not_from_skips(self):
         committed = store_peak.fingerprint(
@@ -198,7 +201,7 @@ class Fingerprint(unittest.TestCase):
         measured = store_peak.fingerprint(
             [row("1m", "path-row", 1), row("1m", "folded", 1, reserved=RESERVED_1M_FOLDED)],
             self.fixtures())
-        problems, compared = store_peak.compare_fingerprints(committed, measured)
+        problems, _, _, compared = store_peak.compare_fingerprints(committed, measured)
         self.assertEqual(problems, [])
         self.assertEqual(compared["of_rows"], 4)
         self.assertEqual(len(compared["rows"]), 2)
@@ -219,7 +222,7 @@ class Fingerprint(unittest.TestCase):
             dict(self.fixtures(), **{"500k": {"lines": 500000, "files": 4287,
                                               "bytes": 12720336, "sha256": "y"}}))
         measured = store_peak.fingerprint([row("1m", "path-row", 1)], self.fixtures())
-        problems, compared = store_peak.compare_fingerprints(committed, measured)
+        problems, _, _, compared = store_peak.compare_fingerprints(committed, measured)
         self.assertEqual(problems, [])
         self.assertEqual(compared["tiers"], ["1m"])
         self.assertEqual(compared["of_tiers"], 2)
@@ -269,16 +272,23 @@ class VerifyCannotPassOnNothing(unittest.TestCase):
     def test_an_empty_artifact_exits_2(self):
         code = self.verify_against({})
         self.assertEqual(code, 2)
-        problems = json.load(open(os.path.join(self.tmp, "peak.json")))["verdict"]["problems"]
+        out = json.load(open(os.path.join(self.tmp, "peak.json")))
+        problems = out["verdict"]["problems"]
         self.assertTrue(any("no subject" in p for p in problems), problems)
         self.assertTrue(any("not in the artifact" in p for p in problems), problems)
+        # A malformed artifact is not drift: reproduce.sh must not blame the tree.
+        self.assertEqual(out["verify"]["drift"], [])
+        self.assertTrue(out["verify"]["fatal"])
 
     def test_an_artifact_with_the_1m_block_deleted_exits_2(self):
         code = self.verify_against({"instrument": {}, "verify": {}, "fingerprint": {
             "tiers": {}, "arenas": []}})
         self.assertEqual(code, 2)
-        problems = json.load(open(os.path.join(self.tmp, "peak.json")))["verdict"]["problems"]
+        out = json.load(open(os.path.join(self.tmp, "peak.json")))
+        problems = out["verdict"]["problems"]
         self.assertTrue(any("measured but not in the artifact" in p for p in problems), problems)
+        self.assertEqual(out["verify"]["drift"], [])
+        self.assertTrue(out["verify"]["fatal"])
 
     def test_the_committed_fingerprint_passes_and_names_its_denominator(self):
         payload = {"fingerprint": self.fp, "summary": {"per_rung": []}}
@@ -374,3 +384,58 @@ class TheArtifactIsTheInstrument(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublishedRatiosAreRendered(unittest.TestCase):
+    """A ratio that divides one unit by another looks like a measurement.
+
+    Three review rounds found that class in prose, so the pages carry rendered
+    blocks and nothing else may hold a ratio. These tests are the gate: a number
+    typed over in a block fails, a ratio line without its operands fails, and a
+    ratio outside every block fails.
+    """
+
+    artifact = os.path.join(ROOT, "experiments", "store-peak", "peak.json")
+    page = "experiments/store-peak/README.md"
+
+    def temp_root(self, text):
+        import tempfile
+        root = tempfile.mkdtemp(prefix="store-peak-page-")
+        os.makedirs(os.path.join(root, "experiments", "store-peak"), exist_ok=True)
+        os.makedirs(os.path.join(root, "experiments", "flat-store"), exist_ok=True)
+        for rel in ("experiments/store-peak/README.md", "experiments/flat-store/README.md"):
+            body = text if rel == self.page else open(os.path.join(ROOT, rel)).read()
+            with open(os.path.join(root, rel), "w") as f:
+                f.write(body)
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        return root
+
+    def test_the_committed_pages_derive_every_ratio(self):
+        self.assertEqual(check_ratios.check(self.artifact), [])
+
+    def test_a_number_typed_over_in_a_block_fails(self):
+        text = open(os.path.join(ROOT, self.page)).read()
+        body = store_peak.block_body(text, "claims")
+        moved = body.replace("220.8 MiB", "215.8 MiB", 1)
+        self.assertNotEqual(moved, body)
+        problems = check_ratios.check(self.artifact, root=self.temp_root(
+            text.replace(body, moved)))
+        self.assertTrue(any("does not match the artifact" in p for p in problems), problems)
+
+    def test_a_ratio_without_operands_fails(self):
+        problems = store_peak.basis_problems("claims", "| peak | 3.77x under the bar |")
+        self.assertTrue(problems and "no operands" in problems[0], problems)
+
+    def test_a_ratio_that_divides_mib_by_mb_fails(self):
+        problems = store_peak.basis_problems("claims", "| bar | 7.2x (831.9 MiB ÷ 114.82 MB) |")
+        self.assertTrue(problems and "divides MiB by MB" in problems[0], problems)
+
+    def test_a_ratio_outside_every_block_fails(self):
+        text = open(os.path.join(ROOT, self.page)).read()
+        problems = check_ratios.check(self.artifact, root=self.temp_root(
+            text + "\nThe store clears the bar by 7.4x.\n"))
+        self.assertTrue(any("outside any rendered block" in p for p in problems), problems)
+
+    def test_the_flat_store_page_carries_its_process_block(self):
+        text = open(os.path.join(ROOT, "experiments", "flat-store", "README.md")).read()
+        self.assertIsNotNone(store_peak.block_body(text, "process"))

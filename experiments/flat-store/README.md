@@ -43,15 +43,13 @@ of the 150 MB target and **12.9–13.2% of the bar's 872.3–892.3 MB**. The sto
 paragraph and the table above is decimal MB on both sides; the bar's MiB form is in the row so the
 two never get divided by each other.
 
-**Every ratio in this README divides arena bytes, not a process.** The counters below are what the
-store reserves and holds, read inside its own process; the rustc peak they are divided by is a whole
-process's. Arena bytes over a process peak is not a peak over a peak, and the ratios are overstated by
-the harness that reading leaves out. The store's process is measured in
-`experiments/store-peak/`: at 1M lines, ingest plus query, `ru_maxrss` reads **220.8 MiB** with a path
-row per node and 168.6 MiB folded, against rustc's 8,318.6–8,509.6 MiB — **37.7–38.5× and
-49.3–50.5×** on a peak basis, beside the 76.5–78.3× and 100.7–103.0× this README's arena counters give.
-Quote the peak-basis figures for a memory claim and these for a store-shape claim; 114.5 MiB and
-88.4 MiB of the process is overhead the arenas do not count.
+**Every ratio in this README divides arena bytes, not a process.** Arena bytes over a
+process peak is not a peak over a peak, and the ratios are overstated by the harness
+that reading leaves out.
+
+<!-- store-peak:process (rendered from experiments/store-peak/peak.json by scripts/store_peak.py; re-derived and compared by scripts/check_ratios.py) -->
+The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, ingest plus query, `ru_maxrss` reads **220.8 MiB** with a path row per node and 168.6 MiB folded; divided by rustc's measured 1M peak that is **37.7–38.5×** (8,318.6 MiB ÷ 220.8 MiB) and 49.3–50.5× (8,318.6 MiB ÷ 168.6 MiB), beside the 76.5–78.3× and 100.7–103.0× the arena rows above give. Quote the peak-basis pair for a memory claim and the arena row for a store-shape claim: the difference is 114.5 MiB and 88.4 MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count.
+<!-- /store-peak:process -->
 
 ## What real source measures (U6)
 
