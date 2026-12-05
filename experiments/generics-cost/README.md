@@ -2,9 +2,9 @@
 
 What dictionary passing costs against monomorphisation, in plain stable Rust: one algorithm
 per shape, compiled four ways, and the only variable is how a generic operation is reached.
-The published report is `reports/e1-dictionary-cost.md` in the captain drive (Busting Bro,
-`reports/e1-dictionary-cost.md`); this directory is the crate and the artifacts behind it.
-KRI-21 is the question it answers; the ledger row is in `docs/claim-ledger.md` §9.
+The published page is [`docs/e1-dictionary-cost.md`](../../docs/e1-dictionary-cost.md), rendered
+from this directory's `results/` by `report.py`; this README is the crate and the artifact map
+behind it. KRI-21 is the question it answers; the ledger rows are in `docs/claim-ledger.md` §7.
 
 Every number below is rendered from `results/` by `derive.py` and re-derived on every check:
 a figure that drifts, a cell that disappears or an artifact that goes missing fails
@@ -234,6 +234,8 @@ fresh process per cell (`VmHWM`), which host load cannot distort.
 - `collect.py`, `analyse.py` — the durable collection that produced `results/raw.jsonl` and
   `results/summary.json`, pooled over sessions.
 - `derive.py` — re-derives every published figure; owns the block above.
+- `report.py` — renders `docs/e1-dictionary-cost.md` from the same `figures()` dict, and
+  `--check --mutate` fails on a page cell edited alone or an artifact cell edited alone.
 - `reproduce.sh`, `results/inspection.json` — the fingerprint gate and its record (with the
   head sha and round count of the run that wrote it).
 - `results/reproduce-2026-12-05/` — one full reproduction: its rows, its summary and its
