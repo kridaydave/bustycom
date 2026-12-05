@@ -1,0 +1,1132 @@
+{
+  "floor": {
+    "mib": 6.484,
+    "maxrss_kb_range": [
+      6624,
+      6640
+    ],
+    "reps": 3,
+    "instrument": "/bin/true through the same fork+wait4 path"
+  },
+  "instrument": {
+    "process_peak": "wait4 ru_maxrss, kB/1024",
+    "tree_pss": "harness/core/sampler TreeSampler, tree Pss, 10 ms",
+    "arena_bytes": "flat_store byte counters, decimal MB",
+    "overhead": "process peak (MiB) - reserved arena bytes (MiB)",
+    "shapes": [
+      "path-row",
+      "folded"
+    ],
+    "tiers": [
+      "250k",
+      "500k",
+      "1m"
+    ],
+    "reps": 2,
+    "binary": "experiments/flat-store --bin flat_ingest --release --offline",
+    "query": "every definition resolved by path hash, every HIR span bounded",
+    "crate": "experiments/flat-store"
+  },
+  "fixtures": {
+    "250k": {
+      "lines": 250000,
+      "files": 2144,
+      "bytes": 6325399,
+      "sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
+    },
+    "500k": {
+      "lines": 500000,
+      "files": 4287,
+      "bytes": 12720336,
+      "sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
+    },
+    "1m": {
+      "lines": 1000000,
+      "files": 8570,
+      "bytes": 25541619,
+      "sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
+    }
+  },
+  "rows": [
+    {
+      "tier": "250k",
+      "lines": 250000,
+      "shape": "path-row",
+      "rep": 1,
+      "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
+      "process_peak": {
+        "mib": 56.91,
+        "maxrss_kb": 58276,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 55.295,
+        "peak_kb": 56622,
+        "samples": 86,
+        "interval_s": 0.01,
+        "peak_at_s": 0.7698,
+        "series": "experiments/store-peak/rss/250k-path-row-rep1.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 27.858,
+        "payload_mb": 24.89,
+        "reserved_bytes": 27857848,
+        "payload_bytes": 24890118,
+        "hir_bytes": 19881088,
+        "hir_bytes_scaled": 13041008,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 45258,
+        "def_hits": 45258,
+        "spans_in_file": 1242568,
+        "spans_out_of_file": 0,
+        "strings": 45258
+      },
+      "store_rows": {
+        "defs": 45258,
+        "hir": 1242568
+      },
+      "wall_ms": 823.9436,
+      "exit": 0,
+      "shape_reported": "path-row",
+      "error": null,
+      "overhead_mib": 30.343,
+      "peak_basis_ratio": [
+        146.2,
+        149.5
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        313.1,
+        320.3
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "250k",
+      "lines": 250000,
+      "shape": "path-row",
+      "rep": 2,
+      "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
+      "process_peak": {
+        "mib": 57.129,
+        "maxrss_kb": 58500,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 55.295,
+        "peak_kb": 56622,
+        "samples": 74,
+        "interval_s": 0.01,
+        "peak_at_s": 0.7046,
+        "series": "experiments/store-peak/rss/250k-path-row-rep2.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 27.858,
+        "payload_mb": 24.89,
+        "reserved_bytes": 27857848,
+        "payload_bytes": 24890118,
+        "hir_bytes": 19881088,
+        "hir_bytes_scaled": 13041008,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 45258,
+        "def_hits": 45258,
+        "spans_in_file": 1242568,
+        "spans_out_of_file": 0,
+        "strings": 45258
+      },
+      "store_rows": {
+        "defs": 45258,
+        "hir": 1242568
+      },
+      "wall_ms": 736.9867,
+      "exit": 0,
+      "shape_reported": "path-row",
+      "error": null,
+      "overhead_mib": 30.562,
+      "peak_basis_ratio": [
+        145.6,
+        149.0
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        313.1,
+        320.3
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "250k",
+      "lines": 250000,
+      "shape": "folded",
+      "rep": 1,
+      "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
+      "process_peak": {
+        "mib": 44.09,
+        "maxrss_kb": 45148,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 41.989,
+        "peak_kb": 42997,
+        "samples": 95,
+        "interval_s": 0.01,
+        "peak_at_s": 0.8933,
+        "series": "experiments/store-peak/rss/250k-folded-rep1.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 21.018,
+        "payload_mb": 18.05,
+        "reserved_bytes": 21017768,
+        "payload_bytes": 18050038,
+        "hir_bytes": 13041008,
+        "hir_bytes_scaled": 13041008,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 45258,
+        "def_hits": 45258,
+        "spans_in_file": 815063,
+        "spans_out_of_file": 0,
+        "strings": 45258
+      },
+      "store_rows": {
+        "defs": 45258,
+        "hir": 815063
+      },
+      "wall_ms": 937.6922,
+      "exit": 0,
+      "shape_reported": "folded",
+      "error": null,
+      "overhead_mib": 24.046,
+      "peak_basis_ratio": [
+        188.7,
+        193.0
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        415.0,
+        424.5
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "250k",
+      "lines": 250000,
+      "shape": "folded",
+      "rep": 2,
+      "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
+      "process_peak": {
+        "mib": 43.992,
+        "maxrss_kb": 45048,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 41.838,
+        "peak_kb": 42842,
+        "samples": 78,
+        "interval_s": 0.01,
+        "peak_at_s": 0.7483,
+        "series": "experiments/store-peak/rss/250k-folded-rep2.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 21.018,
+        "payload_mb": 18.05,
+        "reserved_bytes": 21017768,
+        "payload_bytes": 18050038,
+        "hir_bytes": 13041008,
+        "hir_bytes_scaled": 13041008,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 45258,
+        "def_hits": 45258,
+        "spans_in_file": 815063,
+        "spans_out_of_file": 0,
+        "strings": 45258
+      },
+      "store_rows": {
+        "defs": 45258,
+        "hir": 815063
+      },
+      "wall_ms": 783.4436,
+      "exit": 0,
+      "shape_reported": "folded",
+      "error": null,
+      "overhead_mib": 23.948,
+      "peak_basis_ratio": [
+        189.1,
+        193.4
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        415.0,
+        424.5
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "500k",
+      "lines": 500000,
+      "shape": "path-row",
+      "rep": 1,
+      "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
+      "process_peak": {
+        "mib": 111.703,
+        "maxrss_kb": 114384,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 109.705,
+        "peak_kb": 112338,
+        "samples": 148,
+        "interval_s": 0.01,
+        "peak_at_s": 1.5412,
+        "series": "experiments/store-peak/rss/500k-path-row-rep1.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 55.734,
+        "payload_mb": 49.816,
+        "reserved_bytes": 55734384,
+        "payload_bytes": 49815680,
+        "hir_bytes": 39778272,
+        "hir_bytes_scaled": 26092464,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 90544,
+        "def_hits": 90544,
+        "spans_in_file": 2486142,
+        "spans_out_of_file": 0,
+        "strings": 90544
+      },
+      "store_rows": {
+        "defs": 90544,
+        "hir": 2486142
+      },
+      "wall_ms": 1603.767,
+      "exit": 0,
+      "shape_reported": "path-row",
+      "error": null,
+      "overhead_mib": 58.551,
+      "peak_basis_ratio": [
+        74.5,
+        76.2
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        156.5,
+        160.1
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "500k",
+      "lines": 500000,
+      "shape": "path-row",
+      "rep": 2,
+      "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
+      "process_peak": {
+        "mib": 111.73,
+        "maxrss_kb": 114412,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 109.787,
+        "peak_kb": 112422,
+        "samples": 137,
+        "interval_s": 0.01,
+        "peak_at_s": 1.3814,
+        "series": "experiments/store-peak/rss/500k-path-row-rep2.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 55.734,
+        "payload_mb": 49.816,
+        "reserved_bytes": 55734384,
+        "payload_bytes": 49815680,
+        "hir_bytes": 39778272,
+        "hir_bytes_scaled": 26092464,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 90544,
+        "def_hits": 90544,
+        "spans_in_file": 2486142,
+        "spans_out_of_file": 0,
+        "strings": 90544
+      },
+      "store_rows": {
+        "defs": 90544,
+        "hir": 2486142
+      },
+      "wall_ms": 1428.491,
+      "exit": 0,
+      "shape_reported": "path-row",
+      "error": null,
+      "overhead_mib": 58.578,
+      "peak_basis_ratio": [
+        74.5,
+        76.2
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        156.5,
+        160.1
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "500k",
+      "lines": 500000,
+      "shape": "folded",
+      "rep": 1,
+      "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
+      "process_peak": {
+        "mib": 85.406,
+        "maxrss_kb": 87456,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 83.787,
+        "peak_kb": 85798,
+        "samples": 134,
+        "interval_s": 0.01,
+        "peak_at_s": 1.3329,
+        "series": "experiments/store-peak/rss/500k-folded-rep1.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 42.049,
+        "payload_mb": 36.13,
+        "reserved_bytes": 42048576,
+        "payload_bytes": 36129872,
+        "hir_bytes": 26092464,
+        "hir_bytes_scaled": 26092464,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 90544,
+        "def_hits": 90544,
+        "spans_in_file": 1630779,
+        "spans_out_of_file": 0,
+        "strings": 90544
+      },
+      "store_rows": {
+        "defs": 90544,
+        "hir": 1630779
+      },
+      "wall_ms": 1378.3294,
+      "exit": 0,
+      "shape_reported": "folded",
+      "error": null,
+      "overhead_mib": 45.306,
+      "peak_basis_ratio": [
+        97.4,
+        99.6
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        207.4,
+        212.2
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "500k",
+      "lines": 500000,
+      "shape": "folded",
+      "rep": 2,
+      "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
+      "process_peak": {
+        "mib": 85.465,
+        "maxrss_kb": 87516,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 83.775,
+        "peak_kb": 85786,
+        "samples": 140,
+        "interval_s": 0.01,
+        "peak_at_s": 1.4315,
+        "series": "experiments/store-peak/rss/500k-folded-rep2.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 42.049,
+        "payload_mb": 36.13,
+        "reserved_bytes": 42048576,
+        "payload_bytes": 36129872,
+        "hir_bytes": 26092464,
+        "hir_bytes_scaled": 26092464,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 90544,
+        "def_hits": 90544,
+        "spans_in_file": 1630779,
+        "spans_out_of_file": 0,
+        "strings": 90544
+      },
+      "store_rows": {
+        "defs": 90544,
+        "hir": 1630779
+      },
+      "wall_ms": 1476.8545,
+      "exit": 0,
+      "shape_reported": "folded",
+      "error": null,
+      "overhead_mib": 45.364,
+      "peak_basis_ratio": [
+        97.3,
+        99.6
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        207.4,
+        212.2
+      ],
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
+    },
+    {
+      "tier": "1m",
+      "lines": 1000000,
+      "shape": "path-row",
+      "rep": 1,
+      "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
+      "process_peak": {
+        "mib": 220.805,
+        "maxrss_kb": 226104,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 218.9,
+        "peak_kb": 224154,
+        "samples": 408,
+        "interval_s": 0.01,
+        "peak_at_s": 4.9808,
+        "series": "experiments/store-peak/rss/1m-path-row-rep1.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 111.463,
+        "payload_mb": 99.65,
+        "reserved_bytes": 111462744,
+        "payload_bytes": 99649502,
+        "hir_bytes": 79552496,
+        "hir_bytes_scaled": 52182160,
+        "published_row_mb": 113.983,
+        "published_row_bytes": 113982744,
+        "metadata_bytes": 2520000,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 181069,
+        "def_hits": 181069,
+        "spans_in_file": 4972031,
+        "spans_out_of_file": 0,
+        "strings": 181069
+      },
+      "store_rows": {
+        "defs": 181069,
+        "hir": 4972031
+      },
+      "wall_ms": 5073.782,
+      "exit": 0,
+      "shape_reported": "path-row",
+      "error": null,
+      "overhead_mib": 114.506,
+      "peak_basis_ratio": [
+        37.7,
+        38.5
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        78.3,
+        80.1
+      ],
+      "overhead_vs_published_mib": 112.102,
+      "arena_basis_ratio_published_row": [
+        76.5,
+        78.3
+      ]
+    },
+    {
+      "tier": "1m",
+      "lines": 1000000,
+      "shape": "path-row",
+      "rep": 2,
+      "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
+      "process_peak": {
+        "mib": 220.715,
+        "maxrss_kb": 226012,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 219.103,
+        "peak_kb": 224361,
+        "samples": 369,
+        "interval_s": 0.01,
+        "peak_at_s": 4.2459,
+        "series": "experiments/store-peak/rss/1m-path-row-rep2.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 111.463,
+        "payload_mb": 99.65,
+        "reserved_bytes": 111462744,
+        "payload_bytes": 99649502,
+        "hir_bytes": 79552496,
+        "hir_bytes_scaled": 52182160,
+        "published_row_mb": 113.983,
+        "published_row_bytes": 113982744,
+        "metadata_bytes": 2520000,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 181069,
+        "def_hits": 181069,
+        "spans_in_file": 4972031,
+        "spans_out_of_file": 0,
+        "strings": 181069
+      },
+      "store_rows": {
+        "defs": 181069,
+        "hir": 4972031
+      },
+      "wall_ms": 4479.2705,
+      "exit": 0,
+      "shape_reported": "path-row",
+      "error": null,
+      "overhead_mib": 114.416,
+      "peak_basis_ratio": [
+        37.7,
+        38.6
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        78.3,
+        80.1
+      ],
+      "overhead_vs_published_mib": 112.012,
+      "arena_basis_ratio_published_row": [
+        76.5,
+        78.3
+      ]
+    },
+    {
+      "tier": "1m",
+      "lines": 1000000,
+      "shape": "folded",
+      "rep": 1,
+      "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
+      "process_peak": {
+        "mib": 168.574,
+        "maxrss_kb": 172620,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 166.79,
+        "peak_kb": 170793,
+        "samples": 299,
+        "interval_s": 0.01,
+        "peak_at_s": 3.4001,
+        "series": "experiments/store-peak/rss/1m-folded-rep1.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 84.092,
+        "payload_mb": 72.279,
+        "reserved_bytes": 84092408,
+        "payload_bytes": 72279166,
+        "hir_bytes": 52182160,
+        "hir_bytes_scaled": 52182160,
+        "published_row_mb": 86.612,
+        "published_row_bytes": 86612408,
+        "metadata_bytes": 2520000,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 181069,
+        "def_hits": 181069,
+        "spans_in_file": 3261385,
+        "spans_out_of_file": 0,
+        "strings": 181069
+      },
+      "store_rows": {
+        "defs": 181069,
+        "hir": 3261385
+      },
+      "wall_ms": 3526.7536,
+      "exit": 0,
+      "shape_reported": "folded",
+      "error": null,
+      "overhead_mib": 88.377,
+      "peak_basis_ratio": [
+        49.3,
+        50.5
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        103.7,
+        106.1
+      ],
+      "overhead_vs_published_mib": 85.974,
+      "arena_basis_ratio_published_row": [
+        100.7,
+        103.0
+      ]
+    },
+    {
+      "tier": "1m",
+      "lines": 1000000,
+      "shape": "folded",
+      "rep": 2,
+      "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
+      "process_peak": {
+        "mib": 168.555,
+        "maxrss_kb": 172600,
+        "instrument": "wait4 ru_maxrss, kB/1024"
+      },
+      "tree_pss": {
+        "peak_mib": 166.88,
+        "peak_kb": 170885,
+        "samples": 341,
+        "interval_s": 0.01,
+        "peak_at_s": 3.9624,
+        "series": "experiments/store-peak/rss/1m-folded-rep2.csv",
+        "instrument": "tree Pss, 0.01 ms sampler"
+      },
+      "arenas": {
+        "reserved_mb": 84.092,
+        "payload_mb": 72.279,
+        "reserved_bytes": 84092408,
+        "payload_bytes": 72279166,
+        "hir_bytes": 52182160,
+        "hir_bytes_scaled": 52182160,
+        "published_row_mb": 86.612,
+        "published_row_bytes": 86612408,
+        "metadata_bytes": 2520000,
+        "instrument": "store counters, decimal MB"
+      },
+      "query": {
+        "defs": 181069,
+        "def_hits": 181069,
+        "spans_in_file": 3261385,
+        "spans_out_of_file": 0,
+        "strings": 181069
+      },
+      "store_rows": {
+        "defs": 181069,
+        "hir": 3261385
+      },
+      "wall_ms": 4082.5651,
+      "exit": 0,
+      "shape_reported": "folded",
+      "error": null,
+      "overhead_mib": 88.358,
+      "peak_basis_ratio": [
+        49.4,
+        50.5
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_ratio": [
+        103.7,
+        106.1
+      ],
+      "overhead_vs_published_mib": 85.955,
+      "arena_basis_ratio_published_row": [
+        100.7,
+        103.0
+      ]
+    }
+  ],
+  "summary": {
+    "per_rung": [
+      {
+        "tier": "250k",
+        "lines": 250000,
+        "shape": "path-row",
+        "reps": 2,
+        "process_peak_mib": 57.019,
+        "process_peak_mib_range": [
+          56.91,
+          57.129
+        ],
+        "tree_pss_mib": 55.295,
+        "arena_mb": 27.858,
+        "arena_mib": 26.567,
+        "published_row_mb": null,
+        "overhead_mib": 30.452,
+        "overhead_vs_published_mib": null,
+        "peak_basis_ratio": [
+          145.9,
+          149.2
+        ],
+        "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+        "arena_basis_ratio": [
+          313.1,
+          320.3
+        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
+        "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
+      },
+      {
+        "tier": "250k",
+        "lines": 250000,
+        "shape": "folded",
+        "reps": 2,
+        "process_peak_mib": 44.041,
+        "process_peak_mib_range": [
+          43.992,
+          44.09
+        ],
+        "tree_pss_mib": 41.913,
+        "arena_mb": 21.018,
+        "arena_mib": 20.044,
+        "published_row_mb": null,
+        "overhead_mib": 23.997,
+        "overhead_vs_published_mib": null,
+        "peak_basis_ratio": [
+          188.9,
+          193.2
+        ],
+        "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+        "arena_basis_ratio": [
+          415.0,
+          424.5
+        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
+        "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
+      },
+      {
+        "tier": "500k",
+        "lines": 500000,
+        "shape": "path-row",
+        "reps": 2,
+        "process_peak_mib": 111.716,
+        "process_peak_mib_range": [
+          111.703,
+          111.73
+        ],
+        "tree_pss_mib": 109.746,
+        "arena_mb": 55.734,
+        "arena_mib": 53.152,
+        "published_row_mb": null,
+        "overhead_mib": 58.564,
+        "overhead_vs_published_mib": null,
+        "peak_basis_ratio": [
+          74.5,
+          76.2
+        ],
+        "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+        "arena_basis_ratio": [
+          156.5,
+          160.1
+        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
+        "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
+      },
+      {
+        "tier": "500k",
+        "lines": 500000,
+        "shape": "folded",
+        "reps": 2,
+        "process_peak_mib": 85.436,
+        "process_peak_mib_range": [
+          85.406,
+          85.465
+        ],
+        "tree_pss_mib": 83.781,
+        "arena_mb": 42.049,
+        "arena_mib": 40.101,
+        "published_row_mb": null,
+        "overhead_mib": 45.335,
+        "overhead_vs_published_mib": null,
+        "peak_basis_ratio": [
+          97.4,
+          99.6
+        ],
+        "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+        "arena_basis_ratio": [
+          207.4,
+          212.2
+        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
+        "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
+      },
+      {
+        "tier": "1m",
+        "lines": 1000000,
+        "shape": "path-row",
+        "reps": 2,
+        "process_peak_mib": 220.76,
+        "process_peak_mib_range": [
+          220.715,
+          220.805
+        ],
+        "tree_pss_mib": 219.002,
+        "arena_mb": 111.463,
+        "arena_mib": 106.299,
+        "published_row_mb": 113.983,
+        "overhead_mib": 114.461,
+        "overhead_vs_published_mib": 112.058,
+        "peak_basis_ratio": [
+          37.7,
+          38.5
+        ],
+        "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+        "arena_basis_ratio": [
+          78.3,
+          80.1
+        ],
+        "arena_basis_ratio_published_row": [
+          76.5,
+          78.3
+        ],
+        "metadata_bytes": 2520000,
+        "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
+      },
+      {
+        "tier": "1m",
+        "lines": 1000000,
+        "shape": "folded",
+        "reps": 2,
+        "process_peak_mib": 168.565,
+        "process_peak_mib_range": [
+          168.555,
+          168.574
+        ],
+        "tree_pss_mib": 166.835,
+        "arena_mb": 84.092,
+        "arena_mib": 80.197,
+        "published_row_mb": 86.612,
+        "overhead_mib": 88.368,
+        "overhead_vs_published_mib": 85.964,
+        "peak_basis_ratio": [
+          49.3,
+          50.5
+        ],
+        "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+        "arena_basis_ratio": [
+          103.7,
+          106.1
+        ],
+        "arena_basis_ratio_published_row": [
+          100.7,
+          103.0
+        ],
+        "metadata_bytes": 2520000,
+        "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
+      }
+    ],
+    "slope": {
+      "path-row": {
+        "model": "peak_mib = intercept_mib + slope_mib_per_mloc * lines_mloc",
+        "slope_mib_per_mloc": 218.288,
+        "intercept_mib": 2.497,
+        "rungs": [
+          250000,
+          500000,
+          1000000
+        ],
+        "held_out": {
+          "lines": 1000000,
+          "measured_mib": 220.76,
+          "predicted_mib": 221.11,
+          "residual_pct": 0.16,
+          "trained_on": [
+            250000,
+            500000
+          ]
+        }
+      },
+      "folded": {
+        "model": "peak_mib = intercept_mib + slope_mib_per_mloc * lines_mloc",
+        "slope_mib_per_mloc": 166.064,
+        "intercept_mib": 2.477,
+        "rungs": [
+          250000,
+          500000,
+          1000000
+        ],
+        "held_out": {
+          "lines": 1000000,
+          "measured_mib": 168.565,
+          "predicted_mib": 168.226,
+          "residual_pct": -0.2,
+          "trained_on": [
+            250000,
+            500000
+          ]
+        }
+      }
+    },
+    "ratios": {
+      "rustc_peak_mib": [
+        8318.6,
+        8509.6
+      ],
+      "peak_basis_denominator": "rustc's 1M process peak, 8,318.6-8,509.6 MiB: rustc was measured at 1,000,000 lines only",
+      "arena_basis_denominator": "rustc's 1M process peak as well: the arena column in summary.per_rung is arena bytes over that same 1M peak, at every rung",
+      "at_tier": "1m",
+      "rows": [
+        {
+          "shape": "path-row",
+          "store_process_peak_mib": 220.76,
+          "peak_basis_ratio": [
+            37.7,
+            38.5
+          ],
+          "store_arena_mib": 106.299,
+          "store_arena_plus_metadata_mib": 108.703,
+          "arena_basis_ratio": [
+            78.3,
+            80.1
+          ],
+          "arena_basis_ratio_published_row": [
+            76.5,
+            78.3
+          ]
+        },
+        {
+          "shape": "folded",
+          "store_process_peak_mib": 168.565,
+          "peak_basis_ratio": [
+            49.3,
+            50.5
+          ],
+          "store_arena_mib": 80.197,
+          "store_arena_plus_metadata_mib": 82.6,
+          "arena_basis_ratio": [
+            103.7,
+            106.1
+          ],
+          "arena_basis_ratio_published_row": [
+            100.7,
+            103.0
+          ]
+        }
+      ],
+      "note": "Every earlier ratio was arena bytes over rustc's whole-process peak. The peak-basis ratio replaces it with a process peak over a process peak, on MiB both sides."
+    }
+  },
+  "fingerprint": {
+    "tiers": {
+      "1m": {
+        "lines": 1000000,
+        "files": 8570,
+        "bytes": 25541619,
+        "sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
+      },
+      "250k": {
+        "lines": 250000,
+        "files": 2144,
+        "bytes": 6325399,
+        "sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
+      },
+      "500k": {
+        "lines": 500000,
+        "files": 4287,
+        "bytes": 12720336,
+        "sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
+      }
+    },
+    "arenas": [
+      {
+        "tier": "1m",
+        "shape": "folded",
+        "reserved_bytes": 84092408,
+        "payload_bytes": 72279166,
+        "hir_bytes": 52182160
+      },
+      {
+        "tier": "1m",
+        "shape": "path-row",
+        "reserved_bytes": 111462744,
+        "payload_bytes": 99649502,
+        "hir_bytes": 79552496
+      },
+      {
+        "tier": "250k",
+        "shape": "folded",
+        "reserved_bytes": 21017768,
+        "payload_bytes": 18050038,
+        "hir_bytes": 13041008
+      },
+      {
+        "tier": "250k",
+        "shape": "path-row",
+        "reserved_bytes": 27857848,
+        "payload_bytes": 24890118,
+        "hir_bytes": 19881088
+      },
+      {
+        "tier": "500k",
+        "shape": "folded",
+        "reserved_bytes": 42048576,
+        "payload_bytes": 36129872,
+        "hir_bytes": 26092464
+      },
+      {
+        "tier": "500k",
+        "shape": "path-row",
+        "reserved_bytes": 55734384,
+        "payload_bytes": 49815680,
+        "hir_bytes": 39778272
+      }
+    ]
+  },
+  "budget": {
+    "s": 2400,
+    "stopped": null
+  },
+  "verdict": {
+    "code": 0,
+    "problems": []
+  }
+}

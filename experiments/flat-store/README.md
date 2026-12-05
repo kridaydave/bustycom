@@ -17,29 +17,30 @@ on rustc.
 The programme's original ~194 MB index model has been measured and overturned. `reports/i1-type-index.md`
 (BUST-11) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
 monomorphised types run ~22 per 1,000 lines, so the global type index is **~15–29 MB at 1M lines**,
-5–10× under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
-the 10× budget.
+well under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
+the ten-times budget.
 
-That does not make 10× reachable on its own. The constraint moves to the arenas no `-Z` flag
+That does not make ten times reachable on its own. The constraint moves to the arenas no `-Z` flag
 reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
 test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
 
 ## The target we measure against, and the bar it stands in for
 
 **150 MB is a conservative internal target, not the bar.** It is a round number set early in the
-programme against a 1.2–1.8 GB *projection* of rustc's peak at 1M lines, held roughly 10× under that
-projection. The projection has since been measured:
+programme against a 1.2–1.8 GB *projection* of rustc's peak at 1M lines, held roughly to a tenth of
+that projection. The projection has since been measured, and the numbers that grade this page are
+rendered from the artifacts that carry them:
 
-| quantity | MB at 1,000,000 lines | where it comes from |
-|---|---:|---|
-| the **target** every row below is graded against | 150.0 | `ceiling_mb` in `real-source.json`; a 1.2–1.8 GB projection of rustc's peak, held ~10× under it |
-| the **bar** a 10× goal actually needs | **831.9–851.0** | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`) |
+<!-- store-peak:process (rendered from experiments/store-peak/peak.json by scripts/store_peak.py; re-derived and compared by scripts/check_ratios.py) -->
+The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, ingest plus query, `ru_maxrss` reads **220.8 MiB** with a path row per node and 168.6 MiB folded; divided by rustc's measured 1M peak that is **37.7–38.5×** (8,318.6 MiB ÷ 220.8 MiB) and 49.3–50.5× (8,318.6 MiB ÷ 168.6 MiB), beside the 76.5–78.3× and 100.7–103.0× the arena rows give. Quote the peak-basis pair for a memory claim and the arena row for a store-shape claim: the difference is 114.5 MiB and 88.4 MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count.
 
-So the target is **5.5–5.7× stricter than the bar**, and every row below is graded against the
-target. Read it that way: the worst fit measured at 1,000,000 lines — 114.82 MB, unscaled HIR with a
-path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.5%
-of the 150 MB target and **13.5–13.8% of the 831.9–851.0 MB bar**. The store shape clears the bar a
-10× goal sets by 7.2–7.4×, and nothing measured here shows it missing that goal.
+| basis against the bar a ten-times goal needs | value | operands | source |
+|---|---|---|---|
+| the bar itself | 831.9–851.0 MiB = 872.3–892.3 MB | a tenth of 8,318.6–8,509.6 MiB, then the MiB figure times 1.048576 | claim-ledger PG-2; `experiments/1m-baseline` |
+| the worst measured store row against the 150.0 MB target | 114.82 MB, 35.18 MB of headroom | 150.0 MB − 114.82 MB = 35.18 MB, and 114.82 MB ÷ 150.0 MB = 76.5% (MB both sides) | `harness/tests/fixtures/claims/real-source.json` `points/3.total_mb` |
+| that row against the bar | share 12.9–13.2%, clearance 7.60–7.77× | 114.82 MB ÷ 872.3 MB and 114.82 MB ÷ 892.3 MB, then both reciprocals (MB both sides) | this row |
+| the target against the bar | 5.82–5.95× stricter | 872.3–892.3 MB ÷ 150.0 MB (MB both sides) | this row |
+<!-- /store-peak:process -->
 
 ## What real source measures (U6)
 
@@ -66,11 +67,13 @@ is added to the total:
 
 The budget is two results and each names its base. `ok_real` is the real-crate fit at 1M lines on
 every HIR shape and metadata basis, and the required `memory` job enforces it. `ok_tier` is the same
-rows on the tier ladder's denser shape, enforced by a step inside that same job that regrades the
-artifact it has just written, not by a job of its own: a private repository on the free plan has no
-required-check list, so only `memory` can block a merge and a separate tier job would be advisory.
-One boolean cannot carry both: the required job must not go red for a shape the real-source fit
-passes, and the tier overage must not hide inside a passing job.
+rows on the tier ladder's denser shape, enforced by a **step inside that same job** that regrades
+the artifact it has just written, not by a job of its own — the step is
+[`.github/workflows/busty.yml:145`](../.github/workflows/busty.yml), whose comment opens "A step, not
+a job, and the reason is a platform limit" — on the artifact `memory` uploaded. A private repository
+on this plan has no required-check list, so only `memory` can block a merge and a separate tier job
+would be advisory. One boolean cannot carry both: the required job must not go red for a shape the
+real-source fit passes, and the tier overage must not hide inside a passing job.
 
 The tier's rung is that reading: a generated `1m` crate of 8,570 files and exactly 1,000,000 lines,
 `25,541,619` bytes, `sha256 492be856…` over its sources in path order, counted and filled by
@@ -127,7 +130,7 @@ The tier fit's backtest holds out its largest rung (1m at 1,000,000 lines), fits
 |---|---|
 | `arena` | `Vec`-backed typed arena, 32-bit ids, capacity and cumulative-byte accounting |
 | `interner` | structural key → id tables; idempotent under re-intern; hash-indexed arg slices |
-| `span` | `(file: u32, lo: u32, width: u32)` spans and the file table |
+| `span` | `(file: u16, lo: u32, width: u16)` spans and the file table |
 | `types` | `TyData`, interned `GenericArgs` slices, predicates |
 | `defs` | defs, signatures, impl/coherence headers |
 | `hir` | HIR nodes |
@@ -150,7 +153,7 @@ hash collision would matter.
 
 ### Spans
 
-`Span { file, lo, width }` — 12 bytes. A node carries its width and never an absolute position, so an
+`Span { file, lo, width }` — 8 bytes (`u16`, `u32`, `u16`, as `size_of::<Span>()` reports in `tests/bytes.rs`). A node carries its width and never an absolute position, so an
 identical subtree keeps its span when it moves between files or is deduplicated. Files are a separate
 table (`FileId` → name, size), and `Span::join` refuses to span two files.
 
@@ -234,8 +237,9 @@ the per-arena bytes, the bytes per line, the bytes per body, and the body count 
 The HIR arena is sized before it is filled: the ingest counts the tree's nodes with a
 sink that pushes nothing, reserves exactly that many rows, and then fills them, so
 `hir_capacity_bytes` equals `hir_len_bytes` at every tree. A doubling vector had been
-reporting the next power of two past the count instead — 25.65% slack at 10k lines and
-40.73% at 500k — which is an allocation policy reading, not an architecture one. It costs
+reporting the next power of two past the count instead — a quarter of the row slack at
+10k lines and two fifths at 500k — which is an allocation policy reading, not an
+architecture one. It costs
 a second pass over the source, and wall time here is recorded and never gated.
 
 The counting layer is a lexer plus a one-token structural state machine, **not a parser**.
@@ -300,7 +304,7 @@ pipeline measures and gates on it.
 ## Running
 
 ```bash
-cargo test                                  # 84 tests, ~2 s
+cargo test                                  # 87 tests, ~2 s (counted at this head)
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```

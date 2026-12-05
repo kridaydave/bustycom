@@ -115,6 +115,8 @@ pub struct AuditNode {
 /// One measured tree.
 pub struct Report {
     pub root: String,
+    /// Which HIR shape this ingest pushed, so a row never has to be guessed at.
+    pub shape: Shape,
     pub files: u64,
     pub lines: u64,
     pub source_bytes: u64,
@@ -221,6 +223,12 @@ impl Report {
     /// The HIR arena with one row per path removed, scaled from the same
     /// entries, so the rows that remain cost what they cost.
     pub fn hir_bytes_scaled(&self) -> usize {
+        // In folded mode the arena already holds `nodes - paths` rows, so its
+        // measured capacity is the scaled row and scaling it again would
+        // discount the same paths twice.
+        if self.shape == Shape::Folded {
+            return self.hir_bytes;
+        }
         let nodes = self.counts.nodes();
         if nodes == 0 {
             return 0;
@@ -306,6 +314,7 @@ impl Report {
         let mut out = String::with_capacity(4096);
         out.push('{');
         field_str(&mut out, "root", &self.root);
+        field_str(&mut out, "shape", self.shape.name());
         field_num(&mut out, "files", self.files);
         field_num(&mut out, "span_width_clamped", self.span_width_clamped);
         field_num(&mut out, "lines", self.lines);
@@ -417,6 +426,8 @@ impl Report {
 
         field_num(&mut out, "reserved_bytes", self.reserved_bytes as u64);
         field_num(&mut out, "payload_bytes", self.payload_bytes as u64);
+        field_num(&mut out, "hir_bytes", self.hir_bytes as u64);
+        field_num(&mut out, "hir_bytes_scaled", self.hir_bytes_scaled() as u64);
         field_num(&mut out, "body_arena_bytes", self.body_arena_bytes as u64);
         field_num(&mut out, "hir_arena_bytes", self.hir_bytes as u64);
         field_num(&mut out, "type_arena_bytes", self.type_arena_bytes as u64);
@@ -598,6 +609,7 @@ fn field_f64(out: &mut String, name: &str, value: f64) {
 struct Ingest<'s> {
     store: &'s mut Store,
     audit: Option<&'s mut Audit>,
+    shape: Shape,
     file: FileId,
     file_bytes: u32,
     /// DefIds in item-id order for the current file.
@@ -759,6 +771,13 @@ impl<'s> Sink for Ingest<'s> {
     }
 
     fn node(&mut self, kind: NodeKind, lo: u32, width: u32) {
+        // Folded: a path keeps no row, so nothing is read for it and the audit
+        // that records "what this ingest meant to write" records nothing here
+        // either. The counter still counts it in `counts.paths`, which is exactly
+        // what the two shapes differ by.
+        if self.shape == Shape::Folded && kind == NodeKind::Path {
+            return;
+        }
         let span = self.span(lo, width);
         let owner = self.current;
         if let Some(audit) = self.audit.as_deref_mut() {
@@ -818,14 +837,54 @@ fn hir_kind(kind: NodeKind) -> HirKind {
     }
 }
 
+/// The two HIR shapes the store publishes. `PathRow` is what the ingest has
+/// always pushed: one arena row per counted node, path roots included.
+/// `Folded` is the shape whose row the README carries as a model, pushed for
+/// real: a path root folds into the expression that holds it and keeps no row,
+/// so the arena reserves and holds `nodes - paths` entries. Measuring the
+/// second shape by scaling the first is what made its number a model; this is
+/// what makes it an ingest a process can be measured over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    PathRow,
+    Folded,
+}
+
+impl Shape {
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::PathRow => "path-row",
+            Shape::Folded => "folded",
+        }
+    }
+
+    /// The rows this shape reserves for `nodes` counted nodes.
+    pub fn hir_rows(self, nodes: u64, paths: u64) -> u64 {
+        match self {
+            Shape::PathRow => nodes,
+            Shape::Folded => nodes.saturating_sub(paths),
+        }
+    }
+}
+
 /// Ingest every `.rs` file under `root` and report, keeping the store so a test
 /// can inspect what was pushed.
 pub fn measure_with_store(root: &Path) -> Result<(Store, Report), String> {
-    measure_audited(root).map(|(store, report, _)| (store, report))
+    measure_with_store_shape(root, Shape::PathRow)
+}
+
+/// The same ingest at a named HIR shape.
+pub fn measure_with_store_shape(root: &Path, shape: Shape) -> Result<(Store, Report), String> {
+    measure_audited_shape(root, shape).map(|(store, report, _)| (store, report))
 }
 
 /// The same ingest, also recording every row it pushed.
 pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
+    measure_audited_shape(root, Shape::PathRow)
+}
+
+/// The same ingest, recording every row it pushed, at a named HIR shape.
+pub fn measure_audited_shape(root: &Path, shape: Shape) -> Result<(Store, Report, Audit), String> {
     let start = Instant::now();
     let mut files = Vec::new();
     collect_rs(root, &mut files)?;
@@ -862,7 +921,7 @@ pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
         sigs: sizing.fns as usize,
         impls: sizing.impls as usize,
         preds: sizing.preds as usize,
-        hir: sizing.nodes() as usize,
+        hir: shape.hir_rows(sizing.nodes(), sizing.paths) as usize,
         bodies: sizing.bodies as usize,
         stmts: sizing.stmts as usize,
         locals: sizing.locals as usize,
@@ -911,6 +970,7 @@ pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
         let mut sink = Ingest {
             store: &mut store,
             audit: Some(&mut audit),
+            shape,
             file,
             file_bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
             defs: Vec::new(),
@@ -950,6 +1010,7 @@ pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
     let strings_bytes = bytes.strings.capacity_bytes + bytes.interners.strings.estimate_bytes;
     let report = Report {
         root: root.to_string_lossy().to_string(),
+        shape,
         files: files.len() as u64,
         lines,
         source_bytes,
@@ -988,6 +1049,11 @@ pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
 /// Ingest every `.rs` file under `root` and report.
 pub fn measure(root: &Path) -> Result<Report, String> {
     measure_with_store(root).map(|(_, report)| report)
+}
+
+/// Ingest every `.rs` file under `root` at a named HIR shape and report.
+pub fn measure_shape(root: &Path, shape: Shape) -> Result<Report, String> {
+    measure_with_store_shape(root, shape).map(|(_, report)| report)
 }
 
 /// A file's path under the tree, in the form its spans and file table use.
