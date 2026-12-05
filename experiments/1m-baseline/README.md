@@ -1,12 +1,12 @@
-# 1M-baseline — what rustc costs to compile 1,000,000 lines
+# 1M-baseline — what rustc costs to compile 1M lines
 
 The repository's tiers stop at 500k because that is the largest crate the CI runner holds. This
-directory is the measurement that goes past it: **1,000,000 lines of rustc, peak `ru_maxrss` 8,318.6
-and 8,509.6 MB on two reps, exit 0 both times**, on a free Colab CPU runtime.
+directory is the measurement that goes past it: **1M lines of rustc, two reps of `rlib`, every arm
+exiting cleanly**, on a free Colab CPU runtime, at the peak the arm table gives.
 
 Every number here was measured once, on the date the runtime block gives, and the logs are the run's
 own stdout. No number in this file is a projection or a fit; where a figure is an increment between
-two measured tiers it says so. The measurement is BUST-39; the report is `reports/BUST-39.md` in the
+two measured tiers it says so. The measurement is `BUST-39`; the report is `reports/BUST-39.md` in the
 crew drive, and this directory is what makes it checkable from the repository rather than from one
 machine's scratch disk.
 
@@ -44,19 +44,18 @@ cargo 1.96.1 (356927216 2026-06-26)
 The mid-run `VmRSS` sampler agrees with `ru_maxrss` to 0.013% on the worst of the ten rows (7,684,520 kB on 7,685,540 kB, the `obj` arm at 1M).
 <!-- /1m-baseline:runtime -->
 
-Installed with `sh rustup.sh -y --profile minimal --default-toolchain 1.96.1 --no-modify-path`, the
-same release the 100k and 500k baselines are on.
+Installed with a minimal `rustup` profile at the release the runtime block prints — the same release
+the 100k and 500k baselines are on.
 
-**Peak is `wait4(2)` `ru_maxrss` in kB, printed as `kB / 1024`**, so "MB" throughout is MiB — the
-repository's own basis (`harness/core/runner.py`), the one the 500k figure is on. A mid-run
-`/proc/<pid>/status` `VmRSS` sampler runs alongside every arm as a cross-check, and the runtime block
-gives the worst disagreement between the two instruments over the ten rows.
+**Peak is `wait4(2)` `ru_maxrss` in kB, printed as the runtime block's basis row gives it**, so "MB"
+throughout is MiB — the repository's own basis (`harness/core/runner.py`), the one the 500k figure is
+on. A mid-run `/proc/<pid>/status` `VmRSS` sampler runs alongside every arm as a cross-check, and the
+runtime block gives the worst disagreement between the two instruments over the ten rows.
 
 ## The fixture
 
 The crate is the repository's own `costs-10x` shape, `fixtures/tiers.json` — seed, fanout and leaf
-count as the fingerprint block gives them, edition 2024 — rendered with the committed generator, not
-a copy of one:
+count as the fingerprint block gives them — rendered with the committed generator, not a copy of one:
 
 <!-- 1m-baseline:fixture rendered from logs/ and evidence/ by scripts/check_1m_baseline.py; re-derived and compared by the same script -->
 
@@ -74,16 +73,15 @@ seed **20261203**, fanout 8, `leaf_items` 8, rendered with the committed generat
 <!-- /1m-baseline:fixture -->
 
 The tree digest is `find . -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum` over the
-rendered tree. The line counts are exactly 1,000,000 and 750,000, and the tree digest was computed on
-the device and on the runtime and **matches**, so the compiler saw the bytes the generator renders.
-(The CI ladder renders the same shape under the tier name `1m` rather than `1000000`, which is five
-bytes shorter in the generated header line and nothing else: the same file count and line count as
-the block above.)
+rendered tree. The line counts are exact, and the tree digest was computed on the device and on the
+runtime and **matches**, so the compiler saw the bytes the generator renders. (The CI ladder renders
+the same shape under the tier name `1m` rather than `1000000`, which is shorter in the generated
+header line and nothing else: the same file count and line count as the block above.)
 
-Re-rendering both tiers from this commit on the device on 2026-12-04 reproduces both digests and both
-line counts (a couple of seconds of Python over the 1M tree's source bytes), which is the fingerprint
-a re-run has to match. The generated tree itself is not committed — `bench/fixture/` is gitignored, and
-the generator plus the seed is the definition.
+Re-rendering both tiers from this commit on the device on the date the runtime block gives reproduces
+both digests and both line counts (a couple of seconds of Python over the 1M tree's source bytes),
+which is the fingerprint a re-run has to match. The generated tree itself is not committed —
+`bench/fixture/` is gitignored, and the generator plus the seed is the definition.
 
 ## The arms, and both reps of the peak
 
@@ -116,15 +114,15 @@ The `rlib` artifact is byte-identical with and without the flag (556,813,262 B a
 ## Where the peak sits: the pass tables, trimmed
 
 `evidence/tp-750k.stderr` and `evidence/tp-1m.stderr` are `-Z time-passes` rows from the two
-`time_passes` arms. **Each is trimmed from 57 pass rows to the 6 the report cites** — `expand_crate`,
-`monomorphization_collector_graph_walk`, `partition_and_assert_distinct_symbols`, `codegen_to_LLVM_IR`,
-`codegen_crate` and `total` — to keep the commit small; the first line of each file says so, and the
-dropped rows are the passes the report does not quote (`AST_validation`, `late_resolve_crate`,
-`type_check_crate`, `LLVM_passes`, the `link*` rows and about forty more).
+`time_passes` arms, trimmed to the boundaries the report cites; the dropped rows are passes it does
+not quote, such as `AST_validation`, `late_resolve_crate`, `type_check_crate`, `LLVM_passes` and the
+`link*` rows.
 
 `rss_end` at those boundaries, 750k → 1M:
 
 <!-- 1m-baseline:peak rendered from logs/ and evidence/ by scripts/check_1m_baseline.py; re-derived and compared by the same script -->
+
+Each file is trimmed from 57 pass rows to the 6 the report cites, and its first line says so; the 51 dropped rows are the passes the report does not quote.
 
 | boundary | 750k → 1M, MB |
 |---|---:|
@@ -149,9 +147,10 @@ The highest boundary is 336.4 MB under the process peak at 1M, so the high-water
 ## Reproducing
 
 `./reproduce.sh` on a fresh CPU runtime like the one the runtime block records. It prints the
-runtime, installs rustc 1.96.1 if it is absent, renders both fixtures from the committed generator,
+runtime, installs the toolchain the runtime block prints if it is absent, renders both fixtures from
+the committed generator,
 **fails on a tree-digest mismatch** instead of measuring a different crate, then runs `03_measure.py`
-and `04_rlib.py` twice. About 25 minutes on 2 cores.
+and `04_rlib.py` twice. About half an hour on two cores.
 
 ```bash
 TIERS=1000000 ./reproduce.sh     # the 1M tier only

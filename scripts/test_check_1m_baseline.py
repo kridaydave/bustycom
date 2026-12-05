@@ -8,7 +8,10 @@ experiment directory, breaks exactly one thing, and requires exit 2:
 - a published spread mutated;
 - a log line edited under a fixed page;
 - the block re-typed, with the same numbers, away from the renderer;
+- a figure in the prose, where no block re-derives it -- including a small count
+  and a value another block already holds;
 - a log missing, empty, or carrying no `RESULT` row (fail, never skip);
+- an evidence file with no trim header, so the trimming sentence would be typed;
 - a predicate asked about an empty subject (the `NoSubject` self-check);
 - the check missing from the job every merge waits on.
 
@@ -93,6 +96,30 @@ class Gate(unittest.TestCase):
                   "Each spread is the range between the two `rlib` reps, taken over the smaller:")
         code, output = self.gate()
         self.assert_fails(code, output, "does not re-derive")
+
+    def test_figure_added_to_prose_fails(self):
+        self.edit("README.md", "on a free Colab CPU runtime, at the peak the arm table gives.",
+                  "on a free Colab CPU runtime, at peak 8,318.9 MB.")
+        code, output = self.gate()
+        self.assert_fails(code, output, "outside every rendered block")
+
+    def test_small_count_added_to_prose_fails(self):
+        self.edit("README.md", "the dropped rows are passes it does",
+                  "the 57 dropped rows are passes it does")
+        code, output = self.gate()
+        self.assert_fails(code, output, "'57'")
+
+    def test_figure_copied_from_another_block_fails(self):
+        self.edit("README.md", "two reps of `rlib`, every arm",
+                  "two reps of `rlib` at 8,509.6 MB, every arm")
+        code, output = self.gate()
+        self.assert_fails(code, output, "outside every rendered block")
+
+    def test_evidence_without_a_trim_header_fails(self):
+        self.edit("evidence/tp-1m.stderr", "# trimmed: 6 of 57 pass rows kept, 51 dropped",
+                  "# the pass table")
+        code, output = self.gate()
+        self.assert_fails(code, output, "carries no trim header")
 
     def test_missing_log_fails_rather_than_skipping(self):
         for name in LOGS + EVIDENCE:

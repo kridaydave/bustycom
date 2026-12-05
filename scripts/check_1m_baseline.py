@@ -21,8 +21,10 @@ D-20/D-21). Four rules follow from that, and each is enforced below:
   that could see an empty subject is asked to fail on one (`self_test`);
 - **each percentage prints the operands it divides**, in one unit, and the
   check fails when they do not divide to it;
-- **a number in the prose must live inside a block**: a figure outside the
-  rendered region is a figure nothing re-derives.
+- **the prose carries no figure at all**: every number lives in a block that
+  re-derives it from a log, and the prose points at the block. A rule of
+  "the token appears in some block" was not enough -- a prose copy sat outside
+  the mutation test and could drift to any value another block held.
 
   ./scripts/check_1m_baseline.py                 # the committed page
   ./scripts/check_1m_baseline.py --mutate        # plus every numeric token flipped
@@ -58,18 +60,20 @@ BEGIN = ("<!-- 1m-baseline:%s rendered from logs/ and evidence/ by "
          "scripts/check_1m_baseline.py; re-derived and compared by the same script -->")
 END = "<!-- /1m-baseline:%s -->"
 
-# A figure in the prose that no block carries. A unit is the obvious form, but a
-# measurement also escapes as a bare count (8,570) or a bare decimal (24.4), and
-# both survived a mutation of a block until this was widened. Digits inside a
-# token -- a digest, `m-s-ass1c1-2444ktamlxew8` -- are an identifier, not a
-# reading, so the token boundaries exclude them.
-UNIT = re.compile(
-    r"(?<![0-9A-Za-z])(?:"
-    r"\d[\d,]*(?:\.\d+)?\s?(?:MiB|MB|kB|KB|GB|%|×)"      # a number with a unit
-    r"|\d{1,3}(?:,\d{3})+"                                # a grouped count
-    r"|\d+\.\d+"                                          # a decimal
-    r"|\d{4,}"                                            # an ungrouped count
-    r")(?![0-9A-Za-z])")
+# A figure outside the rendered blocks. The rule is not "a number that appears in
+# a block somewhere" -- that only asked whether a token existed and left a prose
+# copy free to drift to any value another block held -- it is *no figure in the
+# prose at all*: a published figure lives in a block that re-derives it, and the
+# prose points at the block instead of restating it.
+#
+# What counts as a figure is any run of digits, commas and one decimal point,
+# except a tier label (`750k`, `1M`, `500k`), whose multiplier sits immediately
+# after the digits. Code spans and fenced blocks are commands and identifiers,
+# not claims, and are read out before the scan.
+FIGURE = re.compile(r"(?<![0-9A-Za-z_.])\d[\d,]*(?:\.\d+)?")
+LABEL_MULTIPLIERS = "kKMG"
+FENCE = re.compile(r"^```.*?^```", re.S | re.M)
+INLINE = re.compile(r"`[^`\n]*`")
 # A percentage and the operands it divides. A ratio that divides a MiB numerator
 # by a decimal-MB denominator reads as one basis while dividing two (D-18, D-19),
 # so a line that prints a percentage has to print both numbers, in one unit, on
@@ -191,6 +195,26 @@ def parse_evidence(path, label):
     return rows
 
 
+TRIM = re.compile(r"trimmed: (\d+) of (\d+) pass rows kept, (\d+) dropped")
+
+
+def parse_trim(sources):
+    """The evidence files' own trim header, which must agree across them."""
+    seen = {}
+    for path, label in sources:
+        match = TRIM.search(read_text(path, label))
+        if not match:
+            raise NoSubject("%s carries no trim header, so the trimming sentence is typed"
+                            % label)
+        seen[label] = {"kept": match.group(1), "kept_total": match.group(2),
+                       "dropped": match.group(3)}
+    values = {tuple(sorted(row.items())) for row in seen.values()}
+    if len(values) != 1:
+        raise NoSubject("the evidence files disagree about how many rows were trimmed: %s"
+                        % seen)
+    return next(iter(seen.values()))
+
+
 def parse_runtime(path, label, arms):
     """Host readings from the specs log, with MemAvailable taken from the arms."""
     text = read_text(path, label)
@@ -271,6 +295,10 @@ def measure(root=DEFAULT_EXPERIMENT):
             "1M": parse_evidence(os.path.join(evidence, "tp-1m.stderr"),
                                  "evidence/tp-1m.stderr"),
         },
+        "trim": parse_trim([
+            (os.path.join(evidence, "tp-750k.stderr"), "evidence/tp-750k.stderr"),
+            (os.path.join(evidence, "tp-1m.stderr"), "evidence/tp-1m.stderr"),
+        ]),
     }
 
 
@@ -479,7 +507,12 @@ BOUNDARY_LABELS = (
 
 
 def render_peak(m):
+    trim = m["trim"]
     lines = [
+        "Each file is trimmed from %(kept_total)s pass rows to the %(kept)s the report cites, and"
+        " its first line says so; the %(dropped)s dropped rows are the passes the report does not"
+        " quote." % trim,
+        "",
         "| boundary | 750k → 1M, MB |",
         "|---|---:|",
     ]
@@ -624,6 +657,34 @@ def self_test():
     return worse
 
 
+def prose_figures(text, spans):
+    """Every figure in the prose: outside the blocks, code fences and code spans.
+
+    Regions are blanked in place rather than cut, so the line numbers stay the
+    page's own.
+    """
+    chars = list(text)
+
+    def blank(start, end):
+        for index in range(start, end):
+            if chars[index] != "\n":
+                chars[index] = " "
+
+    for start, end in spans:
+        blank(start, end)
+    for pattern in (FENCE, INLINE, re.compile(r"<!--.*?-->")):
+        for match in pattern.finditer(text):
+            blank(match.start(), match.end())
+    prose = "".join(chars)
+    found = []
+    for match in FIGURE.finditer(prose):
+        after = prose[match.end():match.end() + 1]
+        if after in LABEL_MULTIPLIERS and after:
+            continue                      # `750k`, `1M`: a tier label, not a figure
+        found.append((prose.count("\n", 0, match.start()) + 1, match.group(0)))
+    return found
+
+
 def check(readme, m):
     """The page against a re-render of its own logs."""
     problems = []
@@ -643,17 +704,9 @@ def check(readme, m):
             problems.append("the `%s` block does not re-derive from the logs:\n%s" % (key, diff))
     if len(spans) != len(SECTIONS):
         return problems
-    inside = set()
-    for key, (start, end) in spans.items():
-        inside |= set(UNIT.findall(readme[start:end]))
-    outside = readme
-    for key in SECTIONS:                      # strip the blocks back to front
-        start, end = spans[key]
-        outside = outside[:start] + outside[end:]
-    for figure in sorted(set(UNIT.findall(outside)), key=lambda t: (len(t), t)):
-        if figure not in inside:
-            problems.append("the prose carries %r and the blocks do not, so no check"
-                            " re-derives it" % figure)
+    for number, token in prose_figures(readme, spans.values()):
+        problems.append("the prose carries %r outside every rendered block (line %d), so"
+                        " nothing re-derives it" % (token, number))
     problems += basis_problems("\n".join(readme[start:end] for start, end in spans.values()))
     problems += invariants(m)
     return problems
