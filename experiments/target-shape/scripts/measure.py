@@ -173,6 +173,16 @@ def run_stage(stage, cmd, series_path):
     return rec, payload
 
 
+def store_digests_agree(stream, audited):
+    """Two digests, both present, equal. A missing one is a failed check: the
+    gate used to read `stream != audited`, which is false when both are `None`."""
+    return bool(stream) and bool(audited) and stream == audited
+
+
+def bundle_digests_agree(a, b):
+    return bool(a) and bool(b) and a == b
+
+
 def committed_bundle_sha(artifact, tier):
     for row in artifact.get("rows") or []:
         if row.get("tier") == tier and row.get("stage") == "check-bundles-identical":
@@ -261,6 +271,31 @@ def verify(artifact_path, tiers, out_dir, budget_s=None):
             drift.append("%s: the bundle does not match the store row for row" % name)
     ok = not drift and not fatal
     return {"ok": ok, "drift": drift, "fatal": fatal, "peaks_shown_not_compared": shown}
+
+
+def self_check():
+    """The three equivalence gates, each asked to fail on an empty subject.
+
+    A gate reads a subject that can be missing — two digests that were never
+    computed, a bundle that was never written, a verify pass over zero items —
+    and a comparison of two `None`s is false, which is a pass. This exercises
+    each predicate with a missing subject and requires a failure. It runs on
+    every `run` and its result goes in the verdict.
+    """
+    worse = []
+    if store_digests_agree(None, None):
+        worse.append("the store-digest gate passes when neither digest was computed")
+    if store_digests_agree("abc", None):
+        worse.append("the store-digest gate passes with one digest missing")
+    if store_digests_agree("abc", "abd"):
+        worse.append("the store-digest gate passes on two different digests")
+    if bundle_digests_agree(None, None):
+        worse.append("the bundle gate passes when neither arm wrote a bundle")
+    if bundle_digests_agree("", ""):
+        worse.append("the bundle gate passes on two empty digests")
+    if not store_digests_agree("abc", "abc"):
+        worse.append("the store-digest gate fails on two equal digests")
+    return {"ok": not worse, "problems": worse}
 
 
 def floor(reps=3):
@@ -394,7 +429,7 @@ def measure(tiers, reps, out_dir, budget_s, host_label):
             # ingest paths' store images.
             a, b = built.get("front-stream"), built.get("front-batch")
             if a and b:
-                same = sha256_file(a) == sha256_file(b)
+                same = bundle_digests_agree(sha256_file(a), sha256_file(b))
                 rows.append({"tier": name, "stage": "check-bundles-identical", "rep": rep,
                              "host": host_label, "lines": gen["lines"],
                              "equal": same, "bundle_sha256": sha256_file(a)})
@@ -411,9 +446,10 @@ def measure(tiers, reps, out_dir, budget_s, host_label):
             rows.append({"tier": name, "stage": "check-store-digest", "rep": rep,
                          "host": host_label, "lines": gen["lines"],
                          "stream": stream_digest, "audited": audited_digest,
-                         "equal": bool(stream_digest) and stream_digest == audited_digest})
-            if stream_digest != audited_digest:
-                problems.append("%s: the stream and audited ingests disagree on the store" % name)
+                         "equal": store_digests_agree(stream_digest, audited_digest)})
+            if not store_digests_agree(stream_digest, audited_digest):
+                problems.append("%s: the store digest check failed (%s against %s)"
+                                % (name, stream_digest, audited_digest))
             rec, payload = run_stage("verify", [
                 BIN, "verify", "--root", gen["dir"], "--bundle", a,
                 "--shape", "folded", "--compact"], None)
@@ -472,9 +508,9 @@ def summarize(rows, fixtures, metadata, problems):
         # arm is not one of them, it is the whole-crate shape the removal
         # replaces, measured in the same session so the difference is one run's
         # two processes rather than two sessions' numbers.
-        composed = [stages[stage] for stage in ("front-stream", "read-pread", "read-hold")
+        composed = [stages[stage] for stage in ("front-stream", "read-pread")
                     if stage in stages]
-        batch = [stages[stage] for stage in ("front-batch", "read-pread", "read-hold")
+        batch = [stages[stage] for stage in ("front-batch", "read-pread")
                  if stage in stages]
         batch_peak = max(batch) if batch else None
         composed_peak = max(composed) if composed else None
@@ -589,7 +625,8 @@ def comparison(per_rung):
         "bar_mib": list(BAR_MIB),
         "target_mb": TARGET_MB,
         "under_the_bar_x": [round(BAR_MIB[0] / peak, 2), round(BAR_MIB[1] / peak, 2)],
-        "under_rustc_pre_codegen_x": round(RUSTC_PRECODEGEN_MB / peak, 2),
+        # MB over MB: the peak is MiB, so it is converted before it is divided.
+        "under_rustc_pre_codegen_x": round(RUSTC_PRECODEGEN_MB / (peak * 1.048576), 2),
         "of_the_target_pct": round(peak * MIB / 1e6 / TARGET_MB * 100, 2),
         "store_share_of_peak_pct": round(store_mib / peak * 100, 2),
     }
@@ -628,12 +665,13 @@ def render(artifact, text=False):
                  "crate is lowered, which is the whole-crate shape the removal replaces; "
                  "`holding the crate costs` is that peak minus the composed one.")
     lines.append("")
-    lines.append("| rung | items | HIR rows | bodies | bundle (MB) | index (MB) | "
+    lines.append("| rung | files | items | HIR rows | bodies | bundle (MB) | index (MB) | "
                  "largest block (B) | store HIR rows grouped under the previous item |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for entry in summary["per_rung"]:
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            tier_label(entry["tier"]), thousands(entry.get("items")),
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            tier_label(entry["tier"]), thousands(entry.get("files")),
+            thousands(entry.get("items")),
             thousands(entry.get("hir_rows")),
             thousands(entry.get("bodies")),
             fmt(round((entry.get("bundle_bytes") or 0) / 1e6, 2), 2),
@@ -688,9 +726,12 @@ def render(artifact, text=False):
                  "the arenas is the same audit |" % fmt(cmp["store_alone_mib"]))
     lines.append("| rustc's pre-codegen resident set | %s MB | `experiments/frontend-1m/map.json` |"
                  % thousands(cmp["rustc_pre_codegen_mb"]))
-    lines.append("| under rustc's pre-codegen set | %s× | %s MB ÷ %s MiB, MiB = MB ÷ 1.048576 |"
+    lines.append("| under rustc's pre-codegen set | %s× | %s MB ÷ %s MB (the peak converted: "
+                 "%s MiB × 1.048576) |"
                  % (fmt_x(cmp["under_rustc_pre_codegen_x"]),
-                    thousands(cmp["rustc_pre_codegen_mb"]), fmt(cmp["max_over_stages_mib"])))
+                    thousands(cmp["rustc_pre_codegen_mb"]),
+                    fmt(round(cmp["max_over_stages_mib"] * 1.048576, 2)),
+                    fmt(cmp["max_over_stages_mib"])))
     lines.append("| the 150 MB internal target | %s%% of it | %s MiB = %s MB ÷ 150.0 MB |" % (
         fmt(cmp["of_the_target_pct"]), fmt(cmp["max_over_stages_mib"]),
         fmt(round(cmp["max_over_stages_mib"] * MIB / 1e6, 2))))
@@ -704,8 +745,14 @@ def render(artifact, text=False):
                     % (fmt(summary["peak_per_mloc_mib"]), fmt(summary["intercept_mib"])))
         residual = summary.get("held_out_residual_pct")
         if residual is not None:
+            hosts = {r["host"] for r in summary["per_rung"]}
             sentence += (", and the same fit taken on every rung below the top predicts the "
                          "top one to %s%%" % fmt(residual, places=2))
+            if len(hosts) > 1:
+                sentence += (" — a fit on the %s rungs asked to predict a %s one, which is "
+                             "printed as the cross-host extrapolation it is"
+                             % (", ".join(sorted(hosts - {summary["per_rung"][-1]["host"]})),
+                                summary["per_rung"][-1]["host"]))
         lines.append(sentence + ".")
         lines.append("")
     return "\n".join(lines)
@@ -787,15 +834,20 @@ def main(argv=None):
         artifact = {
             "experiment": "target-shape",
             "instrument": {
-                "process_peak": "ru_maxrss from wait4, kB/1024",
+                "process_peak": "VmHWM from /proc/self/status at exit, kB/1024: the "
+                                "stage's own high-water, which resets at exec",
+                "secondary_peak": "ru_maxrss from wait4, kB/1024, with the floor of the fork "
+                                  "it ran on: exact for the process but it retains the "
+                                  "driver's image across exec",
                 "tree_pss": "whole-tree Pss, %.3g ms sampler" % SAMPLE_INTERVAL_S,
-                "stages": [s for s, _ in STAGES],
+                "stages": [s for s, _ in STAGES + COMPARISON_STAGES],
                 "measured_stages_as_processes": True,
                 "rustc_reference": {"pre_codegen_mb": RUSTC_PRECODEGEN_MB,
                                     "peak_mib": list(RUSTC_PEAK_MIB),
                                     "bar_mib": list(BAR_MIB), "target_mb": TARGET_MB,
                                     "basis": ONE_RUNG_BASIS},
                 "merged_from": [p.strip() for p in args.artifacts.split(",") if p.strip()],
+                "reps": sorted({(r.get("rep") or 0) for r in rows if r.get("rep")}),
             },
             "fixtures": fixtures,
             "rows": rows,
@@ -843,18 +895,25 @@ def main(argv=None):
     merged_fixtures.update(fixtures)
     # Only the rungs present keep their checks; a merged artifact says which rung
     # each check belongs to.
+    gates = self_check()
+    if not gates["ok"]:
+        problems = problems + ["self-check: " + line for line in gates["problems"]]
     summary = summarize(merged_rows, merged_fixtures, None,
                         [p for p in problems if not any(
                             p.startswith(r) for r in merged_fixtures
                             if r not in fixtures)])
-    ok = (not summary["problems"]) and not stopped and all(
+    ok = (not summary["problems"]) and gates["ok"] and not stopped and all(
         rung.get("max_over_stages_mib") for rung in summary["per_rung"])
     artifact = {
         "experiment": "target-shape",
         "instrument": {
-            "process_peak": "ru_maxrss from wait4, kB/1024",
+            "process_peak": "VmHWM from /proc/self/status at exit, kB/1024: the stage's "
+                            "own high-water, which resets at exec",
+            "secondary_peak": "ru_maxrss from wait4, kB/1024, with the floor of the fork "
+                              "it ran on: exact for the process but it retains the "
+                              "driver's image across exec",
             "tree_pss": "whole-tree Pss, %.3g ms sampler" % SAMPLE_INTERVAL_S,
-            "stages": [s for s, _ in STAGES],
+            "stages": [s for s, _ in STAGES + COMPARISON_STAGES],
             "reps": args.reps,
             "measured_stages_as_processes": True,
             "fork_floor": fork_floor,
@@ -867,6 +926,7 @@ def main(argv=None):
         "rows": merged_rows,
         "summary": summary,
         "verdict": {"ok": bool(ok), "stopped": stopped, "problems": summary["problems"],
+                    "gates_self_check": gates, "reps": args.reps,
                     "seconds": round(time.time() - started, 1)},
     }
     with open(artifact_path, "w") as handle:

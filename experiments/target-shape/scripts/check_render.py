@@ -41,8 +41,16 @@ DEFAULT_README = os.path.join(CRATE, "README.md")
 BEGIN = ("<!-- target-shape:claims (rendered from results/peak.json by "
          "scripts/measure.py render; re-derived and compared by scripts/check_render.py) -->")
 END = "<!-- /target-shape:claims -->"
-# A figure that escaped the block: a number carrying a measurement unit.
-UNIT = re.compile(r"\d[\d,]*(?:\.\d+)?\s?(?:MiB|MB|kB|KB|GB|%|×)")
+# A figure that escaped the block. A unit is the obvious form, but a measurement
+# also escapes as a bare count (181,068) or a bare decimal (93.3), and both were
+# surviving a mutation of the block until this was widened: a number outside the
+# block must appear inside it, whatever it is wearing.
+UNIT = re.compile(
+    r"\d[\d,]*(?:\.\d+)?\s?(?:MiB|MB|kB|KB|GB|%|×)"   # a number with a unit
+    r"|\b\d{1,3}(?:,\d{3})+\b"                          # a grouped count
+    r"|\b\d+\.\d+\b"                                    # a decimal
+    r"|\b\d{4,}\b"                                        # an ungrouped count
+)
 
 
 def load_measure():

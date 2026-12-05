@@ -6,7 +6,7 @@ that walks the bundle one item at a time.** It answers the question four earlier
 experiments left open — whether the front half's removals compose, or whether the
 peak just moves somewhere else when you put them together.
 
-This is a prototype at one rung, not a compiler. It does not type-check, it does
+This is a prototype at the rungs it measures, not a compiler. It does not type-check, it does
 not monomorphise, and it has no LLVM behind the read pass; the read pass is a
 stand-in for the codegen feed. Every row on this page is a property of **this
 prototype at the rung it names**.
@@ -88,16 +88,16 @@ Every figure below is a field of `results/peak.json`, rendered by `scripts/measu
 | rung | host | lines | store arenas (MB) | front half (MiB) | read pass (MiB) | composed peak (MiB) | batch peak (MiB) | holding the crate costs (MiB) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 10k | device | 10,000 | 0.8 | 4.4 | 2.7 | 4.4 | 5.2 | 0.8 |
-| 250k | device | 250,000 | 21.0 | 27.2 | 2.7 | 27.2 | 47.2 | 20.0 |
+| 250k | device | 250,000 | 21.0 | 27.3 | 2.7 | 27.3 | 47.3 | 19.9 |
 | 1M | colab-cpu | 1,000,000 | 84.1 | 93.3 | 2.4 | 93.3 | 177.2 | 83.9 |
 
 `composed peak` is the max over the streaming design's own stages — the front half, then the read pass — because that is what a budget spends. `batch peak` is the same pipeline holding every item's block until the crate is lowered, which is the whole-crate shape the removal replaces; `holding the crate costs` is that peak minus the composed one.
 
-| rung | items | HIR rows | bodies | bundle (MB) | index (MB) | largest block (B) | store HIR rows grouped under the previous item |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 10k | 1,782 | 31,967 | 1,026 | 0.87 | 0.07 | 1,549 | 1,781 |
-| 250k | 45,258 | 815,063 | 26,124 | 22.31 | 1.81 | 1,549 | 45,257 |
-| 1M | 181,069 | 3,261,385 | 104,526 | 89.34 | 7.24 | 1,549 | 181,068 |
+| rung | files | items | HIR rows | bodies | bundle (MB) | index (MB) | largest block (B) | store HIR rows grouped under the previous item |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10k | 86 | 1,782 | 31,967 | 1,026 | 0.87 | 0.07 | 1,549 | 1,781 |
+| 250k | 2,144 | 45,258 | 815,063 | 26,124 | 22.31 | 1.81 | 1,549 | 45,257 |
+| 1M | 8,570 | 181,069 | 3,261,385 | 104,526 | 89.34 | 7.24 | 1,549 | 181,068 |
 
 | stage at 1M | process peak (MiB) | `ru_maxrss` (MiB) | what it holds |
 |---|---:|---:|---|
@@ -116,13 +116,13 @@ Every figure below is a field of `results/peak.json`, rendered by `scripts/measu
 | the audit this front half drops | 74.3 MiB | 167.6 − 93.3 (MiB both sides) |
 | the store's published process peak, another session | 168.6 MiB | `experiments/store-peak/peak.json`, 1M folded, on a loaded device: its gap to the arenas is the same audit |
 | rustc's pre-codegen resident set | 6,093 MB | `experiments/frontend-1m/map.json` |
-| under rustc's pre-codegen set | 65.32× | 6,093 MB ÷ 93.3 MiB, MiB = MB ÷ 1.048576 |
+| under rustc's pre-codegen set | 62.29× | 6,093 MB ÷ 97.8 MB (the peak converted: 93.3 MiB × 1.048576) |
 | the 150 MB internal target | 65.2% of it | 93.3 MiB = 97.8 MB ÷ 150.0 MB |
 | the 832–851 MiB bar a 10× goal sets | 8.92–9.12× under | 831.9 ÷ 93.3 (MiB ÷ MiB) |
 
 rustc was measured at 1,000,000 lines and nowhere else, so every cell that divides by it is a reference point for that rung.
 
-The composed-peak curve is 89.4 MiB per MLOC with a 4.1 MiB intercept, and the same fit taken on every rung below the top predicts the top one to 5.68%.
+The composed-peak curve is 89.3 MiB per MLOC with a 4.2 MiB intercept, and the same fit taken on every rung below the top predicts the top one to 6.20% — a fit on the device rungs asked to predict a colab-cpu one, which is printed as the cross-host extrapolation it is.
 
 <!-- /target-shape:claims -->
 
@@ -142,16 +142,18 @@ count.
 
 **The per-item working state is the read pass, and it is flat.** One entry, one
 block, one decoded item and one backend's arenas: the read pass's own high-water
-is the same at 250k as at 1M — the smaller of the two, in fact — the largest block
-in the whole bundle is under two kilobytes, and the only thing that lifts it is
-the index if you choose to hold it. The block's two read rows are that choice
-priced: the same pass, one holding 40 bytes an item and one holding nothing.
+is the same at 250k as at 1M, and 1M is the smaller of the two. The largest block
+in the whole bundle is under two kilobytes, and the only thing that lifts the pass
+is the index, if you choose to hold it: the block's two read rows are that choice
+priced, the same pass with and without the entries resident.
 
-**What the removal removes is exactly the crate's IR.** The batch arm is the same
-front end holding every item's block; the gap between the two arms is the held
-blocks and nothing else. That is the composition claim: holding one item instead
-of all of them is what a streaming front half buys, and what it leaves behind is
-the store plus one file's rows, one block and one backend.
+**What the removal removes is the crate's IR.** The batch arm is the same front
+end holding every item's block; the gap between the two arms is those blocks plus
+the allocator's own slack on them — the rung table prints the gap and the second
+table prints the bytes held, so the two can be read against each other rather than
+asserted to match. That is the composition claim: holding one item instead of all
+of them is what a streaming front half buys, and what it leaves behind is the
+store plus one file's rows, one block and one backend.
 
 What the constant does *not* include, and a reader deciding a budget should:
 
@@ -180,13 +182,14 @@ passed every counter it had.
 ## The published store peak carries the ingest's audit
 
 `experiments/store-peak` published the store as a process at **168.6 MiB** (1M,
-folded) against its arena counters, the block's `store arenas` column. This experiment reproduces that number
-in its own session — `flat_ingest` through the same instrument reads **167.6 MiB**
+folded) against its arena counters — the block's `store arenas` column. This
+experiment reproduces that number in its own session — `flat_ingest` through the same instrument reads **167.6 MiB**
 — and then finds what the difference between it and this front half is: the
-**row-for-row audit** `measure_with_store_shape` keeps for the fidelity check
-(`Audit`'s node, def and body vectors: 3.26M `AuditNode`s, 181k `AuditDef`s, 104k
-`AuditBody`s). The streaming entry point drops it, which is why this front half's
-peak is **93.3 MiB** on the same tree at the same rung.
+**row-for-row audit** `measure_with_store_shape` keeps for the fidelity check: its
+node, def and body vectors hold one row per HIR row, definition and body — the
+`HIR rows`, `items` and `bodies` columns — so the audit is the crate's own shape
+resident a second time. The streaming entry point drops it, which is why this
+front half's peak is **93.3 MiB** on the same tree at the same rung.
 
 That is a correction to how the published number should be read, not a defect in
 it: the audit is real work the fidelity gate needs, and the store-peak page says
@@ -259,6 +262,9 @@ Which rung ran where is a column of the table: the 250k rung on `poopmachine`, t
 - **Not a claim about the rewrite.** It is one prototype at the rungs named, with
   the published ingest's own model rows.
 - **Not a wall-time result.** The host is busy and wall is recorded, never claimed.
-- **Not CI-gated.** Per the thread's brief, no workflow runs this: the numbers come
-  from `results/peak.json`, `reproduce.sh` re-derives the fingerprints, and
-  `check_render.py` re-derives every published figure and fails its own mutations.
+- **Not CI-gated.** Per the thread's brief, no workflow runs this, so nothing here
+  is a required check: the numbers come from `results/peak.json`, `reproduce.sh`
+  re-derives the fingerprints before it measures anything, and `check_render.py`
+  re-derives the block and fails on any mutation of a figure in it. What it does
+  not cover is a number the prose carries that the block does not — which is why
+  the prose check exists and why every figure it allows is a block field.
