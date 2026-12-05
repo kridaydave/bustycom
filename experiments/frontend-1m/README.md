@@ -76,8 +76,9 @@ Completeness is asserted in the artifact, not assumed. For every rung `map.json`
 That last check is the one that would have caught 500k's `codegen_rows_in_table: 0`: the 57 pass
 names at 1M contain every name the 250k and 500k tables have. What is *not* here is a row count from
 `-Zself-profile`, and that is a finding rather than an omission: the only second writer of that
-inventory either omits the codegen passes or costs 1.9 GB, and measureme's `summarize` decoder is not
-in this toolchain.
+inventory is missing exactly `codegen_to_LLVM_IR` and `total` at every rung — the first of which is a
+boundary this map reads — and it costs 1.9 GB of peak, so it can neither confirm nor be paid for. Its
+own event stream would also need measureme's `summarize` decoder, which is not in this toolchain.
 
 ## The map
 

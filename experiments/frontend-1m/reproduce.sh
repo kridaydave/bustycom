@@ -85,9 +85,12 @@ done
 
 echo "=== the map, re-derived from the fresh arms ==="
 python3 "$HERE/scripts/map.py" "${arms_args[@]}" --store "$HERE/store-1m.json" --out "$WORK/out"
+# Check the fresh map against the committed artifact, not against itself: the
+# run above wrote its own map.json into $WORK/out, so --out must be the
+# directory that holds the committed one.
 if [ -f "$HERE/map.json" ]; then
   python3 "$HERE/scripts/map.py" "${arms_args[@]}" --store "$HERE/store-1m.json" \
-    --out "$WORK/out" --check || echo "the fresh measurement differs from map.json (expected on a different host)" >&2
+    --out "$HERE" --check || echo "the fresh measurement differs from experiments/frontend-1m/map.json (expected on a different host; the committed artifact is the record)" >&2
 fi
 echo "=== table ==="
 cat "$WORK/out/table.md"
