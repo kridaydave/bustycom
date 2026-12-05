@@ -1,0 +1,1746 @@
+{
+ "inputs": {
+  "cells": "experiments/typeck-window/cells",
+  "map": "experiments/frontend-1m/map.json",
+  "store": "experiments/frontend-1m/store-1m.json"
+ },
+ "rung": 100000,
+ "basis": {
+  "unit": "MB = kB/1024 (MiB); window = type_check_crate start..end boundary",
+  "allocator": "no-trim for the family (glibc trim disabled); the map's rungs are trim on",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
+  "node_counts": "-Zinput-stats, Expr+Pat+Local"
+ },
+ "cells": [
+  {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 100000,
+   "bodies": null,
+   "tree_digest": "4a64bc69964046d04f52f281618ee2f277de2ad97fd7f009dae7540831193ec7",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 117.79296875,
+     "coherence_mb": 48.80078125,
+     "proper_mb": 68.9296875,
+     "nodes": 291906,
+     "mir_mb": 170.51953125,
+     "peak_mb": 1128.41796875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 118.14453125,
+     "coherence_mb": 49.13671875,
+     "proper_mb": 68.9453125,
+     "nodes": 291906,
+     "mir_mb": 164.1875,
+     "peak_mb": 1024.9921875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 117.96875,
+   "coherence_mb": 48.96875,
+   "proper_mb": 68.9375,
+   "nodes": 291906.0,
+   "spread_mb": 0.3515625,
+   "proper_spread_mb": 0.015625,
+   "rep_count": 2
+  },
+  {
+   "label": "base-nt",
+   "knob": "base",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 100000,
+   "bodies": 3192,
+   "tree_digest": "4a64bc69964046d04f52f281618ee2f277de2ad97fd7f009dae7540831193ec7",
+   "statements": 16816,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 118.18359375,
+     "coherence_mb": 50.3359375,
+     "proper_mb": 67.78515625,
+     "nodes": 291906,
+     "mir_mb": 164.3203125,
+     "peak_mb": 984.828125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 118.0390625,
+     "coherence_mb": 48.95703125,
+     "proper_mb": 69.01953125,
+     "nodes": 291906,
+     "mir_mb": 163.30078125,
+     "peak_mb": 1010.2890625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 118.111328125,
+   "coherence_mb": 49.646484375,
+   "proper_mb": 68.40234375,
+   "nodes": 291906.0,
+   "spread_mb": 0.14453125,
+   "proper_spread_mb": 1.234375,
+   "rep_count": 2
+  },
+  {
+   "label": "loans-nt",
+   "knob": "loans",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 100000,
+   "bodies": 3192,
+   "tree_digest": "8dd47a0ae948a1795b07fcafd4494929bedfc587d23e827eb23761f681ec01b4",
+   "statements": 16816,
+   "calls": 31923,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 101.890625,
+     "coherence_mb": 48.8515625,
+     "proper_mb": 52.9765625,
+     "nodes": 276014,
+     "mir_mb": 149.27734375,
+     "peak_mb": 1104.6953125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 102.2421875,
+     "coherence_mb": 49.17578125,
+     "proper_mb": 53.00390625,
+     "nodes": 276014,
+     "mir_mb": 149.13671875,
+     "peak_mb": 1071.6953125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 102.06640625,
+   "coherence_mb": 49.013671875,
+   "proper_mb": 52.990234375,
+   "nodes": 276014.0,
+   "spread_mb": 0.3515625,
+   "proper_spread_mb": 0.02734375,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-10000",
+   "knob": "axis",
+   "k": 10000,
+   "allocator": "no-trim",
+   "lines": 111325,
+   "bodies": 10000,
+   "tree_digest": "9b4772d69a9eac568c88548ab6854bd13d270c7a2665e93cb604f3373df986f4",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 19.86328125,
+     "coherence_mb": 4.82421875,
+     "proper_mb": 14.9765625,
+     "nodes": 550696,
+     "mir_mb": 119.84375,
+     "peak_mb": 561.26171875,
+     "residual_mb": 11.38671875,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 19.82421875,
+     "coherence_mb": 4.71484375,
+     "proper_mb": 15.046875,
+     "nodes": 550696,
+     "mir_mb": 79.828125,
+     "peak_mb": 545.31640625,
+     "residual_mb": 42.3828125,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 19.84375,
+   "coherence_mb": 4.76953125,
+   "proper_mb": 15.01171875,
+   "nodes": 550696.0,
+   "spread_mb": 0.0390625,
+   "proper_spread_mb": 0.0703125,
+   "rep_count": 2
+  },
+  {
+   "label": "types-k8-nt",
+   "knob": "types",
+   "k": 8,
+   "allocator": "no-trim",
+   "lines": 125536,
+   "bodies": 3192,
+   "tree_digest": "d79b790b4341c4609060484fe8f0875a7e55e3ebbffd74b67b12b4158afa1f04",
+   "statements": 42352,
+   "calls": 82994,
+   "instantiations": 35112,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 203.3046875,
+     "coherence_mb": 55.6953125,
+     "proper_mb": 147.546875,
+     "nodes": 521730,
+     "mir_mb": 387.265625,
+     "peak_mb": 2576.41796875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 203.3046875,
+   "coherence_mb": 55.6953125,
+   "proper_mb": 147.546875,
+   "nodes": 521730,
+   "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
+   "rep_count": 1
+  },
+  {
+   "label": "obl-k8-nt",
+   "knob": "obl",
+   "k": 8,
+   "allocator": "no-trim",
+   "lines": 125557,
+   "bodies": 3192,
+   "tree_digest": "ccc5cc3050d027c934feac4a709d5b6e1817211e297c0aacc2917aa1355cbcba",
+   "statements": 42352,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 25536,
+   "reps": [
+    {
+     "window_mb": 131.39453125,
+     "coherence_mb": 43.0859375,
+     "proper_mb": 88.24609375,
+     "nodes": 515369,
+     "mir_mb": 240.15625,
+     "peak_mb": 1345.4375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 131.39453125,
+   "coherence_mb": 43.0859375,
+   "proper_mb": 88.24609375,
+   "nodes": 515369,
+   "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
+   "rep_count": 1
+  },
+  {
+   "label": "ctrl-k16-nt",
+   "knob": "ctrl",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "f483da77f31e866799f7808ed9e03cbd753f4413c21afcac4f75b361f393a21c",
+   "statements": 67888,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 106.45703125,
+     "coherence_mb": 45.28125,
+     "proper_mb": 61.11328125,
+     "nodes": 636642,
+     "mir_mb": 223.04296875,
+     "peak_mb": 1148.65234375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 112.66015625,
+     "coherence_mb": 45.30859375,
+     "proper_mb": 67.2890625,
+     "nodes": 636642,
+     "mir_mb": 216.84765625,
+     "peak_mb": 1150.14453125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 109.55859375,
+   "coherence_mb": 45.294921875,
+   "proper_mb": 64.201171875,
+   "nodes": 636642.0,
+   "spread_mb": 6.203125,
+   "proper_spread_mb": 6.17578125,
+   "rep_count": 2
+  },
+  {
+   "label": "infer-k16-nt",
+   "knob": "infer",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "524a28c8ffbaa8711c96e748baae491c351ba4176a124fc62e4d47ac1a87b185",
+   "statements": 67888,
+   "calls": 82994,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 113.14453125,
+     "coherence_mb": 41.98046875,
+     "proper_mb": 71.1015625,
+     "nodes": 700482,
+     "mir_mb": 264.02734375,
+     "peak_mb": 1342.76171875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 121.48046875,
+     "coherence_mb": 41.9609375,
+     "proper_mb": 79.45703125,
+     "nodes": 700482,
+     "mir_mb": 255.3046875,
+     "peak_mb": 1299.04296875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 117.3125,
+   "coherence_mb": 41.970703125,
+   "proper_mb": 75.279296875,
+   "nodes": 700482.0,
+   "spread_mb": 8.3359375,
+   "proper_spread_mb": 8.35546875,
+   "rep_count": 2
+  },
+  {
+   "label": "pad-k16-nt",
+   "knob": "pad",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "f51c5e4eb4f26e187829a6ae88975eba9810a7bf9e67de1b893829fe23e30c7f",
+   "statements": 16816,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 117.5078125,
+     "coherence_mb": 49.734375,
+     "proper_mb": 67.7109375,
+     "nodes": 291906,
+     "mir_mb": 171.078125,
+     "peak_mb": 1129.22265625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 118.046875,
+     "coherence_mb": 50.05078125,
+     "proper_mb": 67.93359375,
+     "nodes": 291906,
+     "mir_mb": 171.140625,
+     "peak_mb": 1130.21875,
+     "residual_mb": 0.05859375,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 117.77734375,
+   "coherence_mb": 49.892578125,
+   "proper_mb": 67.822265625,
+   "nodes": 291906.0,
+   "spread_mb": 0.5390625,
+   "proper_spread_mb": 0.22265625,
+   "rep_count": 2
+  },
+  {
+   "label": "types-k16-nt",
+   "knob": "types",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "bcffed3fe6a48ade9f67a3c094ebe167637c2ecea0c887aa260952a23b21931a",
+   "statements": 67888,
+   "calls": 134066,
+   "instantiations": 60648,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 305.8125,
+     "coherence_mb": 63.921875,
+     "proper_mb": 241.828125,
+     "nodes": 751554,
+     "mir_mb": 571.50390625,
+     "peak_mb": 4069.69140625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 303.328125,
+     "coherence_mb": 62.2265625,
+     "proper_mb": 241.0390625,
+     "nodes": 751554,
+     "mir_mb": 568.71484375,
+     "peak_mb": 4080.4765625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 304.5703125,
+   "coherence_mb": 63.07421875,
+   "proper_mb": 241.43359375,
+   "nodes": 751554.0,
+   "spread_mb": 2.484375,
+   "proper_spread_mb": 0.7890625,
+   "rep_count": 2
+  },
+  {
+   "label": "obl-k16-nt",
+   "knob": "obl",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151093,
+   "bodies": 3192,
+   "tree_digest": "eed3168f09ea41de0009555046d1ad4726802a2f13cb2510a947c950de1fcc14",
+   "statements": 67888,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 51072,
+   "reps": [
+    {
+     "window_mb": 152.10546875,
+     "coherence_mb": 37.28515625,
+     "proper_mb": 114.7578125,
+     "nodes": 745193,
+     "mir_mb": 238.015625,
+     "peak_mb": 1488.24609375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 153.98828125,
+     "coherence_mb": 37.984375,
+     "proper_mb": 115.94140625,
+     "nodes": 745193,
+     "mir_mb": 238.05859375,
+     "peak_mb": 1426.69140625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 153.046875,
+   "coherence_mb": 37.634765625,
+   "proper_mb": 115.349609375,
+   "nodes": 745193.0,
+   "spread_mb": 1.8828125,
+   "proper_spread_mb": 1.18359375,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-20000",
+   "knob": "axis",
+   "k": 20000,
+   "allocator": "no-trim",
+   "lines": 222549,
+   "bodies": 20000,
+   "tree_digest": "0f7f2df96c6c91bf38ce26bd1599d7c3d4647b2958d27a4ae1621f3fbf52babb",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 13.2109375,
+     "coherence_mb": 3.68359375,
+     "proper_mb": 9.46484375,
+     "nodes": 1101230,
+     "mir_mb": 247.1796875,
+     "peak_mb": 966.078125,
+     "residual_mb": 49.06640625,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 26.9140625,
+     "coherence_mb": 4.8359375,
+     "proper_mb": 22.015625,
+     "nodes": 1101230,
+     "mir_mb": 228.74609375,
+     "peak_mb": 1059.00390625,
+     "residual_mb": 36.34375,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 20.0625,
+   "coherence_mb": 4.259765625,
+   "proper_mb": 15.740234375,
+   "nodes": 1101230.0,
+   "spread_mb": 13.703125,
+   "proper_spread_mb": 12.55078125,
+   "rep_count": 2
+  },
+  {
+   "label": "stub-nt",
+   "knob": "stub",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 23392,
+   "bodies": 3192,
+   "tree_digest": "adaefb81ba77157ad80dade6e3e22f3970b49909abc0a78f919ea55f275795d1",
+   "statements": 856,
+   "calls": 2,
+   "instantiations": 0,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 18.40234375,
+     "coherence_mb": 6.7265625,
+     "proper_mb": 11.61328125,
+     "nodes": 46122,
+     "mir_mb": 24.76953125,
+     "peak_mb": 231.25,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 19.5703125,
+     "coherence_mb": 6.7109375,
+     "proper_mb": 12.796875,
+     "nodes": 46122,
+     "mir_mb": 24.5703125,
+     "peak_mb": 224.91796875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 18.986328125,
+   "coherence_mb": 6.71875,
+   "proper_mb": 12.205078125,
+   "nodes": 46122.0,
+   "spread_mb": 1.16796875,
+   "proper_spread_mb": 1.18359375,
+   "rep_count": 2
+  },
+  {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 250000,
+   "bodies": 7992,
+   "tree_digest": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d",
+   "statements": 42102,
+   "calls": 79922,
+   "instantiations": 23976,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 278.13671875,
+     "coherence_mb": 121.7109375,
+     "proper_mb": 156.36328125,
+     "nodes": 730680,
+     "mir_mb": 396.53125,
+     "peak_mb": 2248.17578125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 288.31640625,
+     "coherence_mb": 121.40234375,
+     "proper_mb": 166.8515625,
+     "nodes": 730680,
+     "mir_mb": 385.78515625,
+     "peak_mb": 2251.25,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 283.2265625,
+   "coherence_mb": 121.556640625,
+   "proper_mb": 161.607421875,
+   "nodes": 730680.0,
+   "spread_mb": 10.1796875,
+   "proper_spread_mb": 10.48828125,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-2500",
+   "knob": "axis",
+   "k": 2500,
+   "allocator": "no-trim",
+   "lines": 27898,
+   "bodies": 2500,
+   "tree_digest": "a3fa8a5e32ede2502fb8b4eb41767d710811a1a4bc4837d9061651b8c77291f0",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 14.88671875,
+     "coherence_mb": 6.78515625,
+     "proper_mb": 8.0390625,
+     "nodes": 137791,
+     "mir_mb": 37.66796875,
+     "peak_mb": 231.38671875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 14.8671875,
+     "coherence_mb": 6.79296875,
+     "proper_mb": 8.01171875,
+     "nodes": 137791,
+     "mir_mb": 37.69921875,
+     "peak_mb": 232.359375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 14.876953125,
+   "coherence_mb": 6.7890625,
+   "proper_mb": 8.025390625,
+   "nodes": 137791.0,
+   "spread_mb": 0.01953125,
+   "proper_spread_mb": 0.02734375,
+   "rep_count": 2
+  },
+  {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 50000,
+   "bodies": 1592,
+   "tree_digest": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d",
+   "statements": 8388,
+   "calls": 15922,
+   "instantiations": 4776,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 69.109375,
+     "coherence_mb": 28.79296875,
+     "proper_mb": 40.25390625,
+     "nodes": 145654,
+     "mir_mb": 88.8984375,
+     "peak_mb": 638.82421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 68.98046875,
+     "coherence_mb": 28.7578125,
+     "proper_mb": 40.16015625,
+     "nodes": 145654,
+     "mir_mb": 88.921875,
+     "peak_mb": 640.07421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 69.044921875,
+   "coherence_mb": 28.775390625,
+   "proper_mb": 40.20703125,
+   "nodes": 145654.0,
+   "spread_mb": 0.12890625,
+   "proper_spread_mb": 0.09375,
+   "rep_count": 2
+  },
+  {
+   "label": "base-nt",
+   "knob": "base",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 50000,
+   "bodies": 1592,
+   "tree_digest": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d",
+   "statements": 8388,
+   "calls": 15922,
+   "instantiations": 4776,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 68.93359375,
+     "coherence_mb": 28.65625,
+     "proper_mb": 40.21484375,
+     "nodes": 145654,
+     "mir_mb": 88.90625,
+     "peak_mb": 636.12890625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 68.91015625,
+     "coherence_mb": 28.625,
+     "proper_mb": 40.22265625,
+     "nodes": 145654,
+     "mir_mb": 88.91015625,
+     "peak_mb": 635.98828125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 68.921875,
+   "coherence_mb": 28.640625,
+   "proper_mb": 40.21875,
+   "nodes": 145654.0,
+   "spread_mb": 0.0234375,
+   "proper_spread_mb": 0.0078125,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-5000",
+   "knob": "axis",
+   "k": 5000,
+   "allocator": "no-trim",
+   "lines": 55713,
+   "bodies": 5000,
+   "tree_digest": "dea8afac42555d52e804d7d8887749b0391591fc97abd4aa683f17d289f07efb",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 17.078125,
+     "coherence_mb": 5.9453125,
+     "proper_mb": 11.0703125,
+     "nodes": 275429,
+     "mir_mb": 68.92578125,
+     "peak_mb": 351.0390625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 17.06640625,
+     "coherence_mb": 5.9375,
+     "proper_mb": 11.06640625,
+     "nodes": 275429,
+     "mir_mb": 67.18359375,
+     "peak_mb": 338.6640625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 17.072265625,
+   "coherence_mb": 5.94140625,
+   "proper_mb": 11.068359375,
+   "nodes": 275429.0,
+   "spread_mb": 0.01171875,
+   "proper_spread_mb": 0.00390625,
+   "rep_count": 2
+  },
+  {
+   "label": "base",
+   "knob": "base",
+   "k": 0,
+   "allocator": "default",
+   "lines": 50000,
+   "bodies": 1592,
+   "tree_digest": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d",
+   "statements": 8388,
+   "calls": 15922,
+   "instantiations": 4776,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 69.109375,
+     "coherence_mb": 28.79296875,
+     "proper_mb": 40.25390625,
+     "nodes": 145654,
+     "mir_mb": 88.8984375,
+     "peak_mb": 638.82421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 68.98046875,
+     "coherence_mb": 28.7578125,
+     "proper_mb": 40.16015625,
+     "nodes": 145654,
+     "mir_mb": 88.921875,
+     "peak_mb": 640.07421875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 69.044921875,
+   "coherence_mb": 28.775390625,
+   "proper_mb": 40.20703125,
+   "nodes": 145654.0,
+   "spread_mb": 0.12890625,
+   "proper_spread_mb": 0.09375,
+   "rep_count": 2
+  },
+  {
+   "label": "base-nt",
+   "knob": "base",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 50000,
+   "bodies": 1592,
+   "tree_digest": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d",
+   "statements": 8388,
+   "calls": 15922,
+   "instantiations": 4776,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 68.93359375,
+     "coherence_mb": 28.65625,
+     "proper_mb": 40.21484375,
+     "nodes": 145654,
+     "mir_mb": 88.90625,
+     "peak_mb": 636.12890625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 68.91015625,
+     "coherence_mb": 28.625,
+     "proper_mb": 40.22265625,
+     "nodes": 145654,
+     "mir_mb": 88.91015625,
+     "peak_mb": 635.98828125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 68.921875,
+   "coherence_mb": 28.640625,
+   "proper_mb": 40.21875,
+   "nodes": 145654.0,
+   "spread_mb": 0.0234375,
+   "proper_spread_mb": 0.0078125,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-10000",
+   "knob": "axis",
+   "k": 10000,
+   "allocator": "no-trim",
+   "lines": 111325,
+   "bodies": 10000,
+   "tree_digest": "9b4772d69a9eac568c88548ab6854bd13d270c7a2665e93cb604f3373df986f4",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 19.86328125,
+     "coherence_mb": 4.82421875,
+     "proper_mb": 14.9765625,
+     "nodes": 550696,
+     "mir_mb": 119.84375,
+     "peak_mb": 561.26171875,
+     "residual_mb": 11.38671875,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 19.82421875,
+     "coherence_mb": 4.71484375,
+     "proper_mb": 15.046875,
+     "nodes": 550696,
+     "mir_mb": 79.828125,
+     "peak_mb": 545.31640625,
+     "residual_mb": 42.3828125,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 19.84375,
+   "coherence_mb": 4.76953125,
+   "proper_mb": 15.01171875,
+   "nodes": 550696.0,
+   "spread_mb": 0.0390625,
+   "proper_spread_mb": 0.0703125,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-20000",
+   "knob": "axis",
+   "k": 20000,
+   "allocator": "no-trim",
+   "lines": 222549,
+   "bodies": 20000,
+   "tree_digest": "0f7f2df96c6c91bf38ce26bd1599d7c3d4647b2958d27a4ae1621f3fbf52babb",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 13.2109375,
+     "coherence_mb": 3.68359375,
+     "proper_mb": 9.46484375,
+     "nodes": 1101230,
+     "mir_mb": 247.1796875,
+     "peak_mb": 966.078125,
+     "residual_mb": 49.06640625,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 26.9140625,
+     "coherence_mb": 4.8359375,
+     "proper_mb": 22.015625,
+     "nodes": 1101230,
+     "mir_mb": 228.74609375,
+     "peak_mb": 1059.00390625,
+     "residual_mb": 36.34375,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 20.0625,
+   "coherence_mb": 4.259765625,
+   "proper_mb": 15.740234375,
+   "nodes": 1101230.0,
+   "spread_mb": 13.703125,
+   "proper_spread_mb": 12.55078125,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-2500",
+   "knob": "axis",
+   "k": 2500,
+   "allocator": "no-trim",
+   "lines": 27898,
+   "bodies": 2500,
+   "tree_digest": "a3fa8a5e32ede2502fb8b4eb41767d710811a1a4bc4837d9061651b8c77291f0",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 14.88671875,
+     "coherence_mb": 6.78515625,
+     "proper_mb": 8.0390625,
+     "nodes": 137791,
+     "mir_mb": 37.66796875,
+     "peak_mb": 231.38671875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 14.8671875,
+     "coherence_mb": 6.79296875,
+     "proper_mb": 8.01171875,
+     "nodes": 137791,
+     "mir_mb": 37.69921875,
+     "peak_mb": 232.359375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 14.876953125,
+   "coherence_mb": 6.7890625,
+   "proper_mb": 8.025390625,
+   "nodes": 137791.0,
+   "spread_mb": 0.01953125,
+   "proper_spread_mb": 0.02734375,
+   "rep_count": 2
+  },
+  {
+   "label": "bodies-5000",
+   "knob": "axis",
+   "k": 5000,
+   "allocator": "no-trim",
+   "lines": 55713,
+   "bodies": 5000,
+   "tree_digest": "dea8afac42555d52e804d7d8887749b0391591fc97abd4aa683f17d289f07efb",
+   "statements": null,
+   "calls": null,
+   "instantiations": null,
+   "sinks": null,
+   "reps": [
+    {
+     "window_mb": 17.078125,
+     "coherence_mb": 5.9453125,
+     "proper_mb": 11.0703125,
+     "nodes": 275429,
+     "mir_mb": 68.92578125,
+     "peak_mb": 351.0390625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 17.06640625,
+     "coherence_mb": 5.9375,
+     "proper_mb": 11.06640625,
+     "nodes": 275429,
+     "mir_mb": 67.18359375,
+     "peak_mb": 338.6640625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 17.072265625,
+   "coherence_mb": 5.94140625,
+   "proper_mb": 11.068359375,
+   "nodes": 275429.0,
+   "spread_mb": 0.01171875,
+   "proper_spread_mb": 0.00390625,
+   "rep_count": 2
+  },
+  {
+   "label": "ctrl-k16-nt",
+   "knob": "ctrl",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "f483da77f31e866799f7808ed9e03cbd753f4413c21afcac4f75b361f393a21c",
+   "statements": 67888,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 106.45703125,
+     "coherence_mb": 45.28125,
+     "proper_mb": 61.11328125,
+     "nodes": 636642,
+     "mir_mb": 223.04296875,
+     "peak_mb": 1148.65234375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 112.66015625,
+     "coherence_mb": 45.30859375,
+     "proper_mb": 67.2890625,
+     "nodes": 636642,
+     "mir_mb": 216.84765625,
+     "peak_mb": 1150.14453125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 109.55859375,
+   "coherence_mb": 45.294921875,
+   "proper_mb": 64.201171875,
+   "nodes": 636642.0,
+   "spread_mb": 6.203125,
+   "proper_spread_mb": 6.17578125,
+   "rep_count": 2
+  },
+  {
+   "label": "infer-k16-nt",
+   "knob": "infer",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "524a28c8ffbaa8711c96e748baae491c351ba4176a124fc62e4d47ac1a87b185",
+   "statements": 67888,
+   "calls": 82994,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 113.14453125,
+     "coherence_mb": 41.98046875,
+     "proper_mb": 71.1015625,
+     "nodes": 700482,
+     "mir_mb": 264.02734375,
+     "peak_mb": 1342.76171875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 121.48046875,
+     "coherence_mb": 41.9609375,
+     "proper_mb": 79.45703125,
+     "nodes": 700482,
+     "mir_mb": 255.3046875,
+     "peak_mb": 1299.04296875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 117.3125,
+   "coherence_mb": 41.970703125,
+   "proper_mb": 75.279296875,
+   "nodes": 700482.0,
+   "spread_mb": 8.3359375,
+   "proper_spread_mb": 8.35546875,
+   "rep_count": 2
+  },
+  {
+   "label": "loans-nt",
+   "knob": "loans",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 100000,
+   "bodies": 3192,
+   "tree_digest": "8dd47a0ae948a1795b07fcafd4494929bedfc587d23e827eb23761f681ec01b4",
+   "statements": 16816,
+   "calls": 31923,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 101.890625,
+     "coherence_mb": 48.8515625,
+     "proper_mb": 52.9765625,
+     "nodes": 276014,
+     "mir_mb": 149.27734375,
+     "peak_mb": 1104.6953125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 102.2421875,
+     "coherence_mb": 49.17578125,
+     "proper_mb": 53.00390625,
+     "nodes": 276014,
+     "mir_mb": 149.13671875,
+     "peak_mb": 1071.6953125,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 102.06640625,
+   "coherence_mb": 49.013671875,
+   "proper_mb": 52.990234375,
+   "nodes": 276014.0,
+   "spread_mb": 0.3515625,
+   "proper_spread_mb": 0.02734375,
+   "rep_count": 2
+  },
+  {
+   "label": "obl-k16-nt",
+   "knob": "obl",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151093,
+   "bodies": 3192,
+   "tree_digest": "eed3168f09ea41de0009555046d1ad4726802a2f13cb2510a947c950de1fcc14",
+   "statements": 67888,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 51072,
+   "reps": [
+    {
+     "window_mb": 152.10546875,
+     "coherence_mb": 37.28515625,
+     "proper_mb": 114.7578125,
+     "nodes": 745193,
+     "mir_mb": 238.015625,
+     "peak_mb": 1488.24609375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 153.98828125,
+     "coherence_mb": 37.984375,
+     "proper_mb": 115.94140625,
+     "nodes": 745193,
+     "mir_mb": 238.05859375,
+     "peak_mb": 1426.69140625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 153.046875,
+   "coherence_mb": 37.634765625,
+   "proper_mb": 115.349609375,
+   "nodes": 745193.0,
+   "spread_mb": 1.8828125,
+   "proper_spread_mb": 1.18359375,
+   "rep_count": 2
+  },
+  {
+   "label": "obl-k8-nt",
+   "knob": "obl",
+   "k": 8,
+   "allocator": "no-trim",
+   "lines": 125557,
+   "bodies": 3192,
+   "tree_digest": "ccc5cc3050d027c934feac4a709d5b6e1817211e297c0aacc2917aa1355cbcba",
+   "statements": 42352,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 25536,
+   "reps": [
+    {
+     "window_mb": 131.39453125,
+     "coherence_mb": 43.0859375,
+     "proper_mb": 88.24609375,
+     "nodes": 515369,
+     "mir_mb": 240.15625,
+     "peak_mb": 1345.4375,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 131.39453125,
+   "coherence_mb": 43.0859375,
+   "proper_mb": 88.24609375,
+   "nodes": 515369,
+   "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
+   "rep_count": 1
+  },
+  {
+   "label": "pad-k16-nt",
+   "knob": "pad",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "f51c5e4eb4f26e187829a6ae88975eba9810a7bf9e67de1b893829fe23e30c7f",
+   "statements": 16816,
+   "calls": 31922,
+   "instantiations": 9576,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 117.5078125,
+     "coherence_mb": 49.734375,
+     "proper_mb": 67.7109375,
+     "nodes": 291906,
+     "mir_mb": 171.078125,
+     "peak_mb": 1129.22265625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 118.046875,
+     "coherence_mb": 50.05078125,
+     "proper_mb": 67.93359375,
+     "nodes": 291906,
+     "mir_mb": 171.140625,
+     "peak_mb": 1130.21875,
+     "residual_mb": 0.05859375,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 117.77734375,
+   "coherence_mb": 49.892578125,
+   "proper_mb": 67.822265625,
+   "nodes": 291906.0,
+   "spread_mb": 0.5390625,
+   "proper_spread_mb": 0.22265625,
+   "rep_count": 2
+  },
+  {
+   "label": "stub-nt",
+   "knob": "stub",
+   "k": 0,
+   "allocator": "no-trim",
+   "lines": 23392,
+   "bodies": 3192,
+   "tree_digest": "adaefb81ba77157ad80dade6e3e22f3970b49909abc0a78f919ea55f275795d1",
+   "statements": 856,
+   "calls": 2,
+   "instantiations": 0,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 18.40234375,
+     "coherence_mb": 6.7265625,
+     "proper_mb": 11.61328125,
+     "nodes": 46122,
+     "mir_mb": 24.76953125,
+     "peak_mb": 231.25,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 19.5703125,
+     "coherence_mb": 6.7109375,
+     "proper_mb": 12.796875,
+     "nodes": 46122,
+     "mir_mb": 24.5703125,
+     "peak_mb": 224.91796875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 18.986328125,
+   "coherence_mb": 6.71875,
+   "proper_mb": 12.205078125,
+   "nodes": 46122.0,
+   "spread_mb": 1.16796875,
+   "proper_spread_mb": 1.18359375,
+   "rep_count": 2
+  },
+  {
+   "label": "types-k16-nt",
+   "knob": "types",
+   "k": 16,
+   "allocator": "no-trim",
+   "lines": 151072,
+   "bodies": 3192,
+   "tree_digest": "bcffed3fe6a48ade9f67a3c094ebe167637c2ecea0c887aa260952a23b21931a",
+   "statements": 67888,
+   "calls": 134066,
+   "instantiations": 60648,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 305.8125,
+     "coherence_mb": 63.921875,
+     "proper_mb": 241.828125,
+     "nodes": 751554,
+     "mir_mb": 571.50390625,
+     "peak_mb": 4069.69140625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    },
+    {
+     "window_mb": 303.328125,
+     "coherence_mb": 62.2265625,
+     "proper_mb": 241.0390625,
+     "nodes": 751554,
+     "mir_mb": 568.71484375,
+     "peak_mb": 4080.4765625,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 304.5703125,
+   "coherence_mb": 63.07421875,
+   "proper_mb": 241.43359375,
+   "nodes": 751554.0,
+   "spread_mb": 2.484375,
+   "proper_spread_mb": 0.7890625,
+   "rep_count": 2
+  },
+  {
+   "label": "types-k8-nt",
+   "knob": "types",
+   "k": 8,
+   "allocator": "no-trim",
+   "lines": 125536,
+   "bodies": 3192,
+   "tree_digest": "d79b790b4341c4609060484fe8f0875a7e55e3ebbffd74b67b12b4158afa1f04",
+   "statements": 42352,
+   "calls": 82994,
+   "instantiations": 35112,
+   "sinks": 0,
+   "reps": [
+    {
+     "window_mb": 203.3046875,
+     "coherence_mb": 55.6953125,
+     "proper_mb": 147.546875,
+     "nodes": 521730,
+     "mir_mb": 387.265625,
+     "peak_mb": 2576.41796875,
+     "residual_mb": 0.0,
+     "exit_code": 0
+    }
+   ],
+   "window_mb": 203.3046875,
+   "coherence_mb": 55.6953125,
+   "proper_mb": 147.546875,
+   "nodes": 521730,
+   "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
+   "rep_count": 1
+  }
+ ],
+ "family_rung": 100000,
+ "fingerprints": {
+  "250000": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d",
+  "500000": "7ce42942089533e923d4b9f934191743a9291c4f88389402387c7d4837cb38c1",
+  "1000000": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816",
+  "100000": "4a64bc69964046d04f52f281618ee2f277de2ad97fd7f009dae7540831193ec7",
+  "50000": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d"
+ },
+ "per_item": {
+  "nodes": 91.449,
+  "instantiations": 3.0,
+  "calls": 10.001,
+  "proper_mb": 0.021,
+  "coherence_mb": 0.016
+ },
+ "per_unit": {
+  "per_node": {
+   "mb": -3.62109375,
+   "units": 344736.0,
+   "kb_per_unit": -0.010756056808688387,
+   "unit": "HIR node",
+   "band_mb": 6.17578125
+  },
+  "per_instantiation": {
+   "mb": 155.076171875,
+   "units": 51072,
+   "kb_per_unit": 3.109296679197995,
+   "unit": "distinct instantiation",
+   "corrected_for": {
+    "calls_in_arm": 102144,
+    "call_cost_mb": 22.16,
+    "raw_mb": 177.232421875,
+    "raw_kb_per_unit": 3.553532268170426
+   }
+  },
+  "per_generic_call": {
+   "mb": 11.078125,
+   "units": 51072,
+   "kb_per_unit": 0.22211779448621555,
+   "unit": "generic call"
+  },
+  "per_sink_call": {
+   "mb": 51.1484375,
+   "units": 51072,
+   "kb_per_unit": 1.025532581453634,
+   "unit": "impl-selecting call"
+  },
+  "regions_mb": 15.41
+ },
+ "body_axis": {
+  "cells": [
+   {
+    "bodies": 2500,
+    "proper_mb": 8.025390625,
+    "window_mb": 14.876953125,
+    "nodes": 137791.0,
+    "rep_count": 2,
+    "label": "bodies-2500",
+    "spread_mb": 0.01953125
+   },
+   {
+    "bodies": 5000,
+    "proper_mb": 11.068359375,
+    "window_mb": 17.072265625,
+    "nodes": 275429.0,
+    "rep_count": 2,
+    "label": "bodies-5000",
+    "spread_mb": 0.01171875
+   },
+   {
+    "bodies": 10000,
+    "proper_mb": 15.01171875,
+    "window_mb": 19.84375,
+    "nodes": 550696.0,
+    "rep_count": 2,
+    "label": "bodies-10000",
+    "spread_mb": 0.0390625
+   },
+   {
+    "bodies": 20000,
+    "proper_mb": 15.740234375,
+    "window_mb": 20.0625,
+    "nodes": 1101230.0,
+    "rep_count": 2,
+    "label": "bodies-20000",
+    "spread_mb": 13.703125
+   }
+  ],
+  "fit": {
+   "intercept_mb": 6.053710937500001,
+   "slope_mb_per_unit": 0.0009111049107142857,
+   "residuals_mb": [
+    -0.3060825892857153,
+    0.4591238839285694,
+    -0.15304129464285765
+   ],
+   "max_abs_residual_mb": 0.4591238839285694,
+   "fit_bodies": [
+    2500,
+    5000,
+    10000
+   ],
+   "excluded": [
+    {
+     "bodies": 20000,
+     "spread_mb": 13.7
+    }
+   ],
+   "kb_per_body": 0.933
+  }
+ },
+ "composition": [
+  {
+   "component": "impl coherence, inside the same boundary pair",
+   "mb": 49.65,
+   "share_of_window": 42.0,
+   "basis": "measured (its own pass row)",
+   "how": "`coherence_checking`'s `rss_start`..`rss_end`, every rep of every arm",
+   "droppable_after_check": "no"
+  },
+  {
+   "component": "the type checker on items and signatures",
+   "mb": 12.21,
+   "share_of_window": 10.3,
+   "basis": "measured (stub arm)",
+   "how": "the same crate with every `probe_*` body replaced by `unimplemented!()`",
+   "droppable_after_check": "no"
+  },
+  {
+   "component": "the type checker on bodies",
+   "mb": 56.2,
+   "share_of_window": 47.6,
+   "basis": "measured (base - stub)",
+   "how": "the two rows above, subtracted",
+   "droppable_after_check": "partly"
+  },
+  {
+   "component": "of which distinct generic instantiations",
+   "mb": 29.08,
+   "share_of_window": 24.6,
+   "basis": "measured (paired arm)",
+   "how": "9576 instantiations x 3.11 kB, `types` minus `ctrl`",
+   "droppable_after_check": "no"
+  },
+  {
+   "component": "of which region and borrowing state",
+   "mb": 15.41,
+   "share_of_window": 13.0,
+   "basis": "measured (paired crate)",
+   "how": "`base` minus `loans=False`, same items",
+   "droppable_after_check": "partly"
+  },
+  {
+   "component": "of which generic calls (inference, substitution)",
+   "mb": 6.92,
+   "share_of_window": 5.9,
+   "basis": "measured (paired arm)",
+   "how": "31922 calls x 0.22 kB, `infer` minus `ctrl`",
+   "droppable_after_check": "yes"
+  },
+  {
+   "component": "of which per-node `TypeckResults` tables",
+   "mb": 0.0,
+   "share_of_window": 0.0,
+   "basis": "not resolvable on `proper` (band 6.2 MB)",
+   "how": "291906 nodes: `ctrl` minus `pad` is -3.6 MB on the type checker's own part (`proper`) over 344736 added nodes against a 6.2 MB rep spread, so the band includes zero; the layout arithmetic gives 20.3 MB",
+   "droppable_after_check": "yes"
+  },
+  {
+   "component": "of which unattributed",
+   "mb": 4.78,
+   "share_of_window": 4.1,
+   "basis": "residual (band 6.2 MB)",
+   "how": "what the three knobs leave; the per-node arm's own band is the size of it, so no instrument here separates the two",
+   "droppable_after_check": "no"
+  }
+ ],
+ "composition_total_mb": 118.11,
+ "attribution_1m": {
+  "window_mb_1m": 659.4,
+  "source": "experiments/frontend-1m/map.json, the no-profile ledger arm",
+  "basis": "shares measured at 100000 lines with paired arms, applied to the 1M total: a composition, not an independent 1M measurement",
+  "parts": [
+   {
+    "component": "impl coherence, inside the same boundary pair",
+    "mb": 276.9,
+    "share_of_window": 42.0,
+    "basis": "measured (its own pass row)",
+    "droppable_after_check": "no"
+   },
+   {
+    "component": "the type checker on items and signatures",
+    "mb": 67.9,
+    "share_of_window": 10.3,
+    "basis": "measured (stub arm)",
+    "droppable_after_check": "no"
+   },
+   {
+    "component": "the type checker on bodies",
+    "mb": 313.9,
+    "share_of_window": 47.6,
+    "basis": "measured (base - stub)",
+    "droppable_after_check": "partly"
+   },
+   {
+    "component": "of which distinct generic instantiations",
+    "mb": 162.2,
+    "share_of_window": 24.6,
+    "basis": "measured (paired arm)",
+    "droppable_after_check": "no"
+   },
+   {
+    "component": "of which region and borrowing state",
+    "mb": 85.7,
+    "share_of_window": 13.0,
+    "basis": "measured (paired crate)",
+    "droppable_after_check": "partly"
+   },
+   {
+    "component": "of which generic calls (inference, substitution)",
+    "mb": 38.9,
+    "share_of_window": 5.9,
+    "basis": "measured (paired arm)",
+    "droppable_after_check": "yes"
+   },
+   {
+    "component": "of which per-node `TypeckResults` tables",
+    "mb": 0.0,
+    "share_of_window": 0.0,
+    "basis": "not resolvable on `proper` (band 6.2 MB)",
+    "droppable_after_check": "yes"
+   },
+   {
+    "component": "of which unattributed",
+    "mb": 27.0,
+    "share_of_window": 4.1,
+    "basis": "residual (band 6.2 MB)",
+    "droppable_after_check": "no"
+   }
+  ],
+  "droppable_measured_mb": 38.7,
+  "droppable_arithmetic_mb": 152.1,
+  "typeckresults_mb_at_rung": 20.3,
+  "typeckresults_note": "73 B/node x 291906 nodes at 100000 lines; the same per-node cost at the tier's 1M node count would be 203.2 MB"
+ },
+ "ladder": [
+  {
+   "lines": 50000,
+   "window_mb": 69.04,
+   "source": "this directory (device, default, 2 reps)",
+   "window_repeatability_mb": 0.13,
+   "reps": 2,
+   "mb_per_mloc": 1380.8
+  },
+  {
+   "lines": 100000,
+   "window_mb": 117.97,
+   "source": "this directory (device, default, 2 reps)",
+   "window_repeatability_mb": 0.35,
+   "reps": 2,
+   "mb_per_mloc": 1179.7
+  },
+  {
+   "lines": 250000,
+   "window_mb": 283.23,
+   "source": "this directory (device, default, 2 reps)",
+   "window_repeatability_mb": 10.18,
+   "reps": 2,
+   "mb_per_mloc": 1132.9,
+   "map_mb": 179.9
+  },
+  {
+   "lines": 500000,
+   "window_mb": 284.6,
+   "source": "map.json (Colab, trim on, one rep per arm)",
+   "window_repeatability_mb": 34.7,
+   "reps": 1,
+   "mb_per_mloc": 569.2,
+   "map_mb": 284.6
+  },
+  {
+   "lines": 1000000,
+   "window_mb": 659.4,
+   "source": "map.json (Colab, trim on, one rep per arm)",
+   "window_repeatability_mb": 125.3,
+   "reps": 1,
+   "mb_per_mloc": 659.4,
+   "map_mb": 659.4
+  }
+ ],
+ "slope": {
+  "verdict": "not settled at this head: this directory measured 50000 and 100000 and 250000 lines on the device and no rung above them, and the map's own 1M rung cannot be re-measured here (Colab refused, CI cannot hold it, the device holds it with difficulty)",
+  "measured_here": [
+   {
+    "lines": 50000,
+    "window_mb": 69.04,
+    "reps": 2,
+    "repeatability_mb": 0.13
+   },
+   {
+    "lines": 100000,
+    "window_mb": 117.97,
+    "reps": 2,
+    "repeatability_mb": 0.35
+   },
+   {
+    "lines": 250000,
+    "window_mb": 283.23,
+    "reps": 2,
+    "repeatability_mb": 10.18
+   }
+  ],
+  "own_fit": {
+   "model": "least squares on 50000/100000",
+   "fit_rungs": [
+    50000,
+    100000
+   ],
+   "fit_intercept_mb": 20.11,
+   "fit_mb_per_mline": 978.6,
+   "hold_out_lines": 250000,
+   "predicted_mb": 264.76,
+   "measured_mb": 283.23,
+   "residual_mb": 18.47,
+   "residual_pct": 6.98
+  },
+  "map_fit": {
+   "rungs": [
+    250000,
+    500000
+   ],
+   "intercept_mb": 75.2,
+   "mb_per_mline": 418.8,
+   "predicted_1m_mb": 494.0,
+   "measured_1m_mb": 659.4,
+   "excess_mb": 165.4,
+   "excess_pct": 33.48,
+   "window_repeatability_1m_mb": 125.3
+  },
+  "two_rung_fit": {
+   "rungs": [
+    250000,
+    500000
+   ],
+   "intercept_mb": 75.2,
+   "mb_per_mline": 418.8
+  },
+  "predicted_1m_mb": 494.0,
+  "measured_1m_mb": 659.4,
+  "excess_mb": 165.4,
+  "excess_pct": 33.48,
+  "window_repeatability_1m_mb": 125.3,
+  "excess_over_repeatability": 1.32
+ },
+ "live_vs_retained": [
+  {
+   "label": "base-nt",
+   "window_mb": 118.11,
+   "residual_mb": 0.0,
+   "rep_count": 2,
+   "allocator": "no-trim"
+  },
+  {
+   "label": "ctrl-k16-nt",
+   "window_mb": 109.56,
+   "residual_mb": 0.0,
+   "rep_count": 2,
+   "allocator": "no-trim"
+  },
+  {
+   "label": "types-k16-nt",
+   "window_mb": 304.57,
+   "residual_mb": 0.0,
+   "rep_count": 2,
+   "allocator": "no-trim"
+  },
+  {
+   "label": "stub-nt",
+   "window_mb": 18.99,
+   "residual_mb": 0.0,
+   "rep_count": 2,
+   "allocator": "no-trim"
+  }
+ ]
+}
