@@ -66,10 +66,11 @@ is added to the total:
 
 The budget is two results and each names its base. `ok_real` is the real-crate fit at 1M lines on
 every HIR shape and metadata basis, and the required `memory` job enforces it. `ok_tier` is the same
-rows on the tier ladder's denser shape, enforced by the separate `memory-tier` job on the artifact
-`memory` uploaded, and it is red while that shape is over. One boolean cannot carry both: the
-required job must not go red for a shape the real-source fit passes, and the tier overage must not
-hide inside a passing job.
+rows on the tier ladder's denser shape, enforced by a step inside that same job that regrades the
+artifact it has just written, not by a job of its own: a private repository on the free plan has no
+required-check list, so only `memory` can block a merge and a separate tier job would be advisory.
+One boolean cannot carry both: the required job must not go red for a shape the real-source fit
+passes, and the tier overage must not hide inside a passing job.
 
 The tier's rung is that reading: a generated `1m` crate of 8,570 files and exactly 1,000,000 lines,
 `25,541,619` bytes, `sha256 492be856…` over its sources in path order, counted and filled by
@@ -299,7 +300,7 @@ pipeline measures and gates on it.
 ## Running
 
 ```bash
-cargo test                                  # 73 tests, ~2 s
+cargo test                                  # 84 tests, ~2 s
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```
