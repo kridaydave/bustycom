@@ -34,10 +34,36 @@ use crate::hash::Fnv;
 use crate::hir::HirKind;
 use crate::id::DefId;
 use crate::id::FileId;
-use crate::mir::{BodyData, StmtKind};
+use crate::mir::{BodyData, LocalDecl, SourceScope, Stmt, StmtKind};
 use crate::span::Span;
 use crate::store::{ArenaPlan, Store};
 use crate::types::{PredKind, PrimTy, TyKind};
+
+/// What a streaming caller sees while the ingest is running, so it can write the
+/// rows out and drop them instead of holding the crate.
+///
+/// Events arrive in file order and, within a file, in the order the store
+/// appends the rows they describe. `item` fires when the definition row is
+/// pushed; the nodes and the body that belong to it follow. A body is reported
+/// with the arena slices the store now holds for it, so an observer writes the
+/// store's own rows and not a model of them.
+pub trait Rows {
+    fn file_start(&mut self, file: FileId, name: &str, size: u32);
+    fn item(&mut self, item: &Item, def: DefId);
+    fn body(
+        &mut self,
+        owner: DefId,
+        body: &BodyData,
+        stmts: &[Stmt],
+        locals: &[LocalDecl],
+        scopes: &[SourceScope],
+    );
+    fn node(&mut self, kind: HirKind, span: Span, def: DefId);
+    /// The file is finished and the store holds every row it pushed, so an
+    /// observer that only recorded ids resolves them here — names, path hashes
+    /// and type rows — and hands the file's blocks to its writer.
+    fn file_end(&mut self, store: &Store);
+}
 
 /// What the ingest could not see, quoted in every report so a number is never
 /// read as more than it is.
@@ -606,9 +632,10 @@ fn field_f64(out: &mut String, name: &str, value: f64) {
 }
 
 /// A sink that fills a store from the counter's stream.
-struct Ingest<'s> {
+struct Ingest<'s, R: Rows + ?Sized> {
     store: &'s mut Store,
     audit: Option<&'s mut Audit>,
+    rows: Option<&'s mut R>,
     shape: Shape,
     file: FileId,
     file_bytes: u32,
@@ -623,7 +650,7 @@ struct Ingest<'s> {
     width_clamped: u64,
 }
 
-impl<'s> Ingest<'s> {
+impl<'s, R: Rows + ?Sized> Ingest<'s, R> {
     fn def_for(&self, item: usize) -> DefId {
         self.defs
             .get(item)
@@ -632,7 +659,7 @@ impl<'s> Ingest<'s> {
     }
 }
 
-impl<'s> Sink for Ingest<'s> {
+impl<R: Rows + ?Sized> Sink for Ingest<'_, R> {
     fn item(&mut self, item: &Item) {
         if let Some(audit) = self.audit.as_deref_mut() {
             // The counter emits an `Item` HIR node immediately before the item
@@ -682,6 +709,9 @@ impl<'s> Sink for Ingest<'s> {
         }
         self.defs.push(def);
         self.current = def;
+        if let Some(rows) = self.rows.as_deref_mut() {
+            rows.item(item, def);
+        }
 
         if item.preds > 0 {
             let self_ty = self.store.adt_ty(def, &[]);
@@ -758,7 +788,7 @@ impl<'s> Sink for Ingest<'s> {
         for _ in 0..body.scopes {
             self.store.push_scope(0, false);
         }
-        self.store.push_body(BodyData {
+        let header = BodyData {
             owner,
             span,
             stmt_start,
@@ -767,7 +797,14 @@ impl<'s> Sink for Ingest<'s> {
             local_len: body.locals,
             scope_start,
             scope_len: body.scopes,
-        });
+        };
+        let id = self.store.push_body(header);
+        if let Some(rows) = self.rows.as_deref_mut() {
+            let stmts = self.store.body_stmts(id);
+            let locals = self.store.body_locals(id);
+            let scopes = self.store.body_scopes(id);
+            rows.body(owner, &header, stmts, locals, scopes);
+        }
     }
 
     fn node(&mut self, kind: NodeKind, lo: u32, width: u32) {
@@ -793,10 +830,13 @@ impl<'s> Sink for Ingest<'s> {
             });
         }
         self.store.push_hir(hir_kind(kind), span, owner);
+        if let Some(rows) = self.rows.as_deref_mut() {
+            rows.node(hir_kind(kind), span, owner);
+        }
     }
 }
 
-impl<'s> Ingest<'s> {
+impl<'s, R: Rows + ?Sized> Ingest<'s, R> {
     /// One span in the current file, bounded by the file, and counted when the
     /// packed row cannot hold its width.
     fn span(&mut self, lo: u32, width: u32) -> Span {
@@ -808,7 +848,7 @@ impl<'s> Ingest<'s> {
     }
 }
 
-fn def_kind(kind: ItemKind) -> DefKind {
+pub fn def_kind(kind: ItemKind) -> DefKind {
     match kind {
         ItemKind::Fn => DefKind::Fn,
         ItemKind::Struct => DefKind::Struct,
@@ -885,6 +925,30 @@ pub fn measure_audited(root: &Path) -> Result<(Store, Report, Audit), String> {
 
 /// The same ingest, recording every row it pushed, at a named HIR shape.
 pub fn measure_audited_shape(root: &Path, shape: Shape) -> Result<(Store, Report, Audit), String> {
+    let (store, report, audit) = ingest_shape::<dyn Rows>(root, shape, true, None)?;
+    Ok((store, report, audit.unwrap_or_default()))
+}
+
+/// The same ingest, handing every file's rows to `rows` as they are lowered.
+///
+/// The store is still built whole — that is what a store is — but no audit is
+/// kept, so the only things the process holds beyond the store are one file's
+/// text and whatever `rows` chooses to keep between events.
+pub fn stream_with_store_shape(
+    root: &Path,
+    shape: Shape,
+    rows: &mut dyn Rows,
+) -> Result<(Store, Report), String> {
+    let (store, report, _) = ingest_shape(root, shape, false, Some(rows))?;
+    Ok((store, report))
+}
+
+fn ingest_shape<R: Rows + ?Sized>(
+    root: &Path,
+    shape: Shape,
+    keep_audit: bool,
+    mut rows: Option<&mut R>,
+) -> Result<(Store, Report, Option<Audit>), String> {
     let start = Instant::now();
     let mut files = Vec::new();
     collect_rs(root, &mut files)?;
@@ -964,12 +1028,22 @@ pub fn measure_audited_shape(root: &Path, shape: Shape) -> Result<(Store, Report
         literal_lets += attribution.literal_lets;
         fn_ptrs += attribution.fn_ptrs;
         let file = store.add_file(&rel, u32::try_from(bytes).unwrap_or(u32::MAX));
-        audit.files.push((rel.clone(), bytes as u32));
+        if keep_audit {
+            audit.files.push((rel.clone(), bytes as u32));
+        }
         let module = module_for(&rel);
+        if let Some(rows) = rows.as_deref_mut() {
+            rows.file_start(file, &rel, bytes as u32);
+        }
 
         let mut sink = Ingest {
             store: &mut store,
-            audit: Some(&mut audit),
+            audit: if keep_audit {
+                Some(&mut audit)
+            } else {
+                None
+            },
+            rows: rows.as_deref_mut(),
             shape,
             file,
             file_bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
@@ -983,6 +1057,10 @@ pub fn measure_audited_shape(root: &Path, shape: Shape) -> Result<(Store, Report
         let file_counts = count::count(&text, &module, &mut sink);
         counts.add(file_counts);
         span_width_clamped += sink.width_clamped;
+        drop(sink);
+        if let Some(rows) = rows.as_deref_mut() {
+            rows.file_end(&store);
+        }
     }
 
     let store_counts = store.counts();
@@ -1043,7 +1121,11 @@ pub fn measure_audited_shape(root: &Path, shape: Shape) -> Result<(Store, Report
         peak_rss_kb: peak_rss_kb(),
         wall_ms: start.elapsed().as_millis() as u64,
     };
-    Ok((store, report, audit))
+    Ok((
+        store,
+        report,
+        if keep_audit { Some(audit) } else { None },
+    ))
 }
 
 /// Ingest every `.rs` file under `root` and report.

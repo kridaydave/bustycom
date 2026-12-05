@@ -137,6 +137,7 @@ The tier fit's backtest holds out its largest rung (1m at 1,000,000 lines), fits
 | `mir` | body headers and flat statement, local and scope tables |
 | `store` | the `Store`: all arenas, marks, truncation, byte counters, cross-store equality |
 | `bytes` | plain `ArenaStats` / `InternerStats` / `StoreBytes` structs |
+| `ingest` | the walk, the counter sink that fills the store, and `Rows` — the observer a streaming caller implements to take each file's rows as they are lowered (`stream_with_store_shape`, no audit kept) |
 | `scripts/real_source.py` | measures the points and renders this README's real-source section |
 | `scripts/check_claims.py` | re-derives every published number from the artifact, fails on drift |
 
