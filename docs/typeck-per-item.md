@@ -52,8 +52,8 @@ structure, not a measurement) `coherent_trait` reads `tcx.local_trait_impls(trai
 | per-pair `InferCtxt`/`ObligationCtxt` and the per-impl-item WF and region checks | n/a — scratch | per overlap pair, per impl item | freed at the end of each; **the pages are what a no-trim arm sees retained** | argument for the split; the total is measured |
 
 **So the 42% is mostly not these maps.** Priced as the retained rows §2 lists, the structures in that
-table come to **7.2-9.1 MB at 1M** by layout arithmetic on 31,920 impls — about 3% of the 277-299 MB
-coherence share. What the window
+table come to **7.2-9.1 MB at 1M** — judgement, layout arithmetic on 31,920 impls — about 3% of the
+277-299 MB coherence share. What the window
 actually charges is the per-impl work of building each header, comparing it, and checking each impl
 item's signature against the trait's: 15.6-18.4 kB per impl (derived, above). What those kilobytes
 are is an **argument** — a trait with two methods costs a few `InferCtxt` snapshots and their
@@ -87,7 +87,7 @@ says how they were computed); the type surface is measured.
 | R2 | per-trait impl list: trait `DefId` → impl `DefId`s | **12 B/impl → 0.4 MB** | crate-wide | method selection and coherence both start from the trait |
 | R3 | impl spans for E0119/E0117 labels | **8 B/impl → 0.3 MB** | crate-wide | a conflicting-implementation diagnostic names both spans |
 | R4 | specialization `Graph` (`parent`, `children`) | **120 B/impl → 3.8 MB** | crate-wide | needed only where specialization is used; without it `default fn` cannot be checked at all |
-| R5 | inherent-impl index (ADT → impls) | **60 B/impl → 0-1.9 MB** | crate-wide | inherent method resolution; the tier's only inherent impls are the prelude's `Cell` ones, so this map holds a handful of entries there and up to one per ADT on a real crate |
+| R5 | inherent-impl index (ADT → impls) | **60 B/impl → 0-1.9 MB** | crate-wide | inherent method resolution; the tier's only inherent impl is the prelude's single `impl<T: Copy + Kernel, const N: usize> Cell<T, N>` block, so this map holds one entry there and up to one per ADT on a real crate |
 | R6 | the type surface: every type an impl header or item signature mentions | **3.41 MB** | crate-wide | two items' obligations are compared through the same interner; measured as the store's `types` row at 1M (63,982 types, 53 B each) |
 | R7 | one body's check state and its MIR, transiently | **18.03 kB** typical, **201.1 kB** at the largest measured body | per item | freed when the body's MIR is built; this is the part the premise is about |
 | R8 | per-pair overlap scratch | not measured | per pair | freed at the end of each pair |

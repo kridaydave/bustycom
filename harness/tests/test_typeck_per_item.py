@@ -124,6 +124,12 @@ TOKEN = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s?(MB|MiB|kB|%|×|B)")
 CELL = re.compile(r"\|[^|\n]*\|\s*[*`]*\s*(\d[\d,]*(?:\.\d+)?)\s*[*`]*\s*\|")
 
 
+def mutate(doc, good, bad):
+    """Replace a phrase in the note, tolerating the line breaks a markdown wrap puts inside it."""
+    pattern = re.escape(good).replace(r"\ ", r"\s+")
+    return re.sub(pattern, lambda m: bad, doc)
+
+
 def figures(doc):
     """Every number in the note that carries a unit or sits in a table cell, as a set.
 
@@ -223,8 +229,10 @@ def check_figures(doc):
         hits = [p for p in paragraphs if figure in p]
         if not hits:
             raise AssertionError("no paragraph carries %r" % figure)
-        if not any("judgement" in p for p in hits):
-            raise AssertionError("%r is stated without the word judgement in its paragraph" % figure)
+        for p in hits:
+            if "judgement" not in p:
+                raise AssertionError("%r is stated without the word judgement in one of its "
+                                     "paragraphs" % figure)
     for word in ("estimate", "estimates", "approximate", "roughly"):
         if re.search(r"\b%s\b" % word, doc):
             raise AssertionError("a basis word outside the four is used: %r" % word)
@@ -243,7 +251,7 @@ def check_figures(doc):
               ladder[250000]["map_mb"], ladder[250000]["window_mb"], total, feed, feed_mb, both,
               left, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41, 18.03, 56.2, 3.49,
               194.3, 97.0, 276.9, 1.03, 1.9, 0.3, 0.4, 0.8, 1.9, 2.7, 3.8, 5.31, 9.13, 52.18,
-              14.00, 0.07, 3.4, 7.2, 9.1, 6.8, 12.5, 16, 201.1, 3.11, 54.5, 4, 53, 0.66,
+              14.00, 0.07, 7.2, 9.1, 6.7, 12.5, 16, 201.1, 3.11, 54.5, 4, 53, 0.66,
               8.4, 6.6, 18.2, 21.6, 96.7, 98.0, 99.0, 17.5, 2.6, 5.9,
               # the retained rows' bytes per impl (R1-R5) and the two sums they close to
               84, 12, 8, 120, 60, 3.3,
@@ -281,11 +289,19 @@ def check_figures(doc):
              "%.1f-%.1f MB" % (7.2, 9.1), "%.1f-%.1f MB" % (6.7, 12.5),
              "%.1f-%.1f MB" % (3.3, 9.1),
              "**%.2f MB**" % (point["type_arena_bytes"] / 1e6),
+             "| crate-wide index (R1-R3) | 3.3 MB | judgement, layout on 31,920 counted impls",
+             "| crate-wide index, rustc's shapes (R1-R5) | 7.2-9.1 MB | judgement, same",
+             "| the type surface (R6) | 3.41 MB | measured, store's `types` row at 1M |",
+             "the **measured** 3.41 MB type surface",
+             "3,192 ADTs and 3,192 impls",
+             "so the index is 2.6-8.4 MB over, 5.9-17.5 MB at the ceiling",
+             "removable as a window, and 98.1-99.0% at the centre",
              "at least %.1f%%" % (100.0 - 100.0 * (2 * worst_shapes + 3.41) / window),
              "%.1f-%.1f%%" % (100.0 - 100.0 * (worst_shapes + 3.41) / window,
                               100.0 - 100.0 * (smallest + 3.41) / window)]
+    flat = " ".join(doc.split())
     for cell in cells:
-        if cell not in doc:
+        if cell not in flat:
             raise AssertionError("the note does not print %r" % cell)
 
 
@@ -392,10 +408,14 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("per-impl bytes are **judgement**", "per-impl bytes are **derived**"),
                           ("**84 B/impl → 2.7 MB**", "**84 B/impl → 2.6 MB**"),
                           ("3.3 MB", "3.4 MB"),
-                          ("at least 96.7%", "at least 98%")):
-            self.assertIn(good, doc, good)
-            mutated = doc.replace(good, bad)
-            self.assertNotEqual(mutated, doc)
+                          ("at least 96.7%", "at least 98%"),
+                          ("judgement, layout on 31,920 counted impls", "derived, layout on 31,920 counted impls"),
+                          ("the **measured** 3.41 MB type surface", "the **measured** 3.40 MB type surface"),
+                          ("3,192 ADTs and 3,192 impls", "3,193 ADTs and 3,192 impls"),
+                          ("so the index is 2.6-8.4 MB over", "so the index is 2.7-8.4 MB over"),
+                          ("98.1-99.0% at the centre", "98.0-99.0% at the centre")):
+            mutated = mutate(doc, good, bad)
+            self.assertNotEqual(mutated, doc, good)
             with self.assertRaises(AssertionError, msg="an edited %r passed" % good):
                 check_figures(mutated)
 
