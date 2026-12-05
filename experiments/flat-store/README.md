@@ -16,7 +16,7 @@ on rustc.
 ## What the measurement says now
 
 The programme's original ~194 MB index model has been measured and overturned. `reports/i1-type-index.md`
-(BUST-11) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
+(BUST-11, in the Busting Bro drive) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
 monomorphised types run ~22 per 1,000 lines, so the global type index is **~15–29 MB at 1M lines**,
 well under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
 the ten-times budget.

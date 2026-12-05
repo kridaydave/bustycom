@@ -1,6 +1,7 @@
 //! The flat per-item bundle: source in, one slice dump out.
 //!
-//! This is the writer half of M5 (`reports/m5-flat-bundle.md`). It takes
+//! This is the writer half of M5 (`reports/m5-flat-bundle.md`, in the Busting Bro
+//! drive). It takes
 //! generated Rust source, recognises the item shape with a line-oriented
 //! recogniser, lowers each item to a flat index-based IR (typed arenas, 32-bit
 //! ids local to the item, `(file, lo, width)` spans), and writes the result as
