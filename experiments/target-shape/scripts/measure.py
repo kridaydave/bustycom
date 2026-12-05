@@ -722,8 +722,8 @@ def render(artifact, text=False):
         fmt(rung.get("audit_cost_mib")), fmt(rung.get("store_audited_mib")),
         fmt(stages.get("front-stream"))))
     lines.append("| the store's published process peak, another session | %s MiB | "
-                 "`experiments/store-peak/peak.json`, 1M folded, on a loaded device: its gap to "
-                 "the arenas is the same audit |" % fmt(cmp["store_alone_mib"]))
+                 "`experiments/store-peak/peak.json`, 1M folded, on a loaded device: most of "
+                 "its gap to the arenas is the same audit |" % fmt(cmp["store_alone_mib"]))
     lines.append("| rustc's pre-codegen resident set | %s MB | `experiments/frontend-1m/map.json` |"
                  % thousands(cmp["rustc_pre_codegen_mb"]))
     lines.append("| under rustc's pre-codegen set | %s× | %s MB ÷ %s MB (the peak converted: "
@@ -829,8 +829,11 @@ def main(argv=None):
         for rung in summarize(rows, fixtures, None, problems)["per_rung"]:
             if not rung.get("max_over_stages_mib"):
                 problems.append("%s: no stage was measured" % rung["tier"])
+        gates = self_check()
+        if not gates["ok"]:
+            problems = problems + ["self-check: " + line for line in gates["problems"]]
         summary = summarize(rows, fixtures, None, problems)
-        ok = not summary["problems"]
+        ok = not summary["problems"] and gates["ok"]
         artifact = {
             "experiment": "target-shape",
             "instrument": {
@@ -852,7 +855,8 @@ def main(argv=None):
             "fixtures": fixtures,
             "rows": rows,
             "summary": summary,
-            "verdict": {"ok": bool(ok), "stopped": None, "problems": summary["problems"]},
+            "verdict": {"ok": bool(ok), "stopped": None, "problems": summary["problems"],
+                        "gates_self_check": gates},
         }
         with open(args.out, "w") as handle:
             json.dump(artifact, handle, indent=1)

@@ -26,7 +26,7 @@
    "basis": "rustc was measured at 1,000,000 lines and nowhere else, so every cell that divides by it is a reference point for that rung"
   },
   "merged_from": [
-   "/tmp/ts5/peak.json",
+   "/tmp/rows-rest.json",
    "/tmp/rows-1m.json"
   ],
   "reps": [
@@ -3540,6 +3540,10 @@
  "verdict": {
   "ok": true,
   "stopped": null,
-  "problems": []
+  "problems": [],
+  "gates_self_check": {
+   "ok": true,
+   "problems": []
+  }
  }
 }
