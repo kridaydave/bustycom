@@ -30,8 +30,7 @@
     "dir": "bench/fixture/1m",
     "files": 8570,
     "lines": 1000000,
-    "sha256": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816",
-    "bytes": 0
+    "sha256": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816"
    },
    "arms": {
     "cgu16-t1": {

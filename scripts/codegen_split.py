@@ -428,6 +428,41 @@ def _query_table(numbers) -> dict:
             "artifact": sp.get("output"), "input": sp.get("input")}
 
 
+CONTROL_BEGIN = ("<!-- codegen-split:control (rendered from evidence/plain-1m.json and "
+                 "evidence/1m.json by scripts/codegen_split.py) -->")
+CONTROL_END = "<!-- /codegen-split:control -->"
+
+
+def render_control(plain: dict, instrumented: dict) -> str:
+    """The instrument's own price, from the control run and the instrumented arms.
+
+    `plain` is a plain_peak.py record; `instrumented` is the 1M artifact. A matched
+    comparison is by thread count: the plain run's 4-worker median against the
+    instrumented 4-worker arm. An unmatched subtraction is printed as its own row
+    because it is not the same experiment.
+    """
+    by_threads = plain.get("median_by_threads_mb") or {}
+    arms = ((instrumented.get("tiers") or {}).get("1m") or {}).get("arms") or {}
+    lines = ["| thread count | no instrument (median of reps) | instrumented | difference |",
+             "|---:|---:|---:|---:|"]
+    for threads in sorted(by_threads):
+        arm = f"cgu16-t{threads}"
+        inst = (arms.get(arm) or {}).get("maxrss_mb")
+        diff = None if inst is None else round(inst - by_threads[threads], 1)
+        lines.append(f"| {threads} | {by_threads[threads]:.1f} MB | "
+                     f"{'-' if inst is None else f'{inst:.1f} MB'} | "
+                     f"{'-' if diff is None else f'+{diff:.1f} MB'} |")
+    unmatched = {a: e.get("maxrss_mb") for a, e in arms.items()
+                 if a.startswith("cgu16-t") and a.split("-t")[-1] not in by_threads}
+    if unmatched:
+        lines.append("")
+        lines.append("Unmatched (no plain rep at that thread count, so not a difference of "
+                     "one experiment): " + ", ".join(f"{a} {v:.1f} MB"
+                                                     for a, v in sorted(unmatched.items())
+                                                     if v is not None))
+    return "\n".join(lines) + "\n"
+
+
 def render_claims(payload: dict) -> str:
     """The published block, rendered only from the artifact's own rows.
 
@@ -600,7 +635,13 @@ def main(argv=None):
             # Only rungs this invocation asked for: an artifact that carries an
             # unmeasured shell for another rung must not add it to this one.
             if parts.get("fingerprint") and tier in tiers:
-                tiers[tier] = parts["fingerprint"]
+                fp = dict(parts["fingerprint"])
+                if not fp.get("bytes"):
+                    # A zero here was never a zero: it is a tree that was not read
+                    # by this machine. Drop the field rather than publish 0 bytes
+                    # beside 8,570 files.
+                    fp.pop("bytes", None)
+                tiers[tier] = fp
     per_tier = {}
     failures = []
     dropped = {}

@@ -7,60 +7,63 @@
  "host": {
   "nproc": 2,
   "mem_total_kb": 13286924,
-  "cpu": "AMD EPYC 7B12",
-  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
-  "note": "free Colab CPU runtime, the session the decomposition ran in"
+  "kernel": "6.6.159+",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)"
  },
- "fingerprint_sha256": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816",
+ "fingerprint": {
+  "lines": 1000000,
+  "files": 8570,
+  "sha256": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816"
+ },
  "rows": [
   {
    "exit": 0,
-   "ru_maxrss_kb": 8683316,
-   "wall_s": 267.09,
+   "ru_maxrss_kb": 8897236,
+   "wall_s": 326.12,
    "threads": "4",
-   "rep": 1,
-   "maxrss_mb": 8479.8,
+   "bytes": 730819880,
    "tier": "1m",
+   "rep": 1,
    "lines": 1000000,
-   "bytes": 730819880
+   "maxrss_mb": 8688.7
   },
   {
    "exit": 0,
-   "ru_maxrss_kb": 8587336,
-   "wall_s": 278.05,
+   "ru_maxrss_kb": 8554948,
+   "wall_s": 275.54,
    "threads": "4",
-   "rep": 2,
-   "maxrss_mb": 8386.1,
+   "bytes": 730819880,
    "tier": "1m",
+   "rep": 2,
    "lines": 1000000,
-   "bytes": 730819880
+   "maxrss_mb": 8354.4
   },
   {
    "exit": 0,
-   "ru_maxrss_kb": 8522440,
-   "wall_s": 271.48,
+   "ru_maxrss_kb": 8713716,
+   "wall_s": 266.77,
    "threads": "2",
+   "bytes": 730819880,
+   "tier": "1m",
    "rep": 1,
-   "maxrss_mb": 8322.7,
-   "tier": "1m",
    "lines": 1000000,
-   "bytes": 730819880
+   "maxrss_mb": 8509.5
   },
   {
    "exit": 0,
-   "ru_maxrss_kb": 8833468,
-   "wall_s": 245.08,
+   "ru_maxrss_kb": 8821308,
+   "wall_s": 277.97,
    "threads": "2",
-   "rep": 2,
-   "maxrss_mb": 8626.4,
+   "bytes": 730819880,
    "tier": "1m",
+   "rep": 2,
    "lines": 1000000,
-   "bytes": 730819880
+   "maxrss_mb": 8614.6
   }
  ],
- "median_maxrss_mb": [
-  8386.1,
-  8479.8
- ],
+ "median_by_threads_mb": {
+  "2": 8562.05,
+  "4": 8521.55
+ },
  "script": "experiments/codegen-1m/scripts/plain_peak.py"
 }

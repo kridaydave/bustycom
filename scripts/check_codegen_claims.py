@@ -34,6 +34,7 @@ END = "<!-- /codegen-split:claims -->"
 DEFAULT_ARTIFACTS = ("experiments/codegen-1m/evidence/100k-500k.json",
                      "experiments/codegen-1m/evidence/250k.json",
                      "experiments/codegen-1m/evidence/1m.json")
+CONTROL = "experiments/codegen-1m/evidence/plain-1m.json"
 DEFAULT_README = "experiments/codegen-1m/README.md"
 
 
@@ -89,6 +90,18 @@ def stored_vs_derived(payload: dict, mod) -> list:
     return problems
 
 
+def control_block(text: str):
+    begin = "<!-- codegen-split:control"
+    start = text.find(begin)
+    if start < 0:
+        return None
+    start = text.find("\n", start) + 1
+    end = text.find("<!-- /codegen-split:control -->", start)
+    if end < 0:
+        return None
+    return start, end
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="check_codegen_claims", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -121,6 +134,28 @@ def main(argv=None):
         return 2
     mod = driver()
     problems = stored_vs_derived(payload, mod)
+    # The control block is a published block too: it is re-rendered from the
+    # plain run and the instrumented 1M arms, and compared character for character.
+    control_span = control_block(text)
+    try:
+        plain = json.load(open(os.path.join(ROOT, CONTROL)))
+    except (OSError, ValueError) as exc:
+        problems.append(f"{CONTROL}: {exc}")
+        plain = None
+    if control_span and plain is not None:
+        rendered_control = mod.render_control(plain, payload)
+        published_control = text[control_span[0]:control_span[1]]
+        if published_control != rendered_control:
+            problems.append("".join(difflib.unified_diff(
+                published_control.splitlines(True), rendered_control.splitlines(True),
+                fromfile="README control block", tofile="derived from the control run")))
+        if (plain.get("fingerprint") or {}).get("sha256") != \
+                ((payload.get("tiers") or {}).get("1m") or {}).get("fingerprint", {}).get("sha256"):
+            problems.append("the control run and the 1M rung measured different trees")
+    elif plain is None:
+        pass
+    elif not control_span:
+        problems.append(f"{args.readme} carries no control block")
     rendered = mod.render_claims(payload)
     published = text[span[0]:span[1]]
     if published != rendered:

@@ -1,11 +1,11 @@
-# codegen-1m — what the ~2.4 GB inside `codegen_crate` is made of
+# codegen-1m — what the 2.06-3.57 GB inside `codegen_crate` is made of
 
 The plan's 1M baseline puts **5,971.1 → 8,031.6 MB** between
 `monomorphization_collector_graph_walk` and `codegen_to_LLVM_IR`: about **2.4 GB
 built inside one pass**, against a 10× budget of 832-851 MB for the whole process.
 This directory measures that phase, prices the levers, and — because the answer
 turned on it — prices its own instrument: the 1M peak without any instrument is
-8,322.7-8,626.4 MB, and with `-Ztime-passes` it is 9,655.2 MB.
+8,354.4-8,688.7 MB, and with `-Ztime-passes` it is 9,655.2 MB.
 Every structural decision after that measurement — an out-of-process codegen pool,
 a per-item feed to LLVM, a smaller codegen-unit split — was a guess about what that
 number is. This directory is the measurement that opens it.
@@ -71,7 +71,7 @@ number below that the artifacts do not carry fails the job.
 | rung | arms measured | sweep |
 |---|---|---|
 | 100k | 7: 1/16/64/256 units, 1 and 4 workers, save-temps, opt 3 | full |
-| 250k | 5: 1/16/64/256 units at 4 workers, 16 units at 1 worker, three reps on the two 16-unit arms | full |
+| 250k | 5: 1 unit at 1 worker, 16 units at 1 and 4 workers, 64 and 256 units at 4 workers; three reps on the 1-unit and both 16-unit arms | full |
 | 500k | 7: as 100k, plus the opt-3 arm at two reps | full |
 | 1m | 3: 16 units at 1 and 4 workers and 1 unit at 1 worker, three reps each | 1 against 16 only; 64 and 256 units were not measured |
 
@@ -91,15 +91,26 @@ not the compiler:
 
 | instrument | 1M peak, `ru_maxrss` | reps |
 |---|---:|---|
-| none (`evidence/plain-1m.json`) | **8,322.7, 8,386.1, 8,479.8, 8,626.4 MB** | 4, at `-Zthreads=4` and 2 |
+| none (`evidence/plain-1m.json`, written by `scripts/plain_peak.py`) | 8,354.4, 8,688.7 MB at 4 workers; 8,509.5, 8,614.6 MB at 2 | 4 |
 | `-Ztime-passes` + stamped rows + 10 ms sampler | 9,655.2 MB (`cgu16-t4`), 9,909.8 MB (`cgu16-t1`) | 3 each |
 
-**The decomposition's instrument costs 1.0-1.3 GB of peak at 1M**, and the plain
-rows land where `experiments/1m-baseline` and BUST-39 did (8,318.6-8,509.6 MB). So
-the 1M tier's cost is **~8.3-8.6 GB**, the plan's 8,368.1 MB peak was a plain run,
-and the 3,574.6 MB increment is an **upper bound**: part of it is the table's own
-retention, and the honest range for the phase's increment at 1M is 2.06 GB (the
-plan's boundary pair, no instrument) to 3.57 GB (this instrument).
+<!-- codegen-split:control (rendered from evidence/plain-1m.json and evidence/1m.json by scripts/codegen_split.py) -->
+| thread count | no instrument (median of reps) | instrumented | difference |
+|---:|---:|---:|---:|
+| 2 | 8562.0 MB | - | - |
+| 4 | 8521.5 MB | 9655.2 MB | +1133.7 MB |
+
+Unmatched (no plain rep at that thread count, so not a difference of one experiment): cgu16-t1 9909.8 MB
+<!-- /codegen-split:control -->
+
+The matched comparison is the four-worker one; the one-worker instrumented arm has
+no plain rep at the same thread count and is printed as unmatched rather than
+subtracted. The plain rows land where `experiments/1m-baseline` and BUST-39 did
+(8,318.6-8,509.6 MB). So the 1M tier's cost is **~8.3-8.6 GB**, the plan's
+8,368.1 MB peak was a plain run, and the 3,574.6 MB increment is an **upper bound**:
+part of it is the table's own retention, and the honest range for the phase's
+increment at 1M is 2.06 GB (the plan's boundary pair, no instrument) to 3.57 GB
+(this instrument).
 
 What does not depend on that offset is the **ratio**, because both arms are measured
 inside the same instrument: the 16-way split's duplication is **53.1%** of the
