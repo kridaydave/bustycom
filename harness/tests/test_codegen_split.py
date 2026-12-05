@@ -143,7 +143,8 @@ class ProbeGateTest(unittest.TestCase):
                            "run": [script]}]}
         p = plan_mod.Plan(data, ROOT, "test").build()
         result = runner.execute(p, self.store, budget_s=60)
-        numbers = json.load(open(os.path.join(result.run.path, "numbers.json")))
+        with open(os.path.join(result.run.path, "numbers.json")) as f:
+            numbers = json.load(f)
         return result, numbers
 
     def test_a_table_without_codegen_crate_fails_the_case(self):
@@ -160,15 +161,23 @@ class ProbeGateTest(unittest.TestCase):
         self.assertTrue(entry["artifact"])
 
     def test_a_complete_table_passes_and_records_the_window(self):
-        body = ('echo "time: {\\"pass\\":\\"codegen_crate\\",\\"time\\":0.2,'
+        # A row's window ends at the instant its line was read, so rows echoed
+        # the moment the process starts close a window that can sit entirely
+        # before the sampler's first walk; the sample count then measures the
+        # scheduler, not the gate. The stub stays alive for 0.3 s first, so the
+        # rows land on top of a series the sampler already holds.
+        body = ('sleep 0.3\n'
+                'echo "time: {\\"pass\\":\\"codegen_crate\\",\\"time\\":0.2,'
                 '\\"rss_start\\":1024,\\"rss_end\\":2048}" >&2\n'
+                'sleep 0.05\n'
                 'echo "time: {\\"pass\\":\\"codegen_to_LLVM_IR\\",\\"time\\":0.2,'
                 '\\"rss_start\\":1024,\\"rss_end\\":2048}" >&2\n'
+                'sleep 0.05\n'
                 'echo "time: {\\"pass\\":\\"monomorphization_collector_graph_walk\\",'
                 '\\"time\\":0.1,\\"rss_start\\":1024,\\"rss_end\\":1024}" >&2\n'
+                'sleep 0.05\n'
                 'echo "time: {\\"pass\\":\\"link_binary\\",\\"time\\":0.1,'
-                '\\"rss_start\\":1024,\\"rss_end\\":2048}" >&2\n'
-                "sleep 0.1\n")
+                '\\"rss_start\\":1024,\\"rss_end\\":2048}" >&2\n')
         result, numbers = self._run(body)
         row0 = result.run.samples[0]
         self.assertEqual(row0["status"], "ok", row0.get("err_head"))
@@ -179,6 +188,7 @@ class ProbeGateTest(unittest.TestCase):
         self.assertGreater(phases["codegen_to_LLVM_IR"]["samples"], 0)
         # The window's peak is the sampler's reading of the real process, not the
         # row's synthetic rss_end: this stub is 376 kB, and that is the answer.
+        self.assertIsNotNone(phases["codegen_to_LLVM_IR"]["window_peak_kb"])
         self.assertGreater(phases["codegen_to_LLVM_IR"]["window_peak_kb"], 0)
 
 
