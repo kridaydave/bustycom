@@ -18,8 +18,8 @@ anything in it could be priced, and both change what the map's number means:
 
 1. **`coherence_checking` shares the boundary pair.** It runs between lowering and type
    checking, and its growth lands inside what the map calls type checking — two fifths of
-   the window at the tier's own density, which is more than the type checker's own work on
-   bodies.
+   the window at the tier's own density, and four times what the type checker spends on
+   items and signatures.
 2. **The window's level is not a function of the crate's size, and its response to nodes is
    not resolvable.** A crate with the same items and nodes but half again the lines reads
    the same window (the `pad` arm), and a crate with more than twice the nodes reads the
