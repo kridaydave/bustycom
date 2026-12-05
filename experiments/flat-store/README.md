@@ -4,9 +4,10 @@ A standalone prototype of the first crate of the memory-thin compiler: typed are
 32-bit ids, one structural interner per table, width-carrying spans, mark-based phase truncation, and
 per-arena byte counters.
 
-This is **U5** of `plans/rustc-memory-speed-plan.md`. It is a prototype, not the compiler: it does not
-parse Rust, ingest a real crate, or hold metadata. Its purpose is the number the programme is gated
-on — **the byte counters here are what the global-index budget is checked against**, with no allocator
+This is **U5** of the programme plan, `plans/rustc-memory-speed-plan.md` in the Busting Bro drive
+(`~/.capy/drive/captain-busting-bro/`), which is not part of this repository. It is a prototype, not
+the compiler: it does not parse Rust, ingest a real crate, or hold metadata. Its purpose is the
+number the programme is gated on — **the byte counters here are what the global-index budget is checked against**, with no allocator
 profiler, on any host, in about two seconds.
 
 Stable Rust, `std` only, no dependencies. There is no path dependency on `harness/` and no dependency

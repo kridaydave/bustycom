@@ -54,9 +54,10 @@ CRATE = os.path.join(ROOT, "experiments", "flat-store")
 BIN = os.path.join(CRATE, "target", "release", "flat_ingest")
 REGISTRY_GLOB = os.path.expanduser("~/.cargo/registry/src/*/")
 
-# The budget the month-3 gate is written against, from
-# plans/rustc-memory-speed-plan.md: the type index is ~15-29 MB, so bodies,
-# HIR and a lazy decoded-metadata index are what has to fit under it.
+# The budget the month-3 gate is written against, from the programme plan
+# (plans/rustc-memory-speed-plan.md in the Busting Bro drive, not this
+# repository): the type index is ~15-29 MB, so bodies, HIR and a lazy
+# decoded-metadata index are what has to fit under it.
 BUDGET_MB = 150.0
 # `MB` in this script and in every report it writes is 10^6 bytes, the unit
 # BUST-11's 63.2 MB libcore.rmeta is in. A MiB figure is 1.048576x smaller.
@@ -94,11 +95,12 @@ HIR_ARENA_MB_CEILING = 92.0
 INSTANTIATION_MULTIPLIER = (1.0, 25.2)
 
 
-# The budget's rows, from plans/rustc-memory-speed-plan.md: bodies, HIR, the
-# type index (types plus their argument slices, elements and interner), the
-# trait/outlives predicates and their interner, the def/sig/impl index and its
-# interners, and the fixed decoded-metadata term. The verdict is the sum of all
-# six, so no row can be left out of the arithmetic.
+# The budget's rows, from the programme plan (plans/rustc-memory-speed-plan.md,
+# Busting Bro drive): bodies, HIR, the type index (types plus their argument
+# slices, elements and interner), the trait/outlives predicates and their
+# interner, the def/sig/impl index and its interners, and the fixed
+# decoded-metadata term. The verdict is the sum of all six, so no row can be
+# left out of the arithmetic.
 # The HIR row's two shapes: `scaled` folds a path root into its expression, which
 # is what rustc's HIR does and this prototype does not, and `unscaled` keeps every
 # path as its own row. Only the scaled shape multiplies the arena; neither is a

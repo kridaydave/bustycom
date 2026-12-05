@@ -13,7 +13,8 @@ prototype at the rung it names**.
 
 ## What is claimed, and what would falsify it
 
-The plan's floor table (`plans/rustc-memory-speed-plan.md`, "What a streaming
+The plan's floor table (`plans/rustc-memory-speed-plan.md` in the Busting Bro drive,
+`~/.capy/drive/captain-busting-bro/`, not this repository; "What a streaming
 rewrite still has to hold at 1M") reads as an addition: the resident peak is the
 store plus one item's working state, so a streaming front half costs the store and
 a constant, and the constant does not grow with the crate.
