@@ -2,10 +2,10 @@
 
 Every number this repository states in prose, mapped to the artifact behind it. Built by walking
 `results/`, `runs/` and CI artifacts — not by re-reading the prose. It covers `README.md`,
-`results/report.md`, and the flat-store, flat-bundle and equiv experiment READMEs (§2–§6), then the
-programme figures quoted outside them (§7).
+`results/report.md`, the flat-store, flat-bundle and equiv experiment READMEs (§2–§6), the four
+1M experiments added on 2026-12-05 (§7), then the programme figures quoted outside them (§8).
 
-**Master at audit time:** `dbbf70f` (2026-12-05, with #18's equivalence gate and #19's committed 1M evidence merged). **Host:** the device `poopmachine`
+**Master at audit time:** `2066872` (2026-12-05, with #22 store process peak, #24 front-end map, #25 MIR split and #26 codegen decomposition merged). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -28,11 +28,11 @@ programme figures quoted outside them (§7).
 
 ## 1. Harness self-checks
 
-| Check | Command | Result (2026-12-05, `dbbf70f`) |
+| Check | Command | Result (2026-12-05, `2066872`) |
 |---|---|---|
-| `busty` self-test | `./busty selftest --json` | **199 ran, 0 failures, `ok: true`** |
-| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **199 tests, OK (4.3 s)** |
-| flat-store tests | `cd experiments/flat-store && cargo test --offline` | **84 passed, 0 failed, 1 ignored** (6+15+19+10+16+9+3+6) |
+| `busty` self-test | `./busty selftest --json` | **279 ran, 0 failures, `ok: true`** |
+| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **279 tests, OK (5.9 s)** |
+| flat-store tests | `cd experiments/flat-store && cargo test --offline` | **87 passed, 0 failed, 1 ignored**. Needs `TMPDIR` off a full tmpfs: with `/tmp` at 80% the ingest tests die `QuotaExceeded`, which is the host, not the code |
 | flat-store 1M synthetic | `cd experiments/flat-store && cargo test --offline --test bytes -- --ignored --nocapture` | `47.0 MB / 246 B per body`, `16.0 MB / 16.8 B per node`, `52.0 MB / 54.5 B per type` |
 
 `./busty help --json` reports exit codes `0` (plan finished), `2` (bad input), `3` (budget
@@ -127,7 +127,7 @@ measured 1,000,000-line tier point** (8,570 files, 25,541,619 source bytes, 4,97
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
-| FS-1 | "cargo test — 84 tests, ~2 s" (was 73; D-11 fixed in this change) | ran here at `dbbf70f`: **84 passed, 1 ignored** | measured | `cd experiments/flat-store && cargo test --offline` |
+| FS-1 | "cargo test — 87 tests, ~2 s (counted at this head)" | ran here at `2066872`: **87 passed, 1 ignored** (was 73 at `dbbf70f` before #22/#25 added the shape and roundtrip suites) | measured | `cd experiments/flat-store && cargo test --offline` |
 | FS-2 | `size_of` table, 14 rows (TyData 24 B … SourceFile 8 B); `BodyData` now **36 B**, span inline (#18) | `tests/bytes.rs` prints them; re-ran here and matched, `BodyData` 36 | measured | `cd experiments/flat-store && cargo test --offline --test bytes -- --nocapture` |
 | FS-3 | "body arenas **49.0 MB over 200k bodies = 257 B/body**" (was 47.0 / 246 before #18) | ignored 1M test, re-ran here: 49.0 MB / 257 B per body | measured (synthetic test) | `cargo test --offline --test bytes -- --ignored --nocapture` |
 | FS-4 | "HIR arena **16.0 MB over 1M nodes = 16.8 B/node**" | same test: 16.0 MB, 16.8 B/node (16 B row + capacity slack) | measured (synthetic test) | same |
@@ -184,7 +184,47 @@ That paragraph is prose, not rendered, so `check_claims.py` cannot catch it — 
 | EQ-4b | "and **5 of 12** UI files" | not reproduced: `--suite ui` fetches rustc's `tests/ui/typeck` at the reference tag and needs network access this audit did not use | **unverified** — needs a recorded `equiv.json` from a `--suite ui` run | `./scripts/equiv.py … --suite ui --ui-count 12 --json` |
 | EQ-5 | "A difference passes only when `known-differences.json` names its cause" | `experiments/equiv/known-differences.json` `differences: {}`; the nightly run's object differences read `unexplained: 8` and the gate goes `ok: false` | measured | `cat experiments/equiv/known-differences.json` |
 
-## 7. Programme numbers quoted outside the repo
+## 7. The four 1M experiments added on 2026-12-05
+
+`experiments/store-peak`, `frontend-1m`, `mir-split` and `codegen-1m`. Three of the four ship a
+machine-rendered block with its own checker, and all four ship the artifact the block is derived from;
+each checker was run here.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| SP-1 | "**store process peak** 220.8 MiB (path row) / 168.6 MiB (folded)" at 1M, "tree PSS 219.0 / 166.8 MiB" | `experiments/store-peak/peak.json` `summary.per_rung`: 220.76 (220.715–220.805) and 168.565 (168.555–168.574) MiB, 2 reps each | measured | `python3 -c "import json;d=json.load(open('experiments/store-peak/peak.json'));[print(r['shape'],r['process_peak_mib'],r['process_peak_mib_range']) for r in d['summary']['per_rung'] if r['lines']==1000000]"` |
+| SP-2 | "**peak ÷ rustc's 1M peak** 37.7–38.5× (path row) / 49.3–50.5× (folded)" | `peak.json` `peak_basis_ratio`, denominator 8,318.6–8,509.6 MiB | measured both sides (PG-6 carries the pairing table) | `python3 -c "import json;d=json.load(open('experiments/store-peak/peak.json'));[print(r['shape'],r['peak_basis_ratio']) for r in d['summary']['per_rung'] if r['lines']==1000000]"` |
+| SP-3 | "**overhead** = peak − arenas: 114.5 MiB (path row) / 88.4 MiB (folded)" | `peak.json` `overhead_mib` (220.76 − 106.30, 168.565 − 80.20) | measured (arithmetic on the artifact) | same rows, `overhead_mib` |
+| SP-4 | "peak ÷ the 831.9–851.0 MiB bar: 3.77–3.85× under / 4.94–5.05× under" | `peak.json` `summary`; arithmetic | measured (arithmetic) | same |
+| SP-5 | the held-out 1M residual "+0.16%" (path) / "−0.20%" (folded) on a fit through 250k/500k | `peak.json` `summary.slopes` | measured (fit and residual printed beside it) | same |
+| SP-6 | "the 1M fingerprint here is reserved 111,462,744 B and HIR 79,552,496 B … exactly the arena reading in `real-source.json`" | `peak.json` `fingerprint`; `harness/tests/fixtures/claims/real-source.json` tier point | measured | `python3 -c "import json;print(json.load(open('experiments/store-peak/peak.json'))['fingerprint'])"` |
+| SP-7 | "every ratio on this page is rendered, not typed" | `scripts/check_ratios.py` — ran here: `ok`, 2 pages, 0 problems | measured | `python3 scripts/check_ratios.py` |
+| FR-1 | "peaks at **8,393.9 MB** on a plain build … and at 8,492.5 MB with the pass table on" | `frontend-1m/map.json` `rungs.1000000.process_peak_mb` 8,393.9 (arm `rlib`) and `ledger_arm_peak_mb` 8,492.5 | measured | `python3 -c "import json;r=json.load(open('experiments/frontend-1m/map.json'))['rungs']['1000000'];print(r['process_peak_mb'],r['ledger_arm_peak_mb'])"` |
+| FR-2 | "Resident before `codegen_crate` starts is **5,787.5 MB**; the pre-codegen *peak* is **6,093.5 MB** … **71.75%** of the ledger arm's peak" | `map.json` `pre_codegen_peak_mb` 6,093.5 and `pre_codegen_peak_pct_of_ledger_arm_peak` 71.75; the class rows sum to 5,787.7 | measured | same artifact, same two fields |
+| FR-3 | the 11-row ledger table (`parse_crate` … `codegen_crate` start) | `map.json` `rungs.1000000.ledger.points` (`kb`/1024) | measured — 10 rows re-checked cell by cell, 0 mismatches | `python3 -c "import json;[print(p['pass'],p['edge'],round(p['kb']/1024,1)) for p in json.load(open('experiments/frontend-1m/map.json'))['rungs']['1000000']['ledger']['points']]"` |
+| FR-4 | the 13-row class table and its shares of the pre-codegen peak | `map.json` class rows and `coverage` (`sum_of_live_rows_mb` 6,093.6, `remainder_mb` −0.1) | measured | same artifact, `coverage` |
+| FR-5 | "the **2,606.4 MB** from codegen's start to the process peak" | 8,393.9 − 5,787.5 | measured (arithmetic) | arithmetic |
+| FR-6 | "the 500k table is **20,334,402 B and 228,548 rows** … the 4 MB head capture … sees **44,947 rows and `codegen_rows_in_table: 0`**" | `capture-cut-500k.json` and the table it was measured from (CI run 47497980635, `stderr_full_rep1.txt`, `sha256 8089fd1c…`) | measured — **re-derived here**: 20,334,402 B and the hash match; whole = 228,548 rows with 4 codegen rows, first 4 MB = 44,947 rows, 0 codegen rows | download the run's artifact, then `python3 -c "import hashlib;b=open(F,'rb').read();print(len(b),hashlib.sha256(b).hexdigest(),b.count(b'\ntime: '))"` |
+| FR-7 | the "CI cannot hold the 1M tier" claim behind #24 | two parts, both measured: (a) plain 1M peaks 8,354.4–8,688.7 MB at 4 threads and 8,509.5–8,614.6 at 2 (CG-3) against the 5,500 MB ceiling, whose `gate.json` declines the tier; (b) FR-6's truncation, re-derived | measured | CG-3's command and `cat memory/gate.json` |
+| FR-8 | "`-Zself-profile` … writes a **1,710 MB** profile file and costs **+1,901.6 MB** of peak … **55 of the 57** pass names" | `map.json` `profiler_cost_mb` 1,901.6 and `self_profile` block | measured | same artifact, `profiler_cost_mb` |
+| FR-9 | "20 ms `VmRSS` sampler"; windows move "by at most 37.3 MB at 500k and 125.3 MB at 1M — the peak moves by 59.3 MB and 1,901.6 MB" | `scripts/arms.py` `time.sleep(0.02)`; `map.json` `repeatability`: `max_abs_diff_mb` 37.3 / 125.3, `peak_diff_mb` −59.3 / −1,901.6 | measured | `python3 -c "import json;m=json.load(open('experiments/frontend-1m/map.json'));print({k:v['repeatability'] for k,v in m['rungs'].items()})"` |
+| MS-1 | "the `MIR_borrow_checking` window: **2,018.7 MB** at 1,000,000 lines, **33.1%** of the 6,093.5 MB pre-codegen peak" | 4,839.8 − 2,821.1 = 2,018.7 (FR-3 rows); 2,018.7 / 6,093.5 = 33.1% | measured (arithmetic on FR's artifact) | the FR-3 command |
+| MS-2 | the sweep, contrast, statement-sweep and tier-fixture tables | `mir-split/split.json` over `cells-*.json`; `split.py --check` — ran here: `{"check": "ok", "rungs": ["100k","250k","500k"]}` | measured | `python3 experiments/mir-split/scripts/split.py --rung 100k=experiments/mir-split/cells-100k.json --rung 250k=experiments/mir-split/cells-250k.json --rung 500k=experiments/mir-split/cells-500k.json --flags experiments/mir-split/flags.json --tier-cells experiments/mir-split/cells-tier-250k.json --out experiments/mir-split --check` |
+| MS-3 | "the 500k rung's 52,000-body pair was dropped … the next-largest cell predicts a **5,108 MB** peak, over the **4,500 MB** cap" | `cells-500k.json` `dropped`: `loan-52000x6`, `noloan-52000x6`, `predicted_peak_mb` 5,107.6 | measured | `python3 -c "import json;print(json.load(open('experiments/mir-split/cells-500k.json'))['dropped'])"` |
+| MS-4 | "the delta is 10.1 MB against a rep spread of 9.00 MB … clears its own floor 1.13 times" | `split.json` `tier_probe` | measured — a small effect measured at the edge, and the README says so | same artifact, `tier_probe` |
+| CG-1 | the four-rung block (frontend at codegen start, increment, IR build, CGU share, peak) | `codegen-1m/evidence/{100k-500k,1m}.json`; `check_codegen_claims.py` — ran here: `ok`, 0 problems | measured | `python3 scripts/check_codegen_claims.py` |
+| CG-2 | "the 16-way split's duplication is **53.1%** of the increment (**1,955.8 MB of 3,574.6 MB**)" | `1m.json` `duplication`: `split_cost_mb` 1,955.8 and `share_of_cgu16_increment_pct` 53.1 against `cgu16_ir_increment_kb` 3,773,960 (3,685.5 MB) — **not** the 3,574.6 MB four-worker increment in the parenthetical (D-14) | measured, parenthetical wrong | `python3 -c "import json;print(json.load(open('experiments/codegen-1m/evidence/1m.json'))['tiers']['1m']['duplication'])"` |
+| CG-3 | "the 1M peak without any instrument is **8,354.4–8,688.7 MB** … with `-Ztime-passes` it is 9,655.2 MB"; plain at 2 threads 8,509.5–8,614.6 | `evidence/plain-1m.json` `rows`, 4 reps: `ru_maxrss_kb` 8,554,948 / 8,897,236 at 4 threads, 8,713,716 / 8,821,308 at 2 | measured | `python3 -c "import json;print(json.load(open('experiments/codegen-1m/evidence/plain-1m.json'))['median_by_threads_mb'])"` |
+| CG-4 | "the matched comparison … +1,133.7 MB" of instrument (13.3%) | `1m.json` control: 9,655.2 instrumented − 8,521.5 plain at 4 threads = 1,133.7 (13.30%) | measured | `python3 -c "import json;d=json.load(open('experiments/codegen-1m/evidence/1m.json'));print(d['tiers']['1m'].get('control'))"` |
+| CG-5 | "the honest range for the phase's increment at 1M is **2.06 GB to 3.57 GB**" | 2,060.5 MB (plan boundary pair, no instrument) to 3,574.6 MB (this instrument) | measured (arithmetic on two artifacts) | the two rows above |
+| CG-6 | "64 and 256 units were not measured" at 1M; "per worker … `unclaimable`" | `1m.json` `shape.cgu_spread_kb: null`, `per_worker_above_noise: false`, `per_worker_mb` −84.9 | measured (the refusal is the claim) | same artifact, `shape` |
+
+**One cross-experiment number needs its own label.** The plan's floor row "one codegen unit's IR, if a
+unit is a whole CGU | **~122 MB** (= 1,955.8 / 16)" is arithmetic on CG-2 (1,955.8 ÷ 16 = 122.2), not a
+measured per-CGU peak. It is labelled as arithmetic where it stands (BUST-2's plan); it is recorded
+here and not edited there.
+
+## 8. Programme numbers quoted outside the repo
 
 These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appears in a README; the rest are programme figures outside the docs this ledger covers.
 
@@ -193,9 +233,11 @@ These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appe
 | PG-1 | rustc at 1M lines peaks **8,318.6–8,509.6 MB** (`ru_maxrss` 8,518,232 / 8,713,836 kB, exit 0 both) | **in-repo since #19**: `experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log` @ `dbbf70f`; `reproduce.sh` re-renders the fixture and exits 2 on a digest mismatch | **measured** (was branch-only) | `grep -h RESULT experiments/1m-baseline/logs/04-1m-rlib-rep1.log experiments/1m-baseline/logs/04b-1m-rlib-rep2.log` |
 | PG-2 | "the 10× bar at 1M is ~832–851 MB" | 8,318.6 / 10 and 8,509.6 / 10 → **831.9–851.0 MB** | derived (arithmetic on PG-1) | same |
 | PG-3 | 1M fixture is the repository's generator, byte-identical on both machines (8,570 files, 1,000,000 lines, 25,541,624 B, tree `cc9105bc…`) | re-rendered **on this device** during the audit: 8,570 files, 1,000,000 lines, tree `cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816`; the committed README records that its own ingest sees 25,541,619 B because of one generated header line (its §"the generated header line and nothing else") | measured | `python3 scripts/gen_fixture.py --lines 1000000 --out /tmp/f1m && cd /tmp/f1m && find . -name '*.rs' > /tmp/l && LC_ALL=C sort /tmp/l -o /tmp/l && xargs sha256sum < /tmp/l > /tmp/h && sha256sum /tmp/h` |
-| PG-4 | "flat store at 1M is **119–130 MB**" | **withdrawn.** At `dbbf70f` the tier rung is measured: **87.05 / 87.45 MB** scaled (model / measured metadata basis) and **114.43 / 114.82 MB** with a path row per node, 4,972,031 HIR nodes over 8,570 files — run 47497980635, artifact `busty-memory-dbbf70f…`, `memory/tier/real-source.json`, `verdict.fits.tier`. The row moved **86.22 → 87.05 MB** when #18 gave each body its own span (bodies 47.0 → 49.0 MB in the 1M synthetic test) | **withdrawn — replaced by the measured 87.05 / 114.82 MB** (119.42 MB was a path-row fit at `e05bc5b`; 130.65 MB was the pre-#14 total at `57e9452`) | `python3 -c "import json;d=json.load(open('/tmp/m/memory/real/real-source.json'));[print(s['shape'],s['basis'],s['total_mb'],s['total_live_mb']) for s in d['verdict']['fits']['tier']['scaled']+d['verdict']['fits']['tier']['unscaled']]"` |
+| PG-4 | "flat store at 1M is **119–130 MB**" | **withdrawn.** At `dbbf70f` the tier rung is measured in **arena bytes**: **87.05 / 87.45 MB** scaled (model / measured metadata basis) and **114.43 / 114.82 MB** with a path row per node, 4,972,031 HIR nodes over 8,570 files — run 47497980635, artifact `busty-memory-dbbf70f…`, `memory/tier/real-source.json`, `verdict.fits.tier`. The row moved **86.22 → 87.05 MB** when #18 gave each body its own span (bodies 47.0 → 49.0 MB in the 1M synthetic test) | **withdrawn — replaced by the measured 87.05 / 114.82 MB** (119.42 MB was a path-row fit at `e05bc5b`; 130.65 MB was the pre-#14 total at `57e9452`) | `python3 -c "import json;d=json.load(open('/tmp/m/memory/real/real-source.json'));[print(s['shape'],s['basis'],s['total_mb'],s['total_live_mb']) for s in d['verdict']['fits']['tier']['scaled']+d['verdict']['fits']['tier']['unscaled']]"` |
 | PG-5 | "honest current ratio **45–55×**, storage only" | **withdrawn, not merely unverified.** It came from the extrapolated ladder that #16 (`8ef61c4`) replaced with a measured rung; no artifact reproduces it. The artifact-backed ratios are PG-6 | **withdrawn** | — |
-| PG-6 | store row ÷ rustc peak at 1M, **MiB on both sides** | store rows are decimal MB, so each is ÷ 1.048576 first: scaled reserved 87.45 MB = **83.40 MiB → 99.7–102.0×** (model basis 87.05 MB = 83.02 MiB → 100.2–102.5×); scaled live 83.57 MB = **79.70 MiB → 104.4–106.8×**; path-per-row reserved 114.82 MB = **109.50 MiB → 76.0–77.7×**; path live 110.94 MB = **105.80 MiB → 78.6–80.4×**. Peak 8,318.6–8,509.6 MiB (PG-1). **Store only — no type-checking or codegen** | **mixed basis, and this is the hole**: the store row is arenas only while the peak is rustc's whole process, so the ratio is not like-for-like. The store's own process peak at 1M is unmeasured — KRI-79 / BUST-49 owns that measurement, and this ratio should be restated against it when it lands | `python3 -c "lo,hi=8318.6,8509.6;[print(round(lo/(mb*1e6/2**20),1),round(hi/(mb*1e6/2**20),1)) for mb in (87.45,87.05,83.57,114.82,110.94)]"` |
+| PG-6 | **the memory claim: store *process peak* ÷ rustc's *process peak*, MiB both sides** | **store side** (`store-peak/peak.json`, `ru_maxrss` from `wait4`, two reps, host i3-1005G1): **220.76 MiB path-row, 168.565 MiB folded**. **rustc side**, plain `ru_maxrss` at 1M, no instrument: **8,318.6–8,509.6 MiB** (Colab, two reps, #19); **8,354.4–8,688.7 MB at 4 threads** and **8,509.5–8,614.6 MB at 2 threads** (`codegen-1m/evidence/plain-1m.json`). Ratio: **37.7–38.5× path-row and 49.3–50.5× folded** against the Colab pair; **37.8–39.4× and 49.6–51.5×** against the 4-thread arms; **38.5–39.0× and 50.5–51.1×** against the 2-thread arms. **Store only — no type-checking or codegen** | **measured on both sides** — this is the like-for-like claim, and it replaces the arena-basis numbers as the memory statement | `python3 -c "lo,hi=8318.6,8509.6;[print(round(lo/p,1),round(hi/p,1)) for p in (168.565,220.76)]"` |
+| PG-6a | **pairing rules for PG-6.** Both operands are process peaks of the whole process (store: ingest + a query pass; rustc: the whole compile). rustc's denominators are the **plain** arms; the `-Ztime-passes` arm (9,655.2 MB) carries **+13.3% instrument** (CG-4) and must never be a denominator. The store side does *more* than its ingest (`--query` resolves 181,069 defs and bounds 4,972,031 spans), so it is conservative. Hosts and thread shapes differ — the store run is one process, rustc's closest shape is its 2-thread arm — so the number is a reference range, not a same-host paired delta | `peak.json`, `plain-1m.json`, `1m.json` control | measured | the three artifacts above |
+| PG-6b | **the older ratios, now labelled for what they are: *arena bytes* ÷ rustc's process peak** | arena rows are decimal MB, so each is ÷ 1.048576 first: scaled reserved 87.45 MB = **83.40 MiB → 99.7–102.0×** (model basis 87.05 MB → 100.2–102.5×); scaled live 83.57 MB = **79.70 MiB → 104.4–106.8×**; path-per-row reserved 114.82 MB = **109.50 MiB → 76.0–77.7×**; path live 110.94 MB = **105.80 MiB → 78.6–80.4×**. These are **arena bytes against a process peak**, not peak against peak, and must never be quoted as the memory claim | measured, but **not like-for-like** — PG-6 is the claim; this row exists so the published arena rows stay traceable | `python3 -c "lo,hi=8318.6,8509.6;[print(round(lo/(mb*1e6/2**20),1),round(hi/(mb*1e6/2**20),1)) for mb in (87.45,87.05,83.57,114.82,110.94)]"` |
 | PG-7 | "500k CI peak 5,015.6 MB" | **Explained: host shape, not code.** Run 47384348386 (`8ef61c4`): `gate.json` `cases.rlib.maxrss_kb` 5,147,712 kB = **5,027.1 MB**, on **2 vCPU / 8,122,952 kB**, `AMD EPYC 9V45`. Run 47497980635 (`dbbf70f`): 4,157,332 kB = **4,059.9 MB**, on **4 vCPU / 16,367,500 kB**, `AMD EPYC 9V74`. Everything the compiler was given is identical — rustc 1.100.1 / LLVM 23.1.5, fixture `sha256 20524a3e…` (4,287 files, 500,000 lines), the same command line, the same 379,947,572-byte rlib — and the extra memory is in no pass: at `8ef61c4` the tree peak (4,971.6 MB) sits **above every pass row** (`peak_above_all_rows: true`, 6 samples over 1.5 s, 122.2 MB GAP); at `dbbf70f` it sits inside `codegen_crate` with a 0.0 MB gap. Within a head the reps agree to 0.6% and 2% (5,115,776 / 5,147,804 / 5,147,712 kB vs 4,216,704 / 4,135,276 / 4,157,332 kB). **A 500k delta is only claimable same-host and paired.** The 4,095.6 vs 4,059.9 MB inside `dbbf70f` is not a defect: 4,095.6 is `record.peak_mb`, the max across that tier's cases (the `time_passes` arm, 4,193,860 kB), and 4,059.9 is the `rlib` arm's median; the decline sentence names neither arm, which is what made it read as a contradiction | measured, host-dependent | `python3 -c "import json;g=json.load(open('/tmp/m/memory/gate.json'));t=[x for x in g['tiers'] if x['tier']=='500k'][0];print(t['peak_mb'],{k:v['maxrss_kb'] for k,v in t['cases'].items()})"` |
 | PG-8 | the rustc 1M tier is declined on a CI runner | run 47497980635 `memory/gate.json` `declined.1m`: "projected 7965.3 MB from the measured 4095.6 MB at 500000 lines, above the 5500 MB ceiling" (`8ef61c4` projected 9924.8 MB). The measured Colab figure (PG-1) is 8,318.6–8,509.6 MB, so the projection is 16.6–19.3% high — the verdict (does not fit 5.5 GB) is right, the size it argues for is not | measured | same |
 
@@ -204,7 +246,7 @@ type-checking, no MIR, no codegen. The equivalence gate (#18) now exists and pas
 (§6), but it has only ever compared rustc to rustc or to nightly; it has not been run against the
 store, which is not a compiler.
 
-## 8. Defects found
+## 9. Defects found
 
 | # | Where | What | Disposition |
 |---|---|---|---|
@@ -219,9 +261,11 @@ store, which is not a compiler.
 | D-9 | `experiments/flat-store/README.md` | every fit was graded against the 150 MB target without saying that the target is ~5.5× stricter than the 831.9–851.0 MB bar a 10× goal sets | **fixed at `dbbf70f`**: a new section states the target, the bar and the 5.5–5.7× relation |
 | D-10 | `experiments/flat-store/README.md` | the paragraph above the claims block said `ok_tier` is "enforced by the separate `memory-tier` job … and it is red while that shape is over". No `memory-tier` job exists (jobs: selftest, memory, codegen, coverage, benchmark) and `ok_tier` is `true`; the block's gate table says "the tier step in the `memory` job … ok" | **fixed in this change**: the paragraph now reads "a step inside that same job that regrades the artifact it has just written, not by a job of its own", with the free-plan reason; `check_claims.py` still exits 0 |
 | D-11 | `experiments/flat-store/README.md` | "cargo test — **73 tests**, ~2 s"; the suite runs **84 passed, 1 ignored** at `dbbf70f` (#18 added the roundtrip suites) | **fixed in this change**: "84 tests" |
-| D-12 | §7 PG-6 | the published ratios divide the store's **arena bytes** by rustc's **process peak** — different scopes, so the number is not like-for-like and must not be read as "the compiler will use this" | **open**. KRI-79 (BUST-49) measures the store as a process at 1M; restate PG-6 against that peak when it lands |
+| D-12 | §8 PG-6 | the published ratios divided the store's **arena bytes** by rustc's **process peak** — different scopes, so the number was not like-for-like | **fixed at `2066872`**: #22 measured the store's own process peak (168.565 / 220.76 MiB), PG-6 is now peak-against-peak, and PG-6b keeps the arena numbers labelled as arena bytes |
+| D-13 | `experiments/frontend-1m/capture-cut-500k.json` | the field `whole.codegen_rows` reads **2**, while `map.json`'s `codegen_rows_in_table` is **4** at every rung and the README says 4. Both are right: `capture_cut.py` counts only `codegen_crate` and `codegen_to_LLVM_IR`, while the map counts those plus `LLVM_passes` and `finish_ongoing_codegen` | **open, on master** — a naming collision, not a bad measurement. Re-derived here: the whole table has 4 codegen rows (one each) and 228,548 rows in total. The fix is to name the pattern in each field |
+| D-14 | `experiments/codegen-1m/README.md` | "the 16-way split's duplication is **53.1%** of the increment (**1,955.8 MB of 3,574.6 MB**)": the 53.1% is 1,955.8 ÷ 3,685.5 MB, the CGU-16 **one-worker** IR increment; 1,955.8 ÷ 3,574.6 (the four-worker increment in the parenthetical) is **54.7%** | **open, on master** — a mixed-arm parenthetical. The percentage is right against its own denominator; the parenthetical names another arm's |
 
-## 9. Reusable reproduction commands
+## 10. Reusable reproduction commands
 
 `results/report.md` — regenerate it from the committed CSVs:
 
@@ -239,7 +283,20 @@ and the 15-row pass table was parsed and compared cell by cell against `results/
 checker was a `python3 -` heredoc in the audit and is not committed (this change is docs-only); the
 regeneration above is its committed-artifact equivalent.
 
-`check_claims` at the audit head, from the CI artifact or the committed fixture:
+The four claims checkers, all run at `2066872` (none needs a build):
+
+```bash
+python3 scripts/check_claims.py --artifact harness/tests/fixtures/claims/real-source.json \
+    --tier-artifact harness/tests/fixtures/claims/real-source.json   # flat-store block
+python3 scripts/check_codegen_claims.py                            # codegen-1m block
+python3 scripts/check_ratios.py                                    # store-peak + flat-store ratio pages
+python3 experiments/mir-split/scripts/split.py --rung 100k=experiments/mir-split/cells-100k.json \
+    --rung 250k=experiments/mir-split/cells-250k.json --rung 500k=experiments/mir-split/cells-500k.json \
+    --flags experiments/mir-split/flags.json --tier-cells experiments/mir-split/cells-tier-250k.json \
+    --out experiments/mir-split --check                            # mir-split block
+```
+
+`check_claims` from the CI artifact instead of the fixture:
 
 ```bash
 gh run download 47497980635 -n busty-memory-dbbf70fa1e7ecc79bb39b392d6a9d48841cbf233 -D /tmp/m
@@ -274,22 +331,30 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | flat-store README (22 rows) | 16 | 4 (FS-6b, FS-12, FS-13, FS-14) | 2 (FS-16, FS-17) | 0 |
 | flat-bundle README (8 rows) | 5 | 3 (FB-3, FB-4, FB-7) | 0 | 0 |
 | equiv README (6 rows) | 5 | 0 | 1 (EQ-4b) | 0 |
-| programme numbers (8 rows) | 5 (PG-1, PG-3, PG-6, PG-7, PG-8) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total** | **70** | **8** | **3** | **2** |
+| 1M experiments (§7, 26 rows) | 26 | 0 | 0 | 0 |
+| programme numbers (10 rows) | 7 (PG-1, 3, 6, 6a, 6b, 7, 8) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
+| **total** | **98** | **8** | **3** | **2** |
 
-**What this pass changed against the `8ef61c4` ledger:** the tier row 86.22 → **87.05 MB** (bodies
-47.0 → 49.0 MB, `BodyData` 28 → 36 B after #18); 119–130 MB stays withdrawn; the 45–55× ratio stays
-withdrawn and the replacement ratios move to **99.7–102.0×** (scaled reserved) and **76.0–77.7×**
-(path-per-row reserved) in MiB both sides; PG-1 is now **in-repo** (#19 committed the logs); and the
-flat-bundle `K` rows move from unverified to measured on the committed sweep JSON (D-4, D-5 fixed).
+**What this pass changed.** PG-6 is now the memory claim and it is peak against peak: the store's own
+process peaks at 1M are **168.565 MiB folded / 220.76 MiB path-row** (#22), and against rustc's plain
+1M peaks the ratio is **49.3–50.5× / 37.7–38.5×** (Colab pair), **49.6–51.5× / 37.8–39.4×** (CI
+4-thread arms) and **50.5–51.1× / 38.5–39.0×** (CI 2-thread arms). The 76.0–103.0× numbers are kept as
+**arena bytes** beside a process peak (PG-6b) and are no longer the memory statement. The instrumented
+rustc arm (9,655.2 MB) is +13.3% instrument and is never a denominator.
 
-**New claims with no artifact:** one — the equiv UI count, 5 of 12 files (EQ-4b), still unverified
-until an `--suite ui` run is recorded. The two prose defects from the last pass are **fixed in this
-change**: the flat-store README no longer names a `memory-tier` job that does not exist (D-10), and its
-test count reads 84 (D-11).
+**New sections.** The four 1M experiments are §7, 26 rows, every number checked against its committed
+artifact: the three rendered blocks re-derive through their own checkers (`check_ratios`,
+`check_codegen_claims`, `split.py --check`; `check_claims` for the store block), and #24's
+"CI cannot hold the 1M tier" claim was checked in both halves — the 4 MB capture truncation was
+re-derived from the CI table (20,334,402 B → 228,548 rows whole, 44,947 in the first 4 MB, 0 codegen
+rows), and the plain 1M peaks exceed the 5,500 MB ceiling the `memory` job runs under.
 
-**500k settled as host-dependent, not code** (PG-7). Same rustc, fixture sha, command and artifact
-bytes on both heads; the runners were 2 vCPU / 7.7 GiB and 4 vCPU / 15.6 GiB, and the extra 967 MB on
-the smaller one never appears in a pass row — its tree peak sits above every boundary with a 122.2 MB
-gap, where the other host's peak sits inside `codegen_crate` with none. No 500k delta is quoted
-across heads; only same-host paired.
+**Still unverified:** the equiv UI count, "5 of 12 files" (EQ-4b), until an `--suite ui` run is
+recorded.
+
+**New defects, both prose and both open on master:** D-13 (the capture-cut JSON calls `codegen_rows`
+2 where the map and the README mean 4 — two different patterns under one name) and D-14 (codegen-1m
+pairs 53.1% with 3,574.6 MB where its own denominator is 3,685.5 MB; on 3,574.6 the share is 54.7%).
+
+**One arithmetic row labelled, not edited:** the plan's floor "~122 MB one codegen unit's IR" is
+1,955.8 ÷ 16 (CG-2), recorded in §7 as arithmetic on a measured split cost.
