@@ -423,7 +423,7 @@ def _query_table(numbers) -> dict:
     hits = [r for r in rows
             if any(word.lower() in str(r.get("query", "")).lower() for word in CODEGEN_QUERIES)]
     return {"present": bool(rows), "queries_total": len(rows),
-            "codegen_rows": hits[:20],
+            "codegen_query_hits": hits[:20],
             "codegen_row_present": any("codegen_crate" == str(r.get("query")) for r in rows),
             "artifact": sp.get("output"), "input": sp.get("input")}
 

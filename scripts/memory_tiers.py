@@ -61,7 +61,7 @@ def _frontend_kb(numbers, group):
              or {}).get(f"{group}/time_passes") or {}
     reps = {}
     for rep, own in sorted((table.get("by_rep") or {}).items()):
-        starts = [r.get("rss_start_kb") for r in (own.get("codegen_rows") or [])
+        starts = [r.get("rss_start_kb") for r in (own.get("codegen_crate_rows") or [])
                   if r.get("rss_start_kb")]
         if starts:
             reps[int(rep)] = int(starts[0])
@@ -173,7 +173,9 @@ def _series(rows, numbers, group, run_path):
         "highest_boundary": boundary,
         "peak_above_all_rows": bool(boundary and peak > boundary["rss_end_kb"]),
         "above_boundary": window,
-        "codegen_rows_in_table": len(own.get("codegen_rows") or []),
+        # The memory probe records one pass name, so this is the single-row count, not
+        # the map's five-name `codegen_rows_in_table` (D-17).
+        "codegen_crate_rows_in_table": len(own.get("codegen_crate_rows") or []),
         "inside": None if not boundary or peak > boundary["rss_end_kb"] else {
             "pass": boundary.get("pass"), "rss_end_kb": boundary["rss_end_kb"]},
         "reps": pairs,
@@ -359,7 +361,7 @@ def _summary(payload) -> str:
         inside = series.get("inside") or {}
         window = series.get("above_boundary") or {}
         if series.get("peak_above_all_rows"):
-            has = series.get("codegen_rows_in_table") or 0
+            has = series.get("codegen_crate_rows_in_table") or 0
             where = (f"the peak is above every pass row, held from t={window.get('first_s')} s "
                      f"to t={window.get('last_s')} s "
                      f"({window.get('samples')} samples), in the codegen phase "
@@ -576,7 +578,7 @@ def main(argv=None):
                     f"{name}: the series and the pass table are not from one rep "
                     f"({series.get('pairing')}, rep {series.get('rep')}), so the GAP "
                     f"would subtract another rep's boundary")
-            if not series.get("codegen_rows_in_table"):
+            if not series.get("codegen_crate_rows_in_table"):
                 # The row that names the peak is the one a capture cuts first.
                 failures.append(
                     f"{name}: rep {series.get('rep')}'s whole table has no "
