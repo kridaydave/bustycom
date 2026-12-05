@@ -444,6 +444,16 @@ def merge(paths, out_path):
         merged["rows"].extend(art.get("rows") or [])
         merged["fixtures"].update(art.get("fixtures") or {})
         merged["merged_from"].append(path)
+    # Later artifacts win a duplicate (tier, arm, rep): a re-measured arm
+    # replaces the stale reading instead of being averaged with it.
+    seen, deduped = set(), []
+    for row in reversed(merged["rows"]):
+        key = (row.get("tier"), row.get("arm"), row.get("rep"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    merged["rows"] = list(reversed(deduped))
     summary, verdict, problems = analyze(merged)
     merged["summary"] = summary
     merged["verdict"] = verdict

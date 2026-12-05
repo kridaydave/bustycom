@@ -51,8 +51,8 @@ are the only exception, and only on a line naming their source).
 <!-- codegen-feed:claims (rendered from results/feed.json by scripts/measure.py; re-derived by scripts/check_render.py) -->
 | rung | LLVM | lines | items | empty context | 1 module | feed, one context | feed, fresh context | batch | feed − floor | batch / feed |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100k | 23.1.3 | 100000 | 18086 | 27.9 | 52.6 | 56.5 | 55.1 | 162.2 | 3.9 | 2.87 |
-| 250k | 23.1.3 | 250000 | 45258 | 27.9 | 52.7 | 62.2 | 56.0 | 325.8 | 9.5 | 5.24 |
+| 100k | 23.1.3 | 100000 | 18086 | 28.0 | 52.6 | 56.5 | 55.1 | 162.2 | 3.9 | 2.87 |
+| 250k | 23.1.3 | 250000 | 45258 | 28.0 | 52.7 | 62.2 | 56.0 | 325.8 | 9.5 | 5.24 |
 
 LLVM 23.1.3: feed, one context: **0.2092 MiB per 1,000 items**; feed, fresh context: **0.033 MiB per 1,000 items**; batch: **6.021 MiB per 1,000 items** — over 100k, 250k, one basis (MiB = KiB / 1024). Batch is 28.8x the reused-context slope and 182x the fresh-context one.
 

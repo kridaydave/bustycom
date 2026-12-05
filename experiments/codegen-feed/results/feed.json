@@ -46,8 +46,7 @@
   "ru_maxrss": "wait4 ru_maxrss, recorded beside VmHWM, never used as the basis"
  },
  "merged_from": [
-  "experiments/codegen-feed/results/feed.json",
-  "/home/kriday/.capy/work/cf-floors/feed.json"
+  "experiments/codegen-feed/results/feed.json"
  ],
  "noise": {
   "can_claim_differences": false,
@@ -56,64 +55,6 @@
   "source": "./busty doctor --json"
  },
  "rows": [
-  {
-   "arm": "floor0",
-   "elapsed_s": 0.0,
-   "error": null,
-   "exit": 0,
-   "host": "poopmachine",
-   "lines": 100000,
-   "llvm": "23.1.3",
-   "maxrss_instrument": "wait4 ru_maxrss; survives exec, so it carries the driver image's mark and is printed beside VmHWM",
-   "maxrss_kb": 33600,
-   "opt": "O2",
-   "peak_instrument": "the binary's own VmHWM from /proc/self/status at exit",
-   "peak_kb": 28412,
-   "peak_mib": 27.746,
-   "rep": 1,
-   "run_at": "2026-12-05T16:06:22Z",
-   "samples": 1,
-   "stage_peak_mib": {
-    "build": 0.0,
-    "decode": 0.0,
-    "drop": 0.0,
-    "emit": 0.0,
-    "init": 23.484,
-    "opt": 0.0,
-    "read": 0.0,
-    "verify": 0.0
-   },
-   "tier": "100k"
-  },
-  {
-   "arm": "floor1",
-   "elapsed_s": 0.004,
-   "error": null,
-   "exit": 0,
-   "host": "poopmachine",
-   "lines": 100000,
-   "llvm": "23.1.3",
-   "maxrss_instrument": "wait4 ru_maxrss; survives exec, so it carries the driver image's mark and is printed beside VmHWM",
-   "maxrss_kb": 57624,
-   "opt": "O2",
-   "peak_instrument": "the binary's own VmHWM from /proc/self/status at exit",
-   "peak_kb": 53852,
-   "peak_mib": 52.59,
-   "rep": 1,
-   "run_at": "2026-12-05T16:06:22Z",
-   "samples": 4,
-   "stage_peak_mib": {
-    "build": 0.0,
-    "decode": 0.0,
-    "drop": 0.0,
-    "emit": 47.406,
-    "init": 23.582,
-    "opt": 42.676,
-    "read": 0.0,
-    "verify": 0.0
-   },
-   "tier": "100k"
-  },
   {
    "arm": "feed",
    "bodies": 10438,
@@ -227,64 +168,6 @@
    },
    "stmts": 20871,
    "tier": "100k"
-  },
-  {
-   "arm": "floor0",
-   "elapsed_s": 0.0,
-   "error": null,
-   "exit": 0,
-   "host": "poopmachine",
-   "lines": 250000,
-   "llvm": "23.1.3",
-   "maxrss_instrument": "wait4 ru_maxrss; survives exec, so it carries the driver image's mark and is printed beside VmHWM",
-   "maxrss_kb": 33768,
-   "opt": "O2",
-   "peak_instrument": "the binary's own VmHWM from /proc/self/status at exit",
-   "peak_kb": 28448,
-   "peak_mib": 27.781,
-   "rep": 1,
-   "run_at": "2026-12-05T16:10:27Z",
-   "samples": 1,
-   "stage_peak_mib": {
-    "build": 0.0,
-    "decode": 0.0,
-    "drop": 0.0,
-    "emit": 0.0,
-    "init": 22.891,
-    "opt": 0.0,
-    "read": 0.0,
-    "verify": 0.0
-   },
-   "tier": "250k"
-  },
-  {
-   "arm": "floor1",
-   "elapsed_s": 0.01,
-   "error": null,
-   "exit": 0,
-   "host": "poopmachine",
-   "lines": 250000,
-   "llvm": "23.1.3",
-   "maxrss_instrument": "wait4 ru_maxrss; survives exec, so it carries the driver image's mark and is printed beside VmHWM",
-   "maxrss_kb": 57336,
-   "opt": "O2",
-   "peak_instrument": "the binary's own VmHWM from /proc/self/status at exit",
-   "peak_kb": 53924,
-   "peak_mib": 52.66,
-   "rep": 1,
-   "run_at": "2026-12-05T16:10:27Z",
-   "samples": 9,
-   "stage_peak_mib": {
-    "build": 0.0,
-    "decode": 0.0,
-    "drop": 0.0,
-    "emit": 52.484,
-    "init": 28.289,
-    "opt": 40.305,
-    "read": 0.0,
-    "verify": 0.0
-   },
-   "tier": "250k"
   },
   {
    "arm": "feed",
@@ -522,7 +405,7 @@
   "per_rung": [
    {
     "batch_over_feed": 2.868,
-    "batch_over_floor_mib": 109.548,
+    "batch_over_floor_mib": 109.531,
     "batch_peak_mib": 162.156,
     "batch_spread_mib": 0.0,
     "batch_stage_peak_mib": {
@@ -536,7 +419,7 @@
      "verify": 64.945
     },
     "bodies": 10438,
-    "feed_over_floor_mib": 3.927,
+    "feed_over_floor_mib": 3.91,
     "feed_peak_mib": 56.535,
     "feed_spread_mib": 0.0,
     "feed_stage_peak_mib": {
@@ -549,10 +432,10 @@
      "read": 56.98,
      "verify": 56.98
     },
-    "feedfresh_over_floor_mib": 2.537,
+    "feedfresh_over_floor_mib": 2.52,
     "feedfresh_peak_mib": 55.145,
-    "floor0_mib": 27.871,
-    "floor1_mib": 52.608,
+    "floor0_mib": 27.996,
+    "floor1_mib": 52.625,
     "items": 18086,
     "lines": 100000,
     "llvm": "23.1.3",
@@ -561,7 +444,7 @@
    },
    {
     "batch_over_feed": 5.236,
-    "batch_over_floor_mib": 273.083,
+    "batch_over_floor_mib": 273.067,
     "batch_peak_mib": 325.758,
     "batch_spread_mib": 0.0,
     "batch_stage_peak_mib": {
@@ -575,7 +458,7 @@
      "verify": 116.512
     },
     "bodies": 26124,
-    "feed_over_floor_mib": 9.544,
+    "feed_over_floor_mib": 9.528,
     "feed_peak_mib": 62.219,
     "feed_spread_mib": 0.0,
     "feed_stage_peak_mib": {
@@ -588,10 +471,10 @@
      "read": 61.562,
      "verify": 61.562
     },
-    "feedfresh_over_floor_mib": 3.368,
+    "feedfresh_over_floor_mib": 3.352,
     "feedfresh_peak_mib": 56.043,
-    "floor0_mib": 27.869,
-    "floor1_mib": 52.675,
+    "floor0_mib": 27.957,
+    "floor1_mib": 52.691,
     "items": 45258,
     "lines": 250000,
     "llvm": "23.1.3",
