@@ -1,0 +1,533 @@
+{
+ "sweep": [
+  {
+   "rung": "12k",
+   "label": "n0-p12000-d1-s2",
+   "instances": 0,
+   "plain": 12000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 61.13,
+   "rep_spread_kb": 16,
+   "instances_counted": 0,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n3000-p9000-d1-s2",
+   "instances": 3000,
+   "plain": 9000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 64.3,
+   "rep_spread_kb": 1124,
+   "instances_counted": 3000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d1-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 72.63,
+   "rep_spread_kb": 136,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n12000-p0-d1-s2",
+   "instances": 12000,
+   "plain": 0,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 72.9,
+   "rep_spread_kb": 32,
+   "instances_counted": 12000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d8-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 71.68,
+   "rep_spread_kb": 800,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d64-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 64,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 70.88,
+   "rep_spread_kb": 28,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d512-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 512,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 71.4,
+   "rep_spread_kb": 40,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d6000-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 6000,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 110.18,
+   "rep_spread_kb": 8,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d1-s8",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 8,
+   "window_mb": 75.84,
+   "rep_spread_kb": 368,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d1-s32",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 32,
+   "window_mb": 149.87,
+   "rep_spread_kb": 420,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n3000-p3000-d1-s2",
+   "instances": 3000,
+   "plain": 3000,
+   "roots": 6000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 37.65,
+   "rep_spread_kb": 24,
+   "instances_counted": 3000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n3000-p9000-d1-s2",
+   "instances": 3000,
+   "plain": 9000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 64.3,
+   "rep_spread_kb": 1124,
+   "instances_counted": 3000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k3",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 3,
+   "stmts": 2,
+   "window_mb": 70.59,
+   "rep_spread_kb": 20,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d64-s2-k3",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 64,
+   "depth": 3,
+   "stmts": 2,
+   "window_mb": 71.62,
+   "rep_spread_kb": 1608,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d512-s2-k3",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 512,
+   "depth": 3,
+   "stmts": 2,
+   "window_mb": 71.05,
+   "rep_spread_kb": 456,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k1",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 1,
+   "stmts": 2,
+   "window_mb": 71.89,
+   "rep_spread_kb": 376,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 2,
+   "stmts": 2,
+   "window_mb": 70.46,
+   "rep_spread_kb": 744,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k4",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 4,
+   "stmts": 2,
+   "window_mb": 71.28,
+   "rep_spread_kb": 2480,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types5",
+   "label": "n6000-p6000-d512-s2-k5",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 512,
+   "depth": 5,
+   "stmts": 2,
+   "window_mb": 73.32,
+   "rep_spread_kb": 312,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types5",
+   "label": "n6000-p6000-d2048-s2-k5",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 2048,
+   "depth": 5,
+   "stmts": 2,
+   "window_mb": 92.53,
+   "rep_spread_kb": 744,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types5",
+   "label": "n6000-p6000-d6000-s2-k5",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 6000,
+   "depth": 5,
+   "stmts": 2,
+   "window_mb": 109.15,
+   "rep_spread_kb": 2172,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  }
+ ],
+ "units": {
+  "per_instance_kb": 1.963,
+  "per_instance_kb_at_12k": 1.004,
+  "per_root_kb": 4.548,
+  "per_stmt_per_instance_kb": 0.5264,
+  "per_distinct_type_kb_depth3": 0.935,
+  "per_distinct_type_kb_depth5": 6.685,
+  "noise_floor_kb": 2480,
+  "per_depth_mb": -0.61
+ },
+ "tiers": {
+  "250000": {
+   "lines": 250000,
+   "arms": {
+    "generic": 260.05,
+    "nongen": 117.72,
+    "tiny": 203.39
+   },
+   "instances": {
+    "generic": 87902,
+    "tiny": 63926,
+    "nongen": 0
+   },
+   "window_mb": {},
+   "window_source": {
+    "generic": "this directory's own arm",
+    "nongen": "this directory's own arm",
+    "tiny": "this directory's own arm"
+   },
+   "instances_counted": {
+    "generic": 98051,
+    "nongen": 10149,
+    "tiny": 74075
+   },
+   "rep_spread_kb": {
+    "generic": 1972,
+    "nongen": 888,
+    "tiny": 32
+   },
+   "noise": {
+    "generic": "busy",
+    "nongen": "busy",
+    "tiny": "busy"
+   },
+   "host": {
+    "generic": "085ca4e9b572",
+    "nongen": "085ca4e9b572",
+    "tiny": "085ca4e9b572"
+   },
+   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
+   "missing_arms": [],
+   "floor_mb": 117.72,
+   "set_mb": 85.67,
+   "map_window_mb": 260.33,
+   "map_own_delta_mb": 129.05,
+   "generic_window_source": "measured: this directory's arm",
+   "map_vs_probe_pct": -0.108,
+   "clones_mb": 56.66,
+   "window_mb_used": 260.05,
+   "floor_share_pct": 45.3,
+   "set_share_pct": 32.9,
+   "clones_share_pct": 21.8
+  },
+  "500000": {
+   "lines": 500000,
+   "arms": {
+    "generic": 504.93,
+    "nongen": 230.78,
+    "tiny": 384.52
+   },
+   "instances": {
+    "generic": 175902,
+    "tiny": 127926,
+    "nongen": 0
+   },
+   "window_mb": {},
+   "window_source": {
+    "generic": "this directory's own arm",
+    "nongen": "this directory's own arm",
+    "tiny": "this directory's own arm"
+   },
+   "instances_counted": {
+    "generic": 196194,
+    "nongen": 20292,
+    "tiny": 148218
+   },
+   "rep_spread_kb": {
+    "generic": 2100,
+    "nongen": 356,
+    "tiny": 296
+   },
+   "noise": {
+    "generic": "busy",
+    "nongen": "busy",
+    "tiny": "busy"
+   },
+   "host": {
+    "generic": "085ca4e9b572",
+    "nongen": "085ca4e9b572",
+    "tiny": "085ca4e9b572"
+   },
+   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
+   "missing_arms": [],
+   "floor_mb": 230.78,
+   "set_mb": 153.74,
+   "map_window_mb": 505.57,
+   "map_own_delta_mb": 246.69,
+   "generic_window_source": "measured: this directory's arm",
+   "map_vs_probe_pct": -0.127,
+   "clones_mb": 120.41,
+   "window_mb_used": 504.93,
+   "floor_share_pct": 45.7,
+   "set_share_pct": 30.4,
+   "clones_share_pct": 23.8
+  },
+  "1000000": {
+   "lines": 1000000,
+   "arms": {
+    "nongen": 451.09,
+    "tiny": 755.88,
+    "generic": 994.43
+   },
+   "instances": {
+    "generic": 351818,
+    "tiny": 255866,
+    "nongen": 0
+   },
+   "window_mb": {},
+   "window_source": {
+    "nongen": "this directory's own arm",
+    "tiny": "this directory's own arm",
+    "generic": "census only: this rung's window is the front-end map's"
+   },
+   "instances_counted": {
+    "nongen": 40563,
+    "tiny": 296429,
+    "generic": 392381
+   },
+   "rep_spread_kb": {
+    "nongen": 912,
+    "tiny": 2540,
+    "generic": null
+   },
+   "noise": {
+    "nongen": "busy",
+    "tiny": "busy",
+    "generic": null
+   },
+   "host": {
+    "nongen": "085ca4e9b572",
+    "tiny": "085ca4e9b572",
+    "generic": null
+   },
+   "rustc": null,
+   "missing_arms": [],
+   "floor_mb": 451.09,
+   "set_mb": 304.79,
+   "map_window_mb": 994.43,
+   "map_own_delta_mb": 485.82,
+   "generic_window_source": "carried: experiments/frontend-1m/map.json",
+   "map_vs_probe_pct": null,
+   "clones_mb": 238.55,
+   "window_mb_used": 994.43,
+   "floor_share_pct": 45.4,
+   "set_share_pct": 30.6,
+   "clones_share_pct": 24.0,
+   "store_type_share_pct": 0.33,
+   "set_bytes_per_instance": 1249.0,
+   "clones_bytes_per_instance": 711.0
+  }
+ },
+ "inputs": {
+  "map": "experiments/frontend-1m/map.json",
+  "store": "experiments/frontend-1m/store-1m.json",
+  "sweeps": [
+   "cells-12k.json",
+   "cells-types.json",
+   "cells-types5.json"
+  ],
+  "tiers": [
+   "cells-tier-250000.json",
+   "cells-tier-500000.json",
+   "cells-tier-1000000.json"
+  ]
+ },
+ "store": {
+  "lines": 1000000,
+  "type_arena_bytes": 3408180,
+  "preds_bytes": 216,
+  "bodies": 104526,
+  "hir_nodes_without_paths": 3261385,
+  "hir_arena_bytes_scaled": 52182160
+ }
+}
