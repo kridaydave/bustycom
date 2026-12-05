@@ -11,6 +11,11 @@
 # it moved. A moved fingerprint means the committed peaks no longer belong to
 # the tree in `scripts/gen_fixture.py`, and the failure names the field.
 #
+# Exit 2 also covers a measurement that failed on its own terms (no PSS sample, a
+# query that resolved nothing, a span outside its file). The verdict in the JSON
+# says which of the two it is, and the message below prints that verdict's
+# problems under the heading they belong to.
+#
 # Needs the Rust toolchain (stable) and ~25 MB of generated source at 1M. It
 # builds only `experiments/flat-store`, never the workspace, and never runs rustc
 # at 1M lines.
@@ -39,11 +44,35 @@ python3 "$REPO/scripts/store_peak.py" verify \
 code=$?
 set -e
 
+explain() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+try:
+    data = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    print("FAILED: the run wrote no readable peak.json", file=sys.stderr)
+    raise SystemExit(0)
+problems = (data.get("verdict") or {}).get("problems") or []
+mismatches = (data.get("verify") or {}).get("mismatches") or []
+drift = [p for p in problems if p in mismatches]
+other = [p for p in problems if p not in mismatches]
+if drift:
+    print("FINGERPRINT MISMATCH: the tree or the ingest moved, so the committed "
+          "peaks in peak.json do not describe what this run measured:", file=sys.stderr)
+    for line in drift:
+        print("  " + line, file=sys.stderr)
+if other:
+    print("MEASUREMENT FAILED, and it is not a fingerprint problem:", file=sys.stderr)
+    for line in other:
+        print("  " + line, file=sys.stderr)
+PY
+}
+
 if [ "$code" -eq 2 ]; then
-  echo
-  echo "FINGERPRINT MISMATCH: the tree or the ingest moved, so the committed" >&2
-  echo "peaks in $HERE/peak.json do not describe what this run measured." >&2
-  echo "The mismatched fields are named above." >&2
+  echo >&2
+  explain "$WORK/peak.json"
 elif [ "$code" -eq 3 ]; then
   echo "the wall budget ran out before every row was measured" >&2
 fi

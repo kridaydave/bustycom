@@ -35,6 +35,7 @@ def row(tier="1m", shape="path-row", rep=1, peak=PEAK_1M_MIB, reserved=RESERVED_
     return {
         "tier": tier, "lines": {"250k": 250000, "500k": 500000, "1m": 1000000}.get(tier, tier),
         "shape": shape, "rep": rep,
+        "fixture_sha256": "abc",
         "process_peak": {"mib": peak, "maxrss_kb": int(peak * 1024) if peak else None},
         "tree_pss": {"peak_mib": pss, "samples": 250},
         "arenas": {"reserved_mb": reserved / 1e6, "payload_mb": reserved / 1e6 * 0.9,
@@ -202,6 +203,69 @@ class Fingerprint(unittest.TestCase):
         self.assertTrue(any("500k" in line for line in compared["skipped"]), compared)
 
 
+class VerifyCannotPassOnNothing(unittest.TestCase):
+    """A verify that compared nothing is a green check about the job.
+
+    Both holes here were reproduced through the real function before they were
+    fixed: an empty `peak.json` exited 0 ("0 of 0 committed tiers compared"), and
+    so did an artifact whose whole 1m block had been deleted.
+    """
+
+    rows = [row("1m", "path-row", 1), row("1m", "path-row", 2),
+            row("1m", "folded", 1, reserved=RESERVED_1M_FOLDED),
+            row("1m", "folded", 2, reserved=RESERVED_1M_FOLDED)]
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="store-peak-verify-")
+        self.artifact = os.path.join(self.tmp, "peak.json")
+        self.fp = store_peak.fingerprint(self.rows, {"1m": {
+            "lines": 1000000, "files": 8570, "bytes": 25541619, "sha256": "abc"}})
+        self.patches = []
+
+    def tearDown(self):
+        for name, value in self.patches:
+            setattr(store_peak, name, value)
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def patch(self, name, value):
+        self.patches.append((name, getattr(store_peak, name)))
+        setattr(store_peak, name, value)
+
+    def verify_against(self, payload):
+        with open(self.artifact, "w") as f:
+            json.dump(payload, f)
+        self.patch("measure", lambda *a, **k: (self.rows, {"1m": {
+            "lines": 1000000, "files": 8570, "bytes": 25541619, "sha256": "abc"}}, [], None))
+        self.patch("_floor", lambda *a, **k: {"mib": 1.0, "maxrss_kb_range": [1024],
+                                              "reps": 1, "instrument": "stub"})
+        return store_peak.main(["verify", "--artifact", self.artifact, "--out", self.tmp,
+                                "--tiers", "1m", "--reps", "2", "--text"])
+
+    def test_an_empty_artifact_exits_2(self):
+        code = self.verify_against({})
+        self.assertEqual(code, 2)
+        problems = json.load(open(os.path.join(self.tmp, "peak.json")))["verdict"]["problems"]
+        self.assertTrue(any("no subject" in p for p in problems), problems)
+        self.assertTrue(any("not in the artifact" in p for p in problems), problems)
+
+    def test_an_artifact_with_the_1m_block_deleted_exits_2(self):
+        code = self.verify_against({"instrument": {}, "verify": {}, "fingerprint": {
+            "tiers": {}, "arenas": []}})
+        self.assertEqual(code, 2)
+        problems = json.load(open(os.path.join(self.tmp, "peak.json")))["verdict"]["problems"]
+        self.assertTrue(any("measured but not in the artifact" in p for p in problems), problems)
+
+    def test_the_committed_fingerprint_passes_and_names_its_denominator(self):
+        payload = {"fingerprint": self.fp, "summary": {"per_rung": []}}
+        code = self.verify_against(payload)
+        self.assertEqual(code, 0)
+        out = json.load(open(os.path.join(self.tmp, "peak.json")))
+        self.assertEqual(out["verify"]["compared"]["tiers"], ["1m"])
+        self.assertEqual(out["verify"]["compared"]["of_tiers"], 1)
+
+
 class Rungs(unittest.TestCase):
     def test_a_rung_not_in_the_tier_file_still_means_a_line_count(self):
         self.assertEqual(store_peak.lines_for("250k"), 250000)
@@ -213,6 +277,15 @@ class Rungs(unittest.TestCase):
         self.assertEqual(store_peak.tier_names("250k, 500k,,1m"), ["250k", "500k", "1m"])
 
 
+# What the artifact must contain, written here rather than read out of the
+# artifact: a test whose expectations come from the file it tests asserts that the
+# file agrees with itself. These are the rungs, shapes and reps the README and the
+# plan row are written about.
+ARTIFACT_TIERS = ["250k", "500k", "1m"]
+ARTIFACT_SHAPES = ("path-row", "folded")
+ARTIFACT_REPS = 2
+
+
 class TheArtifactIsTheInstrument(unittest.TestCase):
     """What the committed artifact says, read the way the PR body reads it."""
 
@@ -222,13 +295,23 @@ class TheArtifactIsTheInstrument(unittest.TestCase):
         if not os.path.exists(self.artifact):
             self.skipTest("no committed artifact yet")
 
+    def test_the_artifact_covers_every_rung_shape_and_rep(self):
+        data = json.load(open(self.artifact))
+        self.assertEqual(data["instrument"]["tiers"], ARTIFACT_TIERS)
+        self.assertEqual(tuple(data["instrument"]["shapes"]), ARTIFACT_SHAPES)
+        self.assertEqual(data["instrument"]["reps"], ARTIFACT_REPS)
+        got = [(r["tier"], r["shape"], r["rep"]) for r in data["rows"]]
+        want = [(t, sh, rep) for t in ARTIFACT_TIERS for sh in ARTIFACT_SHAPES
+                for rep in range(1, ARTIFACT_REPS + 1)]
+        self.assertEqual(sorted(got), sorted(want))
+        self.assertEqual(data["verdict"], {"code": 0, "problems": []})
+
     def test_every_rung_and_shape_is_measured_on_two_reps(self):
         data = json.load(open(self.artifact))
-        tiers = data["instrument"]["tiers"]
-        for tier in tiers:
+        for tier in ARTIFACT_TIERS:
             for shape in store_peak.SHAPES:
                 got = [r for r in data["rows"] if r["tier"] == tier and r["shape"] == shape]
-                self.assertEqual(len(got), data["instrument"]["reps"], (tier, shape))
+                self.assertEqual(len(got), ARTIFACT_REPS, (tier, shape))
                 for r in got:
                     self.assertIsNotNone(r["process_peak"]["mib"])
                     self.assertIsNotNone(r["tree_pss"]["peak_mib"])
@@ -262,8 +345,8 @@ class TheArtifactIsTheInstrument(unittest.TestCase):
     def test_the_plan_row_can_be_cited_from_the_artifact(self):
         data = json.load(open(self.artifact))
         table = {r["shape"]: r for r in data["summary"]["ratios"]["rows"]}
-        self.assertEqual(table["path-row"]["peak_basis_ratio"], [37.7, 38.6])
-        self.assertEqual(table["folded"]["peak_basis_ratio"], [49.3, 50.4])
+        self.assertEqual(table["path-row"]["peak_basis_ratio"], [37.7, 38.5])
+        self.assertEqual(table["folded"]["peak_basis_ratio"], [49.3, 50.5])
 
 
 if __name__ == "__main__":

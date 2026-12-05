@@ -13,31 +13,31 @@ be read side by side and the difference is visible instead of surprising:
 
 | basis | 1M, path row per node | 1M, path folded |
 |---|---:|---:|
-| **store process peak** (`ru_maxrss`) | **220.7 MiB** | 168.7 MiB |
-| ratio against rustc's process peak, MiB both sides | **37.7–38.6×** | 49.3–50.4× |
+| **store process peak** (`ru_maxrss`) | **220.8 MiB** | 168.6 MiB |
+| ratio against rustc's process peak, MiB both sides | **37.7–38.5×** | 49.3–50.5× |
 | store arenas (`reserved`), decimal MB | 111.46 MB | 84.09 MB |
 | + the 2.52 MB metadata index term the published rows add | 113.98 MB | 86.61 MB |
 | arena-basis ratio, the one published before this | 76.5–78.3× | 100.7–103.0× |
-| **overhead** = peak − arenas | **114.4 MiB** | 88.5 MiB |
+| **overhead** = peak − arenas | **114.5 MiB** | 88.4 MiB |
 
 **The store's earlier 76.5–103.0× ratios were arena bytes over a process peak.**
-The process-basis number is 37.7–50.4×, and the gap between the two rows above is
-the harness and runtime the arenas never counted: 114.4 MiB at 1M with a path row
-per node, 88.5 MiB folded. A rewrite pays that cost or avoids it, and nothing in
+The process-basis number is 37.7–50.5×, and the gap between the two rows above is
+the harness and runtime the arenas never counted: 114.5 MiB at 1M with a path row
+per node, 88.4 MiB folded. A rewrite pays that cost or avoids it, and nothing in
 the arena counters could say which.
 
 ## The measurement
 
 Three numbers per shape per rung, and nothing that is not one of them:
 
-| lines | shape | process peak (MiB) | tree PSS (MiB) | arenas (MB) | overhead (MiB) | peak basis | arena basis |
+| lines | shape | process peak (MiB) | tree PSS (MiB) | arenas (MB) | overhead (MiB) | ÷ rustc@1M | arena ÷ rustc@1M |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 250,000 | path row | 57.0 | 55.3 | 27.86 | 30.4 | 146.0–149.4× | — |
-| 250,000 | folded | 44.0 | 42.2 | 21.02 | 24.0 | 188.9–193.2× | — |
-| 500,000 | path row | 111.7 | 109.7 | 55.73 | 58.5 | 74.5–76.2× | — |
-| 500,000 | folded | 85.6 | 83.7 | 42.05 | 45.5 | 97.2–99.5× | — |
-| 1,000,000 | path row | **220.7** | 218.9 | 111.46 | 114.4 | **37.7–38.6×** | 76.5–78.3× |
-| 1,000,000 | folded | 168.7 | 166.7 | 84.09 | 88.5 | 49.3–50.4× | 100.7–103.0× |
+| 250,000 | path row | 57.0 | 55.3 | 27.86 | 30.5 | 145.9–149.2× | — |
+| 250,000 | folded | 44.0 | 41.9 | 21.02 | 24.0 | 188.9–193.2× | — |
+| 500,000 | path row | 111.7 | 109.8 | 55.73 | 58.6 | 74.5–76.2× | — |
+| 500,000 | folded | 85.4 | 83.8 | 42.05 | 45.3 | 97.4–99.6× | — |
+| 1,000,000 | path row | **220.8** | 219.0 | 111.46 | 114.5 | **37.7–38.5×** | 76.5–78.3× |
+| 1,000,000 | folded | 168.6 | 166.8 | 84.09 | 88.4 | 49.3–50.5× | 100.7–103.0× |
 
 - **Instrument, process peak:** `ru_maxrss` from `wait4`, kB / 1024 — the exact
   per-process high-water mark, the same basis as every rustc peak in this repo.
@@ -47,8 +47,13 @@ Three numbers per shape per rung, and nothing that is not one of them:
   is recorded as a **curve**, not a single number: `rss/<tier>-<shape>-rep<N>.csv`
   is `t_s,tree_rss_kb,tree_pss_kb`, ~250 samples per 1M run.
 - **Instrument, arenas:** the store's own counters, decimal MB, unchanged.
-- **Reps:** two per (rung, shape). 1M path row reads 220.69 and 220.76 MiB; 1M
-  folded 168.64 and 168.76 MiB. A peak here is a rep range, never one draw.
+- **Both ratio columns divide by rustc's 1M peak, and only rustc's 1M peak.**
+  rustc was measured at 1,000,000 lines and nowhere else, so the 250k and 500k
+  cells are how many times that 1M peak fits in a smaller rung's peak — a
+  reference point, not a comparison rustc took at those rungs. Every artifact row
+  carries `peak_basis_denominator` saying so.
+- **Reps:** two per (rung, shape). 1M path row reads 220.72 and 220.81 MiB; 1M
+  folded 168.56 and 168.57 MiB. A peak here is a rep range, never one draw.
 - **Shape:** `path row` is one HIR arena row per counted node, path roots
   included (`flat_ingest --shape path-row`); `folded` folds a path root into the
   expression that holds it, so the arena reserves and holds `nodes - paths` rows
@@ -66,8 +71,8 @@ Three numbers per shape per rung, and nothing that is not one of them:
 
 | shape | process peak per MLOC | intercept | held out 1M: measured / fit | residual |
 |---|---:|---:|---:|---:|
-| path row | 218.3 MiB | 2.4 MiB | 220.7 / 221.1 MiB | +0.16% |
-| folded | 166.2 MiB | 2.5 MiB | 168.7 / 168.6 MiB | −0.06% |
+| path row | 218.3 MiB | 2.5 MiB | 220.8 / 221.1 MiB | +0.16% |
+| folded | 166.1 MiB | 2.5 MiB | 168.6 / 168.2 MiB | −0.20% |
 
 Three rungs, so the 1M row is a measured point on a measured line rather than a
 lone value: the same least-squares model fitted on 250k and 500k reproduces 1M to
@@ -78,9 +83,10 @@ lone value: the same least-squares model fitted on 250k and 500k reproduces 1M t
 - **`overhead` is the point.** Peak minus arenas is the store's ingest harness,
   the lexer text, the file reads, the interner growth and the query pass: the cost
   a rewrite running this shape would also pay.
-- **A 20.1 MiB floor rides on every peak.** `exec.run` forks, so `ru_maxrss`
-  starts at the driver's own resident set; `/bin/true` down the same path is
-  20.1 MiB. It is reported, never subtracted, and at 1M it is 9% of the peak.
+- **A fork floor rides on every peak.** `exec.run` forks, so `ru_maxrss`
+  starts at the driver's own resident set; `/bin/true` down the same path is that
+  floor, measured per run (6.5 MiB in the committed artifact, 20.1 MiB on a
+  loaded host, 36.8 MiB on the CI runner). It is reported, never subtracted.
 - **The +2.52 MB metadata term is not in the process.** The published 1M rows
   (113.98 MB / 86.61 MB) are arena counters **plus** a metadata index term
   (113.98 − 111.46 and 86.61 − 84.09 both give 2.52 MB) that models decoded
@@ -91,10 +97,10 @@ lone value: the same least-squares model fitted on 250k and 500k reproduces 1M t
   index term that was never published for them.
 - **Store only.** No type-checking, no codegen, no metadata arena, no LLVM. This
   is the store's process against rustc's process, and nothing here claims the
-  store beats the 831.9–851.0 MB bar in process terms: 220.7 MiB is **231.4 MB, so
-  3.59–3.68× under** the bar — but that comparison is the same kind of cross-shape
-  comparison this directory exists to stop making without both sides measured.
-  Both sides *are* measured now.
+  store beats the bar in process terms: 220.8 MiB is **3.77–3.86× under the
+  831.9–851.0 MiB bar**, both sides in MiB, on one basis. That comparison is the
+  same kind of cross-shape comparison this directory exists to stop making
+  without both sides measured; both sides *are* measured now.
 
 ## Reproduce
 
