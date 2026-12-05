@@ -116,6 +116,14 @@ class FrontendMapTest(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_a_map_without_the_1m_arm_still_builds(self):
+        # reproduce.sh documents TIERS="250000 500000" for a box that cannot hold
+        # the 1M arm: that map renders the same 1M-composition label and cites the
+        # same artifact, but has no 1M window of its own to reconcile against, so
+        # the gate must not run there.
+        built = _build(arms=["%s=%s" % (t, ARMS[t]) for t in TIERS[:2]])
+        self.assertEqual(built["tiers"], [250000, 500000])
+
     def test_every_readme_block_is_rendered_from_the_artifact(self):
         # Three blocks, three renderers: the map, the slopes and the store
         # coverage. A check that re-renders only the first leaves the other two
