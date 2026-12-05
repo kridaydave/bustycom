@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Fail on a citation of a document that is neither here nor named as elsewhere.
 
-Five files in this repository cited `plans/rustc-memory-speed-plan.md` and two
-cited `reports/m5-flat-bundle.md` / `reports/s3-10x-programme.md` — all of them
-in the Busting Bro drive, where the programme plan and the reports it rests on
-live, and none of them in this repository. A reader who follows the citation
-finds nothing, and nothing failed, because the claim ledger checks numbers and
-has never checked a path.
+Nine citations across seven files pointed at documents in the Busting Bro
+drive as if they were in this tree: five at the programme plan, one at the
+budget report, one at the type-index report and two at the flat-bundle report
+— `reports/s3-10x-programme.md`, `reports/i1-type-index.md` and
+`reports/m5-flat-bundle.md` among them, all in the Busting Bro drive. A reader who follows
+any of them finds nothing, and nothing failed, because the claim ledger checks
+numbers and has never checked a path.
 
 The rule is one rule over the whole tree, with no exemption list: every
 `plans/` or `reports/` path a tracked file cites either exists in the
@@ -106,12 +107,13 @@ def main(argv=None):
 
     problems, cited = scan(os.path.abspath(args.root))
     if not cited and not problems:
-        problems = [{"file": "-", "line": 0, "path": "-",
+        problems = [{"file": None, "line": None, "path": None,
                      "why": "no citation was read at all, so nothing was checked"}]
     payload = {"ok": not problems, "citations": cited, "problems": problems}
     if args.text:
         for p in problems:
-            print(f"{p['file']}:{p['line']}: cites `{p['path']}` — {p['why']}")
+            where = f"{p['file']}:{p['line']}: cites `{p['path']}` — " if p["file"] else ""
+            print(f"{where}{p['why']}")
         print(f"{cited} citations, {len(problems)} unresolved")
     else:
         json.dump(payload, sys.stdout, indent=2)

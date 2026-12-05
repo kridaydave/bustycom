@@ -36,7 +36,7 @@ the monomorphisation window — plus the 1M baseline (§7), then the programme f
 | Harness unit tests | `python3 -m unittest discover -s harness/tests` | **312 tests, OK (8.4 s)**. The ten stderr-capture failures recorded at `d37e0be` were the host: their scratch file is hardcoded `/tmp/busty-<pid>-<ns>.{out,err}` and `/tmp` was a full shared tmpfs; with it freed the same suite is green, and CI never went red |
 | flat-store tests | `cd experiments/flat-store && cargo test --offline` | **87 passed, 0 failed, 1 ignored**. Needs `TMPDIR` off a full tmpfs: with `/tmp` at 80% the ingest tests die `QuotaExceeded`, which is the host, not the code |
 | flat-store 1M synthetic | `cd experiments/flat-store && cargo test --offline --test bytes -- --ignored --nocapture` | `47.0 MB / 246 B per body`, `16.0 MB / 16.8 B per node`, `52.0 MB / 54.5 B per type` |
-| Citation paths | `./scripts/check_citations.py --text` | **17 citations, 0 unresolved** (at `a02eb462`, #45) — every `plans/` or `reports/` path a tracked file cites either exists here or has the drive named within two lines; before #45 nine citations resolved to nothing |
+| Citation paths | `./scripts/check_citations.py --text` | **17 citations, 0 unresolved** (at `fc866746`, #45) — every `plans/` or `reports/` path a tracked file cites either exists here or has the drive named within two lines; before #45 nine citations resolved to nothing |
 
 `./busty help --json` reports exit codes `0` (plan finished), `2` (bad input), `3` (budget
 exhausted) — the README's unattended-contract claim.
