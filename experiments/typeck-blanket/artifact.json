@@ -1,0 +1,1099 @@
+{
+ "experiment": "typeck-blanket",
+ "about": "one trait with a blanket impl, and the impl-pair work E0119 needs",
+ "basis": "allocator trim disabled (no-trim), every rep its own process, RSS and byte counts only",
+ "rustc": "1.96.1",
+ "hosts": {
+  "poopmachine": {
+   "rungs": [
+    50000,
+    100000,
+    150000
+   ],
+   "nproc": 4,
+   "memtotal_mb": 7725
+  },
+  "9323a5b6618e": {
+   "rungs": [
+    250000,
+    500000,
+    1000000
+   ],
+   "nproc": 2,
+   "memtotal_mb": 12975
+  }
+ },
+ "cells": [
+  {
+   "cell": "100000-bl-nt.json",
+   "lines": 100000,
+   "arm": "bl",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "71bd248fe187df7e93278652c6bc2c4061bc4284f5c275d7fec4f1edd33d1948",
+   "prelude_sha256": "cf09c334dd148e80659a54a8e446269beb25aa4ce9e821a759eaad7f368489e6",
+   "code_sha256": "6b0af69c3115242bedd40eb1df0bad9bf75475cfceee5da5b4c06fef5564358a",
+   "concrete_impls": 8664,
+   "blanket_impls": 1,
+   "pairs": 8664,
+   "coherence_mib": [
+    129.2773,
+    129.7461,
+    131.7305,
+    129.6953
+   ],
+   "coherence_median_mib": 129.7207,
+   "coherence_spread_mib": 2.4531,
+   "per_impl_kb": 15.332,
+   "window_typeck_mib": [
+    162.9297,
+    163.1328,
+    165.2891,
+    163.0703
+   ],
+   "peak_mb": [
+    753.3,
+    737.9,
+    737.2,
+    759.5
+   ],
+   "e0119": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "exit_codes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "100000-blx-nt.json",
+   "lines": 100000,
+   "arm": "blx",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "2f582724c31de7bcc376cda96cd2e342d94e658097b3c1d0bd92aef543a7a8b7",
+   "prelude_sha256": "639ec7d48380b567ac8517ad4d2c0a5e74401497abdf725f362f6a8628d0fd6d",
+   "code_sha256": "6b0af69c3115242bedd40eb1df0bad9bf75475cfceee5da5b4c06fef5564358a",
+   "concrete_impls": 8664,
+   "blanket_impls": 1,
+   "pairs": 8664,
+   "coherence_mib": [
+    133.0312,
+    132.3789,
+    131.3594,
+    131.5664
+   ],
+   "coherence_median_mib": 131.9727,
+   "coherence_spread_mib": 1.6719,
+   "per_impl_kb": 15.598,
+   "window_typeck_mib": [
+    167.6211,
+    166.9648,
+    165.8672,
+    166.1445
+   ],
+   "peak_mb": [
+    616.6,
+    616.3,
+    616.2,
+    616.1
+   ],
+   "e0119": [
+    8664,
+    8664,
+    8664,
+    8664
+   ],
+   "exit_codes": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "100000-nb-nt.json",
+   "lines": 100000,
+   "arm": "nb",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "f8d8b824a4c009475f72582d969d28df140acf7d1855b2d9c8fe155705aba054",
+   "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+   "code_sha256": "6b0af69c3115242bedd40eb1df0bad9bf75475cfceee5da5b4c06fef5564358a",
+   "concrete_impls": 8664,
+   "blanket_impls": 0,
+   "pairs": 0,
+   "coherence_mib": [
+    116.1055,
+    116.1094,
+    116.3477,
+    113.9414
+   ],
+   "coherence_median_mib": 116.1074,
+   "coherence_spread_mib": 2.4062,
+   "per_impl_kb": 13.723,
+   "window_typeck_mib": [
+    156.7695,
+    156.8555,
+    156.832,
+    154.2383
+   ],
+   "peak_mb": [
+    745.1,
+    725.7,
+    742.5,
+    756.5
+   ],
+   "e0119": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "exit_codes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "1000000-bl-nt.json",
+   "lines": 1000000,
+   "arm": "bl",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "busy",
+   "tree_digest": "73946b4756c6d16d8f168b45ef0e51141e0c8bf3b686a9b9d6519784281b5f3c",
+   "prelude_sha256": "cf09c334dd148e80659a54a8e446269beb25aa4ce9e821a759eaad7f368489e6",
+   "code_sha256": "34db050dbe65e942ea0e058acd82559f25eb5f524affeaef609c9be8a25bbd4d",
+   "concrete_impls": 86632,
+   "blanket_impls": 1,
+   "pairs": 86632,
+   "coherence_mib": [
+    703.2969
+   ],
+   "coherence_median_mib": 703.2969,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 8.313,
+   "window_typeck_mib": [
+    1225.9883
+   ],
+   "peak_mb": [
+    6122.4
+   ],
+   "e0119": [
+    0
+   ],
+   "exit_codes": [
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "1000000-nb-nt.json",
+   "lines": 1000000,
+   "arm": "nb",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "busy",
+   "tree_digest": "a05efe95f9a4f8725ca46c19c72add088fd1d1a594baa04a0da27e5cee3073d9",
+   "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+   "code_sha256": "34db050dbe65e942ea0e058acd82559f25eb5f524affeaef609c9be8a25bbd4d",
+   "concrete_impls": 86632,
+   "blanket_impls": 0,
+   "pairs": 0,
+   "coherence_mib": [
+    918.0547
+   ],
+   "coherence_median_mib": 918.0547,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 10.852,
+   "window_typeck_mib": [
+    1458.7422
+   ],
+   "peak_mb": [
+    6071.9
+   ],
+   "e0119": [
+    0
+   ],
+   "exit_codes": [
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "150000-bl-nt.json",
+   "lines": 150000,
+   "arm": "bl",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "6c637ffe52cc171d872443ce46863802270b2a38d4925cd61c9a115e2bd77649",
+   "prelude_sha256": "cf09c334dd148e80659a54a8e446269beb25aa4ce9e821a759eaad7f368489e6",
+   "code_sha256": "a83cce3124f976ff2dd88b859d799aedf03c5fe541217dcb45260f3d5f6720c0",
+   "concrete_impls": 12992,
+   "blanket_impls": 1,
+   "pairs": 12992,
+   "coherence_mib": [
+    184.4648,
+    183.6211,
+    182.9766,
+    184.3516
+   ],
+   "coherence_median_mib": 183.9863,
+   "coherence_spread_mib": 1.4883,
+   "per_impl_kb": 14.501,
+   "window_typeck_mib": [
+    230.9219,
+    230.5703,
+    229.4297,
+    230.6484
+   ],
+   "peak_mb": [
+    1063.5,
+    1063.8,
+    1051.7,
+    1060.1
+   ],
+   "e0119": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "exit_codes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "150000-blx-nt.json",
+   "lines": 150000,
+   "arm": "blx",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "3bcbea790826bce2951140d56ffbebf5f49461e36756365a8560d3d76ad366c3",
+   "prelude_sha256": "639ec7d48380b567ac8517ad4d2c0a5e74401497abdf725f362f6a8628d0fd6d",
+   "code_sha256": "a83cce3124f976ff2dd88b859d799aedf03c5fe541217dcb45260f3d5f6720c0",
+   "concrete_impls": 12992,
+   "blanket_impls": 1,
+   "pairs": 12992,
+   "coherence_mib": [
+    185.3828,
+    186.2383,
+    185.5859,
+    187.8516
+   ],
+   "coherence_median_mib": 185.9121,
+   "coherence_spread_mib": 2.4688,
+   "per_impl_kb": 14.653,
+   "window_typeck_mib": [
+    236.0781,
+    236.1445,
+    236.5781,
+    238.4609
+   ],
+   "peak_mb": [
+    865.2,
+    864.7,
+    866.1,
+    868.1
+   ],
+   "e0119": [
+    12992,
+    12992,
+    12992,
+    12992
+   ],
+   "exit_codes": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "150000-nb-nt.json",
+   "lines": 150000,
+   "arm": "nb",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "150f5c7ec02d2da29829043978b08ab72a916c84c571cfdf64aea810d6fb1e31",
+   "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+   "code_sha256": "a83cce3124f976ff2dd88b859d799aedf03c5fe541217dcb45260f3d5f6720c0",
+   "concrete_impls": 12992,
+   "blanket_impls": 0,
+   "pairs": 0,
+   "coherence_mib": [
+    177.0195,
+    178.1719,
+    176.6211,
+    177.6953
+   ],
+   "coherence_median_mib": 177.3574,
+   "coherence_spread_mib": 1.5508,
+   "per_impl_kb": 13.979,
+   "window_typeck_mib": [
+    224.2695,
+    224.6875,
+    223.9297,
+    224.6133
+   ],
+   "peak_mb": [
+    1039.6,
+    1047.5,
+    1050.2,
+    1047.1
+   ],
+   "e0119": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "exit_codes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "250000-bl-nt.json",
+   "lines": 250000,
+   "arm": "bl",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "busy",
+   "tree_digest": "eb501850bd503aad47c14aa871ddcc73b1c9ae6f99f3f6823e2f49432114aeb1",
+   "prelude_sha256": "cf09c334dd148e80659a54a8e446269beb25aa4ce9e821a759eaad7f368489e6",
+   "code_sha256": "3635be4419232258e993e10a835807c6894220b3f6fe28871d88bf2b21e2c7b7",
+   "concrete_impls": 21656,
+   "blanket_impls": 1,
+   "pairs": 21656,
+   "coherence_mib": [
+    314.1914
+   ],
+   "coherence_median_mib": 314.1914,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 14.856,
+   "window_typeck_mib": [
+    321.0547
+   ],
+   "peak_mb": [
+    1615.4
+   ],
+   "e0119": [
+    0
+   ],
+   "exit_codes": [
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "250000-blx-nt.json",
+   "lines": 250000,
+   "arm": "blx",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "busy",
+   "tree_digest": "ae5de3bcd8a054d2a07caaf0bdb8f2432ab4ca85d60a59faf6495954aae70df2",
+   "prelude_sha256": "639ec7d48380b567ac8517ad4d2c0a5e74401497abdf725f362f6a8628d0fd6d",
+   "code_sha256": "3635be4419232258e993e10a835807c6894220b3f6fe28871d88bf2b21e2c7b7",
+   "concrete_impls": 21656,
+   "blanket_impls": 1,
+   "pairs": 21656,
+   "coherence_mib": [
+    209.5625
+   ],
+   "coherence_median_mib": 209.5625,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 9.909,
+   "window_typeck_mib": [
+    309.2383
+   ],
+   "peak_mb": [
+    1381.6
+   ],
+   "e0119": [
+    21656
+   ],
+   "exit_codes": [
+    1
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "250000-nb-nt.json",
+   "lines": 250000,
+   "arm": "nb",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "busy",
+   "tree_digest": "98972eef5f31eec6d851829ea859520d52fcc8fe719bf3b2b8211cee929372f1",
+   "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+   "code_sha256": "3635be4419232258e993e10a835807c6894220b3f6fe28871d88bf2b21e2c7b7",
+   "concrete_impls": 21656,
+   "blanket_impls": 0,
+   "pairs": 0,
+   "coherence_mib": [
+    299.9766
+   ],
+   "coherence_median_mib": 299.9766,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 14.184,
+   "window_typeck_mib": [
+    306.918
+   ],
+   "peak_mb": [
+    1614.5
+   ],
+   "e0119": [
+    0
+   ],
+   "exit_codes": [
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "50000-bl-nt.json",
+   "lines": 50000,
+   "arm": "bl",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "f37d002db27461726fe4444c29e6d852765f69e6b291331549982ea75ca7b38d",
+   "prelude_sha256": "cf09c334dd148e80659a54a8e446269beb25aa4ce9e821a759eaad7f368489e6",
+   "code_sha256": "68c316d11a541b40631e606c8729e21da904e76e5c7cf5d4881a1112feaa7e09",
+   "concrete_impls": 4336,
+   "blanket_impls": 1,
+   "pairs": 4336,
+   "coherence_mib": [
+    64.1719,
+    65.2305,
+    64.4023,
+    65.1562
+   ],
+   "coherence_median_mib": 64.7793,
+   "coherence_spread_mib": 1.0586,
+   "per_impl_kb": 15.298,
+   "window_typeck_mib": [
+    81.5664,
+    82.6328,
+    81.8242,
+    82.582
+   ],
+   "peak_mb": [
+    420.2,
+    412.0,
+    424.9,
+    420.3
+   ],
+   "e0119": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "exit_codes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "50000-blx-nt.json",
+   "lines": 50000,
+   "arm": "blx",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "210e06dc29a85000374bfe62b3c7217187741859dddeffa76239c7a162e999bc",
+   "prelude_sha256": "639ec7d48380b567ac8517ad4d2c0a5e74401497abdf725f362f6a8628d0fd6d",
+   "code_sha256": "68c316d11a541b40631e606c8729e21da904e76e5c7cf5d4881a1112feaa7e09",
+   "concrete_impls": 4336,
+   "blanket_impls": 1,
+   "pairs": 4336,
+   "coherence_mib": [
+    70.3867,
+    70.3203,
+    70.3242,
+    70.3477
+   ],
+   "coherence_median_mib": 70.3359,
+   "coherence_spread_mib": 0.0664,
+   "per_impl_kb": 16.611,
+   "window_typeck_mib": [
+    93.7852,
+    93.6328,
+    93.7344,
+    93.6641
+   ],
+   "peak_mb": [
+    360.0,
+    360.3,
+    360.4,
+    361.9
+   ],
+   "e0119": [
+    4336,
+    4336,
+    4336,
+    4336
+   ],
+   "exit_codes": [
+    1,
+    1,
+    1,
+    1
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "50000-nb-nt.json",
+   "lines": 50000,
+   "arm": "nb",
+   "allocator": "no-trim",
+   "host": "poopmachine",
+   "nproc": 4,
+   "memtotal_mb": 7725,
+   "noise": "busy",
+   "tree_digest": "97955233e64cad37943c9d2b96b4b71be6846128cf78391e972013cf20b17957",
+   "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+   "code_sha256": "68c316d11a541b40631e606c8729e21da904e76e5c7cf5d4881a1112feaa7e09",
+   "concrete_impls": 4336,
+   "blanket_impls": 0,
+   "pairs": 0,
+   "coherence_mib": [
+    55.1094,
+    55.0859,
+    52.8477,
+    53.5078
+   ],
+   "coherence_median_mib": 54.2969,
+   "coherence_spread_mib": 2.2617,
+   "per_impl_kb": 12.823,
+   "window_typeck_mib": [
+    76.9766,
+    77.0195,
+    75.168,
+    75.8047
+   ],
+   "peak_mb": [
+    415.5,
+    417.0,
+    413.6,
+    424.0
+   ],
+   "e0119": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "exit_codes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "500000-bl-nt.json",
+   "lines": 500000,
+   "arm": "bl",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "quiet",
+   "tree_digest": "664f8e955216bf4e193a127108c3813d7a7cf396223b32e9203cc009d5aef408",
+   "prelude_sha256": "cf09c334dd148e80659a54a8e446269beb25aa4ce9e821a759eaad7f368489e6",
+   "code_sha256": "4cc34c007b545565f2348320cc31d6ff8031115e4157b16e7cc28b9d87f08c85",
+   "concrete_impls": 43312,
+   "blanket_impls": 1,
+   "pairs": 43312,
+   "coherence_mib": [
+    316.0078
+   ],
+   "coherence_median_mib": 316.0078,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 7.471,
+   "window_typeck_mib": [
+    579.9766
+   ],
+   "peak_mb": [
+    3131.8
+   ],
+   "e0119": [
+    0
+   ],
+   "exit_codes": [
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  },
+  {
+   "cell": "500000-nb-nt.json",
+   "lines": 500000,
+   "arm": "nb",
+   "allocator": "no-trim",
+   "host": "9323a5b6618e",
+   "nproc": 2,
+   "memtotal_mb": 12975,
+   "noise": "quiet",
+   "tree_digest": "6b3fbb530610c189c4c9c75cfaea65bfde7387ecafa91f6946b2cb3e6df0434f",
+   "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+   "code_sha256": "4cc34c007b545565f2348320cc31d6ff8031115e4157b16e7cc28b9d87f08c85",
+   "concrete_impls": 43312,
+   "blanket_impls": 0,
+   "pairs": 0,
+   "coherence_mib": [
+    304.9805
+   ],
+   "coherence_median_mib": 304.9805,
+   "coherence_spread_mib": null,
+   "per_impl_kb": 7.21,
+   "window_typeck_mib": [
+    577.8633
+   ],
+   "peak_mb": [
+    3100.6
+   ],
+   "e0119": [
+    0
+   ],
+   "exit_codes": [
+    0
+   ],
+   "rustc": [
+    "1.96.1"
+   ]
+  }
+ ],
+ "ladder": [
+  {
+   "lines": 50000,
+   "concrete_impls": 4336,
+   "pairs": 4336,
+   "host": "poopmachine",
+   "allocator": "no-trim",
+   "noise": "busy",
+   "rounds": 4,
+   "nb_mib": 54.2969,
+   "bl_mib": 64.7793,
+   "blx_mib": 70.3359,
+   "nb_spread_mib": 2.2617,
+   "bl_spread_mib": 1.0586,
+   "blx_spread_mib": 0.0664,
+   "pair_deltas_mib": [
+    9.0625,
+    10.1446,
+    11.5546,
+    11.6484
+   ],
+   "pair_term_mib": 10.8496,
+   "pair_spread_mib": 2.5859,
+   "kb_per_pair": 2.562,
+   "e0119_deltas_mib": [
+    6.2148,
+    5.0898,
+    5.9219,
+    5.1915
+   ],
+   "e0119_term_mib": 5.5567,
+   "e0119_spread_mib": 1.125,
+   "kb_per_e0119": 1.312,
+   "e0119": [
+    4336,
+    4336,
+    4336,
+    4336
+   ],
+   "peak_mb": {
+    "nb": [
+     415.5,
+     417.0,
+     413.6,
+     424.0
+    ],
+    "bl": [
+     420.2,
+     412.0,
+     424.9,
+     420.3
+    ],
+    "blx": [
+     360.0,
+     360.3,
+     360.4,
+     361.9
+    ]
+   },
+   "claimable": true,
+   "excluded_because": null
+  },
+  {
+   "lines": 100000,
+   "concrete_impls": 8664,
+   "pairs": 8664,
+   "host": "poopmachine",
+   "allocator": "no-trim",
+   "noise": "busy",
+   "rounds": 4,
+   "nb_mib": 116.1074,
+   "bl_mib": 129.7207,
+   "blx_mib": 131.9727,
+   "nb_spread_mib": 2.4062,
+   "bl_spread_mib": 2.4531,
+   "blx_spread_mib": 1.6719,
+   "pair_deltas_mib": [
+    13.1718,
+    13.6367,
+    15.3828,
+    15.7539
+   ],
+   "pair_term_mib": 14.5098,
+   "pair_spread_mib": 2.5821,
+   "kb_per_pair": 1.715,
+   "e0119_deltas_mib": [
+    3.7539,
+    2.6328,
+    -0.3711,
+    1.8711
+   ],
+   "e0119_term_mib": 2.2519,
+   "e0119_spread_mib": 4.125,
+   "kb_per_e0119": 0.266,
+   "e0119": [
+    8664,
+    8664,
+    8664,
+    8664
+   ],
+   "peak_mb": {
+    "nb": [
+     745.1,
+     725.7,
+     742.5,
+     756.5
+    ],
+    "bl": [
+     753.3,
+     737.9,
+     737.2,
+     759.5
+    ],
+    "blx": [
+     616.6,
+     616.3,
+     616.2,
+     616.1
+    ]
+   },
+   "claimable": true,
+   "excluded_because": null
+  },
+  {
+   "lines": 150000,
+   "concrete_impls": 12992,
+   "pairs": 12992,
+   "host": "poopmachine",
+   "allocator": "no-trim",
+   "noise": "busy",
+   "rounds": 4,
+   "nb_mib": 177.3574,
+   "bl_mib": 183.9863,
+   "blx_mib": 185.9121,
+   "nb_spread_mib": 1.5508,
+   "bl_spread_mib": 1.4883,
+   "blx_spread_mib": 2.4688,
+   "pair_deltas_mib": [
+    7.4453,
+    5.4492,
+    6.3555,
+    6.6563
+   ],
+   "pair_term_mib": 6.5059,
+   "pair_spread_mib": 1.9961,
+   "kb_per_pair": 0.513,
+   "e0119_deltas_mib": [
+    0.918,
+    2.6172,
+    2.6093,
+    3.5
+   ],
+   "e0119_term_mib": 2.6132,
+   "e0119_spread_mib": 2.582,
+   "kb_per_e0119": 0.206,
+   "e0119": [
+    12992,
+    12992,
+    12992,
+    12992
+   ],
+   "peak_mb": {
+    "nb": [
+     1039.6,
+     1047.5,
+     1050.2,
+     1047.1
+    ],
+    "bl": [
+     1063.5,
+     1063.8,
+     1051.7,
+     1060.1
+    ],
+    "blx": [
+     865.2,
+     864.7,
+     866.1,
+     868.1
+    ]
+   },
+   "claimable": true,
+   "excluded_because": null
+  },
+  {
+   "lines": 250000,
+   "concrete_impls": 21656,
+   "pairs": 21656,
+   "host": "9323a5b6618e",
+   "allocator": "no-trim",
+   "noise": "busy",
+   "rounds": 1,
+   "nb_mib": 299.9766,
+   "bl_mib": 314.1914,
+   "blx_mib": 209.5625,
+   "nb_spread_mib": null,
+   "bl_spread_mib": null,
+   "blx_spread_mib": null,
+   "pair_deltas_mib": [
+    14.2148
+   ],
+   "pair_term_mib": 14.2148,
+   "pair_spread_mib": 0.0,
+   "kb_per_pair": 0.672,
+   "e0119_deltas_mib": [
+    -104.6289
+   ],
+   "e0119_term_mib": -104.6289,
+   "e0119_spread_mib": 0.0,
+   "kb_per_e0119": -4.947,
+   "e0119": [
+    21656
+   ],
+   "peak_mb": {
+    "nb": [
+     1614.5
+    ],
+    "bl": [
+     1615.4
+    ],
+    "blx": [
+     1381.6
+    ]
+   },
+   "claimable": true,
+   "excluded_because": null
+  },
+  {
+   "lines": 500000,
+   "concrete_impls": 43312,
+   "pairs": 43312,
+   "host": "9323a5b6618e",
+   "allocator": "no-trim",
+   "noise": "quiet",
+   "rounds": 1,
+   "nb_mib": 304.9805,
+   "bl_mib": 316.0078,
+   "blx_mib": null,
+   "nb_spread_mib": null,
+   "bl_spread_mib": null,
+   "blx_spread_mib": null,
+   "pair_deltas_mib": [
+    11.0273
+   ],
+   "pair_term_mib": 11.0273,
+   "pair_spread_mib": 0.0,
+   "kb_per_pair": 0.261,
+   "e0119_deltas_mib": [],
+   "e0119_term_mib": null,
+   "e0119_spread_mib": null,
+   "kb_per_e0119": null,
+   "e0119": null,
+   "peak_mb": {
+    "nb": [
+     3100.6
+    ],
+    "bl": [
+     3131.8
+    ]
+   },
+   "claimable": true,
+   "excluded_because": null
+  },
+  {
+   "lines": 1000000,
+   "concrete_impls": 86632,
+   "pairs": 86632,
+   "host": "9323a5b6618e",
+   "allocator": "no-trim",
+   "noise": "busy",
+   "rounds": 1,
+   "nb_mib": 918.0547,
+   "bl_mib": 703.2969,
+   "blx_mib": null,
+   "nb_spread_mib": null,
+   "bl_spread_mib": null,
+   "blx_spread_mib": null,
+   "pair_deltas_mib": [
+    -214.7578
+   ],
+   "pair_term_mib": -214.7578,
+   "pair_spread_mib": 0.0,
+   "kb_per_pair": -2.538,
+   "e0119_deltas_mib": [],
+   "e0119_term_mib": null,
+   "e0119_spread_mib": null,
+   "kb_per_e0119": null,
+   "e0119": null,
+   "peak_mb": {
+    "nb": [
+     6071.9
+    ],
+    "bl": [
+     6122.4
+    ]
+   },
+   "claimable": false,
+   "excluded_because": "the pair term reverses sign (-214.76 MiB): the arm with the pairs read cheaper than the arm without them"
+  }
+ ],
+ "decomposition": {
+  "host": "poopmachine",
+  "points": 3,
+  "slope_kb_per_pair": -0.5139,
+  "intercept_mib": 14.9695,
+  "max_residual_mib": 3.888,
+  "max_residual_pct": 29.88,
+  "rungs": [
+   50000,
+   100000,
+   150000
+  ],
+  "held_out_lines": 150000,
+  "held_out_predicted_mib": 18.17,
+  "held_out_measured_mib": 6.5059,
+  "held_out_residual_pct": 179.28,
+  "pair_ratio": 2.996,
+  "delta_ratio": 0.6,
+  "quadratic_delta_ratio": 8.978,
+  "linear_predicted_top_mib": 10.9874,
+  "quadratic_predicted_top_mib": 10.9806,
+  "top_measured_mib": 6.5059
+ },
+ "index": {
+  "key_table_1_5x_1m": 1.1491,
+  "key_only_1m": 0.5107,
+  "per_trait_sorted_list_1m": 0.2554,
+  "blanket_children_vec_1m": 0.2554,
+  "pairs_at_30k": 30000,
+  "key_table_1_5x_30k": 1.08,
+  "sorted_list_30k": 0.24,
+  "pair_term_low_mib": 6.5059,
+  "pair_term_high_mib": 14.5098,
+  "pairs_low": 4336,
+  "pairs_high": 43312,
+  "pairs_ratio": 9.989,
+  "device_delta_ratio": 0.6,
+  "pairs_equal_impls": true,
+  "blanket_pairs_pruned_by_head": 0
+ },
+ "noise_levels": [
+  "busy",
+  "quiet"
+ ]
+}

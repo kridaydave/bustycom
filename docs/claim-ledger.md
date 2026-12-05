@@ -197,7 +197,10 @@ eight ship the artifact a rendered block is derived from, and all eight ship the
 re-derives it; every checker was run here. A ninth, `experiments/generics-cost` (KRI-21), sits here
 too: its sessions are 2026-12-04's, it was cited for weeks before it was committed, and it is the
 only one whose check runs inside `./busty selftest`. A tenth, `experiments/codegen-feed` (#44), is the
-first codegen measurement in the section that is not a 1M one: it has two rungs and says so. The 1M baseline (`experiments/1m-baseline`, #19) closes the
+first codegen measurement in the section that is not a 1M one: it has two rungs and says so. An
+eleventh, `experiments/typeck-blanket` (#51), prices the case `docs/typeck-per-item.md` §2 named and
+could not price — the crate whose trait has a blanket impl, so that every concrete impl of it is a
+candidate pair. The 1M baseline (`experiments/1m-baseline`, #19) closes the
 section: §8's PG-1 and PG-3 quote two of its numbers, and its own page carries more.
 
 | # | Claim as worded | Artifact | Status | Reproduce |
@@ -412,6 +415,16 @@ which is the limit the row below records.
 | CF-5 | "the 1M rung … is therefore **not in the table**, and **no 1M number is claimed here**" | README §"Basis"/"Rungs" and §"Not a 1M result"; the artifact's `fixtures` and `summary.per_rung` hold two rungs and no third | measured (the limit is stated, and it is the one this page's numbers must not be carried past) | `grep -c "no 1M number is claimed" experiments/codegen-feed/README.md` |
 | CF-6 | the block re-derives, and a figure that moves is caught | `scripts/check_render.py --mutate` — ran here: `{"ok": true, "problems": [], "mutations": {"block_caught": 56, "block_missed": 0, "prose_caught": 8, "prose_missed": 0}}`; it re-renders the block from `feed.json` and mutates the block's figures and the prose's | measured | `python3 experiments/codegen-feed/scripts/check_render.py --mutate` |
 
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| TB-1 | the blanket impl adds **+6.51 to +14.51 MiB** to `coherence_checking`'s window, and the term does not grow as the pair count rises tenfold | `experiments/typeck-blanket/artifact.json` `ladder[].pair_term_mib` (paired per round; 4 rounds per device rung, 1 per Colab rung) | measured, `noise.level: busy` on the device | `python3 -m unittest harness.tests.test_typeck_blanket` |
+| TB-2 | `pairs` equals the concrete impl count at every rung, **4,336 to 86,632**; `nb`, whose blanket impl is for a trait nothing implements, has none | the same `ladder[].pairs` / `concrete_impls` | measured (counted at generation) | same test, `test_the_pair_counts_are_the_crate_s_impls` |
+| TB-3 | the 1M rung's pair term reverses sign (**-214.76 MiB**) and the rung is excluded from the fit, printed with its reason | `ladder[5]` `claimable: false`, `excluded_because` | measured, not used — a window that is not well-conditioned at 6.3 GB on a 12.7 GB VM | same test, `test_the_pair_term_does_not_track_the_pair_count` |
+| TB-4 | a `SimplifiedType` index costs **1.15 MB** at 1M (16 B key + 8 B impl, 1.5x capacity) and a per-trait sorted `Vec<DefId>` **0.26 MB**, both inside R1's 2.7 MB; a head index prunes **0** blanket pairs | `artifact.json` `index` | judgement, layout arithmetic (±2x, the same band the note carries) | `python3 -c "import json;print(json.load(open('experiments/typeck-blanket/artifact.json'))['index'])"` |
+| TB-5 | `blx` emits **one E0119 per concrete impl** in every round (4,336 / 8,664 / 12,992 / 21,656) | `cells/*-blx-*` `e0119_per_rep`; the sweep refuses the cell otherwise | measured | same test, `test_blx_emitted_one_e0119_per_concrete_impl_every_round` |
+| TB-6 | the three arms at a rung are one crate but for `src/prelude.rs`: the prelude-free digest is the same bytes in all three | `cells[].code_sha256` (identical), `prelude_sha256` and `tree_digest` (distinct) | measured (digests recorded at generation) | same test, `test_the_arms_at_a_rung_are_one_crate_but_the_prelude` |
+
+
 ## 8. Programme numbers quoted outside the repo
 
 These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appears in a README; the rest are programme figures outside the docs this ledger covers.
@@ -546,9 +559,10 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | runtime dialect cost (§7, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
 | per-item typechecking note (§7, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
 | codegen feed (§7, 6 rows) | 5 (CF-1, 3, 4, 5, 6) | 1 (CF-2) | 0 | 0 |
+| blanket case (§7, 6 rows) | 5 (TB-1, 2, 3, 5, 6; TB-4 is judgement, layout) | 0 | 0 | 0 |
 | 1M baseline (§7, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
 | programme numbers (11 rows) | 8 (PG-1, 3, 6, 6a, 6b, 7, 8, 9) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total (203 rows)** | **174** | **20** | **6** | **3** |
+| **total (209 rows)** | **179** | **20** | **6** | **3** |
 
 **What the §7 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and
