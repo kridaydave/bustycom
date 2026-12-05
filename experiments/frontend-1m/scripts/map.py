@@ -14,7 +14,11 @@ class. `-Zinput-stats` prints, for the expanded AST and for HIR, the byte total
 of every node class as `count * size_of` in the compiler that is running, so
 those rows are measurements of those objects and not of anything else. Whatever
 a window holds that no instrument names stays a window: its bytes are measured,
-its composition is not, and every row says which of the two it is.
+its composition is not, and every row says which of the two it is. The one such
+window whose composition has since been measured is the expanded AST's: its
+residual row is named from `experiments/ast-window/split.json` — the artifact
+that split the same 1M tree — so its label moves when that artifact moves, and a
+composition that no longer reconciles to this map's window fails the build.
 
   map.py --arms 250000=a.json --arms 500000=b.json --arms 1000000=c.json \\
          --store store-1m.json --out out
@@ -59,7 +63,7 @@ WINDOWS = [
 WINDOW_TEXT = {
     "floor": "the rustc process itself: loader, argv, the driver's own allocations",
     "parse": "source text, token streams, the source map's line tables",
-    "expand": "expanded AST: nodes, slice backing, idents, spans",
+    "expand": "expanded AST: node structs, then container backing, attribute token text, source and names (`experiments/ast-window/` splits it)",
     "resolve": "name resolution: def maps, imports, and the decoded std metadata it loads",
     "lower": "HIR lowering, net: the AST is dropped module by module as HIR is built",
     "typeck": "type checking: `Ty` interner, inference tables, `TypeckResults`",
@@ -70,6 +74,15 @@ WINDOW_TEXT = {
     "metadata": "rmeta encode: sections built, then freed",
     "codegen_start": "the boundary itself: RSS when `codegen_crate` starts",
 }
+
+# The expanded AST window's own composition. `-Zinput-stats` names only the node
+# structs inside that window; what the rest of it holds was measured in
+# `experiments/ast-window/` on the same 1M tree, so the residual row's name is
+# rendered from that artifact rather than typed here.
+AST_WINDOW = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                           os.pardir, os.pardir, "ast-window", "split.json"))
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     os.pardir, os.pardir, os.pardir))
 
 # What the flat store already covers, and what a rewrite has to design. The
 # store rows are its own arenas at 1,000,000 lines (`store-1m.json`, from the CI
@@ -90,6 +103,58 @@ COVERAGE = {
     "symbols": ("new", "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"),
     "metadata": ("covered", "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"),
 }
+
+
+def _share_range(part):
+    if part["share_low_pct"] == part["share_high_pct"]:
+        return "%g" % part["share_low_pct"]
+    return "%g-%g" % (part["share_low_pct"], part["share_high_pct"])
+
+
+def expand_composition(path=None):
+    """The expand window's composition, out of `experiments/ast-window/`.
+
+    The residual row is the window less the AST node structs, and this is what
+    that residual is made of: container and allocator backing, source text,
+    interned name text and attribute token streams — each with the range its own
+    artifact publishes, as a share of the same 1M window. The nested `of which`
+    row (the span field inside each node) is part of the node row, not of the
+    residual, and is skipped.
+    """
+    path = path or AST_WINDOW
+    with open(path) as f:
+        split = json.load(f)
+    window = split["window_1m"]
+    for key in ("reconciles_low_mb", "reconciles_high_mb"):
+        if key in window and abs(window[key] - window["window_mb"]) > 0.5:
+            raise SystemExit("map: %s's rows reconcile to %.1f MB and it calls its window "
+                             "%.1f MB — that split is of another window"
+                             % (path, window[key], window["window_mb"]))
+    parts = []
+    for row in window["rows"]:
+        name = row["component"].strip()
+        if name.startswith("of which"):
+            continue
+        lo = row.get("mb_low", row.get("mb"))
+        hi = row.get("mb_high", row.get("mb"))
+        parts.append({"component": name, "mb_low": lo, "mb_high": hi,
+                      "share_low_pct": round(100.0 * lo / window["window_mb"], 1),
+                      "share_high_pct": round(100.0 * hi / window["window_mb"], 1),
+                      "label": row["label"]})
+    return {"source": os.path.relpath(path, ROOT).replace(os.sep, "/"),
+            "directory": os.path.dirname(os.path.relpath(path, ROOT).replace(os.sep, "/")),
+            "window_mb": window["window_mb"], "parts": parts}
+
+
+def expand_rest_class(comp):
+    """The residual row's name: the composition's own rows, as shares."""
+    named = []
+    for part in comp["parts"][1:]:
+        text = (part["component"].replace(" for those nodes", "")
+                .replace(" resident in the window", ""))
+        named.append("%s %s%%" % (text, _share_range(part)))
+    return ("expanded AST -- the rest of the window: %s (1M composition, `%s/`)"
+            % (", ".join(named), comp["directory"]))
 
 
 def mb(kb):
@@ -243,7 +308,7 @@ def coverage(live_rows, all_rows, store):
                                   "preds_bytes")}, "rows": out}
 
 
-def rung(arms, store=None):
+def rung(arms, store=None, comp=None):
     # The ledger's arm is the one without `-Zself-profile`: that instrument
     # records an event per query and inflates the peak (measured at 1M: 10,394 MB
     # with it, 8,390 MB without). Where a rung was measured both ways, the map
@@ -277,11 +342,12 @@ def rung(arms, store=None):
             rows.append(_row("expanded AST -- nodes", ast_kb, peak_kb, w, live,
                              "-Zinput-stats: count x size_of over every AST node",
                              "measured", True, **common))
-            rows.append(_row("expanded AST -- slice backing, idents, spans",
+            rows.append(_row(expand_rest_class(comp),
                              delta - ast_kb, peak_kb, w, live,
                              "expand window (time-passes) minus the AST node row",
-                             "measured (difference of two measured readings)",
-                             False, **common))
+                             "measured (difference of two measured readings); its split "
+                             "inside is `%s/`'s, not this directory's" % comp["directory"],
+                             False, expand_composition=comp, **common))
         elif w == "lower" and stats["hir_bytes"]:
             hir_kb = int(stats["hir_bytes"] // 1024)
             rows.append(_row("HIR -- nodes", hir_kb, peak_kb, w, live,
@@ -397,6 +463,7 @@ def baseline_peaks(paths, lines="1000000"):
 
 
 def build(args):
+    comp = expand_composition(getattr(args, "ast_window", None))
     rungs = {}
     store = None
     if args.store and os.path.exists(args.store):
@@ -405,9 +472,14 @@ def build(args):
     for spec in args.arms:
         tier, path = spec.split("=", 1)
         with open(path) as f:
-            rungs[int(tier)] = rung(json.load(f), store)
+            rungs[int(tier)] = rung(json.load(f), store, comp)
     tiers = sorted(rungs)
     base = rungs[tiers[-1]]
+    here = round(sum(r["mb"] for r in base["rows"] if r["window"] == "expand"), 1)
+    if abs(here - comp["window_mb"]) > max(0.5, 0.005 * comp["window_mb"]):
+        raise SystemExit("map: %s splits a %.1f MB expand window and this arm measures "
+                         "%.1f MB — the residual row's label would describe another window"
+                         % (comp["source"], comp["window_mb"], here))
     slopes = {}
     for row in base["rows"]:
         ys = []
@@ -585,6 +657,8 @@ def main(argv=None):
     ap.add_argument("--arms", action="append", default=[],
                     help="LINES=path to an arms JSON, one per rung")
     ap.add_argument("--store", help="the flat store's 1M rows (store-1m.json)")
+    ap.add_argument("--ast-window", dest="ast_window",
+                    help="the expanded AST window's split (default experiments/ast-window/split.json)")
     ap.add_argument("--baseline-logs", nargs="*", default=[],
                     help="logs of a previous 1M measurement, for the peak cross-check")
     ap.add_argument("--out", default=".", help="directory for map.json and the tables")
@@ -593,7 +667,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not args.arms:
         ap.error("--arms is required")
-    built = build(args)
+    try:
+        built = build(args)
+    except FileNotFoundError as exc:
+        print(json.dumps({"error": "the expanded AST window's split is not there: %s" % exc}))
+        return 2
     os.makedirs(args.out, exist_ok=True)
     path = os.path.join(args.out, "map.json")
     if args.check:

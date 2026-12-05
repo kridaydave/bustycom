@@ -1602,7 +1602,11 @@
   "droppable_measured_mb": 38.7,
   "droppable_arithmetic_mb": 152.1,
   "typeckresults_mb_at_rung": 20.3,
-  "typeckresults_note": "73 B/node x 291906 nodes at 100000 lines; the same per-node cost at the tier's 1M node count would be 203.2 MB"
+  "typeckresults_note": "73 B/node x 291906 nodes at 100000 lines; the same per-node cost at the tier's 1M node count would be 203.2 MB",
+  "typeckresults_1m_window_scaled_mb": 113.3,
+  "typeckresults_1m_node_scaled_mb": 203.2,
+  "typeckresults_1m_disagreement": 1.79,
+  "droppable_arithmetic_node_scaled_mb": 241.9
  },
  "ladder": [
   {

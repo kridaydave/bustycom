@@ -130,7 +130,7 @@
       "own_delta_kb": 379364,
       "pass": "macro_expand_crate",
       "edge": "end",
-      "what": "expanded AST: nodes, slice backing, idents, spans"
+      "what": "expanded AST: node structs, then container backing, attribute token text, source and names (`experiments/ast-window/` splits it)"
      },
      {
       "window": "resolve",
@@ -262,15 +262,62 @@
      "own_delta_mb": 370.5
     },
     {
-     "class": "expanded AST -- slice backing, idents, spans",
+     "class": "expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`)",
      "mb": 280.0,
      "kb": 286726,
      "share_pct": 17.41,
      "window": "expand",
      "live_at_peak": true,
      "instrument": "expand window (time-passes) minus the AST node row",
-     "label": "measured (difference of two measured readings)",
+     "label": "measured (difference of two measured readings); its split inside is `experiments/ast-window/`'s, not this directory's",
      "named_class": false,
+     "expand_composition": {
+      "source": "experiments/ast-window/split.json",
+      "directory": "experiments/ast-window",
+      "window_mb": 1424.18,
+      "parts": [
+       {
+        "component": "AST node structs",
+        "mb_low": 381.09,
+        "mb_high": 381.09,
+        "share_low_pct": 26.8,
+        "share_high_pct": 26.8,
+        "label": "measured"
+       },
+       {
+        "component": "container and allocator backing for those nodes",
+        "mb_low": 756.93,
+        "mb_high": 902.63,
+        "share_low_pct": 53.1,
+        "share_high_pct": 63.4,
+        "label": "difference"
+       },
+       {
+        "component": "source text resident in the window",
+        "mb_low": 25.82,
+        "mb_high": 25.82,
+        "share_low_pct": 1.8,
+        "share_high_pct": 1.8,
+        "label": "extrapolated: slope measured, size measured"
+       },
+       {
+        "component": "interned identifier and attribute text",
+        "mb_low": 7.18,
+        "mb_high": 7.18,
+        "share_low_pct": 0.5,
+        "share_high_pct": 0.5,
+        "label": "extrapolated: slope measured, census derived"
+       },
+       {
+        "component": "attribute token streams",
+        "mb_low": 107.46,
+        "mb_high": 253.16,
+        "share_low_pct": 7.5,
+        "share_high_pct": 17.8,
+        "label": "extrapolated: slopes measured at two rungs, as a range"
+       }
+      ]
+     },
      "store": "new",
      "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
      "own_delta_mb": 370.5
@@ -832,7 +879,7 @@
       "own_delta_kb": 730308,
       "pass": "macro_expand_crate",
       "edge": "end",
-      "what": "expanded AST: nodes, slice backing, idents, spans"
+      "what": "expanded AST: node structs, then container backing, attribute token text, source and names (`experiments/ast-window/` splits it)"
      },
      {
       "window": "resolve",
@@ -964,15 +1011,62 @@
      "own_delta_mb": 713.2
     },
     {
-     "class": "expanded AST -- slice backing, idents, spans",
+     "class": "expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`)",
      "mb": 527.4,
      "kb": 540050,
      "share_pct": 16.97,
      "window": "expand",
      "live_at_peak": true,
      "instrument": "expand window (time-passes) minus the AST node row",
-     "label": "measured (difference of two measured readings)",
+     "label": "measured (difference of two measured readings); its split inside is `experiments/ast-window/`'s, not this directory's",
      "named_class": false,
+     "expand_composition": {
+      "source": "experiments/ast-window/split.json",
+      "directory": "experiments/ast-window",
+      "window_mb": 1424.18,
+      "parts": [
+       {
+        "component": "AST node structs",
+        "mb_low": 381.09,
+        "mb_high": 381.09,
+        "share_low_pct": 26.8,
+        "share_high_pct": 26.8,
+        "label": "measured"
+       },
+       {
+        "component": "container and allocator backing for those nodes",
+        "mb_low": 756.93,
+        "mb_high": 902.63,
+        "share_low_pct": 53.1,
+        "share_high_pct": 63.4,
+        "label": "difference"
+       },
+       {
+        "component": "source text resident in the window",
+        "mb_low": 25.82,
+        "mb_high": 25.82,
+        "share_low_pct": 1.8,
+        "share_high_pct": 1.8,
+        "label": "extrapolated: slope measured, size measured"
+       },
+       {
+        "component": "interned identifier and attribute text",
+        "mb_low": 7.18,
+        "mb_high": 7.18,
+        "share_low_pct": 0.5,
+        "share_high_pct": 0.5,
+        "label": "extrapolated: slope measured, census derived"
+       },
+       {
+        "component": "attribute token streams",
+        "mb_low": 107.46,
+        "mb_high": 253.16,
+        "share_low_pct": 7.5,
+        "share_high_pct": 17.8,
+        "label": "extrapolated: slopes measured at two rungs, as a range"
+       }
+      ]
+     },
      "store": "new",
      "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
      "own_delta_mb": 713.2
@@ -1534,7 +1628,7 @@
       "own_delta_kb": 1453476,
       "pass": "macro_expand_crate",
       "edge": "end",
-      "what": "expanded AST: nodes, slice backing, idents, spans"
+      "what": "expanded AST: node structs, then container backing, attribute token text, source and names (`experiments/ast-window/` splits it)"
      },
      {
       "window": "resolve",
@@ -1666,15 +1760,62 @@
      "own_delta_mb": 1419.4
     },
     {
-     "class": "expanded AST -- slice backing, idents, spans",
+     "class": "expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`)",
      "mb": 1043.1,
      "kb": 1068120,
      "share_pct": 17.12,
      "window": "expand",
      "live_at_peak": true,
      "instrument": "expand window (time-passes) minus the AST node row",
-     "label": "measured (difference of two measured readings)",
+     "label": "measured (difference of two measured readings); its split inside is `experiments/ast-window/`'s, not this directory's",
      "named_class": false,
+     "expand_composition": {
+      "source": "experiments/ast-window/split.json",
+      "directory": "experiments/ast-window",
+      "window_mb": 1424.18,
+      "parts": [
+       {
+        "component": "AST node structs",
+        "mb_low": 381.09,
+        "mb_high": 381.09,
+        "share_low_pct": 26.8,
+        "share_high_pct": 26.8,
+        "label": "measured"
+       },
+       {
+        "component": "container and allocator backing for those nodes",
+        "mb_low": 756.93,
+        "mb_high": 902.63,
+        "share_low_pct": 53.1,
+        "share_high_pct": 63.4,
+        "label": "difference"
+       },
+       {
+        "component": "source text resident in the window",
+        "mb_low": 25.82,
+        "mb_high": 25.82,
+        "share_low_pct": 1.8,
+        "share_high_pct": 1.8,
+        "label": "extrapolated: slope measured, size measured"
+       },
+       {
+        "component": "interned identifier and attribute text",
+        "mb_low": 7.18,
+        "mb_high": 7.18,
+        "share_low_pct": 0.5,
+        "share_high_pct": 0.5,
+        "label": "extrapolated: slope measured, census derived"
+       },
+       {
+        "component": "attribute token streams",
+        "mb_low": 107.46,
+        "mb_high": 253.16,
+        "share_low_pct": 7.5,
+        "share_high_pct": 17.8,
+        "label": "extrapolated: slopes measured at two rungs, as a range"
+       }
+      ]
+     },
      "store": "new",
      "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
      "own_delta_mb": 1419.4
@@ -2173,7 +2314,7 @@
    },
    "flat": false
   },
-  "expanded AST -- slice backing, idents, spans": {
+  "expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`)": {
    "mb_by_lines": {
     "250000": 280.0,
     "500000": 527.4,

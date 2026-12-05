@@ -340,6 +340,18 @@ def build(args):
                                "the tier's 1M node count would be %.1f MB"
                                % (TYCKRES_BYTES_PER_NODE, base_nt["nodes"], base_nt["lines"],
                                   tyckres_mb * 10)),
+        # The one term with two readings at 1M. Both are carried: the rung's
+        # 20.3 MB, scaled either by the window's own growth (the basis every
+        # other part of this attribution uses) or by the crate's node count
+        # growing with its lines. They disagree by the ratio printed here, and
+        # the arithmetic ceiling uses the first, so the second is published
+        # beside it rather than dropped.
+        "typeckresults_1m_window_scaled_mb": round(window_1m * round(tyckres_mb, 1) / window, 1),
+        "typeckresults_1m_node_scaled_mb": round(tyckres_mb * 10, 1),
+        "typeckresults_1m_disagreement": round(
+            (tyckres_mb * 10) / (window_1m * tyckres_mb / window), 2),
+        "droppable_arithmetic_node_scaled_mb": round(
+            window_1m * per_call_mb / window + tyckres_mb * 10, 1),
     }
 
 
@@ -604,12 +616,31 @@ def render(split):
                    % ("/".join(str(r) for r in of["fit_rungs"]), of["hold_out_lines"],
                       of["predicted_mb"], of["measured_mb"], of["residual_mb"],
                       of["residual_pct"]))
-    out.append("Droppable when a function's check completes: %s MB of %s MB measured "
-               "(%s%%), at most %s MB by the layout arithmetic for `TypeckResults` (%s%%)."
+    call = [p for p in split["composition"]
+            if p["component"].startswith("of which generic calls")][0]
+    out.append("Droppable when a function's check completes: **%s MB** of the map's **%s MB** 1M "
+               "window (%s%%), **carried** from the %s-line rung — where the inference and "
+               "substitution share is %s MB of a %s MB window, measured — onto that window by the "
+               "measured share, not measured there."
                % (a["droppable_measured_mb"], a["window_mb_1m"],
                   round(100.0 * a["droppable_measured_mb"] / a["window_mb_1m"], 1),
-                  a["droppable_arithmetic_mb"],
-                  round(100.0 * a["droppable_arithmetic_mb"] / a["window_mb_1m"], 1)))
+                  "{:,}".format(split["family_rung"]), call["mb"],
+                  split["composition_total_mb"]))
+    out.append("Its ceiling, adding `TypeckResults` to the same carried share, is **%s MB** (%s%%), "
+               "and `TypeckResults` is the one term with two 1M readings, %sx apart: **%s MB** "
+               "window-scaled (the rung's %s MB carried by the window's own growth) against "
+               "**%s MB** node-scaled (%d B per node over the rung's node count ten times over). "
+               "This line uses the window-scaled reading, because every other part of this "
+               "attribution is a rung share carried by the window's measured growth and a "
+               "node-scaled term would not sum with them; on the node-scaled reading the ceiling "
+               "is **%s MB** (%s%%)."
+               % (a["droppable_arithmetic_mb"],
+                  round(100.0 * a["droppable_arithmetic_mb"] / a["window_mb_1m"], 1),
+                  a["typeckresults_1m_disagreement"],
+                  a["typeckresults_1m_window_scaled_mb"], a["typeckresults_mb_at_rung"],
+                  a["typeckresults_1m_node_scaled_mb"], TYCKRES_BYTES_PER_NODE,
+                  a["droppable_arithmetic_node_scaled_mb"],
+                  round(100.0 * a["droppable_arithmetic_node_scaled_mb"] / a["window_mb_1m"], 1)))
     return "\n".join(out)
 
 
