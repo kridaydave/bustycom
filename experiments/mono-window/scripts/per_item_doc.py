@@ -63,8 +63,14 @@ class Refused(Exception):
 
 
 def _load(*parts):
-    with open(os.path.join(ROOT, *parts)) as f:
-        return json.load(f)
+    path = os.path.join(ROOT, *parts)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except OSError as why:
+        raise Refused("cannot read %s: %s" % (os.path.relpath(path, ROOT), why))
+    except ValueError as why:
+        raise Refused("%s is not JSON: %s" % (os.path.relpath(path, ROOT), why))
 
 
 def _mean(xs):
@@ -342,13 +348,14 @@ def page(art):
       "And it is **not** a sum of per-item costs, so it cannot be scaled down per item by arithmetic: "
       "splitting it needs an instrument this host does not have. **Nothing here says how much of it is "
       "body-derived.** The optimizer axis prices one component and one only — turning the passes off "
-      "removes %s MB of %s MB, %s%% of the window at 2 statements — and an 11.0%% reading cannot bound "
+      "removes %s MB of %s MB, %s%% of the window at 2 statements — and a %s%% reading cannot bound "
       "\"most\", the more so because the same axis inverts at 32 statements and because the per-item "
       "rate's own direction (%s kB at 2 statements against %s kB at 32) argues against reading body "
       "derivation off it. The rest of the body's cost, the interned copy the optimizer hands back, is "
       "not separated from anything on this host."
       % (n(f["window_mb"]), n(_b(d["mir0"]["p12000-s2"]["delta_kb"])),
          n(_b(d["mir0"]["p12000-s2"]["base_kb"])), n(d["mir0"]["p12000-s2"]["share_pct"], 1),
+         n(d["mir0"]["p12000-s2"]["share_pct"], 1),
          n(arms["p12000-s2"]["per_item_kb"]), n(arms["p12000-s32"]["per_item_kb"])))
     A("")
     A("At 32 statements the optimizer axis inverts — with the passes off the window is %s MB against "
@@ -400,8 +407,8 @@ def page(art):
     A("")
     A("| number | artifact | rung |")
     A("|---|---|---|")
-    A("| %s MB window, %s MB no-instance floor, %s MB set, %s MB clones (clones **carried** from the "
-      "map's generic window) | `experiments/mono-window/split.json` | 1,000,000 lines, Colab CPU "
+    A("| %s MB window (**carried** from the front-end map), %s MB no-instance floor, %s MB set, %s MB "
+      "clones (also **carried**) | `experiments/mono-window/split.json` | 1,000,000 lines, Colab CPU "
       "runtime, with the 250k and 500k rungs behind the clone share |"
       % (n(f["map_window_mb"]), n(f["window_mb"]), n(f["set_mb"]), n(f["clones_mb"])))
     A("| %s mono items and the open/close/partition boundaries | `experiments/mono-window/cells-tier-1000000.json` | "
