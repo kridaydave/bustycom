@@ -31,7 +31,7 @@
    "denominator": 16307,
    "unit": "B per distinct identifier",
    "bytes_per_unit": 75.23,
-   "note": "one unique local per item; nodes and statements unchanged",
+   "note": "six unique locals per item; nodes and statements unchanged",
    "repeat_spread_mb": 1.0,
    "status": "measured",
    "rung": 100000
@@ -43,7 +43,7 @@
    "denominator": 674178,
    "unit": "B per byte of distinct identifier text",
    "bytes_per_unit": 6.19,
-   "note": "45-character locals against 2-5; the long names also add ~2%% distinct names (the short ones collide with the fixture's own), which is 0.6%% of this movement at ~75 B per name and is inside the spread",
+   "note": "45-character locals against 2-5; the long names also add ~2% distinct names (the short ones collide with the fixture's own), which is 0.6% of this movement at ~75 B per name and is inside the spread",
    "repeat_spread_mb": 1.0,
    "status": "measured",
    "rung": 100000
@@ -1285,7 +1285,7 @@
   "predicted_residual_mb": 1029.39,
   "measured_residual_mb": 1043.09,
   "error_pct": 1.33,
-  "label": "extrapolated (the 1M window total and node row are measured; the split inside it is priced from the 250k-500k levers)"
+  "label": "extrapolated (the 1M window total and node row are measured; the split inside it is priced from slopes measured at 100k, 250k and 500k)"
  },
  "window_1m": {
   "window_mb": 1424.18,
@@ -1308,7 +1308,7 @@
     "component": "container and allocator backing for those nodes",
     "mb_low": 756.93,
     "mb_high": 902.63,
-    "basis": "the window less every named row below (a range, because the attribute row is one)",
+    "basis": "the window less the node, source, name and attribute rows (a range, because the attribute row is one)",
     "label": "difference",
     "design": "streamed: it is the tree's own per-node allocation, so it leaves with the tree; nothing else in the compiler reads it."
    },
@@ -1359,7 +1359,7 @@
    "predicted_residual_mb": 1029.39,
    "measured_residual_mb": 1043.09,
    "error_pct": 1.33,
-   "label": "extrapolated (the 1M window total and node row are measured; the split inside it is priced from the 250k-500k levers)"
+   "label": "extrapolated (the 1M window total and node row are measured; the split inside it is priced from slopes measured at 100k, 250k and 500k)"
   }
  },
  "design": [

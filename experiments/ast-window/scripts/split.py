@@ -236,8 +236,8 @@ def composition(split, anchor, census):
                    "node, not the tree."},
         {"component": "container and allocator backing for those nodes",
          "mb_low": backing_lo, "mb_high": backing_hi,
-         "basis": "the window less every named row below (a range, because the "
-                  "attribute row is one)",
+         "basis": "the window less the node, source, name and attribute rows (a range, "
+                  "because the attribute row is one)",
          "label": "difference",
          "design": "streamed: it is the tree's own per-node allocation, so it leaves with "
                    "the tree; nothing else in the compiler reads it."},
@@ -297,7 +297,8 @@ def held_out(split, anchor):
             "measured_residual_mb": round(measured, 2),
             "error_pct": round(100.0 * (measured - pred) / pred, 2),
             "label": "extrapolated (the 1M window total and node row are measured; the "
-                     "split inside it is priced from the 250k-500k levers)"}
+                     "split inside it is priced from slopes measured at 100k, 250k and "
+                     "500k)"}
 
 
 def design_rows(split):
@@ -370,13 +371,13 @@ def build(args):
             prim, spre, a="base", b="names-locals",
             da=lambda c: c["distinct_names"], db=lambda c: c["distinct_names"],
             unit="B per distinct identifier",
-            note="one unique local per item; nodes and statements unchanged"),
+            note="six unique locals per item; nodes and statements unchanged"),
         "name_text": lever(
             prim, spre, a="names-locals", b="names-locals-long",
             da=lambda c: c["distinct_bytes"], db=lambda c: c["distinct_bytes"],
             unit="B per byte of distinct identifier text",
-            note="45-character locals against 2-5; the long names also add ~2%% distinct "
-                 "names (the short ones collide with the fixture's own), which is 0.6%% of "
+            note="45-character locals against 2-5; the long names also add ~2% distinct "
+                 "names (the short ones collide with the fixture's own), which is 0.6% of "
                  "this movement at ~75 B per name and is inside the spread"),
         "attribute_light": lever(
             prim, spre, a="base", b="attrs-1",
@@ -518,10 +519,12 @@ def render_composition(split):
     lines.append("")
     h = c["held_out"]
     lines.append("The 1M total and the node row are measured on the fixture in "
-                 "`experiments/frontend-1m/arms-1000000.json`; every row below the node row is an "
-                 "extrapolation from a slope this directory measured, and its basis names the "
-                 "rung that measured it (the source and name slopes come from the 100k rung, "
-                 "which is the only one with those cells; the attribute range spans rungs). The "
+                 "`experiments/frontend-1m/arms-1000000.json`; the span row is a count times a "
+                 "compiler constant and the backing row is the difference, while the source, "
+                 "name and attribute rows are extrapolations from slopes this directory "
+                 "measured, each basis naming the rung that measured it (source and names from "
+                 "the 100k rung, the only one with those cells; the attribute range spans "
+                 "rungs). The "
                  "held-out error of the residual model against this same window is **%s%%** of "
                  "the non-node residual (%s MB predicted, %s MB measured). Nodes, source, names "
                  "and attributes are together "
