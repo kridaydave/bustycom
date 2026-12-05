@@ -2,17 +2,20 @@
 """Fail on a citation of a document that is neither here nor named as elsewhere.
 
 Five files in this repository cited `plans/rustc-memory-speed-plan.md` and two
-cited `reports/m5-flat-bundle.md` / `reports/s3-10x-programme.md`, and none of
-those paths has ever existed here: the programme plan and the reports it rests
-on live in the Busting Bro drive. A reader who follows the citation finds
-nothing, and nothing failed, because the claim ledger checks numbers and has
-never checked a path.
+cited `reports/m5-flat-bundle.md` / `reports/s3-10x-programme.md` — all of them
+in the Busting Bro drive, where the programme plan and the reports it rests on
+live, and none of them in this repository. A reader who follows the citation
+finds nothing, and nothing failed, because the claim ledger checks numbers and
+has never checked a path.
 
-The rule is one rule over the whole file, with no exemption list: every `plans/`
-or `reports/` path a tracked file cites either exists in the repository, or that
-file names the drive somewhere (`~/.capy/drive/` or `Busting Bro drive`). A file
-that cites an external document without ever saying where it is fails, which is
-what each of the seven instances did.
+The rule is one rule over the whole tree, with no exemption list: every
+`plans/` or `reports/` path a tracked file cites either exists in the
+repository, or the drive is named within two lines of that citation
+(`~/.capy/drive/`, `Busting Bro` or `crew drive` — the three ways the tree
+writes it). Proximity is the point: a file that mentions the drive in one
+paragraph and cites a ghost in another still fails, which a file-wide marker
+would let through. All nine instances this repository carried cited an external
+document with the drive named nowhere near it.
 
   ./scripts/check_citations.py            # the whole tree at this head
   ./scripts/check_citations.py --root DIR # a directory of files, for a test
@@ -32,6 +35,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 TEXT_SUFFIXES = (".md", ".py", ".rs", ".yml", ".yaml", ".toml", ".json", ".sh")
 MARKERS = ("~/.capy/drive/", "Busting Bro", "crew drive")
+# How far from a citation the marker may sit: prose wraps at ~100 columns, so a
+# paragraph's own marker lands within a couple of lines of its citation.
+WINDOW = 2
 
 # A `plans/` or `reports/` path as prose writes it. The lookbehind keeps an
 # absolute path (`~/.capy/drive/.../reports/m6-k.md`) out of the match: it
@@ -57,8 +63,15 @@ def tracked(root):
     return names
 
 
+def names_drive_near(lines, number):
+    """Does a drive marker sit within WINDOW lines of this 1-based line?"""
+    low = max(1, number - WINDOW)
+    high = min(len(lines), number + WINDOW)
+    return any(marker in line for line in lines[low - 1:high] for marker in MARKERS)
+
+
 def scan(root, names=None):
-    """Problem rows: (file, line, cited path, why)."""
+    """Problem rows: (file, line, cited path, why), and how many citations were read."""
     problems = []
     cited = 0
     for rel in names if names is not None else tracked(root):
@@ -69,19 +82,18 @@ def scan(root, names=None):
                 lines = f.read().splitlines()
         except (OSError, UnicodeDecodeError):
             continue
-        named = any(marker in line for line in lines for marker in MARKERS)
         for number, line in enumerate(lines, 1):
             for match in CITATION.finditer(line):
                 path = match.group(0)
                 cited += 1
                 if os.path.exists(os.path.join(root, path)):
                     continue
-                if named:
+                if names_drive_near(lines, number):
                     continue
                 problems.append({"file": rel, "line": number, "path": path,
-                                 "why": "not in this repository, and the file never names "
-                                        "where it is (expected `~/.capy/drive/`, "
-                                        "`Busting Bro` or `crew drive`)"})
+                                 "why": "not in this repository, and no drive is named "
+                                        "within %d lines (expected `~/.capy/drive/`, "
+                                        "`Busting Bro` or `crew drive`)" % WINDOW})
     return problems, cited
 
 
@@ -93,6 +105,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     problems, cited = scan(os.path.abspath(args.root))
+    if not cited and not problems:
+        problems = [{"file": "-", "line": 0, "path": "-",
+                     "why": "no citation was read at all, so nothing was checked"}]
     payload = {"ok": not problems, "citations": cited, "problems": problems}
     if args.text:
         for p in problems:
