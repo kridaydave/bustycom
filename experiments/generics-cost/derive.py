@@ -60,8 +60,13 @@ def load(name):
     return json.load(open(path))
 
 
-def derive():
-    """(figures, complaints) — figures is what the README renders, complaints is what failed."""
+def figures():
+    """(data, complaints) — every figure this directory publishes, re-derived from results/.
+
+    The README block and `docs/e1-dictionary-cost.md` both render from this one dict, so
+    the two pages cannot disagree about a cell: a value that moves in `results/` moves in
+    both or the check fails.
+    """
     bad = []
     recs = [json.loads(l) for l in open(os.path.join(RESULTS, "raw.jsonl"))]
     timing = [r for r in recs if r["kind"] == "timing"]
@@ -123,7 +128,37 @@ def derive():
             bad.append(f"{binary}: generics-cost.json .text {block.get('.text')}, "
                        f"inspection.json builds {got}")
 
-    # --- the rendered block
+    fresh = load(os.path.join("reproduce-2026-12-05", "summary.json"))
+    fresh_rss = fresh.get("rss_mb") or {}
+    if not fresh_rss:
+        bad.append("results/reproduce-2026-12-05/summary.json carries no rss_mb")
+    digests = {}
+    for rec in timing:
+        digests.setdefault(rec["stage"], set()).add(rec["digest"])
+    # "every arm produces the same digest" is a claim about every stage with a digest: a
+    # stage whose arms disagree is a defect, not a set to print.
+    for stage, seen in digests.items():
+        if len(seen) != 1:
+            bad.append(f"{stage}: the arms produced {len(seen)} different digests {sorted(seen)}")
+    loads = [float(r["load"][0]) for r in timing if r.get("load")]
+
+    data = {
+        "timing": timing, "rss_recs": rss_recs, "summary": summary, "bench": bench,
+        "inspect": inspect, "per_call": per_call, "n_of": n_of, "ratios": ratios,
+        "rss": rss, "sizes": sizes, "fresh": fresh, "fresh_rss": fresh_rss,
+        "digests": digests, "loads": loads,
+    }
+    return data, bad
+
+
+def derive():
+    """The README's figure block, rendered from `figures()`."""
+    data, bad = figures()
+    ratios, rss, sizes = data["ratios"], data["rss"], data["sizes"]
+    inspect, per_call, n_of = data["inspect"], data["per_call"], data["n_of"]
+    bench = data["bench"]
+    fresh_rss = data["fresh_rss"]
+
     out = []
     dispatch = [ratios[k][0] for k in ratios if k.startswith("A/proc/k")]
     full = [ratios[k][0] for k in ratios if k.startswith("A/full/k")]
@@ -243,9 +278,7 @@ def derive():
                "checksums and the binary-inspection counts in `results/inspection.json`, "
                "written by `reproduce.sh` from the binary it builds.")
     out.append("")
-    digests = {}
-    for rec in timing:
-        digests.setdefault(rec["stage"], set()).add(rec["digest"])
+    digests = data["digests"]
     for stage in ("B/mix", "B/thin"):
         vals = digests.get(stage) or set()
         out.append(f"- `{stage}` digest: **{', '.join(str(v) for v in sorted(vals))}** across "
@@ -272,7 +305,7 @@ def derive():
     out.append("")
     out.append("Artifact: `results/raw.jsonl` per-stage `load`, and the `host` block of "
                "`results/generics-cost.json`.")
-    loads = [float(r["load"][0]) for r in timing]
+    loads = data["loads"]
     out.append(f"- load1 seen in the committed timing rows: **{min(loads):.2f}–{max(loads):.2f}** "
                f"on 4 threads; the one bench session kept in `generics-cost.json` started at "
                f"**{bench['host']['load_before'][0]}**. rustc "
@@ -292,10 +325,6 @@ def derive():
     out.append("")
     out.append("| Stage | record mono / dyn / dict | fresh mono / dyn / dict | record spread | fresh spread |")
     out.append("|---|---|---|---:|---:|")
-    fresh = load(os.path.join("reproduce-2026-12-05", "summary.json"))
-    fresh_rss = fresh.get("rss_mb") or {}
-    if not fresh_rss:
-        bad.append("results/reproduce-2026-12-05/summary.json carries no rss_mb")
     for stage in ("A/full", "A/proc", "B/mix", "B/thin"):
         rec = {arm: rss[f"{stage}/k0/{arm}"] for arm in ("mono", "dyn", "dict")
                if f"{stage}/k0/{arm}" in rss}
