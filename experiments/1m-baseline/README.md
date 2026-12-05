@@ -101,8 +101,10 @@ two logs). For scale, the same instrument over three reps at 500k on CI repeats 
 `docs/claim-ledger.md` (PG-7).
 `time_passes`, `metadata` and `obj` are one rep each.
 
-`-Z time-passes` moves the peak by −0.27% at 750k and +0.59% at 1M, and the `rlib` artifact is
-556,813,262 B with and without the flag, so the `time_passes` arm and the `rlib` arm are
+`-Z time-passes` reads 6,639,416 kB at 750k and 8,568,904 kB at 1M, which is **inside the `rlib`
+reps' own spread at both tiers** — against `rlib` rep 1 the flag moves the peak by −0.27% at 750k and
++0.59% at 1M — and the `rlib` artifact is byte-identical with and without the flag (556,813,262 B at
+750k, 749,295,164 B at 1M, in the arm rows above), so the `time_passes` arm and the `rlib` arm are
 interchangeable within 1%.
 
 ## Where the peak sits: the pass tables, trimmed
