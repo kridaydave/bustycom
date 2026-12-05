@@ -1,0 +1,106 @@
+"""The front-end 1M map is a published block, so it is checked like one.
+
+`experiments/frontend-1m/map.json` is re-derived here from the committed arms
+JSON, and the block the README prints is re-rendered from it. A number that
+moves in the arms without moving in the artifact fails, and a number that moves
+in the artifact without moving in the README fails: the block is checked against
+the artifact it is rendered from, not against itself.
+
+Run with the other self-checks: ./busty selftest
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+EXP = os.path.join(ROOT, "experiments", "frontend-1m")
+TIERS = ("250000", "500000", "1000000")
+ARMS = {tier: os.path.join(EXP, "arms-%s.json" % tier) for tier in TIERS}
+
+
+def _map_module():
+    spec = importlib.util.spec_from_file_location(
+        "frontend_map", os.path.join(EXP, "scripts", "map.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _build(arms=None):
+    mod = _map_module()
+    arms = arms or ["%s=%s" % (tier, ARMS[tier]) for tier in TIERS]
+    args = argparse.Namespace(arms=arms, store=os.path.join(EXP, "store-1m.json"),
+                              baseline_logs=[os.path.join(ROOT, "experiments", "1m-baseline",
+                                                          "logs", "04-1m-rlib-rep1.log"),
+                                             os.path.join(ROOT, "experiments", "1m-baseline",
+                                                          "logs", "04b-1m-rlib-rep2.log")],
+                              out=EXP, check=False)
+    return mod.build(args)
+
+
+def _committed():
+    with open(os.path.join(EXP, "map.json")) as f:
+        return json.load(f)
+
+
+class FrontendMapTest(unittest.TestCase):
+    def test_map_rederives_from_the_arms(self):
+        self.assertEqual(_build(), _committed())
+
+    def test_a_moved_boundary_fails_the_check(self):
+        with open(ARMS["1000000"]) as f:
+            arms = json.load(f)
+        table = arms["arms"]["frontend_no_profile"]["time_passes"]
+        moved = False
+        for row in table["rows"]:
+            if row["pass"] == "MIR_borrow_checking":
+                row["rss_end_kb"] += 65536
+                moved = True
+        self.assertTrue(moved, "no MIR row to move")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(arms, f)
+            path = f.name
+        try:
+            changed = _build(arms=["%s=%s" % (t, ARMS[t]) for t in TIERS[:-1]]
+                             + ["1000000=%s" % path])
+        finally:
+            os.unlink(path)
+        self.assertNotEqual(changed, _committed())
+
+    def test_the_readme_block_is_rendered_from_the_artifact(self):
+        rendered = _map_module().render_table(_committed()).strip()
+        with open(os.path.join(EXP, "README.md")) as f:
+            readme = f.read()
+        self.assertIn(rendered, readme,
+                      "the README's map block is not map.json's block")
+
+    def test_the_block_names_every_artifact_it_is_rendered_from(self):
+        with open(os.path.join(EXP, "README.md")) as f:
+            readme = f.read()
+        for name in ("arms-250000.json", "arms-500000.json", "arms-1000000.json",
+                     "store-1m.json", "capture-cut-500k.json"):
+            self.assertIn(name, readme, "the README does not name %s" % name)
+
+    def test_the_ledger_reconciles_to_the_peak(self):
+        for tier in TIERS:
+            run = _committed()["rungs"][tier]
+            self.assertAlmostEqual(run["sum_of_live_rows_mb"],
+                                   run["pre_codegen_peak_mb"], delta=0.5,
+                                   msg="%s: the live rows do not sum to the peak, so a "
+                                       "window is missing from the map" % tier)
+
+    def test_the_table_that_decides_this_is_complete(self):
+        for tier in TIERS:
+            table = _committed()["rungs"][tier]["pass_table"]
+            self.assertEqual(table["rows_present"], table["rows_in_file"],
+                             "%s: a row in the file was not parsed" % tier)
+            self.assertGreater(table["codegen_rows_in_table"], 0,
+                               "%s: the table stopped before codegen" % tier)
+
+
+if __name__ == "__main__":
+    unittest.main()
