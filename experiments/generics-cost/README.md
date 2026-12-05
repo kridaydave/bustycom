@@ -157,7 +157,7 @@ Each shape's loop body is one `macro_rules!` expansion used by every arm, so sto
 iteration order and arithmetic cannot drift; only the call expression differs. Every arm is
 `#[inline(never)]` at its entry point, so no arm benefits from crossing that boundary. The
 selector for `dyn` and `dict` is `#[inline(never)]` too, so the optimiser cannot devirtualise
-it: `objdump` finds 14 indirect calls inside `full_dyn` (F6).
+it: `objdump` finds indirect calls inside `full_dyn` (F6 counts them).
 
 ## What the committed artifacts cannot carry
 
@@ -206,7 +206,7 @@ above, RSS parity across arms, and the signed magnitude of the dispatch cost.
 cd experiments/generics-cost
 cargo build --release          # -Copt-level=3 -Clto=thin -Ccodegen-units=16, no dependencies
 ./reproduce.sh                 # fingerprints, then the whole matrix at 7 rounds (~10 s)
-ROUNDS=41 ./reproduce.sh       # the record's range, 21-41 rounds per stage, ~1 min
+ROUNDS=41 ./reproduce.sh       # the record's rounds per stage, ~1 min
 SKIP_MEASURE=1 ./reproduce.sh  # fingerprints only
 python3 derive.py --check      # the README against the artifacts
 python3 derive.py --mutate     # proof the check fails on a one-number edit
@@ -229,7 +229,7 @@ fresh process per cell (`VmHWM`), which host load cannot distort.
 - `src/main.rs` — driver: `paired` (interleaved timing) and `single` (one cell, for RSS and
   for the fold checksums).
 - `src/bin/only-{mono1,mono,mono16,dyn,dict}.rs` — one arm per binary, for `size -A`.
-- `bench.py` — the original single-session bench (61 rounds); it writes one report per session
+- `bench.py` — the original single-session bench; it writes one report per session
   and its `code_size` block is the record the code-size table reads.
 - `collect.py`, `analyse.py` — the durable collection that produced `results/raw.jsonl` and
   `results/summary.json`, pooled over sessions.
