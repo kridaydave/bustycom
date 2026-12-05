@@ -17,6 +17,7 @@ Built-ins below are the same shape, generated from the repo benches.
 
 import copy
 import os
+import shutil
 
 from . import fixture, util
 from .cases import expand_matrix, load_cases, schedule, with_toolchain
@@ -630,7 +631,112 @@ def quick(root: str) -> dict:
             ]}
 
 
+def codegen_split(root: str, rungs=None) -> dict:
+    """What the ~2.4 GB inside `codegen_crate` is made of, at a tier rung.
+
+    One case per (tier, arm). An arm compiles the generated tier with the whole
+    `-Ztime-passes` table kept and every `time:` row stamped as it lands, while a
+    10 ms sampler reads the whole process tree. The probe pairs the two: each
+    codegen row becomes a window `[end - duration, end]`, and the series says what
+    the tree held inside it. That is the only shape that can attribute a peak to a
+    sub-phase instead of to a gap between two boundary readings.
+
+    The arms price the levers the 2.4 GB could answer to:
+
+    - `cgu1-t1`, `cgu16-t1`, `cgu64-t4`, `cgu256-t4`: whether the peak is one
+      codegen unit's build or N summed. At a fixed tier, a peak that does not move
+      across 1/16/64/256 units is the crate's IR held whole, not the split.
+    - `cgu16-t1` against `cgu16-t4`: the per-worker cost, `(P4 - P1) / 3`, which is
+      the number a codegen pool is priced by. At 21k lines M2 measured 18-20 MB per
+      worker; whether that is flat or scales with the crate is what decides whether
+      a pool is a memory lever at 1M at all.
+    - `cgu16-t4-bc`: the same build with `-Csave-temps=y`, so `sizes` counts the
+      bitcode LLVM was asked to emit: the measured payload floor under the IR the
+      phase holds, which bounds how much of the increment is rustc's rather than
+      LLVM's.
+    - `cgu16-t4-opt3`: the optimizer's share, as the difference in the
+      `LLVM_passes` window between the two opt levels.
+
+    Every arm is `-Copt-level=0` unless its variant says otherwise, so a row's
+    opt level is readable off its id. The tier crate is generated, never committed:
+    `scripts/codegen_split.py` writes it from `fixtures/tiers.json` first.
+    """
+    defs = fixture.definitions(root)
+    edition = defs.get("edition", "2024")
+    # `rungs` lets a driver expand a rung the fixture does not name (250k, or a
+    # line count): the crate is generated either way, and a plan that could only
+    # compile the named tiers could not price the rung between them.
+    rungs = ([{"name": r["name"], "lines": int(r["lines"])} for r in rungs]
+             if rungs else defs["tiers"])
+    # (variant, codegen units, workers, opt level, save-temps, reps, why this
+    # many). The two arms the per-worker cost is a difference of carry 3 reps: the
+    # spread between identical builds is tens of MB, so one rep each would price a
+    # derivative below its own noise -- the defect M6 recorded on this exact number.
+    arms = (
+        ("cgu16-t1", "16", "1", "0", False, 3, "the single-worker peak, one rep is noise"),
+        ("cgu16-t4", "16", "4", "0", False, 3, "the default shape, one rep is noise"),
+        ("cgu1-t1", "1", "1", "0", False, 3, "one module holding the whole crate"),
+        ("cgu64-t4", "64", "4", "0", False, 2, "does the split move the peak"),
+        ("cgu256-t4", "256", "4", "0", False, 2, "does the split move the peak"),
+        ("cgu16-t4-bc", "16", "4", "0", True, 1, "the bitcode payload floor"),
+        ("cgu16-t4-opt3", "16", "4", "3", False, 2, "the optimizer's share"),
+    )
+    out = "/tmp/busty-codegen-split"
+    cases = []
+    for tier in rungs:
+        name = tier["name"]
+        src = fixture.dest(root, name) + "/src/lib.rs"
+        for variant, cgu, threads, opt, save, reps, why in arms:
+            d = f"{out}/{name}/{variant}"
+            cases.append({
+                "group": name, "variant": variant, "kind": "probe",
+                "probe": "codegen_split",
+                "run": ["rustc", "--edition", edition, "--crate-name", f"split_{name}",
+                        "--crate-type", "lib", src, "--out-dir", d,
+                        "-C", f"opt-level={opt}", "-C", f"codegen-units={cgu}",
+                        "-Z", f"threads={threads}",
+                        *(["-Csave-temps=y"] if save else []),
+                        "-Ztime-passes", "-Ztime-passes-format=json"],
+                "out_dir": d, "sizes": ["*.rcgu.bc"] if save else ["*.rlib"],
+                # The whole series, not the peak: a phase window without the
+                # samples inside it is the boundary reading this exists to replace.
+                "rss_keep": 200_000, "stamp_rows": True,
+                "reps": reps, "warmup": 0, "timeout_s": 2400, "capture": 2000,
+                "note": f"{tier['lines']} generated lines, CGU {cgu}, {threads} "
+                        f"worker(s), opt {opt}: {why}",
+            })
+        # The query table, where the toolchain ships measureme's `summarize`: the
+        # rows that name `codegen_crate` and the queries inside it. It is skipped
+        # without the binary, and the report says so, because a case that records
+        # nothing and calls it success is how a silent no-op hides.
+        if shutil.which("summarize") and int(tier["lines"]) <= 500000:
+            profile_dir = f"{out}/{name}/self-profile"
+            cases.append({
+                "group": name, "variant": "self-profile", "kind": "probe",
+                "run": ["rustc", "--edition", edition, "--crate-name", f"split_{name}",
+                        "--crate-type", "lib", src, "--out-dir", profile_dir,
+                        "-C", "opt-level=0", "-C", "codegen-units=16", "-Z", "threads=4",
+                        "-Z", f"self-profile={profile_dir}/prof",
+                        "-Z", "self-profile-events=all"],
+                "out_dir": profile_dir, "sizes": ["*.rlib"], "summarize": ["summarize"],
+                "reps": 1, "warmup": 0, "timeout_s": 2400,
+                "note": f"{tier['lines']} generated lines, the query table's codegen rows",
+            })
+        # The instrument's floor, through the same fork+wait4+sampler path: a peak
+        # near it is the instrument, not the arm.
+        cases.append({"group": name, "variant": "floor", "run": ["/bin/true"],
+                      "reps": 3, "warmup": 0, "timeout_s": 60,
+                      "note": "instrument floor on this host, same run"})
+    return {"name": "codegen-split", "slug": "codegen-split", "order": "interleaved",
+            "toolchain": "stable",
+            "notes": "The codegen phase decomposed by pass window and worker count; "
+                     "generate the tiers with scripts/codegen_split.py first.",
+            "defaults": {"reps": 1, "warmup": 0, "timeout_s": 2400},
+            "cases": cases}
+
+
 BUILTINS = {"generated": generated, "bench": bench, "compile": compile, "meta": meta,
             "runtime": runtime, "cargo": cargo, "tools": tools, "numbers": numbers,
             "costs": costs, "costs-10x": costs_10x, "codegen": codegen,
+            "codegen-split": codegen_split,
             "full": full, "quick": quick}

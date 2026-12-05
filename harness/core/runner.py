@@ -6,6 +6,7 @@ is complete regardless of individual failures, 3 when the budget ran out.
 """
 
 import glob
+import json
 import os
 import signal
 import statistics
@@ -157,7 +158,8 @@ def execute(plan, store: Store, *, slug=None, reps=None, budget_s=900, order=Non
                      timeout=case.timeout_s,
                      monitor_tree=case.monitor_tree, capture_head=capture_n,
                      rss_keep=case.rss_keep, series_path=series_path,
-                     stderr_keep_path=stderr_path)
+                     stderr_keep_path=stderr_path,
+                     stamp_rows=case.stamp_rows, return_series=case.stamp_rows)
         elapsed = time.time() - t0
         durations[case.id] = (durations.get(case.id, elapsed) + elapsed) / 2 \
             if case.id in durations else elapsed
@@ -347,6 +349,8 @@ def _probe(case, res, run, numbers, root: str, seen=None, rep=None) -> str:
     run.artifact(os.path.join(case.id.replace("/", "_"), "stderr.txt"), err)
     if case.variant == "self_profile":
         return _self_profile(case, run, numbers, seen, root)
+    if case.probe == "codegen_split" or case.variant == "codegen_split":
+        return _codegen_split(case, res, run, numbers, rep)
     if case.variant.startswith("time_passes"):
         if case.stderr_keep and not kept:
             # Reading the capture instead would publish a cut table as if it were
@@ -408,6 +412,79 @@ def _probe(case, res, run, numbers, root: str, seen=None, rep=None) -> str:
         return ""
     else:
         numbers["probes"][case.variant] = {"stdout_bytes": len(out), "stderr_bytes": len(err)}
+    return ""
+
+
+def _codegen_split(case, res, run, numbers, rep) -> str:
+    """The codegen phase's own rows, each with the tree peak inside its window.
+
+    One case answers "which sub-phase holds the memory and what did it cost":
+    the whole `-Ztime-passes` table is kept as its own artifact, every `time:`
+    row is stamped as it arrives, and the 10 ms whole-tree series is read inside
+    each row's [end - duration, end] window. A missing `codegen_crate` row is a
+    failed case, not a zero: a table without the row this instrument exists to
+    find is the defect M6 recorded (`codegen_rows_in_table: 0`).
+    """
+    rows, skipped = probes.parse_row_stamps(res.get("row_stamps"))
+    if not rows and not case.stamp_rows:
+        return ("codegen_split: the case does not ask for stamped rows "
+                "(`stamp_rows: true`), so no phase window exists")
+    if not rows:
+        return ("codegen_split: no `time:` rows were stamped, so the pass table "
+                "this case exists to read is absent")
+    series = res.get("rss_series") or []
+    # The samples are a separate requirement from the table: a window with no
+    # samples cannot say what the phase held, but the table is still the artifact
+    # a reader came for, so it is written either way and the case fails on the miss.
+    no_series = ("codegen_split: the 10 ms tree sampler kept no samples, so no "
+                 "peak can be attributed to a phase")
+    table = {"case": case.id, "rep": (rep + 1) if rep is not None else None,
+             "rows": rows}
+    path = run.artifact(os.path.join(case.id.replace("/", "_"),
+                                     f"pass_table_rep{(rep or 0) + 1}.json"),
+                        json.dumps(table, indent=1))
+    present = {row["pass"] for row in rows}
+    expected = {name: name in present
+                for name in probes.REQUIRED_CODEGEN_ROWS + probes.OPTIONAL_CODEGEN_ROWS}
+    missing = [name for name in probes.REQUIRED_CODEGEN_ROWS if name not in present]
+    phases = {}
+    for row in rows:
+        if row["pass"] not in expected:
+            continue
+        peak = probes.window_peak(series, row["start_at_s"], row["end_at_s"])
+        phases[row["pass"]] = {
+            "start_at_s": row["start_at_s"], "end_at_s": row["end_at_s"],
+            "seconds": row["seconds"],
+            "rss_start_kb": row["rss_start_kb"], "rss_end_kb": row["rss_end_kb"],
+            "increment_kb": row["rss_end_kb"] - row["rss_start_kb"],
+            **peak,
+        }
+    entry = {
+        "rep": (rep + 1) if rep is not None else None,
+        "pass_rows": len(rows),
+        "rows_skipped_no_rss": skipped,
+        "codegen_row_present": "codegen_crate" in present,
+        "rows_expected": expected,
+        "rows_missing_required": missing,
+        "phases": phases,
+        "artifact": os.path.relpath(path, run.path),
+        "maxrss_kb": res.get("maxrss_kb"),
+        "tree_peak_kb": res.get("tree_rss_peak_kb") or res.get("tree_rss_kb"),
+        "tree_peak_at_s": res.get("rss_peak_at_s"),
+        "rss_samples": res.get("rss_samples"),
+        "rss_interval_s": res.get("rss_interval_s"),
+    }
+    by_case = numbers["probes"].setdefault("codegen_split_by_case", {})
+    slot = by_case.setdefault(case.id, {"by_rep": {}})
+    slot["by_rep"][str((rep or 0) + 1)] = entry
+    slot["rep"] = entry["rep"]
+    slot["phases"] = phases
+    numbers["probes"]["codegen_split"] = {"case": case.id, **entry}
+    if missing:
+        return (f"codegen_split: {case.id} has no {', '.join(missing)} row in a "
+                f"{len(rows)}-row table; the capture cannot be trusted to hold it")
+    if not series:
+        return no_series
     return ""
 
 

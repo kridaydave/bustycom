@@ -1,0 +1,26 @@
+{
+ "100k": {
+  "dir": "bench/fixture/100k",
+  "files": 858,
+  "lines": 100000,
+  "sha256": "4a64bc69964046d04f52f281618ee2f277de2ad97fd7f009dae7540831193ec7"
+ },
+ "500k": {
+  "dir": "bench/fixture/500k",
+  "files": 4287,
+  "lines": 500000,
+  "sha256": "7ce42942089533e923d4b9f934191743a9291c4f88389402387c7d4837cb38c1"
+ },
+ "250k": {
+  "dir": "bench/fixture/250k",
+  "files": 2144,
+  "lines": 250000,
+  "sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+ },
+ "1m": {
+  "dir": "bench/fixture/1m",
+  "files": 8570,
+  "lines": 1000000,
+  "sha256": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816"
+ }
+}

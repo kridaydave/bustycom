@@ -63,6 +63,12 @@ class Case:
         # How many 10 ms whole-tree samples to keep, not just the peak: a peak
         # with no series cannot say which pass held it.
         self.rss_keep = max(0, int(c.get("rss_keep", 0)))
+        # Stamp every `time:` row as it arrives, so a pass boundary is a window the
+        # 10 ms series can be read against instead of a point between samples.
+        self.stamp_rows = bool(c.get("stamp_rows"))
+        # A probe's own reader, when the variant name is the arm rather than the
+        # measurement: `codegen-split` names its cases by the shape they compile.
+        self.probe = c.get("probe")
         # Keep the whole stderr as its own file, not just the captured head and
         # tail. A pass table is a table only when it is whole: the row that names
         # the peak is emitted when its pass ends, so a `capture` that cuts the

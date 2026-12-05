@@ -1,0 +1,1004 @@
+{
+ "tool": "codegen-split",
+ "generated_at": "2026-12-05T11:55:18Z",
+ "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+ "run": null,
+ "source_runs": [
+  "/root/busty-cg/runs/20261205T113114Z-codegen-split"
+ ],
+ "sources": [
+  {
+   "artifact": "/tmp/cg/out-c.json",
+   "run": "/root/busty-cg/runs/20261205T113114Z-codegen-split",
+   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+   "host": {
+    "version": "rustc 1.96.1"
+   },
+   "generated_at": "2026-12-05T11:47:14Z",
+   "rungs": [
+    "250k"
+   ]
+  }
+ ],
+ "host": null,
+ "host_note": "assembled from source_runs; each source's own host is in sources[]",
+ "tiers": {
+  "250k": {
+   "tier": "250k",
+   "lines": 250000,
+   "fingerprint": {
+    "dir": "bench/fixture/250k",
+    "files": 2144,
+    "lines": 250000,
+    "sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+   },
+   "arms": {
+    "cgu16-t1": {
+     "maxrss_kb": 2684412,
+     "tree_peak_kb": 2635240,
+     "wall_ms": 69602.3845,
+     "exit": 0,
+     "codegen_row_present": true,
+     "pass_rows": 114262,
+     "rows_missing_required": [],
+     "rows_expected": {
+      "codegen_crate": true,
+      "codegen_to_LLVM_IR": true,
+      "monomorphization_collector_graph_walk": true,
+      "link_binary": true,
+      "LLVM_passes": true,
+      "join_worker_thread": true,
+      "finish_ongoing_codegen": true,
+      "partition_and_assert_distinct_symbols": true,
+      "monomorphization_collector_root_collections": true,
+      "generate_crate_metadata": true,
+      "LLVM_module_optimize": false,
+      "LLVM_module_codegen": false,
+      "optimize": false,
+      "join_codegen": false,
+      "link_crate": true
+     },
+     "phases": {
+      "monomorphization_collector_root_collections": {
+       "start_at_s": 35.0474,
+       "end_at_s": 35.0555,
+       "seconds": 0.008126874,
+       "rss_start_kb": 1452780,
+       "rss_end_kb": 1452588,
+       "increment_kb": -192,
+       "window_peak_kb": 1452828,
+       "window_peak_at_s": 35.0508,
+       "samples": 1
+      },
+      "monomorphization_collector_graph_walk": {
+       "start_at_s": 35.0561,
+       "end_at_s": 36.8473,
+       "seconds": 1.791201986,
+       "rss_start_kb": 1452652,
+       "rss_end_kb": 1584404,
+       "increment_kb": 131752,
+       "window_peak_kb": 1581548,
+       "window_peak_at_s": 36.8006,
+       "samples": 34
+      },
+      "partition_and_assert_distinct_symbols": {
+       "start_at_s": 36.9038,
+       "end_at_s": 38.0652,
+       "seconds": 1.161373564,
+       "rss_start_kb": 1589684,
+       "rss_end_kb": 1627624,
+       "increment_kb": 37940,
+       "window_peak_kb": 1625124,
+       "window_peak_at_s": 38.0441,
+       "samples": 23
+      },
+      "generate_crate_metadata": {
+       "start_at_s": 32.144,
+       "end_at_s": 38.1843,
+       "seconds": 6.040264282,
+       "rss_start_kb": 1433168,
+       "rss_end_kb": 1565820,
+       "increment_kb": 132652,
+       "window_peak_kb": 1627624,
+       "window_peak_at_s": 38.0953,
+       "samples": 109
+      },
+      "codegen_to_LLVM_IR": {
+       "start_at_s": 47.6323,
+       "end_at_s": 53.6262,
+       "seconds": 5.993926772,
+       "rss_start_kb": 1566184,
+       "rss_end_kb": 2613440,
+       "increment_kb": 1047256,
+       "window_peak_kb": 2648516,
+       "window_peak_at_s": 53.3383,
+       "samples": 56
+      },
+      "codegen_crate": {
+       "start_at_s": 38.1924,
+       "end_at_s": 53.6263,
+       "seconds": 15.433880829,
+       "rss_start_kb": 1565884,
+       "rss_end_kb": 2613440,
+       "increment_kb": 1047556,
+       "window_peak_kb": 2648516,
+       "window_peak_at_s": 53.3383,
+       "samples": 173
+      },
+      "LLVM_passes": {
+       "start_at_s": 41.4382,
+       "end_at_s": 68.5251,
+       "seconds": 27.086901321,
+       "rss_start_kb": 1956080,
+       "rss_end_kb": 459108,
+       "increment_kb": -1496972,
+       "window_peak_kb": 2648516,
+       "window_peak_at_s": 53.3383,
+       "samples": 390
+      },
+      "join_worker_thread": {
+       "start_at_s": 68.5299,
+       "end_at_s": 68.53,
+       "seconds": 5.1025e-05,
+       "rss_start_kb": 431660,
+       "rss_end_kb": 431660,
+       "increment_kb": 0,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "finish_ongoing_codegen": {
+       "start_at_s": 53.9899,
+       "end_at_s": 68.53,
+       "seconds": 14.540069611,
+       "rss_start_kb": 1760120,
+       "rss_end_kb": 431660,
+       "increment_kb": -1328460,
+       "window_peak_kb": 1921172,
+       "window_peak_at_s": 67.5476,
+       "samples": 273
+      },
+      "link_binary": {
+       "start_at_s": 68.529,
+       "end_at_s": 69.5317,
+       "seconds": 1.002710766,
+       "rss_start_kb": 431488,
+       "rss_end_kb": 324264,
+       "increment_kb": -107224,
+       "window_peak_kb": 505804,
+       "window_peak_at_s": 69.3305,
+       "samples": 37
+      },
+      "link_crate": {
+       "start_at_s": 68.5285,
+       "end_at_s": 69.5407,
+       "seconds": 1.01224928,
+       "rss_start_kb": 431488,
+       "rss_end_kb": 273936,
+       "increment_kb": -157552,
+       "window_peak_kb": 505804,
+       "window_peak_at_s": 69.3305,
+       "samples": 38
+      }
+     },
+     "artifact": "artifacts/250k_cgu16-t1/pass_table_rep3.json",
+     "rss_samples": 1437,
+     "rss_interval_s": 0.01,
+     "reps": 3,
+     "per_rep_maxrss_kb": [
+      2618788,
+      2694020,
+      2684412
+     ],
+     "sizes": {
+      "*.rlib": {
+       "bytes": 188082198,
+       "files": null
+      }
+     },
+     "maxrss_mb": 2621.5,
+     "tree_peak_mb": 2573.5,
+     "wall_s": 69.6
+    },
+    "cgu16-t4": {
+     "maxrss_kb": 2536688,
+     "tree_peak_kb": 2525076,
+     "wall_ms": 69636.9729,
+     "exit": 0,
+     "codegen_row_present": true,
+     "pass_rows": 114263,
+     "rows_missing_required": [],
+     "rows_expected": {
+      "codegen_crate": true,
+      "codegen_to_LLVM_IR": true,
+      "monomorphization_collector_graph_walk": true,
+      "link_binary": true,
+      "LLVM_passes": true,
+      "join_worker_thread": true,
+      "finish_ongoing_codegen": true,
+      "partition_and_assert_distinct_symbols": true,
+      "monomorphization_collector_root_collections": true,
+      "generate_crate_metadata": true,
+      "LLVM_module_optimize": false,
+      "LLVM_module_codegen": false,
+      "optimize": false,
+      "join_codegen": false,
+      "link_crate": true
+     },
+     "phases": {
+      "monomorphization_collector_root_collections": {
+       "start_at_s": 28.975,
+       "end_at_s": 29.0157,
+       "seconds": 0.040673115,
+       "rss_start_kb": 1518640,
+       "rss_end_kb": 1520072,
+       "increment_kb": 1432,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "monomorphization_collector_graph_walk": {
+       "start_at_s": 29.0158,
+       "end_at_s": 32.5967,
+       "seconds": 3.58086088,
+       "rss_start_kb": 1520136,
+       "rss_end_kb": 1689952,
+       "increment_kb": 169816,
+       "window_peak_kb": 1688540,
+       "window_peak_at_s": 32.5685,
+       "samples": 47
+      },
+      "partition_and_assert_distinct_symbols": {
+       "start_at_s": 32.6516,
+       "end_at_s": 33.5843,
+       "seconds": 0.932709561,
+       "rss_start_kb": 1696392,
+       "rss_end_kb": 1737432,
+       "increment_kb": 41040,
+       "window_peak_kb": 1742916,
+       "window_peak_at_s": 33.5187,
+       "samples": 13
+      },
+      "generate_crate_metadata": {
+       "start_at_s": 28.5059,
+       "end_at_s": 34.9482,
+       "seconds": 6.442251589,
+       "rss_start_kb": 1510472,
+       "rss_end_kb": 1670156,
+       "increment_kb": 159684,
+       "window_peak_kb": 1795924,
+       "window_peak_at_s": 34.6694,
+       "samples": 92
+      },
+      "codegen_to_LLVM_IR": {
+       "start_at_s": 40.1668,
+       "end_at_s": 47.1624,
+       "seconds": 6.995604134,
+       "rss_start_kb": 1670332,
+       "rss_end_kb": 2491156,
+       "increment_kb": 820824,
+       "window_peak_kb": 2474828,
+       "window_peak_at_s": 47.0459,
+       "samples": 49
+      },
+      "codegen_crate": {
+       "start_at_s": 34.9503,
+       "end_at_s": 47.1625,
+       "seconds": 12.212184993,
+       "rss_start_kb": 1670156,
+       "rss_end_kb": 2491156,
+       "increment_kb": 821000,
+       "window_peak_kb": 2474828,
+       "window_peak_at_s": 47.0459,
+       "samples": 132
+      },
+      "LLVM_passes": {
+       "start_at_s": 38.6881,
+       "end_at_s": 66.6321,
+       "seconds": 27.944015762,
+       "rss_start_kb": 2058688,
+       "rss_end_kb": 1167636,
+       "increment_kb": -891052,
+       "window_peak_kb": 2487316,
+       "window_peak_at_s": 47.165,
+       "samples": 371
+      },
+      "join_worker_thread": {
+       "start_at_s": 66.6409,
+       "end_at_s": 66.6414,
+       "seconds": 0.000531737,
+       "rss_start_kb": 1151076,
+       "rss_end_kb": 1151068,
+       "increment_kb": -8,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "finish_ongoing_codegen": {
+       "start_at_s": 47.7544,
+       "end_at_s": 66.6414,
+       "seconds": 18.887007826,
+       "rss_start_kb": 2107936,
+       "rss_end_kb": 1151068,
+       "increment_kb": -956868,
+       "window_peak_kb": 2308768,
+       "window_peak_at_s": 51.9328,
+       "samples": 302
+      },
+      "link_binary": {
+       "start_at_s": 66.6402,
+       "end_at_s": 73.0592,
+       "seconds": 6.419011963,
+       "rss_start_kb": 1151068,
+       "rss_end_kb": 1180628,
+       "increment_kb": 29560,
+       "window_peak_kb": 1360696,
+       "window_peak_at_s": 67.4495,
+       "samples": 84
+      },
+      "link_crate": {
+       "start_at_s": 66.6415,
+       "end_at_s": 73.1726,
+       "seconds": 6.531124225,
+       "rss_start_kb": 1151068,
+       "rss_end_kb": 1130300,
+       "increment_kb": -20768,
+       "window_peak_kb": 1360696,
+       "window_peak_at_s": 67.4495,
+       "samples": 84
+      }
+     },
+     "artifact": "artifacts/250k_cgu16-t4/pass_table_rep3.json",
+     "rss_samples": 1254,
+     "rss_interval_s": 0.01,
+     "reps": 3,
+     "per_rep_maxrss_kb": [
+      2536688,
+      2640680,
+      2502608
+     ],
+     "sizes": {
+      "*.rlib": {
+       "bytes": 188082198,
+       "files": null
+      }
+     },
+     "maxrss_mb": 2477.2,
+     "tree_peak_mb": 2465.9,
+     "wall_s": 69.64
+    },
+    "cgu1-t1": {
+     "maxrss_kb": 2004496,
+     "tree_peak_kb": 2000708,
+     "wall_ms": 73108.7533,
+     "exit": 0,
+     "codegen_row_present": true,
+     "pass_rows": 114262,
+     "rows_missing_required": [],
+     "rows_expected": {
+      "codegen_crate": true,
+      "codegen_to_LLVM_IR": true,
+      "monomorphization_collector_graph_walk": true,
+      "link_binary": true,
+      "LLVM_passes": true,
+      "join_worker_thread": true,
+      "finish_ongoing_codegen": true,
+      "partition_and_assert_distinct_symbols": true,
+      "monomorphization_collector_root_collections": true,
+      "generate_crate_metadata": true,
+      "LLVM_module_optimize": false,
+      "LLVM_module_codegen": false,
+      "optimize": false,
+      "join_codegen": false,
+      "link_crate": true
+     },
+     "phases": {
+      "monomorphization_collector_root_collections": {
+       "start_at_s": 37.6398,
+       "end_at_s": 37.6499,
+       "seconds": 0.010063515,
+       "rss_start_kb": 1451948,
+       "rss_end_kb": 1451756,
+       "increment_kb": -192,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "monomorphization_collector_graph_walk": {
+       "start_at_s": 37.6477,
+       "end_at_s": 40.497,
+       "seconds": 2.849317983,
+       "rss_start_kb": 1451820,
+       "rss_end_kb": 1583344,
+       "increment_kb": 131524,
+       "window_peak_kb": 1580884,
+       "window_peak_at_s": 40.4662,
+       "samples": 38
+      },
+      "partition_and_assert_distinct_symbols": {
+       "start_at_s": 40.5595,
+       "end_at_s": 42.3216,
+       "seconds": 1.7620625890000001,
+       "rss_start_kb": 1588608,
+       "rss_end_kb": 1625120,
+       "increment_kb": 36512,
+       "window_peak_kb": 1624112,
+       "window_peak_at_s": 42.3089,
+       "samples": 34
+      },
+      "generate_crate_metadata": {
+       "start_at_s": 34.6643,
+       "end_at_s": 42.4387,
+       "seconds": 7.774426081,
+       "rss_start_kb": 1431292,
+       "rss_end_kb": 1563292,
+       "increment_kb": 132000,
+       "window_peak_kb": 1625120,
+       "window_peak_at_s": 42.3574,
+       "samples": 127
+      },
+      "codegen_to_LLVM_IR": {
+       "start_at_s": 42.4564,
+       "end_at_s": 47.8898,
+       "seconds": 5.433447965,
+       "rss_start_kb": 1563536,
+       "rss_end_kb": 2002192,
+       "increment_kb": 438656,
+       "window_peak_kb": 1999376,
+       "window_peak_at_s": 47.8897,
+       "samples": 91
+      },
+      "codegen_crate": {
+       "start_at_s": 42.4484,
+       "end_at_s": 47.89,
+       "seconds": 5.441640192,
+       "rss_start_kb": 1563356,
+       "rss_end_kb": 2002292,
+       "increment_kb": 438936,
+       "window_peak_kb": 1999376,
+       "window_peak_at_s": 47.8897,
+       "samples": 92
+      },
+      "LLVM_passes": {
+       "start_at_s": 47.8837,
+       "end_at_s": 75.2964,
+       "seconds": 27.412705687,
+       "rss_start_kb": 2002160,
+       "rss_end_kb": 545996,
+       "increment_kb": -1456164,
+       "window_peak_kb": 2020624,
+       "window_peak_at_s": 57.5803,
+       "samples": 515
+      },
+      "join_worker_thread": {
+       "start_at_s": 75.3066,
+       "end_at_s": 75.3087,
+       "seconds": 0.002143145,
+       "rss_start_kb": 526636,
+       "rss_end_kb": 519552,
+       "increment_kb": -7084,
+       "window_peak_kb": 538736,
+       "window_peak_at_s": 75.3085,
+       "samples": 1
+      },
+      "finish_ongoing_codegen": {
+       "start_at_s": 48.5035,
+       "end_at_s": 75.3088,
+       "seconds": 26.805268692,
+       "rss_start_kb": 1154472,
+       "rss_end_kb": 519552,
+       "increment_kb": -634920,
+       "window_peak_kb": 2020624,
+       "window_peak_at_s": 57.5803,
+       "samples": 508
+      },
+      "link_binary": {
+       "start_at_s": 75.3089,
+       "end_at_s": 81.3884,
+       "seconds": 6.079488384,
+       "rss_start_kb": 519552,
+       "rss_end_kb": 387384,
+       "increment_kb": -132168,
+       "window_peak_kb": 547384,
+       "window_peak_at_s": 76.1356,
+       "samples": 265
+      },
+      "link_crate": {
+       "start_at_s": 75.3109,
+       "end_at_s": 81.4019,
+       "seconds": 6.090987263,
+       "rss_start_kb": 519552,
+       "rss_end_kb": 337056,
+       "increment_kb": -182496,
+       "window_peak_kb": 547384,
+       "window_peak_at_s": 76.1356,
+       "samples": 265
+      }
+     },
+     "artifact": "artifacts/250k_cgu1-t1/pass_table_rep3.json",
+     "rss_samples": 1956,
+     "rss_interval_s": 0.01,
+     "reps": 3,
+     "per_rep_maxrss_kb": [
+      2003848,
+      2004496,
+      2040728
+     ],
+     "sizes": {
+      "*.rlib": {
+       "bytes": 164078826,
+       "files": null
+      }
+     },
+     "maxrss_mb": 1957.5,
+     "tree_peak_mb": 1953.8,
+     "wall_s": 73.11
+    },
+    "cgu64-t4": {
+     "maxrss_kb": 2593532.0,
+     "tree_peak_kb": 2586946.0,
+     "wall_ms": 75607.4841,
+     "exit": 0,
+     "codegen_row_present": true,
+     "pass_rows": 114263.0,
+     "rows_missing_required": [],
+     "rows_expected": {
+      "codegen_crate": true,
+      "codegen_to_LLVM_IR": true,
+      "monomorphization_collector_graph_walk": true,
+      "link_binary": true,
+      "LLVM_passes": true,
+      "join_worker_thread": true,
+      "finish_ongoing_codegen": true,
+      "partition_and_assert_distinct_symbols": true,
+      "monomorphization_collector_root_collections": true,
+      "generate_crate_metadata": true,
+      "LLVM_module_optimize": false,
+      "LLVM_module_codegen": false,
+      "optimize": false,
+      "join_codegen": false,
+      "link_crate": true
+     },
+     "phases": {
+      "monomorphization_collector_root_collections": {
+       "start_at_s": 29.2095,
+       "end_at_s": 29.2515,
+       "seconds": 0.042043774,
+       "rss_start_kb": 1516624,
+       "rss_end_kb": 1518564,
+       "increment_kb": 1940,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "monomorphization_collector_graph_walk": {
+       "start_at_s": 29.2513,
+       "end_at_s": 32.4414,
+       "seconds": 3.190143724,
+       "rss_start_kb": 1518632,
+       "rss_end_kb": 1691508,
+       "increment_kb": 172876,
+       "window_peak_kb": 1690092,
+       "window_peak_at_s": 32.4119,
+       "samples": 49
+      },
+      "partition_and_assert_distinct_symbols": {
+       "start_at_s": 32.5073,
+       "end_at_s": 33.6451,
+       "seconds": 1.137846073,
+       "rss_start_kb": 1696924,
+       "rss_end_kb": 1737076,
+       "increment_kb": 40152,
+       "window_peak_kb": 1734596,
+       "window_peak_at_s": 33.6256,
+       "samples": 21
+      },
+      "generate_crate_metadata": {
+       "start_at_s": 28.9892,
+       "end_at_s": 35.1649,
+       "seconds": 6.17569991,
+       "rss_start_kb": 1513376,
+       "rss_end_kb": 1667148,
+       "increment_kb": 153772,
+       "window_peak_kb": 1796436,
+       "window_peak_at_s": 34.6857,
+       "samples": 99
+      },
+      "codegen_to_LLVM_IR": {
+       "start_at_s": 40.7584,
+       "end_at_s": 50.4215,
+       "seconds": 9.663095657,
+       "rss_start_kb": 1667328,
+       "rss_end_kb": 2615292,
+       "increment_kb": 947964,
+       "window_peak_kb": 2607492,
+       "window_peak_at_s": 50.2281,
+       "samples": 78
+      },
+      "codegen_crate": {
+       "start_at_s": 35.1916,
+       "end_at_s": 50.4215,
+       "seconds": 15.229859126,
+       "rss_start_kb": 1667148,
+       "rss_end_kb": 2615292,
+       "increment_kb": 948144,
+       "window_peak_kb": 2607492,
+       "window_peak_at_s": 50.2281,
+       "samples": 150
+      },
+      "LLVM_passes": {
+       "start_at_s": 40.5342,
+       "end_at_s": 68.6798,
+       "seconds": 28.145627338,
+       "rss_start_kb": 2048220,
+       "rss_end_kb": 1180584,
+       "increment_kb": -867636,
+       "window_peak_kb": 2612496,
+       "window_peak_at_s": 50.4491,
+       "samples": 357
+      },
+      "join_worker_thread": {
+       "start_at_s": 68.6908,
+       "end_at_s": 68.691,
+       "seconds": 0.000237946,
+       "rss_start_kb": 1179532,
+       "rss_end_kb": 1179484,
+       "increment_kb": -48,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "finish_ongoing_codegen": {
+       "start_at_s": 51.2767,
+       "end_at_s": 68.6913,
+       "seconds": 17.414569108,
+       "rss_start_kb": 2118644,
+       "rss_end_kb": 1179376,
+       "increment_kb": -939268,
+       "window_peak_kb": 2353616,
+       "window_peak_at_s": 51.2843,
+       "samples": 271
+      },
+      "link_binary": {
+       "start_at_s": 68.6915,
+       "end_at_s": 69.9469,
+       "seconds": 1.255357091,
+       "rss_start_kb": 1179164,
+       "rss_end_kb": 1161316,
+       "increment_kb": -17848,
+       "window_peak_kb": 1344252,
+       "window_peak_at_s": 69.5807,
+       "samples": 31
+      },
+      "link_crate": {
+       "start_at_s": 68.6916,
+       "end_at_s": 69.9608,
+       "seconds": 1.269170443,
+       "rss_start_kb": 1179164,
+       "rss_end_kb": 1110988,
+       "increment_kb": -68176,
+       "window_peak_kb": 1344252,
+       "window_peak_at_s": 69.5807,
+       "samples": 31
+      }
+     },
+     "artifact": "artifacts/250k_cgu64-t4/pass_table_rep2.json",
+     "rss_samples": 1188,
+     "rss_interval_s": 0.01,
+     "reps": 2,
+     "per_rep_maxrss_kb": [
+      2570384,
+      2616680
+     ],
+     "sizes": {
+      "*.rlib": {
+       "bytes": 188267676.0,
+       "files": null
+      }
+     },
+     "maxrss_mb": 2532.7,
+     "tree_peak_mb": 2526.3,
+     "wall_s": 75.61
+    },
+    "cgu256-t4": {
+     "maxrss_kb": 2768956.0,
+     "tree_peak_kb": 2742774.0,
+     "wall_ms": 69664.32920000001,
+     "exit": 0,
+     "codegen_row_present": true,
+     "pass_rows": 114263.0,
+     "rows_missing_required": [],
+     "rows_expected": {
+      "codegen_crate": true,
+      "codegen_to_LLVM_IR": true,
+      "monomorphization_collector_graph_walk": true,
+      "link_binary": true,
+      "LLVM_passes": true,
+      "join_worker_thread": true,
+      "finish_ongoing_codegen": true,
+      "partition_and_assert_distinct_symbols": true,
+      "monomorphization_collector_root_collections": true,
+      "generate_crate_metadata": true,
+      "LLVM_module_optimize": false,
+      "LLVM_module_codegen": false,
+      "optimize": false,
+      "join_codegen": false,
+      "link_crate": true
+     },
+     "phases": {
+      "monomorphization_collector_root_collections": {
+       "start_at_s": 28.9244,
+       "end_at_s": 28.9593,
+       "seconds": 0.034905498,
+       "rss_start_kb": 1516064,
+       "rss_end_kb": 1517940,
+       "increment_kb": 1876,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "monomorphization_collector_graph_walk": {
+       "start_at_s": 28.957,
+       "end_at_s": 32.0475,
+       "seconds": 3.090534342,
+       "rss_start_kb": 1518004,
+       "rss_end_kb": 1687240,
+       "increment_kb": 169236,
+       "window_peak_kb": 1684232,
+       "window_peak_at_s": 31.9681,
+       "samples": 49
+      },
+      "partition_and_assert_distinct_symbols": {
+       "start_at_s": 32.1394,
+       "end_at_s": 34.2443,
+       "seconds": 2.104898951,
+       "rss_start_kb": 1692616,
+       "rss_end_kb": 1731148,
+       "increment_kb": 38532,
+       "window_peak_kb": 1731148,
+       "window_peak_at_s": 34.2154,
+       "samples": 23
+      },
+      "generate_crate_metadata": {
+       "start_at_s": 28.7068,
+       "end_at_s": 35.8814,
+       "seconds": 7.174617189,
+       "rss_start_kb": 1514288,
+       "rss_end_kb": 1662400,
+       "increment_kb": 148112,
+       "window_peak_kb": 1787476,
+       "window_peak_at_s": 35.5629,
+       "samples": 103
+      },
+      "codegen_to_LLVM_IR": {
+       "start_at_s": 45.5329,
+       "end_at_s": 51.9177,
+       "seconds": 6.384793494,
+       "rss_start_kb": 1662504,
+       "rss_end_kb": 2688408,
+       "increment_kb": 1025904,
+       "window_peak_kb": 2736192,
+       "window_peak_at_s": 51.8757,
+       "samples": 55
+      },
+      "codegen_crate": {
+       "start_at_s": 35.8966,
+       "end_at_s": 51.9177,
+       "seconds": 16.021087052,
+       "rss_start_kb": 1662400,
+       "rss_end_kb": 2688408,
+       "increment_kb": 1026008,
+       "window_peak_kb": 2736192,
+       "window_peak_at_s": 51.8757,
+       "samples": 185
+      },
+      "LLVM_passes": {
+       "start_at_s": 39.336,
+       "end_at_s": 67.0055,
+       "seconds": 27.669494321,
+       "rss_start_kb": 2046076,
+       "rss_end_kb": 1155304,
+       "increment_kb": -890772,
+       "window_peak_kb": 2736192,
+       "window_peak_at_s": 51.8757,
+       "samples": 350
+      },
+      "join_worker_thread": {
+       "start_at_s": 67.0084,
+       "end_at_s": 67.0093,
+       "seconds": 0.000940698,
+       "rss_start_kb": 1152636,
+       "rss_end_kb": 1133188,
+       "increment_kb": -19448,
+       "window_peak_kb": null,
+       "window_peak_at_s": null,
+       "samples": 0
+      },
+      "finish_ongoing_codegen": {
+       "start_at_s": 52.5562,
+       "end_at_s": 67.0093,
+       "seconds": 14.453107852,
+       "rss_start_kb": 2237612,
+       "rss_end_kb": 1133188,
+       "increment_kb": -1104424,
+       "window_peak_kb": 2335084,
+       "window_peak_at_s": 66.3957,
+       "samples": 224
+      },
+      "link_binary": {
+       "start_at_s": 67.0079,
+       "end_at_s": 67.9757,
+       "seconds": 0.967815601,
+       "rss_start_kb": 1133188,
+       "rss_end_kb": 1175336,
+       "increment_kb": 42148,
+       "window_peak_kb": 1359652,
+       "window_peak_at_s": 67.7799,
+       "samples": 21
+      },
+      "link_crate": {
+       "start_at_s": 67.0079,
+       "end_at_s": 68.0003,
+       "seconds": 0.992391049,
+       "rss_start_kb": 1133188,
+       "rss_end_kb": 1125008,
+       "increment_kb": -8180,
+       "window_peak_kb": 1359652,
+       "window_peak_at_s": 67.7799,
+       "samples": 22
+      }
+     },
+     "artifact": "artifacts/250k_cgu256-t4/pass_table_rep2.json",
+     "rss_samples": 1179,
+     "rss_interval_s": 0.01,
+     "reps": 2,
+     "per_rep_maxrss_kb": [
+      2763020,
+      2774892
+     ],
+     "sizes": {
+      "*.rlib": {
+       "bytes": 188861180.0,
+       "files": null
+      }
+     },
+     "maxrss_mb": 2704.1,
+     "tree_peak_mb": 2678.5,
+     "wall_s": 69.66
+    }
+   },
+   "split": {
+    "arm": "cgu16-t4",
+    "opt_level": "0",
+    "unit": "kB (1024 B), lower-case field names say so",
+    "frontend_at_codegen_start_kb": 1670156,
+    "frontend_at_codegen_start_mb": 1631.0,
+    "mono_collector_increment_kb": 169816,
+    "mono_collector_window_peak_kb": 1688540,
+    "partition_increment_kb": 41040,
+    "ir_build_increment_kb": 821000,
+    "ir_build_increment_mb": 801.8,
+    "ir_build_end_kb": 2491156,
+    "optimizer_window_peak_kb": 2487316,
+    "optimizer_transient_above_ir_kb": -3840,
+    "optimizer_transient_above_ir_mb": -3.8,
+    "optimizer_window_s": 27.944015762,
+    "optimizer_window_samples": 371,
+    "llvm_bitcode_bytes": null,
+    "llvm_bitcode_kb": null,
+    "rustc_share_upper_kb": null,
+    "llvm_share_lower_kb": null,
+    "process_peak_kb": 2536688,
+    "process_peak_mb": 2477.2,
+    "tree_peak_kb": 2525076,
+    "link_window_peak_kb": 1360696,
+    "arm_peaks_kb": {
+     "cgu1-t1": 2004496,
+     "cgu16-t1": 2684412,
+     "cgu16-t4": 2536688,
+     "cgu256-t4": 2768956.0,
+     "cgu64-t4": 2593532.0
+    },
+    "reps_basis": "peaks are medians over the arm's reps; phases are the last rep's rows, and its peak is beside them in the artifact",
+    "arms_measured": 5
+   },
+   "shape": {
+    "peak_by_arm_kb": {
+     "cgu1-t1": 2004496,
+     "cgu16-t1": 2684412,
+     "cgu16-t4": 2536688,
+     "cgu256-t4": 2768956.0,
+     "cgu64-t4": 2593532.0
+    },
+    "per_worker_kb": -49241.3,
+    "per_worker_mb": -48.1,
+    "per_worker_basis": "(median ru_maxrss[cgu16-t4] - median ru_maxrss[cgu16-t1]) / 3, 3 reps each, interleaved",
+    "per_worker_above_noise": false,
+    "per_worker_sign": "negative: extra workers did not add memory on this host",
+    "per_worker_noise_basis": "|3 x per_worker| against the spread of the default arm's own reps",
+    "cgu_spread_kb": 232268.0,
+    "cgu_spread_mb": 226.8,
+    "cgu_spread_basis": "max - min over the opt-0, four-worker units arms; null when fewer than two were measured",
+    "cgu_arms": {
+     "cgu1-t1": 2004496,
+     "cgu16-t4": 2536688,
+     "cgu256-t4": 2768956.0,
+     "cgu64-t4": 2593532.0
+    },
+    "identical_build_spread_kb": 138072,
+    "identical_build_spread_mb": 134.8,
+    "opt3_peak_kb": null,
+    "opt3_over_opt0_kb": null
+   },
+   "arm_splits": {
+    "cgu16-t1": {
+     "frontend_kb": 1565884,
+     "ir_increment_kb": 1047556,
+     "ir_end_kb": 2613440,
+     "peak_kb": 2684412,
+     "bitcode_bytes": null
+    },
+    "cgu16-t4": {
+     "frontend_kb": 1670156,
+     "ir_increment_kb": 821000,
+     "ir_end_kb": 2491156,
+     "peak_kb": 2536688,
+     "bitcode_bytes": null
+    },
+    "cgu1-t1": {
+     "frontend_kb": 1563356,
+     "ir_increment_kb": 438836,
+     "ir_end_kb": 2002192,
+     "peak_kb": 2004496,
+     "bitcode_bytes": null
+    },
+    "cgu64-t4": {
+     "frontend_kb": 1667148,
+     "ir_increment_kb": 948144,
+     "ir_end_kb": 2615292,
+     "peak_kb": 2593532.0,
+     "bitcode_bytes": null
+    },
+    "cgu256-t4": {
+     "frontend_kb": 1662400,
+     "ir_increment_kb": 1026008,
+     "ir_end_kb": 2688408,
+     "peak_kb": 2768956.0,
+     "bitcode_bytes": null
+    }
+   },
+   "duplication": {
+    "cgu1_ir_increment_kb": 438836,
+    "cgu16_ir_increment_kb": 1047556,
+    "split_cost_kb": 608720,
+    "split_cost_mb": 594.5,
+    "share_of_cgu16_increment_pct": 58.1,
+    "basis": "same crate, same worker count (1), only -Ccodegen-units differs"
+   },
+   "query_table": {
+    "present": false,
+    "why": "no self-profile probe ran in this run"
+   }
+  }
+ },
+ "scaling": {
+  "rows": [
+   {
+    "tier": "250k",
+    "lines": 250000,
+    "ir_build_increment_kb": 821000,
+    "per_worker_kb": -49241.3,
+    "peak_kb": 2536688,
+    "basis": "measured"
+   }
+  ],
+  "note": "the IR increment is read at -Ccodegen-units=16 -Zthreads=4, opt 0; a slope row is printed only between two measured rungs"
+ },
+ "gate": {
+  "ok": true,
+  "arms": 5,
+  "failures": [],
+  "dropped": {},
+  "exit": 0
+ }
+}
