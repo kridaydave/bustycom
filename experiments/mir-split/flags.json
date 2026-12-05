@@ -1,0 +1,138 @@
+{
+ "cell": {
+  "tree": "/home/kriday/mir-split-w1/trees/100k/loan-2500x6",
+  "items": 2500,
+  "stmts": 6,
+  "shape": "loan"
+ },
+ "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+ "rows": [
+  {
+   "flag": "baseline",
+   "why": "no extra flag: the measurement's own control",
+   "extra": [],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 39276,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 233740,
+   "pass_rows": 57,
+   "dump_bytes": 0,
+   "window_delta_kb": 0
+  },
+  {
+   "flag": "always-encode-mir",
+   "why": "keep the MIR of every function in the crate metadata, i.e. past borrow checking",
+   "extra": [
+    "-Zalways-encode-mir"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 39288,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 230612,
+   "pass_rows": 57,
+   "dump_bytes": 0,
+   "window_delta_kb": 12
+  },
+  {
+   "flag": "dump-mir-all",
+   "why": "write every body's MIR at every pass to disk; keeps MIR, adds I/O",
+   "extra": [
+    "-Zdump-mir=all",
+    "-Zdump-mir-dir={dump}"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 54548,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 249280,
+   "pass_rows": 57,
+   "dump_bytes": 992431617,
+   "window_delta_kb": 15272
+  },
+  {
+   "flag": "nll-facts",
+   "why": "dump the NLL borrowck facts (the borrow-check state's inputs) to disk",
+   "extra": [
+    "-Znll-facts",
+    "-Znll-facts-dir={dump}"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 40872,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 238980,
+   "pass_rows": 57,
+   "dump_bytes": 35334108,
+   "window_delta_kb": 1596
+  },
+  {
+   "flag": "polonius-next",
+   "why": "the datalog borrow checker: a different borrow-check state, not a split",
+   "extra": [
+    "-Zpolonius=next"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 40592,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 237172,
+   "pass_rows": 57,
+   "dump_bytes": 0,
+   "window_delta_kb": 1316
+  },
+  {
+   "flag": "mir-opt-level-0",
+   "why": "no MIR optimisation passes; they run after this window, not inside it",
+   "extra": [
+    "-Zmir-opt-level=0"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 39324,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 228208,
+   "pass_rows": 57,
+   "dump_bytes": 0,
+   "window_delta_kb": 48
+  },
+  {
+   "flag": "no-analysis",
+   "why": "skip type checking and analysis: the window's opening boundary disappears",
+   "extra": [
+    "-Zno-analysis"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": null,
+   "open_rows": 0,
+   "close_rows": 0,
+   "ru_maxrss_kb": 114036,
+   "pass_rows": 21,
+   "dump_bytes": 0
+  },
+  {
+   "flag": "unpretty-mir",
+   "why": "print MIR after analysis; it runs the whole window and prints its output",
+   "extra": [
+    "-Zunpretty=mir"
+   ],
+   "ran": true,
+   "exit_code": 0,
+   "window_kb": 39320,
+   "open_rows": 1,
+   "close_rows": 1,
+   "ru_maxrss_kb": 199032,
+   "pass_rows": 40,
+   "dump_bytes": 0,
+   "window_delta_kb": 44
+  }
+ ]
+}
