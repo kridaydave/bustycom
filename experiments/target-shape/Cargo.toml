@@ -1,0 +1,13 @@
+[package]
+name = "target-shape"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Streaming front half: one file at a time into the flat store and the per-item bundle"
+
+[dependencies]
+flat-store = { path = "../flat-store" }
+bundle = { path = "../flat-bundle/bundle" }
+worker = { path = "../flat-bundle/worker" }
+
+[workspace]

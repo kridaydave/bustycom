@@ -1,0 +1,3549 @@
+{
+ "experiment": "target-shape",
+ "instrument": {
+  "process_peak": "VmHWM from /proc/self/status at exit, kB/1024: the stage's own high-water, which resets at exec",
+  "secondary_peak": "ru_maxrss from wait4, kB/1024, with the floor of the fork it ran on: exact for the process but it retains the driver's image across exec",
+  "tree_pss": "whole-tree Pss, 0.01 ms sampler",
+  "stages": [
+   "front-stream",
+   "front-batch",
+   "read-pread",
+   "read-hold",
+   "store-audited"
+  ],
+  "measured_stages_as_processes": true,
+  "rustc_reference": {
+   "pre_codegen_mb": 6093.5,
+   "peak_mib": [
+    8318.6,
+    8509.6
+   ],
+   "bar_mib": [
+    831.9,
+    851.0
+   ],
+   "target_mb": 150.0,
+   "basis": "rustc was measured at 1,000,000 lines and nowhere else, so every cell that divides by it is a reference point for that rung"
+  },
+  "merged_from": [
+   "/tmp/rows-rest.json",
+   "/tmp/rows-1m.json"
+  ],
+  "reps": [
+   1,
+   2
+  ]
+ },
+ "fixtures": {
+  "10k": {
+   "lines": 10000,
+   "files": 86,
+   "bytes": 246192,
+   "sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598",
+   "generator_sha256": "9a465fef09b937bd28c9d7d66e4837628cc5e7026887957b622ee9db052eb8ef",
+   "dir": "/home/kriday/.capy/worktrees/jam_01M939J5ACKNWEZ00KTZYV173P/bustycom/bench/fixture/10k",
+   "host": "device"
+  },
+  "250k": {
+   "lines": 250000,
+   "files": 2144,
+   "bytes": 6325399,
+   "sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d",
+   "generator_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
+   "dir": "/home/kriday/.capy/worktrees/jam_01M939J5ACKNWEZ00KTZYV173P/bustycom/bench/fixture/250000",
+   "host": "device"
+  },
+  "1m": {
+   "lines": 1000000,
+   "files": 8570,
+   "bytes": 25541619,
+   "sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63",
+   "generator_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
+   "dir": "/root/busty-ts/bench/fixture/1m",
+   "host": "colab-cpu"
+  }
+ },
+ "rows": [
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "front-stream",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 4.457,
+    "vmhwm_kb": 4564,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.641,
+    "maxrss_kb": 16016,
+    "fork_floor_mib": 15.633,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.105,
+    "peak_kb": 7276,
+    "samples": 14,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-front-stream-rep1.csv"
+   },
+   "wall_ms": 38.7538,
+   "exit": 0,
+   "payload": {
+    "mode": "stream",
+    "shape": "folded",
+    "lines": 10000,
+    "files": 86,
+    "source_bytes": 246192,
+    "items": 1782,
+    "bundle_files": 86,
+    "bundle_bytes": 874683,
+    "index_bytes": 71280,
+    "file_table_bytes": 2449,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 0,
+    "store_reserved_bytes": 816280,
+    "store_payload_bytes": 707546,
+    "store_defs": 1782,
+    "store_hir": 31967,
+    "store_bodies": 1026,
+    "store_stmts": 2047,
+    "store_locals": 1648,
+    "store_scopes": 1028,
+    "store_strings": 772,
+    "bundle_hir": 31967,
+    "bundle_bodies": 1026,
+    "bundle_stmts": 2047,
+    "bundle_locals": 1648,
+    "bundle_scopes": 1028,
+    "bundle_string_rows": 2180,
+    "bundle_string_bytes": 9872,
+    "bundle_type_rows": 398,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 33,
+    "vmhwm_kb": 4564,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "front-batch",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 5.242,
+    "vmhwm_kb": 5368,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.656,
+    "maxrss_kb": 16032,
+    "fork_floor_mib": 15.641,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 2.64,
+    "peak_kb": 2703,
+    "samples": 15,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-front-batch-rep1.csv"
+   },
+   "wall_ms": 37.0561,
+   "exit": 0,
+   "payload": {
+    "mode": "batch",
+    "shape": "folded",
+    "lines": 10000,
+    "files": 86,
+    "source_bytes": 246192,
+    "items": 1782,
+    "bundle_files": 86,
+    "bundle_bytes": 874683,
+    "index_bytes": 71280,
+    "file_table_bytes": 2449,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 800922,
+    "store_reserved_bytes": 816280,
+    "store_payload_bytes": 707546,
+    "store_defs": 1782,
+    "store_hir": 31967,
+    "store_bodies": 1026,
+    "store_stmts": 2047,
+    "store_locals": 1648,
+    "store_scopes": 1028,
+    "store_strings": 772,
+    "bundle_hir": 31967,
+    "bundle_bodies": 1026,
+    "bundle_stmts": 2047,
+    "bundle_locals": 1648,
+    "bundle_scopes": 1028,
+    "bundle_string_rows": 2180,
+    "bundle_string_bytes": 9872,
+    "bundle_type_rows": 398,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 30,
+    "vmhwm_kb": 5368,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "read-pread",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 2.688,
+    "vmhwm_kb": 2752,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.68,
+    "maxrss_kb": 16056,
+    "fork_floor_mib": 15.688,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 0.658,
+    "peak_kb": 674,
+    "samples": 4,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-read-pread-rep1.csv"
+   },
+   "wall_ms": 17.851,
+   "exit": 0,
+   "payload": {
+    "index_mode": "pread",
+    "items": 1782,
+    "stmts": 2047,
+    "ops": 2047,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 0,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "c11bd01f1dc636f7",
+    "artifact_hash": "80d72b886d9d49ed",
+    "wall_ms": 6,
+    "vmhwm_kb": 2752,
+    "ok": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "read-hold",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 2.82,
+    "vmhwm_kb": 2888,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.699,
+    "maxrss_kb": 16076,
+    "fork_floor_mib": 15.656,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.221,
+    "peak_kb": 7394,
+    "samples": 3,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-read-hold-rep1.csv"
+   },
+   "wall_ms": 15.4039,
+   "exit": 0,
+   "payload": {
+    "index_mode": "hold",
+    "items": 1782,
+    "stmts": 2047,
+    "ops": 2047,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 71280,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "c11bd01f1dc636f7",
+    "artifact_hash": "80d72b886d9d49ed",
+    "wall_ms": 2,
+    "vmhwm_kb": 2888,
+    "ok": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "store-audited",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 4.227,
+    "vmhwm_kb": 4328,
+    "instrument": "the store's own VmHWM, printed by flat_ingest as peak_rss_kb"
+   },
+   "maxrss": {
+    "mib": 15.523,
+    "maxrss_kb": 15896,
+    "fork_floor_mib": 15.66,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.066,
+    "peak_kb": 7236,
+    "samples": 15,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-store-audited-rep1.csv"
+   },
+   "wall_ms": 32.1838,
+   "exit": 0,
+   "payload": {
+    "root": "/home/kriday/.capy/worktrees/jam_01M939J5ACKNWEZ00KTZYV173P/bustycom/bench/fixture/10k",
+    "shape": "folded",
+    "files": 86,
+    "span_width_clamped": 0,
+    "lines": 10000,
+    "source_bytes": 246192,
+    "counts": {
+     "tokens": 75854,
+     "items": 1782,
+     "fns": 1029,
+     "fn_decls": 3,
+     "blocks": 1028,
+     "bodies": 1026,
+     "stmts": 2047,
+     "locals": 1648,
+     "exprs": 22926,
+     "pats": 2912,
+     "tys": 2300,
+     "paths": 16757,
+     "adts": 313,
+     "preds": 9,
+     "traits": 2,
+     "impls": 314,
+     "mods": 85,
+     "uses": 39,
+     "macros": 0,
+     "attrs": 1339,
+     "nodes": 48724
+    },
+    "store": {
+     "types": 638,
+     "args": 7,
+     "arg_elems": 11,
+     "preds": 9,
+     "impls": 314,
+     "defs": 1782,
+     "sigs": 1029,
+     "hir": 31967,
+     "bodies": 1026,
+     "stmts": 2047,
+     "locals": 1648,
+     "scopes": 1028,
+     "files": 86,
+     "strings": 772
+    },
+    "arenas": {
+     "types": {
+      "entries": 638,
+      "len_bytes": 15312,
+      "capacity_bytes": 24576,
+      "ever_allocated_bytes": 24576
+     },
+     "arg_slices": {
+      "entries": 7,
+      "len_bytes": 56,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "arg_elems": {
+      "entries": 11,
+      "len_bytes": 44,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "preds": {
+      "entries": 9,
+      "len_bytes": 216,
+      "capacity_bytes": 216,
+      "ever_allocated_bytes": 216
+     },
+     "impls": {
+      "entries": 314,
+      "len_bytes": 10048,
+      "capacity_bytes": 10048,
+      "ever_allocated_bytes": 10048
+     },
+     "defs": {
+      "entries": 1782,
+      "len_bytes": 57024,
+      "capacity_bytes": 57024,
+      "ever_allocated_bytes": 57024
+     },
+     "sigs": {
+      "entries": 1029,
+      "len_bytes": 16464,
+      "capacity_bytes": 16464,
+      "ever_allocated_bytes": 16464
+     },
+     "hir": {
+      "entries": 31967,
+      "len_bytes": 511472,
+      "capacity_bytes": 511472,
+      "ever_allocated_bytes": 511472
+     },
+     "bodies": {
+      "entries": 1026,
+      "len_bytes": 36936,
+      "capacity_bytes": 36936,
+      "ever_allocated_bytes": 36936
+     },
+     "stmts": {
+      "entries": 2047,
+      "len_bytes": 24564,
+      "capacity_bytes": 24564,
+      "ever_allocated_bytes": 24564
+     },
+     "locals": {
+      "entries": 1648,
+      "len_bytes": 19776,
+      "capacity_bytes": 19776,
+      "ever_allocated_bytes": 19776
+     },
+     "scopes": {
+      "entries": 1028,
+      "len_bytes": 8224,
+      "capacity_bytes": 8224,
+      "ever_allocated_bytes": 8224
+     },
+     "files": {
+      "entries": 86,
+      "len_bytes": 688,
+      "capacity_bytes": 688,
+      "ever_allocated_bytes": 688
+     },
+     "strings": {
+      "entries": 6722,
+      "len_bytes": 6722,
+      "capacity_bytes": 10240,
+      "ever_allocated_bytes": 10240
+     }
+    },
+    "interners": {
+     "types": {
+      "entries": 638,
+      "capacity": 896,
+      "held_bytes": 10208,
+      "estimate_bytes": 14336
+     },
+     "args": {
+      "entries": 7,
+      "capacity": 7,
+      "held_bytes": 168,
+      "estimate_bytes": 180
+     },
+     "preds": {
+      "entries": 0,
+      "capacity": 0,
+      "held_bytes": 0,
+      "estimate_bytes": 0
+     },
+     "defs": {
+      "entries": 1782,
+      "capacity": 1792,
+      "held_bytes": 35640,
+      "estimate_bytes": 35840
+     },
+     "sigs": {
+      "entries": 1029,
+      "capacity": 1792,
+      "held_bytes": 8232,
+      "estimate_bytes": 14336
+     },
+     "strings": {
+      "entries": 772,
+      "capacity": 896,
+      "held_bytes": 24704,
+      "estimate_bytes": 31232
+     }
+    },
+    "reserved_by_row": {
+     "files": {
+      "len_bytes": 688,
+      "reserved_bytes": 688
+     },
+     "body": {
+      "len_bytes": 89500,
+      "reserved_bytes": 89500
+     },
+     "hir": {
+      "len_bytes": 511472,
+      "reserved_bytes": 511472
+     },
+     "types": {
+      "len_bytes": 25788,
+      "reserved_bytes": 39220
+     },
+     "preds": {
+      "len_bytes": 216,
+      "reserved_bytes": 216
+     },
+     "def_index": {
+      "len_bytes": 127408,
+      "reserved_bytes": 133712
+     },
+     "strings": {
+      "len_bytes": 31426,
+      "reserved_bytes": 41472
+     }
+    },
+    "reserved_bytes": 816280,
+    "payload_bytes": 707546,
+    "hir_bytes": 511472,
+    "hir_bytes_scaled": 511472,
+    "body_arena_bytes": 89500,
+    "hir_arena_bytes": 511472,
+    "type_arena_bytes": 39220,
+    "arg_bytes": 308,
+    "preds_bytes": 216,
+    "def_index_bytes": 133712,
+    "files_bytes": 688,
+    "strings_bytes": 41472,
+    "bodies": 1026,
+    "body_bytes_per_line": 8.95,
+    "hir_bytes_per_line": 51.1472,
+    "type_bytes_per_line": 3.922,
+    "reserved_bytes_per_line": 81.628,
+    "arg_bytes_per_line": 0.0308,
+    "preds_bytes_per_line": 0.0216,
+    "def_index_bytes_per_line": 13.3712,
+    "files_bytes_per_line": 0.0688,
+    "strings_bytes_per_line": 4.1472,
+    "body_arena_bytes_per_body": 87.232,
+    "hir_bytes_per_node": 10.4973,
+    "hir_nodes_without_paths": 31967,
+    "hir_arena_bytes_scaled": 511472,
+    "hir_bytes_per_line_scaled": 51.1472,
+    "hir_bytes_per_node_scaled": 16.0,
+    "macro_tokens": 0,
+    "attr_tokens": 4247,
+    "hidden_fns": 0,
+    "hidden_lets": 0,
+    "comment_fns": 0,
+    "comment_lets": 0,
+    "literal_fns": 0,
+    "literal_lets": 0,
+    "fn_ptrs": 0,
+    "raw_fn_keywords": 1029,
+    "raw_lets": 1648,
+    "fn_keywords_reconcile": 1,
+    "fn_keywords_attributed": 1029,
+    "unattributed_fns": 0,
+    "unattributed_lets": 0,
+    "let_keywords_reconcile": 1,
+    "let_keywords_attributed": 1648,
+    "unseen_token_share": 5.5989,
+    "bodies_per_mloc": 102600.0,
+    "stmts_per_body": 1.9951,
+    "locals_per_body": 1.6062,
+    "scopes_per_body": 1.0019,
+    "peak_rss_kb": 4328,
+    "wall_ms": 23,
+    "unseen": [
+     "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+     "cfg: both written arms are counted, cfg-off code included",
+     "generics: parameters counted per item, nothing instantiated",
+     "type inference: no expression is typed, so no monomorphised type set",
+     "trait selection and coherence: impl headers counted, no selection performed",
+     "codegen: no MIR lowering, no CGU split"
+    ]
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "stage": "check-bundles-identical",
+   "rep": 1,
+   "host": "device",
+   "lines": 10000,
+   "equal": true,
+   "bundle_sha256": "eedc15cc41e0bcc77b842cdddad861b03abe926bb0e18f01a190367dfed9a84a"
+  },
+  {
+   "tier": "10k",
+   "stage": "check-store-digest",
+   "rep": 1,
+   "host": "device",
+   "lines": 10000,
+   "stream": "4dbf76822b882dd9a4a3172622354a53e49fbfdb0fdcef930a6661feafcfcda1",
+   "audited": "4dbf76822b882dd9a4a3172622354a53e49fbfdb0fdcef930a6661feafcfcda1",
+   "equal": true
+  },
+  {
+   "tier": "10k",
+   "stage": "check-rows",
+   "rep": 1,
+   "host": "device",
+   "lines": 10000,
+   "report": {
+    "bundle_items": 1782,
+    "store_defs": 1782,
+    "items_checked": 1782,
+    "hir_checked": 31967,
+    "bodies_checked": 1026,
+    "stmts_checked": 2047,
+    "locals_checked": 1648,
+    "scopes_checked": 1028,
+    "spans_checked": 31967,
+    "store_misgrouped_nodes": 1781,
+    "mismatches": 0,
+    "wall_ms": 49,
+    "ok": true
+   },
+   "ok": true
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "front-stream",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 4.328,
+    "vmhwm_kb": 4432,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.668,
+    "maxrss_kb": 16044,
+    "fork_floor_mib": 15.605,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 2.568,
+    "peak_kb": 2630,
+    "samples": 15,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-front-stream-rep2.csv"
+   },
+   "wall_ms": 61.9279,
+   "exit": 0,
+   "payload": {
+    "mode": "stream",
+    "shape": "folded",
+    "lines": 10000,
+    "files": 86,
+    "source_bytes": 246192,
+    "items": 1782,
+    "bundle_files": 86,
+    "bundle_bytes": 874683,
+    "index_bytes": 71280,
+    "file_table_bytes": 2449,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 0,
+    "store_reserved_bytes": 816280,
+    "store_payload_bytes": 707546,
+    "store_defs": 1782,
+    "store_hir": 31967,
+    "store_bodies": 1026,
+    "store_stmts": 2047,
+    "store_locals": 1648,
+    "store_scopes": 1028,
+    "store_strings": 772,
+    "bundle_hir": 31967,
+    "bundle_bodies": 1026,
+    "bundle_stmts": 2047,
+    "bundle_locals": 1648,
+    "bundle_scopes": 1028,
+    "bundle_string_rows": 2180,
+    "bundle_string_bytes": 9872,
+    "bundle_type_rows": 398,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 51,
+    "vmhwm_kb": 4432,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "front-batch",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 5.145,
+    "vmhwm_kb": 5268,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.711,
+    "maxrss_kb": 16088,
+    "fork_floor_mib": 15.672,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.03,
+    "peak_kb": 7199,
+    "samples": 11,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-front-batch-rep2.csv"
+   },
+   "wall_ms": 44.1225,
+   "exit": 0,
+   "payload": {
+    "mode": "batch",
+    "shape": "folded",
+    "lines": 10000,
+    "files": 86,
+    "source_bytes": 246192,
+    "items": 1782,
+    "bundle_files": 86,
+    "bundle_bytes": 874683,
+    "index_bytes": 71280,
+    "file_table_bytes": 2449,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 800922,
+    "store_reserved_bytes": 816280,
+    "store_payload_bytes": 707546,
+    "store_defs": 1782,
+    "store_hir": 31967,
+    "store_bodies": 1026,
+    "store_stmts": 2047,
+    "store_locals": 1648,
+    "store_scopes": 1028,
+    "store_strings": 772,
+    "bundle_hir": 31967,
+    "bundle_bodies": 1026,
+    "bundle_stmts": 2047,
+    "bundle_locals": 1648,
+    "bundle_scopes": 1028,
+    "bundle_string_rows": 2180,
+    "bundle_string_bytes": 9872,
+    "bundle_type_rows": 398,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 37,
+    "vmhwm_kb": 5268,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "read-pread",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 2.641,
+    "vmhwm_kb": 2704,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.707,
+    "maxrss_kb": 16084,
+    "fork_floor_mib": 15.66,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.137,
+    "peak_kb": 7308,
+    "samples": 1,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-read-pread-rep2.csv"
+   },
+   "wall_ms": 11.8926,
+   "exit": 0,
+   "payload": {
+    "index_mode": "pread",
+    "items": 1782,
+    "stmts": 2047,
+    "ops": 2047,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 0,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "c11bd01f1dc636f7",
+    "artifact_hash": "80d72b886d9d49ed",
+    "wall_ms": 3,
+    "vmhwm_kb": 2704,
+    "ok": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "read-hold",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 2.785,
+    "vmhwm_kb": 2852,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 15.672,
+    "maxrss_kb": 16048,
+    "fork_floor_mib": 15.664,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.229,
+    "peak_kb": 7402,
+    "samples": 3,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-read-hold-rep2.csv"
+   },
+   "wall_ms": 12.3134,
+   "exit": 0,
+   "payload": {
+    "index_mode": "hold",
+    "items": 1782,
+    "stmts": 2047,
+    "ops": 2047,
+    "block_bytes": 800922,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 71280,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "c11bd01f1dc636f7",
+    "artifact_hash": "80d72b886d9d49ed",
+    "wall_ms": 3,
+    "vmhwm_kb": 2852,
+    "ok": true
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "lines": 10000,
+   "stage": "store-audited",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 4.227,
+    "vmhwm_kb": 4328,
+    "instrument": "the store's own VmHWM, printed by flat_ingest as peak_rss_kb"
+   },
+   "maxrss": {
+    "mib": 15.676,
+    "maxrss_kb": 16052,
+    "fork_floor_mib": 15.688,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.172,
+    "peak_kb": 7344,
+    "samples": 9,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/10k-store-audited-rep2.csv"
+   },
+   "wall_ms": 44.0229,
+   "exit": 0,
+   "payload": {
+    "root": "/home/kriday/.capy/worktrees/jam_01M939J5ACKNWEZ00KTZYV173P/bustycom/bench/fixture/10k",
+    "shape": "folded",
+    "files": 86,
+    "span_width_clamped": 0,
+    "lines": 10000,
+    "source_bytes": 246192,
+    "counts": {
+     "tokens": 75854,
+     "items": 1782,
+     "fns": 1029,
+     "fn_decls": 3,
+     "blocks": 1028,
+     "bodies": 1026,
+     "stmts": 2047,
+     "locals": 1648,
+     "exprs": 22926,
+     "pats": 2912,
+     "tys": 2300,
+     "paths": 16757,
+     "adts": 313,
+     "preds": 9,
+     "traits": 2,
+     "impls": 314,
+     "mods": 85,
+     "uses": 39,
+     "macros": 0,
+     "attrs": 1339,
+     "nodes": 48724
+    },
+    "store": {
+     "types": 638,
+     "args": 7,
+     "arg_elems": 11,
+     "preds": 9,
+     "impls": 314,
+     "defs": 1782,
+     "sigs": 1029,
+     "hir": 31967,
+     "bodies": 1026,
+     "stmts": 2047,
+     "locals": 1648,
+     "scopes": 1028,
+     "files": 86,
+     "strings": 772
+    },
+    "arenas": {
+     "types": {
+      "entries": 638,
+      "len_bytes": 15312,
+      "capacity_bytes": 24576,
+      "ever_allocated_bytes": 24576
+     },
+     "arg_slices": {
+      "entries": 7,
+      "len_bytes": 56,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "arg_elems": {
+      "entries": 11,
+      "len_bytes": 44,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "preds": {
+      "entries": 9,
+      "len_bytes": 216,
+      "capacity_bytes": 216,
+      "ever_allocated_bytes": 216
+     },
+     "impls": {
+      "entries": 314,
+      "len_bytes": 10048,
+      "capacity_bytes": 10048,
+      "ever_allocated_bytes": 10048
+     },
+     "defs": {
+      "entries": 1782,
+      "len_bytes": 57024,
+      "capacity_bytes": 57024,
+      "ever_allocated_bytes": 57024
+     },
+     "sigs": {
+      "entries": 1029,
+      "len_bytes": 16464,
+      "capacity_bytes": 16464,
+      "ever_allocated_bytes": 16464
+     },
+     "hir": {
+      "entries": 31967,
+      "len_bytes": 511472,
+      "capacity_bytes": 511472,
+      "ever_allocated_bytes": 511472
+     },
+     "bodies": {
+      "entries": 1026,
+      "len_bytes": 36936,
+      "capacity_bytes": 36936,
+      "ever_allocated_bytes": 36936
+     },
+     "stmts": {
+      "entries": 2047,
+      "len_bytes": 24564,
+      "capacity_bytes": 24564,
+      "ever_allocated_bytes": 24564
+     },
+     "locals": {
+      "entries": 1648,
+      "len_bytes": 19776,
+      "capacity_bytes": 19776,
+      "ever_allocated_bytes": 19776
+     },
+     "scopes": {
+      "entries": 1028,
+      "len_bytes": 8224,
+      "capacity_bytes": 8224,
+      "ever_allocated_bytes": 8224
+     },
+     "files": {
+      "entries": 86,
+      "len_bytes": 688,
+      "capacity_bytes": 688,
+      "ever_allocated_bytes": 688
+     },
+     "strings": {
+      "entries": 6722,
+      "len_bytes": 6722,
+      "capacity_bytes": 10240,
+      "ever_allocated_bytes": 10240
+     }
+    },
+    "interners": {
+     "types": {
+      "entries": 638,
+      "capacity": 896,
+      "held_bytes": 10208,
+      "estimate_bytes": 14336
+     },
+     "args": {
+      "entries": 7,
+      "capacity": 7,
+      "held_bytes": 168,
+      "estimate_bytes": 180
+     },
+     "preds": {
+      "entries": 0,
+      "capacity": 0,
+      "held_bytes": 0,
+      "estimate_bytes": 0
+     },
+     "defs": {
+      "entries": 1782,
+      "capacity": 1792,
+      "held_bytes": 35640,
+      "estimate_bytes": 35840
+     },
+     "sigs": {
+      "entries": 1029,
+      "capacity": 1792,
+      "held_bytes": 8232,
+      "estimate_bytes": 14336
+     },
+     "strings": {
+      "entries": 772,
+      "capacity": 896,
+      "held_bytes": 24704,
+      "estimate_bytes": 31232
+     }
+    },
+    "reserved_by_row": {
+     "files": {
+      "len_bytes": 688,
+      "reserved_bytes": 688
+     },
+     "body": {
+      "len_bytes": 89500,
+      "reserved_bytes": 89500
+     },
+     "hir": {
+      "len_bytes": 511472,
+      "reserved_bytes": 511472
+     },
+     "types": {
+      "len_bytes": 25788,
+      "reserved_bytes": 39220
+     },
+     "preds": {
+      "len_bytes": 216,
+      "reserved_bytes": 216
+     },
+     "def_index": {
+      "len_bytes": 127408,
+      "reserved_bytes": 133712
+     },
+     "strings": {
+      "len_bytes": 31426,
+      "reserved_bytes": 41472
+     }
+    },
+    "reserved_bytes": 816280,
+    "payload_bytes": 707546,
+    "hir_bytes": 511472,
+    "hir_bytes_scaled": 511472,
+    "body_arena_bytes": 89500,
+    "hir_arena_bytes": 511472,
+    "type_arena_bytes": 39220,
+    "arg_bytes": 308,
+    "preds_bytes": 216,
+    "def_index_bytes": 133712,
+    "files_bytes": 688,
+    "strings_bytes": 41472,
+    "bodies": 1026,
+    "body_bytes_per_line": 8.95,
+    "hir_bytes_per_line": 51.1472,
+    "type_bytes_per_line": 3.922,
+    "reserved_bytes_per_line": 81.628,
+    "arg_bytes_per_line": 0.0308,
+    "preds_bytes_per_line": 0.0216,
+    "def_index_bytes_per_line": 13.3712,
+    "files_bytes_per_line": 0.0688,
+    "strings_bytes_per_line": 4.1472,
+    "body_arena_bytes_per_body": 87.232,
+    "hir_bytes_per_node": 10.4973,
+    "hir_nodes_without_paths": 31967,
+    "hir_arena_bytes_scaled": 511472,
+    "hir_bytes_per_line_scaled": 51.1472,
+    "hir_bytes_per_node_scaled": 16.0,
+    "macro_tokens": 0,
+    "attr_tokens": 4247,
+    "hidden_fns": 0,
+    "hidden_lets": 0,
+    "comment_fns": 0,
+    "comment_lets": 0,
+    "literal_fns": 0,
+    "literal_lets": 0,
+    "fn_ptrs": 0,
+    "raw_fn_keywords": 1029,
+    "raw_lets": 1648,
+    "fn_keywords_reconcile": 1,
+    "fn_keywords_attributed": 1029,
+    "unattributed_fns": 0,
+    "unattributed_lets": 0,
+    "let_keywords_reconcile": 1,
+    "let_keywords_attributed": 1648,
+    "unseen_token_share": 5.5989,
+    "bodies_per_mloc": 102600.0,
+    "stmts_per_body": 1.9951,
+    "locals_per_body": 1.6062,
+    "scopes_per_body": 1.0019,
+    "peak_rss_kb": 4328,
+    "wall_ms": 31,
+    "unseen": [
+     "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+     "cfg: both written arms are counted, cfg-off code included",
+     "generics: parameters counted per item, nothing instantiated",
+     "type inference: no expression is typed, so no monomorphised type set",
+     "trait selection and coherence: impl headers counted, no selection performed",
+     "codegen: no MIR lowering, no CGU split"
+    ]
+   },
+   "fixture_sha256": "d67dcd5d166b9e43e93cd250922295944e4bdbb8e5ef11fdf104361d154d8598"
+  },
+  {
+   "tier": "10k",
+   "stage": "check-bundles-identical",
+   "rep": 2,
+   "host": "device",
+   "lines": 10000,
+   "equal": true,
+   "bundle_sha256": "eedc15cc41e0bcc77b842cdddad861b03abe926bb0e18f01a190367dfed9a84a"
+  },
+  {
+   "tier": "10k",
+   "stage": "check-store-digest",
+   "rep": 2,
+   "host": "device",
+   "lines": 10000,
+   "stream": "4dbf76822b882dd9a4a3172622354a53e49fbfdb0fdcef930a6661feafcfcda1",
+   "audited": "4dbf76822b882dd9a4a3172622354a53e49fbfdb0fdcef930a6661feafcfcda1",
+   "equal": true
+  },
+  {
+   "tier": "10k",
+   "stage": "check-rows",
+   "rep": 2,
+   "host": "device",
+   "lines": 10000,
+   "report": {
+    "bundle_items": 1782,
+    "store_defs": 1782,
+    "items_checked": 1782,
+    "hir_checked": 31967,
+    "bodies_checked": 1026,
+    "stmts_checked": 2047,
+    "locals_checked": 1648,
+    "scopes_checked": 1028,
+    "spans_checked": 31967,
+    "store_misgrouped_nodes": 1781,
+    "mismatches": 0,
+    "wall_ms": 18,
+    "ok": true
+   },
+   "ok": true
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "front-stream",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 27.07,
+    "vmhwm_kb": 27720,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 27.07,
+    "maxrss_kb": 27720,
+    "fork_floor_mib": 16.504,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 25.538,
+    "peak_kb": 26151,
+    "samples": 64,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-front-stream-rep1.csv"
+   },
+   "wall_ms": 601.6719,
+   "exit": 0,
+   "payload": {
+    "mode": "stream",
+    "shape": "folded",
+    "lines": 250000,
+    "files": 2144,
+    "source_bytes": 6325399,
+    "items": 45258,
+    "bundle_files": 2144,
+    "bundle_bytes": 22312991,
+    "index_bytes": 1810320,
+    "file_table_bytes": 75402,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 0,
+    "store_reserved_bytes": 21017768,
+    "store_payload_bytes": 18050038,
+    "store_defs": 45258,
+    "store_hir": 815063,
+    "store_bodies": 26124,
+    "store_stmts": 52243,
+    "store_locals": 42106,
+    "store_scopes": 26126,
+    "store_strings": 19150,
+    "bundle_hir": 815063,
+    "bundle_bodies": 26124,
+    "bundle_stmts": 52243,
+    "bundle_locals": 42106,
+    "bundle_scopes": 26126,
+    "bundle_string_rows": 55394,
+    "bundle_string_bytes": 271343,
+    "bundle_type_rows": 10136,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 595,
+    "vmhwm_kb": 27720,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "front-batch",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 47.211,
+    "vmhwm_kb": 48344,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 47.211,
+    "maxrss_kb": 48344,
+    "fork_floor_mib": 16.539,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 45.492,
+    "peak_kb": 46584,
+    "samples": 63,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-front-batch-rep1.csv"
+   },
+   "wall_ms": 588.759,
+   "exit": 0,
+   "payload": {
+    "mode": "batch",
+    "shape": "folded",
+    "lines": 250000,
+    "files": 2144,
+    "source_bytes": 6325399,
+    "items": 45258,
+    "bundle_files": 2144,
+    "bundle_bytes": 22312991,
+    "index_bytes": 1810320,
+    "file_table_bytes": 75402,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 20427237,
+    "store_reserved_bytes": 21017768,
+    "store_payload_bytes": 18050038,
+    "store_defs": 45258,
+    "store_hir": 815063,
+    "store_bodies": 26124,
+    "store_stmts": 52243,
+    "store_locals": 42106,
+    "store_scopes": 26126,
+    "store_strings": 19150,
+    "bundle_hir": 815063,
+    "bundle_bodies": 26124,
+    "bundle_stmts": 52243,
+    "bundle_locals": 42106,
+    "bundle_scopes": 26126,
+    "bundle_string_rows": 55394,
+    "bundle_string_bytes": 271343,
+    "bundle_type_rows": 10136,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 577,
+    "vmhwm_kb": 48344,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "read-pread",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 2.645,
+    "vmhwm_kb": 2708,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.516,
+    "maxrss_kb": 16912,
+    "fork_floor_mib": 16.504,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.81,
+    "peak_kb": 7997,
+    "samples": 18,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-read-pread-rep1.csv"
+   },
+   "wall_ms": 57.7173,
+   "exit": 0,
+   "payload": {
+    "index_mode": "pread",
+    "items": 45258,
+    "stmts": 52243,
+    "ops": 52243,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 0,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "6c4d7de1731ce9b3",
+    "artifact_hash": "342b2cfe8d83ac52",
+    "wall_ms": 54,
+    "vmhwm_kb": 2708,
+    "ok": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "read-hold",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 5.699,
+    "vmhwm_kb": 5836,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.555,
+    "maxrss_kb": 16952,
+    "fork_floor_mib": 16.52,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.755,
+    "peak_kb": 7941,
+    "samples": 16,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-read-hold-rep1.csv"
+   },
+   "wall_ms": 44.6923,
+   "exit": 0,
+   "payload": {
+    "index_mode": "hold",
+    "items": 45258,
+    "stmts": 52243,
+    "ops": 52243,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 1810320,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "6c4d7de1731ce9b3",
+    "artifact_hash": "342b2cfe8d83ac52",
+    "wall_ms": 38,
+    "vmhwm_kb": 5836,
+    "ok": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "store-audited",
+   "rep": 1,
+   "host": "device",
+   "process_peak": {
+    "mib": 44.172,
+    "vmhwm_kb": 45232,
+    "instrument": "the store's own VmHWM, printed by flat_ingest as peak_rss_kb"
+   },
+   "maxrss": {
+    "mib": 44.133,
+    "maxrss_kb": 45192,
+    "fork_floor_mib": 16.508,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 42.261,
+    "peak_kb": 43275,
+    "samples": 50,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-store-audited-rep1.csv"
+   },
+   "wall_ms": 425.7568,
+   "exit": 0,
+   "payload": {
+    "root": "/home/kriday/.capy/worktrees/jam_01M939J5ACKNWEZ00KTZYV173P/bustycom/bench/fixture/250000",
+    "shape": "folded",
+    "files": 2144,
+    "span_width_clamped": 0,
+    "lines": 250000,
+    "source_bytes": 6325399,
+    "counts": {
+     "tokens": 1932110,
+     "items": 45258,
+     "fns": 26127,
+     "fn_decls": 3,
+     "blocks": 26126,
+     "bodies": 26124,
+     "stmts": 52243,
+     "locals": 42106,
+     "exprs": 585354,
+     "pats": 74090,
+     "tys": 58118,
+     "paths": 427505,
+     "adts": 7993,
+     "preds": 9,
+     "traits": 2,
+     "impls": 7994,
+     "mods": 2143,
+     "uses": 999,
+     "macros": 0,
+     "attrs": 34117,
+     "nodes": 1242568
+    },
+    "store": {
+     "types": 15998,
+     "args": 7,
+     "arg_elems": 11,
+     "preds": 9,
+     "impls": 7994,
+     "defs": 45258,
+     "sigs": 26127,
+     "hir": 815063,
+     "bodies": 26124,
+     "stmts": 52243,
+     "locals": 42106,
+     "scopes": 26126,
+     "files": 2144,
+     "strings": 19150
+    },
+    "arenas": {
+     "types": {
+      "entries": 15998,
+      "len_bytes": 383952,
+      "capacity_bytes": 393216,
+      "ever_allocated_bytes": 393216
+     },
+     "arg_slices": {
+      "entries": 7,
+      "len_bytes": 56,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "arg_elems": {
+      "entries": 11,
+      "len_bytes": 44,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "preds": {
+      "entries": 9,
+      "len_bytes": 216,
+      "capacity_bytes": 216,
+      "ever_allocated_bytes": 216
+     },
+     "impls": {
+      "entries": 7994,
+      "len_bytes": 255808,
+      "capacity_bytes": 255808,
+      "ever_allocated_bytes": 255808
+     },
+     "defs": {
+      "entries": 45258,
+      "len_bytes": 1448256,
+      "capacity_bytes": 1448256,
+      "ever_allocated_bytes": 1448256
+     },
+     "sigs": {
+      "entries": 26127,
+      "len_bytes": 418032,
+      "capacity_bytes": 418032,
+      "ever_allocated_bytes": 418032
+     },
+     "hir": {
+      "entries": 815063,
+      "len_bytes": 13041008,
+      "capacity_bytes": 13041008,
+      "ever_allocated_bytes": 13041008
+     },
+     "bodies": {
+      "entries": 26124,
+      "len_bytes": 940464,
+      "capacity_bytes": 940464,
+      "ever_allocated_bytes": 940464
+     },
+     "stmts": {
+      "entries": 52243,
+      "len_bytes": 626916,
+      "capacity_bytes": 626916,
+      "ever_allocated_bytes": 626916
+     },
+     "locals": {
+      "entries": 42106,
+      "len_bytes": 505272,
+      "capacity_bytes": 505272,
+      "ever_allocated_bytes": 505272
+     },
+     "scopes": {
+      "entries": 26126,
+      "len_bytes": 209008,
+      "capacity_bytes": 209008,
+      "ever_allocated_bytes": 209008
+     },
+     "files": {
+      "entries": 2144,
+      "len_bytes": 17152,
+      "capacity_bytes": 17152,
+      "ever_allocated_bytes": 17152
+     },
+     "strings": {
+      "entries": 203854,
+      "len_bytes": 203854,
+      "capacity_bytes": 327680,
+      "ever_allocated_bytes": 327680
+     }
+    },
+    "interners": {
+     "types": {
+      "entries": 15998,
+      "capacity": 28672,
+      "held_bytes": 255968,
+      "estimate_bytes": 458752
+     },
+     "args": {
+      "entries": 7,
+      "capacity": 7,
+      "held_bytes": 168,
+      "estimate_bytes": 180
+     },
+     "preds": {
+      "entries": 0,
+      "capacity": 0,
+      "held_bytes": 0,
+      "estimate_bytes": 0
+     },
+     "defs": {
+      "entries": 45258,
+      "capacity": 57344,
+      "held_bytes": 905160,
+      "estimate_bytes": 1146880
+     },
+     "sigs": {
+      "entries": 26127,
+      "capacity": 28672,
+      "held_bytes": 209016,
+      "estimate_bytes": 229376
+     },
+     "strings": {
+      "entries": 19150,
+      "capacity": 28672,
+      "held_bytes": 612800,
+      "estimate_bytes": 999424
+     }
+    },
+    "reserved_by_row": {
+     "files": {
+      "len_bytes": 17152,
+      "reserved_bytes": 17152
+     },
+     "body": {
+      "len_bytes": 2281660,
+      "reserved_bytes": 2281660
+     },
+     "hir": {
+      "len_bytes": 13041008,
+      "reserved_bytes": 13041008
+     },
+     "types": {
+      "len_bytes": 640188,
+      "reserved_bytes": 852276
+     },
+     "preds": {
+      "len_bytes": 216,
+      "reserved_bytes": 216
+     },
+     "def_index": {
+      "len_bytes": 3236272,
+      "reserved_bytes": 3498352
+     },
+     "strings": {
+      "len_bytes": 816654,
+      "reserved_bytes": 1327104
+     }
+    },
+    "reserved_bytes": 21017768,
+    "payload_bytes": 18050038,
+    "hir_bytes": 13041008,
+    "hir_bytes_scaled": 13041008,
+    "body_arena_bytes": 2281660,
+    "hir_arena_bytes": 13041008,
+    "type_arena_bytes": 852276,
+    "arg_bytes": 308,
+    "preds_bytes": 216,
+    "def_index_bytes": 3498352,
+    "files_bytes": 17152,
+    "strings_bytes": 1327104,
+    "bodies": 26124,
+    "body_bytes_per_line": 9.1266,
+    "hir_bytes_per_line": 52.164,
+    "type_bytes_per_line": 3.4091,
+    "reserved_bytes_per_line": 84.0711,
+    "arg_bytes_per_line": 0.0012,
+    "preds_bytes_per_line": 0.0009,
+    "def_index_bytes_per_line": 13.9934,
+    "files_bytes_per_line": 0.0686,
+    "strings_bytes_per_line": 5.3084,
+    "body_arena_bytes_per_body": 87.3396,
+    "hir_bytes_per_node": 10.4952,
+    "hir_nodes_without_paths": 815063,
+    "hir_arena_bytes_scaled": 13041008,
+    "hir_bytes_per_line_scaled": 52.164,
+    "hir_bytes_per_node_scaled": 16.0,
+    "macro_tokens": 0,
+    "attr_tokens": 108203,
+    "hidden_fns": 0,
+    "hidden_lets": 0,
+    "comment_fns": 0,
+    "comment_lets": 0,
+    "literal_fns": 0,
+    "literal_lets": 0,
+    "fn_ptrs": 0,
+    "raw_fn_keywords": 26127,
+    "raw_lets": 42106,
+    "fn_keywords_reconcile": 1,
+    "fn_keywords_attributed": 26127,
+    "unattributed_fns": 0,
+    "unattributed_lets": 0,
+    "let_keywords_reconcile": 1,
+    "let_keywords_attributed": 42106,
+    "unseen_token_share": 5.6003,
+    "bodies_per_mloc": 104496.0,
+    "stmts_per_body": 1.9998,
+    "locals_per_body": 1.6118,
+    "scopes_per_body": 1.0001,
+    "peak_rss_kb": 45232,
+    "wall_ms": 414,
+    "unseen": [
+     "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+     "cfg: both written arms are counted, cfg-off code included",
+     "generics: parameters counted per item, nothing instantiated",
+     "type inference: no expression is typed, so no monomorphised type set",
+     "trait selection and coherence: impl headers counted, no selection performed",
+     "codegen: no MIR lowering, no CGU split"
+    ]
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "stage": "check-bundles-identical",
+   "rep": 1,
+   "host": "device",
+   "lines": 250000,
+   "equal": true,
+   "bundle_sha256": "2e964cd107156aa3bb2ecece49cd7119c7e91d75a7e9a268dbf16b3fbd3e8dd0"
+  },
+  {
+   "tier": "250k",
+   "stage": "check-store-digest",
+   "rep": 1,
+   "host": "device",
+   "lines": 250000,
+   "stream": "eac07397089f9f674b9b7804f7999d83692196e3373f0e519733a428bb5282e2",
+   "audited": "eac07397089f9f674b9b7804f7999d83692196e3373f0e519733a428bb5282e2",
+   "equal": true
+  },
+  {
+   "tier": "250k",
+   "stage": "check-rows",
+   "rep": 1,
+   "host": "device",
+   "lines": 250000,
+   "report": {
+    "bundle_items": 45258,
+    "store_defs": 45258,
+    "items_checked": 45258,
+    "hir_checked": 815063,
+    "bodies_checked": 26124,
+    "stmts_checked": 52243,
+    "locals_checked": 42106,
+    "scopes_checked": 26126,
+    "spans_checked": 815063,
+    "store_misgrouped_nodes": 45257,
+    "mismatches": 0,
+    "wall_ms": 457,
+    "ok": true
+   },
+   "ok": true
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "front-stream",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 27.621,
+    "vmhwm_kb": 28284,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 27.621,
+    "maxrss_kb": 28284,
+    "fork_floor_mib": 16.516,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 25.733,
+    "peak_kb": 26351,
+    "samples": 61,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-front-stream-rep2.csv"
+   },
+   "wall_ms": 522.6086,
+   "exit": 0,
+   "payload": {
+    "mode": "stream",
+    "shape": "folded",
+    "lines": 250000,
+    "files": 2144,
+    "source_bytes": 6325399,
+    "items": 45258,
+    "bundle_files": 2144,
+    "bundle_bytes": 22312991,
+    "index_bytes": 1810320,
+    "file_table_bytes": 75402,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 0,
+    "store_reserved_bytes": 21017768,
+    "store_payload_bytes": 18050038,
+    "store_defs": 45258,
+    "store_hir": 815063,
+    "store_bodies": 26124,
+    "store_stmts": 52243,
+    "store_locals": 42106,
+    "store_scopes": 26126,
+    "store_strings": 19150,
+    "bundle_hir": 815063,
+    "bundle_bodies": 26124,
+    "bundle_stmts": 52243,
+    "bundle_locals": 42106,
+    "bundle_scopes": 26126,
+    "bundle_string_rows": 55394,
+    "bundle_string_bytes": 271343,
+    "bundle_type_rows": 10136,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 516,
+    "vmhwm_kb": 28284,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "front-batch",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 47.324,
+    "vmhwm_kb": 48460,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 47.324,
+    "maxrss_kb": 48460,
+    "fork_floor_mib": 16.512,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 45.507,
+    "peak_kb": 46599,
+    "samples": 63,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-front-batch-rep2.csv"
+   },
+   "wall_ms": 560.2493,
+   "exit": 0,
+   "payload": {
+    "mode": "batch",
+    "shape": "folded",
+    "lines": 250000,
+    "files": 2144,
+    "source_bytes": 6325399,
+    "items": 45258,
+    "bundle_files": 2144,
+    "bundle_bytes": 22312991,
+    "index_bytes": 1810320,
+    "file_table_bytes": 75402,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 20427237,
+    "store_reserved_bytes": 21017768,
+    "store_payload_bytes": 18050038,
+    "store_defs": 45258,
+    "store_hir": 815063,
+    "store_bodies": 26124,
+    "store_stmts": 52243,
+    "store_locals": 42106,
+    "store_scopes": 26126,
+    "store_strings": 19150,
+    "bundle_hir": 815063,
+    "bundle_bodies": 26124,
+    "bundle_stmts": 52243,
+    "bundle_locals": 42106,
+    "bundle_scopes": 26126,
+    "bundle_string_rows": 55394,
+    "bundle_string_bytes": 271343,
+    "bundle_type_rows": 10136,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 554,
+    "vmhwm_kb": 48460,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "read-pread",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 2.664,
+    "vmhwm_kb": 2728,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.523,
+    "maxrss_kb": 16920,
+    "fork_floor_mib": 16.512,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 0.696,
+    "peak_kb": 713,
+    "samples": 18,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-read-pread-rep2.csv"
+   },
+   "wall_ms": 57.4461,
+   "exit": 0,
+   "payload": {
+    "index_mode": "pread",
+    "items": 45258,
+    "stmts": 52243,
+    "ops": 52243,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 0,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "6c4d7de1731ce9b3",
+    "artifact_hash": "342b2cfe8d83ac52",
+    "wall_ms": 53,
+    "vmhwm_kb": 2728,
+    "ok": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "read-hold",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 5.699,
+    "vmhwm_kb": 5836,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.531,
+    "maxrss_kb": 16928,
+    "fork_floor_mib": 16.516,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.767,
+    "peak_kb": 7953,
+    "samples": 15,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-read-hold-rep2.csv"
+   },
+   "wall_ms": 47.5602,
+   "exit": 0,
+   "payload": {
+    "index_mode": "hold",
+    "items": 45258,
+    "stmts": 52243,
+    "ops": 52243,
+    "block_bytes": 20427237,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 1810320,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "6c4d7de1731ce9b3",
+    "artifact_hash": "342b2cfe8d83ac52",
+    "wall_ms": 41,
+    "vmhwm_kb": 5836,
+    "ok": true
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "stage": "store-audited",
+   "rep": 2,
+   "host": "device",
+   "process_peak": {
+    "mib": 44.172,
+    "vmhwm_kb": 45232,
+    "instrument": "the store's own VmHWM, printed by flat_ingest as peak_rss_kb"
+   },
+   "maxrss": {
+    "mib": 43.766,
+    "maxrss_kb": 44816,
+    "fork_floor_mib": 16.52,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 41.808,
+    "peak_kb": 42811,
+    "samples": 52,
+    "interval_s": 0.01,
+    "series": "/tmp/ts5/rss/250k-store-audited-rep2.csv"
+   },
+   "wall_ms": 433.8814,
+   "exit": 0,
+   "payload": {
+    "root": "/home/kriday/.capy/worktrees/jam_01M939J5ACKNWEZ00KTZYV173P/bustycom/bench/fixture/250000",
+    "shape": "folded",
+    "files": 2144,
+    "span_width_clamped": 0,
+    "lines": 250000,
+    "source_bytes": 6325399,
+    "counts": {
+     "tokens": 1932110,
+     "items": 45258,
+     "fns": 26127,
+     "fn_decls": 3,
+     "blocks": 26126,
+     "bodies": 26124,
+     "stmts": 52243,
+     "locals": 42106,
+     "exprs": 585354,
+     "pats": 74090,
+     "tys": 58118,
+     "paths": 427505,
+     "adts": 7993,
+     "preds": 9,
+     "traits": 2,
+     "impls": 7994,
+     "mods": 2143,
+     "uses": 999,
+     "macros": 0,
+     "attrs": 34117,
+     "nodes": 1242568
+    },
+    "store": {
+     "types": 15998,
+     "args": 7,
+     "arg_elems": 11,
+     "preds": 9,
+     "impls": 7994,
+     "defs": 45258,
+     "sigs": 26127,
+     "hir": 815063,
+     "bodies": 26124,
+     "stmts": 52243,
+     "locals": 42106,
+     "scopes": 26126,
+     "files": 2144,
+     "strings": 19150
+    },
+    "arenas": {
+     "types": {
+      "entries": 15998,
+      "len_bytes": 383952,
+      "capacity_bytes": 393216,
+      "ever_allocated_bytes": 393216
+     },
+     "arg_slices": {
+      "entries": 7,
+      "len_bytes": 56,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "arg_elems": {
+      "entries": 11,
+      "len_bytes": 44,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "preds": {
+      "entries": 9,
+      "len_bytes": 216,
+      "capacity_bytes": 216,
+      "ever_allocated_bytes": 216
+     },
+     "impls": {
+      "entries": 7994,
+      "len_bytes": 255808,
+      "capacity_bytes": 255808,
+      "ever_allocated_bytes": 255808
+     },
+     "defs": {
+      "entries": 45258,
+      "len_bytes": 1448256,
+      "capacity_bytes": 1448256,
+      "ever_allocated_bytes": 1448256
+     },
+     "sigs": {
+      "entries": 26127,
+      "len_bytes": 418032,
+      "capacity_bytes": 418032,
+      "ever_allocated_bytes": 418032
+     },
+     "hir": {
+      "entries": 815063,
+      "len_bytes": 13041008,
+      "capacity_bytes": 13041008,
+      "ever_allocated_bytes": 13041008
+     },
+     "bodies": {
+      "entries": 26124,
+      "len_bytes": 940464,
+      "capacity_bytes": 940464,
+      "ever_allocated_bytes": 940464
+     },
+     "stmts": {
+      "entries": 52243,
+      "len_bytes": 626916,
+      "capacity_bytes": 626916,
+      "ever_allocated_bytes": 626916
+     },
+     "locals": {
+      "entries": 42106,
+      "len_bytes": 505272,
+      "capacity_bytes": 505272,
+      "ever_allocated_bytes": 505272
+     },
+     "scopes": {
+      "entries": 26126,
+      "len_bytes": 209008,
+      "capacity_bytes": 209008,
+      "ever_allocated_bytes": 209008
+     },
+     "files": {
+      "entries": 2144,
+      "len_bytes": 17152,
+      "capacity_bytes": 17152,
+      "ever_allocated_bytes": 17152
+     },
+     "strings": {
+      "entries": 203854,
+      "len_bytes": 203854,
+      "capacity_bytes": 327680,
+      "ever_allocated_bytes": 327680
+     }
+    },
+    "interners": {
+     "types": {
+      "entries": 15998,
+      "capacity": 28672,
+      "held_bytes": 255968,
+      "estimate_bytes": 458752
+     },
+     "args": {
+      "entries": 7,
+      "capacity": 7,
+      "held_bytes": 168,
+      "estimate_bytes": 180
+     },
+     "preds": {
+      "entries": 0,
+      "capacity": 0,
+      "held_bytes": 0,
+      "estimate_bytes": 0
+     },
+     "defs": {
+      "entries": 45258,
+      "capacity": 57344,
+      "held_bytes": 905160,
+      "estimate_bytes": 1146880
+     },
+     "sigs": {
+      "entries": 26127,
+      "capacity": 28672,
+      "held_bytes": 209016,
+      "estimate_bytes": 229376
+     },
+     "strings": {
+      "entries": 19150,
+      "capacity": 28672,
+      "held_bytes": 612800,
+      "estimate_bytes": 999424
+     }
+    },
+    "reserved_by_row": {
+     "files": {
+      "len_bytes": 17152,
+      "reserved_bytes": 17152
+     },
+     "body": {
+      "len_bytes": 2281660,
+      "reserved_bytes": 2281660
+     },
+     "hir": {
+      "len_bytes": 13041008,
+      "reserved_bytes": 13041008
+     },
+     "types": {
+      "len_bytes": 640188,
+      "reserved_bytes": 852276
+     },
+     "preds": {
+      "len_bytes": 216,
+      "reserved_bytes": 216
+     },
+     "def_index": {
+      "len_bytes": 3236272,
+      "reserved_bytes": 3498352
+     },
+     "strings": {
+      "len_bytes": 816654,
+      "reserved_bytes": 1327104
+     }
+    },
+    "reserved_bytes": 21017768,
+    "payload_bytes": 18050038,
+    "hir_bytes": 13041008,
+    "hir_bytes_scaled": 13041008,
+    "body_arena_bytes": 2281660,
+    "hir_arena_bytes": 13041008,
+    "type_arena_bytes": 852276,
+    "arg_bytes": 308,
+    "preds_bytes": 216,
+    "def_index_bytes": 3498352,
+    "files_bytes": 17152,
+    "strings_bytes": 1327104,
+    "bodies": 26124,
+    "body_bytes_per_line": 9.1266,
+    "hir_bytes_per_line": 52.164,
+    "type_bytes_per_line": 3.4091,
+    "reserved_bytes_per_line": 84.0711,
+    "arg_bytes_per_line": 0.0012,
+    "preds_bytes_per_line": 0.0009,
+    "def_index_bytes_per_line": 13.9934,
+    "files_bytes_per_line": 0.0686,
+    "strings_bytes_per_line": 5.3084,
+    "body_arena_bytes_per_body": 87.3396,
+    "hir_bytes_per_node": 10.4952,
+    "hir_nodes_without_paths": 815063,
+    "hir_arena_bytes_scaled": 13041008,
+    "hir_bytes_per_line_scaled": 52.164,
+    "hir_bytes_per_node_scaled": 16.0,
+    "macro_tokens": 0,
+    "attr_tokens": 108203,
+    "hidden_fns": 0,
+    "hidden_lets": 0,
+    "comment_fns": 0,
+    "comment_lets": 0,
+    "literal_fns": 0,
+    "literal_lets": 0,
+    "fn_ptrs": 0,
+    "raw_fn_keywords": 26127,
+    "raw_lets": 42106,
+    "fn_keywords_reconcile": 1,
+    "fn_keywords_attributed": 26127,
+    "unattributed_fns": 0,
+    "unattributed_lets": 0,
+    "let_keywords_reconcile": 1,
+    "let_keywords_attributed": 42106,
+    "unseen_token_share": 5.6003,
+    "bodies_per_mloc": 104496.0,
+    "stmts_per_body": 1.9998,
+    "locals_per_body": 1.6118,
+    "scopes_per_body": 1.0001,
+    "peak_rss_kb": 45232,
+    "wall_ms": 422,
+    "unseen": [
+     "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+     "cfg: both written arms are counted, cfg-off code included",
+     "generics: parameters counted per item, nothing instantiated",
+     "type inference: no expression is typed, so no monomorphised type set",
+     "trait selection and coherence: impl headers counted, no selection performed",
+     "codegen: no MIR lowering, no CGU split"
+    ]
+   },
+   "fixture_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+  },
+  {
+   "tier": "250k",
+   "stage": "check-bundles-identical",
+   "rep": 2,
+   "host": "device",
+   "lines": 250000,
+   "equal": true,
+   "bundle_sha256": "2e964cd107156aa3bb2ecece49cd7119c7e91d75a7e9a268dbf16b3fbd3e8dd0"
+  },
+  {
+   "tier": "250k",
+   "stage": "check-store-digest",
+   "rep": 2,
+   "host": "device",
+   "lines": 250000,
+   "stream": "eac07397089f9f674b9b7804f7999d83692196e3373f0e519733a428bb5282e2",
+   "audited": "eac07397089f9f674b9b7804f7999d83692196e3373f0e519733a428bb5282e2",
+   "equal": true
+  },
+  {
+   "tier": "250k",
+   "stage": "check-rows",
+   "rep": 2,
+   "host": "device",
+   "lines": 250000,
+   "report": {
+    "bundle_items": 45258,
+    "store_defs": 45258,
+    "items_checked": 45258,
+    "hir_checked": 815063,
+    "bodies_checked": 26124,
+    "stmts_checked": 52243,
+    "locals_checked": 42106,
+    "scopes_checked": 26126,
+    "spans_checked": 815063,
+    "store_misgrouped_nodes": 45257,
+    "mismatches": 0,
+    "wall_ms": 525,
+    "ok": true
+   },
+   "ok": true
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "front-stream",
+   "rep": 1,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 93.297,
+    "vmhwm_kb": 95536,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 93.297,
+    "maxrss_kb": 95536,
+    "fork_floor_mib": 16.02,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 91.896,
+    "peak_kb": 94102,
+    "samples": 355,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-front-stream-rep1.csv"
+   },
+   "wall_ms": 4027.8374,
+   "exit": 0,
+   "payload": {
+    "mode": "stream",
+    "shape": "folded",
+    "lines": 1000000,
+    "files": 8570,
+    "source_bytes": 25541619,
+    "items": 181069,
+    "bundle_files": 8570,
+    "bundle_bytes": 89336619,
+    "index_bytes": 7242760,
+    "file_table_bytes": 304848,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 0,
+    "store_reserved_bytes": 84092408,
+    "store_payload_bytes": 72279166,
+    "store_defs": 181069,
+    "store_hir": 3261385,
+    "store_bodies": 104526,
+    "store_stmts": 209047,
+    "store_locals": 168492,
+    "store_scopes": 104528,
+    "store_strings": 76559,
+    "bundle_hir": 3261385,
+    "bundle_bodies": 104526,
+    "bundle_stmts": 209047,
+    "bundle_locals": 168492,
+    "bundle_scopes": 104528,
+    "bundle_string_rows": 221623,
+    "bundle_string_bytes": 1139604,
+    "bundle_type_rows": 40554,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 4015,
+    "vmhwm_kb": 95536,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "front-batch",
+   "rep": 1,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 177.137,
+    "vmhwm_kb": 181388,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 177.137,
+    "maxrss_kb": 181388,
+    "fork_floor_mib": 16.035,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 175.957,
+    "peak_kb": 180180,
+    "samples": 354,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-front-batch-rep1.csv"
+   },
+   "wall_ms": 4173.3125,
+   "exit": 0,
+   "payload": {
+    "mode": "batch",
+    "shape": "folded",
+    "lines": 1000000,
+    "files": 8570,
+    "source_bytes": 25541619,
+    "items": 181069,
+    "bundle_files": 8570,
+    "bundle_bytes": 89336619,
+    "index_bytes": 7242760,
+    "file_table_bytes": 304848,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 81788979,
+    "store_reserved_bytes": 84092408,
+    "store_payload_bytes": 72279166,
+    "store_defs": 181069,
+    "store_hir": 3261385,
+    "store_bodies": 104526,
+    "store_stmts": 209047,
+    "store_locals": 168492,
+    "store_scopes": 104528,
+    "store_strings": 76559,
+    "bundle_hir": 3261385,
+    "bundle_bodies": 104526,
+    "bundle_stmts": 209047,
+    "bundle_locals": 168492,
+    "bundle_scopes": 104528,
+    "bundle_string_rows": 221623,
+    "bundle_string_bytes": 1139604,
+    "bundle_type_rows": 40554,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 4154,
+    "vmhwm_kb": 181388,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "read-pread",
+   "rep": 1,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 2.359,
+    "vmhwm_kb": 2416,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.051,
+    "maxrss_kb": 16436,
+    "fork_floor_mib": 16.035,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.351,
+    "peak_kb": 7527,
+    "samples": 46,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-read-pread-rep1.csv"
+   },
+   "wall_ms": 352.003,
+   "exit": 0,
+   "payload": {
+    "index_mode": "pread",
+    "items": 181069,
+    "stmts": 209047,
+    "ops": 209047,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 0,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "8a66071f79961b57",
+    "artifact_hash": "b7a22a577d1beee7",
+    "wall_ms": 344,
+    "vmhwm_kb": 2416,
+    "ok": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "read-hold",
+   "rep": 1,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 16.0,
+    "vmhwm_kb": 16384,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.047,
+    "maxrss_kb": 16432,
+    "fork_floor_mib": 16.039,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 13.551,
+    "peak_kb": 13876,
+    "samples": 38,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-read-hold-rep1.csv"
+   },
+   "wall_ms": 283.1115,
+   "exit": 0,
+   "payload": {
+    "index_mode": "hold",
+    "items": 181069,
+    "stmts": 209047,
+    "ops": 209047,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 7242760,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "8a66071f79961b57",
+    "artifact_hash": "b7a22a577d1beee7",
+    "wall_ms": 276,
+    "vmhwm_kb": 16384,
+    "ok": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "store-audited",
+   "rep": 1,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 167.629,
+    "vmhwm_kb": 171652,
+    "instrument": "the store's own VmHWM, printed by flat_ingest as peak_rss_kb"
+   },
+   "maxrss": {
+    "mib": 167.359,
+    "maxrss_kb": 171376,
+    "fork_floor_mib": 16.039,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 165.921,
+    "peak_kb": 169903,
+    "samples": 341,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-store-audited-rep1.csv"
+   },
+   "wall_ms": 4441.7761,
+   "exit": 0,
+   "payload": {
+    "root": "/root/busty-ts/bench/fixture/1m",
+    "shape": "folded",
+    "files": 8570,
+    "span_width_clamped": 0,
+    "lines": 1000000,
+    "source_bytes": 25541619,
+    "counts": {
+     "tokens": 7730877,
+     "items": 181069,
+     "fns": 104529,
+     "fn_decls": 3,
+     "blocks": 104528,
+     "bodies": 104526,
+     "stmts": 209047,
+     "locals": 168492,
+     "exprs": 2342337,
+     "pats": 296444,
+     "tys": 232488,
+     "paths": 1710646,
+     "adts": 31985,
+     "preds": 9,
+     "traits": 2,
+     "impls": 31986,
+     "mods": 8569,
+     "uses": 3998,
+     "macros": 0,
+     "attrs": 136511,
+     "nodes": 4972031
+    },
+    "store": {
+     "types": 63982,
+     "args": 7,
+     "arg_elems": 11,
+     "preds": 9,
+     "impls": 31986,
+     "defs": 181069,
+     "sigs": 104529,
+     "hir": 3261385,
+     "bodies": 104526,
+     "stmts": 209047,
+     "locals": 168492,
+     "scopes": 104528,
+     "files": 8570,
+     "strings": 76559
+    },
+    "arenas": {
+     "types": {
+      "entries": 63982,
+      "len_bytes": 1535568,
+      "capacity_bytes": 1572864,
+      "ever_allocated_bytes": 1572864
+     },
+     "arg_slices": {
+      "entries": 7,
+      "len_bytes": 56,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "arg_elems": {
+      "entries": 11,
+      "len_bytes": 44,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "preds": {
+      "entries": 9,
+      "len_bytes": 216,
+      "capacity_bytes": 216,
+      "ever_allocated_bytes": 216
+     },
+     "impls": {
+      "entries": 31986,
+      "len_bytes": 1023552,
+      "capacity_bytes": 1023552,
+      "ever_allocated_bytes": 1023552
+     },
+     "defs": {
+      "entries": 181069,
+      "len_bytes": 5794208,
+      "capacity_bytes": 5794208,
+      "ever_allocated_bytes": 5794208
+     },
+     "sigs": {
+      "entries": 104529,
+      "len_bytes": 1672464,
+      "capacity_bytes": 1672464,
+      "ever_allocated_bytes": 1672464
+     },
+     "hir": {
+      "entries": 3261385,
+      "len_bytes": 52182160,
+      "capacity_bytes": 52182160,
+      "ever_allocated_bytes": 52182160
+     },
+     "bodies": {
+      "entries": 104526,
+      "len_bytes": 3762936,
+      "capacity_bytes": 3762936,
+      "ever_allocated_bytes": 3762936
+     },
+     "stmts": {
+      "entries": 209047,
+      "len_bytes": 2508564,
+      "capacity_bytes": 2508564,
+      "ever_allocated_bytes": 2508564
+     },
+     "locals": {
+      "entries": 168492,
+      "len_bytes": 2021904,
+      "capacity_bytes": 2021904,
+      "ever_allocated_bytes": 2021904
+     },
+     "scopes": {
+      "entries": 104528,
+      "len_bytes": 836224,
+      "capacity_bytes": 836224,
+      "ever_allocated_bytes": 836224
+     },
+     "files": {
+      "entries": 8570,
+      "len_bytes": 68560,
+      "capacity_bytes": 68560,
+      "ever_allocated_bytes": 68560
+     },
+     "strings": {
+      "entries": 872710,
+      "len_bytes": 872710,
+      "capacity_bytes": 1310720,
+      "ever_allocated_bytes": 1310720
+     }
+    },
+    "interners": {
+     "types": {
+      "entries": 63982,
+      "capacity": 114688,
+      "held_bytes": 1023712,
+      "estimate_bytes": 1835008
+     },
+     "args": {
+      "entries": 7,
+      "capacity": 7,
+      "held_bytes": 168,
+      "estimate_bytes": 180
+     },
+     "preds": {
+      "entries": 0,
+      "capacity": 0,
+      "held_bytes": 0,
+      "estimate_bytes": 0
+     },
+     "defs": {
+      "entries": 181069,
+      "capacity": 229376,
+      "held_bytes": 3621380,
+      "estimate_bytes": 4587520
+     },
+     "sigs": {
+      "entries": 104529,
+      "capacity": 114688,
+      "held_bytes": 836232,
+      "estimate_bytes": 917504
+     },
+     "strings": {
+      "entries": 76559,
+      "capacity": 114688,
+      "held_bytes": 2449888,
+      "estimate_bytes": 3997696
+     }
+    },
+    "reserved_by_row": {
+     "files": {
+      "len_bytes": 68560,
+      "reserved_bytes": 68560
+     },
+     "body": {
+      "len_bytes": 9129628,
+      "reserved_bytes": 9129628
+     },
+     "hir": {
+      "len_bytes": 52182160,
+      "reserved_bytes": 52182160
+     },
+     "types": {
+      "len_bytes": 2559548,
+      "reserved_bytes": 3408180
+     },
+     "preds": {
+      "len_bytes": 216,
+      "reserved_bytes": 216
+     },
+     "def_index": {
+      "len_bytes": 12947836,
+      "reserved_bytes": 13995248
+     },
+     "strings": {
+      "len_bytes": 3322598,
+      "reserved_bytes": 5308416
+     }
+    },
+    "reserved_bytes": 84092408,
+    "payload_bytes": 72279166,
+    "hir_bytes": 52182160,
+    "hir_bytes_scaled": 52182160,
+    "body_arena_bytes": 9129628,
+    "hir_arena_bytes": 52182160,
+    "type_arena_bytes": 3408180,
+    "arg_bytes": 308,
+    "preds_bytes": 216,
+    "def_index_bytes": 13995248,
+    "files_bytes": 68560,
+    "strings_bytes": 5308416,
+    "bodies": 104526,
+    "body_bytes_per_line": 9.1296,
+    "hir_bytes_per_line": 52.1822,
+    "type_bytes_per_line": 3.4082,
+    "reserved_bytes_per_line": 84.0924,
+    "arg_bytes_per_line": 0.0003,
+    "preds_bytes_per_line": 0.0002,
+    "def_index_bytes_per_line": 13.9952,
+    "files_bytes_per_line": 0.0686,
+    "strings_bytes_per_line": 5.3084,
+    "body_arena_bytes_per_body": 87.3431,
+    "hir_bytes_per_node": 10.4951,
+    "hir_nodes_without_paths": 3261385,
+    "hir_arena_bytes_scaled": 52182160,
+    "hir_bytes_per_line_scaled": 52.1822,
+    "hir_bytes_per_node_scaled": 16.0,
+    "macro_tokens": 0,
+    "attr_tokens": 432951,
+    "hidden_fns": 0,
+    "hidden_lets": 0,
+    "comment_fns": 0,
+    "comment_lets": 0,
+    "literal_fns": 0,
+    "literal_lets": 0,
+    "fn_ptrs": 0,
+    "raw_fn_keywords": 104529,
+    "raw_lets": 168492,
+    "fn_keywords_reconcile": 1,
+    "fn_keywords_attributed": 104529,
+    "unattributed_fns": 0,
+    "unattributed_lets": 0,
+    "let_keywords_reconcile": 1,
+    "let_keywords_attributed": 168492,
+    "unseen_token_share": 5.6003,
+    "bodies_per_mloc": 104526.0,
+    "stmts_per_body": 2.0,
+    "locals_per_body": 1.612,
+    "scopes_per_body": 1.0,
+    "peak_rss_kb": 171652,
+    "wall_ms": 4404,
+    "unseen": [
+     "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+     "cfg: both written arms are counted, cfg-off code included",
+     "generics: parameters counted per item, nothing instantiated",
+     "type inference: no expression is typed, so no monomorphised type set",
+     "trait selection and coherence: impl headers counted, no selection performed",
+     "codegen: no MIR lowering, no CGU split"
+    ]
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "stage": "check-bundles-identical",
+   "rep": 1,
+   "host": "colab-cpu",
+   "lines": 1000000,
+   "equal": true,
+   "bundle_sha256": "a188d733c5e59377108c1aeea96064a0a15ea3ff68cc23806a2d629560544964"
+  },
+  {
+   "tier": "1m",
+   "stage": "check-store-digest",
+   "rep": 1,
+   "host": "colab-cpu",
+   "lines": 1000000,
+   "stream": "8a7b9b98095985c34df0ebe8dcfdbbc5585a9394e5518e44e909182c6c1f10c7",
+   "audited": "8a7b9b98095985c34df0ebe8dcfdbbc5585a9394e5518e44e909182c6c1f10c7",
+   "equal": true
+  },
+  {
+   "tier": "1m",
+   "stage": "check-rows",
+   "rep": 1,
+   "host": "colab-cpu",
+   "lines": 1000000,
+   "report": {
+    "bundle_items": 181069,
+    "store_defs": 181069,
+    "items_checked": 181069,
+    "hir_checked": 3261385,
+    "bodies_checked": 104526,
+    "stmts_checked": 209047,
+    "locals_checked": 168492,
+    "scopes_checked": 104528,
+    "spans_checked": 3261385,
+    "store_misgrouped_nodes": 181068,
+    "mismatches": 0,
+    "wall_ms": 4411,
+    "ok": true
+   },
+   "ok": true
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "front-stream",
+   "rep": 2,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 93.285,
+    "vmhwm_kb": 95524,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 93.285,
+    "maxrss_kb": 95524,
+    "fork_floor_mib": 16.176,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 91.974,
+    "peak_kb": 94181,
+    "samples": 375,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-front-stream-rep2.csv"
+   },
+   "wall_ms": 4284.4539,
+   "exit": 0,
+   "payload": {
+    "mode": "stream",
+    "shape": "folded",
+    "lines": 1000000,
+    "files": 8570,
+    "source_bytes": 25541619,
+    "items": 181069,
+    "bundle_files": 8570,
+    "bundle_bytes": 89336619,
+    "index_bytes": 7242760,
+    "file_table_bytes": 304848,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 0,
+    "store_reserved_bytes": 84092408,
+    "store_payload_bytes": 72279166,
+    "store_defs": 181069,
+    "store_hir": 3261385,
+    "store_bodies": 104526,
+    "store_stmts": 209047,
+    "store_locals": 168492,
+    "store_scopes": 104528,
+    "store_strings": 76559,
+    "bundle_hir": 3261385,
+    "bundle_bodies": 104526,
+    "bundle_stmts": 209047,
+    "bundle_locals": 168492,
+    "bundle_scopes": 104528,
+    "bundle_string_rows": 221623,
+    "bundle_string_bytes": 1139604,
+    "bundle_type_rows": 40554,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 4264,
+    "vmhwm_kb": 95524,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "front-batch",
+   "rep": 2,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 177.32,
+    "vmhwm_kb": 181576,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 177.32,
+    "maxrss_kb": 181576,
+    "fork_floor_mib": 16.051,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 175.984,
+    "peak_kb": 180208,
+    "samples": 353,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-front-batch-rep2.csv"
+   },
+   "wall_ms": 4184.2344,
+   "exit": 0,
+   "payload": {
+    "mode": "batch",
+    "shape": "folded",
+    "lines": 1000000,
+    "files": 8570,
+    "source_bytes": 25541619,
+    "items": 181069,
+    "bundle_files": 8570,
+    "bundle_bytes": 89336619,
+    "index_bytes": 7242760,
+    "file_table_bytes": 304848,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 81788979,
+    "store_reserved_bytes": 84092408,
+    "store_payload_bytes": 72279166,
+    "store_defs": 181069,
+    "store_hir": 3261385,
+    "store_bodies": 104526,
+    "store_stmts": 209047,
+    "store_locals": 168492,
+    "store_scopes": 104528,
+    "store_strings": 76559,
+    "bundle_hir": 3261385,
+    "bundle_bodies": 104526,
+    "bundle_stmts": 209047,
+    "bundle_locals": 168492,
+    "bundle_scopes": 104528,
+    "bundle_string_rows": 221623,
+    "bundle_string_bytes": 1139604,
+    "bundle_type_rows": 40554,
+    "orphan_nodes": 0,
+    "orphan_bodies": 0,
+    "foreign_def_types": 0,
+    "folded_defs": 0,
+    "wall_ms": 4163,
+    "vmhwm_kb": 181576,
+    "rows_agree_with_store": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "read-pread",
+   "rep": 2,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 2.383,
+    "vmhwm_kb": 2440,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.062,
+    "maxrss_kb": 16448,
+    "fork_floor_mib": 16.055,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 7.346,
+    "peak_kb": 7522,
+    "samples": 43,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-read-pread-rep2.csv"
+   },
+   "wall_ms": 320.9817,
+   "exit": 0,
+   "payload": {
+    "index_mode": "pread",
+    "items": 181069,
+    "stmts": 209047,
+    "ops": 209047,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 0,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "8a66071f79961b57",
+    "artifact_hash": "b7a22a577d1beee7",
+    "wall_ms": 317,
+    "vmhwm_kb": 2440,
+    "ok": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "read-hold",
+   "rep": 2,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 16.0,
+    "vmhwm_kb": 16384,
+    "instrument": "VmHWM from /proc/self/status at exit, kB/1024: this process's own high-water"
+   },
+   "maxrss": {
+    "mib": 16.062,
+    "maxrss_kb": 16448,
+    "fork_floor_mib": 16.051,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 13.901,
+    "peak_kb": 14235,
+    "samples": 35,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-read-hold-rep2.csv"
+   },
+   "wall_ms": 239.4873,
+   "exit": 0,
+   "payload": {
+    "index_mode": "hold",
+    "items": 181069,
+    "stmts": 209047,
+    "ops": 209047,
+    "block_bytes": 81788979,
+    "max_block_bytes": 1549,
+    "index_held_bytes": 7242760,
+    "mismatched_entries": 0,
+    "decode_failed": 0,
+    "read_digest": "8a66071f79961b57",
+    "artifact_hash": "b7a22a577d1beee7",
+    "wall_ms": 234,
+    "vmhwm_kb": 16384,
+    "ok": true
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "lines": 1000000,
+   "stage": "store-audited",
+   "rep": 2,
+   "host": "colab-cpu",
+   "process_peak": {
+    "mib": 167.625,
+    "vmhwm_kb": 171648,
+    "instrument": "the store's own VmHWM, printed by flat_ingest as peak_rss_kb"
+   },
+   "maxrss": {
+    "mib": 167.371,
+    "maxrss_kb": 171388,
+    "fork_floor_mib": 16.055,
+    "instrument": "wait4 ru_maxrss, kB/1024: exact for the process, and floors at the driver's resident set at fork"
+   },
+   "tree_pss": {
+    "peak_mib": 166.03,
+    "peak_kb": 170015,
+    "samples": 287,
+    "interval_s": 0.01,
+    "series": "/root/ts-out/rss/1m-store-audited-rep2.csv"
+   },
+   "wall_ms": 3773.7397,
+   "exit": 0,
+   "payload": {
+    "root": "/root/busty-ts/bench/fixture/1m",
+    "shape": "folded",
+    "files": 8570,
+    "span_width_clamped": 0,
+    "lines": 1000000,
+    "source_bytes": 25541619,
+    "counts": {
+     "tokens": 7730877,
+     "items": 181069,
+     "fns": 104529,
+     "fn_decls": 3,
+     "blocks": 104528,
+     "bodies": 104526,
+     "stmts": 209047,
+     "locals": 168492,
+     "exprs": 2342337,
+     "pats": 296444,
+     "tys": 232488,
+     "paths": 1710646,
+     "adts": 31985,
+     "preds": 9,
+     "traits": 2,
+     "impls": 31986,
+     "mods": 8569,
+     "uses": 3998,
+     "macros": 0,
+     "attrs": 136511,
+     "nodes": 4972031
+    },
+    "store": {
+     "types": 63982,
+     "args": 7,
+     "arg_elems": 11,
+     "preds": 9,
+     "impls": 31986,
+     "defs": 181069,
+     "sigs": 104529,
+     "hir": 3261385,
+     "bodies": 104526,
+     "stmts": 209047,
+     "locals": 168492,
+     "scopes": 104528,
+     "files": 8570,
+     "strings": 76559
+    },
+    "arenas": {
+     "types": {
+      "entries": 63982,
+      "len_bytes": 1535568,
+      "capacity_bytes": 1572864,
+      "ever_allocated_bytes": 1572864
+     },
+     "arg_slices": {
+      "entries": 7,
+      "len_bytes": 56,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "arg_elems": {
+      "entries": 11,
+      "len_bytes": 44,
+      "capacity_bytes": 64,
+      "ever_allocated_bytes": 64
+     },
+     "preds": {
+      "entries": 9,
+      "len_bytes": 216,
+      "capacity_bytes": 216,
+      "ever_allocated_bytes": 216
+     },
+     "impls": {
+      "entries": 31986,
+      "len_bytes": 1023552,
+      "capacity_bytes": 1023552,
+      "ever_allocated_bytes": 1023552
+     },
+     "defs": {
+      "entries": 181069,
+      "len_bytes": 5794208,
+      "capacity_bytes": 5794208,
+      "ever_allocated_bytes": 5794208
+     },
+     "sigs": {
+      "entries": 104529,
+      "len_bytes": 1672464,
+      "capacity_bytes": 1672464,
+      "ever_allocated_bytes": 1672464
+     },
+     "hir": {
+      "entries": 3261385,
+      "len_bytes": 52182160,
+      "capacity_bytes": 52182160,
+      "ever_allocated_bytes": 52182160
+     },
+     "bodies": {
+      "entries": 104526,
+      "len_bytes": 3762936,
+      "capacity_bytes": 3762936,
+      "ever_allocated_bytes": 3762936
+     },
+     "stmts": {
+      "entries": 209047,
+      "len_bytes": 2508564,
+      "capacity_bytes": 2508564,
+      "ever_allocated_bytes": 2508564
+     },
+     "locals": {
+      "entries": 168492,
+      "len_bytes": 2021904,
+      "capacity_bytes": 2021904,
+      "ever_allocated_bytes": 2021904
+     },
+     "scopes": {
+      "entries": 104528,
+      "len_bytes": 836224,
+      "capacity_bytes": 836224,
+      "ever_allocated_bytes": 836224
+     },
+     "files": {
+      "entries": 8570,
+      "len_bytes": 68560,
+      "capacity_bytes": 68560,
+      "ever_allocated_bytes": 68560
+     },
+     "strings": {
+      "entries": 872710,
+      "len_bytes": 872710,
+      "capacity_bytes": 1310720,
+      "ever_allocated_bytes": 1310720
+     }
+    },
+    "interners": {
+     "types": {
+      "entries": 63982,
+      "capacity": 114688,
+      "held_bytes": 1023712,
+      "estimate_bytes": 1835008
+     },
+     "args": {
+      "entries": 7,
+      "capacity": 7,
+      "held_bytes": 168,
+      "estimate_bytes": 180
+     },
+     "preds": {
+      "entries": 0,
+      "capacity": 0,
+      "held_bytes": 0,
+      "estimate_bytes": 0
+     },
+     "defs": {
+      "entries": 181069,
+      "capacity": 229376,
+      "held_bytes": 3621380,
+      "estimate_bytes": 4587520
+     },
+     "sigs": {
+      "entries": 104529,
+      "capacity": 114688,
+      "held_bytes": 836232,
+      "estimate_bytes": 917504
+     },
+     "strings": {
+      "entries": 76559,
+      "capacity": 114688,
+      "held_bytes": 2449888,
+      "estimate_bytes": 3997696
+     }
+    },
+    "reserved_by_row": {
+     "files": {
+      "len_bytes": 68560,
+      "reserved_bytes": 68560
+     },
+     "body": {
+      "len_bytes": 9129628,
+      "reserved_bytes": 9129628
+     },
+     "hir": {
+      "len_bytes": 52182160,
+      "reserved_bytes": 52182160
+     },
+     "types": {
+      "len_bytes": 2559548,
+      "reserved_bytes": 3408180
+     },
+     "preds": {
+      "len_bytes": 216,
+      "reserved_bytes": 216
+     },
+     "def_index": {
+      "len_bytes": 12947836,
+      "reserved_bytes": 13995248
+     },
+     "strings": {
+      "len_bytes": 3322598,
+      "reserved_bytes": 5308416
+     }
+    },
+    "reserved_bytes": 84092408,
+    "payload_bytes": 72279166,
+    "hir_bytes": 52182160,
+    "hir_bytes_scaled": 52182160,
+    "body_arena_bytes": 9129628,
+    "hir_arena_bytes": 52182160,
+    "type_arena_bytes": 3408180,
+    "arg_bytes": 308,
+    "preds_bytes": 216,
+    "def_index_bytes": 13995248,
+    "files_bytes": 68560,
+    "strings_bytes": 5308416,
+    "bodies": 104526,
+    "body_bytes_per_line": 9.1296,
+    "hir_bytes_per_line": 52.1822,
+    "type_bytes_per_line": 3.4082,
+    "reserved_bytes_per_line": 84.0924,
+    "arg_bytes_per_line": 0.0003,
+    "preds_bytes_per_line": 0.0002,
+    "def_index_bytes_per_line": 13.9952,
+    "files_bytes_per_line": 0.0686,
+    "strings_bytes_per_line": 5.3084,
+    "body_arena_bytes_per_body": 87.3431,
+    "hir_bytes_per_node": 10.4951,
+    "hir_nodes_without_paths": 3261385,
+    "hir_arena_bytes_scaled": 52182160,
+    "hir_bytes_per_line_scaled": 52.1822,
+    "hir_bytes_per_node_scaled": 16.0,
+    "macro_tokens": 0,
+    "attr_tokens": 432951,
+    "hidden_fns": 0,
+    "hidden_lets": 0,
+    "comment_fns": 0,
+    "comment_lets": 0,
+    "literal_fns": 0,
+    "literal_lets": 0,
+    "fn_ptrs": 0,
+    "raw_fn_keywords": 104529,
+    "raw_lets": 168492,
+    "fn_keywords_reconcile": 1,
+    "fn_keywords_attributed": 104529,
+    "unattributed_fns": 0,
+    "unattributed_lets": 0,
+    "let_keywords_reconcile": 1,
+    "let_keywords_attributed": 168492,
+    "unseen_token_share": 5.6003,
+    "bodies_per_mloc": 104526.0,
+    "stmts_per_body": 2.0,
+    "locals_per_body": 1.612,
+    "scopes_per_body": 1.0,
+    "peak_rss_kb": 171648,
+    "wall_ms": 3710,
+    "unseen": [
+     "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+     "cfg: both written arms are counted, cfg-off code included",
+     "generics: parameters counted per item, nothing instantiated",
+     "type inference: no expression is typed, so no monomorphised type set",
+     "trait selection and coherence: impl headers counted, no selection performed",
+     "codegen: no MIR lowering, no CGU split"
+    ]
+   },
+   "fixture_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63"
+  },
+  {
+   "tier": "1m",
+   "stage": "check-bundles-identical",
+   "rep": 2,
+   "host": "colab-cpu",
+   "lines": 1000000,
+   "equal": true,
+   "bundle_sha256": "a188d733c5e59377108c1aeea96064a0a15ea3ff68cc23806a2d629560544964"
+  },
+  {
+   "tier": "1m",
+   "stage": "check-store-digest",
+   "rep": 2,
+   "host": "colab-cpu",
+   "lines": 1000000,
+   "stream": "8a7b9b98095985c34df0ebe8dcfdbbc5585a9394e5518e44e909182c6c1f10c7",
+   "audited": "8a7b9b98095985c34df0ebe8dcfdbbc5585a9394e5518e44e909182c6c1f10c7",
+   "equal": true
+  },
+  {
+   "tier": "1m",
+   "stage": "check-rows",
+   "rep": 2,
+   "host": "colab-cpu",
+   "lines": 1000000,
+   "report": {
+    "bundle_items": 181069,
+    "store_defs": 181069,
+    "items_checked": 181069,
+    "hir_checked": 3261385,
+    "bodies_checked": 104526,
+    "stmts_checked": 209047,
+    "locals_checked": 168492,
+    "scopes_checked": 104528,
+    "spans_checked": 3261385,
+    "store_misgrouped_nodes": 181068,
+    "mismatches": 0,
+    "wall_ms": 3380,
+    "ok": true
+   },
+   "ok": true
+  }
+ ],
+ "summary": {
+  "per_rung": [
+   {
+    "tier": "10k",
+    "lines": 10000,
+    "files": 86,
+    "source_bytes": 246192,
+    "host": "device",
+    "stages_mib": {
+     "front-stream": 4.393,
+     "front-batch": 5.194,
+     "read-pread": 2.665,
+     "read-hold": 2.803,
+     "store-audited": 4.227
+    },
+    "stages_maxrss_mib": {
+     "front-stream": 15.654,
+     "front-batch": 15.684,
+     "read-pread": 15.694,
+     "read-hold": 15.686,
+     "store-audited": 15.599
+    },
+    "fork_floor_mib": 15.688,
+    "max_over_stages_mib": 4.393,
+    "batch_peak_mib": 5.194,
+    "holding_cost_mib": 0.801,
+    "store_reserved_mb": 0.816,
+    "store_audited_mib": 4.227,
+    "audit_cost_mib": -0.166,
+    "front_minus_store_mib": 3.615,
+    "bundle_bytes": 874683,
+    "index_bytes": 71280,
+    "items": 1782,
+    "bodies": 1026,
+    "hir_rows": 31967,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 800922,
+    "index_held_bytes": 71280,
+    "rows_agree": true,
+    "store_misgrouped_nodes": 1781
+   },
+   {
+    "tier": "250k",
+    "lines": 250000,
+    "files": 2144,
+    "source_bytes": 6325399,
+    "host": "device",
+    "stages_mib": {
+     "front-stream": 27.346,
+     "front-batch": 47.267,
+     "read-pread": 2.655,
+     "read-hold": 5.699,
+     "store-audited": 44.172
+    },
+    "stages_maxrss_mib": {
+     "front-stream": 27.346,
+     "front-batch": 47.267,
+     "read-pread": 16.52,
+     "read-hold": 16.543,
+     "store-audited": 43.95
+    },
+    "fork_floor_mib": 16.539,
+    "max_over_stages_mib": 27.346,
+    "batch_peak_mib": 47.267,
+    "holding_cost_mib": 19.921,
+    "store_reserved_mb": 21.018,
+    "store_audited_mib": 44.172,
+    "audit_cost_mib": 16.826,
+    "front_minus_store_mib": 7.302,
+    "bundle_bytes": 22312991,
+    "index_bytes": 1810320,
+    "items": 45258,
+    "bodies": 26124,
+    "hir_rows": 815063,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 20427237,
+    "index_held_bytes": 1810320,
+    "rows_agree": true,
+    "store_misgrouped_nodes": 45257
+   },
+   {
+    "tier": "1m",
+    "lines": 1000000,
+    "files": 8570,
+    "source_bytes": 25541619,
+    "host": "colab-cpu",
+    "stages_mib": {
+     "front-stream": 93.291,
+     "front-batch": 177.228,
+     "read-pread": 2.371,
+     "read-hold": 16.0,
+     "store-audited": 167.627
+    },
+    "stages_maxrss_mib": {
+     "front-stream": 93.291,
+     "front-batch": 177.228,
+     "read-pread": 16.056,
+     "read-hold": 16.055,
+     "store-audited": 167.365
+    },
+    "fork_floor_mib": 16.176,
+    "max_over_stages_mib": 93.291,
+    "batch_peak_mib": 177.228,
+    "holding_cost_mib": 83.937,
+    "store_reserved_mb": 84.092,
+    "store_audited_mib": 167.627,
+    "audit_cost_mib": 74.336,
+    "front_minus_store_mib": 13.094,
+    "bundle_bytes": 89336619,
+    "index_bytes": 7242760,
+    "items": 181069,
+    "bodies": 104526,
+    "hir_rows": 3261385,
+    "max_block_bytes": 1549,
+    "held_block_bytes": 81788979,
+    "index_held_bytes": 7242760,
+    "rows_agree": true,
+    "store_misgrouped_nodes": 181068
+   }
+  ],
+  "peak_per_mloc_mib": 89.349,
+  "intercept_mib": 4.15,
+  "held_out_residual_pct": 6.199,
+  "comparison": {
+   "tier": "1m",
+   "lines": 1000000,
+   "max_over_stages_mib": 93.291,
+   "front_stage_mib": 93.291,
+   "read_stage_mib": 2.371,
+   "read_stage_index_held_mib": 16.0,
+   "index_held_bytes": 7242760,
+   "batch_stage_mib": 177.228,
+   "store_alone_mib": 168.6,
+   "peak_minus_store_mib": -75.309,
+   "rustc_pre_codegen_mb": 6093.5,
+   "rustc_peak_mib": [
+    8318.6,
+    8509.6
+   ],
+   "bar_mib": [
+    831.9,
+    851.0
+   ],
+   "target_mb": 150.0,
+   "under_the_bar_x": [
+    8.92,
+    9.12
+   ],
+   "under_rustc_pre_codegen_x": 62.29,
+   "of_the_target_pct": 65.22,
+   "store_share_of_peak_pct": 180.72
+  },
+  "problems": []
+ },
+ "verdict": {
+  "ok": true,
+  "stopped": null,
+  "problems": [],
+  "gates_self_check": {
+   "ok": true,
+   "problems": []
+  }
+ }
+}

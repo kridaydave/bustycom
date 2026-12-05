@@ -45,13 +45,15 @@ pub use defs::{DefData, DefKind, DefPathHash, ImplData, Signature, Visibility};
 pub use hir::{HirData, HirKind};
 pub use fidelity::{check, check_keeping_renders, Finding, Renders};
 pub use fidelity::quote as fidelity_json_quote;
+pub use fidelity::sha256_hex;
 pub use id::{
     ArenaId, ArgElemId, ArgsId, BodyId, DefId, FileId, HirId, ImplId, LocalId, MarkId, PredId,
     ScopeId, SigId, StmtId, StringId, TyId,
 };
 pub use ingest::{
     measure, measure_audited, measure_audited_shape, measure_shape, measure_with_store,
-    measure_with_store_shape, Audit, AuditBody, AuditDef, AuditNode, Report, Shape, UNSEEN,
+    measure_with_store_shape, stream_with_store_shape, def_kind, Audit, AuditBody, AuditDef, AuditNode,
+    Report, Rows, Shape, UNSEEN,
 };
 pub use interner::{Interner, SliceInterner, StringInterner};
 pub use lexer::{Kind as TokenKind, Lexer, Token};
