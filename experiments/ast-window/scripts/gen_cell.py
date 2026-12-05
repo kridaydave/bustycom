@@ -27,10 +27,12 @@ call inlineable helpers across a module boundary.
   nest-balanced   the same 127 operators, the same node types and count, nested
                   as a balanced tree, depth 7
 
-`--lines` sets the module count; the tree then pads its last leaf with comment
-lines to land on that count exactly, so every cell of a rung has the same number
-of lines and the same number of items. The digest is over the sorted (path, text)
-pairs, like `harness/core/fixture.py`: a different digest is a different crate.
+`--lines` sets the module count. Every cell of a rung carries the same modules,
+the same items and the same statements; a cell that renders fewer lines than the
+rung is padded to it with comment lines, and a cell whose knob adds lines (extra
+attributes, the pads) keeps them and reports its own count. Items are held across
+a rung; lines are not. The digest is over the sorted (path, text) pairs, like
+`harness/core/fixture.py`: a different digest is a different crate.
 
 One JSON object on stdout (the fingerprint, the knobs and the symbol census);
 exit 2 on bad input.

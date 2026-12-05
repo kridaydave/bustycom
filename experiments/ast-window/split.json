@@ -9,7 +9,8 @@
    "bytes_per_unit": 1.06,
    "note": "eight times the base cell's source bytes, as comments: no node, no symbol",
    "repeat_spread_mb": 0.25,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "source_text_small": {
    "from": "base",
@@ -20,7 +21,8 @@
    "bytes_per_unit": -0.28,
    "note": "one extra copy of the source bytes: below this host's spread, which is why the 8x cell is the lever",
    "repeat_spread_mb": 3.21,
-   "status": "at_noise"
+   "status": "at_noise",
+   "rung": 100000
   },
   "distinct_name": {
    "from": "base",
@@ -31,7 +33,8 @@
    "bytes_per_unit": 75.23,
    "note": "one unique local per item; nodes and statements unchanged",
    "repeat_spread_mb": 1.0,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "name_text": {
    "from": "names-locals",
@@ -40,9 +43,10 @@
    "denominator": 674178,
    "unit": "B per byte of distinct identifier text",
    "bytes_per_unit": 6.19,
-   "note": "the same names, 48 characters instead of 8",
+   "note": "45-character locals against 2-5; the long names also add ~2%% distinct names (the short ones collide with the fixture's own), which is 0.6%% of this movement at ~75 B per name and is inside the spread",
    "repeat_spread_mb": 1.0,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "attribute_light": {
    "from": "base",
@@ -53,7 +57,8 @@
    "bytes_per_unit": 458.0,
    "note": "one more attribute per item",
    "repeat_spread_mb": 0.25,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "attribute_two": {
    "from": "base",
@@ -64,7 +69,8 @@
    "bytes_per_unit": 426.08,
    "note": "two more attributes per item",
    "repeat_spread_mb": 0.47,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "attribute_heavy": {
    "from": "base",
@@ -75,7 +81,8 @@
    "bytes_per_unit": 530.98,
    "note": "four more attributes per item, including a doc string",
    "repeat_spread_mb": 0.25,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "attribute_heaviest": {
    "from": "attrs-dense",
@@ -86,7 +93,8 @@
    "bytes_per_unit": 812.12,
    "note": "four more again, on top of the dense cell",
    "repeat_spread_mb": 1.0,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "macro_per_expansion": {
    "from": "base",
@@ -97,7 +105,8 @@
    "bytes_per_unit": 1723.96,
    "note": "five expansions per item, in every leaf; the one-site cell is inside this host's spread, so the five-site cell is the lever",
    "repeat_spread_mb": 2.03,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "macro_per_level": {
    "from": "macro-1-one",
@@ -108,7 +117,8 @@
    "bytes_per_unit": 1461.81,
    "note": "one site per item at depth 3 against depth 1",
    "repeat_spread_mb": 3.33,
-   "status": "measured"
+   "status": "measured",
+   "rung": 100000
   },
   "nesting_shape": {
    "from": "nest-balanced",
@@ -119,7 +129,8 @@
    "bytes_per_unit": 0.37,
    "note": "the same operators, node types and count; only the shape moves",
    "repeat_spread_mb": 3.2,
-   "status": "at_noise"
+   "status": "at_noise",
+   "rung": 100000
   }
  },
  "rungs": {
@@ -1225,7 +1236,7 @@
   }
  },
  "nodes": {
-  "model": "residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
+  "model": "non-node residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
   "floor_mb": 22.55,
   "k_bytes_per_node_byte": 2.642,
   "points": [
@@ -1270,7 +1281,7 @@
   ]
  },
  "nodes_held_out": {
-  "model": "residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
+  "model": "non-node residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
   "predicted_residual_mb": 1029.39,
   "measured_residual_mb": 1043.09,
   "error_pct": 1.33,
@@ -1282,7 +1293,7 @@
    {
     "component": "AST node structs",
     "mb": 381.09,
-    "basis": "-Zinput-stats: 7,617,705 nodes x size_of",
+    "basis": "-Zinput-stats on the 1M arm: 7,617,705 nodes x size_of",
     "label": "measured",
     "design": "streamed: a lowering pass that consumes one item at a time never holds the crate's node tree, and the node tree is the only part of this window rustc needs whole."
    },
@@ -1298,29 +1309,29 @@
     "mb_low": 756.93,
     "mb_high": 902.63,
     "basis": "the window less every named row below (a range, because the attribute row is one)",
-    "label": "measured (difference of measured readings)",
+    "label": "difference",
     "design": "streamed: it is the tree's own per-node allocation, so it leaves with the tree; nothing else in the compiler reads it."
    },
    {
     "component": "source text resident in the window",
     "mb": 25.82,
-    "basis": "24.36 MB of source x 1.06 B per byte (pad cell)",
-    "label": "measured slope x measured size",
+    "basis": "24.36 MB of source x 1.06 B per byte (pad-8, 100,000 lines)",
+    "label": "extrapolated: slope measured, size measured",
     "design": "re-read: a streaming parse mmaps the file per module and drops it after expanding it; nothing downstream needs the text."
    },
    {
     "component": "interned identifier and attribute text",
     "mb": 7.18,
-    "basis": "100,032 distinct names x 75.23 B per name (locals cell)",
-    "label": "measured slope x generator census",
+    "basis": "100,032 distinct names x 75.23 B per name (names-locals, 100,000 lines)",
+    "label": "extrapolated: slope measured, census derived",
     "design": "keep, and shrink: the text is interned once and every node holds a symbol id, so this is the one part of the AST a rewrite should keep."
    },
    {
     "component": "attribute token streams",
     "mb_low": 107.46,
     "mb_high": 253.16,
-    "basis": "264,448 attribute nodes x 426.08-1003.8 B per attribute (four density levers)",
-    "label": "measured slope x measured count, as a range",
+    "basis": "264,448 attribute nodes x 426.08-1003.8 B per attribute (`base -> attrs-2` at 100,000 and `attrs-dense -> attrs-dense-2` at 250,000)",
+    "label": "extrapolated: slopes measured at two rungs, as a range",
     "design": "re-read: an attribute's tokens are only needed while it is expanded or lowered, so a rewrite that lowers item by item re-lexes them."
    }
   ],
@@ -1344,7 +1355,7 @@
    "distinct_names": 100032
   },
   "held_out": {
-   "model": "residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
+   "model": "non-node residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
    "predicted_residual_mb": 1029.39,
    "measured_residual_mb": 1043.09,
    "error_pct": 1.33,

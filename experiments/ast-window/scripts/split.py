@@ -173,7 +173,8 @@ def nodes_fit(primaries):
                           "measured_mb": p["residual_mb"],
                           "nodes_mb": p["nodes_mb"],
                           "error_pct": round(100.0 * (p["residual_mb"] - pred) / pred, 2)})
-    return {"model": "residual_mb = floor_mb + k * nodes_mb, least squares on the base cell",
+    return {"model": "non-node residual_mb = floor_mb + k * nodes_mb, least squares on the "
+                     "base cell",
             "floor_mb": round(floor, 2), "k_bytes_per_node_byte": round(k, 3),
             "points": points, "rows": residuals}
 
@@ -201,10 +202,12 @@ def composition(split, anchor, census):
         for a, b, note in (("base", "attrs-dense", "four more attributes per item"),
                            ("attrs-dense", "attrs-dense-2", "four more again")):
             if a in cells and b in cells:
-                attr_rows.append(lever(cells, {}, a=a, b=b,
-                                       da=lambda c: c["attribute_count"],
-                                       db=lambda c: c["attribute_count"],
-                                       unit="B per attribute node", note=note))
+                row = lever(cells, {}, a=a, b=b,
+                            da=lambda c: c["attribute_count"],
+                            db=lambda c: c["attribute_count"],
+                            unit="B per attribute node", note=note)
+                row["rung"] = int(rung)
+                attr_rows.append(row)
     attr_lo = min(attr_rows, key=lambda r: r["bytes_per_unit"])
     attr_hi = max(attr_rows, key=lambda r: r["bytes_per_unit"])
     fit = split["nodes"]
@@ -220,7 +223,7 @@ def composition(split, anchor, census):
     rows = [
         {"component": "AST node structs",
          "mb": round(nodes, 2),
-         "basis": f"-Zinput-stats: {node_count:,} nodes x size_of",
+         "basis": f"-Zinput-stats on the 1M arm: {node_count:,} nodes x size_of",
          "label": "measured",
          "design": "streamed: a lowering pass that consumes one item at a time never "
                    "holds the crate's node tree, and the node tree is the only part of "
@@ -235,27 +238,31 @@ def composition(split, anchor, census):
          "mb_low": backing_lo, "mb_high": backing_hi,
          "basis": "the window less every named row below (a range, because the "
                   "attribute row is one)",
-         "label": "measured (difference of measured readings)",
+         "label": "difference",
          "design": "streamed: it is the tree's own per-node allocation, so it leaves with "
                    "the tree; nothing else in the compiler reads it."},
         {"component": "source text resident in the window",
          "mb": source_mb,
-         "basis": f"{source_bytes/1048576.0:,.2f} MB of source x {source_row['bytes_per_unit']} B per byte (pad cell)",
-         "label": "measured slope x measured size",
+         "basis": f"{source_bytes/1048576.0:,.2f} MB of source x "
+                  f"{source_row['bytes_per_unit']} B per byte (pad-8, "
+                  f"{source_row['rung']:,} lines)",
+         "label": "extrapolated: slope measured, size measured",
          "design": "re-read: a streaming parse mmaps the file per module and drops it after "
                    "expanding it; nothing downstream needs the text."},
         {"component": "interned identifier and attribute text",
          "mb": names_mb,
-         "basis": f"{names:,} distinct names x {name_row['bytes_per_unit']} B per name (locals cell)",
-         "label": "measured slope x generator census",
+         "basis": f"{names:,} distinct names x {name_row['bytes_per_unit']} B per name "
+                  f"(names-locals, {name_row['rung']:,} lines)",
+         "label": "extrapolated: slope measured, census derived",
          "design": "keep, and shrink: the text is interned once and every node holds a "
                    "symbol id, so this is the one part of the AST a rewrite should keep."},
         {"component": "attribute token streams",
          "mb_low": attrs_lo, "mb_high": attrs_hi,
          "basis": f"{attr_count:,.0f} attribute nodes x "
                   f"{attr_lo['bytes_per_unit']}-{attr_hi['bytes_per_unit']} B per attribute "
-                  f"(four density levers)",
-         "label": "measured slope x measured count, as a range",
+                  f"(`{attr_lo['from']} -> {attr_lo['to']}` at {attr_lo['rung']:,} and "
+                  f"`{attr_hi['from']} -> {attr_hi['to']}` at {attr_hi['rung']:,})",
+         "label": "extrapolated: slopes measured at two rungs, as a range",
          "design": "re-read: an attribute's tokens are only needed while it is expanded "
                    "or lowered, so a rewrite that lowers item by item re-lexes them."},
     ]
@@ -368,7 +375,9 @@ def build(args):
             prim, spre, a="names-locals", b="names-locals-long",
             da=lambda c: c["distinct_bytes"], db=lambda c: c["distinct_bytes"],
             unit="B per byte of distinct identifier text",
-            note="the same names, 48 characters instead of 8"),
+            note="45-character locals against 2-5; the long names also add ~2%% distinct "
+                 "names (the short ones collide with the fixture's own), which is 0.6%% of "
+                 "this movement at ~75 B per name and is inside the spread"),
         "attribute_light": lever(
             prim, spre, a="base", b="attrs-1",
             da=lambda c: c["attribute_count"], db=lambda c: c["attribute_count"],
@@ -407,6 +416,8 @@ def build(args):
             note="the same operators, node types and count; only the shape moves"),
     }
 
+    for name, row in levers.items():
+        row.setdefault("rung", int(any_rung))
     split = {"levers": levers, "rungs": rungs, "spreads": spreads,
              "nodes": nodes_fit({r: a["cells"] for r, a in primaries.items()})}
     with open(args.anchor) as f:
@@ -490,8 +501,7 @@ def render_composition(split):
     lines.append("The 1,000,000-line window is **%s MB** of resident memory between the end of "
                  "`parse_crate` and the end of `macro_expand_crate`, on the fixture the front-end "
                  "map measures (`experiments/frontend-1m/arms-1000000.json`). This table splits "
-                 "it. Rows that add up to the window are marked `named`; the row that closes the "
-                 "difference is marked `difference`." % _n(c["window_mb"]))
+                 "it, and every row says what its own number rests on." % _n(c["window_mb"]))
     lines.append("")
     lines.append("| component | MB | of %s MB | basis | label | what a rewrite does |" % _n(c["window_mb"]))
     lines.append("|---|---:|---:|---|---|---|")
@@ -508,23 +518,40 @@ def render_composition(split):
     lines.append("")
     h = c["held_out"]
     lines.append("The 1M total and the node row are measured on the fixture in "
-                 "`experiments/frontend-1m/arms-1000000.json`; the rows below the node row are "
-                 "priced from this directory's own levers, so they are extrapolations, and the "
-                 "held-out error of that model against the same window is **%s%%** of the "
-                 "non-node residual (%s MB predicted, %s MB measured). The rows that carry a "
-                 "range are the ones whose lever is not one number: the attribute density levers "
-                 "give %s-%s B per attribute. Nodes, source, names and attributes are together "
+                 "`experiments/frontend-1m/arms-1000000.json`; every row below the node row is an "
+                 "extrapolation from a slope this directory measured, and its basis names the "
+                 "rung that measured it (the source and name slopes come from the 100k rung, "
+                 "which is the only one with those cells; the attribute range spans rungs). The "
+                 "held-out error of the residual model against this same window is **%s%%** of "
+                 "the non-node residual (%s MB predicted, %s MB measured). Nodes, source, names "
+                 "and attributes are together "
                  "**%s-%s MB, %s-%s%% of the window**, and the node-backing row is what closes "
                  "the rest — %s-%s MB."
                  % (_n(h["error_pct"]), _n(h["predicted_residual_mb"]),
                     _n(h["measured_residual_mb"]),
-                    _n(c["anchor"]["attribute_levers"][0], 0),
-                    _n(c["anchor"]["attribute_levers"][1], 0),
                     _n(c["named_low_mb"]), _n(c["named_high_mb"]),
                     _n(100.0 * c["named_low_mb"] / c["window_mb"]),
                     _n(100.0 * c["named_high_mb"] / c["window_mb"]),
                     _n(c["rows"][2]["mb_low"]), _n(c["rows"][2]["mb_high"])))
     return "\n".join(lines)
+
+
+# What a lever's denominator counts. A count of names, attributes, expansions or
+# nodes is not a byte, so the table prints the noun and never a `B`.
+_DENOMINATOR = {
+    "source_text": "source bytes",
+    "source_text_small": "source bytes",
+    "distinct_name": "distinct names",
+    "name_text": "distinct-text bytes",
+    "attribute_light": "attribute nodes",
+    "attribute_two": "attribute nodes",
+    "attribute_heavy": "attribute nodes",
+    "attribute_heaviest": "attribute nodes",
+    "macro_per_expansion": "expansions",
+    "macro_per_level": "expansions",
+    "macro_per_level_wide": "expansions",
+    "nesting_shape": "nodes",
+}
 
 
 def render_levers(split):
@@ -540,11 +567,11 @@ def render_levers(split):
             lines.append("| %s (%s -> %s) | %s | %s MB | %s %s | %s B per %s | %s |"
                          % (name, row["from"], row["to"], f"{row['rung']:,}",
                             _n(row["numerator_mb"]), f"{row['denominator']:,}",
-                            row["unit"].split(" per ")[0], _n(row["bytes_per_unit"]),
+                            _DENOMINATOR.get(name, "units"), _n(row["bytes_per_unit"]),
                             row["unit"].split(" per ", 1)[1], row["status"]))
     lines.append("")
     fit = split["nodes"]
-    lines.append("Node backing, fitted on the `base` cell at every rung: "
+    lines.append("The non-node residual, fitted on the `base` cell at every rung: "
                  "`%s`, floor **%s MB**, **%s B of backing per byte of node struct**. "
                  "The fit's own rows: %s. The 1M window is not one of its points and its "
                  "held-out miss is printed beside the composition above."
@@ -582,6 +609,10 @@ _LEVER_SPECS = {
     "name_text": ("names-locals", "names-locals-long", lambda c: c["distinct_bytes"],
                   lambda c: c["distinct_bytes"],
                   "B per byte of distinct identifier text", ""),
+    "attribute_light": ("base", "attrs-1", lambda c: c["attribute_count"],
+                        lambda c: c["attribute_count"], "B per attribute node", ""),
+    "attribute_two": ("base", "attrs-2", lambda c: c["attribute_count"],
+                      lambda c: c["attribute_count"], "B per attribute node", ""),
     "attribute_heavy": ("base", "attrs-dense", lambda c: c["attribute_count"],
                         lambda c: c["attribute_count"], "B per attribute node", ""),
     "attribute_heaviest": ("attrs-dense", "attrs-dense-2", lambda c: c["attribute_count"],
@@ -664,7 +695,13 @@ def main(argv=None):
         print(json.dumps({"error": "pass --census-1m: the 1M name count comes from the "
                                    "generator's census"}))
         return 2
-    split = build(args)
+    try:
+        split = build(args)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            print(json.dumps({"error": exc.code}))
+            return 2
+        raise
     out_json = os.path.join(args.out, "split.json")
     block = render_block(split)
     problems = []

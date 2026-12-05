@@ -112,8 +112,11 @@ class AstWindowTest(unittest.TestCase):
             readme = f.read()
         for name, render in (("composition", mod.render_composition),
                              ("levers", mod.render_levers),
+                             ("controls", mod.render_controls),
                              ("residency", mod.render_residency)):
-            self.assertIn(render(committed).strip(), readme,
+            rendered = render(committed).strip()
+            self.assertTrue(rendered, "the %s renderer produced nothing" % name)
+            self.assertIn(rendered, readme,
                           "the README's %s block is not split.json's %s block" % (name, name))
 
     def test_a_moved_component_fails_the_render(self):
@@ -123,6 +126,35 @@ class AstWindowTest(unittest.TestCase):
         moved["window_1m"]["rows"][0]["mb"] += 1.0
         self.assertNotIn(mod.render_composition(moved).strip(),
                          mod.render_composition(committed).strip())
+
+    def test_a_moved_allocator_row_fails_the_check(self):
+        # The allocator table is inside the claims block; a moved number there has
+        # to fail the gate CI actually runs, not only split.py --check.
+        mod = _module()
+        committed = _committed()
+        self.assertIn("against `base`", mod.render_controls(committed))
+        moved = json.loads(json.dumps(committed))
+        rung = sorted(moved["rungs"])[0]
+        self.assertIn("malloc-trim", moved["rungs"][rung]["cells"])
+        moved["rungs"][rung]["cells"]["malloc-trim"]["window_mb"] -= 0.5
+        self.assertNotIn(mod.render_controls(moved).strip(),
+                         mod.render_controls(committed).strip())
+
+    def test_a_count_denominator_is_not_printed_as_bytes(self):
+        # A count of names, attribute nodes, expansions or nodes is not a byte.
+        mod = _module()
+        rendered = mod.render_levers(_committed())
+        for row in rendered.splitlines():
+            if not row.startswith("| "):
+                continue
+            cells = [c.strip() for c in row.strip("|").split("|")]
+            if len(cells) < 4 or cells[1] in ("rung", "---"):
+                continue
+            self.assertRegex(cells[3], r"^[\d,]+ (attribute nodes|distinct names|"
+                                       r"distinct-text bytes|expansions|nodes|"
+                                       r"source bytes)$",
+                             "a denominator carries a unit that is not what it counts: %r"
+                             % cells[3])
 
     def test_every_published_share_is_the_two_operands_on_the_row(self):
         # Every row prints a value and a share, and the share is the value over

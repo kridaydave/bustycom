@@ -29,8 +29,8 @@ moved.
 | `pad-8` | the same, eight times over | source text above this host's spread; `pad` is the amplitude at which the lever is invisible |
 | `names-long` | 30-character names, same count | name length at a fixed distinct count |
 | `names-repeat` | one type and one function per module, eight block-scoped bodies | distinct names, with the item count held |
-| `names-locals` | a unique local binding name per item | distinct names, with nodes and statements identical |
-| `names-locals-long` | the same, 48 characters instead of 8 | bytes of distinct text at a fixed distinct count |
+| `names-locals` | a unique name for each of the item's six locals | distinct names, with nodes and statements identical |
+| `names-locals-long` | the same, 45 characters instead of 2-5 | bytes of distinct text at a fixed distinct count |
 | `attrs-1`, `attrs-2`, `attrs-dense`, `attrs-dense-2` | 1, 2, 4, 8 extra attributes per item | attribute storage beyond the attribute node's own `size_of` |
 | `macro-1`, `macro-3` | an identity `macro_rules!` at depth 1 and 3, five sites per item | expansion depth |
 | `macro-1-one`, `macro-3-one` | the same at one site per item | whether the cost is per expansion or per module |
@@ -72,18 +72,18 @@ backing row measures, and the rungs give its slope. The fit is checked against t
 <!-- ast-window:claims (rendered from split.json by scripts/split.py) -->
 Of the **1,424.2 MB** window, **381.1 MB** is AST node structs (and **58.1 MB** of that is the span field inside them), **107.5-253.2 MB** is attribute token streams, **25.8 MB** is source text resident because it was read, **7.2 MB** is the interned name text, and **756.9-902.6 MB** — 53.1-63.4% of the window — is the container and allocator backing of the node tree itself. Each identity macro expansion costs **1,724.0 B** on top and each extra nesting level of it another **1,461.8 B** (the 1M fixture expands no macros, so that term is zero here). Re-shaping an expression tree at an identical node count moves the window by at most **5.5 MB**, so shape is not a lever.
 
-The 1,000,000-line window is **1,424.2 MB** of resident memory between the end of `parse_crate` and the end of `macro_expand_crate`, on the fixture the front-end map measures (`experiments/frontend-1m/arms-1000000.json`). This table splits it. Rows that add up to the window are marked `named`; the row that closes the difference is marked `difference`.
+The 1,000,000-line window is **1,424.2 MB** of resident memory between the end of `parse_crate` and the end of `macro_expand_crate`, on the fixture the front-end map measures (`experiments/frontend-1m/arms-1000000.json`). This table splits it, and every row says what its own number rests on.
 
 | component | MB | of 1,424.2 MB | basis | label | what a rewrite does |
 |---|---:|---:|---|---|---|
-| AST node structs | 381.1 | 26.8% | -Zinput-stats: 7,617,705 nodes x size_of | measured | streamed: a lowering pass that consumes one item at a time never holds the crate's node tree, and the node tree is the only part of this window rustc needs whole. |
+| AST node structs | 381.1 | 26.8% | -Zinput-stats on the 1M arm: 7,617,705 nodes x size_of | measured | streamed: a lowering pass that consumes one item at a time never holds the crate's node tree, and the node tree is the only part of this window rustc needs whole. |
 |   of which the span field inside each node | 58.1 | 4.1% | 7,617,705 nodes x 8 B (`Span` is two `u32`s in 1.96.1) | measured count x upstream size | shrinks: spans are already 8 B; a narrower encoding saves bytes per node, not the tree. |
-| container and allocator backing for those nodes | 756.9-902.6 | 53.1-63.4% | the window less every named row below (a range, because the attribute row is one) | measured (difference of measured readings) | streamed: it is the tree's own per-node allocation, so it leaves with the tree; nothing else in the compiler reads it. |
-| source text resident in the window | 25.8 | 1.8% | 24.36 MB of source x 1.06 B per byte (pad cell) | measured slope x measured size | re-read: a streaming parse mmaps the file per module and drops it after expanding it; nothing downstream needs the text. |
-| interned identifier and attribute text | 7.2 | 0.5% | 100,032 distinct names x 75.23 B per name (locals cell) | measured slope x generator census | keep, and shrink: the text is interned once and every node holds a symbol id, so this is the one part of the AST a rewrite should keep. |
-| attribute token streams | 107.5-253.2 | 7.5-17.8% | 264,448 attribute nodes x 426.08-1003.8 B per attribute (four density levers) | measured slope x measured count, as a range | re-read: an attribute's tokens are only needed while it is expanded or lowered, so a rewrite that lowers item by item re-lexes them. |
+| container and allocator backing for those nodes | 756.9-902.6 | 53.1-63.4% | the window less every named row below (a range, because the attribute row is one) | difference | streamed: it is the tree's own per-node allocation, so it leaves with the tree; nothing else in the compiler reads it. |
+| source text resident in the window | 25.8 | 1.8% | 24.36 MB of source x 1.06 B per byte (pad-8, 100,000 lines) | extrapolated: slope measured, size measured | re-read: a streaming parse mmaps the file per module and drops it after expanding it; nothing downstream needs the text. |
+| interned identifier and attribute text | 7.2 | 0.5% | 100,032 distinct names x 75.23 B per name (names-locals, 100,000 lines) | extrapolated: slope measured, census derived | keep, and shrink: the text is interned once and every node holds a symbol id, so this is the one part of the AST a rewrite should keep. |
+| attribute token streams | 107.5-253.2 | 7.5-17.8% | 264,448 attribute nodes x 426.08-1003.8 B per attribute (`base -> attrs-2` at 100,000 and `attrs-dense -> attrs-dense-2` at 250,000) | extrapolated: slopes measured at two rungs, as a range | re-read: an attribute's tokens are only needed while it is expanded or lowered, so a rewrite that lowers item by item re-lexes them. |
 
-The 1M total and the node row are measured on the fixture in `experiments/frontend-1m/arms-1000000.json`; the rows below the node row are priced from this directory's own levers, so they are extrapolations, and the held-out error of that model against the same window is **1.3%** of the non-node residual (1,029.4 MB predicted, 1,043.1 MB measured). The rows that carry a range are the ones whose lever is not one number: the attribute density levers give 426-1,004 B per attribute. Nodes, source, names and attributes are together **521.5-667.2 MB, 36.6-46.9% of the window**, and the node-backing row is what closes the rest — 756.9-902.6 MB.
+The 1M total and the node row are measured on the fixture in `experiments/frontend-1m/arms-1000000.json`; every row below the node row is an extrapolation from a slope this directory measured, and its basis names the rung that measured it (the source and name slopes come from the 100k rung, which is the only one with those cells; the attribute range spans rungs). The held-out error of the residual model against this same window is **1.3%** of the non-node residual (1,029.4 MB predicted, 1,043.1 MB measured). Nodes, source, names and attributes are together **521.5-667.2 MB, 36.6-46.9% of the window**, and the node-backing row is what closes the rest — 756.9-902.6 MB.
 
 ### The levers
 
@@ -91,34 +91,36 @@ Every lever is a difference between two cells that differ in one knob, divided b
 
 | lever | rung | movement | denominator | reading | status |
 |---|---|---:|---:|---:|---|
-| attribute_heaviest (attrs-dense -> attrs-dense-2) | 100,000 | 8.6 MB | 11,104 B | 812.1 B per attribute node | measured |
-| attribute_heaviest (attrs-dense -> attrs-dense-2) | 250,000 | 26.6 MB | 27,776 B | 1,003.8 B per attribute node | measured (one run on this host) |
-| attribute_heaviest (attrs-dense -> attrs-dense-2) | 500,000 | 46.9 MB | 55,552 B | 885.8 B per attribute node | measured (one run on this host) |
-| attribute_heavy (base -> attrs-dense) | 100,000 | 9.8 MB | 19,432 B | 531.0 B per attribute node | measured |
-| attribute_heavy (base -> attrs-dense) | 250,000 | 23.9 MB | 48,608 B | 514.9 B per attribute node | measured (one run on this host) |
-| attribute_heavy (base -> attrs-dense) | 500,000 | 47.6 MB | 97,216 B | 513.2 B per attribute node | measured (one run on this host) |
-| distinct_name (base -> names-locals) | 100,000 | 1.2 MB | 16,307 B | 75.2 B per distinct identifier | measured |
-| distinct_name (base -> names-locals) | 250,000 | 4.0 MB | 40,794 B | 104.1 B per distinct identifier | measured (one run on this host) |
-| distinct_name (base -> names-locals) | 500,000 | 7.3 MB | 81,590 B | 94.2 B per distinct identifier | measured (one run on this host) |
-| macro_per_expansion (base -> macro-1) | 100,000 | 22.8 MB | 13,880 B | 1,724.0 B per identity macro expansion at depth 1 | measured |
-| macro_per_expansion (base -> macro-1) | 250,000 | 43.3 MB | 34,720 B | 1,308.0 B per identity macro expansion at depth 1 | measured (one run on this host) |
-| macro_per_expansion (base -> macro-1) | 500,000 | 94.2 MB | 69,440 B | 1,423.2 B per identity macro expansion at depth 1 | measured (one run on this host) |
-| macro_per_level (macro-1-one -> macro-3-one) | 100,000 | 7.7 MB | 5,552 B | 1,461.8 B per expansion per extra expansion level | measured |
-| macro_per_level_wide (macro-1 -> macro-3) | 100,000 | 22.5 MB | 27,760 B | 849.1 B per expansion per extra expansion level | measured |
-| macro_per_level_wide (macro-1 -> macro-3) | 250,000 | 78.1 MB | 69,440 B | 1,180.0 B per expansion per extra expansion level | measured (one run on this host) |
-| macro_per_level_wide (macro-1 -> macro-3) | 500,000 | 167.4 MB | 138,880 B | 1,263.6 B per expansion per extra expansion level | measured (one run on this host) |
-| name_text (names-locals -> names-locals-long) | 100,000 | 4.0 MB | 674,178 B | 6.2 B per byte of distinct identifier text | measured |
-| name_text (names-locals -> names-locals-long) | 250,000 | 9.0 MB | 1,676,582 B | 5.7 B per byte of distinct identifier text | measured (one run on this host) |
-| name_text (names-locals -> names-locals-long) | 500,000 | 16.2 MB | 3,324,022 B | 5.1 B per byte of distinct identifier text | measured (one run on this host) |
-| nesting_shape (nest-balanced -> nest-deep) | 100,000 | 0.7 MB | 2,093,936 B | 0.4 B per node of shape effect between a depth-7 and a depth-127 tree | at_noise |
-| nesting_shape (nest-balanced -> nest-deep) | 250,000 | 0.6 MB | 5,237,291 B | 0.1 B per node of shape effect between a depth-7 and a depth-127 tree | measured (one run on this host) |
-| nesting_shape (nest-balanced -> nest-deep) | 500,000 | 5.5 MB | 10,474,183 B | 0.6 B per node of shape effect between a depth-7 and a depth-127 tree | measured (one run on this host) |
-| source_text (base -> pad-8) | 100,000 | 18.7 MB | 18,412,214 B | 1.1 B per byte of source text | measured |
-| source_text_small (base -> pad) | 100,000 | -0.6 MB | 2,301,507 B | -0.3 B per byte of source text | at_noise |
-| source_text_small (base -> pad) | 250,000 | 1.2 MB | 5,769,844 B | 0.2 B per byte of source text | measured (one run on this host) |
-| source_text_small (base -> pad) | 500,000 | 11.4 MB | 11,585,192 B | 1.0 B per byte of source text | measured (one run on this host) |
+| attribute_heaviest (attrs-dense -> attrs-dense-2) | 100,000 | 8.6 MB | 11,104 attribute nodes | 812.1 B per attribute node | measured |
+| attribute_heaviest (attrs-dense -> attrs-dense-2) | 250,000 | 26.6 MB | 27,776 attribute nodes | 1,003.8 B per attribute node | measured (one run on this host) |
+| attribute_heaviest (attrs-dense -> attrs-dense-2) | 500,000 | 46.9 MB | 55,552 attribute nodes | 885.8 B per attribute node | measured (one run on this host) |
+| attribute_heavy (base -> attrs-dense) | 100,000 | 9.8 MB | 19,432 attribute nodes | 531.0 B per attribute node | measured |
+| attribute_heavy (base -> attrs-dense) | 250,000 | 23.9 MB | 48,608 attribute nodes | 514.9 B per attribute node | measured (one run on this host) |
+| attribute_heavy (base -> attrs-dense) | 500,000 | 47.6 MB | 97,216 attribute nodes | 513.2 B per attribute node | measured (one run on this host) |
+| attribute_light (base -> attrs-1) | 100,000 | 4.8 MB | 11,104 attribute nodes | 458.0 B per attribute node | measured |
+| attribute_two (base -> attrs-2) | 100,000 | 5.6 MB | 13,880 attribute nodes | 426.1 B per attribute node | measured |
+| distinct_name (base -> names-locals) | 100,000 | 1.2 MB | 16,307 distinct names | 75.2 B per distinct identifier | measured |
+| distinct_name (base -> names-locals) | 250,000 | 4.0 MB | 40,794 distinct names | 104.1 B per distinct identifier | measured (one run on this host) |
+| distinct_name (base -> names-locals) | 500,000 | 7.3 MB | 81,590 distinct names | 94.2 B per distinct identifier | measured (one run on this host) |
+| macro_per_expansion (base -> macro-1) | 100,000 | 22.8 MB | 13,880 expansions | 1,724.0 B per identity macro expansion at depth 1 | measured |
+| macro_per_expansion (base -> macro-1) | 250,000 | 43.3 MB | 34,720 expansions | 1,308.0 B per identity macro expansion at depth 1 | measured (one run on this host) |
+| macro_per_expansion (base -> macro-1) | 500,000 | 94.2 MB | 69,440 expansions | 1,423.2 B per identity macro expansion at depth 1 | measured (one run on this host) |
+| macro_per_level (macro-1-one -> macro-3-one) | 100,000 | 7.7 MB | 5,552 expansions | 1,461.8 B per expansion per extra expansion level | measured |
+| macro_per_level_wide (macro-1 -> macro-3) | 100,000 | 22.5 MB | 27,760 expansions | 849.1 B per expansion per extra expansion level | measured |
+| macro_per_level_wide (macro-1 -> macro-3) | 250,000 | 78.1 MB | 69,440 expansions | 1,180.0 B per expansion per extra expansion level | measured (one run on this host) |
+| macro_per_level_wide (macro-1 -> macro-3) | 500,000 | 167.4 MB | 138,880 expansions | 1,263.6 B per expansion per extra expansion level | measured (one run on this host) |
+| name_text (names-locals -> names-locals-long) | 100,000 | 4.0 MB | 674,178 distinct-text bytes | 6.2 B per byte of distinct identifier text | measured |
+| name_text (names-locals -> names-locals-long) | 250,000 | 9.0 MB | 1,676,582 distinct-text bytes | 5.7 B per byte of distinct identifier text | measured (one run on this host) |
+| name_text (names-locals -> names-locals-long) | 500,000 | 16.2 MB | 3,324,022 distinct-text bytes | 5.1 B per byte of distinct identifier text | measured (one run on this host) |
+| nesting_shape (nest-balanced -> nest-deep) | 100,000 | 0.7 MB | 2,093,936 nodes | 0.4 B per node of shape effect between a depth-7 and a depth-127 tree | at_noise |
+| nesting_shape (nest-balanced -> nest-deep) | 250,000 | 0.6 MB | 5,237,291 nodes | 0.1 B per node of shape effect between a depth-7 and a depth-127 tree | measured (one run on this host) |
+| nesting_shape (nest-balanced -> nest-deep) | 500,000 | 5.5 MB | 10,474,183 nodes | 0.6 B per node of shape effect between a depth-7 and a depth-127 tree | measured (one run on this host) |
+| source_text (base -> pad-8) | 100,000 | 18.7 MB | 18,412,214 source bytes | 1.1 B per byte of source text | measured |
+| source_text_small (base -> pad) | 100,000 | -0.6 MB | 2,301,507 source bytes | -0.3 B per byte of source text | at_noise |
+| source_text_small (base -> pad) | 250,000 | 1.2 MB | 5,769,844 source bytes | 0.2 B per byte of source text | measured (one run on this host) |
+| source_text_small (base -> pad) | 500,000 | 11.4 MB | 11,585,192 source bytes | 1.0 B per byte of source text | measured (one run on this host) |
 
-Node backing, fitted on the `base` cell at every rung: `residual_mb = floor_mb + k * nodes_mb, least squares on the base cell`, floor **22.6 MB**, **2.642 B of backing per byte of node struct**. The fit's own rows: 100,000: 107.8 MB measured, 110.0 MB predicted (-2.0%); 250,000: 244.7 MB measured, 241.2 MB predicted (1.4%); 500,000: 458.4 MB measured, 459.7 MB predicted (-0.3%). The 1M window is not one of its points and its held-out miss is printed beside the composition above.
+The non-node residual, fitted on the `base` cell at every rung: `non-node residual_mb = floor_mb + k * nodes_mb, least squares on the base cell`, floor **22.6 MB**, **2.642 B of backing per byte of node struct**. The fit's own rows: 100,000: 107.8 MB measured, 110.0 MB predicted (-2.0%); 250,000: 244.7 MB measured, 241.2 MB predicted (1.4%); 500,000: 458.4 MB measured, 459.7 MB predicted (-0.3%). The 1M window is not one of its points and its held-out miss is printed beside the composition above.
 
 ### What the residual is not
 
