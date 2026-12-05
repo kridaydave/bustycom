@@ -21,10 +21,11 @@ D-20/D-21). Four rules follow from that, and each is enforced below:
   that could see an empty subject is asked to fail on one (`self_test`);
 - **each percentage prints the operands it divides**, in one unit, and the
   check fails when they do not divide to it;
-- **the ledger rows that quote the page (BS-3, BS-5) are read too**: a row free
-  to drift from the page is how this defect crossed in the first place, so a row
-  that quotes a figure the page does not print, or whose operands do not divide
-  to the figure it quotes, fails;
+- **every ledger row that quotes the page is read, against the block it is
+  about**: a row free to drift from the page is how this defect crossed in the
+  first place, so a number a row quotes must be that block's own token (not a
+  substring of it), a percentage must divide from operands on its row, and the
+  spread rows must carry every percentage the arms block prints;
 - **the prose carries no figure at all**: every number lives in a block that
   re-derives it from a log, and the prose points at the block. A rule of
   "the token appears in some block" was not enough -- a prose copy sat outside
@@ -68,11 +69,24 @@ SECTIONS = ("runtime", "fixture", "arms", "peak", "ceiling")
 # the page does), each row's percentages have to divide from operands the row
 # prints, and the rows that quote the spreads and deltas have to carry every
 # percentage those blocks publish.
-LEDGER_ROWS = ("BS-1", "BS-2", "BS-3", "BS-4", "BS-5", "BS-6", "BS-7")
+# Each row is read against the block it is about, so a figure can only pass by
+# being that block's own: a substring test over the whole page let `6,501.6` be
+# truncated to `6` and `163.15` to `163.1`, since both strings occur somewhere.
+LEDGER_ROWS = {
+    "BS-1": ("arms",),
+    "BS-2": ("arms",),
+    "BS-3": ("arms",),
+    "BS-4": ("arms",),
+    "BS-5": ("arms",),
+    "BS-6": ("arms",),
+    "BS-7": ("fixture",),
+}
 SPREAD_ROWS = ("BS-3", "BS-5")
 # A number in a ledger row: not part of an identifier (a digest, `750k`) and not
 # a tier label, so only the figures a row actually quotes are compared.
 LEDGER_NUMBER = re.compile(r"(?<![0-9A-Za-z_.])\d[\d,]*(?:\.\d+)?(?![0-9A-Za-z])")
+# A row or PR reference (`D-20`, `PG-7`, `#43`) is a pointer, not a reading.
+REFERENCE = re.compile(r"\b[A-Z]{1,3}-\d+\b|#\d+")
 BEGIN = ("<!-- 1m-baseline:%s rendered from logs/ and evidence/ by "
          "scripts/check_1m_baseline.py; re-derived and compared by the same script -->")
 END = "<!-- /1m-baseline:%s -->"
@@ -712,15 +726,17 @@ def ledger_row(text, rid):
 def ledger_problems(rendered, ledger_text):
     """The ledger's quoted figures, against the page they quote, in both directions."""
     problems = []
-    page = "\n".join(rendered.values())
     cells = {}
-    for rid in LEDGER_ROWS:
+    for rid, sections in LEDGER_ROWS.items():
         cell = ledger_row(ledger_text, rid).split("|")[2]
         cells[rid] = cell
-        for token in dict.fromkeys(LEDGER_NUMBER.findall(cell)):
-            if token not in page:
-                problems.append("docs/claim-ledger.md %s quotes %r and no rendered block"
-                                " carries it, so the row has drifted from the page" % (rid, token))
+        block = "\n".join(rendered[key] for key in sections)
+        inside = set(LEDGER_NUMBER.findall(block))
+        for token in dict.fromkeys(LEDGER_NUMBER.findall(REFERENCE.sub(" ", cell))):
+            if token not in inside:
+                problems.append("docs/claim-ledger.md %s quotes %r and the %s block does not"
+                                " carry it, so the row has drifted from the page"
+                                % (rid, token, "/".join(sections)))
         problems += ["docs/claim-ledger.md %s quotes %s" % (rid, problem)
                      for problem in basis_problems(cell)]
     quoted = " ".join(cells[rid] for rid in SPREAD_ROWS)

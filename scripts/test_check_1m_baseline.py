@@ -13,8 +13,9 @@ experiment directory, breaks exactly one thing, and requires exit 2:
 - a log missing, empty, or carrying no `RESULT` row (fail, never skip);
 - an evidence file with no trim header, so the trimming sentence would be typed;
 - a ledger row (any of BS-1…BS-7) quoting a figure the page does not print, a
-  row whose operands were swapped under a figure the page does print, a fresh
-  figure added to a row, and a spread row that drops the operands beside it;
+  truncated or re-precisioned figure, a row whose operands were swapped under a
+  figure the page does print, a fresh figure added to a row, and a spread row
+  that drops the operands beside it;
 - a predicate asked about an empty subject (the `NoSubject` self-check);
 - the check missing from the job every merge waits on.
 
@@ -161,7 +162,7 @@ class Gate(unittest.TestCase):
     def test_ledger_operands_under_a_figure_fail(self):
         code, output = self.ledger_with("**195,604 kB ÷ 8,518,232 kB** at 1M (2.30%)",
                                         "**230 kB ÷ 10,000 kB** at 1M (2.30%)")
-        self.assert_fails(code, output, "no rendered block carries it")
+        self.assert_fails(code, output, "the arms block does not carry it")
 
     def test_ledger_fresh_figure_fails(self):
         code, output = self.ledger_with(
@@ -176,6 +177,14 @@ class Gate(unittest.TestCase):
     def test_ledger_fixture_row_drift_fails(self):
         code, output = self.ledger_with("25,541,624 B", "25,541,999 B")
         self.assert_fails(code, output, "BS-7")
+
+    def test_ledger_truncated_figure_fails(self):
+        code, output = self.ledger_with("**6,501.6 / 6,405.2**", "**6 / 6,405.2**")
+        self.assert_fails(code, output, "'6'")
+
+    def test_ledger_precision_drift_fails(self):
+        code, output = self.ledger_with("wall 163.15 /", "wall 163.1 /")
+        self.assert_fails(code, output, "'163.1'")
 
     def test_missing_ledger_fails(self):
         code, output = self.gate(None, None, "--ledger", os.path.join(self.tmp, "absent.md"))
