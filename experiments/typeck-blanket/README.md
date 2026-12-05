@@ -146,8 +146,8 @@ see one: the term is smaller at the largest claimable rung than at the smallest,
 wider than its own slope. What *is* measured is that no version of the term is large enough to
 show up as impls² or as a per-impl resident cost, which is the claim the floor rests on. A
 per-pair rate would need an allocator-tagged build that counts allocations across the graph's
-construction, the falsifier `reports/m3-typeck-residency.md` already asks for. Nothing here is a
-claim about speed.
+construction, the falsifier `reports/m3-typeck-residency.md` (`~/.capy/drive/captain-busting-bro/`)
+already asks for. Nothing here is a claim about speed.
 
 ## What could not be run
 
