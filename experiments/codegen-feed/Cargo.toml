@@ -1,0 +1,12 @@
+[package]
+name = "codegen-feed"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Per-item codegen feed through real LLVM: one bundle item at a time against one batch module"
+
+[dependencies]
+bundle = { path = "../flat-bundle/bundle" }
+llvm-sys = "231.0.3"
+
+[workspace]
