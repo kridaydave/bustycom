@@ -27,6 +27,7 @@ SPLIT = os.path.join(ROOT, "experiments", "typeck-window", "split.json")
 MAP = os.path.join(ROOT, "experiments", "frontend-1m", "map.json")
 REAL = os.path.join(ROOT, "harness", "tests", "fixtures", "claims", "real-source.json")
 FEED = os.path.join(ROOT, "experiments", "codegen-feed", "results", "feed.json")
+BLANKET = os.path.join(ROOT, "experiments", "typeck-blanket", "artifact.json")
 
 MIB = 1024.0
 IMPLS_1M = 31920  # the tier's 3,192 items at 100k, ten times; the store's real 1M ingest counts 31,986
@@ -113,6 +114,26 @@ def store_rows():
     return [round(b / 1e6, 2) for b in rows], point
 
 
+def blanket():
+    """The blanket-impl ladder: its claimable pair terms and the index arithmetic behind them."""
+    art = load(BLANKET)
+    claimable = [r for r in art["ladder"] if r.get("claimable") and r["pair_term_mib"] is not None]
+    terms = [r["pair_term_mib"] for r in claimable]
+    pairs = [r["pairs"] for r in art["ladder"]]
+    return {
+        "low_mib": min(terms), "high_mib": max(terms),
+        "pairs_low": min(pairs),
+        "pairs_high": max(r["pairs"] for r in claimable),
+        "pairs_high_all": max(pairs),
+        "rungs": len(art["ladder"]),
+        "key_table_mb": art["index"]["key_table_1_5x_1m"],
+        "sorted_list_mb": art["index"]["per_trait_sorted_list_1m"],
+        "prunes": art["index"]["blanket_pairs_pruned_by_head"],
+        "low_kb_per_pair": min(r["kb_per_pair"] for r in claimable),
+        "high_kb_per_pair": max(r["kb_per_pair"] for r in claimable),
+    }
+
+
 def feed_mib():
     """The per-item feed's 250k peak, MiB, from the artifact's own per-rung summary."""
     summary = load(FEED)["summary"]["per_rung"]
@@ -120,7 +141,7 @@ def feed_mib():
     return rung["feed_peak_mib"]
 
 
-TOKEN = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s?(MB|MiB|kB|%|×|B)")
+TOKEN = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s?(GB|MB|MiB|kB|%|×|B)")
 CELL = re.compile(r"\|[^|\n]*\|\s*[*`]*\s*(\d[\d,]*(?:\.\d+)?)\s*[*`]*\s*\|")
 
 
@@ -182,6 +203,20 @@ def check_figures(doc):
         raise AssertionError("the store's 1M rows moved: %r" % rows)
     if round(feed, 3) != 62.219:
         raise AssertionError("the feed's 250k peak moved: %r" % feed)
+    bl = blanket()
+    if round(bl["low_mib"], 1) != 6.5 or round(bl["high_mib"], 1) != 14.5:
+        raise AssertionError("the blanket ladder's pair-term band moved: %r" % bl)
+    if (bl["pairs_low"], bl["pairs_high"], bl["pairs_high_all"], bl["rungs"]) != (4336, 43312, 86632, 6):
+        raise AssertionError("the blanket ladder's rungs moved: %r" % bl)
+    if round(bl["key_table_mb"], 2) != 1.15 or round(bl["sorted_list_mb"], 2) != 0.26:
+        raise AssertionError("the blanket index arithmetic moved: %r" % bl)
+    if bl["prunes"] != 0:
+        raise AssertionError("a head index now prunes a blanket pair: %r" % bl)
+    # the two ends of the ladder's pair range carry no unit, so they are checked by name
+    for printed in ("{:,}".format(bl["pairs_low"]), "{:,}".format(bl["pairs_high"]),
+                    "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"])):
+        if " ".join(printed.split()) not in " ".join(doc.split()):
+            raise AssertionError("the note does not print %r" % printed)
     if (total, feed_mb, both, left) != (84.10, 65.24, 149.34, 0.66):
         raise AssertionError("the headroom arithmetic moved: %r" % ((total, feed_mb, both, left),))
     if point["counts"]["items"] != 181069 or point["counts"]["impls"] != 31986:
@@ -259,9 +294,12 @@ def check_figures(doc):
               # the typeck window's published droppable share, the 57x rate ratio, the index's 6%
               # of the target, the held-out 7.3%, the >=98% removable share, and the 1.5x the
               # device basis reads above the map's at 250k (rounded from 1.574)
-              33.5, 5.9, 57, 6, 7.3, 98, 1.5,
-              pts[0]["impls"], pts[1]["impls"], pts[2]["impls"], 76608]
-    units = ("MB", "MiB", "kB", "B", "%", "×")
+              33.5, 5.9, 57, 6, 7.3, 98, 1.5, 6072, 12975, 2.56, 0.26, 43312,
+              pts[0]["impls"], pts[1]["impls"], pts[2]["impls"], 76608,
+              # the blanket ladder: the pair-term band, its rung range and its index arithmetic
+              bl["low_mib"], bl["high_mib"], bl["pairs_low"], bl["pairs_high"],
+              bl["key_table_mb"], bl["sorted_list_mb"]]
+    units = ("GB", "MB", "MiB", "kB", "B", "%", "×")
     allowed = set()
     for v in values:
         for rendered in ("%.1f" % v, "%.2f" % v, "%.3f" % v, "%.4g" % v, "%d" % round(v),
@@ -297,6 +335,8 @@ def check_figures(doc):
              "| the type surface (R6) | 3.41 MB | measured, store's `types` row at 1M |",
              "the **measured** 3.41 MB type surface",
              "3,192 ADTs and 3,192 impls",
+             "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"]),
+             "from %.2f to %.2f kB/pair" % (bl["high_kb_per_pair"], bl["low_kb_per_pair"]),
              "so the index is 2.6-8.4 MB over, 5.9-17.5 MB at the ceiling",
              "removable as a window, and 98.1-99.0% at the centre",
              "at least %.1f%%" % (100.0 - 100.0 * (2 * worst_shapes + 3.41) / window),
@@ -419,11 +459,32 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("the **measured** 3.41 MB type surface", "the **measured** 3.40 MB type surface"),
                           ("3,192 ADTs and 3,192 impls", "3,193 ADTs and 3,192 impls"),
                           ("so the index is 2.6-8.4 MB over", "so the index is 2.7-8.4 MB over"),
-                          ("98.1-99.0% at the centre", "98.0-99.0% at the centre")):
+                          ("98.1-99.0% at the centre", "98.0-99.0% at the centre"),
+                          ("**+6.5 MiB and +14.5 MiB**", "**+6.5 MiB and +15.5 MiB**"),
+                          ("**+6.5 MiB and +14.5 MiB**", "**+5.5 MiB and +14.5 MiB**"),
+                          ("4,336 to 43,312", "4,336 to 43,315"),
+                          ("**1.15 MB**", "**1.16 MB**"),
+                          ("**0.26 MB**", "**0.27 MB**")):
+            mutated = mutate(doc, good, bad)
+            if mutated == doc:
+                raise AssertionError("the note no longer prints %r" % good)
             mutated = mutate(doc, good, bad)
             self.assertNotEqual(mutated, doc, good)
             with self.assertRaises(AssertionError, msg="an edited %r passed" % good):
                 check_figures(mutated)
+
+    def test_the_blanket_term_is_not_called_fixed(self):
+        """The ladder's term swings across its rungs, so the word "fixed" is a claim it cannot carry.
+
+        The figures are checked from the artifact; this checks the one phrasing the five rungs
+        refute, wherever a later edit puts it back. It is here rather than in the mutation list
+        because it is a claim, not a figure: `figures()` only sees numbers.
+        """
+        flat = " ".join(text().split())
+        for phrase in ("a fixed few megabytes", "fixed few megabytes", "a fixed few MB"):
+            self.assertNotIn(phrase, flat)
+        self.assertIn("bounded, not proportional to the pairs", flat)
+        self.assertIn("a few megabytes that do not scale", flat)
 
     def test_every_figure_carries_its_basis(self):
         """No table row states a byte count without saying what kind of number it is."""

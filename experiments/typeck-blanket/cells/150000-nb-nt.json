@@ -1,0 +1,2044 @@
+{
+ "label": "150000-nb",
+ "knob": "nb",
+ "k": 0,
+ "lines": 150000,
+ "fixture": {
+  "lines": 150000,
+  "files": 3484,
+  "tree_digest": "150f5c7ec02d2da29829043978b08ab72a916c84c571cfdf64aea810d6fb1e31"
+ },
+ "runtime": {
+  "memtotal_mb": 7725,
+  "nproc": 4,
+  "cpu": "Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz",
+  "hostname": "poopmachine",
+  "kernel": "7.2.15-4-omarchy",
+  "swap_mb": 15450
+ },
+ "runtime_noise": {
+  "level": "busy",
+  "claimable": false,
+  "load": {
+   "load1": 7.54,
+   "load5": 6.43,
+   "load15": 6.2,
+   "threads": 4,
+   "normalized": 1.88
+  },
+  "thermal": {
+   "governor": "powersave",
+   "cur_freq_khz": "3399965",
+   "max_freq_khz": "3400000"
+  },
+  "flags": [
+   "load 7.54 on 4 threads (1.88x); other work is running",
+   "powersave governor; clock moves with load, so cold runs look faster than they are"
+  ],
+  "threshold": 0.5
+ },
+ "rustc": {
+  "path": "/home/kriday/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin/rustc",
+  "verbose": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2"
+ },
+ "allocator": "no-trim",
+ "interleaved": true,
+ "rounds": 4,
+ "reps": [
+  {
+   "wall_s": 10.56,
+   "ru_maxrss_kb": 1064528,
+   "sampler_peak_kb": 1062348,
+   "sampler_peak_at_s": 9.96,
+   "exit_code": 0,
+   "timed_out": false,
+   "cmd": [
+    "/home/kriday/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin/rustc",
+    "--edition",
+    "2024",
+    "--crate-type",
+    "lib",
+    "--crate-name",
+    "tw_150000_nb",
+    "-o",
+    "/home/kriday/.capy/work/typeck-blanket/out/cells/raw/150000-nb-rep1/lib.rlib",
+    "-Ztime-passes",
+    "-Ztime-passes-format=json",
+    "-Zinput-stats",
+    "/home/kriday/.capy/work/typeck-blanket/out/trees/150000-nb/src/lib.rs"
+   ],
+   "stderr_bytes": 12403,
+   "stderr_sha256": "d75927b10e769032711b0e4ef7c86029f03d23e01fd307916e9d2b4b5ed1f7f0",
+   "artifact_bytes": 43563826,
+   "windows": {
+    "rows": {
+     "resolve_postprocess": 1,
+     "type_check_crate": 1,
+     "MIR_borrow_checking": 1
+    },
+    "window_kb": {
+     "typeck": 229652,
+     "mir": 145720
+    },
+    "boundary_kb": {
+     "resolve_postprocess": 379532,
+     "type_check_crate": 716864,
+     "MIR_borrow_checking": 862584,
+     "type_check_crate_start": 487212
+    }
+   },
+   "inside_typeck": {
+    "placed": true,
+    "open_at_s": 2.092,
+    "close_at_s": 5.494,
+    "peak_kb": 723984,
+    "peak_at_s": 5.494,
+    "close_kb": 723984,
+    "close_at_sample_s": 5.494,
+    "residual_kb": 0,
+    "never_returned": false,
+    "tol_kb": 7168,
+    "samples": 168
+   },
+   "series_samples": 516,
+   "input_stats": {
+    "present": true,
+    "classes": {
+     "PathSegment": 412512,
+     "Path": 290710,
+     "Expr": 168898,
+     "Ty": 207886,
+     "Item": 86314,
+     "Generics": 116937,
+     "Pat": 51969,
+     "GenericParam": 38981,
+     "Attribute": 77956,
+     "Block": 38977,
+     "FnDecl": 38977,
+     "Param": 38977,
+     "Lifetime": 38980,
+     "Body": 38977,
+     "Local": 12992,
+     "FieldDef": 12992,
+     "GenericArgs": 12992,
+     "Stmt": 12992,
+     "GenericArg": 12992,
+     "ImplItemId": 38977,
+     "Mod": 3484,
+     "GenericBound": 2,
+     "WherePredicate": 1,
+     "TraitItemId": 3
+    },
+    "nodes_expr_pat_local": 233859,
+    "nodes_total": 1754478
+   },
+   "pass_rows": 57,
+   "rows_in_file": 57,
+   "pass_names": [
+    "parse_crate",
+    "crate_injection",
+    "expand_crate",
+    "check_unused_macros",
+    "macro_expand_crate",
+    "maybe_building_test_harness",
+    "AST_validation",
+    "maybe_create_a_macro_crate",
+    "finalize_imports",
+    "compute_effective_visibilities",
+    "lint_reexports",
+    "finalize_macro_resolutions",
+    "late_resolve_crate",
+    "resolve_main",
+    "resolve_check_unused",
+    "resolve_report_errors",
+    "resolve_postprocess",
+    "resolve_crate",
+    "write_dep_info",
+    "complete_gated_feature_checking",
+    "drop_ast",
+    "looking_for_entry_point",
+    "check_externally_implementable_items",
+    "looking_for_derive_registrar",
+    "unused_lib_feature_checking",
+    "misc_checking_1",
+    "emit_ast_lowering_delayed_lints",
+    "coherence_checking",
+    "type_check_crate",
+    "MIR_borrow_checking",
+    "layout_testing",
+    "abi_testing",
+    "crate_lints",
+    "module_lints",
+    "lint_checking",
+    "privacy_checking_modules",
+    "check_lint_expectations",
+    "misc_checking_3",
+    "monomorphization_collector_root_collections",
+    "monomorphization_collector_graph_walk",
+    "partition_and_assert_distinct_symbols",
+    "generate_crate_metadata",
+    "find_cgu_reuse",
+    "codegen_to_LLVM_IR",
+    "codegen_crate",
+    "serialize_dep_graph",
+    "LLVM_passes",
+    "join_worker_thread",
+    "finish_ongoing_codegen",
+    "serialize_work_products",
+    "link_binary_check_files_are_writeable",
+    "link_rlib",
+    "link_binary_remove_temps",
+    "link_binary",
+    "link_crate",
+    "link",
+    "total"
+   ],
+   "pass_table": [
+    {
+     "pass": "parse_crate",
+     "seconds": 0.000155657,
+     "rss_start_kb": 33916,
+     "rss_end_kb": 35456
+    },
+    {
+     "pass": "crate_injection",
+     "seconds": 4.9056e-05,
+     "rss_start_kb": 40212,
+     "rss_end_kb": 40408
+    },
+    {
+     "pass": "expand_crate",
+     "seconds": 0.791803171,
+     "rss_start_kb": 40408,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "check_unused_macros",
+     "seconds": 1.9717e-05,
+     "rss_start_kb": 319424,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "macro_expand_crate",
+     "seconds": 0.791912689,
+     "rss_start_kb": 40408,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "maybe_building_test_harness",
+     "seconds": 1.1711e-05,
+     "rss_start_kb": 319424,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "AST_validation",
+     "seconds": 0.017650121,
+     "rss_start_kb": 319424,
+     "rss_end_kb": 319692
+    },
+    {
+     "pass": "maybe_create_a_macro_crate",
+     "seconds": 1.3917e-05,
+     "rss_start_kb": 319692,
+     "rss_end_kb": 319692
+    },
+    {
+     "pass": "finalize_imports",
+     "seconds": 0.00430139,
+     "rss_start_kb": 319692,
+     "rss_end_kb": 320700
+    },
+    {
+     "pass": "compute_effective_visibilities",
+     "seconds": 0.024329307,
+     "rss_start_kb": 320764,
+     "rss_end_kb": 320804
+    },
+    {
+     "pass": "lint_reexports",
+     "seconds": 0.001930591,
+     "rss_start_kb": 320804,
+     "rss_end_kb": 320804
+    },
+    {
+     "pass": "finalize_macro_resolutions",
+     "seconds": 0.02645003,
+     "rss_start_kb": 320804,
+     "rss_end_kb": 323284
+    },
+    {
+     "pass": "late_resolve_crate",
+     "seconds": 0.399868206,
+     "rss_start_kb": 323284,
+     "rss_end_kb": 379276
+    },
+    {
+     "pass": "resolve_main",
+     "seconds": 2.4571e-05,
+     "rss_start_kb": 379276,
+     "rss_end_kb": 379276
+    },
+    {
+     "pass": "resolve_check_unused",
+     "seconds": 0.020346734,
+     "rss_start_kb": 379276,
+     "rss_end_kb": 379468
+    },
+    {
+     "pass": "resolve_report_errors",
+     "seconds": 1.7871e-05,
+     "rss_start_kb": 379532,
+     "rss_end_kb": 379532
+    },
+    {
+     "pass": "resolve_postprocess",
+     "seconds": 0.025532773,
+     "rss_start_kb": 379532,
+     "rss_end_kb": 379532
+    },
+    {
+     "pass": "resolve_crate",
+     "seconds": 0.503262847,
+     "rss_start_kb": 319692,
+     "rss_end_kb": 379532
+    },
+    {
+     "pass": "write_dep_info",
+     "seconds": 0.000328037,
+     "rss_start_kb": 379660,
+     "rss_end_kb": 379724
+    },
+    {
+     "pass": "complete_gated_feature_checking",
+     "seconds": 0.01386539,
+     "rss_start_kb": 380620,
+     "rss_end_kb": 380812
+    },
+    {
+     "pass": "drop_ast",
+     "seconds": 0.068349437,
+     "rss_start_kb": 486036,
+     "rss_end_kb": 484504
+    },
+    {
+     "pass": "looking_for_entry_point",
+     "seconds": 1.482e-05,
+     "rss_start_kb": 483740,
+     "rss_end_kb": 483740
+    },
+    {
+     "pass": "check_externally_implementable_items",
+     "seconds": 6.149e-05,
+     "rss_start_kb": 483740,
+     "rss_end_kb": 483676
+    },
+    {
+     "pass": "looking_for_derive_registrar",
+     "seconds": 0.005218933,
+     "rss_start_kb": 483676,
+     "rss_end_kb": 483740
+    },
+    {
+     "pass": "unused_lib_feature_checking",
+     "seconds": 5.7985e-05,
+     "rss_start_kb": 483708,
+     "rss_end_kb": 483580
+    },
+    {
+     "pass": "misc_checking_1",
+     "seconds": 0.114949428,
+     "rss_start_kb": 483740,
+     "rss_end_kb": 487276
+    },
+    {
+     "pass": "emit_ast_lowering_delayed_lints",
+     "seconds": 4.8424e-05,
+     "rss_start_kb": 487276,
+     "rss_end_kb": 487212
+    },
+    {
+     "pass": "coherence_checking",
+     "seconds": 2.004318014,
+     "rss_start_kb": 487276,
+     "rss_end_kb": 668544
+    },
+    {
+     "pass": "type_check_crate",
+     "seconds": 2.544169452,
+     "rss_start_kb": 487212,
+     "rss_end_kb": 716864
+    },
+    {
+     "pass": "MIR_borrow_checking",
+     "seconds": 3.10812331,
+     "rss_start_kb": 716864,
+     "rss_end_kb": 862584
+    },
+    {
+     "pass": "layout_testing",
+     "seconds": 1.2036e-05,
+     "rss_start_kb": 862584,
+     "rss_end_kb": 862584
+    },
+    {
+     "pass": "abi_testing",
+     "seconds": 1.1149e-05,
+     "rss_start_kb": 862584,
+     "rss_end_kb": 862584
+    },
+    {
+     "pass": "crate_lints",
+     "seconds": 1.9365e-05,
+     "rss_start_kb": 903260,
+     "rss_end_kb": 903260
+    },
+    {
+     "pass": "module_lints",
+     "seconds": 0.159133246,
+     "rss_start_kb": 903324,
+     "rss_end_kb": 902164
+    },
+    {
+     "pass": "lint_checking",
+     "seconds": 0.15928126,
+     "rss_start_kb": 903260,
+     "rss_end_kb": 902164
+    },
+    {
+     "pass": "privacy_checking_modules",
+     "seconds": 0.066214302,
+     "rss_start_kb": 902228,
+     "rss_end_kb": 902216
+    },
+    {
+     "pass": "check_lint_expectations",
+     "seconds": 0.000758307,
+     "rss_start_kb": 902216,
+     "rss_end_kb": 902280
+    },
+    {
+     "pass": "misc_checking_3",
+     "seconds": 0.49380897,
+     "rss_start_kb": 862584,
+     "rss_end_kb": 902236
+    },
+    {
+     "pass": "monomorphization_collector_root_collections",
+     "seconds": 0.010190063,
+     "rss_start_kb": 989800,
+     "rss_end_kb": 990920
+    },
+    {
+     "pass": "monomorphization_collector_graph_walk",
+     "seconds": 0.086049902,
+     "rss_start_kb": 990984,
+     "rss_end_kb": 1001228
+    },
+    {
+     "pass": "partition_and_assert_distinct_symbols",
+     "seconds": 0.063576191,
+     "rss_start_kb": 1001228,
+     "rss_end_kb": 1005144
+    },
+    {
+     "pass": "generate_crate_metadata",
+     "seconds": 0.82433646,
+     "rss_start_kb": 902236,
+     "rss_end_kb": 983964
+    },
+    {
+     "pass": "find_cgu_reuse",
+     "seconds": 2.8182e-05,
+     "rss_start_kb": 983912,
+     "rss_end_kb": 983912
+    },
+    {
+     "pass": "codegen_to_LLVM_IR",
+     "seconds": 0.192624969,
+     "rss_start_kb": 983976,
+     "rss_end_kb": 1064928
+    },
+    {
+     "pass": "codegen_crate",
+     "seconds": 0.196665629,
+     "rss_start_kb": 983772,
+     "rss_end_kb": 1064952
+    },
+    {
+     "pass": "serialize_dep_graph",
+     "seconds": 1.4656e-05,
+     "rss_start_kb": 1064984,
+     "rss_end_kb": 1064988
+    },
+    {
+     "pass": "LLVM_passes",
+     "seconds": 0.382154772,
+     "rss_start_kb": 985248,
+     "rss_end_kb": 882016
+    },
+    {
+     "pass": "join_worker_thread",
+     "seconds": 2.0735e-05,
+     "rss_start_kb": 405820,
+     "rss_end_kb": 405820
+    },
+    {
+     "pass": "finish_ongoing_codegen",
+     "seconds": 0.000167053,
+     "rss_start_kb": 405820,
+     "rss_end_kb": 405884
+    },
+    {
+     "pass": "serialize_work_products",
+     "seconds": 1.0556e-05,
+     "rss_start_kb": 405884,
+     "rss_end_kb": 405884
+    },
+    {
+     "pass": "link_binary_check_files_are_writeable",
+     "seconds": 3.5721e-05,
+     "rss_start_kb": 405884,
+     "rss_end_kb": 405884
+    },
+    {
+     "pass": "link_rlib",
+     "seconds": 0.250907199,
+     "rss_start_kb": 405884,
+     "rss_end_kb": 441748
+    },
+    {
+     "pass": "link_binary_remove_temps",
+     "seconds": 0.000232398,
+     "rss_start_kb": 441748,
+     "rss_end_kb": 441748
+    },
+    {
+     "pass": "link_binary",
+     "seconds": 0.252349315,
+     "rss_start_kb": 405884,
+     "rss_end_kb": 441748
+    },
+    {
+     "pass": "link_crate",
+     "seconds": 0.254521143,
+     "rss_start_kb": 405884,
+     "rss_end_kb": 406636
+    },
+    {
+     "pass": "link",
+     "seconds": 0.254587093,
+     "rss_start_kb": 405884,
+     "rss_end_kb": 406636
+    },
+    {
+     "pass": "total",
+     "seconds": 10.522202882,
+     "rss_start_kb": 27344,
+     "rss_end_kb": 77600
+    }
+   ]
+  },
+  {
+   "wall_s": 9.48,
+   "ru_maxrss_kb": 1072600,
+   "sampler_peak_kb": 1072620,
+   "sampler_peak_at_s": 8.55,
+   "exit_code": 0,
+   "timed_out": false,
+   "cmd": [
+    "/home/kriday/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin/rustc",
+    "--edition",
+    "2024",
+    "--crate-type",
+    "lib",
+    "--crate-name",
+    "tw_150000_nb",
+    "-o",
+    "/home/kriday/.capy/work/typeck-blanket/out/cells/raw/150000-nb-rep1/lib.rlib",
+    "-Ztime-passes",
+    "-Ztime-passes-format=json",
+    "-Zinput-stats",
+    "/home/kriday/.capy/work/typeck-blanket/out/trees/150000-nb/src/lib.rs"
+   ],
+   "stderr_bytes": 12408,
+   "stderr_sha256": "f875ecb17297fe6b7eb7ff786f17817f6f796acab3f22d92e613f43569c6eaa2",
+   "artifact_bytes": 43563826,
+   "windows": {
+    "rows": {
+     "resolve_postprocess": 1,
+     "type_check_crate": 1,
+     "MIR_borrow_checking": 1
+    },
+    "window_kb": {
+     "typeck": 230080,
+     "mir": 146084
+    },
+    "boundary_kb": {
+     "resolve_postprocess": 380228,
+     "type_check_crate": 716540,
+     "MIR_borrow_checking": 862624,
+     "type_check_crate_start": 486460
+    }
+   },
+   "inside_typeck": {
+    "placed": true,
+    "open_at_s": 1.949,
+    "close_at_s": 5.114,
+    "peak_kb": 723308,
+    "peak_at_s": 5.114,
+    "close_kb": 723308,
+    "close_at_sample_s": 5.114,
+    "residual_kb": 0,
+    "never_returned": false,
+    "tol_kb": 7165,
+    "samples": 157
+   },
+   "series_samples": 464,
+   "input_stats": {
+    "present": true,
+    "classes": {
+     "PathSegment": 412512,
+     "Path": 290710,
+     "Expr": 168898,
+     "Ty": 207886,
+     "Item": 86314,
+     "Generics": 116937,
+     "Pat": 51969,
+     "GenericParam": 38981,
+     "Attribute": 77956,
+     "Block": 38977,
+     "FnDecl": 38977,
+     "Param": 38977,
+     "Lifetime": 38980,
+     "Body": 38977,
+     "Local": 12992,
+     "FieldDef": 12992,
+     "GenericArgs": 12992,
+     "Stmt": 12992,
+     "GenericArg": 12992,
+     "ImplItemId": 38977,
+     "Mod": 3484,
+     "GenericBound": 2,
+     "WherePredicate": 1,
+     "TraitItemId": 3
+    },
+    "nodes_expr_pat_local": 233859,
+    "nodes_total": 1754478
+   },
+   "pass_rows": 57,
+   "rows_in_file": 57,
+   "pass_names": [
+    "parse_crate",
+    "crate_injection",
+    "expand_crate",
+    "check_unused_macros",
+    "macro_expand_crate",
+    "maybe_building_test_harness",
+    "AST_validation",
+    "maybe_create_a_macro_crate",
+    "finalize_imports",
+    "compute_effective_visibilities",
+    "lint_reexports",
+    "finalize_macro_resolutions",
+    "late_resolve_crate",
+    "resolve_main",
+    "resolve_check_unused",
+    "resolve_report_errors",
+    "resolve_postprocess",
+    "resolve_crate",
+    "write_dep_info",
+    "complete_gated_feature_checking",
+    "drop_ast",
+    "looking_for_entry_point",
+    "check_externally_implementable_items",
+    "looking_for_derive_registrar",
+    "unused_lib_feature_checking",
+    "misc_checking_1",
+    "emit_ast_lowering_delayed_lints",
+    "coherence_checking",
+    "type_check_crate",
+    "MIR_borrow_checking",
+    "layout_testing",
+    "abi_testing",
+    "crate_lints",
+    "module_lints",
+    "lint_checking",
+    "privacy_checking_modules",
+    "check_lint_expectations",
+    "misc_checking_3",
+    "monomorphization_collector_root_collections",
+    "monomorphization_collector_graph_walk",
+    "partition_and_assert_distinct_symbols",
+    "generate_crate_metadata",
+    "find_cgu_reuse",
+    "codegen_to_LLVM_IR",
+    "codegen_crate",
+    "serialize_dep_graph",
+    "LLVM_passes",
+    "join_worker_thread",
+    "finish_ongoing_codegen",
+    "serialize_work_products",
+    "link_binary_check_files_are_writeable",
+    "link_rlib",
+    "link_binary_remove_temps",
+    "link_binary",
+    "link_crate",
+    "link",
+    "total"
+   ],
+   "pass_table": [
+    {
+     "pass": "parse_crate",
+     "seconds": 0.000168492,
+     "rss_start_kb": 33908,
+     "rss_end_kb": 35448
+    },
+    {
+     "pass": "crate_injection",
+     "seconds": 6.2589e-05,
+     "rss_start_kb": 40196,
+     "rss_end_kb": 40392
+    },
+    {
+     "pass": "expand_crate",
+     "seconds": 0.691885568,
+     "rss_start_kb": 40392,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "check_unused_macros",
+     "seconds": 1.5926e-05,
+     "rss_start_kb": 319424,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "macro_expand_crate",
+     "seconds": 0.691985201,
+     "rss_start_kb": 40392,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "maybe_building_test_harness",
+     "seconds": 1.4185e-05,
+     "rss_start_kb": 319424,
+     "rss_end_kb": 319424
+    },
+    {
+     "pass": "AST_validation",
+     "seconds": 0.016010473,
+     "rss_start_kb": 319424,
+     "rss_end_kb": 319692
+    },
+    {
+     "pass": "maybe_create_a_macro_crate",
+     "seconds": 1.2849e-05,
+     "rss_start_kb": 319692,
+     "rss_end_kb": 319692
+    },
+    {
+     "pass": "finalize_imports",
+     "seconds": 0.003848957,
+     "rss_start_kb": 319692,
+     "rss_end_kb": 321924
+    },
+    {
+     "pass": "compute_effective_visibilities",
+     "seconds": 0.026308636,
+     "rss_start_kb": 321988,
+     "rss_end_kb": 322032
+    },
+    {
+     "pass": "lint_reexports",
+     "seconds": 0.000931538,
+     "rss_start_kb": 322032,
+     "rss_end_kb": 322032
+    },
+    {
+     "pass": "finalize_macro_resolutions",
+     "seconds": 0.025980336,
+     "rss_start_kb": 322032,
+     "rss_end_kb": 324416
+    },
+    {
+     "pass": "late_resolve_crate",
+     "seconds": 0.406945916,
+     "rss_start_kb": 324416,
+     "rss_end_kb": 380008
+    },
+    {
+     "pass": "resolve_main",
+     "seconds": 1.6952e-05,
+     "rss_start_kb": 380008,
+     "rss_end_kb": 380008
+    },
+    {
+     "pass": "resolve_check_unused",
+     "seconds": 0.016839934,
+     "rss_start_kb": 380008,
+     "rss_end_kb": 380228
+    },
+    {
+     "pass": "resolve_report_errors",
+     "seconds": 1.2018e-05,
+     "rss_start_kb": 380228,
+     "rss_end_kb": 380228
+    },
+    {
+     "pass": "resolve_postprocess",
+     "seconds": 0.023869422,
+     "rss_start_kb": 380228,
+     "rss_end_kb": 380228
+    },
+    {
+     "pass": "resolve_crate",
+     "seconds": 0.505098306,
+     "rss_start_kb": 319692,
+     "rss_end_kb": 380228
+    },
+    {
+     "pass": "write_dep_info",
+     "seconds": 9.3734e-05,
+     "rss_start_kb": 380340,
+     "rss_end_kb": 380404
+    },
+    {
+     "pass": "complete_gated_feature_checking",
+     "seconds": 0.013885535,
+     "rss_start_kb": 381364,
+     "rss_end_kb": 381556
+    },
+    {
+     "pass": "drop_ast",
+     "seconds": 0.041366584,
+     "rss_start_kb": 486024,
+     "rss_end_kb": 485892
+    },
+    {
+     "pass": "looking_for_entry_point",
+     "seconds": 1.59e-05,
+     "rss_start_kb": 485128,
+     "rss_end_kb": 485128
+    },
+    {
+     "pass": "check_externally_implementable_items",
+     "seconds": 7.4166e-05,
+     "rss_start_kb": 485128,
+     "rss_end_kb": 485064
+    },
+    {
+     "pass": "looking_for_derive_registrar",
+     "seconds": 0.00622136,
+     "rss_start_kb": 485064,
+     "rss_end_kb": 485128
+    },
+    {
+     "pass": "unused_lib_feature_checking",
+     "seconds": 6.8777e-05,
+     "rss_start_kb": 485096,
+     "rss_end_kb": 484968
+    },
+    {
+     "pass": "misc_checking_1",
+     "seconds": 0.115785497,
+     "rss_start_kb": 485128,
+     "rss_end_kb": 486524
+    },
+    {
+     "pass": "emit_ast_lowering_delayed_lints",
+     "seconds": 3.5572e-05,
+     "rss_start_kb": 486524,
+     "rss_end_kb": 486460
+    },
+    {
+     "pass": "coherence_checking",
+     "seconds": 2.019034846,
+     "rss_start_kb": 486524,
+     "rss_end_kb": 668972
+    },
+    {
+     "pass": "type_check_crate",
+     "seconds": 2.5720255229999998,
+     "rss_start_kb": 486460,
+     "rss_end_kb": 716540
+    },
+    {
+     "pass": "MIR_borrow_checking",
+     "seconds": 2.07036619,
+     "rss_start_kb": 716540,
+     "rss_end_kb": 862624
+    },
+    {
+     "pass": "layout_testing",
+     "seconds": 1.8602e-05,
+     "rss_start_kb": 862624,
+     "rss_end_kb": 862624
+    },
+    {
+     "pass": "abi_testing",
+     "seconds": 1.6193e-05,
+     "rss_start_kb": 862624,
+     "rss_end_kb": 862624
+    },
+    {
+     "pass": "crate_lints",
+     "seconds": 1.9699e-05,
+     "rss_start_kb": 903292,
+     "rss_end_kb": 903292
+    },
+    {
+     "pass": "module_lints",
+     "seconds": 0.163380435,
+     "rss_start_kb": 903356,
+     "rss_end_kb": 902208
+    },
+    {
+     "pass": "lint_checking",
+     "seconds": 0.163547847,
+     "rss_start_kb": 903292,
+     "rss_end_kb": 902208
+    },
+    {
+     "pass": "privacy_checking_modules",
+     "seconds": 0.06496954,
+     "rss_start_kb": 902272,
+     "rss_end_kb": 902256
+    },
+    {
+     "pass": "check_lint_expectations",
+     "seconds": 0.001372019,
+     "rss_start_kb": 902256,
+     "rss_end_kb": 902320
+    },
+    {
+     "pass": "misc_checking_3",
+     "seconds": 0.508136229,
+     "rss_start_kb": 862624,
+     "rss_end_kb": 902284
+    },
+    {
+     "pass": "monomorphization_collector_root_collections",
+     "seconds": 0.01135906,
+     "rss_start_kb": 989836,
+     "rss_end_kb": 990948
+    },
+    {
+     "pass": "monomorphization_collector_graph_walk",
+     "seconds": 0.085700142,
+     "rss_start_kb": 991012,
+     "rss_end_kb": 1001248
+    },
+    {
+     "pass": "partition_and_assert_distinct_symbols",
+     "seconds": 0.061354748,
+     "rss_start_kb": 1001248,
+     "rss_end_kb": 1005172
+    },
+    {
+     "pass": "generate_crate_metadata",
+     "seconds": 0.793381617,
+     "rss_start_kb": 902284,
+     "rss_end_kb": 983996
+    },
+    {
+     "pass": "find_cgu_reuse",
+     "seconds": 3.398e-05,
+     "rss_start_kb": 983948,
+     "rss_end_kb": 983948
+    },
+    {
+     "pass": "codegen_to_LLVM_IR",
+     "seconds": 0.16238677,
+     "rss_start_kb": 984012,
+     "rss_end_kb": 1072916
+    },
+    {
+     "pass": "codegen_crate",
+     "seconds": 0.164827057,
+     "rss_start_kb": 983808,
+     "rss_end_kb": 1072916
+    },
+    {
+     "pass": "serialize_dep_graph",
+     "seconds": 1.8699e-05,
+     "rss_start_kb": 1072916,
+     "rss_end_kb": 1072916
+    },
+    {
+     "pass": "LLVM_passes",
+     "seconds": 0.324183936,
+     "rss_start_kb": 989920,
+     "rss_end_kb": 834004
+    },
+    {
+     "pass": "join_worker_thread",
+     "seconds": 1.8828e-05,
+     "rss_start_kb": 460368,
+     "rss_end_kb": 460368
+    },
+    {
+     "pass": "finish_ongoing_codegen",
+     "seconds": 0.000149535,
+     "rss_start_kb": 460368,
+     "rss_end_kb": 460432
+    },
+    {
+     "pass": "serialize_work_products",
+     "seconds": 1.4266e-05,
+     "rss_start_kb": 460432,
+     "rss_end_kb": 460432
+    },
+    {
+     "pass": "link_binary_check_files_are_writeable",
+     "seconds": 3.7723e-05,
+     "rss_start_kb": 460432,
+     "rss_end_kb": 460432
+    },
+    {
+     "pass": "link_rlib",
+     "seconds": 0.584266567,
+     "rss_start_kb": 460432,
+     "rss_end_kb": 495824
+    },
+    {
+     "pass": "link_binary_remove_temps",
+     "seconds": 0.000518097,
+     "rss_start_kb": 495824,
+     "rss_end_kb": 495824
+    },
+    {
+     "pass": "link_binary",
+     "seconds": 0.589534812,
+     "rss_start_kb": 460432,
+     "rss_end_kb": 495824
+    },
+    {
+     "pass": "link_crate",
+     "seconds": 0.593745295,
+     "rss_start_kb": 460432,
+     "rss_end_kb": 461188
+    },
+    {
+     "pass": "link",
+     "seconds": 0.59384617,
+     "rss_start_kb": 460432,
+     "rss_end_kb": 461188
+    },
+    {
+     "pass": "total",
+     "seconds": 9.44957812,
+     "rss_start_kb": 27340,
+     "rss_end_kb": 79796
+    }
+   ]
+  },
+  {
+   "wall_s": 12.91,
+   "ru_maxrss_kb": 1075376,
+   "sampler_peak_kb": 1074312,
+   "sampler_peak_at_s": 12.2,
+   "exit_code": 0,
+   "timed_out": false,
+   "cmd": [
+    "/home/kriday/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin/rustc",
+    "--edition",
+    "2024",
+    "--crate-type",
+    "lib",
+    "--crate-name",
+    "tw_150000_nb",
+    "-o",
+    "/home/kriday/.capy/work/typeck-blanket/out/cells/raw/150000-nb-rep1/lib.rlib",
+    "-Ztime-passes",
+    "-Ztime-passes-format=json",
+    "-Zinput-stats",
+    "/home/kriday/.capy/work/typeck-blanket/out/trees/150000-nb/src/lib.rs"
+   ],
+   "stderr_bytes": 12412,
+   "stderr_sha256": "660965e36645ed38ad257359a6c75525f323318b967c5fb80793b274b7d89878",
+   "artifact_bytes": 43563826,
+   "windows": {
+    "rows": {
+     "resolve_postprocess": 1,
+     "type_check_crate": 1,
+     "MIR_borrow_checking": 1
+    },
+    "window_kb": {
+     "typeck": 229304,
+     "mir": 146124
+    },
+    "boundary_kb": {
+     "resolve_postprocess": 379512,
+     "type_check_crate": 716520,
+     "MIR_borrow_checking": 862644,
+     "type_check_crate_start": 487216
+    }
+   },
+   "inside_typeck": {
+    "placed": true,
+    "open_at_s": 3.287,
+    "close_at_s": 7.398,
+    "peak_kb": 723376,
+    "peak_at_s": 7.398,
+    "close_kb": 723376,
+    "close_at_sample_s": 7.398,
+    "residual_kb": 0,
+    "never_returned": false,
+    "tol_kb": 7165,
+    "samples": 203
+   },
+   "series_samples": 631,
+   "input_stats": {
+    "present": true,
+    "classes": {
+     "PathSegment": 412512,
+     "Path": 290710,
+     "Expr": 168898,
+     "Ty": 207886,
+     "Item": 86314,
+     "Generics": 116937,
+     "Pat": 51969,
+     "GenericParam": 38981,
+     "Attribute": 77956,
+     "Block": 38977,
+     "FnDecl": 38977,
+     "Param": 38977,
+     "Lifetime": 38980,
+     "Body": 38977,
+     "Local": 12992,
+     "FieldDef": 12992,
+     "GenericArgs": 12992,
+     "Stmt": 12992,
+     "GenericArg": 12992,
+     "ImplItemId": 38977,
+     "Mod": 3484,
+     "GenericBound": 2,
+     "WherePredicate": 1,
+     "TraitItemId": 3
+    },
+    "nodes_expr_pat_local": 233859,
+    "nodes_total": 1754478
+   },
+   "pass_rows": 57,
+   "rows_in_file": 57,
+   "pass_names": [
+    "parse_crate",
+    "crate_injection",
+    "expand_crate",
+    "check_unused_macros",
+    "macro_expand_crate",
+    "maybe_building_test_harness",
+    "AST_validation",
+    "maybe_create_a_macro_crate",
+    "finalize_imports",
+    "compute_effective_visibilities",
+    "lint_reexports",
+    "finalize_macro_resolutions",
+    "late_resolve_crate",
+    "resolve_main",
+    "resolve_check_unused",
+    "resolve_report_errors",
+    "resolve_postprocess",
+    "resolve_crate",
+    "write_dep_info",
+    "complete_gated_feature_checking",
+    "drop_ast",
+    "looking_for_entry_point",
+    "check_externally_implementable_items",
+    "looking_for_derive_registrar",
+    "unused_lib_feature_checking",
+    "misc_checking_1",
+    "emit_ast_lowering_delayed_lints",
+    "coherence_checking",
+    "type_check_crate",
+    "MIR_borrow_checking",
+    "layout_testing",
+    "abi_testing",
+    "crate_lints",
+    "module_lints",
+    "lint_checking",
+    "privacy_checking_modules",
+    "check_lint_expectations",
+    "misc_checking_3",
+    "monomorphization_collector_root_collections",
+    "monomorphization_collector_graph_walk",
+    "partition_and_assert_distinct_symbols",
+    "generate_crate_metadata",
+    "find_cgu_reuse",
+    "codegen_to_LLVM_IR",
+    "codegen_crate",
+    "serialize_dep_graph",
+    "LLVM_passes",
+    "join_worker_thread",
+    "finish_ongoing_codegen",
+    "serialize_work_products",
+    "link_binary_check_files_are_writeable",
+    "link_rlib",
+    "link_binary_remove_temps",
+    "link_binary",
+    "link_crate",
+    "link",
+    "total"
+   ],
+   "pass_table": [
+    {
+     "pass": "parse_crate",
+     "seconds": 0.000140477,
+     "rss_start_kb": 33912,
+     "rss_end_kb": 35452
+    },
+    {
+     "pass": "crate_injection",
+     "seconds": 5.2122e-05,
+     "rss_start_kb": 40184,
+     "rss_end_kb": 40380
+    },
+    {
+     "pass": "expand_crate",
+     "seconds": 0.998660379,
+     "rss_start_kb": 40380,
+     "rss_end_kb": 318096
+    },
+    {
+     "pass": "check_unused_macros",
+     "seconds": 1.7242e-05,
+     "rss_start_kb": 318096,
+     "rss_end_kb": 318096
+    },
+    {
+     "pass": "macro_expand_crate",
+     "seconds": 0.998818132,
+     "rss_start_kb": 40380,
+     "rss_end_kb": 318096
+    },
+    {
+     "pass": "maybe_building_test_harness",
+     "seconds": 2.012e-05,
+     "rss_start_kb": 318096,
+     "rss_end_kb": 318096
+    },
+    {
+     "pass": "AST_validation",
+     "seconds": 0.043839776,
+     "rss_start_kb": 318096,
+     "rss_end_kb": 318392
+    },
+    {
+     "pass": "maybe_create_a_macro_crate",
+     "seconds": 1.9001e-05,
+     "rss_start_kb": 318392,
+     "rss_end_kb": 318392
+    },
+    {
+     "pass": "finalize_imports",
+     "seconds": 0.006348711,
+     "rss_start_kb": 318392,
+     "rss_end_kb": 320672
+    },
+    {
+     "pass": "compute_effective_visibilities",
+     "seconds": 0.055491953,
+     "rss_start_kb": 320736,
+     "rss_end_kb": 320784
+    },
+    {
+     "pass": "lint_reexports",
+     "seconds": 0.00174682,
+     "rss_start_kb": 320784,
+     "rss_end_kb": 320784
+    },
+    {
+     "pass": "finalize_macro_resolutions",
+     "seconds": 0.082779032,
+     "rss_start_kb": 320784,
+     "rss_end_kb": 323272
+    },
+    {
+     "pass": "late_resolve_crate",
+     "seconds": 0.891235492,
+     "rss_start_kb": 323272,
+     "rss_end_kb": 379264
+    },
+    {
+     "pass": "resolve_main",
+     "seconds": 2.1297e-05,
+     "rss_start_kb": 379264,
+     "rss_end_kb": 379264
+    },
+    {
+     "pass": "resolve_check_unused",
+     "seconds": 0.028428453,
+     "rss_start_kb": 379264,
+     "rss_end_kb": 379512
+    },
+    {
+     "pass": "resolve_report_errors",
+     "seconds": 1.7289e-05,
+     "rss_start_kb": 379512,
+     "rss_end_kb": 379512
+    },
+    {
+     "pass": "resolve_postprocess",
+     "seconds": 0.03750696,
+     "rss_start_kb": 379512,
+     "rss_end_kb": 379512
+    },
+    {
+     "pass": "resolve_crate",
+     "seconds": 1.104088706,
+     "rss_start_kb": 318392,
+     "rss_end_kb": 379512
+    },
+    {
+     "pass": "write_dep_info",
+     "seconds": 0.000102158,
+     "rss_start_kb": 379640,
+     "rss_end_kb": 379704
+    },
+    {
+     "pass": "complete_gated_feature_checking",
+     "seconds": 0.025078791,
+     "rss_start_kb": 380664,
+     "rss_end_kb": 380856
+    },
+    {
+     "pass": "drop_ast",
+     "seconds": 0.049257189,
+     "rss_start_kb": 486016,
+     "rss_end_kb": 485884
+    },
+    {
+     "pass": "looking_for_entry_point",
+     "seconds": 1.7356e-05,
+     "rss_start_kb": 485116,
+     "rss_end_kb": 485116
+    },
+    {
+     "pass": "check_externally_implementable_items",
+     "seconds": 8.4334e-05,
+     "rss_start_kb": 485116,
+     "rss_end_kb": 485052
+    },
+    {
+     "pass": "looking_for_derive_registrar",
+     "seconds": 0.005681823,
+     "rss_start_kb": 485052,
+     "rss_end_kb": 485116
+    },
+    {
+     "pass": "unused_lib_feature_checking",
+     "seconds": 0.000141809,
+     "rss_start_kb": 485084,
+     "rss_end_kb": 484956
+    },
+    {
+     "pass": "misc_checking_1",
+     "seconds": 0.131809413,
+     "rss_start_kb": 485116,
+     "rss_end_kb": 487280
+    },
+    {
+     "pass": "emit_ast_lowering_delayed_lints",
+     "seconds": 6.7032e-05,
+     "rss_start_kb": 487280,
+     "rss_end_kb": 487216
+    },
+    {
+     "pass": "coherence_checking",
+     "seconds": 2.5473827030000002,
+     "rss_start_kb": 487280,
+     "rss_end_kb": 668140
+    },
+    {
+     "pass": "type_check_crate",
+     "seconds": 3.332307292,
+     "rss_start_kb": 487216,
+     "rss_end_kb": 716520
+    },
+    {
+     "pass": "MIR_borrow_checking",
+     "seconds": 2.881184759,
+     "rss_start_kb": 716520,
+     "rss_end_kb": 862644
+    },
+    {
+     "pass": "layout_testing",
+     "seconds": 1.7489e-05,
+     "rss_start_kb": 862644,
+     "rss_end_kb": 862644
+    },
+    {
+     "pass": "abi_testing",
+     "seconds": 1.489e-05,
+     "rss_start_kb": 862644,
+     "rss_end_kb": 862644
+    },
+    {
+     "pass": "crate_lints",
+     "seconds": 1.6849e-05,
+     "rss_start_kb": 903316,
+     "rss_end_kb": 903316
+    },
+    {
+     "pass": "module_lints",
+     "seconds": 0.234513284,
+     "rss_start_kb": 903380,
+     "rss_end_kb": 902216
+    },
+    {
+     "pass": "lint_checking",
+     "seconds": 0.234683807,
+     "rss_start_kb": 903316,
+     "rss_end_kb": 902216
+    },
+    {
+     "pass": "privacy_checking_modules",
+     "seconds": 0.084014525,
+     "rss_start_kb": 902280,
+     "rss_end_kb": 902268
+    },
+    {
+     "pass": "check_lint_expectations",
+     "seconds": 0.000866302,
+     "rss_start_kb": 902268,
+     "rss_end_kb": 902332
+    },
+    {
+     "pass": "misc_checking_3",
+     "seconds": 0.734050174,
+     "rss_start_kb": 862644,
+     "rss_end_kb": 902292
+    },
+    {
+     "pass": "monomorphization_collector_root_collections",
+     "seconds": 0.010416529,
+     "rss_start_kb": 989904,
+     "rss_end_kb": 991012
+    },
+    {
+     "pass": "monomorphization_collector_graph_walk",
+     "seconds": 0.097616537,
+     "rss_start_kb": 991076,
+     "rss_end_kb": 1001316
+    },
+    {
+     "pass": "partition_and_assert_distinct_symbols",
+     "seconds": 0.067292354,
+     "rss_start_kb": 1001316,
+     "rss_end_kb": 1005248
+    },
+    {
+     "pass": "generate_crate_metadata",
+     "seconds": 1.098605152,
+     "rss_start_kb": 902292,
+     "rss_end_kb": 984060
+    },
+    {
+     "pass": "find_cgu_reuse",
+     "seconds": 6.3347e-05,
+     "rss_start_kb": 984012,
+     "rss_end_kb": 984012
+    },
+    {
+     "pass": "codegen_to_LLVM_IR",
+     "seconds": 0.250077036,
+     "rss_start_kb": 986148,
+     "rss_end_kb": 1064756
+    },
+    {
+     "pass": "codegen_crate",
+     "seconds": 0.26617145,
+     "rss_start_kb": 983872,
+     "rss_end_kb": 1064756
+    },
+    {
+     "pass": "serialize_dep_graph",
+     "seconds": 1.6139e-05,
+     "rss_start_kb": 1064756,
+     "rss_end_kb": 1064756
+    },
+    {
+     "pass": "LLVM_passes",
+     "seconds": 0.421234227,
+     "rss_start_kb": 985352,
+     "rss_end_kb": 553984
+    },
+    {
+     "pass": "join_worker_thread",
+     "seconds": 1.5754e-05,
+     "rss_start_kb": 420756,
+     "rss_end_kb": 420756
+    },
+    {
+     "pass": "finish_ongoing_codegen",
+     "seconds": 0.000101456,
+     "rss_start_kb": 420756,
+     "rss_end_kb": 420820
+    },
+    {
+     "pass": "serialize_work_products",
+     "seconds": 9.56e-06,
+     "rss_start_kb": 420820,
+     "rss_end_kb": 420820
+    },
+    {
+     "pass": "link_binary_check_files_are_writeable",
+     "seconds": 2.7268e-05,
+     "rss_start_kb": 420820,
+     "rss_end_kb": 420820
+    },
+    {
+     "pass": "link_rlib",
+     "seconds": 0.420520048,
+     "rss_start_kb": 420820,
+     "rss_end_kb": 456768
+    },
+    {
+     "pass": "link_binary_remove_temps",
+     "seconds": 0.000591637,
+     "rss_start_kb": 456768,
+     "rss_end_kb": 456768
+    },
+    {
+     "pass": "link_binary",
+     "seconds": 0.423635276,
+     "rss_start_kb": 420820,
+     "rss_end_kb": 456768
+    },
+    {
+     "pass": "link_crate",
+     "seconds": 0.42775489,
+     "rss_start_kb": 420820,
+     "rss_end_kb": 421592
+    },
+    {
+     "pass": "link",
+     "seconds": 0.427842251,
+     "rss_start_kb": 420820,
+     "rss_end_kb": 421592
+    },
+    {
+     "pass": "total",
+     "seconds": 12.867554745,
+     "rss_start_kb": 27344,
+     "rss_end_kb": 77648
+    }
+   ]
+  },
+  {
+   "wall_s": 14.66,
+   "ru_maxrss_kb": 1072212,
+   "sampler_peak_kb": 1071392,
+   "sampler_peak_at_s": 13.89,
+   "exit_code": 0,
+   "timed_out": false,
+   "cmd": [
+    "/home/kriday/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin/rustc",
+    "--edition",
+    "2024",
+    "--crate-type",
+    "lib",
+    "--crate-name",
+    "tw_150000_nb",
+    "-o",
+    "/home/kriday/.capy/work/typeck-blanket/out/cells/raw/150000-nb-rep1/lib.rlib",
+    "-Ztime-passes",
+    "-Ztime-passes-format=json",
+    "-Zinput-stats",
+    "/home/kriday/.capy/work/typeck-blanket/out/trees/150000-nb/src/lib.rs"
+   ],
+   "stderr_bytes": 12418,
+   "stderr_sha256": "307d93638d3c3bdd0735b81df83f82bf3c4ba5877408fe266be43722327889ae",
+   "artifact_bytes": 43563826,
+   "windows": {
+    "rows": {
+     "resolve_postprocess": 1,
+     "type_check_crate": 1,
+     "MIR_borrow_checking": 1
+    },
+    "window_kb": {
+     "typeck": 230004,
+     "mir": 146740
+    },
+    "boundary_kb": {
+     "resolve_postprocess": 379492,
+     "type_check_crate": 715900,
+     "MIR_borrow_checking": 862640,
+     "type_check_crate_start": 485896
+    }
+   },
+   "inside_typeck": {
+    "placed": true,
+    "open_at_s": 3.677,
+    "close_at_s": 8.348,
+    "peak_kb": 722988,
+    "peak_at_s": 8.348,
+    "close_kb": 722988,
+    "close_at_sample_s": 8.348,
+    "residual_kb": 0,
+    "never_returned": false,
+    "tol_kb": 7159,
+    "samples": 230
+   },
+   "series_samples": 717,
+   "input_stats": {
+    "present": true,
+    "classes": {
+     "PathSegment": 412512,
+     "Path": 290710,
+     "Expr": 168898,
+     "Ty": 207886,
+     "Item": 86314,
+     "Generics": 116937,
+     "Pat": 51969,
+     "GenericParam": 38981,
+     "Attribute": 77956,
+     "Block": 38977,
+     "FnDecl": 38977,
+     "Param": 38977,
+     "Lifetime": 38980,
+     "Body": 38977,
+     "Local": 12992,
+     "FieldDef": 12992,
+     "GenericArgs": 12992,
+     "Stmt": 12992,
+     "GenericArg": 12992,
+     "ImplItemId": 38977,
+     "Mod": 3484,
+     "GenericBound": 2,
+     "WherePredicate": 1,
+     "TraitItemId": 3
+    },
+    "nodes_expr_pat_local": 233859,
+    "nodes_total": 1754478
+   },
+   "pass_rows": 57,
+   "rows_in_file": 57,
+   "pass_names": [
+    "parse_crate",
+    "crate_injection",
+    "expand_crate",
+    "check_unused_macros",
+    "macro_expand_crate",
+    "maybe_building_test_harness",
+    "AST_validation",
+    "maybe_create_a_macro_crate",
+    "finalize_imports",
+    "compute_effective_visibilities",
+    "lint_reexports",
+    "finalize_macro_resolutions",
+    "late_resolve_crate",
+    "resolve_main",
+    "resolve_check_unused",
+    "resolve_report_errors",
+    "resolve_postprocess",
+    "resolve_crate",
+    "write_dep_info",
+    "complete_gated_feature_checking",
+    "drop_ast",
+    "looking_for_entry_point",
+    "check_externally_implementable_items",
+    "looking_for_derive_registrar",
+    "unused_lib_feature_checking",
+    "misc_checking_1",
+    "emit_ast_lowering_delayed_lints",
+    "coherence_checking",
+    "type_check_crate",
+    "MIR_borrow_checking",
+    "layout_testing",
+    "abi_testing",
+    "crate_lints",
+    "module_lints",
+    "lint_checking",
+    "privacy_checking_modules",
+    "check_lint_expectations",
+    "misc_checking_3",
+    "monomorphization_collector_root_collections",
+    "monomorphization_collector_graph_walk",
+    "partition_and_assert_distinct_symbols",
+    "generate_crate_metadata",
+    "find_cgu_reuse",
+    "codegen_to_LLVM_IR",
+    "codegen_crate",
+    "serialize_dep_graph",
+    "LLVM_passes",
+    "join_worker_thread",
+    "finish_ongoing_codegen",
+    "serialize_work_products",
+    "link_binary_check_files_are_writeable",
+    "link_rlib",
+    "link_binary_remove_temps",
+    "link_binary",
+    "link_crate",
+    "link",
+    "total"
+   ],
+   "pass_table": [
+    {
+     "pass": "parse_crate",
+     "seconds": 0.000304725,
+     "rss_start_kb": 33904,
+     "rss_end_kb": 35444
+    },
+    {
+     "pass": "crate_injection",
+     "seconds": 6.048e-05,
+     "rss_start_kb": 40200,
+     "rss_end_kb": 40396
+    },
+    {
+     "pass": "expand_crate",
+     "seconds": 1.319461711,
+     "rss_start_kb": 40396,
+     "rss_end_kb": 318104
+    },
+    {
+     "pass": "check_unused_macros",
+     "seconds": 2.0663e-05,
+     "rss_start_kb": 318104,
+     "rss_end_kb": 318104
+    },
+    {
+     "pass": "macro_expand_crate",
+     "seconds": 1.319603562,
+     "rss_start_kb": 40396,
+     "rss_end_kb": 318104
+    },
+    {
+     "pass": "maybe_building_test_harness",
+     "seconds": 1.888e-05,
+     "rss_start_kb": 318104,
+     "rss_end_kb": 318104
+    },
+    {
+     "pass": "AST_validation",
+     "seconds": 0.09768619,
+     "rss_start_kb": 318104,
+     "rss_end_kb": 318400
+    },
+    {
+     "pass": "maybe_create_a_macro_crate",
+     "seconds": 2.0417e-05,
+     "rss_start_kb": 318400,
+     "rss_end_kb": 318400
+    },
+    {
+     "pass": "finalize_imports",
+     "seconds": 0.006052079,
+     "rss_start_kb": 318400,
+     "rss_end_kb": 320676
+    },
+    {
+     "pass": "compute_effective_visibilities",
+     "seconds": 0.046174921,
+     "rss_start_kb": 320740,
+     "rss_end_kb": 320784
+    },
+    {
+     "pass": "lint_reexports",
+     "seconds": 0.001491086,
+     "rss_start_kb": 320784,
+     "rss_end_kb": 320784
+    },
+    {
+     "pass": "finalize_macro_resolutions",
+     "seconds": 0.060671749,
+     "rss_start_kb": 320784,
+     "rss_end_kb": 323272
+    },
+    {
+     "pass": "late_resolve_crate",
+     "seconds": 0.905572001,
+     "rss_start_kb": 323272,
+     "rss_end_kb": 379272
+    },
+    {
+     "pass": "resolve_main",
+     "seconds": 1.8847e-05,
+     "rss_start_kb": 379272,
+     "rss_end_kb": 379272
+    },
+    {
+     "pass": "resolve_check_unused",
+     "seconds": 0.030700244,
+     "rss_start_kb": 379272,
+     "rss_end_kb": 379492
+    },
+    {
+     "pass": "resolve_report_errors",
+     "seconds": 1.6401e-05,
+     "rss_start_kb": 379492,
+     "rss_end_kb": 379492
+    },
+    {
+     "pass": "resolve_postprocess",
+     "seconds": 0.034673834,
+     "rss_start_kb": 379492,
+     "rss_end_kb": 379492
+    },
+    {
+     "pass": "resolve_crate",
+     "seconds": 1.085819884,
+     "rss_start_kb": 318400,
+     "rss_end_kb": 379492
+    },
+    {
+     "pass": "write_dep_info",
+     "seconds": 5.7753e-05,
+     "rss_start_kb": 379620,
+     "rss_end_kb": 379684
+    },
+    {
+     "pass": "complete_gated_feature_checking",
+     "seconds": 0.018315365,
+     "rss_start_kb": 380644,
+     "rss_end_kb": 380836
+    },
+    {
+     "pass": "drop_ast",
+     "seconds": 0.060093739,
+     "rss_start_kb": 486040,
+     "rss_end_kb": 484504
+    },
+    {
+     "pass": "looking_for_entry_point",
+     "seconds": 1.75e-05,
+     "rss_start_kb": 483740,
+     "rss_end_kb": 483740
+    },
+    {
+     "pass": "check_externally_implementable_items",
+     "seconds": 6.6216e-05,
+     "rss_start_kb": 483740,
+     "rss_end_kb": 483676
+    },
+    {
+     "pass": "looking_for_derive_registrar",
+     "seconds": 0.007873745,
+     "rss_start_kb": 483676,
+     "rss_end_kb": 483740
+    },
+    {
+     "pass": "unused_lib_feature_checking",
+     "seconds": 8.0003e-05,
+     "rss_start_kb": 483708,
+     "rss_end_kb": 483580
+    },
+    {
+     "pass": "misc_checking_1",
+     "seconds": 0.2458641,
+     "rss_start_kb": 483740,
+     "rss_end_kb": 485960
+    },
+    {
+     "pass": "emit_ast_lowering_delayed_lints",
+     "seconds": 7.1413e-05,
+     "rss_start_kb": 485960,
+     "rss_end_kb": 485896
+    },
+    {
+     "pass": "coherence_checking",
+     "seconds": 2.832628974,
+     "rss_start_kb": 485960,
+     "rss_end_kb": 667920
+    },
+    {
+     "pass": "type_check_crate",
+     "seconds": 3.6291097089999997,
+     "rss_start_kb": 485896,
+     "rss_end_kb": 715900
+    },
+    {
+     "pass": "MIR_borrow_checking",
+     "seconds": 3.521665594,
+     "rss_start_kb": 715900,
+     "rss_end_kb": 862640
+    },
+    {
+     "pass": "layout_testing",
+     "seconds": 1.6779e-05,
+     "rss_start_kb": 862640,
+     "rss_end_kb": 862640
+    },
+    {
+     "pass": "abi_testing",
+     "seconds": 1.3995e-05,
+     "rss_start_kb": 862640,
+     "rss_end_kb": 862640
+    },
+    {
+     "pass": "crate_lints",
+     "seconds": 1.6381e-05,
+     "rss_start_kb": 903308,
+     "rss_end_kb": 903308
+    },
+    {
+     "pass": "module_lints",
+     "seconds": 0.238323217,
+     "rss_start_kb": 903372,
+     "rss_end_kb": 902212
+    },
+    {
+     "pass": "lint_checking",
+     "seconds": 0.238509417,
+     "rss_start_kb": 903308,
+     "rss_end_kb": 902212
+    },
+    {
+     "pass": "privacy_checking_modules",
+     "seconds": 0.095801805,
+     "rss_start_kb": 902276,
+     "rss_end_kb": 902260
+    },
+    {
+     "pass": "check_lint_expectations",
+     "seconds": 0.001044925,
+     "rss_start_kb": 902260,
+     "rss_end_kb": 902324
+    },
+    {
+     "pass": "misc_checking_3",
+     "seconds": 0.736352967,
+     "rss_start_kb": 862640,
+     "rss_end_kb": 902288
+    },
+    {
+     "pass": "monomorphization_collector_root_collections",
+     "seconds": 0.013382148,
+     "rss_start_kb": 987648,
+     "rss_end_kb": 990220
+    },
+    {
+     "pass": "monomorphization_collector_graph_walk",
+     "seconds": 0.120511124,
+     "rss_start_kb": 990284,
+     "rss_end_kb": 1000604
+    },
+    {
+     "pass": "partition_and_assert_distinct_symbols",
+     "seconds": 0.075080679,
+     "rss_start_kb": 1000668,
+     "rss_end_kb": 1004800
+    },
+    {
+     "pass": "generate_crate_metadata",
+     "seconds": 1.1297458439999999,
+     "rss_start_kb": 902288,
+     "rss_end_kb": 983024
+    },
+    {
+     "pass": "find_cgu_reuse",
+     "seconds": 2.2784e-05,
+     "rss_start_kb": 983076,
+     "rss_end_kb": 983092
+    },
+    {
+     "pass": "codegen_to_LLVM_IR",
+     "seconds": 0.357465962,
+     "rss_start_kb": 983256,
+     "rss_end_kb": 1051948
+    },
+    {
+     "pass": "codegen_crate",
+     "seconds": 0.370521575,
+     "rss_start_kb": 982832,
+     "rss_end_kb": 1051948
+    },
+    {
+     "pass": "serialize_dep_graph",
+     "seconds": 1.9356e-05,
+     "rss_start_kb": 1051948,
+     "rss_end_kb": 1051948
+    },
+    {
+     "pass": "LLVM_passes",
+     "seconds": 0.561828473,
+     "rss_start_kb": 985020,
+     "rss_end_kb": 800264
+    },
+    {
+     "pass": "join_worker_thread",
+     "seconds": 2.4844e-05,
+     "rss_start_kb": 431872,
+     "rss_end_kb": 431872
+    },
+    {
+     "pass": "finish_ongoing_codegen",
+     "seconds": 0.000169339,
+     "rss_start_kb": 431872,
+     "rss_end_kb": 431936
+    },
+    {
+     "pass": "serialize_work_products",
+     "seconds": 2.8638e-05,
+     "rss_start_kb": 431936,
+     "rss_end_kb": 431936
+    },
+    {
+     "pass": "link_binary_check_files_are_writeable",
+     "seconds": 6.6531e-05,
+     "rss_start_kb": 431936,
+     "rss_end_kb": 431936
+    },
+    {
+     "pass": "link_rlib",
+     "seconds": 0.365440724,
+     "rss_start_kb": 431936,
+     "rss_end_kb": 465908
+    },
+    {
+     "pass": "link_binary_remove_temps",
+     "seconds": 0.000121002,
+     "rss_start_kb": 465908,
+     "rss_end_kb": 465908
+    },
+    {
+     "pass": "link_binary",
+     "seconds": 0.365934498,
+     "rss_start_kb": 431936,
+     "rss_end_kb": 465908
+    },
+    {
+     "pass": "link_crate",
+     "seconds": 0.367038388,
+     "rss_start_kb": 431936,
+     "rss_end_kb": 430636
+    },
+    {
+     "pass": "link",
+     "seconds": 0.367172073,
+     "rss_start_kb": 431936,
+     "rss_end_kb": 430636
+    },
+    {
+     "pass": "total",
+     "seconds": 14.63295375,
+     "rss_start_kb": 27336,
+     "rss_end_kb": 75696
+    }
+   ]
+  }
+ ],
+ "gen": {
+  "arm": "nb",
+  "lines": 150000,
+  "files": 3484,
+  "leaves": 1624,
+  "items_per_leaf": 8,
+  "concrete_impls": 12992,
+  "blanket_impls": 0,
+  "pairs": 0,
+  "tree": "/home/kriday/.capy/work/typeck-blanket/out/trees/150000-nb",
+  "sha256": "b5c3ac7934b230a6a90af1299d6a661d02a0ec41b5721ef2a09c2d01c76e5db6",
+  "prelude_sha256": "bf378e037873252c6b4da81b34c9db780907e1fbcd1bf17c669b509cace83832",
+  "code_sha256": "a83cce3124f976ff2dd88b859d799aedf03c5fe541217dcb45260f3d5f6720c0",
+  "tree_digest": "150f5c7ec02d2da29829043978b08ab72a916c84c571cfdf64aea810d6fb1e31",
+  "seed": 20261203,
+  "fanout": 8
+ },
+ "e0119_per_rep": [
+  0,
+  0,
+  0,
+  0
+ ]
+}

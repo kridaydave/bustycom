@@ -34,7 +34,9 @@ across 250k → 500k → 1M, a turn of +33.5% over a two-rung fit; coherence's o
 three rungs on one host, is linear in impls at 15.6-18.4 kB each. No rung above 250k was measured on
 the device, so this says the turn is elsewhere (the bodies' generic content), not that coherence is
 flat to 1M. It also says nothing about a crate whose trait has a blanket impl (§2): this fixture's
-linearity is a property of its shape, not of coherence.
+linearity is a property of its shape, not of coherence — the shape with a blanket impl is measured
+in `experiments/typeck-blanket`, and what it adds is a few megabytes that do not scale with the impls
+or with their pairs — a band, not a per-impl cost.
 
 ### The structures, keyed and timed
 
@@ -108,16 +110,39 @@ types are 3.49 MB at the second rate and **194.3 MiB** at the first, and the 31,
 alone are 97.0 MiB at the first. That **57×** is the per-item premise in one number, and it is a
 design decision, not a measurement of the new design.
 
-**The one structure that can break the floor is a blanket impl, and the tier does not exercise it.**
-`TraitImpls.blanket_impls` is a flat `Vec<DefId>`, and every impl of a trait that has a blanket impl
-is compared against it by full unification, so one generic blanket impl forces either all its impls'
-headers to stay resident or a re-entry into the store per comparison. The tier implements `Kernel`
-for one marker per item and gives `Kernel` no blanket impl — its only blanket impl,
+**The one structure that could have broken the floor is a blanket impl, and it has now been
+priced: it moves nothing this note retains.** `TraitImpls.blanket_impls` is a flat `Vec<DefId>`, so
+every impl of a trait that has a blanket impl is a candidate pair with it. The tier implements
+`Kernel` for one marker per item and gives `Kernel` no blanket impl — its only blanket impl,
 `impl<K: Kernel> Carrier<K> for u64`, is over a different trait — so **the measured 15.6 kB per impl
-is the non-blanket path only**: it contains no pair work that scales with the number of impls of one
-trait. A crate with `impl<T: …> Trait for T` over a heavily-implemented trait is the case that would
-exercise it, and nothing in this repository measures that case or a stored impl header. Name the
-case; do not price the floor off the tier's ladder without it.
+is the non-blanket path only**. `experiments/typeck-blanket` builds the other path: a fixture whose
+trait has one blanket impl and one concrete impl per item, with three arms that differ in nothing but
+that impl — the cells record the same digest for the crate with its prelude removed — so the delta
+between them *is* the pairing.
+
+**It is bounded, not proportional to the pairs.** Across the five claimable rungs, 4,336 to 43,312
+concrete impls, the paired `coherence_checking` delta between the arm with the pairs and the arm
+without them stays inside a band of **+6.5 MiB and +14.5 MiB** — a band, not a value: it swings
+between rungs by about twice its own within-rung spread — and it does not grow as the pair count
+rises tenfold. The per-pair rate the same rows imply falls from 2.56 to 0.26 kB/pair over that
+range, which is the opposite of a per-pair cost. The sixth rung, 1M, reverses sign by more than two
+hundred megabytes on a 6,072 MiB process on a 12,975 MB host and is published but not used. The mechanism is that
+`coherent_trait` does not compare impls at all — it forces `specialization_graph_of`, whose per-pair
+`overlapping_trait_impls` fast-rejects on `DeepRejectCtxt` before building an `InferCtxt`, and whose
+scratch is freed as each pair ends, so a window measured with the allocator's trim off reports one
+pair's high-water mark rather than the sum over pairs.
+
+**What that leaves the floor is R1 unchanged.** A blanket impl adds one `Vec<DefId>` of children,
+eight bytes per non-blanket impl, which R1's 84 B per impl already covers, so the 3.3 MB smallest
+set, the 6.7-12.5 MB floor and the 0.66 MB of headroom are all as they were — the first two on §3's
+judgement, the third on the store and feed rows. What a `SimplifiedType`
+index cannot do is prune these pairs: a blanket impl's self type is a type parameter, whose head is
+the parameter, so it is a candidate against every impl of the trait however the non-blanket impls are
+keyed — measured, the pair count is the concrete impl count at every rung. The index itself costs
+**1.15 MB** at the 31,920 impls of a 1M crate (16 B key, 8 B impl, 1.5x capacity) and **0.26 MB**
+as a per-trait sorted `Vec<DefId>`, both inside R1's 2.7 MB. A stored impl header is still unpriced:
+the pair checks here never need one retained, and the 3.11 kB per instantiation this note prices
+elsewhere is still the only figure for what storing one would cost.
 
 ## 3. The floor, and what does not fit
 
@@ -211,11 +236,17 @@ with that reading and explains why the fused pipeline's 98% is a different quant
 * The 3.3-9.1 MB index is layout arithmetic on counted impls, ±2×. The only instrument that would settle
   it is an allocator-tagged build reporting the five structures' bytes at exit — the same falsifier
   `m3` asks for.
-* A stored impl header has never been priced. The blanket-impl case is named and not measured, and it
-  is the one term that could move the floor by an order of magnitude.
+* A stored impl header has never been priced. The blanket-impl case is now measured
+  (`experiments/typeck-blanket`), and what it shows is that the pair checks do not retain one: their
+  scratch is transient. Whether a pipeline that had to *store* a header per impl — to answer an
+  overlap after the fact rather than while building the graph — would stay inside the floor is a
+  different question, and 3.11 kB per instantiation is the only rate this note has for it.
+* The blanket ladder's per-pair cost is not measured. Its pair term is smaller at its largest
+  claimable rung than at its smallest, so the band is wider than the slope; what is measured is that
+  no version of the term is big enough to be a per-impl resident cost.
 * The `stub` arm's mislabelled composition (§1) is recorded in `docs/claim-ledger.md`; no figure in
   this note uses the two affected rows.
 
 Reproduce every figure here with `./busty selftest` (`harness/tests/test_typeck_per_item.py`
-re-derives the rows above from `split.json`, the cells, `map.json`, the flat-store README and the
-codegen feed, and fails if one moves).
+re-derives the rows above from `split.json`, the cells, `map.json`, the flat-store README, the
+codegen feed and `experiments/typeck-blanket/artifact.json`, and fails if one moves).
