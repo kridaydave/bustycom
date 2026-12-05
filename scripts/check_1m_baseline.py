@@ -61,11 +61,18 @@ MEASURED_ON = "2026-12-04"
 TARGET_MULTIPLE = "10×"
 
 SECTIONS = ("runtime", "fixture", "arms", "peak", "ceiling")
-# The ledger rows that quote this page's spreads and deltas. A row free to
-# drift from the page is how D-20/D-21 crossed in the first place, so the check
-# reads them: the row cannot quote a figure the page does not print, and the
-# figure it quotes has to divide from the operands the row prints beside it.
-LEDGER_ROWS = ("BS-3", "BS-5")
+# The ledger rows that quote this page. A row free to drift from the page is how
+# D-20/D-21 crossed in the first place, so the check reads every one of them:
+# each figure a row quotes has to appear in a rendered block (the row cannot
+# carry a number the page does not print, nor swap the operands under a figure
+# the page does), each row's percentages have to divide from operands the row
+# prints, and the rows that quote the spreads and deltas have to carry every
+# percentage those blocks publish.
+LEDGER_ROWS = ("BS-1", "BS-2", "BS-3", "BS-4", "BS-5", "BS-6", "BS-7")
+SPREAD_ROWS = ("BS-3", "BS-5")
+# A number in a ledger row: not part of an identifier (a digest, `750k`) and not
+# a tier label, so only the figures a row actually quotes are compared.
+LEDGER_NUMBER = re.compile(r"(?<![0-9A-Za-z_.])\d[\d,]*(?:\.\d+)?(?![0-9A-Za-z])")
 BEGIN = ("<!-- 1m-baseline:%s rendered from logs/ and evidence/ by "
          "scripts/check_1m_baseline.py; re-derived and compared by the same script -->")
 END = "<!-- /1m-baseline:%s -->"
@@ -703,21 +710,27 @@ def ledger_row(text, rid):
 
 
 def ledger_problems(rendered, ledger_text):
-    """The ledger's quoted figures, against the page they quote."""
+    """The ledger's quoted figures, against the page they quote, in both directions."""
     problems = []
+    page = "\n".join(rendered.values())
     cells = {}
     for rid in LEDGER_ROWS:
-        cells[rid] = ledger_row(ledger_text, rid).split("|")[2]
+        cell = ledger_row(ledger_text, rid).split("|")[2]
+        cells[rid] = cell
+        for token in dict.fromkeys(LEDGER_NUMBER.findall(cell)):
+            if token not in page:
+                problems.append("docs/claim-ledger.md %s quotes %r and no rendered block"
+                                " carries it, so the row has drifted from the page" % (rid, token))
         problems += ["docs/claim-ledger.md %s quotes %s" % (rid, problem)
-                     for problem in basis_problems(cells[rid])]
-    quoted = " ".join(cells.values())
+                     for problem in basis_problems(cell)]
+    quoted = " ".join(cells[rid] for rid in SPREAD_ROWS)
     normal = lambda values: {v.replace("\u2212", "-").strip() for v in values}
     have = normal(PERCENT.findall(quoted))
     for value in sorted(normal(PERCENT.findall(rendered["arms"]))):
         if value not in have:
             problems.append("the page prints %s%% and the ledger's %s rows quote only %s, so the"
                             " row has drifted from the page"
-                            % (value, "/".join(LEDGER_ROWS), ", ".join(sorted(have))))
+                            % (value, "/".join(SPREAD_ROWS), ", ".join(sorted(have))))
     return problems
 
 

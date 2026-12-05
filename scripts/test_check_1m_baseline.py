@@ -12,8 +12,9 @@ experiment directory, breaks exactly one thing, and requires exit 2:
   and a value another block already holds;
 - a log missing, empty, or carrying no `RESULT` row (fail, never skip);
 - an evidence file with no trim header, so the trimming sentence would be typed;
-- a ledger row (BS-3/BS-5) quoting a figure the page does not print, or one whose
-  operands do not divide to it;
+- a ledger row (any of BS-1…BS-7) quoting a figure the page does not print, a
+  row whose operands were swapped under a figure the page does print, a fresh
+  figure added to a row, and a spread row that drops the operands beside it;
 - a predicate asked about an empty subject (the `NoSubject` self-check);
 - the check missing from the job every merge waits on.
 
@@ -146,6 +147,35 @@ class Gate(unittest.TestCase):
                                       "**1.51%** at 750k", 1))
         code, output = self.gate(None, None, "--ledger", ledger)
         self.assert_fails(code, output, "BS-3")
+
+    def ledger_with(self, old, new):
+        ledger = os.path.join(self.tmp, "claim-ledger.md")
+        shutil.copyfile(LEDGER, ledger)
+        with open(ledger, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn(old, text, "docs/claim-ledger.md does not carry the text the test edits")
+        with open(ledger, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(old, new, 1))
+        return self.gate(None, None, "--ledger", ledger)
+
+    def test_ledger_operands_under_a_figure_fail(self):
+        code, output = self.ledger_with("**195,604 kB ÷ 8,518,232 kB** at 1M (2.30%)",
+                                        "**230 kB ÷ 10,000 kB** at 1M (2.30%)")
+        self.assert_fails(code, output, "no rendered block carries it")
+
+    def test_ledger_fresh_figure_fails(self):
+        code, output = self.ledger_with(
+            "and **98,768 kB ÷ 6,558,884 kB** at 750k (1.51%)",
+            "and **98,768 kB ÷ 6,558,884 kB** at 750k (1.51%), and 3.47% (486 kB ÷ 14,000 kB)")
+        self.assert_fails(code, output, "'3.47'")
+
+    def test_ledger_arm_row_drift_fails(self):
+        code, output = self.ledger_with("**8,318.6 / 8,509.6**", "**8,319.1 / 8,509.6**")
+        self.assert_fails(code, output, "BS-1")
+
+    def test_ledger_fixture_row_drift_fails(self):
+        code, output = self.ledger_with("25,541,624 B", "25,541,999 B")
+        self.assert_fails(code, output, "BS-7")
 
     def test_missing_ledger_fails(self):
         code, output = self.gate(None, None, "--ledger", os.path.join(self.tmp, "absent.md"))
