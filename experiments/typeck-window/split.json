@@ -1164,6 +1164,9 @@
  ],
  "family_rung": 100000,
  "fingerprints": {
+  "250000": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d",
+  "500000": "7ce42942089533e923d4b9f934191743a9291c4f88389402387c7d4837cb38c1",
+  "1000000": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816",
   "100000": "4a64bc69964046d04f52f281618ee2f277de2ad97fd7f009dae7540831193ec7",
   "50000": "09e4bc3f75963c385a10927b301373b8b2e3a26557eec2a8043351b88485172d"
  },
@@ -1179,7 +1182,8 @@
    "mb": -3.62109375,
    "units": 344736.0,
    "kb_per_unit": -0.010756056808688387,
-   "unit": "HIR node"
+   "unit": "HIR node",
+   "band_mb": 6.203125
   },
   "per_instantiation": {
    "mb": 155.076171875,
@@ -1322,15 +1326,15 @@
    "component": "of which per-node `TypeckResults` tables",
    "mb": 0.0,
    "share_of_window": 0.0,
-   "basis": "not resolvable (band 3.6 MB)",
-   "how": "291906 nodes: `ctrl` minus `pad` is -3.6 MB over 344736 added nodes, so the arm's band includes zero; the layout arithmetic gives 20.3 MB",
+   "basis": "not resolvable on `proper` (band 6.2 MB)",
+   "how": "291906 nodes: `ctrl` minus `pad` is -3.6 MB on the type checker's own part (`proper`) over 344736 added nodes against a 6.2 MB rep spread, so the band includes zero; the layout arithmetic gives 20.3 MB",
    "droppable_after_check": "yes"
   },
   {
    "component": "of which unattributed",
    "mb": 4.78,
    "share_of_window": 4.1,
-   "basis": "residual (band 3.6 MB)",
+   "basis": "residual (band 6.2 MB)",
    "how": "what the three knobs leave; the per-node arm's own band is the size of it, so no instrument here separates the two",
    "droppable_after_check": "no"
   }
@@ -1387,14 +1391,14 @@
     "component": "of which per-node `TypeckResults` tables",
     "mb": 0.0,
     "share_of_window": 0.0,
-    "basis": "not resolvable (band 3.6 MB)",
+    "basis": "not resolvable on `proper` (band 6.2 MB)",
     "droppable_after_check": "yes"
    },
    {
     "component": "of which unattributed",
     "mb": 27.0,
     "share_of_window": 4.1,
-    "basis": "residual (band 3.6 MB)",
+    "basis": "residual (band 6.2 MB)",
     "droppable_after_check": "no"
    }
   ],

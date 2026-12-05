@@ -19,13 +19,14 @@ anything in it could be priced, and both change what the map's number means:
 
 1. **`coherence_checking` shares the boundary pair.** It runs between lowering and type
    checking, and its growth lands inside what the map calls type checking — at the tier's
-   own density it is the largest single component of the window, and larger than what the
+   own density it is the second largest component of the window, and larger than what the
    type checker spends on items and signatures.
 2. **The window's level is not a function of the crate's size, and its response to nodes is
    not resolvable.** A crate with the same items and nodes but half again the lines reads
-   the same window (the `pad` arm), and a crate with more than twice the nodes reads the
-   same window (the `ctrl` arm). At these densities the type checker's resident state does
-   not grow per node.
+   the same window (the `pad` arm), and a crate with more than twice the nodes reads it no
+   higher — it reads it lower, by about the width of the arm's own rep spread (the `ctrl`
+   arm). On the type checker's own part of the window the same arm's delta is negative. At
+   these densities the type checker's resident state does not grow per node.
 
 **What it is, then**: per-body generic work and per-impl coherence. What it is *not* is a
 per-node result table: the arm that adds HIR nodes cannot resolve a per-node cost at all, so
@@ -44,7 +45,7 @@ which this session could not run (see *What could not be run*).
 | `-Ztime-passes -Ztime-passes-format=json` | a boundary RSS as each pass ends | measured, same process |
 | `-Zinput-stats` | HIR node counts by class, kept as counts and not only as bytes | measured |
 | 20 ms `VmRSS` series (this directory's runner) | the shape inside the window, not only its maximum | measured |
-| paired arms at one rung | one dimension changed per arm, same items and bodies | measured |
+| paired arms at one rung | one substitution per arm, chosen to move one cost, on the same items and bodies | measured |
 | the body axis (`mir-split`'s `gen_shape.py`) | a fixed statement count, bodies swept eightfold apart | measured |
 
 The arms are the repository's own tier fixture plus one substitution per body:
@@ -75,13 +76,13 @@ re-checks against `harness/core/fixture.py` on every `./busty selftest`.
 | &nbsp;&nbsp;&nbsp;&nbsp;of which distinct generic instantiations | 29.08 | 24.6% | measured (paired arm) |
 | &nbsp;&nbsp;&nbsp;&nbsp;of which region and borrowing state | 15.41 | 13.0% | measured (paired crate) |
 | &nbsp;&nbsp;&nbsp;&nbsp;of which generic calls (inference, substitution) | 6.92 | 5.9% | measured (paired arm) |
-| &nbsp;&nbsp;&nbsp;&nbsp;of which per-node `TypeckResults` tables | 0.0 | 0.0% | not resolvable (band 3.6 MB) |
-| &nbsp;&nbsp;&nbsp;&nbsp;of which unattributed | 4.78 | 4.1% | residual (band 3.6 MB) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which per-node `TypeckResults` tables | 0.0 | 0.0% | not resolvable on `proper` (band 6.2 MB) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which unattributed | 4.78 | 4.1% | residual (band 6.2 MB) |
 | **the window the map calls type checking** | **118.11** | **100.0%** | measured (pass boundaries, all reps) |
 
 | per-unit cost | cost per unit | measured from |
 |---|---|---|
-| one HIR node | not resolvable: -3.6 MB over 344736 added nodes, band 3.6 MB | `ctrl` minus `pad`; the layout arithmetic for `TypeckResults` is 73 B/node |
+| one HIR node | not resolvable on `proper`: -3.6 MB over 344736 added nodes, band 6.2 MB (the arm's own rep spread) | `ctrl` minus `pad`; the layout arithmetic for `TypeckResults` is 73 B/node |
 | one distinct generic instantiation | 3.11 kB (3.5 kB before taking out the 102144 calls the arm also adds, 22.16 MB) | `types` minus `ctrl`, 51072 instantiations, 155.1 MB |
 | one generic call | 0.22 kB | `infer` minus `ctrl`, 51072 calls, 11.1 MB |
 | one impl-selecting call with a projection | 1.03 kB | `obl` minus `ctrl`, 51072 calls, 51.1 MB |
@@ -109,12 +110,13 @@ Droppable when a function's check completes: 38.7 MB of 659.4 MB measured (5.9%)
 <!-- /typeck-window:claims -->
 
 `ctrl` versus `pad` is the load-bearing negative result. On the type checker's own part of
-the window it is negative — three hundred and forty-four thousand added HIR nodes come out
-*below* the `pad` arm — and its band is wider than the delta, so the arm's answer is "no
-per-node cost resolved", not "no per-node cost". `TypeckResults`' layout arithmetic — the
+the window (`proper`) it is negative — three hundred and forty-four thousand added HIR nodes
+come out *below* the `pad` arm — and the arm's own rep spread is wider than that delta, so
+the arm's answer is "no per-node cost resolved", not "no per-node cost". `TypeckResults`' layout arithmetic — the
 per-entry figure `m3-typeck-residency.md` publishes — sits above that band, and this crate
-does not reproduce it. (On the whole window the same pair is a different number, because
-coherence's own rep spread is larger; the block prints the `proper` figure and says so.)
+does not reproduce it. On the whole window the same pair is a different number and a wider
+one, because coherence's own share moves with the crate; the block's row names `proper` as
+the part it is measured on.
 
 The body axis says the same thing from the other side, and the block prints both operands of
 it: a plain six-statement body with no generic content costs about a kilobyte, the tier's

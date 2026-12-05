@@ -15,7 +15,9 @@ Run with the other self-checks: ./busty selftest
 """
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -29,6 +31,12 @@ EXP = os.path.join(ROOT, "experiments", "typeck-window")
 SCRIPTS = os.path.join(EXP, "scripts")
 CELLS = EXP
 CELL_DIR = os.path.join(EXP, "cells")
+
+
+def _quiet(fn, *a, **kw):
+    """The generators print one JSON object per run; a selftest run keeps stdout clean."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a, **kw)
 
 
 def _module(name):
@@ -109,9 +117,13 @@ class TypeckWindowTest(unittest.TestCase):
                  r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
                  r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|"
                  r"thousand|dozen")
-        bad = re.findall(r"(?:\d[\d,.]*|\b(?:%s)\b)\s*(?:[a-z]+\s+){0,2}"
+        # Units are case-bearing (`MB`, `kB`, `GB`), so the scan runs on the text
+        # as written: lowercasing it made every byte unit unfindable and the gate
+        # passed the whole class it exists for.
+        bad = re.findall(r"(?:\d[\d,.]*|\b(?:%s)\b)\s*(?:[A-Za-z]+\s+){0,2}"
                          r"(?:MB|kB|GB|B/node|%%|percent|per cent|times|fold|"
-                         r"quarters?|thirds?|fifths?|halves?|tenths?)" % words, outside.lower())
+                         r"quarters?|thirds?|fifths?|halves?|tenths?)"
+                         % words, outside)
         self.assertEqual(bad, [], "numbers published outside the rendered block: %r" % bad)
 
     def test_one_edited_published_number_fails_the_check(self):
@@ -166,8 +178,8 @@ class TypeckWindowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             here = os.path.join(tmp, "gen")
             there = os.path.join(tmp, "fixture")
-            mod.main(["--lines", "20000", "--knob", "base", "--out", here])
-            fixture.generate(ROOT, None, lines=20000, dest_dir=there, leaf_items=8)
+            _quiet(mod.main, ["--lines", "20000", "--knob", "base", "--out", here])
+            _quiet(fixture.generate, ROOT, None, lines=20000, dest_dir=there, leaf_items=8)
             self.assertEqual(mod.tree_digest(here), mod.tree_digest(there))
 
     def test_every_knob_lands_exactly_once_per_body(self):
@@ -175,9 +187,10 @@ class TypeckWindowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for knob, k in (("pad", 4), ("ctrl", 4), ("infer", 4), ("types", 4), ("obl", 4)):
                 tree = os.path.join(tmp, knob)
-                mod.main(["--lines", "2000", "--knob", knob, "--k", str(k), "--out", tree])
+                _quiet(mod.main, ["--lines", "2000", "--knob", knob, "--k", str(k),
+                                  "--out", tree])
                 base = os.path.join(tmp, knob + "-base")
-                mod.main(["--lines", "2000", "--knob", "base", "--out", base])
+                _quiet(mod.main, ["--lines", "2000", "--knob", "base", "--out", base])
                 bodies = mod.body_count(base)
                 counted = mod.counts_of(tree)
                 self.assertEqual(counted["bodies"], bodies)
@@ -189,7 +202,7 @@ class TypeckWindowTest(unittest.TestCase):
                 if knob == "pad":
                     self.assertEqual(counted["statements"], mod.counts_of(base)["statements"])
             stub = os.path.join(tmp, "stub")
-            mod.main(["--lines", "2000", "--knob", "stub", "--out", stub])
+            _quiet(mod.main, ["--lines", "2000", "--knob", "stub", "--out", stub])
             self.assertEqual(mod.counts_of(stub)["bodies"], mod.body_count(stub))
             stubbed = 0
             for dirpath, _dirnames, filenames in os.walk(stub):

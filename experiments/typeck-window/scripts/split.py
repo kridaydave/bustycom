@@ -213,6 +213,7 @@ def build(args):
     calls_in_types = (types_nt.get("calls") or 0) - (ctrl_nt.get("calls") or 0)
     per_call = per_unit(infer_nt, ctrl_nt, "proper_mb", "generic call", "calls")
     per_sink = per_unit(obl_nt, ctrl_nt, "proper_mb", "impl-selecting call", "sinks")
+    per_node["band_mb"] = max(abs(per_node["mb"] or 0.0), ctrl_nt["spread_mb"] or 0.0)
     call_cost_in_types_mb = calls_in_types * (per_call["kb_per_unit"] or 0) / 1024.0
     if per_inst["mb"] is not None and per_inst["units"]:
         per_inst["mb"] = per_inst["mb"] - call_cost_in_types_mb
@@ -273,8 +274,7 @@ def build(args):
     # here would make the composition close by construction.
     node_raw_mb = (base_nt["nodes"] or 0) * (per_node["kb_per_unit"] or 0) / 1024.0
     node_mb = max(0.0, node_raw_mb)
-    node_band_mb = (abs(per_node["mb"] or 0.0)
-                    if per_node["mb"] is not None else 0.0)
+    node_band_mb = max(abs(per_node["mb"] or 0.0), ctrl_nt["spread_mb"] or 0.0)
     body_residual = bodies_proper - per_inst_mb - region_mb - per_call_mb
     tyckres_mb = (base_nt["nodes"] or 0) * TYCKRES_BYTES_PER_NODE / (1024.0 * 1024.0)
 
@@ -303,10 +303,12 @@ def build(args):
             "%d calls x %.2f kB, `infer` minus `ctrl`"
             % (base_nt["calls"], per_call["kb_per_unit"] or 0), "yes"),
         row("of which per-node `TypeckResults` tables", node_mb,
-            "not resolvable (band %.1f MB)" % node_band_mb,
-            "%d nodes: `ctrl` minus `pad` is %.1f MB over %d added nodes, so the arm's band "
-            "includes zero; the layout arithmetic gives %.1f MB"
-            % (base_nt["nodes"], per_node["mb"] or 0.0, per_node["units"] or 0, tyckres_mb),
+            "not resolvable on `proper` (band %.1f MB)" % node_band_mb,
+            "%d nodes: `ctrl` minus `pad` is %.1f MB on the type checker's own part (`proper`) "
+            "over %d added nodes against a %.1f MB rep spread, so the band includes zero; the "
+            "layout arithmetic gives %.1f MB"
+            % (base_nt["nodes"], per_node["mb"] or 0.0, per_node["units"] or 0,
+               ctrl_nt["spread_mb"] or 0.0, tyckres_mb),
             "yes"),
         row("of which unattributed", body_residual,
             "residual (band %.1f MB)" % node_band_mb,
@@ -391,8 +393,12 @@ def build(args):
                   "node_counts": "-Zinput-stats, Expr+Pat+Local"},
         "cells": [summary[k] for k in sorted(summary)],
         "family_rung": rung,
-        "fingerprints": {str(c["lines"]): c["tree_digest"]
-                          for c in summary.values() if c["knob"] == "base"},
+        "fingerprints": dict(
+            # the rungs the map measured: its own fixture digests, so a ladder arm
+            # generated here is checked against the crate the map's number is on
+            {str(int(k)): v["fixture"]["tree_digest"] for k, v in fmap["rungs"].items()},
+            **{str(c["lines"]): c["tree_digest"]
+               for c in summary.values() if c["knob"] == "base"}),
         "per_item": ({k: (None if v is None else round(v, 3)) for k, v in per_item.items()}),
         "per_unit": {"per_node": per_node, "per_instantiation": per_inst,
                      "per_generic_call": per_call, "per_sink_call": per_sink,
@@ -444,10 +450,10 @@ def render(split):
     out.append("| per-unit cost | cost per unit | measured from |")
     out.append("|---|---|---|")
     pu = split["per_unit"]
-    out.append("| one HIR node | not resolvable: %.1f MB over %d added nodes, band %.1f MB | "
-               "`ctrl` minus `pad`; the layout arithmetic for `TypeckResults` is 73 B/node |"
-               % (pu["per_node"]["mb"], pu["per_node"]["units"],
-                  abs(pu["per_node"]["mb"])))
+    out.append("| one HIR node | not resolvable on `proper`: %.1f MB over %d added nodes, "
+               "band %.1f MB (the arm's own rep spread) | `ctrl` minus `pad`; the layout "
+               "arithmetic for `TypeckResults` is 73 B/node |"
+               % (pu["per_node"]["mb"], pu["per_node"]["units"], pu["per_node"]["band_mb"]))
     corr = pu["per_instantiation"].get("corrected_for") or {}
     out.append("| one distinct generic instantiation | %s kB (%.1f kB before taking out the "
                "%d calls the arm also adds, %s MB) | `types` minus `ctrl`, %d instantiations, "
