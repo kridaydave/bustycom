@@ -4,9 +4,10 @@ A standalone prototype of the first crate of the memory-thin compiler: typed are
 32-bit ids, one structural interner per table, width-carrying spans, mark-based phase truncation, and
 per-arena byte counters.
 
-This is **U5** of `plans/rustc-memory-speed-plan.md`. It is a prototype, not the compiler: it does not
-parse Rust, ingest a real crate, or hold metadata. Its purpose is the number the programme is gated
-on — **the byte counters here are what the global-index budget is checked against**, with no allocator
+This is **U5** of the programme plan, `plans/rustc-memory-speed-plan.md` in the Busting Bro drive
+(`~/.capy/drive/captain-busting-bro/`), which is not part of this repository. It is a prototype, not
+the compiler: it does not parse Rust, ingest a real crate, or hold metadata. Its purpose is the
+number the programme is gated on — **the byte counters here are what the global-index budget is checked against**, with no allocator
 profiler, on any host, in about two seconds.
 
 Stable Rust, `std` only, no dependencies. There is no path dependency on `harness/` and no dependency
@@ -15,7 +16,7 @@ on rustc.
 ## What the measurement says now
 
 The programme's original ~194 MB index model has been measured and overturned. `reports/i1-type-index.md`
-(BUST-11) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
+(BUST-11, in the Busting Bro drive) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
 monomorphised types run ~22 per 1,000 lines, so the global type index is **~15–29 MB at 1M lines**,
 well under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
 the ten-times budget.

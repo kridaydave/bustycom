@@ -2,12 +2,14 @@
 //! ids, one structural interner per table, width-carrying spans, mark-based
 //! phase truncation, and per-arena byte counters.
 //!
-//! This is the U5 prototype of `plans/rustc-memory-speed-plan.md`. Its byte
-//! counters are the number the ~194 MB global-index budget in
-//! `reports/s3-10x-programme.md` is checked against: `Store::bytes()` answers
-//! "how many bytes does the type arena hold" from plain arithmetic, with no
-//! allocator profiler. See `experiments/flat-store/README.md` for the measured
-//! bytes per entry.
+//! This is the U5 prototype of the programme plan,
+//! `plans/rustc-memory-speed-plan.md`, and of the ~194 MB global-index budget
+//! that plan prices in `reports/s3-10x-programme.md` — both in the Busting Bro
+//! drive (`~/.capy/drive/captain-busting-bro/`), neither of them here. Its byte
+//! counters are the number that budget is checked against: `Store::bytes()`
+//! answers "how many bytes does the type arena hold" from plain arithmetic,
+//! with no allocator profiler. See `experiments/flat-store/README.md` for the
+//! measured bytes per entry.
 //!
 //! Invariants this crate tests:
 //!

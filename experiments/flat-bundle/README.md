@@ -1,6 +1,6 @@
 # flat-bundle
 
-The prototype for M5 (`reports/m5-flat-bundle.md`): does feeding a backend one
+The prototype for M5 (`reports/m5-flat-bundle.md`, in the Busting Bro drive): does feeding a backend one
 item at a time from a flat per-item bundle keep the worker pool's own peak `P`
 under the frontend `X` it replaces?
 
