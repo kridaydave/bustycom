@@ -206,7 +206,7 @@ above, RSS parity across arms, and the signed magnitude of the dispatch cost.
 cd experiments/generics-cost
 cargo build --release          # -Copt-level=3 -Clto=thin -Ccodegen-units=16, no dependencies
 ./reproduce.sh                 # fingerprints, then the whole matrix at 7 rounds (~10 s)
-ROUNDS=41 ./reproduce.sh       # the record's rounds per stage, ~1 min
+ROUNDS=41 ./reproduce.sh       # the record's longest session, ~1 min
 SKIP_MEASURE=1 ./reproduce.sh  # fingerprints only
 python3 derive.py --check      # the README against the artifacts
 python3 derive.py --mutate     # proof the check fails on a one-number edit
