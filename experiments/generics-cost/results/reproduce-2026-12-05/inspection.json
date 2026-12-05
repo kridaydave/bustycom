@@ -14,7 +14,13 @@
   "ni_mix_symbols": 1,
   "indirect_in_full_dyn": 14,
   "vector_inside_pipeline": 0,
-  "vector_whole_binary": 2726,
+  "vector_whole_binary": {
+    "only-mono1": 2724,
+    "only-mono": 2726,
+    "only-mono16": 2724,
+    "only-dyn": 2726,
+    "only-dict": 2726
+  },
   "fold_sink": {
     "k0": 2167954974507207696,
     "k1": 17229845492455256670,
@@ -22,5 +28,11 @@
     "k3": 7344924686209062994
   },
   "digest_mix": 2651305016158394887,
-  "digest_thin": 8298670831701292294
+  "digest_thin": 8298670831701292294,
+  "run": {
+    "started_utc": "2026-12-05T18:33:14Z",
+    "head": "2d78895a",
+    "host": "poopmachine",
+    "rounds": 7
+  }
 }

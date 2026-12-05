@@ -30,9 +30,9 @@
   "digest_mix": 2651305016158394887,
   "digest_thin": 8298670831701292294,
   "run": {
-    "started_utc": "2026-12-05T18:27:43Z",
-    "head": "f93db514",
+    "started_utc": "2026-12-05T18:33:14Z",
+    "head": "2d78895a",
     "host": "poopmachine",
-    "rounds": null
+    "rounds": 7
   }
 }

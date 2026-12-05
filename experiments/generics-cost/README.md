@@ -127,12 +127,12 @@ Artifact: `results/reproduce-2026-12-05/summary.json` (one full run of `reproduc
 
 | Stage | record mono / dyn / dict | fresh mono / dyn / dict | record spread | fresh spread |
 |---|---|---|---:|---:|
-| A/full | 9.94 / 9.94 / 9.93 | 9.94 / 10.00 / 10.10 | 1.000 | 1.016 |
-| A/proc | 6.12 / 6.10 / 6.18 | 6.19 / 6.13 / 6.13 | 1.013 | 1.010 |
-| B/mix | 9.94 / 9.94 / 9.94 | 8.52 / 8.58 / 8.52 | 1.000 | 1.007 |
-| B/thin | 20.52 / 20.59 / 20.58 | 18.98 / 19.05 / 19.05 | 1.003 | 1.003 |
+| A/full | 9.94 / 9.94 / 9.93 | 9.94 / 9.94 / 9.94 | 1.000 | 1.000 |
+| A/proc | 6.12 / 6.10 / 6.18 | 6.11 / 6.13 / 6.13 | 1.013 | 1.003 |
+| B/mix | 9.94 / 9.94 / 9.94 | 8.58 / 8.52 / 8.58 | 1.000 | 1.007 |
+| B/thin | 20.52 / 20.59 / 20.58 | 19.05 / 19.05 / 18.99 | 1.003 | 1.003 |
 
-Shape A moves by at most **1.7%** between the record and the fresh run, cell by cell; shape B does not reproduce at all (`B/mix` and `B/thin` both come out lower), which is why the report's §5 shape-B rows are marked recorded rather than reproduced. In both runs the arms agree, which is the claim the table is used for.
+Shape A moves by at most **0.9%** between the record and the fresh run, cell by cell; shape B does not reproduce at all (`B/mix` and `B/thin` both come out lower), which is why the report's §5 shape-B rows are marked recorded rather than reproduced. In both runs the arms agree, which is the claim the table is used for.
 
 
 <!-- /generics-cost:figures -->

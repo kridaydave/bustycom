@@ -59,7 +59,8 @@ item's signature against the trait's: 15.6-18.4 kB per impl (derived, above). Wh
 are is an **argument** — a trait with two methods costs a few `InferCtxt` snapshots and their
 unification tables per impl, plus the interner entries — and no artifact here splits it. A window measured with trim disabled cannot separate freed-but-retained scratch from live
 state, and no instrument on this toolchain can — that separation needs an allocator-tagged build,
-which is the falsifier `reports/m3-typeck-residency.md` already asks for.
+which is the falsifier `reports/m3-typeck-residency.md` in the Busting Bro captain drive
+already asks for.
 
 **One correction to a published label, found while doing this.** The `stub` arm is described as "the
 same crate with every `probe_*` body replaced by `unimplemented!()`", and the split uses it as "the
@@ -186,7 +187,7 @@ the per-item premise has to be argued rather than assumed.
 
 ## What this corrects in the programme plan
 
-`plans/rustc-memory-speed-plan.md` (the Captain's drive copy, corrected in this thread) introduced the
+`plans/rustc-memory-speed-plan.md` (the Busting Bro captain drive copy, corrected in this thread) introduced the
 streaming floor as "the floor, from measured rows and arithmetic on them", and its table held the
 store, the source being lowered, one body, one CGU or one item's IR — no crate-wide type or impl term.
 The sentence now reads:
