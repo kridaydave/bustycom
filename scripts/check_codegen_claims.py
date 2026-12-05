@@ -108,6 +108,7 @@ def main(argv=None):
     ap.add_argument("--artifact", action="append",
                     help=f"an evidence artifact (default: {', '.join(DEFAULT_ARTIFACTS)})")
     ap.add_argument("--readme", default=DEFAULT_README)
+    ap.add_argument("--control", default=CONTROL, help="the plain-instrument record")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
 
@@ -128,17 +129,15 @@ def main(argv=None):
     except OSError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 2
-    span = block(text)
-    if not span:
-        print(json.dumps({"ok": False, "error": f"{args.readme} carries no claims block"}))
-        return 2
     mod = driver()
+    span = block(text)
     problems = stored_vs_derived(payload, mod)
     # The control block is a published block too: it is re-rendered from the
     # plain run and the instrumented 1M arms, and compared character for character.
     control_span = control_block(text)
     try:
-        plain = json.load(open(os.path.join(ROOT, CONTROL)))
+        plain = json.load(open(os.path.join(ROOT, args.control)
+                               if not os.path.isabs(args.control) else args.control))
     except (OSError, ValueError) as exc:
         problems.append(f"{CONTROL}: {exc}")
         plain = None
@@ -149,16 +148,25 @@ def main(argv=None):
             problems.append("".join(difflib.unified_diff(
                 published_control.splitlines(True), rendered_control.splitlines(True),
                 fromfile="README control block", tofile="derived from the control run")))
-        if (plain.get("fingerprint") or {}).get("sha256") != \
-                ((payload.get("tiers") or {}).get("1m") or {}).get("fingerprint", {}).get("sha256"):
-            problems.append("the control run and the 1M rung measured different trees")
+        control_tree = (plain.get("fingerprint") or {}).get("sha256")
+        rung_tree = (((payload.get("tiers") or {}).get("1m") or {})
+                     .get("fingerprint") or {}).get("sha256")
+        if control_tree and rung_tree and control_tree != rung_tree:
+            problems.append(f"the control run and the 1M rung measured different trees "
+                            f"({control_tree} vs {rung_tree})")
     elif plain is None:
         pass
     elif not control_span:
         problems.append(f"{args.readme} carries no control block")
     rendered = mod.render_claims(payload)
-    published = text[span[0]:span[1]]
-    if published != rendered:
+    if not span:
+        # A missing block is a failure of the document, not a reason to stop
+        # checking: the control block beside it may still be published.
+        problems.append(f"{args.readme} carries no claims block")
+        published = None
+    else:
+        published = text[span[0]:span[1]]
+    if published is not None and published != rendered:
         diff = "".join(difflib.unified_diff(
             published.splitlines(True), rendered.splitlines(True),
             fromfile="README block", tofile="derived from artifacts"))

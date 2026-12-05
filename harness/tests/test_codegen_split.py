@@ -314,16 +314,30 @@ class ClaimsTest(unittest.TestCase):
             parts["duplication"] = mod._duplication(parts["arms"])
         with open(self.artifact, "w") as f:
             json.dump(payload, f)
+        self.plain = {"tier": "1m", "lines": 1000000,
+                      "host": {"nproc": 2, "rustc": "rustc 1.96.1"},
+                      "fingerprint": {"lines": 1000000, "files": 8570, "sha256": "abc"},
+                      "median_by_threads_mb": {"4": 8_521.55},
+                      "rows": []}
+        self.control = os.path.join(self.tmp, "plain-1m.json")
+        with open(self.control, "w") as f:
+            json.dump(self.plain, f)
         self.readme = os.path.join(self.tmp, "README.md")
         rendered = mod.render_claims(payload)
         with open(self.readme, "w") as f:
+            control = _driver().render_control(self.plain, payload)
             f.write("# t\n\n<!-- codegen-split:claims (rendered from the evidence artifacts by "
                     "scripts/codegen_split.py; re-derived and compared by "
-                    "scripts/check_codegen_claims.py) -->\n" + rendered + "<!-- /codegen-split:claims -->\n")
+                    "scripts/check_codegen_claims.py) -->\n" + rendered +
+                    "<!-- /codegen-split:claims -->\n\n"
+                    "<!-- codegen-split:control (rendered from evidence/plain-1m.json and "
+                    "evidence/1m.json by scripts/codegen_split.py) -->\n" + control +
+                    "<!-- /codegen-split:control -->\n")
 
     def check(self):
         res = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "check_codegen_claims.py"),
-                              "--artifact", self.artifact, "--readme", self.readme, "--text"],
+                              "--artifact", self.artifact, "--readme", self.readme,
+                              "--control", self.control, "--text"],
                              capture_output=True, text=True)
         return res.returncode, res.stdout
 
@@ -419,3 +433,39 @@ class EmptyRungTest(unittest.TestCase):
         payload = json.load(open(os.path.join(out, "codegen-split.json")))
         self.assertFalse(payload["gate"]["ok"])
         self.assertTrue(any("500k" in f for f in payload["gate"]["failures"]))
+
+
+class ControlBlockTest(unittest.TestCase):
+    """The instrument's own price is a published block, and it is checked."""
+
+    def test_a_moved_control_row_fails(self):
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="cg-control-")
+        plain = {"tier": "1m", "lines": 1000000,
+                 "fingerprint": {"sha256": "abc", "files": 8570, "lines": 1000000},
+                 "median_by_threads_mb": {"4": 8_521.55}, "rows": []}
+        instrumented = {"tiers": {"1m": {"lines": 1000000, "arms": {
+            "cgu16-t4": {"maxrss_mb": 9_655.2}, "cgu16-t1": {"maxrss_mb": 9_909.8}},
+            "fingerprint": {"sha256": "abc"}}}}
+        rendered = _driver().render_control(plain, instrumented)
+        self.assertIn("+1133.7 MB", rendered)
+        self.assertIn("Unmatched", rendered)
+        control = os.path.join(tmp, "plain.json")
+        with open(control, "w") as f:
+            json.dump(plain, f)
+        artifact = os.path.join(tmp, "evidence.json")
+        with open(artifact, "w") as f:
+            json.dump(instrumented, f)
+        readme = os.path.join(tmp, "README.md")
+        with open(readme, "w") as f:
+            f.write("<!-- codegen-split:control (rendered from evidence/plain-1m.json and "
+                    "evidence/1m.json by scripts/codegen_split.py) -->\n" +
+                    rendered.replace("+1133.7 MB", "+1233.7 MB") +
+                    "<!-- /codegen-split:control -->\n")
+        res = subprocess.run([sys.executable, os.path.join(ROOT, "scripts",
+                                                           "check_codegen_claims.py"),
+                              "--artifact", artifact, "--readme", readme,
+                              "--control", control, "--text"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("control block", res.stdout)
