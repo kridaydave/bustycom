@@ -13,17 +13,17 @@ be read side by side and the difference is visible instead of surprising:
 
 | basis | 1M, path row per node | 1M, path folded |
 |---|---:|---:|
-| **store process peak** (`ru_maxrss`) | **220.8 MiB** | 168.6 MiB |
-| ratio against rustc's process peak, MiB both sides | **37.7–38.5×** | 49.3–50.5× |
+| **store process peak** (`ru_maxrss`) | **220.7 MiB** | 168.7 MiB |
+| ratio against rustc's process peak, MiB both sides | **37.7–38.6×** | 49.3–50.4× |
 | store arenas (`reserved`), decimal MB | 111.46 MB | 84.09 MB |
 | + the 2.52 MB metadata index term the published rows add | 113.98 MB | 86.61 MB |
 | arena-basis ratio, the one published before this | 76.5–78.3× | 100.7–103.0× |
-| **overhead** = peak − arenas | **114.5 MiB** | 88.4 MiB |
+| **overhead** = peak − arenas | **114.4 MiB** | 88.5 MiB |
 
 **The store's earlier 76.5–103.0× ratios were arena bytes over a process peak.**
-The process-basis number is 37.7–50.5×, and the gap between the two rows above is
-the harness and runtime the arenas never counted: 114.5 MiB at 1M with a path row
-per node, 88.4 MiB folded. A rewrite pays that cost or avoids it, and nothing in
+The process-basis number is 37.7–50.4×, and the gap between the two rows above is
+the harness and runtime the arenas never counted: 114.4 MiB at 1M with a path row
+per node, 88.5 MiB folded. A rewrite pays that cost or avoids it, and nothing in
 the arena counters could say which.
 
 ## The measurement
@@ -32,12 +32,12 @@ Three numbers per shape per rung, and nothing that is not one of them:
 
 | lines | shape | process peak (MiB) | tree PSS (MiB) | arenas (MB) | overhead (MiB) | peak basis | arena basis |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 250,000 | path row | 57.0 | 55.3 | 27.86 | 30.5 | 145.9–149.2× | 287.1–293.7× |
-| 250,000 | folded | 44.0 | 42.1 | 21.02 | 23.9 | 189.2–193.6× | 370.6–379.1× |
-| 500,000 | path row | 111.7 | 109.8 | 55.73 | 58.5 | 74.5–76.2× | 149.7–153.2× |
-| 500,000 | folded | 85.4 | 83.7 | 42.05 | 45.3 | 97.4–99.6× | 195.7–200.2× |
-| 1,000,000 | path row | **220.8** | 219.0 | 111.46 | 114.5 | **37.7–38.5×** | 76.5–78.3× |
-| 1,000,000 | folded | 168.6 | 166.7 | 84.09 | 88.4 | 49.3–50.5× | 100.7–103.0× |
+| 250,000 | path row | 57.0 | 55.3 | 27.86 | 30.4 | 146.0–149.4× | — |
+| 250,000 | folded | 44.0 | 42.2 | 21.02 | 24.0 | 188.9–193.2× | — |
+| 500,000 | path row | 111.7 | 109.7 | 55.73 | 58.5 | 74.5–76.2× | — |
+| 500,000 | folded | 85.6 | 83.7 | 42.05 | 45.5 | 97.2–99.5× | — |
+| 1,000,000 | path row | **220.7** | 218.9 | 111.46 | 114.4 | **37.7–38.6×** | 76.5–78.3× |
+| 1,000,000 | folded | 168.7 | 166.7 | 84.09 | 88.5 | 49.3–50.4× | 100.7–103.0× |
 
 - **Instrument, process peak:** `ru_maxrss` from `wait4`, kB / 1024 — the exact
   per-process high-water mark, the same basis as every rustc peak in this repo.
@@ -47,8 +47,8 @@ Three numbers per shape per rung, and nothing that is not one of them:
   is recorded as a **curve**, not a single number: `rss/<tier>-<shape>-rep<N>.csv`
   is `t_s,tree_rss_kb,tree_pss_kb`, ~250 samples per 1M run.
 - **Instrument, arenas:** the store's own counters, decimal MB, unchanged.
-- **Reps:** two per (rung, shape). 1M path row reads 220.77 and 220.93 MiB; 1M
-  folded 168.44 and 168.69 MiB. A peak here is a rep range, never one draw.
+- **Reps:** two per (rung, shape). 1M path row reads 220.69 and 220.76 MiB; 1M
+  folded 168.64 and 168.76 MiB. A peak here is a rep range, never one draw.
 - **Shape:** `path row` is one HIR arena row per counted node, path roots
   included (`flat_ingest --shape path-row`); `folded` folds a path root into the
   expression that holds it, so the arena reserves and holds `nodes - paths` rows
@@ -59,15 +59,15 @@ Three numbers per shape per rung, and nothing that is not one of them:
   differ by HIR path rows and by nothing else, row by row.
 - **Work measured:** `flat_ingest <root> --shape <shape> --query` — the ingest,
   then a lookup pass that resolves every definition by path hash and bounds every
-  HIR span against its file (181,069 definitions at 1M, 0 spans outside their
-  file). Both halves run in the process the sampler watches.
+  HIR span against its file: 181,069 definitions all resolved, and 4,972,031
+  HIR rows (3,261,385 folded) all bounded inside their file, 0 outside. Both halves run in the process the sampler watches.
 
 ## Slope, and how far the fit is worth trusting
 
 | shape | process peak per MLOC | intercept | held out 1M: measured / fit | residual |
 |---|---:|---:|---:|---:|
-| path row | 218.4 MiB | 2.4 MiB | 220.8 / 221.0 MiB | +0.07% |
-| folded | 166.2 MiB | 2.4 MiB | 168.6 / 168.4 MiB | −0.12% |
+| path row | 218.3 MiB | 2.4 MiB | 220.7 / 221.1 MiB | +0.16% |
+| folded | 166.2 MiB | 2.5 MiB | 168.7 / 168.6 MiB | −0.06% |
 
 Three rungs, so the 1M row is a measured point on a measured line rather than a
 lone value: the same least-squares model fitted on 250k and 500k reproduces 1M to
@@ -86,13 +86,15 @@ lone value: the same least-squares model fitted on 250k and 500k reproduces 1M t
   (113.98 − 111.46 and 86.61 − 84.09 both give 2.52 MB) that models decoded
   metadata the store does not hold. `overhead` subtracts only what the arenas
   hold; the arena-basis column adds the term so it reproduces the published ratio
-  exactly rather than disagreeing by 2.3%.
+  exactly rather than disagreeing by 2.3%. It is applied **at 1M only** — PG-6 has
+  no row below 1M, so the smaller rungs read `—` there rather than wearing an
+  index term that was never published for them.
 - **Store only.** No type-checking, no codegen, no metadata arena, no LLVM. This
   is the store's process against rustc's process, and nothing here claims the
-  store beats the 831.9–851.0 MB bar in process terms: 220.8 MiB is 3.8–3.9× under
-  it, but that comparison is the same kind of cross-shape comparison this
-  directory exists to stop making without both sides measured. Both sides *are*
-  measured now.
+  store beats the 831.9–851.0 MB bar in process terms: 220.7 MiB is **231.4 MB, so
+  3.59–3.68× under** the bar — but that comparison is the same kind of cross-shape
+  comparison this directory exists to stop making without both sides measured.
+  Both sides *are* measured now.
 
 ## Reproduce
 

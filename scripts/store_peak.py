@@ -62,6 +62,9 @@ MIN_SOURCE_BYTES = 1000
 # Carrying it here lets the arena-basis ratio in this table reproduce PG-6 exactly
 # instead of quietly disagreeing with it by 2.3%.
 PUBLISHED_METADATA_BYTES = 2_520_000
+# PG-6 has no row below 1M, so the term is not applied to a smaller rung: a
+# 250k row is 250k arena bytes and the published row does not exist for it.
+PUBLISHED_METADATA_LINES = 1_000_000
 
 
 def mib_of_kb(kb):
@@ -78,7 +81,12 @@ def overhead_mib(peak_mib, reserved_bytes):
     return peak_mib - reserved_bytes / MIB
 
 
-def overhead_vs_published_mib(peak_mib, reserved_bytes, metadata_bytes=PUBLISHED_METADATA_BYTES):
+def metadata_bytes_at(lines):
+    """The metadata term the published row carries, or None where there is none."""
+    return PUBLISHED_METADATA_BYTES if int(lines) == PUBLISHED_METADATA_LINES else None
+
+
+def overhead_vs_published_mib(peak_mib, reserved_bytes, metadata_bytes):
     return peak_mib - (reserved_bytes + metadata_bytes) / MIB
 
 
@@ -227,6 +235,7 @@ def _row(name, lines, shape, rep, rec, report, sha):
     reserved = report.get("reserved_bytes")
     payload = report.get("payload_bytes")
     query = report.get("query") or {}
+    meta = metadata_bytes_at(lines)
     row = {
         "tier": name,
         "lines": lines,
@@ -250,14 +259,20 @@ def _row(name, lines, shape, rep, rec, report, sha):
                    "payload_bytes": payload,
                    "hir_bytes": report.get("hir_bytes"),
                    "hir_bytes_scaled": report.get("hir_bytes_scaled"),
-                   "published_row_mb": (round((reserved + PUBLISHED_METADATA_BYTES) / 1e6, 3)
-                                        if reserved is not None else None),
-                   "published_row_bytes": (reserved + PUBLISHED_METADATA_BYTES
-                                           if reserved is not None else None),
-                   "metadata_bytes": PUBLISHED_METADATA_BYTES,
+                   "published_row_mb": (round((reserved + meta) / 1e6, 3)
+                                        if reserved is not None and meta is not None else None),
+                   "published_row_bytes": (reserved + meta
+                                           if reserved is not None and meta is not None else None),
+                   "metadata_bytes": meta,
                    "instrument": "store counters, decimal MB"},
         "query": {"defs": query.get("defs"), "def_hits": query.get("def_hits"),
-                  "spans_out_of_file": query.get("spans_out_of_file")},
+                  "spans_in_file": query.get("spans_in_file"),
+                  "spans_out_of_file": query.get("spans_out_of_file"),
+                  "strings": query.get("strings")},
+        # What the store says it holds, so the query and the arena rows can be
+        # reconciled against it instead of taken on their own word.
+        "store_rows": {"defs": (report.get("store") or {}).get("defs"),
+                       "hir": (report.get("store") or {}).get("hir")},
         "wall_ms": rec.get("wall_ms"),
         "exit": rec.get("exit"),
         "shape_reported": report.get("shape"),
@@ -265,12 +280,16 @@ def _row(name, lines, shape, rep, rec, report, sha):
     }
     if peak is not None and reserved:
         row["overhead_mib"] = round(overhead_mib(peak, reserved), 3)
-        row["overhead_vs_published_mib"] = round(
-            overhead_vs_published_mib(peak, reserved), 3)
         row["peak_basis_ratio"] = [round(x, 1) for x in peak_basis_ratio(peak)]
         row["arena_basis_ratio"] = [round(x, 1) for x in arena_basis_ratio(reserved)]
-        row["arena_basis_ratio_published_row"] = [
-            round(x, 1) for x in arena_basis_ratio(reserved + PUBLISHED_METADATA_BYTES)]
+        if meta is not None:
+            row["overhead_vs_published_mib"] = round(
+                overhead_vs_published_mib(peak, reserved, meta), 3)
+            row["arena_basis_ratio_published_row"] = [
+                round(x, 1) for x in arena_basis_ratio(reserved + meta)]
+        else:
+            row["overhead_vs_published_mib"] = None
+            row["arena_basis_ratio_published_row"] = None
     else:
         row["overhead_mib"] = None
         row["overhead_vs_published_mib"] = None
@@ -300,11 +319,41 @@ def gate(rows, tiers, reps):
                     problems.append(f"{tag}: asked for {shape}, store says {row['shape_reported']}")
                 if row["tree_pss"]["peak_mib"] is None:
                     problems.append(f"{tag}: no tree PSS sample")
-                if row["query"]["defs"] in (None, 0):
-                    problems.append(f"{tag}: the query pass resolved no definition")
-                if row["query"]["spans_out_of_file"]:
-                    problems.append(f"{tag}: {row['query']['spans_out_of_file']} spans fall "
-                                    "outside their file")
+                problems += _query_problems(tag, row)
+    return problems
+
+
+def _query_problems(tag, row):
+    """The query and arena rows, checked for their value.
+
+    A count that can be zero is compared against zero, and against what the store
+    says it holds: `defs` is how many lookups were attempted, so it reads the same
+    on a store whose index resolves nothing, and a gate on it is a gate on trying.
+    """
+    problems = []
+    query = row["query"]
+    store_rows = row.get("store_rows") or {}
+    if query.get("defs") in (None, 0):
+        problems.append(f"{tag}: the query pass resolved no definition")
+        return problems
+    if query.get("def_hits") != query.get("defs"):
+        problems.append(f"{tag}: {query.get('def_hits')} of {query.get('defs')} definitions "
+                        "resolved")
+    if store_rows.get("defs") is None:
+        problems.append(f"{tag}: no store definition count to reconcile the query against")
+    elif query.get("defs") != store_rows["defs"]:
+        problems.append(f"{tag}: the query pass saw {query.get('defs')} definitions, the store "
+                        f"holds {store_rows['defs']}")
+    if store_rows.get("hir") is None:
+        problems.append(f"{tag}: no store HIR count to reconcile the span walk against")
+    elif query.get("spans_in_file") != store_rows["hir"]:
+        problems.append(f"{tag}: {query.get('spans_in_file')} of {store_rows['hir']} HIR rows "
+                        "bounded inside their file")
+    if not row["arenas"].get("hir_bytes"):
+        problems.append(f"{tag}: the store reports {row['arenas'].get('hir_bytes')} HIR arena "
+                        "bytes, so the arenas row is not a measurement")
+    if query.get("spans_out_of_file"):
+        problems.append(f"{tag}: {query['spans_out_of_file']} spans fall outside their file")
     return problems
 
 
@@ -320,6 +369,7 @@ def summarize(rows, tiers, fixtures):
             peaks = [r["process_peak"]["mib"] for r in got]
             pss = [r["tree_pss"]["peak_mib"] for r in got if r["tree_pss"]["peak_mib"]]
             reserved = [r["arenas"]["reserved_bytes"] for r in got]
+            meta = metadata_bytes_at(got[0]["lines"])
             entry = {
                 "tier": name,
                 "lines": got[0]["lines"],
@@ -330,21 +380,23 @@ def summarize(rows, tiers, fixtures):
                 "tree_pss_mib": round(statistics.median(pss), 3) if pss else None,
                 "arena_mb": round(statistics.median(reserved) / 1e6, 3),
                 "arena_mib": round(statistics.median(reserved) / MIB, 3),
-                "published_row_mb": round(
-                    (statistics.median(reserved) + PUBLISHED_METADATA_BYTES) / 1e6, 3),
+                "published_row_mb": (round((statistics.median(reserved) + meta) / 1e6, 3)
+                                     if meta is not None else None),
                 "overhead_mib": round(statistics.median(
                     [overhead_mib(r["process_peak"]["mib"], r["arenas"]["reserved_bytes"])
                      for r in got]), 3),
-                "overhead_vs_published_mib": round(statistics.median(
+                "overhead_vs_published_mib": (round(statistics.median(
                     [overhead_vs_published_mib(r["process_peak"]["mib"],
-                                               r["arenas"]["reserved_bytes"]) for r in got]), 3),
+                                               r["arenas"]["reserved_bytes"], meta)
+                     for r in got]), 3) if meta is not None else None),
                 "peak_basis_ratio": [round(x, 1) for x in
                                      peak_basis_ratio(statistics.median(peaks))],
                 "arena_basis_ratio": [round(x, 1) for x in
                                       arena_basis_ratio(statistics.median(reserved))],
-                "arena_basis_ratio_published_row": [
+                "arena_basis_ratio_published_row": ([
                     round(x, 1) for x in arena_basis_ratio(
-                        statistics.median(reserved) + PUBLISHED_METADATA_BYTES)],
+                        statistics.median(reserved) + meta)] if meta is not None else None),
+                "metadata_bytes": meta,
                 "fixture_sha256": got[0]["fixture_sha256"],
             }
             out["per_rung"].append(entry)
@@ -359,8 +411,8 @@ def summarize(rows, tiers, fixtures):
         "rows": [{"shape": e["shape"], "store_process_peak_mib": e["process_peak_mib"],
                   "peak_basis_ratio": e["peak_basis_ratio"],
                   "store_arena_mib": e["arena_mib"],
-                  "store_arena_plus_metadata_mib": round(
-                      e["published_row_mb"] * 1e6 / MIB, 3),
+                  "store_arena_plus_metadata_mib": (round(e["published_row_mb"] * 1e6 / MIB, 3)
+                                                    if e["published_row_mb"] else None),
                   "arena_basis_ratio": e["arena_basis_ratio"],
                   "arena_basis_ratio_published_row": e["arena_basis_ratio_published_row"]}
                  for e in biggest],
@@ -399,14 +451,20 @@ def fingerprint(rows, fixtures):
 
 
 def compare_fingerprints(committed, measured):
-    """Every difference, named: a mismatch is exit 2, never a warning."""
-    problems = []
+    """Every difference, named: a mismatch is exit 2, never a warning.
+
+    A tier this run did not regenerate is **skipped and counted**, not failed:
+    `TIERS=1m reproduce.sh` is a legitimate subset, and a check that treats a
+    deliberate subset as a mismatch can only pass when it is run in full. The
+    denominator is returned so the caller prints how much was compared.
+    """
+    problems, skipped = [], []
     c, m = committed.get("tiers", {}), measured.get("tiers", {})
     for name in sorted(set(c) | set(m)):
         if name not in m:
-            problems.append(f"tier {name}: committed fixture is not regenerated")
+            skipped.append(f"tier {name}: in the artifact, not regenerated by this run")
         elif name not in c:
-            problems.append(f"tier {name}: regenerated fixture is not in the artifact")
+            skipped.append(f"tier {name}: regenerated, not in the artifact")
         else:
             for field in ("lines", "files", "bytes", "sha256"):
                 if c[name].get(field) != m[name].get(field):
@@ -416,13 +474,16 @@ def compare_fingerprints(committed, measured):
     ma = {(r["tier"], r["shape"]): r for r in measured.get("arenas", [])}
     for key in sorted(set(ca) | set(ma)):
         if key not in ma or key not in ca:
-            problems.append(f"{key[0]}/{key[1]}: present on one side only")
+            skipped.append(f"{key[0]}/{key[1]}: present on one side only")
             continue
         for field in ("reserved_bytes", "payload_bytes", "hir_bytes"):
             if ca[key].get(field) != ma[key].get(field):
                 problems.append(f"{key[0]}/{key[1]}.{field}: committed "
                                 f"{ca[key].get(field)} != measured {ma[key].get(field)}")
-    return problems
+    compared = {"tiers": sorted(set(c) & set(m)),
+                "rows": sorted(set(ca) & set(ma)),
+                "of_tiers": len(c), "skipped": skipped}
+    return problems, compared
 
 
 def tier_names(text):
@@ -495,13 +556,15 @@ def main(argv=None):
 
     if args.mode == "verify":
         committed = json.load(open(args.artifact))
-        problems += compare_fingerprints(committed.get("fingerprint", {}), fp)
+        mismatches, compared = compare_fingerprints(committed.get("fingerprint", {}), fp)
+        problems += mismatches
         payload["verify"] = {"artifact": args.artifact,
+                             "compared": compared,
                              "committed_rungs": [
                                  {"tier": r["tier"], "shape": r["shape"],
                                   "process_peak_mib": r["process_peak_mib"]}
                                  for r in committed.get("summary", {}).get("per_rung", [])],
-                             "mismatches": problems}
+                             "mismatches": mismatches}
     code = 2 if problems else (3 if stopped == "budget" else 0)
     payload["verdict"] = {"code": code, "problems": problems}
     os.makedirs(args.out, exist_ok=True)
@@ -531,7 +594,9 @@ def render(payload):
         out.append("fork floor, /bin/true down the same fork+wait4 path: %.1f MiB, carried by "
                    "every peak and not subtracted" % floor["mib"])
     out.append("arena MB is the store's own reserved counter; +meta adds the %.2f MB metadata "
-               "index term the published 1M rows carry, which this process does not hold"
+               "index term the published 1M rows carry, which this process does not hold. That "
+               "term is a 1M rung only: the published rows have no row below 1,000,000 lines, so "
+               "the last column reads '-' there."
                % (PUBLISHED_METADATA_BYTES / 1e6))
     out.append("")
     header = ("%-8s %-9s %9s %9s %9s %6s %9s %13s %15s"
@@ -540,14 +605,15 @@ def render(payload):
     out.append(header)
     out.append("-" * len(header))
     for e in payload["summary"]["per_rung"]:
-        out.append("%-8d %-9s %9.1f %9s %9.2f %6.2f %9.1f %5.1f-%-7.1f %6.1f-%-8.1f"
+        published = e.get("arena_basis_ratio_published_row")
+        out.append("%-8d %-9s %9.1f %9s %9.2f %6s %9.1f %5.1f-%-7.1f %13s"
                    % (e["lines"], e["shape"], e["process_peak_mib"],
                       "%.1f" % e["tree_pss_mib"] if e["tree_pss_mib"] else "-",
-                      e["arena_mb"], e["published_row_mb"] - e["arena_mb"],
+                      e["arena_mb"],
+                      "%.2f" % e["metadata_bytes"] / 1e6 if False else "%6.2f" % (e["metadata_bytes"] / 1e6) if e.get("metadata_bytes") else "-",
                       e["overhead_mib"],
                       e["peak_basis_ratio"][0], e["peak_basis_ratio"][1],
-                      e["arena_basis_ratio_published_row"][0],
-                      e["arena_basis_ratio_published_row"][1]))
+                      "%6.1f-%-8.1f" % tuple(published) if published else "- (no published row)"))
     out.append("")
     for shape, fit in payload["summary"]["slope"].items():
         if not fit:
@@ -562,6 +628,15 @@ def render(payload):
                           held["residual_pct"]))
     out.append("")
     out.append(payload["summary"]["ratios"]["note"])
+    verify = payload.get("verify")
+    if verify:
+        compared = verify["compared"]
+        out.append("fingerprint: %d of %d committed tiers compared (%s), %d of %d rows"
+                   % (len(compared["tiers"]), compared["of_tiers"],
+                      ", ".join(compared["tiers"]) or "none",
+                      len(compared["rows"]), len(compared["rows"]) + len(compared["skipped"])))
+        for line in compared["skipped"]:
+            out.append("  skipped: %s" % line)
     problems = payload["verdict"]["problems"]
     out.append("verdict: %s" % ("ok" if not problems else "; ".join(problems[:5])))
     return "\n".join(out)

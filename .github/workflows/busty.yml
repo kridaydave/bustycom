@@ -117,6 +117,21 @@ jobs:
             --tiers 250k,500k,1m --reps 2 --text | tee memory/store-peak/peak.txt
           cat memory/store-peak/peak.txt >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check the committed peaks still describe this head's tree
+        # `run` measures this head; `verify` compares that measurement's fingerprint
+        # — every fixture digest and every byte counter the store reads — against
+        # the committed `experiments/store-peak/peak.json`. Without this step a
+        # committed artifact could drift away from the tree it claims to describe
+        # and stay green, because a fresh run only ever compares itself. One rep is
+        # enough: the fingerprint is byte-deterministic, and the peaks are not
+        # compared here because they move with the host.
+        run: |
+          set -o pipefail
+          ./scripts/store_peak.py verify --out memory/store-peak-verify \
+            --artifact experiments/store-peak/peak.json \
+            --tiers 250k,500k,1m --reps 1 --text | tee memory/store-peak-verify.txt
+          cat memory/store-peak-verify.txt >> "$GITHUB_STEP_SUMMARY"
+
       - name: Round-trip every pinned crate through the store
         # The store's claim, gated: what the counter read is what the store
         # holds, and the byte image decodes back to the same rows. The binary

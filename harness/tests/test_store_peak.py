@@ -28,7 +28,8 @@ PEAK_1M_MIB = 220.8
 
 
 def row(tier="1m", shape="path-row", rep=1, peak=PEAK_1M_MIB, reserved=RESERVED_1M,
-        defs=181069, exit=0, pss=None, shape_reported=None, spans_out=0):
+        defs=181069, exit=0, pss=None, shape_reported=None, spans_out=0,
+        def_hits=None, store_defs=None, store_hir=None, hir_bytes=None):
     if pss is None:
         pss = peak - 1.5 if peak is not None else None
     return {
@@ -38,8 +39,13 @@ def row(tier="1m", shape="path-row", rep=1, peak=PEAK_1M_MIB, reserved=RESERVED_
         "tree_pss": {"peak_mib": pss, "samples": 250},
         "arenas": {"reserved_mb": reserved / 1e6, "payload_mb": reserved / 1e6 * 0.9,
                    "reserved_bytes": reserved, "payload_bytes": int(reserved * 0.9),
-                   "hir_bytes": 79_552_496 if shape == "path-row" else 52_182_160},
-        "query": {"defs": defs, "def_hits": defs, "spans_out_of_file": spans_out},
+                   "hir_bytes": (hir_bytes if hir_bytes is not None
+                                 else (79_552_496 if shape == "path-row" else 52_182_160))},
+        "query": {"defs": defs, "def_hits": def_hits if def_hits is not None else defs,
+                  "spans_in_file": store_hir if store_hir is not None else defs,
+                  "spans_out_of_file": spans_out},
+        "store_rows": {"defs": store_defs if store_defs is not None else defs,
+                       "hir": store_hir if store_hir is not None else defs},
         "exit": exit,
         "shape_reported": shape if shape_reported is None else shape_reported,
     }
@@ -137,8 +143,14 @@ class Gate(unittest.TestCase):
     def test_every_way_a_row_can_be_broken_names_itself(self):
         unseen = row()
         unseen["tree_pss"] = {"peak_mib": None, "samples": 0}
+        short_walk = row()
+        short_walk["store_rows"]["hir"] = 999
         cases = [
             (row(defs=0), "resolved no definition"),
+            (row(def_hits=0), "of 181069 definitions resolved"),
+            (short_walk, "HIR rows bounded"),
+            (row(hir_bytes=0), "so the arenas row is not a measurement"),
+            (row(store_defs=999), "the store holds 999"),
             (row(spans_out=3), "outside their file"),
             (row(exit=101), "exit 101"),
             (unseen, "no tree PSS sample"),
@@ -157,29 +169,37 @@ class Fingerprint(unittest.TestCase):
     def test_identical_fingerprints_compare_clean(self):
         rows = [row("1m", "path-row", 1), row("1m", "folded", 2, reserved=RESERVED_1M_FOLDED)]
         fp = store_peak.fingerprint(rows, self.fixtures())
-        self.assertEqual(store_peak.compare_fingerprints(fp, fp), [])
+        problems, compared = store_peak.compare_fingerprints(fp, fp)
+        self.assertEqual(problems, [])
+        self.assertEqual(compared["tiers"], ["1m"])
 
     def test_a_moved_fixture_fails_and_names_the_field(self):
         rows = [row("1m", "path-row", 1)]
         committed = store_peak.fingerprint(rows, self.fixtures())
         measured = store_peak.fingerprint(rows, self.fixtures(sha="deadbeef"))
-        problems = store_peak.compare_fingerprints(committed, measured)
+        problems, _ = store_peak.compare_fingerprints(committed, measured)
         self.assertTrue(any("1m.sha256" in p for p in problems), problems)
 
     def test_a_moved_arena_byte_fails_and_names_the_row(self):
         committed = store_peak.fingerprint([row("1m", "path-row", 1)], self.fixtures())
         measured = store_peak.fingerprint([row("1m", "path-row", 1, reserved=111_000_000)],
                                           self.fixtures())
-        problems = store_peak.compare_fingerprints(committed, measured)
+        problems, _ = store_peak.compare_fingerprints(committed, measured)
         self.assertTrue(any("reserved_bytes" in p for p in problems), problems)
 
-    def test_a_tier_present_on_one_side_fails(self):
-        committed = store_peak.fingerprint([row("1m", "path-row", 1)], self.fixtures())
-        other = dict(self.fixtures())
-        other["500k"] = {"lines": 500000, "files": 4287, "bytes": 12720336, "sha256": "x"}
-        measured = store_peak.fingerprint([row("1m", "path-row", 1)], other)
-        problems = store_peak.compare_fingerprints(committed, measured)
-        self.assertTrue(any("500k" in p for p in problems), problems)
+    def test_a_tier_not_regenerated_is_skipped_and_counted_not_failed(self):
+        # `TIERS=1m reproduce.sh` is a legitimate subset. Counting a deliberate
+        # subset as a mismatch made the documented command always exit 2.
+        committed = store_peak.fingerprint(
+            [row("1m", "path-row", 1), row("500k", "path-row", 1, reserved=55_734_384)],
+            dict(self.fixtures(), **{"500k": {"lines": 500000, "files": 4287,
+                                              "bytes": 12720336, "sha256": "y"}}))
+        measured = store_peak.fingerprint([row("1m", "path-row", 1)], self.fixtures())
+        problems, compared = store_peak.compare_fingerprints(committed, measured)
+        self.assertEqual(problems, [])
+        self.assertEqual(compared["tiers"], ["1m"])
+        self.assertEqual(compared["of_tiers"], 2)
+        self.assertTrue(any("500k" in line for line in compared["skipped"]), compared)
 
 
 class Rungs(unittest.TestCase):
@@ -223,11 +243,27 @@ class TheArtifactIsTheInstrument(unittest.TestCase):
         self.assertEqual(folded["arenas"]["reserved_bytes"], RESERVED_1M_FOLDED)
         self.assertEqual(path["arenas"]["hir_bytes"], 79_552_496)
 
+    def test_the_metadata_term_is_the_1m_rung_only(self):
+        self.assertEqual(store_peak.metadata_bytes_at(1_000_000), 2_520_000)
+        self.assertIsNone(store_peak.metadata_bytes_at(500_000))
+        small = store_peak._row("500k", 500000, "path-row", 1, {
+            "maxrss_kb": 114_368, "tree_pss_kb": 112_000, "pss_samples": 100,
+            "rss_interval_s": 0.01, "wall_ms": 1500, "exit": 0,
+            "rss_series_path": "rss/500k-path-row-rep1.csv"}, {
+            "reserved_bytes": 55_734_384, "payload_bytes": 50_000_000,
+            "hir_bytes": 39_778_272, "shape": "path-row",
+            "store": {"defs": 90_000, "hir": 2_486_015},
+            "query": {"defs": 90_000, "def_hits": 90_000, "spans_in_file": 2_486_015,
+                      "spans_out_of_file": 0}}, "abc")
+        self.assertIsNone(small["arenas"]["published_row_mb"])
+        self.assertIsNone(small["arena_basis_ratio_published_row"])
+        self.assertIsNotNone(small["arena_basis_ratio"])
+
     def test_the_plan_row_can_be_cited_from_the_artifact(self):
         data = json.load(open(self.artifact))
         table = {r["shape"]: r for r in data["summary"]["ratios"]["rows"]}
-        self.assertEqual(table["path-row"]["peak_basis_ratio"], [37.7, 38.5])
-        self.assertEqual(table["folded"]["peak_basis_ratio"], [49.3, 50.5])
+        self.assertEqual(table["path-row"]["peak_basis_ratio"], [37.7, 38.6])
+        self.assertEqual(table["folded"]["peak_basis_ratio"], [49.3, 50.4])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 {
   "floor": {
-    "mib": 20.148,
+    "mib": 20.121,
     "maxrss_kb_range": [
-      20632,
-      20632
+      20604,
+      20604
     ],
     "reps": 3,
     "instrument": "/bin/true through the same fork+wait4 path"
@@ -55,16 +55,16 @@
       "rep": 1,
       "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
       "process_peak": {
-        "mib": 57.129,
-        "maxrss_kb": 58500,
+        "mib": 56.824,
+        "maxrss_kb": 58188,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
         "peak_mib": 55.293,
         "peak_kb": 56620,
-        "samples": 73,
+        "samples": 70,
         "interval_s": 0.01,
-        "peak_at_s": 0.657,
+        "peak_at_s": 0.6496,
         "series": "experiments/store-peak/rss/250k-path-row-rep1.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -75,34 +75,37 @@
         "payload_bytes": 24890118,
         "hir_bytes": 19881088,
         "hir_bytes_scaled": 13041008,
-        "published_row_mb": 30.378,
-        "published_row_bytes": 30377848,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 45258,
         "def_hits": 45258,
-        "spans_out_of_file": 0
+        "spans_in_file": 1242568,
+        "spans_out_of_file": 0,
+        "strings": 45258
       },
-      "wall_ms": 677.8209,
+      "store_rows": {
+        "defs": 45258,
+        "hir": 1242568
+      },
+      "wall_ms": 669.0082,
       "exit": 0,
       "shape_reported": "path-row",
       "error": null,
-      "overhead_mib": 30.562,
-      "overhead_vs_published_mib": 28.158,
+      "overhead_mib": 30.257,
       "peak_basis_ratio": [
-        145.6,
-        149.0
+        146.4,
+        149.8
       ],
       "arena_basis_ratio": [
         313.1,
         320.3
       ],
-      "arena_basis_ratio_published_row": [
-        287.1,
-        293.7
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "250k",
@@ -111,16 +114,16 @@
       "rep": 2,
       "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
       "process_peak": {
-        "mib": 56.93,
-        "maxrss_kb": 58296,
+        "mib": 57.098,
+        "maxrss_kb": 58468,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
         "peak_mib": 55.293,
         "peak_kb": 56620,
-        "samples": 72,
+        "samples": 78,
         "interval_s": 0.01,
-        "peak_at_s": 0.6756,
+        "peak_at_s": 0.7006,
         "series": "experiments/store-peak/rss/250k-path-row-rep2.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -131,34 +134,37 @@
         "payload_bytes": 24890118,
         "hir_bytes": 19881088,
         "hir_bytes_scaled": 13041008,
-        "published_row_mb": 30.378,
-        "published_row_bytes": 30377848,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 45258,
         "def_hits": 45258,
-        "spans_out_of_file": 0
+        "spans_in_file": 1242568,
+        "spans_out_of_file": 0,
+        "strings": 45258
       },
-      "wall_ms": 692.8159,
+      "store_rows": {
+        "defs": 45258,
+        "hir": 1242568
+      },
+      "wall_ms": 733.5011,
       "exit": 0,
       "shape_reported": "path-row",
       "error": null,
-      "overhead_mib": 30.362,
-      "overhead_vs_published_mib": 27.959,
+      "overhead_mib": 30.53,
       "peak_basis_ratio": [
-        146.1,
-        149.5
+        145.7,
+        149.0
       ],
       "arena_basis_ratio": [
         313.1,
         320.3
       ],
-      "arena_basis_ratio_published_row": [
-        287.1,
-        293.7
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "250k",
@@ -167,16 +173,16 @@
       "rep": 1,
       "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
       "process_peak": {
-        "mib": 43.918,
-        "maxrss_kb": 44972,
+        "mib": 44.109,
+        "maxrss_kb": 45168,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 42.242,
-        "peak_kb": 43256,
-        "samples": 71,
+        "peak_mib": 42.246,
+        "peak_kb": 43260,
+        "samples": 79,
         "interval_s": 0.01,
-        "peak_at_s": 0.6267,
+        "peak_at_s": 0.7293,
         "series": "experiments/store-peak/rss/250k-folded-rep1.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -187,34 +193,37 @@
         "payload_bytes": 18050038,
         "hir_bytes": 13041008,
         "hir_bytes_scaled": 13041008,
-        "published_row_mb": 23.538,
-        "published_row_bytes": 23537768,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 45258,
         "def_hits": 45258,
-        "spans_out_of_file": 0
+        "spans_in_file": 815063,
+        "spans_out_of_file": 0,
+        "strings": 45258
       },
-      "wall_ms": 642.7185,
+      "store_rows": {
+        "defs": 45258,
+        "hir": 815063
+      },
+      "wall_ms": 751.9878,
       "exit": 0,
       "shape_reported": "folded",
       "error": null,
-      "overhead_mib": 23.874,
-      "overhead_vs_published_mib": 21.471,
+      "overhead_mib": 24.065,
       "peak_basis_ratio": [
-        189.4,
-        193.8
+        188.6,
+        192.9
       ],
       "arena_basis_ratio": [
         415.0,
         424.5
       ],
-      "arena_basis_ratio_published_row": [
-        370.6,
-        379.1
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "250k",
@@ -223,16 +232,16 @@
       "rep": 2,
       "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
       "process_peak": {
-        "mib": 43.996,
-        "maxrss_kb": 45052,
+        "mib": 43.98,
+        "maxrss_kb": 45036,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 41.91,
-        "peak_kb": 42916,
-        "samples": 73,
+        "peak_mib": 42.242,
+        "peak_kb": 43256,
+        "samples": 77,
         "interval_s": 0.01,
-        "peak_at_s": 0.6515,
+        "peak_at_s": 0.6778,
         "series": "experiments/store-peak/rss/250k-folded-rep2.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -243,34 +252,37 @@
         "payload_bytes": 18050038,
         "hir_bytes": 13041008,
         "hir_bytes_scaled": 13041008,
-        "published_row_mb": 23.538,
-        "published_row_bytes": 23537768,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 45258,
         "def_hits": 45258,
-        "spans_out_of_file": 0
+        "spans_in_file": 815063,
+        "spans_out_of_file": 0,
+        "strings": 45258
       },
-      "wall_ms": 675.9009,
+      "store_rows": {
+        "defs": 45258,
+        "hir": 815063
+      },
+      "wall_ms": 690.9324,
       "exit": 0,
       "shape_reported": "folded",
       "error": null,
-      "overhead_mib": 23.952,
-      "overhead_vs_published_mib": 21.549,
+      "overhead_mib": 23.936,
       "peak_basis_ratio": [
         189.1,
-        193.4
+        193.5
       ],
       "arena_basis_ratio": [
         415.0,
         424.5
       ],
-      "arena_basis_ratio_published_row": [
-        370.6,
-        379.1
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "500k",
@@ -279,16 +291,16 @@
       "rep": 1,
       "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
       "process_peak": {
-        "mib": 111.641,
-        "maxrss_kb": 114320,
+        "mib": 111.676,
+        "maxrss_kb": 114356,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 109.791,
-        "peak_kb": 112426,
-        "samples": 121,
+        "peak_mib": 109.609,
+        "peak_kb": 112240,
+        "samples": 161,
         "interval_s": 0.01,
-        "peak_at_s": 1.198,
+        "peak_at_s": 1.6804,
         "series": "experiments/store-peak/rss/500k-path-row-rep1.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -299,22 +311,27 @@
         "payload_bytes": 49815680,
         "hir_bytes": 39778272,
         "hir_bytes_scaled": 26092464,
-        "published_row_mb": 58.254,
-        "published_row_bytes": 58254384,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 90544,
         "def_hits": 90544,
-        "spans_out_of_file": 0
+        "spans_in_file": 2486142,
+        "spans_out_of_file": 0,
+        "strings": 90544
       },
-      "wall_ms": 1235.5859,
+      "store_rows": {
+        "defs": 90544,
+        "hir": 2486142
+      },
+      "wall_ms": 1719.5535,
       "exit": 0,
       "shape_reported": "path-row",
       "error": null,
-      "overhead_mib": 58.488,
-      "overhead_vs_published_mib": 56.085,
+      "overhead_mib": 58.523,
       "peak_basis_ratio": [
         74.5,
         76.2
@@ -323,10 +340,8 @@
         156.5,
         160.1
       ],
-      "arena_basis_ratio_published_row": [
-        149.7,
-        153.2
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "500k",
@@ -335,16 +350,16 @@
       "rep": 2,
       "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
       "process_peak": {
-        "mib": 111.734,
-        "maxrss_kb": 114416,
+        "mib": 111.66,
+        "maxrss_kb": 114340,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 109.781,
-        "peak_kb": 112416,
-        "samples": 132,
+        "peak_mib": 109.84,
+        "peak_kb": 112476,
+        "samples": 136,
         "interval_s": 0.01,
-        "peak_at_s": 1.3323,
+        "peak_at_s": 1.386,
         "series": "experiments/store-peak/rss/500k-path-row-rep2.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -355,34 +370,37 @@
         "payload_bytes": 49815680,
         "hir_bytes": 39778272,
         "hir_bytes_scaled": 26092464,
-        "published_row_mb": 58.254,
-        "published_row_bytes": 58254384,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 90544,
         "def_hits": 90544,
-        "spans_out_of_file": 0
+        "spans_in_file": 2486142,
+        "spans_out_of_file": 0,
+        "strings": 90544
       },
-      "wall_ms": 1376.7103,
+      "store_rows": {
+        "defs": 90544,
+        "hir": 2486142
+      },
+      "wall_ms": 1430.6365,
       "exit": 0,
       "shape_reported": "path-row",
       "error": null,
-      "overhead_mib": 58.582,
-      "overhead_vs_published_mib": 56.179,
+      "overhead_mib": 58.508,
       "peak_basis_ratio": [
-        74.4,
+        74.5,
         76.2
       ],
       "arena_basis_ratio": [
         156.5,
         160.1
       ],
-      "arena_basis_ratio_published_row": [
-        149.7,
-        153.2
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "500k",
@@ -391,16 +409,16 @@
       "rep": 1,
       "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
       "process_peak": {
-        "mib": 85.539,
-        "maxrss_kb": 87592,
+        "mib": 85.527,
+        "maxrss_kb": 87580,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 83.617,
-        "peak_kb": 85624,
-        "samples": 129,
+        "peak_mib": 83.785,
+        "peak_kb": 85796,
+        "samples": 123,
         "interval_s": 0.01,
-        "peak_at_s": 1.2919,
+        "peak_at_s": 1.1833,
         "series": "experiments/store-peak/rss/500k-folded-rep1.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -411,34 +429,37 @@
         "payload_bytes": 36129872,
         "hir_bytes": 26092464,
         "hir_bytes_scaled": 26092464,
-        "published_row_mb": 44.569,
-        "published_row_bytes": 44568576,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 90544,
         "def_hits": 90544,
-        "spans_out_of_file": 0
+        "spans_in_file": 1630779,
+        "spans_out_of_file": 0,
+        "strings": 90544
       },
-      "wall_ms": 1342.3951,
+      "store_rows": {
+        "defs": 90544,
+        "hir": 1630779
+      },
+      "wall_ms": 1215.9821,
       "exit": 0,
       "shape_reported": "folded",
       "error": null,
-      "overhead_mib": 45.438,
-      "overhead_vs_published_mib": 43.035,
+      "overhead_mib": 45.427,
       "peak_basis_ratio": [
-        97.2,
+        97.3,
         99.5
       ],
       "arena_basis_ratio": [
         207.4,
         212.2
       ],
-      "arena_basis_ratio_published_row": [
-        195.7,
-        200.2
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "500k",
@@ -447,16 +468,16 @@
       "rep": 2,
       "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
       "process_peak": {
-        "mib": 85.316,
-        "maxrss_kb": 87364,
+        "mib": 85.602,
+        "maxrss_kb": 87656,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 83.785,
-        "peak_kb": 85796,
-        "samples": 122,
+        "peak_mib": 83.672,
+        "peak_kb": 85680,
+        "samples": 129,
         "interval_s": 0.01,
-        "peak_at_s": 1.2218,
+        "peak_at_s": 1.2652,
         "series": "experiments/store-peak/rss/500k-folded-rep2.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -467,34 +488,37 @@
         "payload_bytes": 36129872,
         "hir_bytes": 26092464,
         "hir_bytes_scaled": 26092464,
-        "published_row_mb": 44.569,
-        "published_row_bytes": 44568576,
-        "metadata_bytes": 2520000,
+        "published_row_mb": null,
+        "published_row_bytes": null,
+        "metadata_bytes": null,
         "instrument": "store counters, decimal MB"
       },
       "query": {
         "defs": 90544,
         "def_hits": 90544,
-        "spans_out_of_file": 0
+        "spans_in_file": 1630779,
+        "spans_out_of_file": 0,
+        "strings": 90544
       },
-      "wall_ms": 1266.5478,
+      "store_rows": {
+        "defs": 90544,
+        "hir": 1630779
+      },
+      "wall_ms": 1300.3551,
       "exit": 0,
       "shape_reported": "folded",
       "error": null,
-      "overhead_mib": 45.216,
-      "overhead_vs_published_mib": 42.812,
+      "overhead_mib": 45.501,
       "peak_basis_ratio": [
-        97.5,
-        99.7
+        97.2,
+        99.4
       ],
       "arena_basis_ratio": [
         207.4,
         212.2
       ],
-      "arena_basis_ratio_published_row": [
-        195.7,
-        200.2
-      ]
+      "overhead_vs_published_mib": null,
+      "arena_basis_ratio_published_row": null
     },
     {
       "tier": "1m",
@@ -503,16 +527,16 @@
       "rep": 1,
       "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
       "process_peak": {
-        "mib": 220.766,
-        "maxrss_kb": 226064,
+        "mib": 220.691,
+        "maxrss_kb": 225988,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 219.086,
-        "peak_kb": 224344,
-        "samples": 256,
+        "peak_mib": 218.906,
+        "peak_kb": 224160,
+        "samples": 248,
         "interval_s": 0.01,
-        "peak_at_s": 2.8548,
+        "peak_at_s": 2.7083,
         "series": "experiments/store-peak/rss/1m-path-row-rep1.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -531,22 +555,28 @@
       "query": {
         "defs": 181069,
         "def_hits": 181069,
-        "spans_out_of_file": 0
+        "spans_in_file": 4972031,
+        "spans_out_of_file": 0,
+        "strings": 181069
       },
-      "wall_ms": 2957.7794,
+      "store_rows": {
+        "defs": 181069,
+        "hir": 4972031
+      },
+      "wall_ms": 2800.4885,
       "exit": 0,
       "shape_reported": "path-row",
       "error": null,
-      "overhead_mib": 114.466,
-      "overhead_vs_published_mib": 112.063,
+      "overhead_mib": 114.392,
       "peak_basis_ratio": [
         37.7,
-        38.5
+        38.6
       ],
       "arena_basis_ratio": [
         78.3,
         80.1
       ],
+      "overhead_vs_published_mib": 111.989,
       "arena_basis_ratio_published_row": [
         76.5,
         78.3
@@ -559,16 +589,16 @@
       "rep": 2,
       "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
       "process_peak": {
-        "mib": 220.93,
-        "maxrss_kb": 226232,
+        "mib": 220.762,
+        "maxrss_kb": 226060,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 218.902,
-        "peak_kb": 224156,
-        "samples": 231,
+        "peak_mib": 218.906,
+        "peak_kb": 224160,
+        "samples": 236,
         "interval_s": 0.01,
-        "peak_at_s": 2.5713,
+        "peak_at_s": 2.5506,
         "series": "experiments/store-peak/rss/1m-path-row-rep2.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -587,14 +617,19 @@
       "query": {
         "defs": 181069,
         "def_hits": 181069,
-        "spans_out_of_file": 0
+        "spans_in_file": 4972031,
+        "spans_out_of_file": 0,
+        "strings": 181069
       },
-      "wall_ms": 2652.819,
+      "store_rows": {
+        "defs": 181069,
+        "hir": 4972031
+      },
+      "wall_ms": 2642.0396,
       "exit": 0,
       "shape_reported": "path-row",
       "error": null,
-      "overhead_mib": 114.631,
-      "overhead_vs_published_mib": 112.227,
+      "overhead_mib": 114.463,
       "peak_basis_ratio": [
         37.7,
         38.5
@@ -603,6 +638,7 @@
         78.3,
         80.1
       ],
+      "overhead_vs_published_mib": 112.059,
       "arena_basis_ratio_published_row": [
         76.5,
         78.3
@@ -615,16 +651,16 @@
       "rep": 1,
       "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
       "process_peak": {
-        "mib": 168.438,
-        "maxrss_kb": 172480,
+        "mib": 168.641,
+        "maxrss_kb": 172688,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 166.699,
-        "peak_kb": 170700,
-        "samples": 240,
+        "peak_mib": 166.777,
+        "peak_kb": 170780,
+        "samples": 241,
         "interval_s": 0.01,
-        "peak_at_s": 2.6341,
+        "peak_at_s": 2.5909,
         "series": "experiments/store-peak/rss/1m-folded-rep1.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -643,22 +679,28 @@
       "query": {
         "defs": 181069,
         "def_hits": 181069,
-        "spans_out_of_file": 0
+        "spans_in_file": 3261385,
+        "spans_out_of_file": 0,
+        "strings": 181069
       },
-      "wall_ms": 2713.1925,
+      "store_rows": {
+        "defs": 181069,
+        "hir": 3261385
+      },
+      "wall_ms": 2660.4681,
       "exit": 0,
       "shape_reported": "folded",
       "error": null,
-      "overhead_mib": 88.241,
-      "overhead_vs_published_mib": 85.837,
+      "overhead_mib": 88.444,
       "peak_basis_ratio": [
-        49.4,
+        49.3,
         50.5
       ],
       "arena_basis_ratio": [
         103.7,
         106.1
       ],
+      "overhead_vs_published_mib": 86.041,
       "arena_basis_ratio_published_row": [
         100.7,
         103.0
@@ -671,16 +713,16 @@
       "rep": 2,
       "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
       "process_peak": {
-        "mib": 168.691,
-        "maxrss_kb": 172740,
+        "mib": 168.758,
+        "maxrss_kb": 172808,
         "instrument": "wait4 ru_maxrss, kB/1024"
       },
       "tree_pss": {
-        "peak_mib": 166.787,
-        "peak_kb": 170790,
-        "samples": 242,
+        "peak_mib": 166.699,
+        "peak_kb": 170700,
+        "samples": 241,
         "interval_s": 0.01,
-        "peak_at_s": 2.5626,
+        "peak_at_s": 2.5515,
         "series": "experiments/store-peak/rss/1m-folded-rep2.csv",
         "instrument": "tree Pss, 0.01 ms sampler"
       },
@@ -699,14 +741,19 @@
       "query": {
         "defs": 181069,
         "def_hits": 181069,
-        "spans_out_of_file": 0
+        "spans_in_file": 3261385,
+        "spans_out_of_file": 0,
+        "strings": 181069
       },
-      "wall_ms": 2654.9797,
+      "store_rows": {
+        "defs": 181069,
+        "hir": 3261385
+      },
+      "wall_ms": 2636.8525,
       "exit": 0,
       "shape_reported": "folded",
       "error": null,
-      "overhead_mib": 88.495,
-      "overhead_vs_published_mib": 86.091,
+      "overhead_mib": 88.561,
       "peak_basis_ratio": [
         49.3,
         50.4
@@ -715,6 +762,7 @@
         103.7,
         106.1
       ],
+      "overhead_vs_published_mib": 86.158,
       "arena_basis_ratio_published_row": [
         100.7,
         103.0
@@ -728,29 +776,27 @@
         "lines": 250000,
         "shape": "path-row",
         "reps": 2,
-        "process_peak_mib": 57.029,
+        "process_peak_mib": 56.961,
         "process_peak_mib_range": [
-          56.93,
-          57.129
+          56.824,
+          57.098
         ],
         "tree_pss_mib": 55.293,
         "arena_mb": 27.858,
         "arena_mib": 26.567,
-        "published_row_mb": 30.378,
-        "overhead_mib": 30.462,
-        "overhead_vs_published_mib": 28.059,
+        "published_row_mb": null,
+        "overhead_mib": 30.394,
+        "overhead_vs_published_mib": null,
         "peak_basis_ratio": [
-          145.9,
-          149.2
+          146.0,
+          149.4
         ],
         "arena_basis_ratio": [
           313.1,
           320.3
         ],
-        "arena_basis_ratio_published_row": [
-          287.1,
-          293.7
-        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
         "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
       },
       {
@@ -758,29 +804,27 @@
         "lines": 250000,
         "shape": "folded",
         "reps": 2,
-        "process_peak_mib": 43.957,
+        "process_peak_mib": 44.044,
         "process_peak_mib_range": [
-          43.918,
-          43.996
+          43.98,
+          44.109
         ],
-        "tree_pss_mib": 42.076,
+        "tree_pss_mib": 42.244,
         "arena_mb": 21.018,
         "arena_mib": 20.044,
-        "published_row_mb": 23.538,
-        "overhead_mib": 23.913,
-        "overhead_vs_published_mib": 21.51,
+        "published_row_mb": null,
+        "overhead_mib": 24.0,
+        "overhead_vs_published_mib": null,
         "peak_basis_ratio": [
-          189.2,
-          193.6
+          188.9,
+          193.2
         ],
         "arena_basis_ratio": [
           415.0,
           424.5
         ],
-        "arena_basis_ratio_published_row": [
-          370.6,
-          379.1
-        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
         "fixture_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
       },
       {
@@ -788,17 +832,17 @@
         "lines": 500000,
         "shape": "path-row",
         "reps": 2,
-        "process_peak_mib": 111.688,
+        "process_peak_mib": 111.668,
         "process_peak_mib_range": [
-          111.641,
-          111.734
+          111.66,
+          111.676
         ],
-        "tree_pss_mib": 109.786,
+        "tree_pss_mib": 109.725,
         "arena_mb": 55.734,
         "arena_mib": 53.152,
-        "published_row_mb": 58.254,
-        "overhead_mib": 58.535,
-        "overhead_vs_published_mib": 56.132,
+        "published_row_mb": null,
+        "overhead_mib": 58.516,
+        "overhead_vs_published_mib": null,
         "peak_basis_ratio": [
           74.5,
           76.2
@@ -807,10 +851,8 @@
           156.5,
           160.1
         ],
-        "arena_basis_ratio_published_row": [
-          149.7,
-          153.2
-        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
         "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
       },
       {
@@ -818,29 +860,27 @@
         "lines": 500000,
         "shape": "folded",
         "reps": 2,
-        "process_peak_mib": 85.428,
+        "process_peak_mib": 85.565,
         "process_peak_mib_range": [
-          85.316,
-          85.539
+          85.527,
+          85.602
         ],
-        "tree_pss_mib": 83.701,
+        "tree_pss_mib": 83.728,
         "arena_mb": 42.049,
         "arena_mib": 40.101,
-        "published_row_mb": 44.569,
-        "overhead_mib": 45.327,
-        "overhead_vs_published_mib": 42.924,
+        "published_row_mb": null,
+        "overhead_mib": 45.464,
+        "overhead_vs_published_mib": null,
         "peak_basis_ratio": [
-          97.4,
-          99.6
+          97.2,
+          99.5
         ],
         "arena_basis_ratio": [
           207.4,
           212.2
         ],
-        "arena_basis_ratio_published_row": [
-          195.7,
-          200.2
-        ],
+        "arena_basis_ratio_published_row": null,
+        "metadata_bytes": null,
         "fixture_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
       },
       {
@@ -848,20 +888,20 @@
         "lines": 1000000,
         "shape": "path-row",
         "reps": 2,
-        "process_peak_mib": 220.848,
+        "process_peak_mib": 220.726,
         "process_peak_mib_range": [
-          220.766,
-          220.93
+          220.691,
+          220.762
         ],
-        "tree_pss_mib": 218.994,
+        "tree_pss_mib": 218.906,
         "arena_mb": 111.463,
         "arena_mib": 106.299,
         "published_row_mb": 113.983,
-        "overhead_mib": 114.549,
-        "overhead_vs_published_mib": 112.146,
+        "overhead_mib": 114.427,
+        "overhead_vs_published_mib": 112.024,
         "peak_basis_ratio": [
           37.7,
-          38.5
+          38.6
         ],
         "arena_basis_ratio": [
           78.3,
@@ -871,6 +911,7 @@
           76.5,
           78.3
         ],
+        "metadata_bytes": 2520000,
         "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
       },
       {
@@ -878,20 +919,20 @@
         "lines": 1000000,
         "shape": "folded",
         "reps": 2,
-        "process_peak_mib": 168.565,
+        "process_peak_mib": 168.7,
         "process_peak_mib_range": [
-          168.438,
-          168.691
+          168.641,
+          168.758
         ],
-        "tree_pss_mib": 166.743,
+        "tree_pss_mib": 166.738,
         "arena_mb": 84.092,
         "arena_mib": 80.197,
         "published_row_mb": 86.612,
-        "overhead_mib": 88.368,
-        "overhead_vs_published_mib": 85.964,
+        "overhead_mib": 88.503,
+        "overhead_vs_published_mib": 86.099,
         "peak_basis_ratio": [
           49.3,
-          50.5
+          50.4
         ],
         "arena_basis_ratio": [
           103.7,
@@ -901,14 +942,15 @@
           100.7,
           103.0
         ],
+        "metadata_bytes": 2520000,
         "fixture_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
       }
     ],
     "slope": {
       "path-row": {
         "model": "peak_mib = intercept_mib + slope_mib_per_mloc * lines_mloc",
-        "slope_mib_per_mloc": 218.41,
-        "intercept_mib": 2.449,
+        "slope_mib_per_mloc": 218.319,
+        "intercept_mib": 2.432,
         "rungs": [
           250000,
           500000,
@@ -916,9 +958,9 @@
         ],
         "held_out": {
           "lines": 1000000,
-          "measured_mib": 220.848,
-          "predicted_mib": 221.006,
-          "residual_pct": 0.07,
+          "measured_mib": 220.726,
+          "predicted_mib": 221.082,
+          "residual_pct": 0.16,
           "trained_on": [
             250000,
             500000
@@ -927,8 +969,8 @@
       },
       "folded": {
         "model": "peak_mib = intercept_mib + slope_mib_per_mloc * lines_mloc",
-        "slope_mib_per_mloc": 166.163,
-        "intercept_mib": 2.388,
+        "slope_mib_per_mloc": 166.217,
+        "intercept_mib": 2.477,
         "rungs": [
           250000,
           500000,
@@ -936,9 +978,9 @@
         ],
         "held_out": {
           "lines": 1000000,
-          "measured_mib": 168.565,
-          "predicted_mib": 168.37,
-          "residual_pct": -0.12,
+          "measured_mib": 168.7,
+          "predicted_mib": 168.607,
+          "residual_pct": -0.06,
           "trained_on": [
             250000,
             500000
@@ -955,10 +997,10 @@
       "rows": [
         {
           "shape": "path-row",
-          "store_process_peak_mib": 220.848,
+          "store_process_peak_mib": 220.726,
           "peak_basis_ratio": [
             37.7,
-            38.5
+            38.6
           ],
           "store_arena_mib": 106.299,
           "store_arena_plus_metadata_mib": 108.703,
@@ -973,10 +1015,10 @@
         },
         {
           "shape": "folded",
-          "store_process_peak_mib": 168.565,
+          "store_process_peak_mib": 168.7,
           "peak_basis_ratio": [
             49.3,
-            50.5
+            50.4
           ],
           "store_arena_mib": 80.197,
           "store_arena_plus_metadata_mib": 82.6,
