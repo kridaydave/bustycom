@@ -337,16 +337,157 @@
    "host": "poopmachine"
   }
  ],
- "units": {
-  "per_instance_kb": 1.963,
-  "per_instance_kb_at_12k": 1.004,
-  "per_root_kb": 4.548,
-  "per_stmt_per_instance_kb": 0.5264,
-  "per_distinct_type_kb_depth3": 0.935,
-  "per_distinct_type_kb_depth5": 6.685,
-  "noise_floor_kb": 2480,
-  "per_depth_mb": -0.61
- },
+ "units": [
+  {
+   "what": "an instance, in the window",
+   "basis": "6,000 instances against 0, at 12,000 roots",
+   "delta_kb": 11776.0,
+   "units": 6000,
+   "kb_per_unit": 1.9627,
+   "spread_kb": 136,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d1-s2",
+    "n0-p12000-d1-s2"
+   ]
+  },
+  {
+   "what": "an instance, at 12,000 instances",
+   "basis": "12,000 instances against 0, at 12,000 roots",
+   "delta_kb": 12052.5,
+   "units": 12000,
+   "kb_per_unit": 1.0044,
+   "spread_kb": 32,
+   "clears": true,
+   "cells": [
+    "n12000-p0-d1-s2",
+    "n0-p12000-d1-s2"
+   ]
+  },
+  {
+   "what": "a plain root",
+   "basis": "12,000 roots against 6,000, at 3,000 instances",
+   "delta_kb": 27289.6,
+   "units": 6000,
+   "kb_per_unit": 4.5483,
+   "spread_kb": 1124,
+   "clears": true,
+   "cells": [
+    "n3000-p9000-d1-s2",
+    "n3000-p3000-d1-s2"
+   ]
+  },
+  {
+   "what": "a statement of an instance's body",
+   "basis": "32 against 8 statements, at 6,000 instances",
+   "delta_kb": 75806.7,
+   "units": 144000,
+   "kb_per_unit": 0.5264,
+   "spread_kb": 420,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d1-s32",
+    "n6000-p6000-d1-s8"
+   ]
+  },
+  {
+   "what": "a distinct type argument, depth 3 held",
+   "basis": "512 against 8 distinct arguments, at 6,000 instances",
+   "delta_kb": 471.0,
+   "units": 504,
+   "kb_per_unit": 0.9346,
+   "spread_kb": 456,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d512-s2-k3",
+    "n6000-p6000-d8-s2-k3"
+   ]
+  },
+  {
+   "what": "a distinct type argument, depth 5 held",
+   "basis": "6,000 against 512 distinct arguments, at 6,000 instances",
+   "delta_kb": 36689.9,
+   "units": 5488,
+   "kb_per_unit": 6.6855,
+   "spread_kb": 2172,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d6000-s2-k5",
+    "n6000-p6000-d512-s2-k5"
+   ]
+  },
+  {
+   "what": "a level of type nesting, at 8 distinct types",
+   "basis": "depth 4 against depth 1, at 6,000 instances",
+   "delta_kb": -624.6,
+   "units": 3,
+   "kb_per_unit": -208.2133,
+   "spread_kb": 2480,
+   "clears": false,
+   "cells": [
+    "n6000-p6000-d8-s2-k4",
+    "n6000-p6000-d8-s2-k1"
+   ]
+  }
+ ],
+ "artifact_index": [
+  {
+   "file": "cells-tier-250000.json",
+   "what": "three arms at 250k: window ledger, every rep, the pass table, the mono-item census"
+  },
+  {
+   "file": "cells-tier-500000.json",
+   "what": "the same at 500k"
+  },
+  {
+   "file": "cells-tier-1000000.json",
+   "what": "the same at 1M, plus the generic arm's census at that rung"
+  },
+  {
+   "file": "cells-12k.json",
+   "what": "the construction sweep at 12,000 roots: 12 cells"
+  },
+  {
+   "file": "cells-types.json",
+   "what": "the distinct-type axis at fixed type depth: 6 cells"
+  },
+  {
+   "file": "cells-types5.json",
+   "what": "the distinct-type axis at depth 5: 3 cells"
+  },
+  {
+   "file": "split.json",
+   "what": "the split, the per-unit rows, the store rows and the noise block \u2014 this page is rendered from it"
+  },
+  {
+   "file": "scripts/gen_cell.py",
+   "what": "one sweep cell: instances, distinct type arguments, plain roots, statements"
+  },
+  {
+   "file": "scripts/arms.py",
+   "what": "one cell or arm: the `-Ztime-passes` ledger, `ru_maxrss`, the sampler and the census"
+  },
+  {
+   "file": "scripts/sweep.py",
+   "what": "one rung of the construction sweep, reps interleaved across cells"
+  },
+  {
+   "file": "scripts/tier_probe.py",
+   "what": "the tier's three arms, interleaved, refusing a crate mismatch"
+  },
+  {
+   "file": "scripts/remote.py",
+   "what": "runs `tier_probe.py` on a Colab session with this checkout's own files"
+  },
+  {
+   "file": "scripts/split.py",
+   "what": "reduces everything into `split.json` and renders this page; `--check` re-derives and compares"
+  },
+  {
+   "file": "reproduce.sh",
+   "what": "renders the tiers, checks parity, re-runs, and checks the fresh run against the record"
+  }
+ ],
  "tiers": {
   "250000": {
    "lines": 250000,
@@ -391,6 +532,10 @@
    "floor_mb": 117.72,
    "set_mb": 85.67,
    "map_window_mb": 260.33,
+   "map_pre_codegen": {
+    "peak_mb": 1608.0,
+    "resident_mb": 1554.13
+   },
    "map_own_delta_mb": 129.05,
    "generic_window_source": "measured: this directory's arm",
    "map_vs_probe_pct": -0.108,
@@ -443,6 +588,10 @@
    "floor_mb": 230.78,
    "set_mb": 153.74,
    "map_window_mb": 505.57,
+   "map_pre_codegen": {
+    "peak_mb": 3108.0,
+    "resident_mb": 2970.17
+   },
    "map_own_delta_mb": 246.69,
    "generic_window_source": "measured: this directory's arm",
    "map_vs_probe_pct": -0.127,
@@ -495,6 +644,10 @@
    "floor_mb": 451.09,
    "set_mb": 304.79,
    "map_window_mb": 994.43,
+   "map_pre_codegen": {
+    "peak_mb": 6093.5,
+    "resident_mb": 5787.46
+   },
    "map_own_delta_mb": 485.82,
    "generic_window_source": "carried: experiments/frontend-1m/map.json",
    "map_vs_probe_pct": null,
@@ -503,6 +656,11 @@
    "floor_share_pct": 45.4,
    "set_share_pct": 30.6,
    "clones_share_pct": 24.0,
+   "map_share_of_peak_pct": 16.3,
+   "map_share_of_resident_pct": 17.2,
+   "clones_carried": true,
+   "host_name": "085ca4e9b572",
+   "host_mem_mb": 12975.51171875,
    "store_type_share_pct": 0.33,
    "set_bytes_per_instance": 1249.0,
    "clones_bytes_per_instance": 711.0

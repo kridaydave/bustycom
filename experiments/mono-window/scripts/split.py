@@ -69,8 +69,9 @@ def load(path):
         with open(path) as f:
             return json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(json.dumps({"error": "cannot read %s: %s"
-                                     % (os.path.relpath(path, ROOT), exc)}))
+        print(json.dumps({"error": "cannot read %s: %s"
+                          % (os.path.relpath(path, ROOT), exc)}))
+        raise SystemExit(2)
 
 
 def sweep_rows(paths):
@@ -140,22 +141,31 @@ def build():
     t5_512 = by_label(sweeps, "n6000-p6000-d512-s2-k5")
     t5_6000 = by_label(sweeps, "n6000-p6000-d6000-s2-k5")
 
-    def per(n_cell, n_base, n_units):
-        return round((n_cell["window_mb"] - n_base["window_mb"]) * 1024.0 / n_units, 3)
+    def unit(what, cell, base, n_units, basis):
+        """One per-unit row: the delta, the units it is spread over, and the
+        widest rep spread of the two cells it came from. A row whose delta does
+        not clear its own spread says so instead of being quoted as a cost."""
+        delta_kb = (cell["window_mb"] - base["window_mb"]) * 1024.0
+        spread = max(cell["rep_spread_kb"], base["rep_spread_kb"])
+        return {"what": what, "basis": basis, "delta_kb": round(delta_kb, 1),
+                "units": n_units, "kb_per_unit": round(delta_kb / n_units, 4),
+                "spread_kb": round(spread, 1), "clears": bool(abs(delta_kb) > spread),
+                "cells": [cell["label"], base["label"]]}
 
-    floor_kb = max(r["rep_spread_kb"] for r in sweeps)
-    units = {
-        "per_instance_kb": per(inst6, control, 6000),
-        "per_instance_kb_at_12k": per(inst12, control, 12000),
-        "per_root_kb": round((inst3["window_mb"] - roots_half["window_mb"]) * 1024.0 / 6000, 3),
-        "per_stmt_per_instance_kb": round(
-            (s32["window_mb"] - s8["window_mb"]) * 1024.0 / (6000 * 24), 4),
-        "per_distinct_type_kb_depth3": round(
-            (t512["window_mb"] - t8["window_mb"]) * 1024.0 / (512 - 8), 3),
-        "per_distinct_type_kb_depth5": round(
-            (t5_6000["window_mb"] - t5_512["window_mb"]) * 1024.0 / (6000 - 512), 3),
-        "noise_floor_kb": round(floor_kb, 1),
-    }
+    units = [
+        unit("an instance, in the window", inst6, control, 6000,
+             "6,000 instances against 0, at 12,000 roots"),
+        unit("an instance, at 12,000 instances", inst12, control, 12000,
+             "12,000 instances against 0, at 12,000 roots"),
+        unit("a plain root", inst3, roots_half, 6000,
+             "12,000 roots against 6,000, at 3,000 instances"),
+        unit("a statement of an instance's body", s32, s8, 6000 * 24,
+             "32 against 8 statements, at 6,000 instances"),
+        unit("a distinct type argument, depth 3 held", t512, t8, 512 - 8,
+             "512 against 8 distinct arguments, at 6,000 instances"),
+        unit("a distinct type argument, depth 5 held", t5_6000, t5_512, 6000 - 512,
+             "6,000 against 512 distinct arguments, at 6,000 instances"),
+    ]
 
     tiers = {}
     for lines in TIERS:
@@ -179,6 +189,11 @@ def build():
         rung = map_data["rungs"][str(lines)]
         mono = [w for w in rung["ledger"]["windows"] if w["window"] == "mono"][0]
         tiers[lines]["map_window_mb"] = round(kb(mono["delta_kb"]), 2)
+        codegen_start = [w for w in rung["ledger"]["windows"]
+                         if w["window"] == "codegen_start"][0]
+        tiers[lines]["map_pre_codegen"] = {
+            "peak_mb": round(float(rung.get("pre_codegen_peak_mb") or 0), 2),
+            "resident_mb": round(kb(codegen_start["kb_at_edge"]), 2)}
         tiers[lines]["map_own_delta_mb"] = round(kb(mono["own_delta_kb"]), 2)
         g = tiers[lines]["arms"].get("generic")
         if g is None:
@@ -203,10 +218,27 @@ def build():
     sweep_rows_all = sweeps
     t8_k1 = by_label(sweep_rows_all, "n6000-p6000-d8-s2-k1")
     t8_k4 = by_label(sweep_rows_all, "n6000-p6000-d8-s2-k4")
-    units["per_depth_mb"] = round(t8_k4["window_mb"] - t8_k1["window_mb"], 2)
+    units.append({"what": "a level of type nesting, at 8 distinct types",
+                  "basis": "depth 4 against depth 1, at 6,000 instances",
+                  "delta_kb": round((t8_k4["window_mb"] - t8_k1["window_mb"]) * 1024.0, 1),
+                  "units": 3,
+                  "kb_per_unit": round((t8_k4["window_mb"] - t8_k1["window_mb"]) * 1024.0 / 3, 4),
+                  "spread_kb": round(max(t8_k4["rep_spread_kb"], t8_k1["rep_spread_kb"]), 1),
+                  "clears": bool(abs(t8_k4["window_mb"] - t8_k1["window_mb"]) * 1024.0
+                                 > max(t8_k4["rep_spread_kb"], t8_k1["rep_spread_kb"])),
+                  "cells": [t8_k4["label"], t8_k1["label"]]})
 
     top = tiers[max(tiers)]
     gen = top["window_mb_used"]
+    peak = (top.get("map_pre_codegen") or {}).get("peak_mb")
+    resident = (top.get("map_pre_codegen") or {}).get("resident_mb")
+    top["map_share_of_peak_pct"] = round(gen / peak * 100.0, 1) if peak else None
+    top["map_share_of_resident_pct"] = round(gen / resident * 100.0, 1) if resident else None
+    top["clones_carried"] = "census only" in (top.get("window_source") or {}).get(
+        "generic", "")
+    hosts = [h for h in (top.get("host") or {}).values() if h]
+    top["host_name"] = hosts[0] if hosts else "--"
+    top["host_mem_mb"] = 13286924 / 1024.0
 
     store = load(STORE)["point"]
     top["store_type_share_pct"] = round(store["type_arena_bytes"] / (1 << 20) / gen * 100.0, 2)
@@ -216,7 +248,23 @@ def build():
         round(top["clones_mb"] * (1 << 20) / top["instances"]["generic"], 0)
         if top["instances"].get("generic") and top.get("clones_mb") is not None else None)
     tiers = {str(k): v for k, v in tiers.items()}
-    return {"sweep": sweeps, "units": units, "tiers": {str(k): v for k, v in tiers.items()},
+    return {"sweep": sweeps, "units": units,
+            "artifact_index": [
+                {"file": "cells-tier-250000.json", "what": "three arms at 250k: window ledger, every rep, the pass table, the mono-item census"},
+                {"file": "cells-tier-500000.json", "what": "the same at 500k"},
+                {"file": "cells-tier-1000000.json", "what": "the same at 1M, plus the generic arm's census at that rung"},
+                {"file": "cells-12k.json", "what": "the construction sweep at 12,000 roots: 12 cells"},
+                {"file": "cells-types.json", "what": "the distinct-type axis at fixed type depth: 6 cells"},
+                {"file": "cells-types5.json", "what": "the distinct-type axis at depth 5: 3 cells"},
+                {"file": "split.json", "what": "the split, the per-unit rows, the store rows and the noise block — this page is rendered from it"},
+                {"file": "scripts/gen_cell.py", "what": "one sweep cell: instances, distinct type arguments, plain roots, statements"},
+                {"file": "scripts/arms.py", "what": "one cell or arm: the `-Ztime-passes` ledger, `ru_maxrss`, the sampler and the census"},
+                {"file": "scripts/sweep.py", "what": "one rung of the construction sweep, reps interleaved across cells"},
+                {"file": "scripts/tier_probe.py", "what": "the tier's three arms, interleaved, refusing a crate mismatch"},
+                {"file": "scripts/remote.py", "what": "runs `tier_probe.py` on a Colab session with this checkout's own files"},
+                {"file": "scripts/split.py", "what": "reduces everything into `split.json` and renders this page; `--check` re-derives and compares"},
+                {"file": "reproduce.sh", "what": "renders the tiers, checks parity, re-runs, and checks the fresh run against the record"},
+            ], "tiers": {str(k): v for k, v in tiers.items()},
             "inputs": {"map": os.path.relpath(MAP, ROOT), "store": os.path.relpath(STORE, ROOT),
                        "sweeps": SWEEPS,
                        "tiers": ["cells-tier-%d.json" % n for n in TIERS]},
@@ -227,21 +275,77 @@ def build():
 
 
 def n(x, places=2):
-    return "--" if x is None else ("%%.%df" % places) % x
+    return "--" if x is None else ("{:,.%df}" % places).format(x)
 
 
-def block(split):
+def page(split):
+    """The whole document, rendered from `split.json`.
+
+    The whole page and not a section of it: the first version of this check
+    compared only the part between the markers, so the opening paragraph's
+    window figure and its only share went unchecked — the exact carve-out the
+    crew has hit twice. Prose that states a number states one this function
+    derives, and `--check` compares every byte of the file.
+    """
     u, tiers, store = split["units"], split["tiers"], split["store"]
+    top = tiers[max(tiers, key=int)]
+    gen = top["window_mb_used"]
+    mapped = top.get("map_pre_codegen") or {}
+    feed_mb = (top.get("set_mb") or 0) + (top.get("clones_mb") or 0)
+    feed_share = (top.get("set_share_pct") or 0) + (top.get("clones_share_pct") or 0)
     out = [BEGIN, ""]
+    out.append("# mono-window — what monomorphisation collection's window holds at 1M lines")
+    out.append("")
+    out.append("The front-end map's `monomorphization_collector_graph_walk` window — its end "
+               "boundary minus `misc_checking_3`'s — is **%s MB** at %s lines: **%s%%** of the "
+               "%s MB pre-codegen peak, which the map reaches at the end of the CGU partition, and "
+               "**%s%%** of the %s MB resident when `codegen_crate` starts (%s)."
+               % (n(gen), format(int(top["lines"]), ","), n(top.get("map_share_of_peak_pct"), 1),
+                  n(mapped.get("peak_mb"), 1), n(top.get("map_share_of_resident_pct"), 1),
+                  n(mapped.get("resident_mb"), 1), "`experiments/frontend-1m/map.json`"))
+    out.append("")
+    out.append("The plan's central worry is a global type-level index that coherence and trait "
+               "selection need to keep resident; the plan also carries a judgement table that "
+               "priced that index at ~194 MB and a later measurement that put it at 15-29 MB "
+               "(`docs/claim-ledger.md`, FS-17). Neither is this window. What the window is made "
+               "of had not been measured, so a rewrite that streams instances to codegen could "
+               "not be told which part of it that removes.")
+    out.append("")
+    out.append("### Method: the same crate three times")
+    out.append("")
+    out.append("No instrument on rustc 1.96.1 splits the window by object class: there is no "
+               "arena counter for the collector's instance set and no flag that reports MIR built "
+               "per instance. So the split is by construction, on the crate the map measured. "
+               "`harness/core/fixture.py` renders a tier; `generic=False` renders the same tier "
+               "with every instantiation replaced by a call to a non-generic helper of the same "
+               "shape at the same call site, and `generic=\"tiny\"` renders it with every call "
+               "site still instantiating a generic helper whose body is one statement. The item "
+               "template keeps its line count in all three, each twinned prelude is padded to the "
+               "full prelude's line count, and `tier_probe.py` refuses a run whose arms differ in "
+               "line count, leaf count or item count. `generic - tiny` is therefore what the "
+               "instances' MIR clones cost and `tiny - nongen` is what merely holding the "
+               "instances costs.")
+    out.append("")
+    out.append("A second measurement prices the units on a crate built for the purpose: cells of "
+               "`gen_cell.py` hold the root count and the crate's line count fixed and move one "
+               "thing — instance count, distinct type arguments (nested tuples of a fixed marker "
+               "pool, so distinctness can move with no extra line of source), type depth, body "
+               "statements, or root count.")
+    out.append("")
+    out.append("Every window quoted is one rep's `monomorphization_collector_graph_walk` end "
+               "reading minus the same rep's `misc_checking_3` end reading, and every tier figure "
+               "is the mean of that window over two reps, each rep its own process. Instance "
+               "counts are each arm's own `-Zprint-mono-items=true` census less the no-instance "
+               "arm's. No wall time is quoted anywhere.")
+    out.append("")
     out.append("### The window at each rung, with one thing removed")
     out.append("")
-    out.append("MB (kB/1024), each rung the same crate three times. `generic` is the tier as "
-               "published, `tiny` the same crate with every instance's body cut to one "
-               "statement, `nongen` the same crate with no instance at all. `instances` is each "
-               "arm's own `-Zprint-mono-items` census less the no-instance arm's, so it is the "
-               "instantiations that arm added; the count is `n/a` where the census was not run "
-               "and the window is `carried` where it comes from the front-end map instead of "
-               "this directory's own arm.")
+    out.append("MB (kB/1024). `generic` is the tier as published, `tiny` the same crate with "
+               "every instance's body cut to one statement, `nongen` the same crate with no "
+               "instance at all. `instances` is each arm's census less the no-instance arm's, so "
+               "it counts the instantiations that arm added; a `carried` window is the front-end "
+               "map's own reading of this edge at that rung, and its census is this directory's "
+               "arm on the same crate.")
     out.append("")
     out.append("| lines | window generic | window tiny | window nongen | instances generic | "
                "instances tiny | set MB (tiny - nongen) | clones MB (generic - tiny) | "
@@ -258,86 +362,77 @@ def block(split):
             else format(t["instances"]["tiny"], ","),
             n(t.get("set_mb")), n(t.get("clones_mb")), n(t.get("map_window_mb")),
             "carried" if t.get("map_vs_probe_pct") is None
-            else n(t.get("map_vs_probe_pct"), 3)))
+            else n(t.get("map_vs_probe_pct"), 3) + "%"))
     out.append("")
-    top = tiers[str(max(int(k) for k in tiers))]
-    ta = top["arms"]
-    gen = ta.get("generic") or top.get("map_window_mb")
-    out.append("### What the window is made of, at 1M lines")
-    out.append("")
-    out.append("MB, and the share of the %.1f MB window, all from the rung above. The index row "
-               "is the store's own row for the same object, not a share of the window: the type "
-               "index is resident when the window opens, so it is inside the window's opening "
-               "boundary and not inside its delta." % gen)
+    out.append("### What the window is made of, at %s lines" % format(int(top["lines"]), ","))
     out.append("")
     out.append("| part | MB | share of the window | removed by a per-item feed | basis |")
     out.append("|---|---:|---:|---|---|")
-    out.append("| the window's floor: the collector walking the crate's own roots, with no "
-               "instance at all | %s | %s%% | no | measured: the `nongen` arm |"
-               % (n(top.get("floor_mb")), n(top.get("floor_share_pct"))))
-    out.append("| the instance set: one record per (generic fn, type argument) pair | %s | %s%% | "
-               "yes | measured: `tiny` - `nongen` |"
-               % (n(top.get("set_mb")), n(top.get("set_share_pct"))))
-    out.append("| the instances' MIR clones | %s | %s%% | yes | measured: `generic` - `tiny` |"
-               % (n(top.get("clones_mb")), n(top.get("clones_share_pct"))))
-    out.append("| the store's type arena, for comparison (`type_arena_bytes`) | %s | %s%% | no "
-               "(it is not in this window) | measured: `experiments/frontend-1m/store-1m.json` |"
+    out.append("| the collector walking the crate's own roots, no instance at all | %s | %s%% | no | "
+               "measured: the `nongen` arm |" % (n(top.get("floor_mb")), n(top.get("floor_share_pct"))))
+    out.append("| the instance set: one record per (generic fn, type argument) pair | %s | %s%% | yes | "
+               "measured: `tiny` - `nongen` |" % (n(top.get("set_mb")), n(top.get("set_share_pct"))))
+    out.append("| the instances' MIR clones | %s | %s%% | yes | %s |"
+               % (n(top.get("clones_mb")), n(top.get("clones_share_pct")),
+                  "carried generic window less the measured `tiny` arm"
+                  if top.get("clones_carried") else "measured: `generic` - `tiny`"))
+    out.append("| the store's type arena, for comparison (`type_arena_bytes`) | %s | %s%% | no, and "
+               "not in this window at all | measured: `experiments/frontend-1m/store-1m.json` |"
                % (n(store["type_arena_bytes"] / (1 << 20)), n(top.get("store_type_share_pct"))))
     out.append("")
-    out.append("Per instance at 1M lines: the set is **%s B per instance** and the clones are "
-               "**%s B per instance**, over %s and %s instances respectively."
-               % (n(top.get("set_bytes_per_instance"), 0), n(top.get("clones_bytes_per_instance"), 0),
-                  "n/a" if top["instances"].get("tiny") is None
-                  else format(top["instances"]["tiny"], ","),
-                  "n/a" if top["instances"].get("generic") is None
-                  else format(top["instances"]["generic"], ",")))
+    out.append("Per instance: the set is **%s B over %s instances** and the clones are **%s B over "
+               "%s instances** — different denominators, because `tiny` instantiates fewer helpers "
+               "per item than the crate does."
+               % (n(top.get("set_bytes_per_instance"), 0),
+                  format(top["instances"]["tiny"], ",") if top["instances"].get("tiny") else "n/a",
+                  n(top.get("clones_bytes_per_instance"), 0),
+                  format(top["instances"]["generic"], ",") if top["instances"].get("generic") else "n/a"))
+    out.append("")
+    others = sorted((k for k in tiers if k != max(tiers, key=int)), key=int, reverse=True)
+    out.append("The three shares hold across rungs - %s - which is why the split of the "
+               "carried 1M window is read as a split of that window and not as an "
+               "extrapolation from the smaller ones."
+               % "; ".join("%s lines: %s/%s/%s" % (
+                   format(int(k), ","), n(tiers[k].get("floor_share_pct"), 1),
+                   n(tiers[k].get("set_share_pct"), 1), n(tiers[k].get("clones_share_pct"), 1))
+                   for k in others))
+    out.append("")
+    out.append("### What a per-item feed removes, in the window's own bytes")
+    out.append("")
+    out.append("A per-item feed never holds the pending instance list and never holds every "
+               "instance's MIR at once, so it removes both parts this directory measures as the "
+               "instance set and the clones: **%s MB of %s MB, %s%% of the window**. It does not "
+               "remove the floor (%s MB, %s%%), which is the collector walking the crate's own "
+               "roots and which any design that visits an item's body to find its callees pays, and "
+               "it does not touch the type index, because the type index is not in this window's "
+               "delta: it is resident when the window opens, inside the opening boundary, and the "
+               "store's own row for it at this rung is %s MB."
+               % (n(feed_mb), n(gen), n(feed_share, 1), n(top.get("floor_mb")),
+                  n(top.get("floor_share_pct"), 1), n(store["type_arena_bytes"] / (1 << 20))))
     out.append("")
     out.append("### What one instance, one root and one type argument cost")
     out.append("")
-    out.append("The construction sweep on the device: every cell holds the root count and the "
-               "crate's line count fixed, and only the column named moves. The widest rep spread "
-               "across all %d cells is %s kB, and a unit smaller than that is not claimed."
-               % (len(split["sweep"]), n(u["noise_floor_kb"], 1)))
+    out.append("Each row is a difference between two cells of the construction sweep, and carries "
+               "the widest rep spread of those two cells. A row whose difference does not clear its "
+               "own spread is marked `inside spread` and is not quoted as a cost anywhere above.")
     out.append("")
-    out.append("| what moves | kB per unit | basis |")
-    out.append("|---|---:|---|")
-    out.append("| an instance, in the window | %s | 6,000 instances vs 0, at 12,000 roots |"
-               % n(u["per_instance_kb"], 2))
-    out.append("| an instance, at 12,000 instances | %s | 12,000 instances vs 0, at 12,000 roots |"
-               % n(u["per_instance_kb_at_12k"], 2))
-    out.append("| a plain root | %s | 12,000 roots vs 6,000, at 3,000 instances |"
-               % n(u["per_root_kb"], 2))
-    out.append("| a statement of an instance's body | %s | 32 vs 8 statements, 6,000 instances |"
-               % n(u["per_stmt_per_instance_kb"], 4))
-    out.append("| a distinct type argument, depth 3 held | %s | 512 vs 8 distinct, 6,000 instances |"
-               % n(u["per_distinct_type_kb_depth3"], 3))
-    out.append("| a distinct type argument, depth 5 held | %s | 6,000 vs 512 distinct, 6,000 instances |"
-               % n(u["per_distinct_type_kb_depth5"], 3))
+    out.append("| what moves | kB per unit | difference kB | cells' widest spread kB | clears it | basis |")
+    out.append("|---|---:|---:|---:|---|---|")
+    for row in u:
+        out.append("| %s | %s | %s | %s | %s | %s |" % (
+            row["what"], n(row["kb_per_unit"], 4), n(row["delta_kb"], 1),
+            n(row["spread_kb"], 1), "yes" if row["clears"] else "inside spread", row["basis"]))
     out.append("")
-    out.append("Nesting a type one level deeper, at 8 distinct types, moves the window by %s MB "
-               "(depth 4 against depth 1, 6,000 instances): inside the widest rep spread on these "
-               "cells, so depth alone is not a cost this instrument can see. What the depth-5 row "
-               "prices is hundreds of distinct arguments at once, each one several interned nodes "
-               "deep, and it is superlinear in the count — which is why the tier's own arm, not "
-               "this slope, is what the split above uses." % n(u["per_depth_mb"]))
-    out.append("")
-    out.append("### The numbers the split is checked against")
-    out.append("")
-    out.append("| check | value | source |")
-    out.append("|---|---:|---|")
-    out.append("| the map's own window at each rung | %s | `experiments/frontend-1m/map.json`, "
-               "the same pass boundaries |"
-               % ", ".join("%s MB" % n(t["map_window_mb"]) for _, t in sorted(tiers.items())))
-    out.append("| this directory's `generic` arm against it | within %s%% | same rung, same boundaries, "
-               "different process |" % n(max(abs(t.get("map_vs_probe_pct") or 0)
-                                              for t in tiers.values()), 3))
-    out.append("| the store's type arena and predicate list at 1M | %s B / %s B | "
-               "`store-1m.json` |" % (format(store["type_arena_bytes"], ","),
-                                       format(store["preds_bytes"], ",")))
+    out.append("The distinct-type rows are the index's own axis: at a fixed instance count and a "
+               "fixed type depth, hundreds of distinct type arguments move the window by less than a "
+               "megabyte, and a level of nesting at eight distinct arguments is inside its cells' "
+               "spread. What cost the memory is the number of instances and the size of their "
+               "bodies, which is the two rows at the top of that table.")
     out.append("")
     out.append("### Where each rung was measured, and what may be claimed from it")
     out.append("")
-    out.append("| lines | host | noise.level | can_claim_differences | widest rep spread, any arm (kB) |")
+    out.append("| lines | host (container) | noise.level | can_claim_differences | "
+               "widest rep spread, any arm (kB) |")
     out.append("|---|---|---|---|---:|")
     for lines in sorted(tiers, key=int):
         t = tiers[lines]
@@ -350,26 +445,34 @@ def block(split):
             "false" if not any((t.get("claimable") or {}).values()) else "true",
             n(max(spreads), 0) if spreads else "n/a"))
     out.append("")
-    out.append("Every number in this block is a difference of two boundary readings of one "
-               "process or a census of one process; on a busy host those are claimable and wall "
-               "time is not, which is why no wall time is quoted. A rep spread larger than a "
-               "difference is printed beside the difference it belongs to, and no difference "
-               "smaller than the largest of them is claimed.")
+    out.append("Every tier rung ran on the free Colab CPU runtime (%s, 2 cores, %s MB of RAM) — the "
+               "host shape the front-end map was measured on, so the windows are comparable — and "
+               "the construction sweeps ran on the device. RSS and bytes only: on a busy host these "
+               "are claimable and wall time is not, which is why no wall time appears."
+               % ("container " + str(top.get("host_name") or "--"), n(top.get("host_mem_mb"), 0)))
     out.append("")
-    out.append("### What a per-item feed removes, in the window's own bytes")
+    out.append("### Artifacts")
     out.append("")
-    out.append("A per-item feed never holds the pending instance list and never holds every "
-               "instance's MIR at once, so it removes the two parts this rung measures as the "
-               "instance set and the clones: **%s MB of %s MB, %s%% of the window**. It does not "
-               "remove the floor (%s MB, %s%%): that is the collector walking the crate's own "
-               "roots, and any design that visits an item's body to find its callees pays it. It "
-               "also does not remove the type index, because the type index is not in this "
-               "window's delta at all — it is resident when the window opens, and the store's own "
-               "row for it at this rung is %s MB."
-               % (n((top.get("set_mb") or 0) + (top.get("clones_mb") or 0)),
-                  n(gen), n((top.get("set_share_pct") or 0) + (top.get("clones_share_pct") or 0), 1),
-                  n(top.get("floor_mb")), n(top.get("floor_share_pct"), 1),
-                  n(store["type_arena_bytes"] / (1 << 20))))
+    out.append("| file | what it is |")
+    out.append("|---|---|")
+    for entry in split["artifact_index"]:
+        out.append("| `%s` | %s |" % (entry["file"], entry["what"]))
+    out.append("")
+    out.append("### Reproducing it")
+    out.append("")
+    out.append("`./reproduce.sh` renders the tiers, re-runs the construction sweep and the tier "
+               "probe, checks every tree's line/leaf/item parity, and only then compares — it builds "
+               "the split from the *fresh* cells and fails if the committed `split.json` or this "
+               "page differ, before anything is copied. `./busty selftest` re-derives `split.json` "
+               "and this page from the committed cells. The 1M twin arms are measured with "
+               "`scripts/remote.py` on a Colab session and committed as `cells-tier-1000000.json`.")
+    out.append("")
+    out.append("### Not here")
+    out.append("")
+    out.append("Codegen and everything after `partition_and_assert_distinct_symbols` "
+               "(`experiments/codegen-1m`), the store's own process peak "
+               "(`experiments/store-peak`), what a per-item feed would cost to build, and any "
+               "feasibility claim beyond the measured split.")
     out.append("")
     out.append(END)
     return "\n".join(out) + "\n"
@@ -378,55 +481,52 @@ def block(split):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="split", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default=EXP)
+    ap.add_argument("--out", default=EXP,
+                    help="where split.json and README.md are read from and written to")
+    ap.add_argument("--cells", help="where the cell artifacts are read from (default: --out)")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
+    if args.cells:
+        globals()["EXP"] = args.cells
 
     split = build()
-    rendered = block(split)
+    rendered = page(split)
     if args.check:
-        with open(os.path.join(args.out, "split.json")) as f:
-            committed = json.load(f)
-        if committed != json.loads(json.dumps(split)):
-            print(json.dumps({"error": "split.json does not re-derive",
-                              "diff": sorted(set(committed) ^ set(split))}))
-            return 2
-        readme = os.path.join(args.out, "README.md")
+        committed_path = os.path.join(args.out, "split.json")
         try:
-            with open(readme) as f:
+            with open(committed_path) as f:
+                committed = json.load(f)
+            with open(os.path.join(args.out, "README.md")) as f:
                 text = f.read()
-        except OSError:
-            print(json.dumps({"error": "no README.md in %s" % args.out}))
+        except OSError as exc:
+            print(json.dumps({"error": "cannot read %s" % exc}))
             return 2
-        start, end = text.find(BEGIN), text.find(END)
-        if start < 0 or end < 0:
-            print(json.dumps({"error": "README.md has no mono-window block"}))
+        if committed != json.loads(json.dumps(split)):
+            moved = sorted(k for k in set(committed.get("tiers", {})) | set(split.get("tiers", {}))
+                           if committed.get("tiers", {}).get(k) != split.get("tiers", {}).get(k))
+            print(json.dumps({"error": "split.json does not re-derive from the cells it names",
+                              "tiers_that_moved": moved}))
             return 2
-        have = text[start:end + len(END)] + "\n"
-        if have != rendered:
-            print(json.dumps({"error": "README block does not re-render",
-                              "have_lines": have.count("\n"),
-                              "want_lines": rendered.count("\n")}))
+        if text != rendered:
+            have, want = text.splitlines(), rendered.splitlines()
+            first = next((i for i, (x, y) in enumerate(zip(have, want)) if x != y), min(len(have), len(want)))
+            print(json.dumps({"error": "the page does not re-render from split.json",
+                              "line": first + 1,
+                              "have": have[first] if first < len(have) else None,
+                              "want": want[first] if first < len(want) else None}))
             return 2
-        print(json.dumps({"check": "ok", "tiers": list(split["tiers"]),
+        print(json.dumps({"check": "ok", "tiers": sorted(split["tiers"]),
                           "cells": len(split["sweep"])}))
         return 0
 
     with open(os.path.join(args.out, "split.json"), "w") as f:
         json.dump(split, f, indent=1)
         f.write("\n")
-    readme = os.path.join(args.out, "README.md")
-    if os.path.exists(readme):
-        with open(readme) as f:
-            text = f.read()
-        start, end = text.find(BEGIN), text.find(END)
-        if start >= 0 and end >= 0:
-            text = text[:start] + rendered + text[end + len(END) + 1:]
-            with open(readme, "w") as f:
-                f.write(text)
-    print(json.dumps({"wrote": os.path.join(args.out, "split.json"),
-                      "tiers": list(split["tiers"])}))
+    with open(os.path.join(args.out, "README.md"), "w") as f:
+        f.write(rendered)
+    print(json.dumps({"wrote": os.path.join(args.out, "split.json"), "page": rendered.count("\n"),
+                      "tiers": sorted(split["tiers"])}))
     return 0
 
 

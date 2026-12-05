@@ -388,7 +388,7 @@ _PRELUDE_TINY = _same_lines_as_full(_PRELUDE_TINY)
 
 def _prelude_text(loans: bool, generic) -> str:
     """The prelude a twin needs, and a refusal for the combination no twin uses."""
-    if not loans and not generic:
+    if not loans and generic is not True:
         raise SystemExit("busty: loans=False and generic=%r together is not a "
                          "rendered twin" % (generic,))
     if generic == "tiny":

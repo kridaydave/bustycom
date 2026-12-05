@@ -39,6 +39,7 @@ sys.path.insert(0, ROOT)
 # a move here means these arms stopped being arms of the crate the map quotes.
 FIXTURE_10K = "62934b84eec8"
 FIXTURE_250K = "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
+FIXTURE_1M = "df8d63750033eb37c9a67862e40c39e920600321e984e186d0589ba83d9e4669"
 
 
 def _module():
@@ -64,13 +65,9 @@ class MonoSplitTest(unittest.TestCase):
         self.assertEqual(_module().build(), _committed())
 
     def test_every_published_number_is_rendered_from_the_artifact(self):
+        """The whole page, not a section of it: a carve-out is how a number drifts."""
         mod = _module()
-        text = _readme()
-        start, end = text.find(mod.BEGIN), text.find(mod.END)
-        self.assertGreaterEqual(start, 0, "the README has no mono-window block")
-        self.assertGreaterEqual(end, 0, "the README has no mono-window block")
-        have = text[start:end + len(mod.END)] + "\n"
-        self.assertEqual(have, mod.block(_committed()))
+        self.assertEqual(_readme(), mod.page(_committed()))
 
     def test_a_moved_arm_window_changes_the_split(self):
         """A window that moves in a tier file must move the split and the block."""
@@ -96,23 +93,28 @@ class MonoSplitTest(unittest.TestCase):
             changed = mod.build()
         self.assertNotEqual(changed["tiers"]["1000000"]["set_mb"],
                             _committed()["tiers"]["1000000"]["set_mb"])
-        self.assertNotEqual(mod.block(changed), mod.block(_committed()))
+        self.assertNotEqual(mod.page(changed), mod.page(_committed()))
 
     def test_one_edited_published_number_fails_the_check(self):
-        """--check must fail on a README number that the artifact does not produce."""
-        with tempfile.TemporaryDirectory() as tmp:
-            shutil.copy(os.path.join(EXP, "split.json"), tmp)
-            text = _readme()
-            mod = _module()
-            self.assertIn(mod.END, text)
-            edited = text.replace("| 451.09 | 45.40% |", "| 415.09 | 45.40% |", 1)
-            self.assertNotEqual(edited, text, "the floor row changed shape; fix the test")
-            with open(os.path.join(tmp, "README.md"), "w") as f:
-                f.write(edited)
-            run = subprocess.run(
-                [sys.executable, os.path.join(EXP, "scripts", "split.py"),
-                 "--out", tmp, "--check"], capture_output=True, text=True)
-            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        """--check must fail on any page number the artifact does not produce.
+
+        Two edits, because the first defect here was a carve-out: a number in the
+        table and the same number in the opening paragraph must both fail.
+        """
+        mod = _module()
+        for old, new in (("| 451.09 | 45.40% |", "| 415.09 | 45.40% |"),
+                         ("**994.43 MB**", "**994.93 MB**")):
+            with tempfile.TemporaryDirectory() as tmp:
+                shutil.copy(os.path.join(EXP, "split.json"), tmp)
+                text = _readme()
+                edited = text.replace(old, new, 1)
+                self.assertNotEqual(edited, text, "the page changed shape: %r" % old)
+                with open(os.path.join(tmp, "README.md"), "w") as f:
+                    f.write(edited)
+                run = subprocess.run(
+                    [sys.executable, os.path.join(EXP, "scripts", "split.py"),
+                     "--out", tmp, "--cells", EXP, "--check"], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
 
     def test_an_edited_artifact_fails_the_check(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,7 +126,7 @@ class MonoSplitTest(unittest.TestCase):
                 f.write(_readme())
             run = subprocess.run(
                 [sys.executable, os.path.join(EXP, "scripts", "split.py"),
-                 "--out", tmp, "--check"], capture_output=True, text=True)
+                 "--out", tmp, "--cells", EXP, "--check"], capture_output=True, text=True)
             self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
 
     def test_a_missing_tier_artifact_is_an_error_not_a_skip(self):
@@ -137,6 +139,24 @@ class MonoSplitTest(unittest.TestCase):
                 shutil.copy(os.path.join(EXP, "cells-tier-500000.json"), tmp)
                 mod.EXP = tmp
                 mod.build()
+
+    def test_a_fresh_run_that_moved_a_window_fails_the_fresh_check(self):
+        """`reproduce.sh` checks $WORK against the record; a moved cell must fail it."""
+        with tempfile.TemporaryDirectory() as cells:
+            for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
+                shutil.copy(os.path.join(EXP, name), cells)
+            for tier in TIERS:
+                with open(os.path.join(EXP, "cells-tier-%d.json" % tier)) as f:
+                    data = json.load(f)
+                if tier == 250000:
+                    for rep in data["arms"]["tiny"]["reps"]:
+                        rep["ledger"]["window_kb"] += 40000
+                with open(os.path.join(cells, "cells-tier-%d.json" % tier), "w") as f:
+                    json.dump(data, f)
+            run = subprocess.run(
+                [sys.executable, os.path.join(EXP, "scripts", "split.py"),
+                 "--cells", cells, "--out", EXP, "--check"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
 
     def test_the_three_arms_are_the_same_crate(self):
         """Same lines, same leaves, same items — or the subtraction is a category error."""
@@ -159,11 +179,26 @@ class MonoSplitTest(unittest.TestCase):
                         "the fixture's published rendering moved: %s" % got["sha256"])
 
     def test_the_tier_the_map_measured_is_the_tier_this_directory_measured(self):
-        """The 250k render must still be the tree `experiments/frontend-1m` measured."""
+        """The 250k and 1M renders must still be the trees `experiments/frontend-1m` measured.
+
+        The 1M one matters because the 1M `generic` window in `split.json` is
+        carried from that directory: if the generator moved the 1M tree, the
+        carried window would describe a crate this directory never measured.
+        """
         from harness.core import fixture
         with tempfile.TemporaryDirectory() as tmp:
-            got = fixture.generate(ROOT, None, lines=250000, dest_dir=os.path.join(tmp, "t"))
-        self.assertEqual(got["sha256"], FIXTURE_250K)
+            for lines, want in ((250000, FIXTURE_250K), (1000000, FIXTURE_1M)):
+                got = fixture.generate(ROOT, None, lines=lines,
+                                       dest_dir=os.path.join(tmp, str(lines)))
+                self.assertEqual(got["sha256"], want, "the %d render moved" % lines)
+
+    def test_a_twin_combination_that_is_not_rendered_is_a_refusal(self):
+        from harness.core import fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                fixture.generate(ROOT, None, lines=1000,
+                                 dest_dir=os.path.join(tmp, "t"),
+                                 loans=False, generic="tiny")
 
 
 if __name__ == "__main__":

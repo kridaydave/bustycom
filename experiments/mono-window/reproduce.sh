@@ -37,7 +37,10 @@ for tier in $TIERS; do
 done
 
 echo "=== the fresh artifacts against the committed split ==="
-python3 "$HERE/scripts/split.py" --out "$HERE" --check || {
+# --cells is the fresh run and --out is the record: the check builds the split
+# from $WORK and compares it with what is committed. Without that, this gate
+# compares the committed files with themselves and can never fail.
+python3 "$HERE/scripts/split.py" --cells "$WORK" --out "$HERE" --check || {
   echo "the fresh run does not reproduce split.json" >&2
   exit 2
 }
