@@ -315,7 +315,7 @@ def render(artifact):
     add("| quantity | value | basis |")
     add("|---|---|---|")
     if dec:
-        add("| the pair term across the claimable rungs | **%s to %s MiB** | measured, paired per round |"
+        add("| the pair term across the claimable rungs | **%s to %s MiB** | measured; paired per round on the device, one round on each Colab rung |"
             % (_m2(idx["pair_term_low_mib"]), _m2(idx["pair_term_high_mib"])))
         add("| the pairs those rungs span | **%s to %s** (**%s**) | measured |"
             % (_n(idx["pairs_low"]), _n(idx["pairs_high"]), _x(idx["pairs_ratio"])))

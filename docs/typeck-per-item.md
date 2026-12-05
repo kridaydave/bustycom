@@ -120,11 +120,13 @@ trait has one blanket impl and one concrete impl per item, with three arms that 
 that impl — the cells record the same digest for the crate with its prelude removed — so the delta
 between them *is* the pairing.
 
-**It is a fixed few megabytes, not a per-impl or per-pair term.** Across six rungs and 4,336 to
-86,632 concrete impls, the paired `coherence_checking` delta between the arm with the pairs and the
-arm without them stays between **+6.5 and +14.5 MiB**, and it does not grow as the pair count rises
-tenfold: a per-pair rate would have had to multiply it tenfold. The 1M rung reverses sign by more
-than two hundred megabytes on a 6.3 GB process and is published but not used. The mechanism is that
+**It is bounded, not proportional to the pairs.** Across the five claimable rungs, 4,336 to 43,312
+concrete impls, the paired `coherence_checking` delta between the arm with the pairs and the arm
+without them stays inside a band of **+6.5 MiB and +14.5 MiB** — a band, not a value: it swings
+between rungs by about twice its own within-rung spread — and it does not grow as the pair count
+rises tenfold. The per-pair rate the same rows imply falls from 2.56 to 0.26 kB/pair over that
+range, which is the opposite of a per-pair cost. The sixth rung, 1M, reverses sign by more than two
+hundred megabytes on a 6.3 GB process and is published but not used. The mechanism is that
 `coherent_trait` does not compare impls at all — it forces `specialization_graph_of`, whose per-pair
 `overlapping_trait_impls` fast-rejects on `DeepRejectCtxt` before building an `InferCtxt`, and whose
 scratch is freed as each pair ends, so a window measured with the allocator's trim off reports one

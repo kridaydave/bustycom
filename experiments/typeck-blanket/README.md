@@ -70,7 +70,7 @@ All windows are `coherence_checking`'s own RSS boundary pair, MiB, the median ov
 
 | quantity | value | basis |
 |---|---|---|
-| the pair term across the claimable rungs | **6.51 to 14.51 MiB** | measured, paired per round |
+| the pair term across the claimable rungs | **6.51 to 14.51 MiB** | measured; paired per round on the device, one round on each Colab rung |
 | the pairs those rungs span | **4,336 to 43,312** (**9.99x**) | measured |
 | the pair term's own span, bottom rung to top | **0.60x** | measured |
 | pairs against pair term, bottom rung to top | **3.00x** against **0.60x** | measured |
@@ -90,39 +90,43 @@ All windows are `coherence_checking`'s own RSS boundary pair, MiB, the median ov
 
 ## What the ladder says
 
-**The pair term is a fixed few megabytes, not a per-pair cost.** Six rungs on two hosts, 4,336
-concrete impls to 86,632, and the paired delta between the arm whose blanket impl is for the
-tested trait and the arm whose blanket impl is for a trait nothing implements never leaves the
-band the block prints. It is positive at every rung but one, so the pairing does cost something;
-it does not grow as the pair count rises tenfold, so it is not a per-pair rate, and it is not an
-impls² term either: a per-pair rate would have had to multiply the term tenfold and the term does
-not multiply at all. The fit's slope is printed beside it and is not distinguishable from zero —
-it comes out slightly negative — and its held-out residual is larger than the rung it is held out
-against. The block's `pairs against pair term` row is the whole evidence in two numbers.
+**The pair term is bounded, not proportional to the pairs.** Five claimable rungs on two hosts,
+4,336 concrete impls to 43,312, and the paired delta between the arm whose blanket impl is for the
+tested trait and the arm whose blanket impl is for a trait nothing implements stays inside the band
+the block prints. It is *not* a constant either: it swings between the rungs by about twice its own
+within-rung spread, and the honest description of that is a band, not a value. What the band rules
+out is scaling. The per-pair rate the same rows imply falls from 2.56 kB/pair at 4,336 pairs to
+0.26 kB/pair at 43,312 — as the pairs rise tenfold the rate falls tenfold, which is the opposite of
+a per-pair cost and the opposite of an impls² term. The fit's slope is printed beside it and is not
+distinguishable from zero; it comes out slightly negative and its held-out residual is larger than
+the rung it is held out against. The block's `pairs against pair term` row is the whole evidence in
+two numbers.
 
-**The 1M rung is measured and excluded.** At 86,632 pairs the pair term reverses sign by more
-than two hundred megabytes, on a 6.3 GB process on a 12.7 GB VM, in a single round. A crate with
-the pairs cannot be cheaper than the same crate without them, so that reading is a window that is
-not well-conditioned at that size on that host, and the block prints the row with the reason
-instead of letting one contaminated point set the direction of a slope.
+**The sixth rung is measured and excluded.** The band above is five rungs; the sixth, 86,632
+pairs at 1M, is in the block and not in the band, and the block says why on the row. At that size
+the pair term reverses sign by more than two hundred megabytes, on a 6.3 GB process on a 12.7 GB
+VM, in a single round. A crate with the pairs cannot be cheaper than the same crate without them,
+so that reading is a window that is not well-conditioned at that size on that host, and letting it
+into a slope would let one contaminated point set the direction of the whole ladder.
 
-**Why the term is fixed.** `coherent_trait` does not compare impls itself: it forces
+**Why the term does not accumulate.** `coherent_trait` does not compare impls itself: it forces
 `specialization_graph_of(trait)` and the overlap checks happen while that graph is built, one
 `overlapping_trait_impls` call per candidate pair. That function fast-rejects on
 `DeepRejectCtxt::relate_infer_infer(...).args_may_unify` **before** entering an inference
 context, and the `InferCtxt` a surviving pair builds is freed when that pair's check ends. A
 window measured with the allocator's trim disabled therefore reports the high-water mark of that
 scratch — a few megabytes the crate's own type checking has usually already paid for — and not
-the sum over pairs. That is what the ladder shows: the same few megabytes at every rung,
-whichever host and whichever size.
+the sum over pairs. That is what the ladder shows: a few megabytes at every rung, whichever host
+and whichever size, moving within its band rather than growing.
 
 **The E0119 arm cannot price the diagnostic path, and the block says so.** `blx` is `bl` with one
 bound changed, so every pair `bl` disproves `blx` confirms, and it emits exactly one E0119 per
 concrete impl in every round — the sweep refuses the cell otherwise and this directory's gate
 re-checks it. But once the graph reports an error, `coherent_trait`'s `ensure_result()` returns
-`Err` and the graph being built is not retained, so the conflict arm's window comes out *below*
-the clean arm's. That difference is not a diagnostic cost; the block prints the column and does
-not use it.
+`Err` and the graph being built is not retained, so the conflict arm retains less than the clean
+one; at the 250k rung it reads *below* `bl` by more than a hundred megabytes while the three device
+rungs read above it by a few. No sign is consistent, so the column is a diagnostic of where the two
+arms part company and not a cost: the block prints it at every rung and uses none of it.
 
 **No head-based index can prune a blanket pair, so an index cannot remove the cross-product.**
 The `SimplifiedType` key table `docs/typeck-per-item.md` R1 prices is keyed on the self type's

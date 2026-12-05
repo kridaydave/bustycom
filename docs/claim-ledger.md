@@ -559,10 +559,10 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | runtime dialect cost (§7, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
 | per-item typechecking note (§7, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
 | codegen feed (§7, 6 rows) | 5 (CF-1, 3, 4, 5, 6) | 1 (CF-2) | 0 | 0 |
-| blanket case (§7, 6 rows) | 5 (TB-1, 2, 3, 5, 6; TB-4 is judgement, layout) | 0 | 0 | 0 |
+| blanket case (§7, 6 rows) | 5 (TB-1, 2, 3, 5, 6) | 1 (TB-4, judgement, layout) | 0 | 0 |
 | 1M baseline (§7, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
 | programme numbers (11 rows) | 8 (PG-1, 3, 6, 6a, 6b, 7, 8, 9) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total (209 rows)** | **179** | **20** | **6** | **3** |
+| **total (209 rows)** | **179** | **21** | **6** | **3** |
 
 **What the §7 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and
