@@ -7,7 +7,7 @@ experiments added on 2026-12-05 — the four 1M ones, the two front-end windows,
 the monomorphisation window — plus the 1M baseline (§7), then the programme figures quoted outside them
 (§8). Every experiment directory in the repository has its own rows.
 
-**Master at audit time:** `19964bb` (2026-12-05, with #40's mono-window and 1M-baseline sections and #36's D-17 fix on top of #38, #34, #32, #30, #31, #29, #27 and #28). **Host:** the device `poopmachine`
+**Master at audit time:** `146d2871` (2026-12-06, with #48's generics-cost, #47's monomorphisation note, #46's typechecking note, #45's citation gate and PG-9, #44's codegen feed and #43's rendered 1M baseline on top of #41, #39, #38–#30, #29, #27 and #28). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -196,7 +196,8 @@ composed shape, `experiments/target-shape` (#33), then the monomorphisation wind
 eight ship the artifact a rendered block is derived from, and all eight ship the checker that
 re-derives it; every checker was run here. A ninth, `experiments/generics-cost` (KRI-21), sits here
 too: its sessions are 2026-12-04's, it was cited for weeks before it was committed, and it is the
-only one whose check runs inside `./busty selftest`. The 1M baseline (`experiments/1m-baseline`, #19) closes the
+only one whose check runs inside `./busty selftest`. A tenth, `experiments/codegen-feed` (#44), is the
+first codegen measurement in the section that is not a 1M one: it has two rungs and says so. The 1M baseline (`experiments/1m-baseline`, #19) closes the
 section: §8's PG-1 and PG-3 quote two of its numbers, and its own page carries more.
 
 | # | Claim as worded | Artifact | Status | Reproduce |
@@ -392,6 +393,24 @@ and fails on one edited figure (ten mutations are checked).
 | PI-7 | the floor is **6.7-12.5 MB** live = PI-6 + the store's **3.41 MB** `types` row, i.e. **1.0-1.9%** of PI-1 at the centre and **3.3%** at the ±2× ceiling | PI-6 and `real-source.json` `points[1m].type_arena_bytes` | judgement + measured, and the note says which term is which | same test |
 | PI-8 | **84.10 MB** store + **65.24 MB** feed = **149.34**, leaving **0.66 MB** of the 150 MB target | the flat-store 1M rows (0.07 + 9.13 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31 = 84.10, `real-source.json` `points[1m]` scaled HIR) and `codegen-feed/results/feed.json` `summary.per_rung[1].feed_peak_mib` 62.219 | measured both terms, **mixed bases**: 84.10 decimal MB + 62.219 MiB × 1.048576; the feed row is 250k, the lowest rung that exists | same test |
 | PI-9 | a retained type costs **54.5 B** as an interned record against **3.11 kB per instantiation** in the window — **57×** | 54.5 B: the flat-store's `bytes` test at 1M (ledger §1); 3.11 kB: `split.json` `per_unit.per_instantiation.kb_per_unit` | measured both, different objects; the note uses the second only as an upper bound | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['per_unit']['per_instantiation'])"` |
+| PI-10 | the honest **1M** budget line: the front half at 1M is **93.3 MiB (97.8 MB)**, which leaves **52.2 MB** of the 150 MB target for a codegen feed — and the feed term at 1M is **unmeasured** | front half: `experiments/target-shape/results/peak.json` `max_over_stages_mib` 93.291 (TS-1); 150.0 − 93.291 × 1.048576 = **52.18**; feed at 1M: none exists (CF-5), and the 250k feed alone is **65.24 MB** (CF-1), above that whole remainder | **extrapolated, and the budget row it replaces was mixed-rung and mixed-basis** — PI-8's "0.66 MB left" subtracts a 250k feed from a 1M store and a 1M target (rungs) and a MiB process peak from decimal-MB arena bytes (bases), so it is not a 1M budget. **Open**: BUST-62 is replacing that sentence in `docs/typeck-per-item.md` with this line and had not landed at `146d2871`; until it does, quote the 1M line above and the 250k feed separately | `python3 -c "import json;f=json.load(open('experiments/target-shape/results/peak.json'));print(f['summary']['comparison']['max_over_stages_mib'],round(150-93.291*1.048576,2))"` |
+
+### The codegen feed — `experiments/codegen-feed` (#44, `16e364bf`)
+
+One bundle item at a time into LLVM 23.1.3: the feed's peak against the batch arm's, on two device rungs
+(100k, 250k; `poopmachine`, one rep each). The 1M rung was attempted on the free Colab runtime, whose
+image is LLVM 20.1.2, and the session was reclaimed before it wrote an artifact — the page's rungs
+note says **"no 1M number is claimed here"** and its closing "Not a 1M result" section says the same,
+which is the limit the row below records.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| CF-1 | the rung table at 100k / 250k: feed **56.5 / 62.2 MiB**, fresh context **55.1 / 56.0**, batch **162.2 / 325.8**, empty context 28.0, feed − floor **3.9 / 9.5**, batch / feed **2.87 / 5.24** | `results/feed.json` `summary.per_rung`: `feed_peak_mib` 56.535 / 62.219, `batch_peak_mib` 162.156 / 325.758, `batch_over_feed` 2.868 / 5.236; the fresh-context and empty-context columns are in the same rung's arms | measured | `python3 -c "import json;[print(r['tier'],r['feed_peak_mib'],r['batch_peak_mib'],r['batch_over_feed']) for r in json.load(open('experiments/codegen-feed/results/feed.json'))['summary']['per_rung']]"` |
+| CF-2 | the slopes: feed, one context **0.2092 MiB per 1,000 items**; fresh context **0.033**; batch **6.021** — over 100k and 250k, one basis | `summary.slopes`: least squares over `(items, peak MiB)` at two rungs, `mib_per_kitem` 0.2092 / 0.033 / 6.021, `max_abs_residual_mib` 0.0 (two points define the line, so the zero residual is a property of the fit, not evidence about it) | **fit** — two rungs, no third to hold out | `python3 -c "import json;print(json.load(open('experiments/codegen-feed/results/feed.json'))['summary']['slopes'])"` |
+| CF-3 | "batch is **28.8x** the reused-context slope and **182x** the fresh-context one" | 6.021 / 0.2092 = 28.78; 6.021 / 0.033 = 182.5 | measured (arithmetic on CF-2) | `python3 -c "print(round(6.021/0.2092,1), round(6.021/0.033,0))"` |
+| CF-4 | the 250k stage table (init / read / decode / build / verify / opt / emit / drop): feed **26.9 … 61.6**, batch **23.1 … 326.0** | `results/feed.json`: each rung's arms carry a 1 ms `VmRSS` series and the per-stage maximum; `ru_maxrss` is recorded beside it and never used as the basis | measured | `python3 -c "import json;r=json.load(open('experiments/codegen-feed/results/feed.json'))['summary']['per_rung'][1];print(r['feed_stage_peak_mib'],r['batch_stage_peak_mib'])"` |
+| CF-5 | "the 1M rung … is therefore **not in the table**, and **no 1M number is claimed here**" | README §"Basis"/"Rungs" and §"Not a 1M result"; the artifact's `fixtures` and `summary.per_rung` hold two rungs and no third | measured (the limit is stated, and it is the one this page's numbers must not be carried past) | `grep -c "no 1M number is claimed" experiments/codegen-feed/README.md` |
+| CF-6 | the block re-derives, and a figure that moves is caught | `scripts/check_render.py --mutate` — ran here: `{"ok": true, "problems": [], "mutations": {"block_caught": 56, "block_missed": 0, "prose_caught": 8, "prose_missed": 0}}`; it re-renders the block from `feed.json` and mutates the block's figures and the prose's | measured | `python3 experiments/codegen-feed/scripts/check_render.py --mutate` |
 
 ## 8. Programme numbers quoted outside the repo
 
@@ -525,9 +544,11 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | composed shape (§7, 15 rows) | 14 (TS-1…10, 12…15) | 1 (TS-11) | 0 | 0 |
 | mono window (§7, 16 rows) | 14 (MW-1…10, 12, 13, 14, 16) | 0 | 2 (MW-11, 15) | 0 |
 | runtime dialect cost (§7, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
+| per-item typechecking note (§7, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
+| codegen feed (§7, 6 rows) | 5 (CF-1, 3, 4, 5, 6) | 1 (CF-2) | 0 | 0 |
 | 1M baseline (§7, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
 | programme numbers (11 rows) | 8 (PG-1, 3, 6, 6a, 6b, 7, 8, 9) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total (182 rows)** | **159** | **15** | **5** | **3** |
+| **total (203 rows)** | **174** | **20** | **6** | **3** |
 
 **What the §7 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and
@@ -606,6 +627,18 @@ pins that the three stay distinct and that a table carrying all of them reads th
 (4 tests OK here). Verified from the source, not from the change's description: `memory_tiers.py` writes
 `codegen_crate_rows_in_table` and reads it back at both of its consumers (lines 364, 581), and no
 `codegen_rows_in_table` write remains in the memory family.
+
+**What this pass added, and what it verified.** Six merges landed between `19964bb` and `146d2871`, and the
+rows for them are above. Verified here rather than taken from the PR text:
+
+- **#43** — `scripts/check_1m_baseline.py --mutate --json` reads `{"ok": true, "mutations": {"caught": 283, "missed": []}}`; the gate is a step **inside the required `selftest` job** (`.github/workflows/busty.yml`, the `selftest` job's "Gate the 1M baseline page against its own logs" step); and a mutation of my own — 8,318.6 → 8,381.6 in the 1M `rlib` row — makes it exit **2** with the diff. That is what closes D-20 and D-21: the page is now rendered from the logs, both spreads are `(max − min) ÷ min` (2.30% at 1M, 1.51% at 750k), and the unsourced 1.84% is gone (BS-4, withdrawn).
+- **#44** — `experiments/codegen-feed` is the section's only two-rung codegen measurement: 250k feed **62.2 MiB** against batch **325.8** (**5.24×**), two slopes that are **fits** on two points (CF-2), and a page that says **no 1M number is claimed** in three places (CF-5). Its `check_render.py --mutate` catches **56** block and **8** prose mutations, none missed.
+- **#45** — `scripts/check_citations.py` resolves **23 of 23** citations, and an empty scan **exits 2** ("no citation was read at all, so nothing was checked"), so the gate cannot pass vacuously. **PG-9**'s `K` re-derives from its own operands as recorded: 245.362 / 41.138 = 5.964 = 1 + `K` → **`K` = 4.964**, `n*` = 4 × 5.964 = **23.86**, the marginal −8.409 MB inside the run's 59.703 MB rep spread. The CI artifact behind it (21 MB) was not re-downloaded in this pass; its numbers are quoted from the row's own operands.
+- **#46** — **D-22 is verified from the cells, not from its description**: `100k-stub-nt.json` carries `gen.lines` **23,392** and `input_stats.classes.Item` **7,309** against `base`'s **23,269**, with `gen.counts.bodies` 3,192 — so the stub arm's "items and signatures" row is a **thinner crate's** proper cost, exactly as the row says, and the coherence row (42.0%) is unaffected because it is measured on `base`.
+- **#47** — the residue is **10.1 MiB (2.2% of the window, ±2×)** and the four net-RSS rows re-read from `cells-body.json`: `window_kb` 55,418 / 62,136 / 48,480 / 41,155 = **54.12 / 60.68 / 47.34 / 40.19 MB** with the 8,072 kB spread the page quotes, and the MIR-off inversion (64.54 against 40.19 MB) is in the same artifact.
+- **#48** — `experiments/generics-cost/derive.py --check --mutate` reads `{"ok": true, "mutate": true, "figures_bytes": 7245}`, and GC-1's four `dyn`/`dict` medians re-read from `results/summary.json` (1.5449 / 1.4779 / 1.5039 / 1.4024). The corrections D-23…D-28 target `reports/e1-dictionary-cost.md`, which lives in the **Busting Bro** captain drive and was not re-read here; where those numbers also appear in `results/summary.json` they were checked.
+
+**The budget sentence BUST-2 stood behind is not a 1M budget, and the arithmetic confirms it.** 150 − 84.10 − 65.24 = 0.66 MB mixes **rungs** (a 1M store term and a 1M target against a **250k** feed) and **bases** (decimal-MB arena bytes against a MiB process peak). The honest 1M line is the front half's own composed peak — **93.3 MiB = 97.8 MB**, leaving **52.2 MB** of the 150 MB target — with the **feed term unmeasured at 1M** (CF-5); the 250k feed alone, **65.24 MB**, is larger than that whole remainder, which is the number a 1M budget has to beat. BUST-62 is replacing the sentence; it had not landed at `146d2871`, so the row (PI-10) records both the line and that it is pending.
 
 **One arithmetic row labelled, not edited:** the plan's floor "~122 MB one codegen unit's IR" is
 1,955.8 ÷ 16 (CG-2), recorded in §7 as arithmetic on a measured split cost.
