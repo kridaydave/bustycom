@@ -1,9 +1,11 @@
 # Claim ledger
 
 Every number this repository states in prose, mapped to the artifact behind it. Built by walking
-`results/`, `runs/` and CI artifacts — not by re-reading the prose.
+`results/`, `runs/` and CI artifacts — not by re-reading the prose. It covers `README.md`,
+`results/report.md`, and the flat-store, flat-bundle and equiv experiment READMEs (§2–§6), then the
+programme figures quoted outside them (§7).
 
-**Master at audit time:** `8ef61c4` (2026-12-04, with the 1M tier merged in #16). **Host:** the device `poopmachine`
+**Master at audit time:** `dbbf70f` (2026-12-05, with #18's equivalence gate and #19's committed 1M evidence merged). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -26,11 +28,11 @@ Every number this repository states in prose, mapped to the artifact behind it. 
 
 ## 1. Harness self-checks
 
-| Check | Command | Result (2026-12-04, `8ef61c4`) |
+| Check | Command | Result (2026-12-05, `dbbf70f`) |
 |---|---|---|
-| `busty` self-test | `./busty selftest --json` | **186 ran, 0 failures, `ok: true`** |
-| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **186 tests, OK (7.5 s)** |
-| flat-store tests | `cd experiments/flat-store && cargo test --offline` | **75 passed, 0 failed, 1 ignored** (6+15+19+10+16+3+6) |
+| `busty` self-test | `./busty selftest --json` | **199 ran, 0 failures, `ok: true`** |
+| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **199 tests, OK (4.3 s)** |
+| flat-store tests | `cd experiments/flat-store && cargo test --offline` | **84 passed, 0 failed, 1 ignored** (6+15+19+10+16+9+3+6) |
 | flat-store 1M synthetic | `cd experiments/flat-store && cargo test --offline --test bytes -- --ignored --nocapture` | `47.0 MB / 246 B per body`, `16.0 MB / 16.8 B per node`, `52.0 MB / 54.5 B per type` |
 
 `./busty help --json` reports exit codes `0` (plan finished), `2` (bad input), `3` (budget
@@ -83,12 +85,12 @@ which is what the README and report already say.
 | RP-1 | Headline table, 8 rows (20.7 ms … 411.2 ms) | `results/key-numbers.json@e57ad07` + `summary.csv` | measured | the RD commands above; `cat results/key-numbers.json` |
 | RP-2 | "354 samples" | see RD-18 | measured | see RD-18 |
 | RP-3 | Toolchain table, 14 rows (CPU, topology, 3400 MHz, governor, 7,910,680 kB, rustc, LLVM, host, cargo, sysroot, toolchain 653.57 MB, std rlibs 27 / 34.11 MB, 322 triples, 133 CPUs, 278 lint lines, 321 `-Z` lines) | `results/inventory.json@e57ad07` | measured | `python3 -c "import json;d=json.load(open('results/inventory.json'));print(d['toolchain_bytes'],d['sysroot_rlib_count'],d['target_list_count'],d['lint_help_lines'])"` |
-| RP-4 | Compiling-hello table, **22 rows × 6 columns** | `summary.csv` `hello_compile` | measured — every cell re-checked against `summary.csv` (median, min, max, CPU, RSS, output bytes) | see §8 `verify-report-tables` |
-| RP-5 | Compiling-medium table, **18 rows × 6 columns** | `summary.csv` `mid_compile` | measured — every cell re-checked | §8 |
+| RP-4 | Compiling-hello table, **22 rows × 6 columns** | `summary.csv` `hello_compile` | measured — every cell re-checked against `summary.csv` (median, min, max, CPU, RSS, output bytes) | see §9 `verify-report-tables` |
+| RP-5 | Compiling-medium table, **18 rows × 6 columns** | `summary.csv` `mid_compile` | measured — every cell re-checked | §9 |
 | RP-6 | "Build wall: 617.6 ms" | `results/phases.json@e57ad07` `wall_ms` 617.562 | measured | `python3 -c "import json;print(json.load(open('results/phases.json'))['wall_ms'])"` |
 | RP-7 | "778 type layouts were emitted (220.90 KB)" | see RD-17 | measured | see RD-17 |
-| RP-8 | Pass table, **15 rows** (LLVM_passes 149.2 ms/136.7 MB … late_resolve_crate 7.5 ms/73.1 MB) | `phases.json` `passes[]` (`seconds`, `rss_end_mb`) | measured — all 15 rows re-checked | §8 |
-| RP-9 | Cargo/clippy/rustdoc/rustfmt table, **19 rows × 6 columns** | `summary.csv` | measured — every cell re-checked | §8 |
+| RP-8 | Pass table, **15 rows** (LLVM_passes 149.2 ms/136.7 MB … late_resolve_crate 7.5 ms/73.1 MB) | `phases.json` `passes[]` (`seconds`, `rss_end_mb`) | measured — all 15 rows re-checked | §9 |
+| RP-9 | Cargo/clippy/rustdoc/rustfmt table, **19 rows × 6 columns** | `summary.csv` | measured — every cell re-checked | §9 |
 | RP-10 | Generated-code runtime table, 4 rows | `summary.csv` `workload_runtime` | measured | §8 |
 | RP-11 | "20-package tree" (context for the cold builds) | `results/cargo-timings.json@e57ad07` `package_count_from_tree` 20 | measured | `python3 -c "import json;print(json.load(open('results/cargo-timings.json'))['package_count_from_tree'])"` |
 | RP-12 | Caveat "Host load average at start: 5.41" | `inventory.json` `load["1min"]` 5.409 | measured | `python3 -c "import json;print(json.load(open('results/inventory.json'))['load'])"` |
@@ -98,36 +100,45 @@ independently claimed and no hand edit was found.
 
 ## 4. experiments/flat-store/README.md
 
-The claims block (lines 73–107) is machine-rendered from the `memory` job's
-`real/real-source.json` and re-derived by `scripts/check_claims.py`. That check was run against the
-artifact of run **47384348386**, head `4acad88` — the tree the merge `8ef61c4` carries (both are
-`6b0acb1`) — artifact `busty-memory-bed2ee54f70a0a50269c9728df1b9ecdeea100e9`:
+The claims block is machine-rendered from two artifacts — the real-crate ingest and the tier ingest —
+and re-derived by `scripts/check_claims.py`. That check was run at `dbbf70f` against run
+**47497980635**, artifact `busty-memory-dbbf70fa1e7ecc79bb39b392d6a9d48841cbf233`, both files:
 
 ```bash
-gh run download 47384348386 -n busty-memory-bed2ee54f70a0a50269c9728df1b9ecdeea100e9 -D /tmp/m
-python3 scripts/check_claims.py --artifact /tmp/m/memory/real/real-source.json
+gh run download 47497980635 -n busty-memory-dbbf70fa1e7ecc79bb39b392d6a9d48841cbf233 -D /tmp/m
+python3 scripts/check_claims.py --artifact /tmp/m/memory/real/real-source.json \
+    --tier-artifact /tmp/m/memory/tier/real-source.json
 # {"ok": true, "ok_real": true, "ok_tier": true, "tier_gate": "measured", "points": 12, "claims_lines": 33, "failed": []}
 ```
 
-So every number inside those markers is byte-for-byte the artifact's re-derivation, **including a
+The block also re-derives from the **committed** fixture `harness/tests/fixtures/claims/real-source.json`,
+which is what `harness/tests/test_claims.py` runs on every push — so this row no longer depends on a
+downloaded artifact:
+
+```bash
+python3 scripts/check_claims.py --artifact harness/tests/fixtures/claims/real-source.json \
+    --tier-artifact harness/tests/fixtures/claims/real-source.json   # same result, in-repo
+```
+
+Every number inside those markers is byte-for-byte the artifacts' re-derivation, **including a
 measured 1,000,000-line tier point** (8,570 files, 25,541,619 source bytes, 4,972,031 HIR nodes,
 104,526 bodies). What that does **not** establish is the real-crate row: the largest real crate is
-66,034 lines, so that row stays a fit — see FS-6.
+66,034 lines, so that row stays a fit — see FS-6b.
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
-| FS-1 | "cargo test — 75 tests, ~2 s" | ran here: 75 passed, 1 ignored | measured | `cd experiments/flat-store && cargo test --offline` |
-| FS-2 | `size_of` table, 14 rows (TyData 24 B … SourceFile 8 B) | `tests/bytes.rs` prints them; re-ran here and matched | measured | `cd experiments/flat-store && cargo test --offline --test bytes -- --nocapture` |
-| FS-3 | "body arenas **47.0 MB over 200k bodies = 246 B/body**" | ignored 1M test, re-ran here: 47.0 MB / 246 B per body | measured (synthetic test) | `cargo test --offline --test bytes -- --ignored --nocapture` |
+| FS-1 | "cargo test — 73 tests, ~2 s" | ran here at `dbbf70f`: **84 passed, 1 ignored**, not 73 — stale by 11 after #18 added the roundtrip suites (defect D-11) | measured, claim stale | `cd experiments/flat-store && cargo test --offline` |
+| FS-2 | `size_of` table, 14 rows (TyData 24 B … SourceFile 8 B); `BodyData` now **36 B**, span inline (#18) | `tests/bytes.rs` prints them; re-ran here and matched, `BodyData` 36 | measured | `cd experiments/flat-store && cargo test --offline --test bytes -- --nocapture` |
+| FS-3 | "body arenas **49.0 MB over 200k bodies = 257 B/body**" (was 47.0 / 246 before #18) | ignored 1M test, re-ran here: 49.0 MB / 257 B per body | measured (synthetic test) | `cargo test --offline --test bytes -- --ignored --nocapture` |
 | FS-4 | "HIR arena **16.0 MB over 1M nodes = 16.8 B/node**" | same test: 16.0 MB, 16.8 B/node (16 B row + capacity slack) | measured (synthetic test) | same |
 | FS-5 | "type arena + interner **52.0 MB over 1M types = 54.5 B/type**" | same test: 52.0 MB, 54.5 B/type (24 B slot) | measured (synthetic test) | same |
-| FS-6 | The fit table's **tier** rows, 4: 86.22 / 86.61 / 113.59 / 113.98 MB at 1M | `real-source.json` of run 47384348386: `verdict.fits`, `total_mb`; the 1M tier point is `points[label=1m]` | **measured** at 1,000,000 lines (`tier_gate: "measured"`, 4,972,031 HIR nodes over 8,570 files) | `python3 -c "import json;d=json.load(open('/tmp/m/memory/real/real-source.json'));[print(s['shape'],s['basis'],s['total_mb']) for k in ('real','tier') for s in d['verdict']['fits'][k]]"` |
-| FS-6b | The fit table's **real-crate** rows, 4: 43.99 / 44.38 / 54.65 / 55.04 MB at 1M | same artifact, `verdict.fits.real` | **extrapolated 15.1×** from the largest rung (`regex-automata-0.4.19`, 66,034 lines); the README labels the row "extrapolated 15.1x" and prints the backtest (+26.11% through the origin) | same command, `fits['real']` |
-| FS-7 | "0.01 + 3.15 + 28.39 + 2.99 + 0.13 + 4.94 + 1.41 = 41.02, + 2.96 metadata = **43.99 MB**" | same artifact, `per_arena_mb` of real/scaled/model | measured (arithmetic on the artifact) | python one-liner summing `per_arena_mb` |
-| FS-8 | "the scaled HIR arena drives 65% of it" | `verdict.fits.real[scaled/model].drives_share` = 0.6455 | measured (arithmetic) | same artifact, `drives_share` |
-| FS-9 | "tier's seven rows at 1,000,000 lines are measured … sum to 83.26 before metadata" (0.07 + 8.29 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31) | same artifact, tier/scaled, `per_arena_mb` | measured (arithmetic on the measured point) | same artifact, `per_arena_mb` |
+| FS-6 | The fit table's **tier** rows, 4: **87.05 / 87.45 / 114.43 / 114.82 MB** at 1M (was 86.22 / 86.61 / 113.59 / 113.98 at `8ef61c4`, before #18 gave each body its own span) | `real-source.json` of run 47497980635: `verdict.fits`, `total_mb`; the 1M tier point is `points[label=1m]` | **measured** at 1,000,000 lines (`tier_gate: "measured"`, 4,972,031 HIR nodes over 8,570 files) | `python3 -c "import json;d=json.load(open('/tmp/m/memory/real/real-source.json'));[print(s['shape'],s['basis'],s['total_mb']) for k in ('real','tier') for s in d['verdict']['fits'][k]]"` |
+| FS-6b | The fit table's **real-crate** rows, 4: **44.25 / 44.64 / 54.91 / 55.30 MB** at 1M (was 43.99 / 44.38 / 54.65 / 55.04) | same artifact, `verdict.fits.real` | **extrapolated 15.1×** from the largest rung (`regex-automata-0.4.19`, 66,034 lines); the README labels the row "extrapolated 15.1x" and prints the backtest (+26.11% through the origin) | same command, `fits['real']` |
+| FS-7 | "0.01 + 3.41 + 28.39 + 2.99 + 0.13 + 4.94 + 1.41 = 41.28, + 2.96 metadata = **44.25 MB**" | same artifact, `per_arena_mb` of real/scaled/model | measured (arithmetic on the artifact) | python one-liner summing `per_arena_mb` |
+| FS-8 | "the scaled HIR arena drives 64% of it" | `verdict.fits.real[scaled/model].drives_share` = 0.6417 | measured (arithmetic) | same artifact, `drives_share` |
+| FS-9 | "tier's seven rows at 1,000,000 lines are measured … sum to 84.10 before metadata" (0.07 + 9.13 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31) | same artifact, tier/scaled, `per_arena_mb` | measured (arithmetic on the measured point) | same artifact, `per_arena_mb` |
 | FS-10 | "52.18 MB committed against 52.18 MB live measured at that rung … slack 0.0% at 10k, 100k, 500k, 1m" | `hir_slack_pct` 0.00 at all four rungs; `hir_len_bytes == hir_capacity_bytes` 79,552,496 at 1M | measured | same artifact, `verdict.hir_slack.points[]` |
-| FS-11 | "Types: 12,204–123,339 declared types per MLOC (median 72,108; pooled 33,171) at 76.5–92.9 B per declared type (median 89.2; pooled 90.1)" | `real-source.json` points (`store.types`, `type_arena_bytes`) over the 8 real crates | measured over 8 crates; the pooled pair is a fit | §8 `types-per-mloc` |
+| FS-11 | "Types: 12,204–123,339 declared types per MLOC (median 72,108; pooled 33,171) at 76.5–92.9 B per declared type (median 89.2; pooled 90.1)" | `real-source.json` points (`store.types`, `type_arena_bytes`) over the 8 real crates | measured over 8 crates; the pooled pair is a fit | §9 `types-per-mloc` |
 | FS-12 | "The pooled pair multiplies to 2.99 MB at 1M lines" | 33,171/MLOC × 90.1 B = 2.99 MB | extrapolated (fit product) | arithmetic |
 | FS-13 | "under the 96 MB the budget model assumed for its 3M monomorphised types" | 3M × 32 B = 96 MB — a model assumption, not a measurement | extrapolated (model) | arithmetic |
 | FS-14 | metadata model basis "48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB" | artifact `metadata.bases.model` (`index_mb` [0.99, 2.96]) | extrapolated (model) | same artifact, `metadata.bases` |
@@ -135,13 +146,19 @@ measured 1,000,000-line tier point** (8,570 files, 25,541,619 source bytes, 4,97
 | FS-16 | "`MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in" | no in-repo artifact; BUST-11 (`reports/i1-type-index.md`, Busting Bro drive) | unverified in repo — verified by `-Zprint-type-sizes` / `du` on libcore in BUST-11 | would need the BUST-11 measurement committed, or `ls -l $(rustc --print sysroot)/lib/rustlib/*/lib/libcore-*.rmeta` |
 | FS-17 | "distinct monomorphised types run ~22 per 1,000 lines, so the global type index is **~15–29 MB at 1M lines**", "176,855 lines, six crates", "~194 MB index model" | BUST-11, external to the repo | unverified in repo | re-run `-Zprint-type-sizes` over the same six crates and commit the CSV |
 | FS-18 | "The budget is two results … `ok_real` … required `memory` job enforces it" | artifact `ok_real: true`, `ok_tier: true`; `.github/workflows/busty.yml` | measured | the `check_claims` command above |
-| FS-19 | "The RSS test allocates a 64 MB statement table and asserts the process RSS falls" | `experiments/flat-store/tests/truncate.rs`, part of the 75 passing tests | measured | `cargo test --offline --test truncate` |
-| FS-20 | "the **~150 MB budget**" | `ceiling_mb` 150.0 in `real-source.json`; the *bar* it stands in for is 831.9–851.0 MB (PG-2) | measured as a value, **but not the 10× bar** — see §7 D-9 | same artifact, `ceiling_mb` |
+| FS-19 | "The RSS test allocates a 64 MB statement table and asserts the process RSS falls" | `experiments/flat-store/tests/truncate.rs`, part of the 84 passing tests | measured | `cargo test --offline --test truncate` |
+| FS-20 | "the **~150 MB budget**" | `ceiling_mb` 150.0 in `real-source.json`; the *bar* it stands in for is 831.9–851.0 MB (PG-2) | measured as a value, **and no longer read as the bar**: the README now carries the target-versus-bar section (831.9–851.0 MB) | same artifact, `ceiling_mb` |
 
-The three sentences that contradicted the same block at `79a57bc` ("over by -35.95", "missed at the
-tier density", "`memory-tier` stays red") are gone at `8ef61c4`: the generator now derives the sign
-and the gate sentence from `ok_real`/`ok_tier` and the block re-renders, which is why
-`check_claims.py` exits 0. Defects D-1 to D-3 record the history.
+The three sentences that contradicted the block at `79a57bc` ("over by -35.95", "missed at the tier
+density", "`memory-tier` stays red") were gone at `8ef61c4`, but **one came back at `dbbf70f`**: the
+paragraph above the markers says `ok_tier` is "enforced by the separate `memory-tier` job … and it is
+red while that shape is over", while no `memory-tier` job exists in the workflow, the gate table
+directly below says "the tier step in the `memory` job … ok", and the artifact reads `ok_tier: true`.
+That paragraph is prose, not rendered, so `check_claims.py` cannot catch it — defect D-10.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| FS-21 | "`ok_tier` … enforced by the separate `memory-tier` job … and it is red while that shape is over" | `.github/workflows/busty.yml` at `dbbf70f` has jobs `selftest, memory, codegen, coverage, benchmark` and no `memory-tier`; the artifact's `ok_tier` is `true` | **contradicted by the repo** (D-10) | `grep -n "memory-tier" .github/workflows/busty.yml`; `gh api repos/kridaydave/bustycom/actions/runs/47497980635/jobs --jq '.jobs[].name'` |
 
 ## 5. experiments/flat-bundle/README.md
 
@@ -150,45 +167,61 @@ and the gate sentence from `ok_real`/`ok_tier` and the block re-renders, which i
 | FB-1 | dump is "`[header 32 B][index 40 B/item]`" | `bundle/src/format.rs` `HEADER_BYTES = 32`, `ENTRY_BYTES = 40` | measured | `grep -n HEADER_BYTES experiments/flat-bundle/bundle/src/format.rs` (and `ENTRY_BYTES`) |
 | FB-2 | "the 10 ms whole-tree VmRSS sampler in `harness/core/sampler.py`" | `DEFAULT_INTERVAL_S = 0.010` | measured | `grep -n DEFAULT_INTERVAL_S harness/core/sampler.py` |
 | FB-3 | "`P/X = W (1 + K) / n` (plus the process floor)" | algebra; consistent with the m5 grid's shape | derived | `cat ~/.capy/drive/captain-busting-bro/reports/m5-flat-bundle.md` §4–§5 |
-| FB-4 | "`39 MB` of LLVM state per module against a `~9 MB` MIR share is `K ≈ 4.3`" | M2's numbers are 39 MB LLVM and a **7.4 MB** MIR share (`(X − floor)/16`); ARITHMETIC DEFECT D-4 | unverified in repo (M2 external) | `grep -n "39 MB" ~/.capy/drive/captain-busting-bro/reports/m5-flat-bundle.md`; `grep -n "7.4 MB"` same file |
-| FB-5 | "this stand-in measures `K ≈ 0.4`" | no in-repo artifact (`out/` is gitignored); the m5 report reads the same prototype as `0.88×` and "`K ≈ 0`" | unverified in repo — contradicts the only report that measured it | re-run `python3 scripts/sweep.py --items 1,16,64,256 --workers 1,2,4 --reps 3` and commit the JSON |
-| FB-6 | the grid "4 item counts x 3 worker counts x 2 arms, median of 3" and the crossover "1,2,4,8,16 × 1,2,4" | m5 report §4–§5 tables (24 + 15 rows), external | measured (external evidence) | same as FB-5 |
+| FB-4 | "39 MB per module over the **7.4 MB** MIR share is `1 + K = 39 / 7.4 ≈ 5.3`, so `K ≈ 4.3`" | M2's 39 MB and 7.4 MB, both external to the repo | extrapolated (external inputs) — the arithmetic is now right (D-4 fixed at `dbbf70f`) | `grep -n "7.4 MB" ~/.capy/drive/captain-busting-bro/reports/m5-flat-bundle.md` |
+| FB-5 | "this stand-in measures `K ≈ 0`: its `build` arm's peak equals its `frontend` arm's peak to within 0.3% at 64 and 256 items" | `results/sweep-raw.json` (committed, #18), 49 rows; re-ran the README's own one-liner → `[1.0, 0.998, 0.998, 1.0, 1.0, 1.0]` | **measured** (in-repo, was unverified) | `cd experiments/flat-bundle && python3 -c "import json;d=json.load(open('results/sweep-raw.json'));f={(r['items'],r['arm'],r['workers']):r['maxrss_kb'] for r in d['rows']};print([round(f[(i,'build',w)]/f[(i,'frontend',0)],3) for i in (64,256) for w in (1,2,4)])"` |
+| FB-6 | the grid "4 item counts x 3 worker counts x 2 arms, median of 3" and the crossover "1,2,4,8,16 × 1,2,4" | `results/sweep-raw.json` and `results/cross-raw.json` (committed) | **measured**, and its `noise` block says `level: busy`, `claimable: false`, load 7.02 on 4 threads — so RSS is claimed and wall is not | `python3 -c "import json;d=json.load(open('results/sweep-raw.json'));print(d['noise'],len(d['rows']))"` |
 | FB-7 | "`n* ≈ 10 < 16`" / "`n* ≈ 21 > 16`" | arithmetic from M2's 17–21 MB and 39 MB per worker | extrapolated (external inputs) | same |
+| FB-8 | "each carries its own `noise` block …, the fork floor measured in the same session (12,704 kB)" | `results/sweep-raw.json` `noise` (`busy`, `claimable: false`, `load1` 7.02, `normalized` 1.76) and `floor` | measured | same as FB-6 |
 
-## 6. Programme numbers quoted outside the repo
+## 6. experiments/equiv/README.md (new at `dbbf70f`, #18)
 
-These are the numbers Kriday is shown. Only PG-4 (as 86.61 / 113.98 MB) now appears in a README; the rest are programme figures outside the four docs this ledger covers.
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| EQ-1 | "It is runnable today … both halves are rustc 1.96.1, and the proof that the harness is not a rubber stamp is the null test (identical, character for character)" | ran here: `./scripts/equiv.py --reference "$(rustc --print sysroot)/bin/rustc" --suite object,diag` → `gate.ok: true`, 12 cases identical, 1.95 s. This host's rustc is **1.99.0**, not 1.96.1 | measured (runnable, null test); the 1.96.1 pairing is version-specific and not re-run | the command above |
+| EQ-2 | "Exit 0 when the harness's own checks pass and every case agrees, 3 when a comparison differs or a self-check fails, 2 on bad input — including an empty corpus" | `scripts/equiv.py`; the nightly run below exits 3 with 8 unexplained differences | measured | `./scripts/equiv.py --reference "$(rustc --print sysroot)/bin/rustc" --suite object --json; echo $?` |
+| EQ-3 | suite table: `object` = `crates/*.rs` × `-Copt-level=0,3`; `diag` = `diagnostics/*.rs`, one per error class | `experiments/equiv/crates` 4 files, `diagnostics` 8 files; the JSON `corpus` block lists them | measured | `ls experiments/equiv/crates experiments/equiv/diagnostics` |
+| EQ-4a | "turns every object case red, **3 of 8** diagnostics" | re-ran on this host: `object` 8/8 differing (8 unexplained), `diag` **3 of 8** differing, exactly as stated | measured | `./scripts/equiv.py --reference "$HOME/.rustup/toolchains/1.96.1-x86_64-unknown-linux-gnu/bin/rustc" --candidate "nightly=$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin/rustc" --suite object,diag --json` |
+| EQ-4b | "and **5 of 12** UI files" | not reproduced: `--suite ui` fetches rustc's `tests/ui/typeck` at the reference tag and needs network access this audit did not use | **unverified** — needs a recorded `equiv.json` from a `--suite ui` run | `./scripts/equiv.py … --suite ui --ui-count 12 --json` |
+| EQ-5 | "A difference passes only when `known-differences.json` names its cause" | `experiments/equiv/known-differences.json` `differences: {}`; the nightly run's object differences read `unexplained: 8` and the gate goes `ok: false` | measured | `cat experiments/equiv/known-differences.json` |
+
+## 7. Programme numbers quoted outside the repo
+
+These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appears in a README; the rest are programme figures outside the docs this ledger covers.
 
 | # | Claim as worded | Artifact | Status | What would verify it |
 |---|---|---|---|---|
-| PG-1 | rustc at 1M lines peaks **8,318.6–8,509.6 MB** (`ru_maxrss` 8,518,232 / 8,713,836 kB, exit 0 both) | PR **#19** branch `d56ba06`, `experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`; fixture digest `cc9105bc…` | **measured**, but **not on master** — until #19 merges this is unverified from a master checkout | `gh api repos/kridaydave/bustycom/contents/experiments/1m-baseline/logs/04b-1m-rlib-rep2.log?ref=d56ba06 --jq .content > /tmp/c; python3 -c "import base64;print(base64.b64decode(open('/tmp/c').read()).decode())"` |
+| PG-1 | rustc at 1M lines peaks **8,318.6–8,509.6 MB** (`ru_maxrss` 8,518,232 / 8,713,836 kB, exit 0 both) | **in-repo since #19**: `experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log` @ `dbbf70f`; `reproduce.sh` re-renders the fixture and exits 2 on a digest mismatch | **measured** (was branch-only) | `grep -h RESULT experiments/1m-baseline/logs/04-1m-rlib-rep1.log experiments/1m-baseline/logs/04b-1m-rlib-rep2.log` |
 | PG-2 | "the 10× bar at 1M is ~832–851 MB" | 8,318.6 / 10 and 8,509.6 / 10 → **831.9–851.0 MB** | derived (arithmetic on PG-1) | same |
-| PG-3 | 1M fixture is the repository's generator, byte-identical on both machines (8,570 files, 1,000,000 lines, 25,541,624 B, tree `cc9105bc…`) | re-rendered **on this device** during the audit: 8,570 files, 1,000,000 lines, tree `cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816` | measured | `python3 scripts/gen_fixture.py --lines 1000000 --out /tmp/f1m && cd /tmp/f1m && find . -name '*.rs' > /tmp/l && LC_ALL=C sort /tmp/l -o /tmp/l && xargs sha256sum < /tmp/l > /tmp/h && sha256sum /tmp/h` |
-| PG-4 | "flat store at 1M is **119–130 MB**" | **withdrawn.** At `8ef61c4` the tier rung is measured: **86.61 MB** scaled (measured metadata basis; 86.22 model) and **113.98 MB** with a path row per node (113.59 model), 4,972,031 HIR nodes over 8,570 files — run 47384348386, `busty-memory-bed2ee54…`, `memory/real/real-source.json`, `verdict.fits.tier` | **withdrawn — replaced by the measured 86.61 / 113.98 MB** (119.42 MB was a path-row fit at `e05bc5b`; 130.65 MB was the pre-#14 total at `57e9452`) | `python3 -c "import json;d=json.load(open('/tmp/m/memory/real/real-source.json'));[print(s['shape'],s['basis'],s['total_mb'],s['total_live_mb']) for s in d['verdict']['fits']['tier']['scaled']+d['verdict']['fits']['tier']['unscaled']]"` |
+| PG-3 | 1M fixture is the repository's generator, byte-identical on both machines (8,570 files, 1,000,000 lines, 25,541,624 B, tree `cc9105bc…`) | re-rendered **on this device** during the audit: 8,570 files, 1,000,000 lines, tree `cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816`; the committed README records that its own ingest sees 25,541,619 B because of one generated header line (its §"the generated header line and nothing else") | measured | `python3 scripts/gen_fixture.py --lines 1000000 --out /tmp/f1m && cd /tmp/f1m && find . -name '*.rs' > /tmp/l && LC_ALL=C sort /tmp/l -o /tmp/l && xargs sha256sum < /tmp/l > /tmp/h && sha256sum /tmp/h` |
+| PG-4 | "flat store at 1M is **119–130 MB**" | **withdrawn.** At `dbbf70f` the tier rung is measured: **87.05 / 87.45 MB** scaled (model / measured metadata basis) and **114.43 / 114.82 MB** with a path row per node, 4,972,031 HIR nodes over 8,570 files — run 47497980635, artifact `busty-memory-dbbf70f…`, `memory/tier/real-source.json`, `verdict.fits.tier`. The row moved **86.22 → 87.05 MB** when #18 gave each body its own span (bodies 47.0 → 49.0 MB in the 1M synthetic test) | **withdrawn — replaced by the measured 87.05 / 114.82 MB** (119.42 MB was a path-row fit at `e05bc5b`; 130.65 MB was the pre-#14 total at `57e9452`) | `python3 -c "import json;d=json.load(open('/tmp/m/memory/real/real-source.json'));[print(s['shape'],s['basis'],s['total_mb'],s['total_live_mb']) for s in d['verdict']['fits']['tier']['scaled']+d['verdict']['fits']['tier']['unscaled']]"` |
 | PG-5 | "honest current ratio **45–55×**, storage only" | **withdrawn, not merely unverified.** It came from the extrapolated ladder that #16 (`8ef61c4`) replaced with a measured rung; no artifact reproduces it. The artifact-backed ratios are PG-6 | **withdrawn** | — |
-| PG-6 | store row ÷ rustc peak at 1M, **MiB on both sides** | store rows are decimal MB, so each is ÷ 1.048576 first: scaled reserved 86.61 MB = **82.60 MiB → 100.7–103.0×**; scaled live 82.73 MB = **78.90 MiB → 105.4–107.9×**; path-per-row reserved 113.98 MB = **108.70 MiB → 76.5–78.3×**; path live 110.10 MB = **105.00 MiB → 79.2–81.0×**. Peak 8,318.6–8,509.6 MiB (PG-1). **Store only — no type-checking or codegen** | **measured** on the store side (PG-4 artifact), **measured** on the peak side — but the peak artifact is on PR #19's branch, so this ratio is only fully in-repo once #19 merges | `python3 -c "lo,hi=8318.6,8509.6;[print(round(lo/(mb*1e6/2**20),1),round(hi/(mb*1e6/2**20),1)) for mb in (86.61,82.73,113.98,110.10)]"` |
-| PG-7 | "500k CI peak 5,015.6 MB" | run 47384348386 `memory/gate.json` `slope.rlib.points[500k].rss_kb` 5,147,712 = **5,027.1 MB** at 500,000 lines; 5,015.6 MB is BUST-10's reading on an earlier head | measured, head-specific — quote the head | `gh run download 47384348386 -n busty-memory-bed2ee54… -D /tmp/m && python3 -c "import json;print(json.load(open('/tmp/m/memory/gate.json'))['slope']['rlib']['points'])"` |
-| PG-8 | the rustc 1M tier is declined on a CI runner | run 47384348386 `memory/gate.json` `declined.1m`: "projected 9924.8 MB from the measured 5027.1 MB at 500000 lines, above the 5500 MB ceiling". The measured Colab figure (PG-1) is 8,318.6–8,509.6 MB, so the projection is 16.6–19.3% high — the verdict (does not fit 5.5 GB) is right, the size it argues for is not | measured | same |
+| PG-6 | store row ÷ rustc peak at 1M, **MiB on both sides** | store rows are decimal MB, so each is ÷ 1.048576 first: scaled reserved 87.45 MB = **83.40 MiB → 99.7–102.0×** (model basis 87.05 MB = 83.02 MiB → 100.2–102.5×); scaled live 83.57 MB = **79.70 MiB → 104.4–106.8×**; path-per-row reserved 114.82 MB = **109.50 MiB → 76.0–77.7×**; path live 110.94 MB = **105.80 MiB → 78.6–80.4×**. Peak 8,318.6–8,509.6 MiB (PG-1). **Store only — no type-checking or codegen** | **mixed basis, and this is the hole**: the store row is arenas only while the peak is rustc's whole process, so the ratio is not like-for-like. The store's own process peak at 1M is unmeasured — KRI-79 / BUST-49 owns that measurement, and this ratio should be restated against it when it lands | `python3 -c "lo,hi=8318.6,8509.6;[print(round(lo/(mb*1e6/2**20),1),round(hi/(mb*1e6/2**20),1)) for mb in (87.45,87.05,83.57,114.82,110.94)]"` |
+| PG-7 | "500k CI peak 5,015.6 MB" | **head-specific, spread 19% across heads, and 0.9% disagreeing inside one file.** Run 47384348386 (`8ef61c4`): `gate.json` `slope.rlib.points[500k].rss_kb` 5,147,712 kB = **5,027.1 MB**. Run 47497980635 (`dbbf70f`): the same field reads 4,157,332 kB = **4,059.9 MB**, while that file's own `declined.1m` text quotes **4,095.6 MB** — the artifact does not agree with itself. 5,015.6 MB is BUST-10's earlier head | measured, head-specific — quote the head and the field, never a bare figure | `gh run download 47384348386 -n busty-memory-bed2ee54… -D /tmp/m && python3 -c "import json;print(json.load(open('/tmp/m/memory/gate.json'))['slope']['rlib']['points'])"` |
+| PG-8 | the rustc 1M tier is declined on a CI runner | run 47497980635 `memory/gate.json` `declined.1m`: "projected 7965.3 MB from the measured 4095.6 MB at 500000 lines, above the 5500 MB ceiling" (`8ef61c4` projected 9924.8 MB). The measured Colab figure (PG-1) is 8,318.6–8,509.6 MB, so the projection is 16.6–19.3% high — the verdict (does not fit 5.5 GB) is right, the size it argues for is not | measured | same |
 
 **No storage result on master is a compiler result.** Every store figure here is arenas only — no
-type-checking, no MIR, no codegen — and none of them may be written next to rustc parity until the
-equivalence gate (PR #18) passes.
+type-checking, no MIR, no codegen. The equivalence gate (#18) now exists and passes its own null test
+(§6), but it has only ever compared rustc to rustc or to nightly; it has not been run against the
+store, which is not a compiler.
 
-## 7. Defects found
+## 8. Defects found
 
 | # | Where | What | Disposition |
 |---|---|---|---|
 | D-1 | `experiments/flat-store/README.md` | "with a path row per node 114.05 MB … **over by -35.95**" — the sign was computed into the text; 150 − 114.05 is *under* by 35.95 | **fixed on master at `8ef61c4`**: the generator derives the sign and the block re-renders (`check_claims.py` exit 0) |
 | D-2 | same | "the budget is met at the real-source density and **missed at the tier density**" — the artifact had both fits under 150 MB | **fixed on master at `8ef61c4`**; the block now reads "under the 150 MB budget by 36.02" |
-| D-3 | same | "`memory-tier` … **stays red** until that shape is fixed" — the artifact said `ok_tier: true`; `#16` moved the tier gate into the required `memory` job and the sentence is gone | **fixed on master at `8ef61c4`** |
-| D-4 | `experiments/flat-bundle/README.md` | "39 MB … against a `~9 MB` MIR share is `K ≈ 4.3`": 39/9 = 4.3 is `1+K`, so that pairing gives `K ≈ 3.3`; the M2 report it cites uses a **7.4 MB** share, where 39/7.4 = 5.3 and `K ≈ 4.3` holds | wording only — not touched here (the flat-store/bundle READMEs are being edited in #19). `K ≈ 4.3` stands; the "~9 MB" does not |
-| D-5 | `experiments/flat-bundle/README.md` | "this stand-in measures `K ≈ 0.4`" — no artifact in the repo, and the m5 report reads `0.88×` / "`K ≈ 0`" for the same code | unverified; needs the sweep JSON committed |
+| D-3 | same | "`memory-tier` … **stays red** until that shape is fixed" — the artifact said `ok_tier: true`; `#16` moved the tier gate into the required `memory` job | was **fixed at `8ef61c4`**, **came back at `dbbf70f`** in the paragraph above the markers — see D-10 |
+| D-4 | `experiments/flat-bundle/README.md` | "39 MB … against a `~9 MB` MIR share is `K ≈ 4.3`": 39/9 is `1+K`, not `K` | **fixed at `dbbf70f`**: now "39 MB per module over the 7.4 MB MIR share is `1 + K = 39 / 7.4 ≈ 5.3`, so `K ≈ 4.3`" |
+| D-5 | `experiments/flat-bundle/README.md` | "this stand-in measures `K ≈ 0.4`" — no artifact in the repo, and the m5 report read `0.88×` / "`K ≈ 0`" for the same code | **fixed at `dbbf70f`**: the README now says `K ≈ 0` and cites `results/sweep-raw.json`, which is committed and reproduces `[1.0, 0.998, 0.998, 1.0, 1.0, 1.0]` |
 | D-6 | `README.md` | "a tenth of every hello and mid peak we have measured (67.7-206.6 MB)" — the artifact minimum is **51.7 MB** (`hello_compile/emit_dep_info`); 67.7 is `hello/emit_metadata`, the smallest *default-flag* peak | **corrected in this change** to 51.7-206.6 MB (the floor argument is unaffected: a tenth of 51.7 MB is still under the 30.4 MB floor) |
-| D-7 | PR #19 `experiments/1m-baseline/README.md` | "8,713,836 kB ÷ 1024 is **8,510.6 MB**" — it is **8,509.6 MB** (1024 × 8509 = 8,713,216, remainder 620). The same error moves the bar's top from 851.0 to 851.1 | open PR, not this thread's to edit: flagged to the Captain for #19 |
-| D-8 | §6 PG-5 | the 45–55× ratio had no artifact and is withdrawn by #16 (`8ef61c4`); do not quote it | record only; PG-6 carries the replacement |
-| D-9 | `experiments/flat-store/README.md` | every fit is graded against the 150 MB target without saying that the target is ~5.5× stricter than the 831.9–851.0 MB bar a 10× goal sets, so "closest to the budget" reads as "closest to failing 10×" | PR #19 adds the budget-versus-bar paragraph; until it merges, quote the bar with any 150 MB comparison |
+| D-7 | PR #19 `experiments/1m-baseline/README.md` | "8,713,836 kB ÷ 1024 is **8,510.6 MB**" — it is **8,509.6 MB** | **fixed before merge**: `dbbf70f` prints 8,509.6 MB, and the bar reads 831.9–851.0 MB |
+| D-8 | §7 PG-5 | the 45–55× ratio had no artifact and is withdrawn by #16 (`8ef61c4`); do not quote it | record only; PG-6 carries the replacement |
+| D-9 | `experiments/flat-store/README.md` | every fit was graded against the 150 MB target without saying that the target is ~5.5× stricter than the 831.9–851.0 MB bar a 10× goal sets | **fixed at `dbbf70f`**: a new section states the target, the bar and the 5.5–5.7× relation |
+| D-10 | `experiments/flat-store/README.md` | the paragraph above the claims block says `ok_tier` is "enforced by the separate `memory-tier` job … and it is red while that shape is over". No `memory-tier` job exists at `dbbf70f` (jobs: selftest, memory, codegen, coverage, benchmark) and `ok_tier` is `true`; the block's gate table directly below says "the tier step in the `memory` job … ok" | **open, on master.** Prose outside the rendered block, so `check_claims.py` cannot catch it; the fix is to delete that sentence or re-render it from the workflow |
+| D-11 | `experiments/flat-store/README.md` | "cargo test — **73 tests**, ~2 s"; the suite runs **84 passed, 1 ignored** at `dbbf70f` (#18 added the roundtrip suites) | **open, on master.** Count the run, not the prose |
+| D-12 | §7 PG-6 | the published ratios divide the store's **arena bytes** by rustc's **process peak** — different scopes, so the number is not like-for-like and must not be read as "the compiler will use this" | **open**. KRI-79 (BUST-49) measures the store as a process at 1M; restate PG-6 against that peak when it lands |
 
-## 8. Reusable reproduction commands
+## 9. Reusable reproduction commands
 
 `results/report.md` — regenerate it from the committed CSVs:
 
@@ -196,7 +229,7 @@ equivalence gate (PR #18) passes.
 python3 scripts/report.py && git diff --stat results/report.md results/report.html
 ```
 
-At `8ef61c4` (and at `79a57bc`) this rewrote `report.md` **byte-identically** and changed only the generated timestamp
+At `dbbf70f` (as at `8ef61c4` and `79a57bc`) this rewrote `report.md` **byte-identically** and changed only the generated timestamp
 in `report.html`, so every number in the report is the generator's reading of `results/*.csv`, not a
 hand edit.
 
@@ -205,6 +238,17 @@ and the 15-row pass table was parsed and compared cell by cell against `results/
 `results/phases.json` on median, min, max, CPU, max RSS and output bytes: **0 mismatches**. That
 checker was a `python3 -` heredoc in the audit and is not committed (this change is docs-only); the
 regeneration above is its committed-artifact equivalent.
+
+`check_claims` at the audit head, from the CI artifact or the committed fixture:
+
+```bash
+gh run download 47497980635 -n busty-memory-dbbf70fa1e7ecc79bb39b392d6a9d48841cbf233 -D /tmp/m
+python3 scripts/check_claims.py --artifact /tmp/m/memory/real/real-source.json \
+    --tier-artifact /tmp/m/memory/tier/real-source.json
+# or, with no network, the fixture the test suite uses:
+python3 scripts/check_claims.py --artifact harness/tests/fixtures/claims/real-source.json \
+    --tier-artifact harness/tests/fixtures/claims/real-source.json
+```
 
 `types-per-mloc` (the artifact holds 12 points: 4 tiers, then 8 real crates):
 
@@ -219,20 +263,26 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | 47379128054 | `e05bc5b` | `busty-memory-e05bc5bd40f3358202c1bc8bb33fce1beb949997` | master memory job before #17: tier fits 92.04 / 119.42 MB, 1M declined |
 | 47379846912 | `e50f57e` | `busty-memory-e50f57eb1abd02318b9dcf861752cc8cec7d15fb` | the ladder before the 1M rung: tier fits 86.66 / 114.05 MB, no 1M point |
 | 47384348386 | `4acad88` (= `8ef61c4`'s tree) | `busty-memory-bed2ee54f70a0a50269c9728df1b9ecdeea100e9` | **the artifact the current claims block re-derives from**: measured 1M tier, 86.22 / 86.61 / 113.59 / 113.98 MB, `tier_gate: measured` |
-| 47387123467 | `8ef61c4` | `busty-memory-8ef61c4…` | the merge commit's own run; its `memory` job re-measures the same rung and was still running when this ledger was written, so nothing here depends on it |
+| 47497980635 | `dbbf70f` | `busty-memory-dbbf70fa1e7ecc79bb39b392d6a9d48841cbf233` | **the artifact this ledger's flat-store rows re-derive from**: measured 1M tier 87.05 / 87.45 / 114.43 / 114.82 MB, `tier_gate: measured`, gate `declined.1m` at 4,095.6 MB |
 
 ## Counts
 
 | Section | measured | extrapolated | unverified | withdrawn |
 |---|---:|---:|---:|---:|
-| README.md (27 rows) | 27 (one number corrected, D-6) | 0 | 0 | 0 |
+| README.md (27 rows) | 27 (one number corrected in #20, D-6) | 0 | 0 | 0 |
 | results/report.md (12 rows, covering 100 table rows) | 12 | 0 | 0 | 0 |
-| flat-store README (21 rows) | 15 | 4 (FS-6b, FS-12, FS-13, FS-14) | 2 (FS-16, FS-17) | 0 |
-| flat-bundle README (7 rows) | 2 | 2 (FB-3, FB-7) | 3 (FB-4, FB-5, FB-6 as a grid) | 0 |
-| programme numbers (8 rows) | 5 (PG-1 is measured on #19's branch, not master; PG-3, PG-6, PG-7, PG-8) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total** | **61** | **7** | **5** | **2** |
+| flat-store README (22 rows) | 15 | 4 (FS-6b, FS-12, FS-13, FS-14) | 3 (FS-16, FS-17, FS-21) | 0 |
+| flat-bundle README (8 rows) | 5 | 3 (FB-3, FB-4, FB-7) | 0 | 0 |
+| equiv README (6 rows) | 5 | 0 | 1 (EQ-4b) | 0 |
+| programme numbers (8 rows) | 5 (PG-1, PG-3, PG-6, PG-7, PG-8) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
+| **total** | **69** | **8** | **4** | **2** |
 
-Nothing in `results/` failed reproduction. Nothing in the flat-store's synthetic tests failed. The
-only number that failed reproduction as worded was README's 67.7 MB lower bound (D-6, corrected); the
-45–55× ratio is withdrawn (PG-5, replaced by PG-6); and open PR #19 still carries one arithmetic slip
-(D-7).
+**What this pass changed against the `8ef61c4` ledger:** the tier row 86.22 → **87.05 MB** (bodies
+47.0 → 49.0 MB, `BodyData` 28 → 36 B after #18); 119–130 MB stays withdrawn; the 45–55× ratio stays
+withdrawn and the replacement ratios move to **99.7–102.0×** (scaled reserved) and **76.0–77.7×**
+(path-per-row reserved) in MiB both sides; PG-1 is now **in-repo** (#19 committed the logs); and the
+flat-bundle `K` rows move from unverified to measured on the committed sweep JSON (D-4, D-5 fixed).
+
+**New claims with no artifact:** one — the equiv UI count, 5 of 12 files (EQ-4b). **Contradicted, not
+merely stale:** the flat-store `ok_tier` prose still names a `memory-tier` job that does not exist
+(D-10), and "73 tests" is 84 (D-11).
