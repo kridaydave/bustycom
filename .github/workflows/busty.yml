@@ -112,11 +112,6 @@ jobs:
         # cannot pass. The artifact is memory/roundtrip/roundtrip.json.
         run: ./scripts/roundtrip.py --out memory/roundtrip --text
 
-      - name: Re-derive every published number from the artifact
-        # The README's real-source section is rendered from this JSON, so a digit
-        # that drifts between the two fails here instead of in review.
-        run: ./scripts/check_claims.py --artifact memory/real/real-source.json --text
-
       - name: Gate the tier ladder's measured 1,000,000-line rung
         # A step, not a job, and the reason is a platform limit rather than a
         # taste: `gh api repos/kridaydave/bustycom/branches/master/protection`
@@ -170,6 +165,16 @@ jobs:
               f.write("\n")
           PY
           exit $tier_code
+
+      - name: Re-derive every published number from both artifacts
+        # One rendered block, two artifacts, and it is checked against both: the
+        # real-crate ingest above and the tier regrade the gate just read. The
+        # check used to read only the first, so a tier row could move — #18 moved
+        # every body by 8 B and the tier total with it — while this step stayed
+        # green. Missing tier artifact fails rather than passing on half a check.
+        run: |
+          ./scripts/check_claims.py --artifact memory/real/real-source.json \
+            --tier-artifact memory/tier/real-source.json --text
 
       - name: Keep the peaks
         if: always()

@@ -43,9 +43,12 @@ and the index is patched in afterwards, so the writer holds one item at a time.
 interns a machine-op key in a dedupe table, and pushes an op, a register slot and
 an artifact record. It is deliberately thin: it measures `K` — the working set per
 body as a multiple of that body's IR — rather than asserting it, and `K` is the
-one number in the comparison that a real LLVM would set higher (`39 MB` of LLVM
-state per module against a `~9 MB` MIR share is `K ≈ 4.3`; this stand-in measures
-`K ≈ 0.4`). The verdict is therefore stated as a function of `K`:
+one number in the comparison that a real LLVM would set higher. LLVM's is a ratio
+of backend working set to the IR share it replaces: `39 MB` per module over the
+`7.4 MB` MIR share is `1 + K = 39 / 7.4 ≈ 5.3`, so **`K ≈ 4.3`**. This stand-in
+measures **`K ≈ 0`**: its `build` arm's peak equals its `frontend` arm's peak to
+within 0.3% at 64 and 256 items, for one, two and four workers
+(`results/sweep-raw.json`). The verdict is therefore stated as a function of `K`:
 
 ```
 P/X  =  W (1 + K) / n          (plus the process floor)
@@ -74,6 +77,21 @@ Wall is recorded and never claimed: the host is busy. RSS and byte counts are
 facts on this instrument, and every peak is reported beside the instrument's own
 fork floor, measured with `/bin/true` through the same `fork` + `wait4` path in
 the same session.
+
+## The committed sweep
+
+`results/sweep-raw.json` and `results/cross-raw.json` are the two runs the `K`
+above is read from: the grid (`--items 1,16,64,256 --workers 1,2,4 --reps 3`,
+4,000 statements an item, seed 20261204) and the crossover slice (`--items
+1,2,4,8,16 --stmts 20000`). Each carries its own `noise` block (both `busy`,
+`claimable: false`, load 7.02 on 4 threads), the fork floor measured in the same
+session (12,704 kB), and every arm's `maxrss_kb`, `gap_kb` and `artifact_hash`, so
+`P/X` re-derives without re-running anything:
+
+```bash
+python3 -c "import json;d=json.load(open('results/sweep-raw.json'));f={(r['items'],r['arm'],r['workers']):r['maxrss_kb'] for r in d['rows']};print([round(f[(i,'build',w)]/f[(i,'frontend',0)],3) for i in (64,256) for w in (1,2,4)])"
+# [1.0, 0.998, 0.998, 1.0, 1.0, 1.0]
+```
 
 ## What this is not
 

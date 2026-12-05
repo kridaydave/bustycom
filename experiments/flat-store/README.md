@@ -24,6 +24,23 @@ That does not make 10× reachable on its own. The constraint moves to the arenas
 reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
 test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
 
+## The target we measure against, and the bar it stands in for
+
+**150 MB is a conservative internal target, not the bar.** It is a round number set early in the
+programme against a 1.2–1.8 GB *projection* of rustc's peak at 1M lines, held roughly 10× under that
+projection. The projection has since been measured:
+
+| quantity | MB at 1,000,000 lines | where it comes from |
+|---|---:|---|
+| the **target** every row below is graded against | 150.0 | `ceiling_mb` in `real-source.json`; a 1.2–1.8 GB projection of rustc's peak, held ~10× under it |
+| the **bar** a 10× goal actually needs | **831.9–851.0** | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`) |
+
+So the target is **5.5–5.7× stricter than the bar**, and every row below is graded against the
+target. Read it that way: the worst fit measured at 1,000,000 lines — 114.82 MB, unscaled HIR with a
+path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.5%
+of the 150 MB target and **13.5–13.8% of the 831.9–851.0 MB bar**. The store shape clears the bar a
+10× goal sets by 7.2–7.4×, and nothing measured here shows it missing that goal.
+
 ## What real source measures (U6)
 
 `scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached crates,
@@ -54,9 +71,18 @@ rows on the tier ladder's denser shape, enforced by the separate `memory-tier` j
 required job must not go red for a shape the real-source fit passes, and the tier overage must not
 hide inside a passing job.
 
-Every number below is rendered from the run's own artifact by `scripts/real_source.py --claims`, and
-`scripts/check_claims.py` re-derives all of it from `real-source.json` and fails the job on a
-character of drift, so no sentence here can outlive the bytes it came from.
+The tier's rung is that reading: a generated `1m` crate of 8,570 files and exactly 1,000,000 lines,
+`25,541,619` bytes, `sha256 492be856…` over its sources in path order, counted and filled by
+`flat_ingest` — an ingest of a crate at the size the row claims, not a fit carried past the last
+measured point.
+
+Every number below is rendered from the run's own artifacts by `scripts/real_source.py --claims`, and
+`scripts/check_claims.py` re-derives all of it twice — from the real-crate ingest
+(`memory/real/real-source.json`) and from the tier regrade the tier gate reads
+(`memory/tier/real-source.json`) — failing the job on a character of drift in either, so no sentence
+here can outlive the bytes it came from and a tier row cannot move without the job going red.
+`harness/tests/test_claims.py` pins that: it moves one tier row, one published number and one artifact
+out from under the check and asserts all three fail.
 
 <!-- real-source:claims (rendered from real-source.json by scripts/real_source.py; re-derived and compared by scripts/check_claims.py) -->
 `MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item gives 3.36 MB, 5.3% of libcore's 63.2 MB.

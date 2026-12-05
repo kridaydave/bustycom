@@ -1,0 +1,8 @@
+>>> /root/.cargo/bin/rustc --edition 2024 --crate-name fixture_750000 --crate-type lib /root/busty1m/bench/fixture/750000/src/lib.rs -o /root/busty1m/out/750000/rlib/fixture-750000.rlib
+/tmp/ipykernel_482/3314708748.py:13: DeprecationWarning: This process (pid=482) is multi-threaded, use of fork() may lead to deadlocks in the child.
+  pid = os.fork()
+RESULT {"wall_s": 128.69, "ru_maxrss_kb": 6657652, "sampler_peak_kb": 6657892, "sampler_peak_at_s": 98.65, "exit_code": 0, "arm": "rlib", "cmd": "/root/.cargo/bin/rustc --edition 2024 --crate-name fixture_750000 --crate-type lib /root/busty1m/bench/fixture/750000/src/lib.rs -o /root/busty1m/out/750000/rlib/fixture-750000.rlib", "mem_before_mb": 11924, "mem_after_mb": 11915, "artifact_bytes": 556813262}
+>>> /root/.cargo/bin/rustc --edition 2024 --crate-name fixture_1000000 --crate-type lib /root/busty1m/bench/fixture/1000000/src/lib.rs -o /root/busty1m/out/1000000/rlib/fixture-1000000.rlib
+RESULT {"wall_s": 163.15, "ru_maxrss_kb": 8518232, "sampler_peak_kb": 8518596, "sampler_peak_at_s": 116.07, "exit_code": 0, "arm": "rlib", "cmd": "/root/.cargo/bin/rustc --edition 2024 --crate-name fixture_1000000 --crate-type lib /root/busty1m/bench/fixture/1000000/src/lib.rs -o /root/busty1m/out/1000000/rlib/fixture-1000000.rlib", "mem_before_mb": 11915, "mem_after_mb": 11925, "artifact_bytes": 749295164}
+DONE
+rc=0
