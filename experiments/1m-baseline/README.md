@@ -105,7 +105,7 @@ two logs). For scale, the same instrument over three reps at 500k on CI repeats 
 reps' own spread at both tiers** — against `rlib` rep 1 the flag moves the peak by −0.27% at 750k and
 +0.59% at 1M — and the `rlib` artifact is byte-identical with and without the flag (556,813,262 B at
 750k, 749,295,164 B at 1M, in the arm rows above), so the `time_passes` arm and the `rlib` arm are
-interchangeable within 1%.
+interchangeable within the reps' own spread (1.51% at 750k, 2.30% at 1M, above).
 
 ## Where the peak sits: the pass tables, trimmed
 
