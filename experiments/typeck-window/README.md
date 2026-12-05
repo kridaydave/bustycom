@@ -1,0 +1,201 @@
+# typeck-window — what the type-checking window is made of
+
+The front-end map prices one window at type checking: the pass table's `type_check_crate`
+start boundary to its own end boundary. It is the last unmeasured window in the ledger, it
+holds `Ty`, inference state, `TypeckResults` and the region and trait obligations a crate
+builds, and it is the window a rewrite has to decide to *keep* or *discard* per function.
+
+`noise.level: busy` on the device (a shared two-core box, another thread building
+throughout the session); `can_claim_differences: false`. RSS and byte counts only, never
+wall. Every arm here ran with glibc's trim disabled (`MALLOC_TRIM_THRESHOLD_=-1` and a
+one-gigabyte mmap threshold), so a window is what a phase *added*, and no window is net of
+the allocator handing pages back.
+
+## Outcome
+
+**The window is not one pass and not one object.** Two things had to be separated before
+anything in it could be priced, and both change what the map's number means:
+
+1. **`coherence_checking` shares the boundary pair.** It runs between lowering and type
+   checking, and its growth lands inside what the map calls type checking — two fifths of
+   the window at the tier's own density, which is more than the type checker's own work on
+   bodies.
+2. **The window's level is not a function of the crate's size, and its response to nodes is
+   not resolvable.** A crate with the same items and nodes but half again the lines reads
+   the same window (the `pad` arm), and a crate with more than twice the nodes reads the
+   same window (the `ctrl` arm). At these densities the type checker's resident state does
+   not grow per node.
+
+**What it is, then**: per-body generic work and per-impl coherence. What it is *not* is a
+per-node result table. Three knobs and one by-value crate account for the bodies to within
+half a percent, so the split closes instead of leaving a residual to explain.
+
+**The slope is not settled, and this directory does not settle it.** The map's own rungs
+misfit a two-rung fit by an amount that is only one and a third times the window's own
+published repeatability for that rung, and the only instrument that decides it is a 1M arm
+measured the way these arms were — which this session could not run (see *What could not be
+run*).
+
+## The instruments
+
+| instrument | what it reads | basis |
+|---|---|---|
+| `-Ztime-passes -Ztime-passes-format=json` | a boundary RSS as each pass ends | measured, same process |
+| `-Zinput-stats` | HIR node counts by class, kept as counts and not only as bytes | measured |
+| 20 ms `VmRSS` series (this directory's runner) | the shape inside the window, not only its maximum | measured |
+| paired arms at one rung | one dimension changed per arm, same items and bodies | measured |
+| the body axis (`mir-split`'s `gen_shape.py`) | a fixed statement count, bodies swept a hundredfold apart | measured |
+
+The arms are the repository's own tier fixture plus one substitution per body:
+
+| arm | what changes | what it measures |
+|---|---|---|
+| `base` | nothing | the window, and the crate every other arm is a difference against |
+| `pad` | `k` comment lines per body | the control: lines without nodes |
+| `ctrl` | `k` plain `u64` statements per body | per-node cost |
+| `infer` | `k` generic calls at types that already exist | inference and substitution per call |
+| `types` | `k` new distinct `Cell<MarkN, W>` instantiations per body | interning plus generic-argument construction |
+| `obl` | `k` impl-selecting calls through an associated-type projection | obligation sets |
+| `loans` | `harness/core/fixture.py`'s own `loans=False` | references versus values |
+| `stub` | every `probe_*` body replaced by `unimplemented!()` | everything the bodies add |
+
+Each arm's substitution lands exactly once per body and the generator refuses to write a
+tree otherwise; `base` is the fixture byte for byte, which `harness/tests/test_typeck_window.py`
+re-checks against `harness/core/fixture.py` on every `./busty selftest`.
+
+## The split at the tier's density
+
+<!-- typeck-window:claims (rendered from split.json by experiments/typeck-window/scripts/split.py; re-derived and compared by the same file) -->
+| component | MB of the 100000-line window | share | basis |
+|---|---:|---:|---|
+| impl coherence, inside the same boundary pair | 49.65 | 42.0% | measured (its own pass row) |
+| the type checker on items and signatures | 12.21 | 10.3% | measured (stub arm) |
+| the type checker on bodies | 56.2 | 47.6% | measured (base - stub) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which distinct generic instantiations | 33.23 | 28.1% | measured (paired arm) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which region and borrowing state | 15.41 | 13.0% | measured (paired crate) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which generic calls (inference, substitution) | 6.92 | 5.9% | measured (paired arm) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which per-node `TypeckResults` tables | 0.0 | 0.0% | measured bound (paired arm) |
+| &nbsp;&nbsp;&nbsp;&nbsp;of which unattributed | 0.63 | 0.5% | residual |
+| **the window the map calls type checking** | **118.11** | **100.0%** | measured (pass boundaries, all reps) |
+
+| per-unit cost | kB per unit | measured from |
+|---|---:|---|
+| one HIR node | not resolvable (band 11.0) | `ctrl` minus `pad`, 344736 nodes, -3.6 MB; the layout arithmetic is 73 B/node |
+| one distinct generic instantiation | 3.55 | `types` minus `ctrl`, 51072 instantiations, 177.2 MB |
+| one generic call | 0.22 | `infer` minus `ctrl`, 51072 calls, 11.1 MB |
+| one impl-selecting call with a projection | 1.03 | `obl` minus `ctrl`, 51072 calls, 51.1 MB |
+
+A body with no generic content costs 0.933 kB in this window (body axis, 2500/5000/10000 crates, largest residual 0.46 MB); the tier's own bodies cost 17.6 kB each, so the difference is their generic content, not their size.
+
+Unattributed per body: 0.2 kB (0.63 MB over 3192 bodies).
+
+| lines | window | MB per Mloc | basis |
+|---|---:|---:|---|
+| 100000 | 118.11 MB | 1181.1 | this directory (device, no-trim) |
+| 250000 | 179.9 MB | 719.6 | map.json (Colab, trim on) |
+| 500000 | 284.6 MB | 569.2 | map.json (Colab, trim on) |
+| 1000000 | 659.4 MB | 659.4 | map.json (Colab, trim on) |
+
+At 1M, by that composition: impl coherence, inside the same boundary pair 276.9 MB, the type checker on items and signatures 67.9 MB, and the type checker on bodies 313.9 MB of which distinct generic instantiations 185.3 MB, region and borrowing state 85.7 MB, generic calls (inference, substitution) 38.9 MB, per-node `TypeckResults` tables 0.0 MB, unattributed 3.3 MB.
+
+| slope | MB |
+|---|---:|
+| two-rung fit through 250k and 500k, predicted at 1M (418.8 MB per Mline, intercept 75.2 MB) | 494.0 |
+| 1M measured | 659.4 |
+| the fit's excess over it | 165.4 (33.48%) |
+| that excess against the window's published repeatability at 1M (125.3 MB) | 1.32x |
+Droppable when a function's check completes: 38.7 MB of 659.4 MB measured (5.9%), at most 152.1 MB by the layout arithmetic for `TypeckResults` (23.1%).
+<!-- /typeck-window:claims -->
+
+`ctrl` versus `pad` is the load-bearing negative result: three hundred and forty-four
+thousand added HIR nodes move the window by less than the two reps of either arm differ.
+`TypeckResults`' layout arithmetic — the per-entry figure `m3-typeck-residency.md` publishes
+— is far above the per-node band this arm resolves, and the arm does not reproduce it.
+
+The body axis says the same thing from the other side: a plain six-statement body with no
+generic content costs about a kilobyte, while the tier's generic-heavy bodies cost
+seventeen times that. Bodies are not expensive because there are many of them, or because
+they have many nodes; they are expensive because each one instantiates distinct generic
+types. That is the row a rewrite can move, and it is three quarters of the body's cost.
+
+## What a rewrite can drop when a function's check completes
+
+The parts a per-function drop removes are the inference and substitution state (freed the
+moment a body's check ends, which is why the call knob is small) and `TypeckResults`, which
+no codegen path reads (`m3-typeck-residency.md`'s grep of the two codegen crates) and which
+only diagnostics name, one node per diagnostic. Everything else in the window — the type
+interner and the generic instantiations MIR and mono read, the region and borrowing data
+the types carry, and impl coherence — has to survive the check or be rebuilt later.
+
+So the drop is a small fraction of the window measured, and at most about a quarter of it
+by the layout arithmetic; the headline rows print both. **A rewrite should not look here for
+its type-checking budget.** What this window offers instead is its *position*: it is the
+last front-end phase, so every window after it carries its state, and shortening how long
+that state lives lowers the peak more than thinning the state does.
+
+## The slope
+
+The map's rung series is in the block above with its sources, and so is the arithmetic of
+the misfit: a least-squares line through the first two Colab rungs predicts the third, and
+misses by a margin that is one and a third times the only repeatability figure published for
+that window — which itself is the *profiled versus unprofiled arm* difference at 1M, not two
+reps of one arm.
+
+Three readings, in order of how much they are worth:
+
+1. **Not reproduced and not refuted.** This session ran no rung above 100k: `colab new` was
+   refused every time it was tried (`Allocation refused (precondition failed)`), with the
+   two sibling sessions `cg4` and `astw` live throughout; CI cannot hold 1M; 1M is forbidden
+   on the device. There are therefore no rung pairs of my own, and that is the honest state
+   of the slope question.
+2. **The window's level is the wrong quantity to fit.** At a fixed rung the window is
+   reproducible to a fraction of a megabyte between reps, but it is *not* a stable function
+   of type checking's content: the same crate with three hundred and forty-four thousand more
+   nodes reads the same window. A series whose per-node response is zero and whose per-item
+   response tracks generic content can misfit a two-point line without any superlinear term
+   in type checking.
+3. **The device rung is not comparable to the Colab rungs per line.** Different host: this
+   box reports the window larger for the same crate shape, so its per-Mloc figure is a host
+   difference, not a slope.
+
+The plan sentence is therefore corrected rather than confirmed: the window's composition is
+now measured and its slope is a fit whose misfit is one and a third times its own published
+repeatability. Settle it with a 250k and a 500k arm recorded under the same allocator basis
+as this directory's arms — `reproduce.sh` runs exactly that.
+
+## What could not be run
+
+* **Colab.** `colab new -s <session>` was refused every time it was tried this session with
+  `Allocation refused (precondition failed)`; `colab ls` shows the two sibling sessions
+  `cg4` and `astw` active. No 250k, 500k, 750k or 1M arm exists here, so every ladder row
+  above 100k is the map's, quoted as such, and no slope claim is made from them beyond the
+  arithmetic of the misfit.
+* **1M anywhere.** CI's memory job has a memory ceiling the tier exceeds, and the device has
+  less memory than a 1M build needs.
+* **A rung pair for the slope.** `TIERS="250k 500k 750k 1m" ./reproduce.sh` on a
+  thirteen-gigabyte host produces exactly the arms that settle it, under the same no-trim
+  basis.
+
+## Reproduce
+
+```
+./reproduce.sh                    # the arms this host can hold, then split.py --check
+./reproduce.sh --check-only       # re-derive split.json and the README block from the cells
+TIERS="250k 500k" ./reproduce.sh  # the rungs that settle the slope, on a 13 GB host
+```
+
+`reproduce.sh` exits 2 when a generated tree's digest is not the one a cell was measured on,
+and 3 when a cell's build failed (the cell keeps its exit code in the artifact). The gates
+that run in `./busty selftest` are `harness/tests/test_typeck_window.py`: the split
+re-derives from the committed cells, the README block re-renders character for character, a
+single edited number fails the check, no number is published outside the block, the `base`
+arm is the repository's fixture byte for byte, and every knob lands exactly once per body.
+
+## Files
+
+* `split.json` — the artifact: every cell with its reps, the per-unit costs, the composition,
+  the 1M attribution, the body axis, the ladder and the misfit arithmetic.
+* `cells/` — one JSON per arm: pass table, boundary readings, node counts, the `VmRSS`
+  series statistics, and the digest of the tree and of the stderr.
+* `scripts/` — `gen_variant.py` (the arms), `window.py` (one cell), `sweep.py` (a rung),
+  `body_axis.py` (the body axis), `split.py` (this artifact and this block), `fingerprint.py`.
