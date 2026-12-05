@@ -115,14 +115,19 @@ driver = subprocess.run(["nm", "--defined-only", f"{target}/generics-cost"],
                         capture_output=True, text=True, check=True).stdout
 record["ni_mix_symbols"] = sum(1 for l in driver.splitlines() if "ni_mix" in l)
 
-dyn = blocks("only-dyn")
+every = {binary: blocks(binary) for binary in BINARIES}
 record["indirect_in_full_dyn"] = sum(
-    1 for name, lines in dyn.items() if name.endswith("collect::full_dyn")
+    1 for name, lines in every["only-dyn"].items() if name.endswith("collect::full_dyn")
     for l in lines if re.search(r"\bcallq?\s+\*", l))
+# Both scans cover every binary, not just the dyn one: "no SIMD in the pipeline" is a
+# claim about all five, and `only-mono1`/`only-mono16` hold 2,724 whole-binary vector
+# instructions against `only-dyn`'s 2,726.
 record["vector_inside_pipeline"] = sum(
-    1 for name, lines in dyn.items() if PIPELINE.search(name) for l in lines if VECTOR.search(l))
-record["vector_whole_binary"] = sum(
-    1 for lines in dyn.values() for l in lines if VECTOR.search(l))
+    1 for bins in every.values() for name, lines in bins.items() if PIPELINE.search(name)
+    for l in lines if VECTOR.search(l))
+record["vector_whole_binary"] = {
+    binary: sum(1 for lines in bins.values() for l in lines if VECTOR.search(l))
+    for binary, bins in every.items()}
 
 # One call's fold result is what the arms must agree on; `single` runs a warm-up
 # call and `--reps 1` another, so the printed `sink` is twice that. The record
@@ -148,6 +153,14 @@ for payload, n in (("mix", "50000"), ("thin", "200000")):
         raise SystemExit(f"B/{payload}: the arms disagree {sorted(seen)}")
     record[f"digest_{payload}"] = seen.pop()
 
+record["run"] = {
+    "started_utc": subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"],
+                                  capture_output=True, text=True).stdout.strip(),
+    "head": subprocess.run(["git", "-C", here, "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True).stdout.strip(),
+    "host": subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip(),
+    "rounds": None,
+}
 json.dump(record, open(out, "w"), indent=2)
 print(json.dumps(record, indent=1))
 PY
@@ -180,7 +193,32 @@ fi
 echo "=== the matrix, $ROUNDS rounds per stage ==="
 rm -f "$WORK/raw.jsonl"
 python3 "$HERE/collect.py" --rounds "$ROUNDS" --inner 3 --out "$WORK/raw.jsonl"
+
+# An empty or half-written matrix is not a measurement, and `analyse.py` without rows
+# is a crash rather than a verdict: refuse here, before anything is pooled.
+if [ ! -s "$WORK/raw.jsonl" ]; then
+  echo "collect.py wrote no rows" >&2
+  exit 3
+fi
+python3 - "$WORK/raw.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+timing = [r for r in rows if r.get("kind") == "timing" and r.get("rows")]
+rss = [r for r in rows if r.get("kind") == "rss" and r.get("cells")]
+print(f"the fresh run: {len(timing)} timing records, {len(rss)} rss records")
+if not timing or not rss:
+    print("the matrix resolved to nothing: a run with no rows is not a measurement",
+          file=sys.stderr)
+    sys.exit(3)
+PY
+
 python3 "$HERE/analyse.py" --raw "$WORK/raw.jsonl" --out "$WORK/summary.json" > "$WORK/analysis.txt"
+python3 - "$WORK" "$ROUNDS" <<'PY'
+import json, sys
+run = json.load(open(f"{sys.argv[1]}/inspection.json"))
+run["run"]["rounds"] = int(sys.argv[2])
+json.dump(run, open(f"{sys.argv[1]}/inspection.json", "w"), indent=2)
+PY
 tail -12 "$WORK/analysis.txt"
 
 python3 - "$HERE/results/summary.json" "$WORK/summary.json" <<'PY'

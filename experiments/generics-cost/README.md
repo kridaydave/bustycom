@@ -36,10 +36,10 @@ Artifact: `results/raw.jsonl` (rows, paired per round) pooled into `results/summ
 
 Artifact: `results/summary.json` `A/full-ni`, `A/proc-ni` rows; the written figure is the median paired ratio, `mono` is 1.00 by construction.
 
-| Stage | mono | noinline | dyn | dict |
-|---|---:|---:|---:|---:|
-| A/full | 1.00 | 1.43 [1.30, 1.54] | 1.54 | 1.48 |
-| A/proc | 1.00 | 2.58 [2.38, 2.78] | 2.58 | 2.40 |
+| Stage | mono | noinline | dyn | dict | rounds |
+|---|---:|---:|---:|---:|---:|
+| A/full | 1.00 | 1.43 [1.30, 1.54] | 1.54 | 1.48 | 45 |
+| A/proc | 1.00 | 2.58 [2.38, 2.78] | 2.58 | 2.40 | 24 |
 
 ### F3 — per-call medians and per-element cost (report §2, §3)
 
@@ -113,13 +113,28 @@ Artifact: byte digests per stage in `results/raw.jsonl`; the shape-A fold checks
 - `B/thin` digest: **8298670831701292294** across 65 calls — every arm the same string.
 - shape A fold, `sink` per kind (the driver adds the warm-up call and one timed call, so this is twice the per-call fold result): k0 **2,167,954,974,507,207,696**, k1 **17,229,845,492,455,256,670**, k2 **1,849,070,082,443,009,580**, k3 **7,344,924,686,209,062,994** — `mono`, `dyn` and `dict` print the same value, so the arms agree.
 - `nm --defined-only only-mono | grep -c full_mono` = **4** instantiations; `objdump -d only-dyn` inside `full_dyn` = **14** indirect calls; `ni_mix` appears **1** time, so the control really is out of line.
-- Vector instructions inside any `collect::full_*`/`proc_*` pipeline function: **0**; the same binaries hold **2726** instructions that mention `%xmm`/`%ymm`/`%zmm` in total, all of them outside those functions.
+- Vector instructions inside any `collect::full_*`/`proc_*` pipeline function, across all five binaries: **0**. The same five hold **2,724** in `only-mono1`, **2,726** in `only-mono`, **2,724** in `only-mono16`, **2,726** in `only-dyn`, **2,726** in `only-dict` instructions that mention `%xmm`/`%ymm`/`%zmm`, all of them outside those functions.
 
 ### F7 — host, as recorded by the artifacts
 
 Artifact: `results/raw.jsonl` per-stage `load`, and the `host` block of `results/generics-cost.json`.
 - load1 seen in the committed timing rows: **5.41–6.56** on 4 threads; the one bench session kept in `generics-cost.json` started at **1.70**. rustc **1.96.1**, kernel **7.2.15-4-omarchy**, clock **3400 MHz** at the start of that session and **630 MHz** at its end.
 - The fresh build `reproduce.sh` ran: `rustc 1.96.1 (31fca3adb 2026-06-26)`, LLVM `22.1.2`, governor `powersave`, `busty doctor` noise `busy`.
+
+### F8 — the record against a fresh run (what reproduces, and what does not)
+
+Artifact: `results/reproduce-2026-12-05/summary.json` (one full run of `reproduce.sh` on 2026-12-05, `ROUNDS=7`, its `inspection.json` carrying the head sha) beside the record. Peak RSS first, because it is the part this host can claim:
+
+| Stage | record mono / dyn / dict | fresh mono / dyn / dict | record spread | fresh spread |
+|---|---|---|---:|---:|
+| A/full | 9.94 / 9.94 / 9.93 | 9.94 / 10.00 / 10.10 | 1.000 | 1.016 |
+| A/proc | 6.12 / 6.10 / 6.18 | 6.19 / 6.13 / 6.13 | 1.013 | 1.010 |
+| B/mix | 9.94 / 9.94 / 9.94 | 8.52 / 8.58 / 8.52 | 1.000 | 1.007 |
+| B/thin | 20.52 / 20.59 / 20.58 | 18.98 / 19.05 / 19.05 | 1.003 | 1.003 |
+
+Shape A moves by at most **1.7%** between the record and the fresh run, cell by cell; shape B does not reproduce at all (`B/mix` and `B/thin` both come out lower), which is why the report's §5 shape-B rows are marked recorded rather than reproduced. In both runs the arms agree, which is the claim the table is used for.
+
+
 <!-- /generics-cost:figures -->
 
 ## Shapes
@@ -146,47 +161,39 @@ it: `objdump` finds 14 indirect calls inside `full_dyn` (F6).
 
 ## What the committed artifacts cannot carry
 
-Re-deriving the report's figures from `results/` turned up six things the artifacts either
-do not hold or do not agree with. Each is corrected or marked in the report rather than
-dropped. One full reproduction is committed at `results/reproduce-2026-12-05/` (the fresh
-rows, its summary and its inspection) so a reader can see what the checks reproduce and what
-they do not; the numbers in that directory are today's, not the record's.
+Re-deriving the report's figures from `results/` turned up things its artifacts either do not
+hold or do not agree with. Every correction is listed with its numbers in
+`docs/claim-ledger.md` §9 (D-23…D-28) and in the report's own §9, so this section says *what*
+changed and points at the rows above rather than restating figures outside the checked block.
+One full reproduction is committed at `results/reproduce-2026-12-05/` — its `inspection.json`
+carries the head sha and the round count — so a reader can see exactly what the checks
+reproduce (F8) and what they do not.
 
-1. **The host's history between sessions.** The report's "load 1.0–5.7 across sessions" and
-   "one early contended session measured 1.5× at load 1.85" are in no kept artifact: the
-   committed rows span load1 5.41–6.56 (F7) and the one bench session kept in
-   `generics-cost.json` started at 1.70. That session's log was not kept, so the sentence
-   rests on the measurement thread, not on a file here. The readings a reader needs to judge
-   the host — toolchain, LLVM, governor, `busty doctor` noise level — are re-recorded by
-   `reproduce.sh` into `inspection.json` (F7).
-2. **The shape-A fold checksums.** `raw.jsonl` records the shape-B digest per stage but
-   writes `0` for shape A, so the per-kind fold checksums had no artifact until
-   `results/inspection.json`, which `reproduce.sh` writes from the binary it builds.
-   Re-deriving them found the report's `k1` value out by a decade: the build prints
-   **17,229,845,492,455,256,670** (`1.72e19`) and the report said `1.72e18`. All four arms
-   print the same value, so the claim — the arms do the same work — is untouched; the
-   exponent is corrected in the report.
-3. **Two RSS and rounding cells.** The report's §5 `noinline` column read **6.12 MB** for
-   `A/proc`; the artifact's `A/proc-ni/k0/noinline` is **6.18 MB** (6.12 is that stage's
-   `mono` arm). Two of the §3 ratio cells were rounded up by 0.01 against the artifact:
-   `A/full`/`sum`/`dyn` is **1.54** (not 1.55) and `A/proc`/`sum`/`dict` is **2.40** (not
-   2.41). All three are corrected in the report; every other cell re-derives exactly.
-4. **Shape B's absolute RSS does not reproduce.** Fresh today, `B/mix` peaks at **8.52 MB**
-   and `B/thin` at **18.98 MB** where the record has 9.94 and 20.52; shape A reproduces to
-   the 10 kB the page granularity allows (9.94 MB, 6.12–6.19 MB). What the record claims —
-   the arms are equal — does reproduce: the fresh spread is 1.007 across `B/mix` arms and
-   1.003 across `B/thin`. So the report's §5 shape-B rows are a recorded reading, not a
-   reproducible one, and the report now says so.
-5. **The clock.** The report's §7 caveat says the clock "read 3.4 GHz before and after every
-   session". The artifact it rests on — `generics-cost.json`'s host block — has 3400 MHz at
-   the start and **630 MHz** at the end, because the `powersave` governor drops to idle when
-   the run stops. The per-stage rows record no frequency at all. Corrected in the report: the
-   clock was at maximum at every session's start; no artifact shows it holding there inside a
-   session.
-6. **`B/mix`'s work per item.** The report's §2 says the codec's shared work per item is about
-   100 ns; the rows give 199–222 ns per item for `B/mix` and 64–66 ns for `B/thin` (F3).
-   The argument it supports — real work per item hides the dispatch — is stronger at 200 ns,
-   so the report carries the measured figure.
+1. **The host's history between sessions.** The report's load range across sessions, its one
+   early contended session at a lower factor, and its device-drop count are in no kept
+   artifact: F7 shows the load range the committed rows actually record and the load the one
+   kept bench session started at; that session's log was not kept. Marked unverified in the
+   report and as ledger row GC-12. The readings a reader needs in order to judge the host —
+   toolchain, LLVM, governor, `busty doctor` noise level — are re-recorded by `reproduce.sh`
+   (F7).
+2. **The shape-A fold checksums.** `raw.jsonl` records the shape-B digest per stage but writes
+   `0` for shape A, so the per-kind fold checksums had no artifact until `results/inspection.json`,
+   which `reproduce.sh` writes from the binary it builds (F6). Re-deriving them found the
+   report's `k1` value out by a decade against the build; all four arms print one value, so the
+   claim — the arms do the same work — is untouched.
+3. **One RSS cell and two rounded ratios.** The report's `A/proc` `noinline` RSS cell carried a
+   neighbouring arm's value, and two ratio cells were rounded up against
+   `summary.json`. F4 and F1 render the artifact's values; both are corrected in the report.
+4. **Shape B's absolute RSS does not reproduce.** F8 puts the fresh run beside the record: the
+   arms agree in both, which is what the table is used for, but shape B's absolute numbers come
+   out lower on a rebuild of the same source. The report's §5 shape-B rows are therefore marked
+   a recorded reading, not a reproducible one.
+5. **The clock.** The report's clock caveat claimed the clock at maximum "before and after every
+   session". The kept session record ends with the governor idling (F7), and the per-stage rows
+   carry no frequency at all; the report now claims the start reading only.
+6. **`B/mix`'s work per item.** The report's figure was smaller than the rows give; F3 carries
+   the measured one, and it strengthens the argument the report was making — real work behind
+   the call is what hides the dispatch.
 
 The wall-time factors are the same kind of caveat rather than a hole: they are paired and
 repeat, but this host reports `can_claim_differences: false`, so `reproduce.sh` prints the
@@ -199,7 +206,7 @@ above, RSS parity across arms, and the signed magnitude of the dispatch cost.
 cd experiments/generics-cost
 cargo build --release          # -Copt-level=3 -Clto=thin -Ccodegen-units=16, no dependencies
 ./reproduce.sh                 # fingerprints, then the whole matrix at 7 rounds (~10 s)
-ROUNDS=41 ./reproduce.sh       # the record's rounds per stage
+ROUNDS=41 ./reproduce.sh       # the record's range, 21-41 rounds per stage, ~1 min
 SKIP_MEASURE=1 ./reproduce.sh  # fingerprints only
 python3 derive.py --check      # the README against the artifacts
 python3 derive.py --mutate     # proof the check fails on a one-number edit
@@ -227,7 +234,10 @@ fresh process per cell (`VmHWM`), which host load cannot distort.
 - `collect.py`, `analyse.py` — the durable collection that produced `results/raw.jsonl` and
   `results/summary.json`, pooled over sessions.
 - `derive.py` — re-derives every published figure; owns the block above.
-- `reproduce.sh`, `results/inspection.json` — the fingerprint gate and its record.
+- `reproduce.sh`, `results/inspection.json` — the fingerprint gate and its record (with the
+  head sha and round count of the run that wrote it).
+- `results/reproduce-2026-12-05/` — one full reproduction: its rows, its summary and its
+  inspection, which is what F8 compares the record against.
 - `results/` — `raw.jsonl` (the rows), `summary.json` (the pool), `analysis.txt` (its text
   render), `generics-cost.json` (a bench session, for `code_size`), `inspection.json` (the
   build's fingerprints). `results/work/` is scratch and gitignored.

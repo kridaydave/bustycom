@@ -48,11 +48,15 @@ def pct(xs, q):
     return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
 
 
+class Missing(Exception):
+    """An artifact a published figure is re-derived from is not there."""
+
+
 def load(name):
     path = os.path.join(RESULTS, name)
     if not os.path.exists(path):
-        raise SystemExit(f"missing artifact {path}: every published figure is re-derived "
-                         f"from it, so a missing one is a failure, not a skip")
+        raise Missing(f"missing artifact {path}: every published figure is re-derived "
+                      f"from it, so a missing one is a failure, not a skip")
     return json.load(open(path))
 
 
@@ -162,12 +166,13 @@ def derive():
     out.append("Artifact: `results/summary.json` `A/full-ni`, `A/proc-ni` rows; the written "
                "figure is the median paired ratio, `mono` is 1.00 by construction.")
     out.append("")
-    out.append("| Stage | mono | noinline | dyn | dict |")
-    out.append("|---|---:|---:|---:|---:|")
+    out.append("| Stage | mono | noinline | dyn | dict | rounds |")
+    out.append("|---|---:|---:|---:|---:|---:|")
     for stage, arm in (("A/full", "A/full-ni"), ("A/proc", "A/proc-ni")):
         ni = ratios[f"{arm}/k0/noinline"]
         out.append(f"| {stage} | 1.00 | {ni[0]:.2f} [{ni[1]:.2f}, {ni[2]:.2f}] | "
-                   f"{ratios[f'{stage}/k0/dyn'][0]:.2f} | {ratios[f'{stage}/k0/dict'][0]:.2f} |")
+                   f"{ratios[f'{stage}/k0/dyn'][0]:.2f} | {ratios[f'{stage}/k0/dict'][0]:.2f} | "
+                   f"{ni[3]} |")
     out.append("")
 
     out.append("### F3 — per-call medians and per-element cost (report §2, §3)")
@@ -255,10 +260,12 @@ def derive():
                f"`objdump -d only-dyn` inside `full_dyn` = "
                f"**{inspect['indirect_in_full_dyn']}** indirect calls; `ni_mix` appears "
                f"**{inspect['ni_mix_symbols']}** time, so the control really is out of line.")
-    out.append(f"- Vector instructions inside any `collect::full_*`/`proc_*` pipeline function: "
-               f"**{inspect['vector_inside_pipeline']}**; the same binaries hold "
-               f"**{inspect['vector_whole_binary']}** instructions that mention "
-               f"`%xmm`/`%ymm`/`%zmm` in total, all of them outside those functions.")
+    whole = inspect["vector_whole_binary"]
+    out.append(f"- Vector instructions inside any `collect::full_*`/`proc_*` pipeline function, "
+               f"across all five binaries: **{inspect['vector_inside_pipeline']}**. The same five "
+               f"hold " + ", ".join(f"**{n:,}** in `{b}`" for b, n in whole.items())
+               + " instructions that mention `%xmm`/`%ymm`/`%zmm`, all of them outside those "
+                 "functions.")
     out.append("")
 
     out.append("### F7 — host, as recorded by the artifacts")
@@ -275,6 +282,44 @@ def derive():
     out.append(f"- The fresh build `reproduce.sh` ran: `{inspect['rustc']}`, LLVM "
                f"`{inspect['llvm']}`, governor `{inspect['governor']}`, "
                f"`busty doctor` noise `{inspect['noise']}`.")
+    out.append("")
+    out.append("### F8 — the record against a fresh run (what reproduces, and what does not)")
+    out.append("")
+    out.append("Artifact: `results/reproduce-2026-12-05/summary.json` (one full run of "
+               "`reproduce.sh` on 2026-12-05, `ROUNDS=7`, its `inspection.json` carrying the "
+               "head sha) beside the record. Peak RSS first, because it is the part this host "
+               "can claim:")
+    out.append("")
+    out.append("| Stage | record mono / dyn / dict | fresh mono / dyn / dict | record spread | fresh spread |")
+    out.append("|---|---|---|---:|---:|")
+    fresh = load(os.path.join("reproduce-2026-12-05", "summary.json"))
+    fresh_rss = fresh.get("rss_mb") or {}
+    if not fresh_rss:
+        bad.append("results/reproduce-2026-12-05/summary.json carries no rss_mb")
+    for stage in ("A/full", "A/proc", "B/mix", "B/thin"):
+        rec = {arm: rss[f"{stage}/k0/{arm}"] for arm in ("mono", "dyn", "dict")
+               if f"{stage}/k0/{arm}" in rss}
+        now = {arm: fresh_rss[f"{stage}/k0/{arm}"] for arm in ("mono", "dyn", "dict")
+               if f"{stage}/k0/{arm}" in fresh_rss}
+        if len(rec) != 3 or len(now) != 3:
+            bad.append(f"{stage}: {len(rec)} record and {len(now)} fresh RSS arms")
+            continue
+        out.append(f"| {stage} | " + " / ".join(f"{v:.2f}" for v in rec.values())
+                   + " | " + " / ".join(f"{v:.2f}" for v in now.values())
+                   + f" | {max(rec.values()) / min(rec.values()):.3f}"
+                   + f" | {max(now.values()) / min(now.values()):.3f} |")
+    out.append("")
+    a_now = [fresh_rss[f"A/{stage}/k0/{arm}"] for stage in ("full", "proc")
+             for arm in ("mono", "dyn", "dict") if f"A/{stage}/k0/{arm}" in fresh_rss]
+    a_rec = [rss[f"A/{stage}/k0/{arm}"] for stage in ("full", "proc")
+             for arm in ("mono", "dyn", "dict") if f"A/{stage}/k0/{arm}" in rss]
+    out.append(f"Shape A moves by at most **{max(abs(a - b) / b for a, b in zip(a_now, a_rec)):.1%}** "
+               f"between the record and the fresh run, cell by cell; shape B does not reproduce at "
+               f"all (`B/mix` and `B/thin` both come out lower), which is why the report's §5 "
+               f"shape-B rows are marked recorded rather than reproduced. In both runs the arms "
+               f"agree, which is the claim the table is used for.")
+    out.append("")
+
     out.append("")
     return "\n".join(out) + "\n", bad
 
@@ -298,7 +343,11 @@ def main():
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 
-    body, bad = derive()
+    try:
+        body, bad = derive()
+    except Missing as missing:
+        print(missing, file=sys.stderr)
+        return 2
     rendered = BEGIN + "\n" + body + END + "\n"
     if bad:
         print("\n".join(bad), file=sys.stderr)
