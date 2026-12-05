@@ -83,14 +83,24 @@ for tier in $TIERS; do
   arms_args+=(--arms "$tier=$WORK/out/arms-$tier.json")
 done
 
+# The peak cross-check lives in the committed map, so the same two baseline logs
+# have to be passed here as were passed when it was built; without them --check
+# reports a difference on a correct artifact.
+BASE_LOGS=("$HERE/../1m-baseline/logs/04-1m-rlib-rep1.log" "$HERE/../1m-baseline/logs/04b-1m-rlib-rep2.log")
+baseline_args=()
+if [ -f "${BASE_LOGS[0]}" ] && [ -f "${BASE_LOGS[1]}" ]; then
+  baseline_args=(--baseline-logs "${BASE_LOGS[@]}")
+fi
+
 echo "=== the map, re-derived from the fresh arms ==="
-python3 "$HERE/scripts/map.py" "${arms_args[@]}" --store "$HERE/store-1m.json" --out "$WORK/out"
+python3 "$HERE/scripts/map.py" "${arms_args[@]}" --store "$HERE/store-1m.json" \
+  "${baseline_args[@]}" --out "$WORK/out"
 # Check the fresh map against the committed artifact, not against itself: the
 # run above wrote its own map.json into $WORK/out, so --out must be the
 # directory that holds the committed one.
 if [ -f "$HERE/map.json" ]; then
   python3 "$HERE/scripts/map.py" "${arms_args[@]}" --store "$HERE/store-1m.json" \
-    --out "$HERE" --check || echo "the fresh measurement differs from experiments/frontend-1m/map.json (expected on a different host; the committed artifact is the record)" >&2
+    "${baseline_args[@]}" --out "$HERE" --check || echo "the fresh measurement differs from experiments/frontend-1m/map.json (expected on a different host; the committed artifact is the record)" >&2
 fi
 echo "=== table ==="
 cat "$WORK/out/table.md"
