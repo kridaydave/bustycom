@@ -2,13 +2,28 @@
  "table_bytes": 20334402,
  "table_sha256": "8089fd1c4e0830a4fdba175a32c31e8a15435555d07eb22579a8db35d94aa043",
  "capture_bytes": 4000000,
+ "patterns": {
+  "codegen_rows_in_table": [
+   "codegen_crate",
+   "codegen_to_LLVM_IR",
+   "LLVM_passes",
+   "finish_ongoing_codegen",
+   "codegen_module"
+  ],
+  "codegen_boundary_rows": [
+   "codegen_crate",
+   "codegen_to_LLVM_IR"
+  ]
+ },
  "whole": {
   "rows": 228548,
-  "codegen_rows": 2
+  "codegen_rows_in_table": 4,
+  "codegen_boundary_rows": 2
  },
  "captured": {
   "rows": 44947,
-  "codegen_rows": 0
+  "codegen_rows_in_table": 0,
+  "codegen_boundary_rows": 0
  },
  "defect_visible": true,
  "run_id": "47497980635",

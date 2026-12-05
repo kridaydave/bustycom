@@ -469,9 +469,16 @@ def render_claims(payload: dict) -> str:
     `scripts/check_codegen_claims.py` re-derives this from the same artifact and
     diffs it against the README character for character, so a number in the prose
     that the artifact does not carry fails the check instead of shipping.
+
+    The CGU-split share prints its own denominator beside its numerator. It is
+    `split_cost / cgu16_ir_increment`, both measured on the one-worker arms, and
+    that denominator is **not** the `codegen increment` column, which is the
+    four-worker default arm's. Pairing the share with that column read 1,955.8 MB
+    beside 3,574.6 MB for a percentage of 3,685.5 MB (D-14).
     """
     lines = ["| rung | lines | frontend at codegen start | codegen increment | "
-             "IR build | CGU-split share of it | peak | per worker |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+             "IR build | CGU-split share of the 1-worker increment | peak | per worker |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
     ordered = sorted((payload.get("tiers") or {}).items(),
                      key=lambda kv: (kv[1].get("lines") or 0))
     for tier, parts in ordered:
@@ -481,11 +488,15 @@ def render_claims(payload: dict) -> str:
         def mb(key):
             kb = split.get(key)
             return "-" if kb is None else f"{kb / 1024:.1f} MB"
+        cost, denominator = dup.get("split_cost_mb"), dup.get("cgu16_ir_increment_kb")
+        share = ("-" if cost is None or not denominator else
+                 f"{cost} MB of {denominator / 1024:.1f} MB "
+                 f"({dup.get('share_of_cgu16_increment_pct')}%)")
         per_worker = shape.get("per_worker_mb")
         lines.append(
             f"| {tier} | {parts.get('lines'):,} | {mb('frontend_at_codegen_start_kb')} | "
             f"{mb('ir_build_increment_kb')} | {mb('ir_build_end_kb')} | "
-            f"{dup.get('split_cost_mb', '-')} MB ({dup.get('share_of_cgu16_increment_pct', '-')}%) | "
+            f"{share} | "
             f"{mb('process_peak_kb')} | "
             f"{'unclaimable' if shape.get('per_worker_above_noise') is False else (f'{per_worker} MB' if per_worker is not None else '-')} |")
     return "\n".join(lines) + "\n"

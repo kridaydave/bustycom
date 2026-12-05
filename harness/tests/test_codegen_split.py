@@ -380,13 +380,28 @@ class ClaimsTest(unittest.TestCase):
         with open(self.readme) as f:
             text = f.read()
         import re
-        m = re.search(r"\| (\d+\.\d) MB \((\d+\.\d)%\) \|", text)
+        m = re.search(r"\| (\d+\.\d) MB of (\d+\.\d) MB \((\d+\.\d)%\) \|", text)
         self.assertIsNotNone(m, text)
-        pct = m.group(2)
+        pct = m.group(3)
         with open(self.readme, "w") as f:
             f.write(text.replace(f"({pct}%)", f"({float(pct) + 1:.1f}%)", 1))
         code, out = self.check()
         self.assertEqual(code, 2, out)
+
+    def test_the_share_prints_the_denominator_it_was_computed_against(self):
+        """D-14: the share divides `cgu16-t1`'s increment, not the four-worker one."""
+        with open(self.readme) as f:
+            text = f.read()
+        with open(self.artifact) as f:
+            tier = json.load(f)["tiers"]["500k"]
+        dup, split = tier["duplication"], tier["split"]
+        row = next(l for l in text.splitlines() if l.startswith("| 500k |"))
+        self.assertIn(f"{dup['split_cost_mb']} MB of "
+                      f"{dup['cgu16_ir_increment_kb'] / 1024:.1f} MB "
+                      f"({dup['share_of_cgu16_increment_pct']}%)", row)
+        self.assertNotIn(f"of {split['ir_build_increment_kb'] / 1024:.1f} MB", row,
+                         "the share's denominator drifted onto the four-worker "
+                         "increment in the column beside it")
 
     def test_an_edited_artifact_fails_the_self_check(self):
         with open(self.artifact) as f:
@@ -397,6 +412,40 @@ class ClaimsTest(unittest.TestCase):
         code, out = self.check()
         self.assertEqual(code, 2, out)
         self.assertIn("stored", out)
+
+
+class PublishedProseTest(unittest.TestCase):
+    """The sentence beside the block is typed, so the check reads it back.
+
+    D-14 lived in that sentence, not in the block: the percentage was right
+    against one arm's increment and the parenthetical named another's. A gate on
+    the block alone would have passed it.
+    """
+
+    README = os.path.join(ROOT, "experiments", "codegen-1m", "README.md")
+
+    def _check(self, path):
+        return subprocess.run([sys.executable, os.path.join(
+            ROOT, "scripts", "check_codegen_claims.py"), "--readme", path, "--text"],
+            capture_output=True, text=True)
+
+    def test_the_published_page_re_derives(self):
+        res = self._check(self.README)
+        self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_a_moved_prose_denominator_fails(self):
+        import tempfile
+        with open(self.README) as f:
+            text = f.read()
+        self.assertIn("1,955.8 MB of **3,685.5 MB**", text)
+        moved = text.replace("1,955.8 MB of **3,685.5 MB**",
+                             "1,955.8 MB of **3,574.6 MB**")
+        path = os.path.join(tempfile.mkdtemp(prefix="cg-prose-"), "README.md")
+        with open(path, "w") as f:
+            f.write(moved)
+        res = self._check(path)
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("3,685.5 MB", res.stdout)
 
 
 class PerWorkerSignTest(unittest.TestCase):

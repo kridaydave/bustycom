@@ -102,6 +102,57 @@ def control_block(text: str):
     return start, end
 
 
+def _mb(value):
+    return "%.1f" % (value / 1024)
+
+
+def prose_problems(text: str, payload: dict) -> list:
+    """The sentence that states the split share, checked against the same rows.
+
+    The block is re-rendered character for character, but the prose sentence beside
+    it is typed, and D-14 lived there: a numerator from one arm beside another
+    arm's increment. So the two denominators the sentence names are read back out
+    and compared to the artifact they must come from. A reworded sentence fails
+    here rather than passing unchecked — if the wording moves, the check moves with
+    it.
+    """
+    flat = " ".join(text.split())
+    tier = (payload.get("tiers") or {}).get("1m") or {}
+    dup, split = tier.get("duplication") or {}, tier.get("split") or {}
+    states = "16-way split's duplication" in flat
+    if not dup.get("split_cost_mb") or not dup.get("cgu16_ir_increment_kb") \
+            or not split.get("ir_build_increment_kb"):
+        return ["the page states the split share but no 1m duplication/increment row "
+                "is in the artifacts it must be rendered from"] if states else []
+    problems = []
+    import re
+    sentence = re.search(
+        r"the 16-way split's duplication is \*\*[\d.]+%\*\* of the one-worker increment "
+        r"it is measured on — ([\d,.]+) MB of \*\*([\d,.]+) MB\*\*", flat)
+    if not sentence:
+        problems.append("the prose no longer states the split share with its own "
+                        "denominator, so a moved denominator would ship unchecked")
+    else:
+        got = [float(v.replace(",", "")) for v in sentence.groups()]
+        want = [dup["split_cost_mb"], float(_mb(dup["cgu16_ir_increment_kb"]))]
+        if got != want:
+            problems.append("the prose states the split share as %s MB of %s MB; the "
+                            "artifact's one-worker row is %s MB of %s MB"
+                            % ("{:,.1f}".format(got[0]), "{:,.1f}".format(got[1]),
+                               "{:,.1f}".format(want[0]), "{:,.1f}".format(want[1])))
+    four = re.search(r"four-worker `cgu16-t4` arm's increment \(([\d,.]+) MB at 1M\)",
+                     flat)
+    if not four:
+        problems.append("the prose no longer names the four-worker increment it is not "
+                        "a share of, so the two arms' numbers can merge again")
+    elif float(four.group(1).replace(",", "")) != float(_mb(split["ir_build_increment_kb"])):
+        problems.append("the prose calls %s MB the four-worker arm's increment; the "
+                        "artifact's is %s MB"
+                        % (four.group(1),
+                           "{:,.1f}".format(float(_mb(split["ir_build_increment_kb"])))))
+    return problems
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="check_codegen_claims", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -132,6 +183,7 @@ def main(argv=None):
     mod = driver()
     span = block(text)
     problems = stored_vs_derived(payload, mod)
+    problems += prose_problems(text, payload)
     # The control block is a published block too: it is re-rendered from the
     # plain run and the instrumented 1M arms, and compared character for character.
     control_span = control_block(text)
