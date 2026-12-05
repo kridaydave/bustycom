@@ -110,12 +110,11 @@ Every figure below is a field of `results/peak.json`, rendered by `scripts/measu
 
 | against | value | operands |
 |---|---:|---|
-| store alone, published (`store-peak`, 1M folded) | 168.6 MiB | `experiments/store-peak/peak.json` |
-| this prototype's composed peak at 1m | 93.3 MiB | peak of 93.3 MiB front and 2.4 MiB read |
+| this prototype's composed peak at 1M | 93.3 MiB | peak of 93.3 MiB front and 2.4 MiB read |
 | the whole-crate arm, same run | 177.2 MiB | peak of `front --mode batch` and the read pass |
 | the store's own process, published path, same run | 167.6 MiB | `flat_ingest`, which keeps the ingest's row-for-row audit |
 | the audit this front half drops | 74.3 MiB | 167.6 − 93.3 (MiB both sides) |
-| the store's published process peak, another session | 168.6 MiB | `experiments/store-peak/peak.json`, 1M folded, on a loaded device |
+| the store's published process peak, another session | 168.6 MiB | `experiments/store-peak/peak.json`, 1M folded, on a loaded device: its gap to the arenas is the same audit |
 | rustc's pre-codegen resident set | 6,093 MB | `experiments/frontend-1m/map.json` |
 | under rustc's pre-codegen set | 65.32× | 6,093 MB ÷ 93.3 MiB, MiB = MB ÷ 1.048576 |
 | the 150 MB internal target | 65.2% of it | 93.3 MiB = 97.8 MB ÷ 150.0 MB |

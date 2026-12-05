@@ -671,10 +671,9 @@ def render(artifact, text=False):
         return "\n".join(lines)
     lines.append("| against | value | operands |")
     lines.append("|---|---:|---|")
-    lines.append("| store alone, published (`store-peak`, 1M folded) | %s MiB | "
-                 "`experiments/store-peak/peak.json` |" % fmt(cmp["store_alone_mib"]))
     lines.append("| this prototype's composed peak at %s | %s MiB | peak of %s MiB front "
-                 "and %s MiB read |" % (cmp["tier"], fmt(cmp["max_over_stages_mib"]),
+                 "and %s MiB read |" % (tier_label(cmp["tier"]),
+                                         fmt(cmp["max_over_stages_mib"]),
                                          fmt(stages.get("front-stream")),
                                          fmt(stages.get("read-pread"))))
     lines.append("| the whole-crate arm, same run | %s MiB | peak of `front --mode batch` and "
@@ -685,8 +684,8 @@ def render(artifact, text=False):
         fmt(rung.get("audit_cost_mib")), fmt(rung.get("store_audited_mib")),
         fmt(stages.get("front-stream"))))
     lines.append("| the store's published process peak, another session | %s MiB | "
-                 "`experiments/store-peak/peak.json`, 1M folded, on a loaded device |"
-                 % fmt(cmp["store_alone_mib"]))
+                 "`experiments/store-peak/peak.json`, 1M folded, on a loaded device: its gap to "
+                 "the arenas is the same audit |" % fmt(cmp["store_alone_mib"]))
     lines.append("| rustc's pre-codegen resident set | %s MB | `experiments/frontend-1m/map.json` |"
                  % thousands(cmp["rustc_pre_codegen_mb"]))
     lines.append("| under rustc's pre-codegen set | %s× | %s MB ÷ %s MiB, MiB = MB ÷ 1.048576 |"
