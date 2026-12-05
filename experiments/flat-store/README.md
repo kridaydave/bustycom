@@ -33,13 +33,15 @@ projection. The projection has since been measured:
 | quantity | MB at 1,000,000 lines | where it comes from |
 |---|---:|---|
 | the **target** every row below is graded against | 150.0 | `ceiling_mb` in `real-source.json`; a 1.2–1.8 GB projection of rustc's peak, held ~10× under it |
-| the **bar** a 10× goal actually needs | **831.9–851.0** | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`) |
+| the **bar** a 10× goal actually needs | **872.3–892.3** (831.9–851.0 MiB) | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MiB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`); the MiB figure x 1.048576 is the decimal MB this column is in |
 
-So the target is **5.5–5.7× stricter than the bar**, and every row below is graded against the
+So the target is **5.8–5.9× stricter than the bar**, and every row below is graded against the
 target. Read it that way: the worst fit measured at 1,000,000 lines — 114.82 MB, unscaled HIR with a
 path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.5%
-of the 150 MB target and **13.5–13.8% of the 831.9–851.0 MB bar**. The store shape clears the bar a
-10× goal sets by 7.2–7.4×, and nothing measured here shows it missing that goal.
+of the 150 MB target and **12.9–13.2% of the bar's 872.3–892.3 MB**. The store shape clears the bar a
+10× goal sets by 7.6–7.8×, and nothing measured here shows it missing that goal. Every figure in this
+paragraph and the table above is decimal MB on both sides; the bar's MiB form is in the row so the
+two never get divided by each other.
 
 **Every ratio in this README divides arena bytes, not a process.** The counters below are what the
 store reserves and holds, read inside its own process; the rustc peak they are divided by is a whole

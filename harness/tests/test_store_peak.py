@@ -188,6 +188,29 @@ class Fingerprint(unittest.TestCase):
         problems, _ = store_peak.compare_fingerprints(committed, measured)
         self.assertTrue(any("reserved_bytes" in p for p in problems), problems)
 
+    def test_the_coverage_line_counts_rows_from_the_artifact_not_from_skips(self):
+        committed = store_peak.fingerprint(
+            [row("1m", "path-row", 1), row("1m", "folded", 1, reserved=RESERVED_1M_FOLDED),
+             row("500k", "path-row", 1, reserved=55_734_384),
+             row("500k", "folded", 1, reserved=42_049_000)],
+            dict(self.fixtures(), **{"500k": {"lines": 500000, "files": 4287,
+                                              "bytes": 12720336, "sha256": "y"}}))
+        measured = store_peak.fingerprint(
+            [row("1m", "path-row", 1), row("1m", "folded", 1, reserved=RESERVED_1M_FOLDED)],
+            self.fixtures())
+        problems, compared = store_peak.compare_fingerprints(committed, measured)
+        self.assertEqual(problems, [])
+        self.assertEqual(compared["of_rows"], 4)
+        self.assertEqual(len(compared["rows"]), 2)
+        text = store_peak.render({"instrument": {"process_peak": "-", "tree_pss": "-"},
+                                  "summary": {"per_rung": [], "slope": {},
+                                              "ratios": {"rustc_peak_mib": [8318.6, 8509.6],
+                                                         "note": ""}},
+                                  "floor": {}, "verify": {"compared": compared},
+                                  "verdict": {"problems": []}})
+        self.assertIn("2 of 4 rows", text)
+        self.assertNotIn("2 of 6 rows", text)
+
     def test_a_tier_not_regenerated_is_skipped_and_counted_not_failed(self):
         # `TIERS=1m reproduce.sh` is a legitimate subset. Counting a deliberate
         # subset as a mismatch made the documented command always exit 2.

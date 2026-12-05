@@ -674,10 +674,13 @@ def render(payload):
     verify = payload.get("verify")
     if verify:
         compared = verify["compared"]
+        # The denominators are the artifact's own counts. Adding the skipped lines
+        # to the compared rows counted a tier-level skip as a row, so a 6-row
+        # artifact printed "2 of 8 rows".
         out.append("fingerprint: %d of %d committed tiers compared (%s), %d of %d rows"
                    % (len(compared["tiers"]), compared["of_tiers"],
                       ", ".join(compared["tiers"]) or "none",
-                      len(compared["rows"]), len(compared["rows"]) + len(compared["skipped"])))
+                      len(compared["rows"]), compared["of_rows"]))
         for line in compared["skipped"]:
             out.append("  skipped: %s" % line)
     problems = payload["verdict"]["problems"]

@@ -76,7 +76,9 @@ Three numbers per shape per rung, and nothing that is not one of them:
 
 Three rungs, so the 1M row is a measured point on a measured line rather than a
 lone value: the same least-squares model fitted on 250k and 500k reproduces 1M to
-0.1%. The fit is printed with the row, never used to pass a gate.
+**+0.16% and −0.20%** (+0.05% and −0.06% on this head's CI run), which is the
+residual the table above prints, not a rounded-down version of it. The fit is
+printed with the row, never used to pass a gate.
 
 ## What is in the numbers, and what is not
 
