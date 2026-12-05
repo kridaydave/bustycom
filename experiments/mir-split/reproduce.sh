@@ -58,8 +58,9 @@ FLAG_TREE="$WORK/trees/100k/loan-2500x6"
 if [ -d "$FLAG_TREE" ]; then
   python3 "$HERE/scripts/flag_probe.py" --tree "$FLAG_TREE" --items 2500 --stmts 6 \
     --shape loan --out "$WORK/flags" --rustc "$RUSTC"
-  cp "$WORK/flags/flags.json" "$HERE/flags.json"
-  flag_args=(--flags "$HERE/flags.json")
+  # the fresh file, not the committed one: nothing is copied into the
+  # repository until the block check has passed
+  flag_args=(--flags "$WORK/flags/flags.json")
 else
   echo "no 100k rung tree for the flag probe; run RUNGS with 100k in it" >&2
   flag_args=()
