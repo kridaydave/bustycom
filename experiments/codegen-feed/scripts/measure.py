@@ -263,9 +263,12 @@ def analyze(artifact):
                             % (name, [r.get("objects_emitted") for r in feeds], tier["items"]))
         if empty(feeds[0].get("stmts")) or empty(batches[0].get("stmts")):
             problems.append("%s: an arm consumed zero statements" % name)
-        if any(r.get("row_fold") != feeds[0].get("row_fold") for r in batches):
+        if not feeds[0].get("row_fold") or not feeds[0].get("function_hash"):
+            problems.append("%s: an arm reported no row_fold/function_hash; "
+                            "equality would hold vacuously" % name)
+        elif any(r.get("row_fold") != feeds[0]["row_fold"] for r in batches):
             problems.append("%s: feed and batch consumed different rows" % name)
-        if any(r.get("function_hash") != feeds[0].get("function_hash") for r in batches):
+        elif any(r.get("function_hash") != feeds[0]["function_hash"] for r in batches):
             problems.append("%s: feed and batch built different functions" % name)
 
         floor0 = by_arm.get("floor0", {}).get("peak_mib")
