@@ -548,7 +548,7 @@ pins that the three stay distinct and that a table carrying all of them reads th
 **One arithmetic row labelled, not edited:** the plan's floor "~122 MB one codegen unit's IR" is
 1,955.8 ÷ 16 (CG-2), recorded in §7 as arithmetic on a measured split cost.
 
-**D-20 and D-21 are closed in #41 (`6001963`…`e40c74e`, prose only), and both closures re-derive
+**D-20 and D-21 are closed in #41 (three README commits, prose only), and both closures re-derive
 from the committed bytes.** D-20: no artifact carried the 1.84% 500k CI spread, so it is removed rather
 than softened — the page now prints the two triples PG-7 holds, 0.63% (`47384348386`) and 1.97%
 (`47497980635`), each with its kB operands and its run id. D-21: both rung spreads are
