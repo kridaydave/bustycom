@@ -45,7 +45,8 @@ END = "<!-- /codegen-feed:claims -->"
 # A figure escapes as a number with a unit, a grouped count, a decimal, or an
 # ungrouped four-digit count. Same table the sibling check uses.
 UNIT = re.compile(
-    r"\d[\d,]*(?:\.\d+)?\s?(?:MiB|MB|kB|KB|GB|%|×)"
+    r"\d[\d,]*(?:\.\d+)?\s?[x×]\b"
+    r"|\d[\d,]*(?:\.\d+)?\s?(?:MiB|MB|kB|KB|GB|%|×)"
     r"|\b\d{1,3}(?:,\d{3})+\b"
     r"|\b\d+\.\d+\b"
     r"|\b\d{4,}\b"
@@ -54,9 +55,9 @@ UNIT = re.compile(
 # names the source: a pin bump then fails the check instead of silently
 # exempting a measured figure.
 ALLOW = {
-    "231.0": "llvm-sys",
-    "201.1": "llvm-sys",
-    "20.1": "LLVM",
+    "231.0": "llvm-sys 231.0",
+    "201.1": "llvm-sys 201.1",
+    "20.1": "LLVM 20.1",
 }
 
 NUM = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
@@ -122,6 +123,37 @@ def mutate_number(token):
     return out
 
 
+def outside_mutations(readme_text, artifact):
+    """Every figure outside the block, changed: the scan must then fail.
+
+    The outside scan is the check the last review round found missing its own
+    mutation test, so it gets one: each UNIT figure outside the block is edited
+    in place and `check` must reject the page (allow-listed version identifiers
+    excepted, since they are not measurements).
+    """
+    bounds = block_bounds(readme_text)
+    start, end = bounds
+    outside = readme_text[:start] + readme_text[end:]
+    caught, missed = [], []
+    for figure in sorted(set(UNIT.findall(outside))):
+        if figure in ALLOW:
+            continue
+        match = NUM.match(figure)
+        if not match:
+            continue
+        token = match.group(0)
+        mutated = mutate_number(token)
+        if mutated == token:
+            continue
+        changed_outside = outside.replace(figure, figure.replace(token, mutated), 1)
+        changed = readme_text[:start] + changed_outside + readme_text[end:]
+        if check(artifact, changed):
+            caught.append(figure)
+        else:
+            missed.append(figure)
+    return caught, missed
+
+
 def mutations(readme_text, start, end, artifact):
     """Every numeric token in the block, changed: the check must fail on each."""
     carried = readme_text[start:end]
@@ -151,18 +183,26 @@ def main():
     artifact = json.load(open(args.artifact))
     text = open(args.readme).read()
     problems = check(artifact, text)
-    caught = missed = []
+    caught = missed = out_caught = out_missed = []
     if args.mutate:
         bounds = block_bounds(text)
         caught, missed = mutations(text, bounds[0], bounds[1], artifact)
         if not caught:
-            problems.append("the mutation test caught no number, so it tested nothing")
+            problems.append("the block mutation test caught no number, so it tested nothing")
         if missed:
-            problems.append("%d published number(s) survive a mutation: %s"
+            problems.append("%d block number(s) survive a mutation: %s"
                             % (len(missed), ", ".join(sorted(set(missed))[:8])))
+        out_caught, out_missed = outside_mutations(text, artifact)
+        if not out_caught:
+            problems.append("the prose mutation test caught no number, so it tested nothing")
+        if out_missed:
+            problems.append("%d prose figure(s) survive a mutation: %s"
+                            % (len(out_missed), ", ".join(sorted(set(out_missed))[:8])))
 
     out = {"ok": not problems, "problems": problems, "artifact": args.artifact,
-           "mutations": {"caught": len(caught), "missed": len(missed)}
+           "mutations": {"block_caught": len(caught), "block_missed": len(missed),
+                         "prose_caught": len(out_caught) if args.mutate else 0,
+                         "prose_missed": len(out_missed) if args.mutate else 0}
            if args.mutate else None}
     if args.text:
         rendered, _, _ = measure.render_block(artifact)

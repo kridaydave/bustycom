@@ -750,16 +750,14 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
             set_stage(ST_DROP);
             drop(block);
             LLVMDisposeBuilder(builder);
-            LLVMContextDispose(if flags.context == ContextMode::Fresh {
-                std::mem::replace(&mut ctx, std::ptr::null_mut())
-            } else {
-                std::ptr::null_mut()
-            });
+            builder = std::ptr::null_mut();
             if flags.context == ContextMode::Fresh {
                 // The module belonged to the disposed context.
-                ctx = std::ptr::null_mut();
+                LLVMContextDispose(std::mem::replace(&mut ctx, std::ptr::null_mut()));
+                module = std::ptr::null_mut();
             } else {
                 LLVMDisposeModule(module);
+                module = std::ptr::null_mut();
             }
             stage_hwm[ST_DROP] = stage_hwm[ST_DROP].max(vm_hwm_kb());
         }
