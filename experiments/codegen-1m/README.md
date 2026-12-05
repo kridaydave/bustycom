@@ -3,6 +3,9 @@
 The plan's 1M baseline puts **5,971.1 → 8,031.6 MB** between
 `monomorphization_collector_graph_walk` and `codegen_to_LLVM_IR`: about **2.4 GB
 built inside one pass**, against a 10× budget of 832-851 MB for the whole process.
+This directory measures that phase, prices the levers, and — because the answer
+turned on it — prices its own instrument: the 1M peak without any instrument is
+8,322.7-8,626.4 MB, and with `-Ztime-passes` it is 9,655.2 MB.
 Every structural decision after that measurement — an out-of-process codegen pool,
 a per-item feed to LLVM, a smaller codegen-unit split — was a guess about what that
 number is. This directory is the measurement that opens it.
@@ -78,19 +81,32 @@ says `arms_measured: 3` and `cgu_spread_kb: null` rather than a spread computed
 from one arm. The 64/256 points are measured at 100k, 250k and 500k, where they
 show the peak rising with the unit count.
 
-## The 2.4 GB, reconciled
+## The 2.4 GB, reconciled — and the instrument's own cost
 
-The plan's 2.4 GB was read as one interval from one run: 5,971.1 →
-8,031.6 MB, which is **2,060.5 MB**, and that run's process peak was 8,368.1 MB.
-On the same tree, this measurement reads 6,043.6 → 9,618.3 MB
-(**3,574.6 MB**) with a 9,655.2 MB peak. Two runs, one quantity, three figures;
-the numbers are not interchangeable and this report uses only its own pair. The
-1M crate's tree digest matches (`cc9105bc…`), so the difference is the run and the
-instrument, not the input — and the arms here carry `-Ztime-passes`, stamped rows
-and a 10 ms sampler that the 8,368 MB run did not. What the split does not depend
-on is the absolute level: the CGU-16 duplication, measured inside one run as
-`cgu16-t1` minus `cgu1-t1`, is 53.1% of the increment either way, and that ratio is
-the finding.
+The plan's 2.4 GB was read as one interval from one run: 5,971.1 → 8,031.6 MB,
+which is **2,060.5 MB**, from a run whose process peak was 8,368.1 MB. On the same
+tree this decomposition reads 6,043.6 → 9,618.3 MB (**3,574.6 MB**) with a 9,655.2 MB
+peak. Same crate (digest `cc9105bc…`), two different increments, and the reason is
+not the compiler:
+
+| instrument | 1M peak, `ru_maxrss` | reps |
+|---|---:|---|
+| none (`evidence/plain-1m.json`) | **8,322.7, 8,386.1, 8,479.8, 8,626.4 MB** | 4, at `-Zthreads=4` and 2 |
+| `-Ztime-passes` + stamped rows + 10 ms sampler | 9,655.2 MB (`cgu16-t4`), 9,909.8 MB (`cgu16-t1`) | 3 each |
+
+**The decomposition's instrument costs 1.0-1.3 GB of peak at 1M**, and the plain
+rows land where `experiments/1m-baseline` and BUST-39 did (8,318.6-8,509.6 MB). So
+the 1M tier's cost is **~8.3-8.6 GB**, the plan's 8,368.1 MB peak was a plain run,
+and the 3,574.6 MB increment is an **upper bound**: part of it is the table's own
+retention, and the honest range for the phase's increment at 1M is 2.06 GB (the
+plan's boundary pair, no instrument) to 3.57 GB (this instrument).
+
+What does not depend on that offset is the **ratio**, because both arms are measured
+inside the same instrument: the 16-way split's duplication is **53.1%** of the
+increment (1,955.8 MB of 3,574.6 MB), 55.6% at 500k and 58.1% at 250k. That ratio is
+the finding, and it is what the recommendation rests on. What the report must not
+do is quote 9,655.2 MB as the tier's peak; it is the peak *with the instrument*, and
+the plain row above is the tier.
 
 ## What the rows mean
 
