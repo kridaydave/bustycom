@@ -67,11 +67,13 @@ is added to the total:
 
 The budget is two results and each names its base. `ok_real` is the real-crate fit at 1M lines on
 every HIR shape and metadata basis, and the required `memory` job enforces it. `ok_tier` is the same
-rows on the tier ladder's denser shape, enforced by a step inside that same job that regrades the
-artifact it has just written, not by a job of its own: a private repository on the free plan has no
-required-check list, so only `memory` can block a merge and a separate tier job would be advisory.
-One boolean cannot carry both: the required job must not go red for a shape the real-source fit
-passes, and the tier overage must not hide inside a passing job.
+rows on the tier ladder's denser shape, enforced by a **step inside that same job** that regrades
+the artifact it has just written, not by a job of its own — the step is
+[`.github/workflows/busty.yml:145`](../.github/workflows/busty.yml), whose comment opens "A step, not
+a job, and the reason is a platform limit" — on the artifact `memory` uploaded. A private repository
+on this plan has no required-check list, so only `memory` can block a merge and a separate tier job
+would be advisory. One boolean cannot carry both: the required job must not go red for a shape the
+real-source fit passes, and the tier overage must not hide inside a passing job.
 
 The tier's rung is that reading: a generated `1m` crate of 8,570 files and exactly 1,000,000 lines,
 `25,541,619` bytes, `sha256 492be856…` over its sources in path order, counted and filled by
@@ -128,7 +130,7 @@ The tier fit's backtest holds out its largest rung (1m at 1,000,000 lines), fits
 |---|---|
 | `arena` | `Vec`-backed typed arena, 32-bit ids, capacity and cumulative-byte accounting |
 | `interner` | structural key → id tables; idempotent under re-intern; hash-indexed arg slices |
-| `span` | `(file: u32, lo: u32, width: u32)` spans and the file table |
+| `span` | `(file: u16, lo: u32, width: u16)` spans and the file table |
 | `types` | `TyData`, interned `GenericArgs` slices, predicates |
 | `defs` | defs, signatures, impl/coherence headers |
 | `hir` | HIR nodes |
@@ -151,7 +153,7 @@ hash collision would matter.
 
 ### Spans
 
-`Span { file, lo, width }` — 12 bytes. A node carries its width and never an absolute position, so an
+`Span { file, lo, width }` — 8 bytes (`u16`, `u32`, `u16`, as `size_of::<Span>()` reports in `tests/bytes.rs`). A node carries its width and never an absolute position, so an
 identical subtree keeps its span when it moves between files or is deduplicated. Files are a separate
 table (`FileId` → name, size), and `Span::join` refuses to span two files.
 
@@ -302,7 +304,7 @@ pipeline measures and gates on it.
 ## Running
 
 ```bash
-cargo test                                  # 84 tests, ~2 s
+cargo test                                  # 87 tests, ~2 s (counted at this head)
 cargo test --test bytes -- --ignored --nocapture   # the 1M scale measurement, ~4 s
 cargo clippy --all-targets -- -D warnings
 ```
