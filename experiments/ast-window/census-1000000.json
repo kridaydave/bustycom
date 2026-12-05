@@ -1,0 +1,13 @@
+{
+ "dir": "/home/kriday/.capy/work/astw/fixture-1000000",
+ "files": 8570,
+ "lines": 1000000,
+ "source_bytes": 25541624,
+ "tree_digest": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816",
+ "symbols": {
+  "distinct": 100032,
+  "distinct_bytes": 1276395,
+  "occurrences": 2495942,
+  "occurrence_bytes": 11772915
+ }
+}
