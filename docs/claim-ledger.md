@@ -7,7 +7,7 @@ experiments added on 2026-12-05 — the four 1M ones, the two front-end windows,
 the monomorphisation window — plus the 1M baseline (§7), then the programme figures quoted outside them
 (§8). Every experiment directory in the repository has its own rows.
 
-**Master at audit time:** `da0411c` (2026-12-05, with #34 closing D-13 and D-14 on top of #32, #30, #31, #29, #27 and #28). **Host:** the device `poopmachine`
+**Master at audit time:** `19964bb` (2026-12-05, with #40's mono-window and 1M-baseline sections and #36's D-17 fix on top of #38, #34, #32, #30, #31, #29, #27 and #28). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -30,7 +30,7 @@ the monomorphisation window — plus the 1M baseline (§7), then the programme f
 
 ## 1. Harness self-checks
 
-| Check | Command | Result (2026-12-05, `da0411c`) |
+| Check | Command | Result (2026-12-05, `19964bb`) |
 |---|---|---|
 | `busty` self-test | `./busty selftest --json` | **312 ran, 0 failures, 0 errors, `ok: true`** |
 | Harness unit tests | `python3 -m unittest discover -s harness/tests` | **312 tests, OK (8.4 s)**. The ten stderr-capture failures recorded at `d37e0be` were the host: their scratch file is hardcoded `/tmp/busty-<pid>-<ns>.{out,err}` and `/tmp` was a full shared tmpfs; with it freed the same suite is green, and CI never went red |
@@ -531,32 +531,16 @@ re-checks from the evidence (500k: 1,055.7 ÷ 1,899.5 = 55.6%, not of the 1,881.
 `check_claims` / `check_ratios` → `ok`, `test_codegen_split` 32 tests OK, `test_frontend_map` 14 tests OK,
 `./busty selftest` **312 ran / 0 failures**.
 
-**D-17 is new and open, owned by KRI-91.** The memory family's `codegen_rows_in_table`
-(`scripts/memory_tiers.py:176`, written into every memory run's tier JSON and read by the memory gate)
-is a third meaning of the map's name: it counts only `pass == "codegen_crate"` rows from
-`harness/core/runner.py`'s table, so it reads 0 or 1 where the map reads 4. Nothing publishes it — no
-committed artifact or README — so it is not a published provenance claim, but a reader who greps the
-name will find two answers. The fix is to rename it `codegen_crate_rows_in_table` or to count the map's
-tuple; that is KRI-91's call, not this ledger's.
-
-**The monomorphisation window's headline is the thing it exists to measure: 45.4% of the window is not
-monomorphisation.** `nongen` — the same crate with every instance replaced — still costs **451.09 MB** of
-the **994.43 MB** window, so the collector walking the crate's own roots is the largest single part; the
-instance set is **304.79 MB (30.6%)** and the instances' MIR clones **238.55 MB (24.0%)**, which is the
-**543.34 MB (54.6%)** a per-item feed removes. The three shares hold at 45.7/30.4/23.8 (500k) and
-45.3/32.9/21.8 (250k), so the 1M split is a split of that window rather than an extrapolation. Its rungs
-ran on the same Colab host shape the map used, and its own arms reproduce the map's edge to **−0.108%**
-(250k) and **−0.127%** (500k), with the 1M generic window carried from the map and the clones taken as
-carried minus the measured `tiny` arm — both labelled. The type index is **not** in this window:
-`type_arena_bytes` is 3.25 MB and the page says it sits inside the opening boundary. Its one inherited
-number is FS-17's "~194 MB model / 15–29 MB later measurement", which stays unverified in this repo
-(MW-11).
-
-**The 1M baseline is covered in full rather than through PG-1 alone** — its page carries three more arms
-per tier (`time_passes`, `metadata`, `obj`) and the 750k rung, all read from `RESULT` lines in committed
-logs — and one clause on it is unsourced: "the same order as the **1.84%** spread … over three reps at
-500k in CI" has no artifact and names no run (D-20), while the two CI spreads this ledger holds are 0.63%
-and 1.97%.
+**D-17 is closed at `543ede4` (#36, KRI-91), and the three counts now have three names.** `harness/core/probes.py`
+carries the sets — `CODEGEN_CRATE_ROW` (`codegen_crate`), `CODEGEN_BOUNDARY_ROWS` (the two rows a codegen
+window is read from) and `CODEGEN_ROWS_IN_TABLE` (the map's five) — so a published count names which set
+it counts. The memory tier artifact publishes **`codegen_crate_rows_in_table`** measured from
+`harness/core/runner.py`'s `codegen_crate_rows` (`scripts/memory_tiers.py:178`), one name for one pattern
+set, where it used to write `codegen_rows_in_table` with a third meaning. `test_codegen_row_names`
+pins that the three stay distinct and that a table carrying all of them reads three different counts
+(4 tests OK here). Verified from the source, not from the change's description: `memory_tiers.py` writes
+`codegen_crate_rows_in_table` and reads it back at both of its consumers (lines 364, 581), and no
+`codegen_rows_in_table` write remains in the memory family.
 
 **One arithmetic row labelled, not edited:** the plan's floor "~122 MB one codegen unit's IR" is
 1,955.8 ÷ 16 (CG-2), recorded in §7 as arithmetic on a measured split cost.
