@@ -40,7 +40,7 @@ NUMBER_PATTERN = re.compile(
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|"
     r"fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozen)\b)"
     r"\s*(?:[A-Za-z]+\s+){0,2}"
-    r"(?:MB|kB|GB|B/node|%%|percent|per cent|times|fold|quarters?|thirds?|fifths?|"
+    r"(?:MB|kB|GB|B/node|%|percent|per cent|times|fold|quarters?|thirds?|fifths?|"
     r"halves?|tenths?)", re.IGNORECASE)
 
 
@@ -126,7 +126,8 @@ class TypeckWindowTest(unittest.TestCase):
         bad = NUMBER_PATTERN.findall(outside)
         self.assertEqual(bad, [], "numbers published outside the rendered block: %r" % bad)
         for probe in ("Twenty MB", "Four times", "Three quarters", "One and a third",
-                      "The arm adds 5 kB", "4 GB", "73 B/node", "12.5 MB"):
+                      "The arm adds 5 kB", "4 GB", "73 B/node", "12.5 MB", "42.0%",
+                      "Forty percent", "Seventeen kB per body"):
             self.assertRegex("A line. %s of the window." % probe, NUMBER_PATTERN,
                              "the gate misses a number: %s" % probe)
 
