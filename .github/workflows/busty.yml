@@ -230,6 +230,11 @@ jobs:
         # and takes ~25 min. 1M does not fit a 5.5 GB runner and is measured on a
         # 13 GB CPU runtime instead (experiments/codegen-1m/).
         run: |
+          set -o pipefail
+          # `pipefail` so a driver exit 2 is the step's exit, and the directory
+          # exists before `tee` opens a file inside it: without both, a failed
+          # measurement reported green, which is the defect this step exists to catch.
+          mkdir -p codegen-split
           ./scripts/codegen_split.py --tiers "$SPLIT_TIERS" --out codegen-split \
             --budget-s 2400 --progress | tee codegen-split/stdout.json
         env:

@@ -58,9 +58,39 @@ number below that the artifacts do not carry fails the job.
 | rung | lines | frontend at codegen start | codegen increment | IR build | CGU-split share of it | peak | per worker |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 100k | 100,000 | 725.8 MB | 362.9 MB | 1088.7 MB | 227.2 MB (59.3%) | 1123.6 MB | unclaimable |
+| 250k | 250,000 | 1631.0 MB | 801.8 MB | 2432.8 MB | 594.5 MB (58.1%) | 2477.2 MB | unclaimable |
 | 500k | 500,000 | 3106.8 MB | 1881.0 MB | 4987.8 MB | 1055.7 MB (55.6%) | 4996.5 MB | unclaimable |
 | 1m | 1,000,000 | 6043.6 MB | 3574.6 MB | 9618.3 MB | 1955.8 MB (53.1%) | 9655.2 MB | unclaimable |
 <!-- /codegen-split:claims -->
+
+## Which rungs carry which arms
+
+| rung | arms measured | sweep |
+|---|---|---|
+| 100k | 7: 1/16/64/256 units, 1 and 4 workers, save-temps, opt 3 | full |
+| 250k | 5: 1/16/64/256 units at 4 workers, 16 units at 1 worker, three reps on the two 16-unit arms | full |
+| 500k | 7: as 100k, plus the opt-3 arm at two reps | full |
+| 1m | 3: 16 units at 1 and 4 workers and 1 unit at 1 worker, three reps each | 1 against 16 only; 64 and 256 units were not measured |
+
+The 1M rung is the headline and it carries the split, the shape (1 against 16) and
+the per-worker number. It does not carry the 64/256-unit points, and its artifact
+says `arms_measured: 3` and `cgu_spread_kb: null` rather than a spread computed
+from one arm. The 64/256 points are measured at 100k, 250k and 500k, where they
+show the peak rising with the unit count.
+
+## The 2.4 GB, reconciled
+
+The plan's 2.4 GB was read as one interval from one run: 5,971.1 →
+8,031.6 MB, which is **2,060.5 MB**, and that run's process peak was 8,368.1 MB.
+On the same tree, this measurement reads 6,043.6 → 9,618.3 MB
+(**3,574.6 MB**) with a 9,655.2 MB peak. Two runs, one quantity, three figures;
+the numbers are not interchangeable and this report uses only its own pair. The
+1M crate's tree digest matches (`cc9105bc…`), so the difference is the run and the
+instrument, not the input — and the arms here carry `-Ztime-passes`, stamped rows
+and a 10 ms sampler that the 8,368 MB run did not. What the split does not depend
+on is the absolute level: the CGU-16 duplication, measured inside one run as
+`cgu16-t1` minus `cgu1-t1`, is 53.1% of the increment either way, and that ratio is
+the finding.
 
 ## What the rows mean
 
@@ -78,7 +108,8 @@ number below that the artifacts do not carry fails the job.
 - **peak** — `ru_maxrss` from `wait4`, exact, median of three interleaved reps on
   the arms the per-worker number rests on.
 - **per worker** — `(P4 - P1) / 3`, printed as `unclaimable` when it sits inside
-  the spread between identical builds of the default arm, which is the M6 rule.
+  the spread between identical builds of the default arm, which is the M6 rule,
+  or when that spread is unknown because the arm has only one rep.
 
 ## What it does not show
 
@@ -86,6 +117,10 @@ number below that the artifacts do not carry fails the job.
 - The 1M rung is not self-profiled: the profile's own overhead does not fit beside
   an 8.5 GB build on a 13 GB runtime. The query table stops at 500k and the row
   says so.
+- The increment's **slope per line is flat only at ≥250k within a host**. At 100k
+  the increment is 253.4-362.9 MB across two hosts — 7-10% of the frontend it is a
+  difference of — so the 100k point is the noisiest and the 500k and 1M points are
+  what the scaling claim rests on.
 - The per-item-feed ceiling is not measured here. What is measured is the CGU
   duplication and the single-module payload; a feed that holds less than one crate
   is a different instrument, and this report does not price it.

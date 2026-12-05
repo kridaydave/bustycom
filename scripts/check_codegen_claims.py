@@ -32,6 +32,7 @@ BEGIN = ("<!-- codegen-split:claims (rendered from the evidence artifacts by "
          "scripts/check_codegen_claims.py) -->")
 END = "<!-- /codegen-split:claims -->"
 DEFAULT_ARTIFACTS = ("experiments/codegen-1m/evidence/100k-500k.json",
+                     "experiments/codegen-1m/evidence/250k.json",
                      "experiments/codegen-1m/evidence/1m.json")
 DEFAULT_README = "experiments/codegen-1m/README.md"
 
@@ -77,7 +78,8 @@ def stored_vs_derived(payload: dict, mod) -> list:
         if not arms:
             problems.append(f"{tier}: no arms in the artifact")
             continue
-        for key, fn in (("split", mod.split_block), ("shape", mod.shape_block)):
+        for key, fn in (("split", mod.split_block), ("shape", mod.shape_block),
+                        ("duplication", mod._duplication)):
             derived = fn(arms)
             stored = parts.get(key) or {}
             for field, value in derived.items():

@@ -425,7 +425,7 @@ def _codegen_split(case, res, run, numbers, rep) -> str:
     failed case, not a zero: a table without the row this instrument exists to
     find is the defect M6 recorded (`codegen_rows_in_table: 0`).
     """
-    rows = probes.parse_row_stamps(res.get("row_stamps"))
+    rows, skipped = probes.parse_row_stamps(res.get("row_stamps"))
     if not rows and not case.stamp_rows:
         return ("codegen_split: the case does not ask for stamped rows "
                 "(`stamp_rows: true`), so no phase window exists")
@@ -462,6 +462,7 @@ def _codegen_split(case, res, run, numbers, rep) -> str:
     entry = {
         "rep": (rep + 1) if rep is not None else None,
         "pass_rows": len(rows),
+        "rows_skipped_no_rss": skipped,
         "codegen_row_present": "codegen_crate" in present,
         "rows_expected": expected,
         "rows_missing_required": missing,

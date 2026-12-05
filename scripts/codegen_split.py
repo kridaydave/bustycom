@@ -95,12 +95,17 @@ def _fingerprint(root: str, name: str) -> dict:
     digest = subprocess.run(["bash", "-c",
                              "find . -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum"],
                             cwd=directory, capture_output=True, text=True).stdout.split()[0]
+    if not digest:
+        return {"dir": os.path.relpath(directory, root), "files": 0, "lines": 0,
+                "sha256": None, "error": "the tree is not on this machine"}
     lines, total = 0, 0
     for path in files:
         with open(path, "rb") as f:
             data = f.read()
         lines += data.count(b"\n")
         total += len(data)
+    # `bytes` only when the tree was read here: a byte count carried over from
+    # another machine is a claim, and a 0 for a tree that was never opened is worse.
     return {"dir": os.path.relpath(directory, root), "files": len(files),
             "lines": lines, "sha256": digest, "bytes": total}
 
@@ -175,6 +180,20 @@ def _arms(numbers, samples):
     return out
 
 
+def _host() -> dict:
+    """The facts a peak needs to be read against, recorded by this process."""
+    try:
+        mem_kb = int(open("/proc/meminfo").read().split("MemTotal:")[1].split()[0])
+    except (OSError, IndexError, ValueError):
+        mem_kb = None
+    nproc = subprocess.run(["nproc"], capture_output=True, text=True).stdout.strip()
+    return {"nproc": int(nproc) if nproc.isdigit() else None, "mem_total_kb": mem_kb,
+            "kernel": os.uname().release,
+            "rustc": subprocess.run(["rustc", "-Vv"], capture_output=True, text=True).stdout
+            .splitlines()[0] if subprocess.run(["bash", "-c", "command -v rustc"],
+                                               capture_output=True).returncode == 0 else None}
+
+
 def _bitcode_bytes(entry) -> int:
     total = 0
     for pattern, size in (entry.get("sizes") or {}).items():
@@ -240,6 +259,9 @@ def split_block(arms: dict) -> dict:
         "tree_peak_kb": tree_kb,
         "link_window_peak_kb": link.get("window_peak_kb"),
         "arm_peaks_kb": {arm: entry.get("maxrss_kb") for arm, entry in sorted(arms.items())},
+        "reps_basis": "peaks are medians over the arm's reps; phases are the last "
+                      "rep's rows, and its peak is beside them in the artifact",
+        "arms_measured": len(arms),
     }
 
 
@@ -295,7 +317,11 @@ def shape_block(arms: dict) -> dict:
     # same split with one knob changed, and pricing them as part of the sweep is
     # how an 11% identical-build spread gets read as a codegen-units effect.
     cgu_arms = {arm: peaks.get(arm) for arm in
-                ("cgu16-t4", "cgu64-t4", "cgu256-t4") if peaks.get(arm)}
+                ("cgu1-t1", "cgu16-t4", "cgu64-t4", "cgu256-t4") if peaks.get(arm)}
+    # A spread needs at least two arms of the same worker count; max - min over one
+    # arm is 0 and would read as "the cap does not move the peak".
+    same_threads = {a: kb for a, kb in peaks.items()
+                    if a in ("cgu16-t4", "cgu64-t4", "cgu256-t4")}
     per_worker = None if single is None or four is None else (four - single) / 3
     return {
         "peak_by_arm_kb": dict(sorted(peaks.items())),
@@ -307,13 +333,19 @@ def shape_block(arms: dict) -> dict:
         # A negative marginal is a real reading but not a per-worker cost: more
         # workers can only lower the peak by freeing a module earlier, and M6's
         # rule is that a derivative smaller than its own spread is not a number.
+        # No spread (one rep) means no claim, never a claim against zero.
         "per_worker_above_noise": None if per_worker is None else
-        (per_worker * 3 > (_spread((arms.get(DEFAULT_ARM) or {}).get("per_rep_maxrss_kb")) or 0)),
+        (_spread((arms.get(DEFAULT_ARM) or {}).get("per_rep_maxrss_kb")) is not None
+         and per_worker * 3 > _spread((arms.get(DEFAULT_ARM) or {}).get("per_rep_maxrss_kb"))),
         "per_worker_sign": None if per_worker is None else
         ("negative: extra workers did not add memory on this host" if per_worker < 0 else "positive"),
         "per_worker_noise_basis": "|3 x per_worker| against the spread of the default arm's own reps",
-        "cgu_spread_kb": (max(cgu_arms.values()) - min(cgu_arms.values())) if cgu_arms else None,
-        "cgu_spread_mb": _mb((max(cgu_arms.values()) - min(cgu_arms.values())) if cgu_arms else None),
+        "cgu_spread_kb": ((max(same_threads.values()) - min(same_threads.values()))
+                          if len(same_threads) > 1 else None),
+        "cgu_spread_mb": (_mb(max(same_threads.values()) - min(same_threads.values()))
+                          if len(same_threads) > 1 else None),
+        "cgu_spread_basis": "max - min over the opt-0, four-worker units arms; null "
+                            "when fewer than two were measured",
         "cgu_arms": dict(sorted(cgu_arms.items())),
         "identical_build_spread_kb": _spread(
             (arms.get(DEFAULT_ARM) or {}).get("per_rep_maxrss_kb")),
@@ -356,7 +388,11 @@ def _scaling(per_tier: dict) -> dict:
         a, b = rows[i - 1], rows[i]
         if not (a["lines"] and b["lines"]):
             continue
-        b["ir_per_line_bytes"] = round(1000.0 * b["ir_build_increment_kb"] / b["lines"], 2)
+        # kB per line, the project's unit on the numerator; the decimal-bytes
+        # column is labelled because 1 kB here is 1024 B, not 1000.
+        b["ir_per_line_kb"] = round(b["ir_build_increment_kb"] / b["lines"], 4)
+        b["ir_per_line_decimal_bytes"] = round(1e6 * b["ir_build_increment_kb"] * 1024
+                                               / b["lines"] / 1e6, 2)
         b["ir_slope_vs_previous"] = round(
             (b["ir_build_increment_kb"] / a["ir_build_increment_kb"]), 3)
         b["line_slope_vs_previous"] = round((b["lines"] / a["lines"]), 3)
@@ -401,7 +437,9 @@ def render_claims(payload: dict) -> str:
     """
     lines = ["| rung | lines | frontend at codegen start | codegen increment | "
              "IR build | CGU-split share of it | peak | per worker |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
-    for tier, parts in (payload.get("tiers") or {}).items():
+    ordered = sorted((payload.get("tiers") or {}).items(),
+                     key=lambda kv: (kv[1].get("lines") or 0))
+    for tier, parts in ordered:
         split = parts.get("split") or {}
         shape = parts.get("shape") or {}
         dup = parts.get("duplication") or {}
@@ -538,6 +576,7 @@ def main(argv=None):
     numbers = _numbers(run["path"])
     samples = _rows(run["path"])
     arms = _arms(numbers, samples)
+    sources = []
     for earlier in args.merge:
         try:
             with open(earlier) as f:
@@ -545,6 +584,16 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(json.dumps({"error": f"{earlier}: {exc}"}), file=sys.stderr)
             return 2
+        # Provenance travels with the arms: an artifact assembled from earlier
+        # artifacts must still name the host, the rustc and the run each rung was
+        # measured on, or it cannot be tied to a machine at all.
+        sources.append({"artifact": earlier, "run": other.get("run"),
+                        "rustc": other.get("rustc"), "host": other.get("host"),
+                        "generated_at": other.get("generated_at"),
+                        "rungs": sorted((other.get("tiers") or {}).keys())})
+        for key in ("rustc", "host", "run"):
+            if not numbers.get(f"__{key}") and other.get(key):
+                numbers[f"__{key}"] = other[key]
         for tier, parts in (other.get("tiers") or {}).items():
             for arm, entry in (parts.get("arms") or {}).items():
                 arms.setdefault(tier, {}).setdefault(arm, entry)
@@ -589,9 +638,17 @@ def main(argv=None):
     payload = {
         "tool": "codegen-split",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "rustc": ((numbers.get("inventory") or {}).get("rustc") or ""),
-        "run": run.get("path"),
-        "host": ((numbers.get("inventory") or {}).get("sample") or {}),
+        "rustc": ((numbers.get("inventory") or {}).get("rustc")
+                  or numbers.get("__rustc") or ""),
+        # An assembled artifact names the runs it was built from and leaves the
+        # host of record to them: measuring here and merging there are different
+        # claims, and one field must not carry both.
+        "run": run.get("path") if not sources else None,
+        "source_runs": [s["run"] for s in sources if s.get("run")],
+        "sources": sources,
+        "host": _host() if not sources else None,
+        "host_note": ("measured by this process" if not sources else
+                      "assembled from source_runs; each source's own host is in sources[]"),
         "tiers": per_tier,
         "scaling": _scaling(per_tier),
         "gate": {"ok": not failures, "arms": sum(len(p["arms"]) for p in per_tier.values()),

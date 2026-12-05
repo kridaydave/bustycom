@@ -1,9 +1,27 @@
 {
  "tool": "codegen-split",
- "generated_at": "2026-12-05T11:43:55Z",
- "rustc": "",
- "run": "/dev/null",
- "host": {},
+ "generated_at": "2026-12-05T11:55:18Z",
+ "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+ "run": null,
+ "source_runs": [
+  "/root/busty-cg/runs/20261205T103643Z-codegen-split"
+ ],
+ "sources": [
+  {
+   "artifact": "/tmp/cg/out-b1.json",
+   "run": "/root/busty-cg/runs/20261205T103643Z-codegen-split",
+   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+   "host": {
+    "version": "rustc 1.96.1"
+   },
+   "generated_at": "2026-12-05T11:27:52Z",
+   "rungs": [
+    "1m"
+   ]
+  }
+ ],
+ "host": null,
+ "host_note": "assembled from source_runs; each source's own host is in sources[]",
  "tiers": {
   "1m": {
    "tier": "1m",
@@ -547,7 +565,9 @@
      "cgu1-t1": 7632636,
      "cgu16-t1": 10147672,
      "cgu16-t4": 9886968
-    }
+    },
+    "reps_basis": "peaks are medians over the arm's reps; phases are the last rep's rows, and its peak is beside them in the artifact",
+    "arms_measured": 3
    },
    "shape": {
     "peak_by_arm_kb": {
@@ -561,9 +581,11 @@
     "per_worker_above_noise": false,
     "per_worker_sign": "negative: extra workers did not add memory on this host",
     "per_worker_noise_basis": "|3 x per_worker| against the spread of the default arm's own reps",
-    "cgu_spread_kb": 0,
-    "cgu_spread_mb": 0.0,
+    "cgu_spread_kb": null,
+    "cgu_spread_mb": null,
+    "cgu_spread_basis": "max - min over the opt-0, four-worker units arms; null when fewer than two were measured",
     "cgu_arms": {
+     "cgu1-t1": 7632636,
      "cgu16-t4": 9886968
     },
     "identical_build_spread_kb": 175764,

@@ -49,14 +49,17 @@ OPTIONAL_CODEGEN_ROWS = ("LLVM_passes", "join_worker_thread", "finish_ongoing_co
                          "LLVM_module_codegen", "optimize", "join_codegen", "link_crate")
 
 
-def parse_row_stamps(stamps) -> list:
-    """`[[t_s, "time: {...}"], ...]` -> the same rows, each with when it ended.
+def parse_row_stamps(stamps) -> tuple:
+    """`[[t_s, "time: {...}"], ...]` -> (rows with when they ended, passes skipped).
 
     The stamp is the moment the line arrived on the pipe, which is when the pass
     that wrote it ended: rustc writes a `time:` line as the pass returns, so the
     line is the end of that pass's window and `seconds` is its length.
+
+    A row without `rss_start`/`rss_end` is skipped and named in the second return
+    value: defaulting it to zero would publish a free phase.
     """
-    rows = []
+    rows, skipped = [], []
     for at, line in stamps or []:
         if not line.startswith("time: "):
             continue
@@ -65,16 +68,21 @@ def parse_row_stamps(stamps) -> list:
         except json.JSONDecodeError:
             continue
         seconds = item.get("time")
+        if item.get("rss_start") is None or item.get("rss_end") is None:
+            # A row with no RSS is not a zero: defaulting it to 0 would make a
+            # phase look free. The count of such rows is returned beside the table.
+            skipped.append(str(item.get("pass")))
+            continue
         rows.append({
             "pass": item.get("pass"),
             "seconds": seconds,
             "end_at_s": round(float(at), 4),
             "start_at_s": round(float(at) - float(seconds or 0), 4),
-            "rss_start_kb": int(item.get("rss_start", 0)) // 1024,
-            "rss_end_kb": int(item.get("rss_end", 0)) // 1024,
+            "rss_start_kb": int(item["rss_start"]) // 1024,
+            "rss_end_kb": int(item["rss_end"]) // 1024,
         })
     rows.sort(key=lambda r: r["end_at_s"])
-    return rows
+    return rows, skipped
 
 
 def window_peak(series, start_s: float, end_s: float) -> dict:

@@ -41,22 +41,29 @@ class RowStampTest(unittest.TestCase):
     def test_rows_carry_the_window_they_closed(self):
         stamps = [[10.0, "time: " + row("codegen_crate", 2.0, 10.0, 700, 900)],
                   [10.0, "noise line"]]
-        rows = probes.parse_row_stamps(stamps)
+        rows, skipped = probes.parse_row_stamps(stamps)
         self.assertEqual(len(rows), 1)
+        self.assertEqual(skipped, [])
         self.assertEqual(rows[0]["pass"], "codegen_crate")
         self.assertEqual(rows[0]["start_at_s"], 8.0)
         self.assertEqual(rows[0]["end_at_s"], 10.0)
         self.assertEqual(rows[0]["rss_end_kb"], 900)
 
     def test_a_row_without_a_duration_still_ends_somewhere(self):
-        rows = probes.parse_row_stamps([[3.0, "time: " +
-                                         json.dumps({"pass": "total", "rss_end": 1024})]])
+        rows, _ = probes.parse_row_stamps([[3.0, "time: " + json.dumps(
+            {"pass": "total", "rss_start": 0, "rss_end": 1024})]])
         self.assertEqual(rows[0]["start_at_s"], 3.0)
         self.assertEqual(rows[0]["end_at_s"], 3.0)
 
     def test_garbage_is_skipped_not_guessed(self):
-        self.assertEqual(probes.parse_row_stamps([[1.0, "time: {not json"]]), [])
-        self.assertEqual(probes.parse_row_stamps(None), [])
+        self.assertEqual(probes.parse_row_stamps([[1.0, "time: {not json"]]), ([], []))
+        self.assertEqual(probes.parse_row_stamps(None), ([], []))
+
+    def test_a_row_without_rss_is_skipped_and_named_not_zeroed(self):
+        rows, skipped = probes.parse_row_stamps(
+            [[1.0, "time: " + json.dumps({"pass": "codegen_crate", "time": 1.0})]])
+        self.assertEqual(rows, [])
+        self.assertEqual(skipped, ["codegen_crate"])
 
 
 class WindowPeakTest(unittest.TestCase):
@@ -274,7 +281,13 @@ class ClaimsTest(unittest.TestCase):
                                                          "increment_kb": -1_000_000,
                                                          "window_peak_kb": 2_341_344,
                                                          "samples": 4, "seconds": 1.0}}},
-                        "cgu16-t1": {"maxrss_kb": 5_020_400},
+                        "cgu16-t1": {"maxrss_kb": 5_020_400, "phases": {
+                            "codegen_crate": {"rss_start_kb": 3_181_392,
+                                              "rss_end_kb": 5_020_400,
+                                              "increment_kb": 1_839_008},
+                            "codegen_to_LLVM_IR": {"rss_start_kb": 3_181_392,
+                                                   "rss_end_kb": 5_020_400,
+                                                   "increment_kb": 1_839_008}}},
                         "cgu64-t4": {"maxrss_kb": 5_094_700},
                         "cgu256-t4": {"maxrss_kb": 5_255_700},
                         "cgu1-t1": {"maxrss_kb": 3_789_900,
@@ -327,6 +340,29 @@ class ClaimsTest(unittest.TestCase):
         code, out = self.check()
         self.assertEqual(code, 2)
         self.assertIn("1871.0 MB", out)
+
+    def test_an_edited_duplication_row_fails_the_self_check(self):
+        """The CGU-split column renders from `duplication`; mutating it must fail."""
+        with open(self.artifact) as f:
+            data = json.load(f)
+        data["tiers"]["500k"]["duplication"]["split_cost_kb"] += 1024
+        with open(self.artifact, "w") as f:
+            json.dump(data, f)
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("duplication", out)
+
+    def test_an_edited_duplication_percentage_in_the_prose_fails(self):
+        with open(self.readme) as f:
+            text = f.read()
+        import re
+        m = re.search(r"\| (\d+\.\d) MB \((\d+\.\d)%\) \|", text)
+        self.assertIsNotNone(m, text)
+        pct = m.group(2)
+        with open(self.readme, "w") as f:
+            f.write(text.replace(f"({pct}%)", f"({float(pct) + 1:.1f}%)", 1))
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
 
     def test_an_edited_artifact_fails_the_self_check(self):
         with open(self.artifact) as f:
