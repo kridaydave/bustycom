@@ -1,0 +1,40 @@
+[package]
+name = "generics-cost"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "generics_cost"
+path = "src/lib.rs"
+
+[[bin]]
+name = "generics-cost"
+path = "src/main.rs"
+
+[[bin]]
+name = "only-mono"
+path = "src/bin/only_mono.rs"
+
+[[bin]]
+name = "only-dyn"
+path = "src/bin/only_dyn.rs"
+
+[[bin]]
+name = "only-dict"
+path = "src/bin/only_dict.rs"
+
+# The flags the claim is about: rustc's release profile.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = false
+
+[[bin]]
+name = "only-mono1"
+path = "src/bin/only_mono1.rs"
+
+[[bin]]
+name = "only-mono16"
+path = "src/bin/only_mono16.rs"
