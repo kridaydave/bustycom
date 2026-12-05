@@ -91,9 +91,15 @@ Every arm is `rustc --edition 2024 --crate-name fixture_<tier> --crate-type lib 
 
 Every arm exits 0. `rlib` is the arm the repository's ceiling is stated against, and it is the only
 arm with two reps: **the 1M peak is quoted as 8,318.6–8,509.6 MB, never as a single draw**, because
-the two reps are 2.30% apart at 1M and 1.48% apart at 750k — the same order as the 1.84% spread the
-same instrument shows over three reps at 500k in CI. `time_passes`, `metadata` and `obj` are one rep
-each.
+the two reps are **2.30% apart at 1M and 1.51% apart at 750k**. Each spread is `(max − min) ÷ min`
+over that tier's two `rlib` reps, so both numbers come off the kB column above and can be checked
+against it: **195,604 kB on 8,518,232 kB** at 1M (`logs/04-1m-rlib-rep1.log`,
+`logs/04b-1m-rlib-rep2.log`) and **98,768 kB on 6,558,884 kB** at 750k (the 750k rows of the same
+two logs). For scale, the same instrument over three reps at 500k on CI repeats to **0.63% and
+1.97%** on that rule, one figure per run: 32,028 kB on 5,115,776 kB (run `47384348386`) and
+81,428 kB on 4,135,276 kB (run `47497980635`), both triples recorded with their `maxrss_kb` in
+`docs/claim-ledger.md` (PG-7).
+`time_passes`, `metadata` and `obj` are one rep each.
 
 `-Z time-passes` moves the peak by −0.27% at 750k and +0.59% at 1M, and the `rlib` artifact is
 556,813,262 B with and without the flag, so the `time_passes` arm and the `rlib` arm are
