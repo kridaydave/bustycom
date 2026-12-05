@@ -55,44 +55,79 @@ UNIT = re.compile(
     r"|\b\d{4,}\b"                                        # an ungrouped count
 )
 # A printed multiple is a ratio, and a ratio line has to print both operands in
-# one unit. D-18 was the other shape — a MiB numerator over a decimal-MB
-# denominator, which reads as one basis while dividing two — so the check needs
-# the operands to be visible, in the same unit, on the line that states the value.
-MULTIPLE = re.compile(r"\d[\d,]*(?:\.\d+)?\s*×")
+# one unit and agree with them. D-18 was the shape that reads as one basis while
+# dividing two — a MiB numerator over a decimal-MB denominator — so the check
+# wants the operands visible, in one unit, on the line that states the value, and
+# the quotient beside them to be the one they divide to. A line that keeps its
+# units straight and prints the wrong number is the same defect one step later.
+MULTIPLE = re.compile(r"(?P<value>\d[\d,]*(?:\.\d+)?(?:\s*[–-]\s*\d[\d,]*(?:\.\d+)?)?)"
+                      r"\s*(?:×|x(?![a-z]))")
 OPERANDS = re.compile(r"(?P<a>[\d,.]+)\s*(?P<ua>MiB|MB|kB|GB)\s*÷\s*"
                       r"(?P<b>[\d,.]+)\s*(?P<ub>MiB|MB|kB|GB)")
+# A printed operand is rounded (93.291 MiB ÷ 93.3 MiB in a cell), so the quotient
+# can only be checked to a band; 1% is far inside the 4.6% a mixed basis moves.
+QUOTIENT_TOLERANCE = 0.01
+
+
+def _printed_multiples(line):
+    values = []
+    for match in MULTIPLE.finditer(line):
+        for part in re.split(r"[–-]", match.group("value")):
+            values.append(float(part.strip().replace(",", "")))
+    return values
 
 
 def basis_problems(carried):
-    """Every printed multiple prints both operands, in one unit."""
+    """Every printed multiple prints both operands, in one unit, and divides to itself."""
     problems = []
     for number, line in enumerate(carried.splitlines(), 1):
-        if not MULTIPLE.search(line):
+        multiples = _printed_multiples(line)
+        if not multiples:
             continue
-        operands = OPERANDS.search(line)
-        if not operands:
+        pairs = [(float(m.group("a").replace(",", "")), m.group("ua"),
+                  float(m.group("b").replace(",", "")), m.group("ub"))
+                 for m in OPERANDS.finditer(line)]
+        if not pairs:
             problems.append("block line %d prints a multiple with no `A MiB ÷ B MiB` beside "
                             "it: %s" % (number, line.strip()[:120]))
-        elif operands.group("ua") != operands.group("ub"):
+            continue
+        mixed = [pair for pair in pairs if pair[1] != pair[3]]
+        if mixed:
             problems.append("block line %d divides %s by %s, so the ratio mixes bases: %s"
-                            % (number, operands.group("ua"), operands.group("ub"),
-                               line.strip()[:120]))
+                            % (number, mixed[0][1], mixed[0][3], line.strip()[:120]))
+            continue
+        quotients = [a / b for a, _, b, _ in pairs if b]
+        for value in multiples:
+            if not any(abs(value - q) <= QUOTIENT_TOLERANCE * q for q in quotients):
+                problems.append("block line %d prints %s× and its operands divide to %s: %s"
+                                % (number, ("%g" % value),
+                                   ", ".join("%.2f" % q for q in quotients),
+                                   line.strip()[:120]))
     return problems
 
 
 def basis_self_test():
-    """The basis check must fail on the line it exists for."""
-    mixed = "| under rustc's pre-codegen set | 62.29× | 6,093.5 MiB ÷ 97.8 MB (the peak converted) |"
+    """The basis check must fail on each line it exists for, and pass the real one."""
     bare = "| under rustc's pre-codegen set | 62.29× | 6,093 ÷ 97.8 |"
-    clean = "| under rustc's pre-codegen set | 65.32× | 6,093.5 MiB ÷ 93.3 MiB |"
+    mixed = "| under rustc's pre-codegen set | 62.29× | 6,093.5 MiB ÷ 97.8 MB (the peak converted) |"
+    ascii_x = "| under rustc's pre-codegen set | 62.29x | 6,093.5 MiB ÷ 97.8 MB |"
+    wrong = "| under rustc's pre-codegen set | 62.29× | 6,093.5 MiB ÷ 93.291 MiB |"
+    clean = "| under rustc's pre-codegen set | 65.32× | 6,093.5 MiB ÷ 93.291 MiB |"
+    clean_x = "| under rustc's pre-codegen set | 65.32x | 6,093.5 MiB ÷ 93.291 MiB |"
+    ranged = "| the bar | 8.92–9.12× under | 831.9 MiB ÷ 93.291 MiB and 851.0 MiB ÷ 93.291 MiB |"
     problems = []
-    if not basis_problems(bare):
-        problems.append("the basis check accepted a multiple with no operands")
-    if basis_problems(clean):
-        problems.append("the basis check rejected a multiple with one basis: %s"
-                        % basis_problems(clean)[0])
-    if not any("mixes bases" in p for p in basis_problems(mixed)):
-        problems.append("the basis check accepted a line whose operands carry different units")
+    for label, line, needle in (("a multiple with no operands", bare, "no `A MiB"),
+                                ("operands in different units", mixed, "mixes bases"),
+                                ("an ASCII `x` with mixed units", ascii_x, "mixes bases"),
+                                ("a clean-basis quotient that is not the operands'",
+                                 wrong, "operands divide to")):
+        if not any(needle in problem for problem in basis_problems(line)):
+            problems.append("the basis check accepted %s: %s" % (label, line))
+    for label, line in (("a multiple with one basis", clean),
+                        ("an ASCII `x` with one basis", clean_x),
+                        ("a range whose endpoints are both the operands'", ranged)):
+        if basis_problems(line):
+            problems.append("the basis check rejected %s: %s" % (label, basis_problems(line)[0]))
     return problems
 
 

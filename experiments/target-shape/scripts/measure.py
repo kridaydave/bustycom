@@ -743,8 +743,11 @@ def render(artifact, text=False):
                  "sides: the peak converted) |" % (
                      fmt(cmp["of_the_target_pct"]),
                      fmt(round(cmp["max_over_stages_mib"] * MIB / 1e6, 2))))
-    lines.append("| the 832–851 MiB bar a 10× goal sets | %s× under | %s MiB ÷ %s MiB |" % (
-        fmt_x(cmp["under_the_bar_x"]), fmt(BAR_MIB[0]), fmt(cmp["max_over_stages_mib"])))
+    lines.append("| the 832–851 MiB bar (a tenth of rustc's 1M peak) | %s× under | %s MiB ÷ %s MiB "
+                 "and %s MiB ÷ %s MiB |" % (
+                     fmt_x(cmp["under_the_bar_x"]), fmt(BAR_MIB[0]),
+                     fmt(cmp["max_over_stages_mib"], places=3), fmt(BAR_MIB[1]),
+                     fmt(cmp["max_over_stages_mib"], places=3)))
     lines.append("")
     lines.append(ONE_RUNG_BASIS + ".")
     lines.append("")
@@ -775,6 +778,15 @@ def render(artifact, text=False):
                          _and([fmt(r["front_minus_store_share_pct"]) + "%" for r in non_store])))
         lines.append("")
     return "\n".join(lines)
+
+
+def _unique(items):
+    seen, out = set(), []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _and(items):
@@ -846,11 +858,16 @@ def main(argv=None):
         print(json.dumps(result, indent=1 if args.text else None))
         return 0 if result["ok"] else 2
     if args.command == "merge":
-        rows, fixtures, problems = [], {}, []
+        rows, fixtures, problems, origins = [], {}, [], []
         for path in [p.strip() for p in args.artifacts.split(",") if p.strip()]:
             part = json.load(open(path))
             rows += part.get("rows") or []
             fixtures.update(part.get("fixtures") or {})
+            # A merge of an artifact into itself re-derives its summary; it does
+            # not erase where the rows came from, so the origins accumulate and
+            # re-deriving twice lists the same sources once.
+            origins += (part.get("instrument") or {}).get("merged_from") or []
+            origins.append(path)
         for rung in summarize(rows, fixtures, None, problems)["per_rung"]:
             if not rung.get("max_over_stages_mib"):
                 problems.append("%s: no stage was measured" % rung["tier"])
@@ -874,7 +891,7 @@ def main(argv=None):
                                     "peak_mib": list(RUSTC_PEAK_MIB),
                                     "bar_mib": list(BAR_MIB), "target_mb": TARGET_MB,
                                     "basis": ONE_RUNG_BASIS},
-                "merged_from": [p.strip() for p in args.artifacts.split(",") if p.strip()],
+                "merged_from": _unique(origins),
                 "reps": sorted({(r.get("rep") or 0) for r in rows if r.get("rep")}),
             },
             "fixtures": fixtures,

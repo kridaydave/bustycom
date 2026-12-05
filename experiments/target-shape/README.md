@@ -118,7 +118,7 @@ Every figure below is a field of `results/peak.json`, rendered by `scripts/measu
 | rustc's pre-codegen resident set | 6,093.5 MiB | `experiments/frontend-1m/map.json` `pre_codegen_peak_mb`, which is kB ÷ 1024 |
 | under rustc's pre-codegen set | 65.32× | 6,093.5 MiB ÷ 93.291 MiB (MiB both sides: the same kB ÷ 1024 basis as this prototype's peak) |
 | the 150 MB internal target | 65.2% of it | 97.8 MB ÷ 150.0 MB (decimal MB both sides: the peak converted) |
-| the 832–851 MiB bar a 10× goal sets | 8.92–9.12× under | 831.9 MiB ÷ 93.3 MiB |
+| the 832–851 MiB bar (a tenth of rustc's 1M peak) | 8.92–9.12× under | 831.9 MiB ÷ 93.291 MiB and 851.0 MiB ÷ 93.291 MiB |
 
 rustc was measured at 1,000,000 lines and nowhere else, so every cell that divides by it is a reference point for that rung.
 
@@ -142,7 +142,9 @@ extra is not constant: `results/peak.json`'s `front_minus_store_mib` is 3.6 MiB,
 rung's composed peak (`front_minus_store_share_pct`, both rendered in the block's
 closing line). It grows with the tier but at less than the store's rate, so the
 composed peak is monotone in the store — not in the item count, and not in the
-non-store term, which grows while falling as a share.
+non-store term, which grows while falling as a share. The trend crosses hosts
+(1M is the colab-cpu rung, per the block's host column), so each rung is read as
+its own run's ratio rather than as one host's series.
 
 **The per-item working state is the read pass, and it is flat.** One entry, one
 block, one decoded item and one backend's arenas: the read pass's own high-water

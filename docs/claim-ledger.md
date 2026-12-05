@@ -408,7 +408,8 @@ and the 15-row pass table was parsed and compared cell by cell against `results/
 checker was a `python3 -` heredoc in the audit and is not committed (this change is docs-only); the
 regeneration above is its committed-artifact equivalent.
 
-The five claims checkers, all run at `2066872` except the last, which this change adds (none needs a build):
+The five claims checkers, none of which needs a build; the first four all run at `2066872`, and the
+target-shape checker came with the experiment in #33 and gains the basis check in this change:
 
 ```bash
 python3 scripts/check_claims.py --artifact harness/tests/fixtures/claims/real-source.json \
