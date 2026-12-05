@@ -20,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 EXP = os.path.join(ROOT, "experiments", "frontend-1m")
 TIERS = ("250000", "500000", "1000000")
 ARMS = {tier: os.path.join(EXP, "arms-%s.json" % tier) for tier in TIERS}
+AST_SPLIT = os.path.join(ROOT, "experiments", "ast-window", "split.json")
 
 
 def _map_module():
@@ -30,16 +31,18 @@ def _map_module():
     return mod
 
 
-def _build(arms=None):
-    mod = _map_module()
-    arms = arms or ["%s=%s" % (tier, ARMS[tier]) for tier in TIERS]
-    args = argparse.Namespace(arms=arms, store=os.path.join(EXP, "store-1m.json"),
+def _args(arms=None, ast_window=None):
+    return argparse.Namespace(arms=arms or ["%s=%s" % (tier, ARMS[tier]) for tier in TIERS],
+                              store=os.path.join(EXP, "store-1m.json"),
                               baseline_logs=[os.path.join(ROOT, "experiments", "1m-baseline",
                                                           "logs", "04-1m-rlib-rep1.log"),
                                              os.path.join(ROOT, "experiments", "1m-baseline",
                                                           "logs", "04b-1m-rlib-rep2.log")],
-                              out=EXP, check=False)
-    return mod.build(args)
+                              ast_window=ast_window, out=EXP, check=False)
+
+
+def _build(arms=None, ast_window=None):
+    return _map_module().build(_args(arms, ast_window))
 
 
 def _committed():
@@ -71,6 +74,56 @@ class FrontendMapTest(unittest.TestCase):
             os.unlink(path)
         self.assertNotEqual(changed, _committed())
 
+    def test_a_moved_ast_window_share_renames_the_residual_row(self):
+        # The residual row's label is rendered from `experiments/ast-window/`, not
+        # typed here: a share that moves there has to move the label, or the two
+        # artifacts can disagree while this check stays green.
+        with open(AST_SPLIT) as f:
+            split = json.load(f)
+        moved = False
+        for row in split["window_1m"]["rows"]:
+            if row["component"].strip() == "attribute token streams":
+                row["mb_low"] += 20.0
+                row["mb_high"] += 20.0
+                moved = True
+        self.assertTrue(moved, "no attribute row to move")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(split, f)
+            path = f.name
+        try:
+            changed = _build(ast_window=path)
+        finally:
+            os.unlink(path)
+        before = [r["class"] for r in _committed()["rungs"]["1000000"]["rows"]]
+        after = [r["class"] for r in changed["rungs"]["1000000"]["rows"]]
+        self.assertNotEqual(before, after, "a moved ast-window share left the label where it was")
+
+    def test_a_split_of_another_window_fails_the_build(self):
+        # A label describing another window is worse than an old one: the build
+        # refuses rather than rendering a composition that no longer reconciles
+        # to this map's expand window.
+        with open(AST_SPLIT) as f:
+            split = json.load(f)
+        split["window_1m"]["window_mb"] += 300.0
+        split["window_1m"]["reconciles_low_mb"] += 300.0
+        split["window_1m"]["reconciles_high_mb"] += 300.0
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(split, f)
+            path = f.name
+        try:
+            with self.assertRaises(SystemExit):
+                _build(ast_window=path)
+        finally:
+            os.unlink(path)
+
+    def test_a_map_without_the_1m_arm_still_builds(self):
+        # reproduce.sh documents TIERS="250000 500000" for a box that cannot hold
+        # the 1M arm: that map renders the same 1M-composition label and cites the
+        # same artifact, but has no 1M window of its own to reconcile against, so
+        # the gate must not run there.
+        built = _build(arms=["%s=%s" % (t, ARMS[t]) for t in TIERS[:2]])
+        self.assertEqual(built["tiers"], [250000, 500000])
+
     def test_every_readme_block_is_rendered_from_the_artifact(self):
         # Three blocks, three renderers: the map, the slopes and the store
         # coverage. A check that re-renders only the first leaves the other two
@@ -90,7 +143,7 @@ class FrontendMapTest(unittest.TestCase):
         with open(os.path.join(EXP, "README.md")) as f:
             readme = f.read()
         for name in ("arms-250000.json", "arms-500000.json", "arms-1000000.json",
-                     "store-1m.json", "capture-cut-500k.json"):
+                     "store-1m.json", "capture-cut-500k.json", "ast-window/split.json"):
             self.assertIn(name, readme, "the README does not name %s" % name)
 
     def test_a_moved_slope_or_coverage_number_fails(self):

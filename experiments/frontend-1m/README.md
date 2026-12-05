@@ -9,10 +9,17 @@ the process peak — is `codegen_crate` and the LLVM work inside it, which BUST-
 request) measures and this directory does not touch. The pre-codegen 6 GB is what this directory
 decomposes, by phase and, where an instrument can name them, by object class.
 
-Everything here is measured; nothing is carried in from a projection. Where a number is a difference
-of two measurements it says so, and every row says which instrument took it. The one model in the
-table (the `-Zinput-stats` node bytes inside two windows) is fitted on the rungs below 1M and its
-held-out error is printed beside it.
+Every row's bytes are measured; nothing here is carried in from a projection. Where a number is a
+difference of two measurements it says so, and every row says which instrument took it. The one model
+in the table (the `-Zinput-stats` node bytes inside two windows) is fitted on the rungs below 1M and
+its held-out error is printed beside it.
+
+The one row that carries someone else's split is the expanded AST's residual: `-Zinput-stats` names
+only the node structs in that window, so what the rest of it holds was measured in
+`experiments/ast-window/` — container and allocator backing, attribute token streams, source text and
+interned names — and that artifact's shares are rendered into the row's label and its instrument
+says whose they are. `map.py` refuses to build if that split no longer reconciles to this map's own
+expand window.
 
 **noise.level: busy (shared vCPU: free Colab CPU runtime, 2 cores, one rep per arm).
 can_claim_differences: false.** RSS (kB/1024) and byte counts are claimable and are what this file
@@ -97,7 +104,7 @@ same arm, so the slope is one series.
 |---|---:|---|---:|---:|---|
 | process start | 32.5 |  |  |  | the floor every window grows from |
 | `parse_crate` end | 34.2 | parse | +1.7 | +1.7 | source text, token streams, the source map's line tables |
-| `macro_expand_crate` end | 1458.4 | expand | +1424.2 | +1419.4 | expanded AST: nodes, slice backing, idents, spans |
+| `macro_expand_crate` end | 1458.4 | expand | +1424.2 | +1419.4 | expanded AST: node structs, then container backing, attribute token text, source and names (`experiments/ast-window/` splits it) |
 | `resolve_postprocess` end | 1806.3 | resolve | +347.9 | +0.0 | name resolution: def maps, imports, and the decoded std metadata it loads |
 | `type_check_crate` start | 2161.8 | lower | +355.5 | +659.4 | HIR lowering, net: the AST is dropped module by module as HIR is built |
 | `type_check_crate` end | 2821.1 | typeck | +659.4 | +659.4 | type checking: `Ty` interner, inference tables, `TypeckResults` |
@@ -114,7 +121,7 @@ same arm, so the slope is one series.
 | the rustc process itself: loader, argv, the driver's own allocations | 32.5 | 0.53% | yes | no | time-passes boundary at `parse_crate` start | measured |
 | source text, token streams, the source map's line tables | 1.7 | 0.03% | yes | no | time-passes boundary window | measured |
 | expanded AST -- nodes | 381.1 | 6.25% | yes | yes | -Zinput-stats: count x size_of over every AST node | measured |
-| expanded AST -- slice backing, idents, spans | 1043.1 | 17.12% | yes | no | expand window (time-passes) minus the AST node row | measured (difference of two measured readings) |
+| expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`) | 1043.1 | 17.12% | yes | no | expand window (time-passes) minus the AST node row | measured (difference of two measured readings); its split inside is `experiments/ast-window/`'s, not this directory's |
 | name resolution: def maps, imports, and the decoded std metadata it loads | 347.9 | 5.71% | yes | no | time-passes boundary window | measured |
 | HIR -- nodes | 487.1 | 7.99% | yes | yes | -Zinput-stats: count x size_of over every HIR node | measured |
 | HIR -- storage the node count does not name, net of the AST freed in the same window | -131.6 | -2.16% | yes | no | lower window (time-passes) minus the HIR node row; a negative value means the AST freed here was larger than that storage, and the two cannot be separated further | measured (difference of two measured readings) |
@@ -134,7 +141,8 @@ same tier's `rlib` arm.
 
 **What the front end's 6 GB is, in one sentence:** a third of it (2,018.7 MB, 33.1%) is MIR build and
 borrow checking, a quarter of it (1,424.2 MB, 23.4%) is the expanded AST of which only 381.1 MB is
-node structs — the rest is the slice backing, idents and spans the node count does not name — and
+node structs — the rest is the tree's own container and allocator backing, its attribute token text,
+and the source and interned names resident beside it, per `experiments/ast-window/` — and
 after those two, monomorphisation collection (994.4 MB, 16.3%) and type checking (659.4 MB, 10.8%) are
 the only other windows above 250 MB — HIR is 487.1 MB of nodes inside a lowering window that nets to
 355.5 MB because dropping the AST pays for most of it.
@@ -151,7 +159,7 @@ printed and never gated on.
 | the rustc process itself: loader, argv, the driver's own allocations | 32.5 | 32.5 | 32.5 | 0.0 | yes | 32.5 MB predicted, 32.5 measured (+0.00%) |
 | source text, token streams, the source map's line tables | 1.7 | 1.7 | 1.7 | 0.0 | yes | 1.7 MB predicted, 1.7 measured (+0.00%) |
 | expanded AST -- nodes | 95.2 | 190.6 | 381.1 | 381.2 | no | 381.4 MB predicted, 381.1 measured (-0.08%) |
-| expanded AST -- slice backing, idents, spans | 280.0 | 527.4 | 1043.1 | 1019.5 | no | 1022.2 MB predicted, 1043.1 measured (+2.04%) |
+| expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`) | 280.0 | 527.4 | 1043.1 | 1019.5 | no | 1022.2 MB predicted, 1043.1 measured (+2.04%) |
 | name resolution: def maps, imports, and the decoded std metadata it loads | 91.3 | 178.1 | 347.9 | 341.8 | no | 351.7 MB predicted, 347.9 measured (-1.08%) |
 | HIR -- nodes | 121.7 | 243.6 | 487.1 | 487.2 | no | 487.4 MB predicted, 487.1 measured (-0.06%) |
 | HIR -- storage the node count does not name, net of the AST freed in the same window | -9.6 | -9.3 | -131.6 | -174.4 | no | -8.7 MB predicted, -131.6 measured (+1412.64%) |
@@ -220,6 +228,7 @@ work is re-encoding; **new design** means it has none and the rewrite has to inv
 | `arms-250000.json`, `arms-500000.json`, `arms-1000000.json` | every arm at every rung: command, `ru_maxrss`, sampler peak, whole-stderr bytes and digest, the parsed pass table, the input-stats tables, the metadata sections |
 | `map.json` | the ledger, the class rows, the slopes and the noise block — the artifact the README block above is rendered from |
 | `store-1m.json` | the flat store's per-arena rows at 1M, with the CI run it came from |
+| `../ast-window/split.json` | the 1M composition of this directory's expanded AST window; the residual row's label is rendered from it, and the build fails when the two windows disagree |
 | `capture-cut-500k.json` | the whole 500k table against the same table cut to a 4 MB capture |
 | `scripts/arms.py` | runs the three arms on one rendered tier and writes one JSON |
 | `scripts/map.py` | reduces the arms into `map.json`; `--check` re-derives and diffs it |

@@ -3,11 +3,12 @@
 `experiments/frontend-1m` measured the 1M-line front end as a ledger and left one
 window uncut: the block between the end of `parse_crate` and the end of
 `macro_expand_crate`, of which `-Zinput-stats` names only the node structs. The
-map's own class table calls the rest "slice backing, idents, spans" without
+map's class table called the rest "slice backing, idents, spans" without
 measuring any of them. This directory measures it, one dimension at a time, on
-the crate the repository's own generator writes.
+the crate the repository's own generator writes, and the map's residual row now
+renders its label from this artifact rather than from that first guess.
 
-The answer is not the one that label suggests. The window is a tree of
+The answer was not the one that label suggested. The window is a tree of
 individually allocated nodes: identifier text and the symbol interner are a
 rounding error, the source text is small, and what is left is the node tree's own
 container and allocator backing. That backing is what a streaming rewrite drops

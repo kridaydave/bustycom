@@ -117,7 +117,8 @@ At 1M, by that composition: impl coherence, inside the same boundary pair 276.9 
 | **verdict** | **not settled at this head: this directory measured 50000 and 100000 and 250000 lines on the device and no rung above them, and the map's own 1M rung cannot be re-measured here (Colab refused, CI cannot hold it, the device holds it with difficulty)** |
 
 This directory's own rungs, fitted and held out the same way: model least squares on 50000/100000, held out at 250000, predicted 264.76 MB against 283.23 MB measured (18.47 MB, 6.98%).
-Droppable when a function's check completes: 38.7 MB of 659.4 MB measured (5.9%), at most 152.1 MB by the layout arithmetic for `TypeckResults` (23.1%).
+Droppable when a function's check completes: **38.7 MB** of the map's **659.4 MB** 1M window (5.9%), **carried** from the 100,000-line rung — where the inference and substitution share is 6.92 MB of a 118.11 MB window, measured — onto that window by the measured share, not measured there.
+Its ceiling, adding `TypeckResults` to the same carried share, is **152.1 MB** (23.1%), and `TypeckResults` is the one term with two 1M readings, 1.79x apart: **113.3 MB** window-scaled (the rung's 20.3 MB carried by the window's own growth) against **203.2 MB** node-scaled (73 B per node over the rung's node count ten times over). This line uses the window-scaled reading, because every other part of this attribution is a rung share carried by the window's measured growth and a node-scaled term would not sum with them; on the node-scaled reading the ceiling is **241.9 MB** (36.7%).
 <!-- /typeck-window:claims -->
 
 `ctrl` versus `pad` is the load-bearing negative result. On the type checker's own part of
@@ -145,8 +146,10 @@ only diagnostics name, one node per diagnostic. Everything else in the window �
 interner and the generic instantiations MIR and mono read, the region and borrowing data
 the types carry, and impl coherence — has to survive the check or be rebuilt later.
 
-So the drop is a small fraction of the window measured, and its upper estimate is still under
-a quarter of it by the layout arithmetic; the headline rows print both. **A rewrite should not look here for
+So the drop is a small fraction of the window measured here, and the block carries it to the
+map's 1M window rather than measuring it there. Its ceiling clears a quarter of that window on
+one of the two 1M readings of `TypeckResults` and not on the other: the block prints both, says
+which one the ceiling uses and why. **A rewrite should not look here for
 its type-checking budget.** What this window offers instead is its *position*: it is the
 last front-end phase, so every window after it carries its state, and shortening how long
 that state lives lowers the peak more than thinning the state does.
