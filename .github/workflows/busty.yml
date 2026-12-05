@@ -39,6 +39,15 @@ jobs:
           python-version: '3.12'
       - run: ./busty selftest --json
 
+      - name: Gate the 1M baseline page against its own logs
+        # The page publishes both rlib tiers' rep spreads and the -Z time-passes
+        # readings, and nothing else re-derives them (bustycom#41): this step
+        # re-renders every block from experiments/1m-baseline/logs/ and evidence/
+        # and fails on a log that is missing, empty or short, never skipping it.
+        run: |
+          ./scripts/check_1m_baseline.py --mutate --json
+          python3 scripts/test_check_1m_baseline.py -v
+
   memory:
     runs-on: ubuntu-24.04
     needs: selftest
