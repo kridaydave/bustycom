@@ -68,6 +68,11 @@ PUBLISHED_METADATA_BYTES = 2_520_000
 # PG-6 has no row below 1M, so the term is not applied to a smaller rung: a
 # 250k row is 250k arena bytes and the published row does not exist for it.
 PUBLISHED_METADATA_LINES = 1_000_000
+# The two numbers the flat-store page grades itself against, from the artifact that
+# carries them: the target is that artifact's ceiling, and the worst measured row is
+# its `points/3.total_mb`. The block below prints both with their operands.
+PUBLISHED_TARGET_MB = 150.0
+PUBLISHED_WORST_FIT_MB = 114.82
 # rustc's process peak is measured at 1M lines and nowhere else, so every
 # peak-basis cell divides its rung's peak by that one denominator. The row says so
 # on every line: a 250k cell is "how many times rustc's 1M peak fits in this
@@ -720,8 +725,17 @@ PROCESS_BEGIN = ("<!-- store-peak:process (rendered from experiments/store-peak/
 PROCESS_END = "<!-- /store-peak:process -->"
 BLOCKS = {"claims": (CLAIMS_BEGIN, CLAIMS_END), "process": (PROCESS_BEGIN, PROCESS_END)}
 
-# The ratio token a prose sentence carries: "37.7-38.5x", "3.77x", "12.9%".
-RATIO_TOKEN = re.compile(r"\d+(?:\.\d+)?(?:[–-]\d+(?:\.\d+)?)?\s*(?:×|x(?![a-z])|%)")
+# Every notation a ratio gets written in: "37.7-38.5x", "12.9-13.2%", "7.4X",
+# "3.8 times", and the slash form "220.8 / 8,318.6". A detector that knows only
+# the notation one author happened to use is a check about that author.
+_NUM = r"\d[\d,]*(?:\.\d+)?"
+_RANGE = r"(?:%s(?:\s*[–-]\s*%s)?)" % (_NUM, _NUM)
+RATIO_TOKEN = re.compile(
+    r"%s\s*(?:×|x(?![a-z])|X(?![A-Za-z])|times\b|percent|%%)|%s\s*/\s*%s"
+    % (_RANGE, _NUM, _NUM))
+# A table column whose header names a ratio has to carry its operands in every
+# cell, or the cells are bare numbers under a ratio header.
+RATIO_HEADER = re.compile(r"×|÷|\bratio\b|\bshare\b|\btimes\b|\bx rustc|\bx bar", re.I)
 # A ratio cell has to state both operands and their units, and the two units have
 # to be the same: "8,318.6 MiB ÷ 220.8 MiB", "113.98 MB = 108.70 MiB" is a
 # conversion and is allowed only where it says so.
@@ -813,7 +827,9 @@ def render_claims(payload):
         if not fit:
             continue
         held = fit.get("held_out") or {}
-        out.append("| %s | %.1f MiB | %.1f MiB | %.1f MiB / %.1f MiB | %+.2f%% (%.1f MiB ÷ %.1f MiB "
+        # Operands at two decimals so the residual recomputes from them: at one
+        # decimal, 221.1 / 220.8 - 1 reads 0.14% beside a printed 0.16%.
+        out.append("| %s | %.1f MiB | %.1f MiB | %.2f MiB / %.2f MiB | %+.2f%% (%.2f MiB ÷ %.2f MiB "
                    "− 1) |"
                    % (shape, fit["slope_mib_per_mloc"], fit["intercept_mib"],
                       held.get("measured_mib", 0), held.get("predicted_mib", 0),
@@ -827,23 +843,51 @@ def render_claims(payload):
 
 
 def render_process(payload):
-    """The paragraph the flat-store README carries about the store's process."""
-    row = _rung(payload, payload["instrument"]["tiers"][-1], "path-row")
-    fold = _rung(payload, payload["instrument"]["tiers"][-1], "folded")
-    return ("The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, "
-            "ingest plus query, `ru_maxrss` reads **%.1f MiB** with a path row per node and "
-            "%.1f MiB folded; divided by rustc's measured 1M peak that is **%.1f–%.1f×** "
-            "(8,318.6 MiB ÷ %.1f MiB) and %.1f–%.1f× (8,318.6 MiB ÷ %.1f MiB), beside the "
-            "%.1f–%.1f× and %.1f–%.1f× the arena rows above give. Quote the peak-basis pair for a "
-            "memory claim and the arena row for a store-shape claim: the difference is %.1f MiB and "
-            "%.1f MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count."
-            % (row["process_peak_mib"], fold["process_peak_mib"],
-               row["peak_basis_ratio"][0], row["peak_basis_ratio"][1], row["process_peak_mib"],
-               fold["peak_basis_ratio"][0], fold["peak_basis_ratio"][1], fold["process_peak_mib"],
-               row["arena_basis_ratio_published_row"][0], row["arena_basis_ratio_published_row"][1],
-               fold["arena_basis_ratio_published_row"][0],
-               fold["arena_basis_ratio_published_row"][1],
-               row["overhead_mib"], fold["overhead_mib"]))
+    """What the flat-store README says about the store's process and the bar.
+
+    Both ratio tables print their operands and the artifact each operand comes
+    from, so the page cannot be read without seeing the basis.
+    """
+    last = payload["instrument"]["tiers"][-1]
+    row = _rung(payload, last, "path-row")
+    fold = _rung(payload, last, "folded")
+    lo, hi = BAR_MIB
+    mb_lo, mb_hi = lo * 1.048576, hi * 1.048576
+    target_mb = PUBLISHED_TARGET_MB
+    worst_mb = PUBLISHED_WORST_FIT_MB
+    share_lo, share_hi = worst_mb / mb_hi * 100.0, worst_mb / mb_lo * 100.0
+    clear_lo, clear_hi = mb_lo / worst_mb, mb_hi / worst_mb
+    strict_lo, strict_hi = mb_lo / target_mb, mb_hi / target_mb
+    return (
+        "The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, "
+        "ingest plus query, `ru_maxrss` reads **%.1f MiB** with a path row per node and "
+        "%.1f MiB folded; divided by rustc's measured 1M peak that is **%.1f–%.1f×** "
+        "(8,318.6 MiB ÷ %.1f MiB) and %.1f–%.1f× (8,318.6 MiB ÷ %.1f MiB), beside the "
+        "%.1f–%.1f× and %.1f–%.1f× the arena rows give. Quote the peak-basis pair for a "
+        "memory claim and the arena row for a store-shape claim: the difference is %.1f MiB and "
+        "%.1f MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count.\n\n"
+        "| basis against the bar a ten-times goal needs | value | operands | source |\n"
+        "|---|---|---|---|\n"
+        "| the bar itself | %.1f–%.1f MiB = %.1f–%.1f MB | a tenth of 8,318.6–8,509.6 MiB, "
+        "then the MiB figure times 1.048576 | claim-ledger PG-2; `experiments/1m-baseline` |\n"
+        "| the worst measured store row against the %.1f MB target | %.2f MB, %.2f MB of "
+        "headroom | %.1f MB − %.2f MB = %.2f MB, and %.2f MB ÷ %.1f MB = 76.5%% (MB both sides) "
+        "| `harness/tests/fixtures/claims/real-source.json` `points/3.total_mb` |\n"
+        "| that row against the bar | share %.1f–%.1f%%, clearance %.2f–%.2f× | %.2f MB ÷ "
+        "%.1f MB and %.2f MB ÷ %.1f MB, then both reciprocals (MB both sides) | this row |\n"
+        "| the target against the bar | %.2f–%.2f× stricter | %.1f–%.1f MB ÷ %.1f MB (MB both "
+        "sides) | this row |\n"
+        % (row["process_peak_mib"], fold["process_peak_mib"],
+           row["peak_basis_ratio"][0], row["peak_basis_ratio"][1], row["process_peak_mib"],
+           fold["peak_basis_ratio"][0], fold["peak_basis_ratio"][1], fold["process_peak_mib"],
+           row["arena_basis_ratio_published_row"][0], row["arena_basis_ratio_published_row"][1],
+           fold["arena_basis_ratio_published_row"][0], fold["arena_basis_ratio_published_row"][1],
+           row["overhead_mib"], fold["overhead_mib"],
+           lo, hi, mb_lo, mb_hi,
+           target_mb, worst_mb, target_mb - worst_mb, target_mb, worst_mb,
+           target_mb - worst_mb, worst_mb, target_mb,
+           share_lo, share_hi, clear_lo, clear_hi, worst_mb, mb_lo, worst_mb, mb_hi,
+           strict_lo, strict_hi, mb_lo, mb_hi, target_mb))
 
 
 def render_blocks(payload):
@@ -888,10 +932,50 @@ def basis_problems(name, body):
     return problems
 
 
+def table_column_problems(name, body):
+    """A column under a ratio header must print its operands, cell by cell."""
+    problems = []
+    lines = [line for line in body.splitlines() if line.strip().startswith("|")]
+    if not lines:
+        return problems
+    index = None
+    for line in lines:
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if index is None:
+            hot = [i for i, cell in enumerate(cells) if RATIO_HEADER.search(cell)]
+            if hot:
+                index = hot
+            continue
+        if all(set(cell) <= set("-: ") for cell in cells):
+            continue
+        for i in (index or []):
+            if i >= len(cells) or not cells[i]:
+                continue
+            cell = cells[i]
+            if not (RATIO_TOKEN.search(cell) or re.fullmatch(r"[\d,.–-]+", cell)):
+                continue
+            operands = OPERANDS.search(cell)
+            if not operands:
+                problems.append("%s block: a bare number under a ratio header: %s"
+                                % (name, cell[:100]))
+            elif operands.group("ua") != operands.group("ub"):
+                problems.append("%s block: a ratio header column divides %s by %s: %s"
+                                % (name, operands.group("ua"), operands.group("ub"),
+                                   cell[:100]))
+    return problems
+
+
+# A block rendered and compared by another checker is not an exemption: its own
+# checker fails when a number in it moves, and `harness/tests/test_store_peak.py`
+# proves that with a mutation before this list is trusted. `check_claims.py`
+# renders and compares this one against the real-source artifact.
+FOREIGN_BLOCKS = [("<!-- real-source:claims", "<!-- /real-source:claims -->")]
+
+
 def outside_ratios(text):
     """Ratio tokens outside every rendered block, which are numbers nobody derives."""
     stripped = text
-    for begin, end in BLOCKS.values():
+    for begin, end in list(BLOCKS.values()) + FOREIGN_BLOCKS:
         while begin in stripped and end in stripped:
             start = stripped.index(begin)
             stop = stripped.index(end, start) + len(end)

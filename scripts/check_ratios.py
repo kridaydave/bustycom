@@ -34,13 +34,13 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import store_peak  # noqa: E402
 
-# `whole_page` is true only for a page this instrument owns end to end. The
-# flat-store README carries another instrument's published rows (the real-crate
-# fits and deltas, checked by check_claims.py), so the scan there covers this
-# block's neighbourhood only: the paragraphs this PR wrote.
+# Every page is scanned end to end. There is no carve-out: the flat-store page's
+# other rendered block (`real-source:claims`) is stripped by `outside_ratios` only
+# because its own checker, `check_claims.py`, re-derives and compares it — and a
+# test mutates a number in that block and asserts that checker fails first.
 PAGES = {
     "experiments/store-peak/README.md": {"blocks": ["claims"], "whole_page": True},
-    "experiments/flat-store/README.md": {"blocks": ["process"], "whole_page": False},
+    "experiments/flat-store/README.md": {"blocks": ["process"], "whole_page": True},
 }
 
 

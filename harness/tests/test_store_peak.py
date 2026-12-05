@@ -17,12 +17,14 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import check_claims  # noqa: E402
 import check_ratios  # noqa: E402
 import store_peak  # noqa: E402
 
 # The measured 1M rows this instrument has to reproduce from the store's own
 # counters: experiments/store-peak/peak.json, and the artifact the plan's 1M row
 # was read from (reserved 111,462,744 B, HIR 79,552,496 B = 4,972,031 x 16).
+FIXTURE_CLAIMS = os.path.join(ROOT, "harness", "tests", "fixtures", "claims", "real-source.json")
 RESERVED_1M = 111_462_744
 RESERVED_1M_FOLDED = 84_092_408
 PEAK_1M_MIB = 220.8
@@ -439,3 +441,63 @@ class PublishedRatiosAreRendered(unittest.TestCase):
     def test_the_flat_store_page_carries_its_process_block(self):
         text = open(os.path.join(ROOT, "experiments", "flat-store", "README.md")).read()
         self.assertIsNotNone(store_peak.block_body(text, "process"))
+
+    def test_a_mutation_of_the_bar_share_on_the_flat_store_page_fails(self):
+        # The line the old exemption left to nothing. Round 3's defect lived here;
+        # mutating 12.9-13.2% to 17.9-19.2% must fail the check, not pass it.
+        page = "experiments/flat-store/README.md"
+        text = open(os.path.join(ROOT, page)).read()
+        self.assertIn("12.9–13.2%", text)
+        mutated = text.replace("12.9–13.2%", "17.9–19.2%")
+        root = self.temp_root_page(page, mutated)
+        problems = check_ratios.check(self.artifact, root=root)
+        self.assertTrue(any("does not match the artifact" in p for p in problems), problems)
+
+    def temp_root_page(self, page, text):
+        import shutil
+        import tempfile
+        root = tempfile.mkdtemp(prefix="store-peak-page-")
+        self.addCleanup(shutil.rmtree, root, True)
+        for rel in ("experiments/store-peak/README.md", "experiments/flat-store/README.md"):
+            body = text if rel == page else open(os.path.join(ROOT, rel)).read()
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(body)
+        return root
+
+    def test_every_notation_a_ratio_is_written_in_is_seen(self):
+        seen = ["3.77x", "7.4X", "3.8 times", "12.9–13.2%", "220.8 / 8,318.6", "37.7-38.5×"]
+        for token in seen:
+            self.assertTrue(store_peak.RATIO_TOKEN.search("the store is " + token),
+                            token)
+        for prose in ["memory/store-peak/peak.json", "150.0 MB target",
+                      "8,318.6–8,509.6 MiB", "1.048576 is"]:
+            self.assertIsNone(store_peak.RATIO_TOKEN.search(prose), prose)
+
+    def test_a_bare_number_under_a_ratio_header_fails(self):
+        table = ("| shape | x rustc@1M |\n"
+                 "|---|---|\n"
+                 "| folded | 168.6 |\n")
+        problems = store_peak.table_column_problems("claims", table)
+        self.assertTrue(problems and "bare number under a ratio header" in problems[0], problems)
+
+    def test_the_foreign_block_is_gated_by_its_own_checker(self):
+        # `outside_ratios` skips the real-source block. That is delegation, not an
+        # exemption, and this proves it: a mutated number in that block fails
+        # check_claims against the fixture artifacts.
+        import check_claims
+        page = "experiments/flat-store/README.md"
+        text = open(os.path.join(ROOT, page)).read()
+        begin, end = store_peak.FOREIGN_BLOCKS[0]
+        body = text[text.index(begin):text.index(end)]
+        mutated_body = __import__("re").sub(r"\d+\.\d+ MB", "999.99 MB", body, count=1)
+        self.assertNotEqual(mutated_body, body)
+        root = self.temp_root_page(page, text.replace(body, mutated_body))
+        try:
+            code = check_claims.main(["--artifact", FIXTURE_CLAIMS,
+                                      "--tier-artifact", FIXTURE_CLAIMS,
+                                      "--readme", os.path.join(root, page), "--text"])
+        except SystemExit as exc:  # the check may exit rather than return
+            code = exc.code or 1
+        self.assertNotEqual(code, 0)

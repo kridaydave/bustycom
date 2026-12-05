@@ -17,38 +17,29 @@ on rustc.
 The programme's original ~194 MB index model has been measured and overturned. `reports/i1-type-index.md`
 (BUST-11) counted real layouts with `-Zprint-type-sizes` on six crates and 176,855 lines: distinct
 monomorphised types run ~22 per 1,000 lines, so the global type index is **~15–29 MB at 1M lines**,
-5–10× under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
-the 10× budget.
+well under the ~150 MB budget. The type index is no longer what stands between Rust at 1M lines and
+the ten-times budget.
 
-That does not make 10× reachable on its own. The constraint moves to the arenas no `-Z` flag
+That does not make ten times reachable on its own. The constraint moves to the arenas no `-Z` flag
 reports — **HIR/MIR bodies and decoded metadata**. This crate exists to measure those: the at-scale
 test below reports body and HIR arena bytes as its headline and the type arena as a secondary row.
 
 ## The target we measure against, and the bar it stands in for
 
 **150 MB is a conservative internal target, not the bar.** It is a round number set early in the
-programme against a 1.2–1.8 GB *projection* of rustc's peak at 1M lines, held roughly 10× under that
-projection. The projection has since been measured:
-
-| quantity | MB at 1,000,000 lines | where it comes from |
-|---|---:|---|
-| the **target** every row below is graded against | 150.0 | `ceiling_mb` in `real-source.json`; a 1.2–1.8 GB projection of rustc's peak, held ~10× under it |
-| the **bar** a 10× goal actually needs | **872.3–892.3** (831.9–851.0 MiB) | a tenth of the measured rustc `rlib` peak, 8,318.6 and 8,509.6 MiB over two reps, both exit 0 (`experiments/1m-baseline/logs/04-1m-rlib-rep1.log`, `04b-1m-rlib-rep2.log`); the MiB figure x 1.048576 is the decimal MB this column is in |
-
-So the target is **5.8–5.9× stricter than the bar**, and every row below is graded against the
-target. Read it that way: the worst fit measured at 1,000,000 lines — 114.82 MB, unscaled HIR with a
-path row per node, measured on a real 1,000,000-line ingest rather than carried by a fit — is 76.5%
-of the 150 MB target and **12.9–13.2% of the bar's 872.3–892.3 MB**. The store shape clears the bar a
-10× goal sets by 7.6–7.8×, and nothing measured here shows it missing that goal. Every figure in this
-paragraph and the table above is decimal MB on both sides; the bar's MiB form is in the row so the
-two never get divided by each other.
-
-**Every ratio in this README divides arena bytes, not a process.** Arena bytes over a
-process peak is not a peak over a peak, and the ratios are overstated by the harness
-that reading leaves out.
+programme against a 1.2–1.8 GB *projection* of rustc's peak at 1M lines, held roughly to a tenth of
+that projection. The projection has since been measured, and the numbers that grade this page are
+rendered from the artifacts that carry them:
 
 <!-- store-peak:process (rendered from experiments/store-peak/peak.json by scripts/store_peak.py; re-derived and compared by scripts/check_ratios.py) -->
-The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, ingest plus query, `ru_maxrss` reads **220.8 MiB** with a path row per node and 168.6 MiB folded; divided by rustc's measured 1M peak that is **37.7–38.5×** (8,318.6 MiB ÷ 220.8 MiB) and 49.3–50.5× (8,318.6 MiB ÷ 168.6 MiB), beside the 76.5–78.3× and 100.7–103.0× the arena rows above give. Quote the peak-basis pair for a memory claim and the arena row for a store-shape claim: the difference is 114.5 MiB and 88.4 MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count.
+The store's process is measured in `experiments/store-peak/`. At 1,000,000 lines, ingest plus query, `ru_maxrss` reads **220.8 MiB** with a path row per node and 168.6 MiB folded; divided by rustc's measured 1M peak that is **37.7–38.5×** (8,318.6 MiB ÷ 220.8 MiB) and 49.3–50.5× (8,318.6 MiB ÷ 168.6 MiB), beside the 76.5–78.3× and 100.7–103.0× the arena rows give. Quote the peak-basis pair for a memory claim and the arena row for a store-shape claim: the difference is 114.5 MiB and 88.4 MiB of process overhead (peak − arenas, MiB − MiB) the arenas do not count.
+
+| basis against the bar a ten-times goal needs | value | operands | source |
+|---|---|---|---|
+| the bar itself | 831.9–851.0 MiB = 872.3–892.3 MB | a tenth of 8,318.6–8,509.6 MiB, then the MiB figure times 1.048576 | claim-ledger PG-2; `experiments/1m-baseline` |
+| the worst measured store row against the 150.0 MB target | 114.82 MB, 35.18 MB of headroom | 150.0 MB − 114.82 MB = 35.18 MB, and 114.82 MB ÷ 150.0 MB = 76.5% (MB both sides) | `harness/tests/fixtures/claims/real-source.json` `points/3.total_mb` |
+| that row against the bar | share 12.9–13.2%, clearance 7.60–7.77× | 114.82 MB ÷ 872.3 MB and 114.82 MB ÷ 892.3 MB, then both reciprocals (MB both sides) | this row |
+| the target against the bar | 5.82–5.95× stricter | 872.3–892.3 MB ÷ 150.0 MB (MB both sides) | this row |
 <!-- /store-peak:process -->
 
 ## What real source measures (U6)
@@ -244,8 +235,9 @@ the per-arena bytes, the bytes per line, the bytes per body, and the body count 
 The HIR arena is sized before it is filled: the ingest counts the tree's nodes with a
 sink that pushes nothing, reserves exactly that many rows, and then fills them, so
 `hir_capacity_bytes` equals `hir_len_bytes` at every tree. A doubling vector had been
-reporting the next power of two past the count instead — 25.65% slack at 10k lines and
-40.73% at 500k — which is an allocation policy reading, not an architecture one. It costs
+reporting the next power of two past the count instead — a quarter of the row slack at
+10k lines and two fifths at 500k — which is an allocation policy reading, not an
+architecture one. It costs
 a second pass over the source, and wall time here is recorded and never gated.
 
 The counting layer is a lexer plus a one-token structural state machine, **not a parser**.

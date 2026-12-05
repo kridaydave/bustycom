@@ -6,7 +6,7 @@ measured 1M-line tier — not what its arenas count.
 Every store number the repository published before this directory was an arena
 byte counter read inside the store's process (`reserved` / `live`, from
 `Store::bytes()`), and the headline ratio divided those **arena bytes** by
-**rustc's whole-process peak** (8,318.6 / 8,509.6 MiB at 1M, two reps, both exit
+**rustc's whole-process peak** (8,318.6–8,509.6 MiB at 1M, two reps, both exit
 0 — `experiments/1m-baseline`). Arena bytes against a process peak is not a peak
 against a peak. This directory carries the missing measurement, so both bases can
 be read side by side and the difference is visible instead of surprising:
@@ -36,8 +36,8 @@ Every figure below is a field of `experiments/store-peak/peak.json`; the ratio c
 
 | shape | peak per MLOC | intercept | held out 1M: measured / fit | residual |
 |---|---:|---:|---:|---:|
-| path-row | 218.3 MiB | 2.5 MiB | 220.8 MiB / 221.1 MiB | +0.16% (221.1 MiB ÷ 220.8 MiB − 1) |
-| folded | 166.1 MiB | 2.5 MiB | 168.6 MiB / 168.2 MiB | -0.20% (168.2 MiB ÷ 168.6 MiB − 1) |
+| path-row | 218.3 MiB | 2.5 MiB | 220.76 MiB / 221.11 MiB | +0.16% (221.11 MiB ÷ 220.76 MiB − 1) |
+| folded | 166.1 MiB | 2.5 MiB | 168.56 MiB / 168.23 MiB | -0.20% (168.23 MiB ÷ 168.56 MiB − 1) |
 
 A ratio is MiB over MiB or MB over MB and never one over the other; the arena row is decimal MB converted by 1.048576 to MiB before it is divided, and the converted operand is printed in the cell.
 <!-- /store-peak:claims -->
