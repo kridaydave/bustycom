@@ -65,6 +65,16 @@ the 4 MB head capture the tier case allows sees **44,947 rows and `codegen_rows_
 47497980635, `sha256 8089fd1c…`): the defect reproduces exactly, and the fix is to keep the whole
 stderr as its own artifact rather than size a capture.
 
+The artifact reports two counts, each carrying the pattern set it counts, so neither name can drift
+into the other's meaning (D-13):
+
+* **`codegen_rows_in_table`** — the map's set, the same name and the same meaning `map.json` carries
+  per rung. The whole 500k table reads **4** of these, which is what the map's 500k rung reads.
+* **`codegen_boundary_rows`** — only `codegen_crate` and `codegen_to_LLVM_IR`, the two rows this map
+  reads a codegen window from. The whole table reads **2**.
+
+The 4 MB capture reads **0** of both: it ends before codegen starts.
+
 On the 2-thread runtime the map itself was measured on, lowering prints one `drop_ast` at the end
 instead of one per module, so the whole 1M table is 14,505 B and 57 rows. The size of a complete
 table is a property of the host's thread count — which is exactly why it cannot be sized in advance
@@ -74,8 +84,9 @@ Completeness is asserted in the artifact, not assumed. For every rung `map.json`
 
 * `rows_present` and `rows_in_file` — equal, or a row silently failed to parse;
 * `codegen_rows_in_table` — the count of codegen-phase rows (`codegen_crate`, `codegen_to_LLVM_IR`,
-  `LLVM_passes`, `finish_ongoing_codegen`; 4 at every rung), non-zero, so the table provably reached
-  the boundary this map is about;
+  `LLVM_passes`, `finish_ongoing_codegen`, `codegen_module`; 4 at every rung, because nothing on this
+  toolchain emits a `codegen_module` row), non-zero, so the table provably reached
+  the boundary this map is about. `capture-cut-500k.json` counts the same set under the same name;
 * `stderr_bytes` and `stderr_sha256` — the table is the whole stderr the process wrote, so no size
   cap decided what is in it;
 * the full `pass_names` list, so a rung's inventory can be compared with another's.

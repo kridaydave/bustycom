@@ -59,12 +59,12 @@ character for character, by `scripts/check_codegen_claims.py`, which runs in CI.
 number below that the artifacts do not carry fails the job.
 
 <!-- codegen-split:claims (rendered from the evidence artifacts by scripts/codegen_split.py; re-derived and compared by scripts/check_codegen_claims.py) -->
-| rung | lines | frontend at codegen start | codegen increment | IR build | CGU-split share of it | peak | per worker |
+| rung | lines | frontend at codegen start | codegen increment | IR build | CGU-split share of the 1-worker increment | peak | per worker |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 100k | 100,000 | 725.8 MB | 362.9 MB | 1088.7 MB | 227.2 MB (59.3%) | 1123.6 MB | unclaimable |
-| 250k | 250,000 | 1631.0 MB | 801.8 MB | 2432.8 MB | 594.5 MB (58.1%) | 2477.2 MB | unclaimable |
-| 500k | 500,000 | 3106.8 MB | 1881.0 MB | 4987.8 MB | 1055.7 MB (55.6%) | 4996.5 MB | unclaimable |
-| 1m | 1,000,000 | 6043.6 MB | 3574.6 MB | 9618.3 MB | 1955.8 MB (53.1%) | 9655.2 MB | unclaimable |
+| 100k | 100,000 | 725.8 MB | 362.9 MB | 1088.7 MB | 227.2 MB of 383.3 MB (59.3%) | 1123.6 MB | unclaimable |
+| 250k | 250,000 | 1631.0 MB | 801.8 MB | 2432.8 MB | 594.5 MB of 1023.0 MB (58.1%) | 2477.2 MB | unclaimable |
+| 500k | 500,000 | 3106.8 MB | 1881.0 MB | 4987.8 MB | 1055.7 MB of 1899.5 MB (55.6%) | 4996.5 MB | unclaimable |
+| 1m | 1,000,000 | 6043.6 MB | 3574.6 MB | 9618.3 MB | 1955.8 MB of 3685.5 MB (53.1%) | 9655.2 MB | unclaimable |
 <!-- /codegen-split:claims -->
 
 ## Which rungs carry which arms
@@ -115,7 +115,12 @@ increment at 1M is 2.06 GB (the plan's boundary pair, no instrument) to 3.57 GB
 
 What does not depend on that offset is the **ratio**, because both arms are measured
 inside the same instrument: the 16-way split's duplication is **53.1%** of the
-increment (1,955.8 MB of 3,574.6 MB), 55.6% at 500k and 58.1% at 250k. That ratio is
+one-worker increment it is measured on — 1,955.8 MB of **3,685.5 MB**, both on
+`cgu16-t1` — 55.6% at 500k and 58.1% at 250k, each against that rung's one-worker
+increment, printed beside it above. That denominator is not the codegen-increment
+column, which is the four-worker `cgu16-t4` arm's increment (3,574.6 MB at 1M): the
+split cost is measured at one worker, so it is not a share of another arm's
+increment. That ratio is
 the finding, and it is what the recommendation rests on. What the report must not
 do is quote 9,655.2 MB as the tier's peak; it is the peak *with the instrument*, and
 the plain row above is the tier.
@@ -132,7 +137,9 @@ the plain row above is the tier.
 - **CGU-split share** — the same crate and worker count at `-Ccodegen-units=1`
   against 16. One module holds the whole crate; sixteen hold sixteen modules, each
   with its own copies of the shared generics and its own LLVM state. The difference
-  is addressable by policy, and it is not LLVM's payload.
+  is addressable by policy, and it is not LLVM's payload. Its denominator is the
+  same rung's `cgu16-t1` increment, printed beside it, not the four-worker increment
+  in the column to its left.
 - **peak** — `ru_maxrss` from `wait4`, exact, median of three interleaved reps on
   the arms the per-worker number rests on.
 - **per worker** — `(P4 - P1) / 3`, printed as `unclaimable` when it sits inside

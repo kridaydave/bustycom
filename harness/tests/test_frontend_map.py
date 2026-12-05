@@ -173,5 +173,68 @@ class FrontendMapTest(unittest.TestCase):
                                "%s: the table stopped before codegen" % tier)
 
 
+def _capture_cut_module():
+    spec = importlib.util.spec_from_file_location(
+        "capture_cut", os.path.join(EXP, "scripts", "capture_cut.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class CaptureCutTest(unittest.TestCase):
+    """The capture control's two counts, and the name each one carries.
+
+    D-13: the artifact called the two-row count `codegen_rows` under the same
+    name the map spells `codegen_rows_in_table` for a five-name set, so the file
+    read 2 where the map read 4. One name per pattern set, asserted here.
+    """
+
+    TABLE = "\n".join(
+        'time: {"pass": "%s", "time": 0.1, "rss_start": 1, "rss_end": 2}' % name
+        for name in ("codegen_crate", "codegen_to_LLVM_IR", "LLVM_passes",
+                     "finish_ongoing_codegen", "drop_ast", "total"))
+
+    def test_the_two_counts_are_two_pattern_sets(self):
+        counts = _capture_cut_module().parse(self.TABLE)
+        self.assertEqual(counts["rows"], 6)
+        self.assertEqual(counts["codegen_rows_in_table"], 4)
+        self.assertEqual(counts["codegen_boundary_rows"], 2,
+                         "a table with LLVM_passes and finish_ongoing_codegen must not "
+                         "read the same under both names")
+
+    def test_the_artifact_carries_both_counts(self):
+        with open(os.path.join(EXP, "capture-cut-500k.json")) as f:
+            art = json.load(f)
+        self.assertEqual(art["whole"]["codegen_rows_in_table"], 4)
+        self.assertEqual(art["whole"]["codegen_boundary_rows"], 2)
+        self.assertEqual(art["captured"]["codegen_rows_in_table"], 0)
+        self.assertTrue(art["defect_visible"])
+        mod = _capture_cut_module()
+        self.assertEqual(sorted(art["patterns"]["codegen_rows_in_table"]),
+                         sorted(mod.CODEGEN_ROWS_IN_TABLE))
+        self.assertEqual(sorted(art["patterns"]["codegen_boundary_rows"]),
+                         sorted(mod.BOUNDARY_ROWS))
+
+    def test_the_same_name_means_the_same_count_in_the_map(self):
+        with open(os.path.join(EXP, "capture-cut-500k.json")) as f:
+            art = json.load(f)
+        self.assertEqual(art["whole"]["codegen_rows_in_table"],
+                         _committed()["rungs"]["500000"]["pass_table"]["codegen_rows_in_table"],
+                         "the capture control and the map disagree on one 500k table's "
+                         "codegen_rows_in_table")
+
+    def test_the_readme_states_each_count_from_the_artifact(self):
+        with open(os.path.join(EXP, "capture-cut-500k.json")) as f:
+            art = json.load(f)
+        with open(os.path.join(EXP, "README.md")) as f:
+            readme = f.read()
+        whole = art["whole"]
+        self.assertIn(f"reads **{whole['codegen_rows_in_table']}** of these", readme,
+                      "the README's codegen_rows_in_table count is not the artifact's")
+        self.assertIn(f"The whole table reads **{whole['codegen_boundary_rows']}**",
+                      readme,
+                      "the README's codegen_boundary_rows count is not the artifact's")
+
+
 if __name__ == "__main__":
     unittest.main()

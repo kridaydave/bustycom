@@ -380,13 +380,28 @@ class ClaimsTest(unittest.TestCase):
         with open(self.readme) as f:
             text = f.read()
         import re
-        m = re.search(r"\| (\d+\.\d) MB \((\d+\.\d)%\) \|", text)
+        m = re.search(r"\| (\d+\.\d) MB of (\d+\.\d) MB \((\d+\.\d)%\) \|", text)
         self.assertIsNotNone(m, text)
-        pct = m.group(2)
+        pct = m.group(3)
         with open(self.readme, "w") as f:
             f.write(text.replace(f"({pct}%)", f"({float(pct) + 1:.1f}%)", 1))
         code, out = self.check()
         self.assertEqual(code, 2, out)
+
+    def test_the_share_prints_the_denominator_it_was_computed_against(self):
+        """D-14: the share divides `cgu16-t1`'s increment, not the four-worker one."""
+        with open(self.readme) as f:
+            text = f.read()
+        with open(self.artifact) as f:
+            tier = json.load(f)["tiers"]["500k"]
+        dup, split = tier["duplication"], tier["split"]
+        row = next(l for l in text.splitlines() if l.startswith("| 500k |"))
+        self.assertIn(f"{dup['split_cost_mb']} MB of "
+                      f"{dup['cgu16_ir_increment_kb'] / 1024:.1f} MB "
+                      f"({dup['share_of_cgu16_increment_pct']}%)", row)
+        self.assertNotIn(f"of {split['ir_build_increment_kb'] / 1024:.1f} MB", row,
+                         "the share's denominator drifted onto the four-worker "
+                         "increment in the column beside it")
 
     def test_an_edited_artifact_fails_the_self_check(self):
         with open(self.artifact) as f:
