@@ -36,6 +36,63 @@ def parse_time_passes(stderr: str) -> list:
     return passes
 
 
+# The rows a codegen decomposition reads. A row not in 1.96.1 is listed here so
+# the artifact says "not emitted by this rustc" rather than leaving the reader
+# to guess whether the capture cut it: measured 2026-12-05, `LLVM_module_optimize`,
+# `LLVM_module_codegen` and `optimize` are not `-Ztime-passes` activities there.
+REQUIRED_CODEGEN_ROWS = ("codegen_crate", "codegen_to_LLVM_IR",
+                         "monomorphization_collector_graph_walk", "link_binary")
+OPTIONAL_CODEGEN_ROWS = ("LLVM_passes", "join_worker_thread", "finish_ongoing_codegen",
+                         "partition_and_assert_distinct_symbols",
+                         "monomorphization_collector_root_collections",
+                         "generate_crate_metadata", "LLVM_module_optimize",
+                         "LLVM_module_codegen", "optimize", "join_codegen", "link_crate")
+
+
+def parse_row_stamps(stamps) -> list:
+    """`[[t_s, "time: {...}"], ...]` -> the same rows, each with when it ended.
+
+    The stamp is the moment the line arrived on the pipe, which is when the pass
+    that wrote it ended: rustc writes a `time:` line as the pass returns, so the
+    line is the end of that pass's window and `seconds` is its length.
+    """
+    rows = []
+    for at, line in stamps or []:
+        if not line.startswith("time: "):
+            continue
+        try:
+            item = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        seconds = item.get("time")
+        rows.append({
+            "pass": item.get("pass"),
+            "seconds": seconds,
+            "end_at_s": round(float(at), 4),
+            "start_at_s": round(float(at) - float(seconds or 0), 4),
+            "rss_start_kb": int(item.get("rss_start", 0)) // 1024,
+            "rss_end_kb": int(item.get("rss_end", 0)) // 1024,
+        })
+    rows.sort(key=lambda r: r["end_at_s"])
+    return rows
+
+
+def window_peak(series, start_s: float, end_s: float) -> dict:
+    """The highest whole-tree sample inside one pass's window.
+
+    `series` is `[[t_s, tree_rss_kb, tree_pss_kb], ...]` on the same clock as the
+    stamps. `n` says how many samples landed in the window: a peak read from no
+    samples is not a peak, and a window narrower than the 10 ms cadence is
+    reported as such instead of quoting a neighbouring phase's reading.
+    """
+    inside = [row for row in series or [] if start_s <= row[0] <= end_s]
+    if not inside:
+        return {"window_peak_kb": None, "window_peak_at_s": None, "samples": 0}
+    best = max(inside, key=lambda row: row[1] or 0)
+    return {"window_peak_kb": best[1], "window_peak_at_s": round(best[0], 4),
+            "samples": len(inside)}
+
+
 def check_expect(pattern: str, text: str, total: int = None) -> dict:
     """A probe assertion: a substring or regex the captured stderr must match.
 

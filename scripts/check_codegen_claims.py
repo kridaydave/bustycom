@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Re-derive the codegen report's published block from its artifacts.
+
+The block in `experiments/codegen-1m/README.md` is rendered by
+`scripts/codegen_split.py`, never written by hand. This script reads the evidence
+artifacts, recomputes every figure in that block through the driver's own
+`split_block`, `shape_block` and `_duplication`, and compares the rendering with
+the one the README carries, character for character. A value, a unit or a basis
+that drifts fails and prints the diff.
+
+It also checks each artifact against itself: the `split` and `shape` blocks
+stored in an artifact must equal the ones its own arms re-derive, so arithmetic
+that moves cannot pass behind a stale artifact.
+
+    ./scripts/check_codegen_claims.py --text
+    ./scripts/check_codegen_claims.py --artifact /tmp/cg/codegen-split.json --readme /tmp/x.md
+
+Exit 0 every published number re-derives, 2 on drift or a missing artifact. One
+JSON object on stdout unless `--text`.
+"""
+
+import argparse
+import difflib
+import importlib.util
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BEGIN = ("<!-- codegen-split:claims (rendered from the evidence artifacts by "
+         "scripts/codegen_split.py; re-derived and compared by "
+         "scripts/check_codegen_claims.py) -->")
+END = "<!-- /codegen-split:claims -->"
+DEFAULT_ARTIFACTS = ("experiments/codegen-1m/evidence/100k-500k.json",
+                     "experiments/codegen-1m/evidence/1m.json")
+DEFAULT_README = "experiments/codegen-1m/README.md"
+
+
+def driver():
+    spec = importlib.util.spec_from_file_location(
+        "codegen_split_driver", os.path.join(ROOT, "scripts", "codegen_split.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def block(text: str):
+    start = text.find(BEGIN)
+    if start < 0:
+        return None
+    start = text.find("\n", start) + 1
+    end = text.find(END, start)
+    if end < 0:
+        return None
+    return start, end
+
+
+def merged(artifacts) -> dict:
+    """One payload from several artifacts: every rung, newest artifact wins."""
+    out = {"tiers": {}, "gate": {"ok": True, "failures": []}}
+    for path, data in artifacts:
+        for tier, parts in (data.get("tiers") or {}).items():
+            parts = dict(parts)
+            parts["artifact"] = os.path.relpath(path, ROOT) if os.path.isabs(path) else path
+            out["tiers"][tier] = parts
+        for failure in (data.get("gate") or {}).get("failures") or []:
+            out["gate"]["failures"].append(f"{path}: {failure}")
+    out["gate"]["ok"] = not out["gate"]["failures"]
+    return out
+
+
+def stored_vs_derived(payload: dict, mod) -> list:
+    """Each artifact's stored split/shape must equal what its own arms derive."""
+    problems = []
+    for tier, parts in (payload.get("tiers") or {}).items():
+        arms = parts.get("arms") or {}
+        if not arms:
+            problems.append(f"{tier}: no arms in the artifact")
+            continue
+        for key, fn in (("split", mod.split_block), ("shape", mod.shape_block)):
+            derived = fn(arms)
+            stored = parts.get(key) or {}
+            for field, value in derived.items():
+                if isinstance(value, (int, float)) and stored.get(field) != value:
+                    problems.append(f"{tier}.{key}.{field}: stored {stored.get(field)} "
+                                    f"derived {value}")
+    return problems
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="check_codegen_claims", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--artifact", action="append",
+                    help=f"an evidence artifact (default: {', '.join(DEFAULT_ARTIFACTS)})")
+    ap.add_argument("--readme", default=DEFAULT_README)
+    ap.add_argument("--text", action="store_true")
+    args = ap.parse_args(argv)
+
+    paths = args.artifact or [os.path.join(ROOT, p) for p in DEFAULT_ARTIFACTS]
+    loaded = []
+    for path in paths:
+        try:
+            with open(path) as f:
+                loaded.append((path, json.load(f)))
+        except (OSError, ValueError) as exc:
+            payload = {"ok": False, "error": f"{path}: {exc}"}
+            print(json.dumps(payload) if not args.text else f"error: {payload['error']}")
+            return 2
+    payload = merged(loaded)
+    try:
+        with open(args.readme) as f:
+            text = f.read()
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 2
+    span = block(text)
+    if not span:
+        print(json.dumps({"ok": False, "error": f"{args.readme} carries no claims block"}))
+        return 2
+    mod = driver()
+    problems = stored_vs_derived(payload, mod)
+    rendered = mod.render_claims(payload)
+    published = text[span[0]:span[1]]
+    if published != rendered:
+        diff = "".join(difflib.unified_diff(
+            published.splitlines(True), rendered.splitlines(True),
+            fromfile="README block", tofile="derived from artifacts"))
+        problems.append(diff)
+    result = {"ok": not problems, "artifacts": [p for p, _ in loaded],
+              "rungs": list((payload.get("tiers") or {}).keys()),
+              "problems": problems}
+    if args.text:
+        print("ok" if result["ok"] else "\n\n".join(result["problems"]))
+    else:
+        print(json.dumps(result, indent=2))
+    return 0 if result["ok"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

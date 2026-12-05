@@ -31,6 +31,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from . import sampler as smp
@@ -52,12 +53,15 @@ _Sampler = smp.TreeSampler
 
 def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
         capture_head=0, rss_interval_s=None, rss_keep=0, series_path=None,
-        stderr_keep_path=None):
+        stderr_keep_path=None, stamp_rows=False, return_series=False):
     """Run cmd once. Never raises for a failing command: failures are data."""
     env = dict(os.environ if env is None else env)
     out_file = f"/tmp/busty-{os.getpid()}-{time.time_ns()}.out"
     err_file = f"/tmp/busty-{os.getpid()}-{time.time_ns()}.err"
     rd, wr = os.pipe()
+    srd = swr = None
+    if stamp_rows:
+        srd, swr = os.pipe()
     start = time.perf_counter_ns()
     pid = os.fork()
     if pid == 0:  # child
@@ -69,20 +73,52 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
             fd = os.open(out_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.dup2(fd, 1)
             os.close(fd)
-            fd = os.open(err_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.dup2(fd, 2)
-            os.close(fd)
+            if stamp_rows:
+                # A pipe, so the parent can timestamp each row as the pass that
+                # wrote it ends. That is what turns a phase boundary into a
+                # window the 10 ms tree series can be read against.
+                os.close(srd)
+                os.dup2(swr, 2)
+                os.close(swr)
+            else:
+                fd = os.open(err_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.dup2(fd, 2)
+                os.close(fd)
             os.execvpe(cmd[0], list(cmd), env)
         except BaseException as exc:  # exec failed
             os.write(2, f"exec failed: {exc}\n".encode())
         finally:
             os._exit(127)
     os.close(wr)
+    if stamp_rows:
+        os.close(swr)
     try:
         os.write(rd, stdin_text.encode())
     except OSError:
         pass
     os.close(rd)
+
+    rows = []
+    stamp_thread = None
+    if stamp_rows:
+        def _drain():
+            buf = b""
+            with open(err_file, "wb") as sink:
+                while True:
+                    chunk = os.read(srd, 65536)
+                    if not chunk:
+                        break
+                    sink.write(chunk)
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line.startswith(b"time: "):
+                            rows.append((time.perf_counter(), line.decode("utf-8", "replace")))
+                if buf:
+                    sink.write(buf)
+            os.close(srd)
+        stamp_thread = threading.Thread(target=_drain, daemon=True)
+        stamp_thread.start()
 
     sampler = None
     if monitor_tree:
@@ -107,6 +143,9 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
             break
         time.sleep(0.005)
     wall_ms = (time.perf_counter_ns() - start) / 1e6
+    if stamp_thread:
+        # The child's exit closes the pipe's write end, so this is the last row.
+        stamp_thread.join(timeout=5)
     if sampler:
         sampler.stop.set()
         sampler.join()
@@ -167,6 +206,13 @@ def run(cmd, cwd=".", env=None, timeout=900, monitor_tree=False, stdin_text="",
                 rec["rss_series_path"] = series_path
             except OSError as exc:
                 rec["rss_series_error"] = str(exc)
+        if return_series:
+            rec["rss_series"] = sampler.series
+    if stamp_thread:
+        # Times are on the sampler's clock when there is one, so a window and the
+        # series it is read against share an origin; otherwise on the run's start.
+        origin = sampler._t0 if sampler else start / 1e9
+        rec["row_stamps"] = [[round(at - origin, 4), line] for at, line in rows]
     if pss_samples == 0:
         if pss_supported is False:
             rec["tree_pss_unmeasured"] = (

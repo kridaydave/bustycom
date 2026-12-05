@@ -16,6 +16,10 @@ on:
         description: "Memory job tiers, comma separated; empty runs every tier"
         default: ""
         required: false
+      codegen_tiers:
+        description: "codegen-split rungs, comma separated; default is the cheap 100k rung"
+        default: "100k"
+        required: false
 
 # One comparison per branch: two runs of the same commit must never share a box.
 concurrency:
@@ -217,6 +221,26 @@ jobs:
         # the cap prices a knob it did not turn. Wall is recorded and never gated.
         run: ./scripts/codegen_peak.py --out codegen --budget-s 1800 --progress
 
+      - name: Decompose the codegen phase by pass window and worker count
+        # One artifact per invocation: every codegen row with the 10 ms tree peak
+        # inside its window, the per-worker cost, and the CGU-split share. The
+        # driver exits 2 when an arm's table has no `codegen_crate` row, so a cut
+        # capture fails the job instead of reading zero. 100k by default because
+        # this runs on every push; a dispatch may name 500k, which fits the runner
+        # and takes ~25 min. 1M does not fit a 5.5 GB runner and is measured on a
+        # 13 GB CPU runtime instead (experiments/codegen-1m/).
+        run: |
+          ./scripts/codegen_split.py --tiers "$SPLIT_TIERS" --out codegen-split \
+            --budget-s 2400 --progress | tee codegen-split/stdout.json
+        env:
+          SPLIT_TIERS: ${{ inputs.codegen_tiers || '100k' }}
+
+      - name: Re-derive the codegen report's published block from its evidence
+        # No rustc and no measurement: it renders the block from the committed
+        # evidence and diffs it against the README, so a number the artifacts do
+        # not carry fails here rather than in review.
+        run: ./scripts/check_codegen_claims.py --text
+
       - name: Keep the run
         if: always()
         uses: actions/upload-artifact@v4
@@ -224,6 +248,7 @@ jobs:
           name: busty-codegen-${{ github.sha }}
           path: |
             codegen/
+            codegen-split/
             runs/
             doctor.json
           retention-days: 90
