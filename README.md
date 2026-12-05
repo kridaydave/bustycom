@@ -1,42 +1,152 @@
 # bustycom
 
-**rustc numbers.** Machine-specific measurements of the Rust compiler and the workflows around it:
-`rustc`, `cargo`, `clippy`, `rustdoc`, `rustfmt`, incremental builds, diagnostics,
-and the runtime of the produced binary.
+bustycom is a measurement harness for the Rust compiler, and the experiments for replacing it.
 
-**[Read the full report](results/report.md)** · [HTML version](results/report.html)
+`./busty` is the harness: every number this project quotes was taken by it or by the scripts beside
+it, and every run leaves a directory of samples, a host fingerprint and a noise reading behind.
+`experiments/` is the other half: measurements of what `rustc` costs at one million lines, and
+prototypes of a memory-lean compiler that streams a crate through a flat store instead of holding
+`rustc`'s trees. The goal is to compile that crate in a tenth of the memory `rustc` takes.
 
-Measured on an Intel i3-1005G1 (2 cores / 4 threads, powersave governor),
-rustc 1.97.1, LLVM 22.1.6, Linux 7.2.15. The host was busy with unrelated
-desktop work, so treat small differences as noise and compare ratios rather
-than absolute milliseconds.
+**No part of this repository type-checks or compiles a program end to end.** The store ingests
+source, the composed prototype streams it into a per-item bundle, and a feed drives real LLVM one
+item at a time — but there is no type checker for Rust in this repo, no MIR borrow check, no
+monomorphiser and no code generation of a Rust program. **The 10x claim is therefore not made**, and
+will not be made until the equivalence gate passes on a real compiler: same diagnostics, same object
+output.
 
-## Headline
+Everything below says what is measured, what it costs, what is still open, and how to re-derive each
+line. Every number on this page is a row in [docs/claim-ledger.md](docs/claim-ledger.md), which names
+the artifact, the commit and the command behind it; each row here carries the same scope.
 
-| Metric | Result |
-|---|---:|
-| `rustc --version` | 20.7 ms |
-| Hello world, default | 60.8 ms · 4.35 MB binary |
-| Hello world, stripped | 343 KB binary |
-| Medium crate, default | 487.5 ms · 1.98 MB rlib |
-| `cargo check`, cold | 9.74 s |
-| `cargo build`, cold | 13.21 s |
-| `cargo build --release`, cold | 30.22 s |
-| Incremental build after one comment | 411 ms |
-| `cargo clippy --all-targets`, warm | 654 ms |
-| `cargo doc --no-deps`, warm | 3.82 s |
-| `cargo test --no-run`, warm | 6.41 s |
-| 80M-iteration workload, `-O` | 262 ms |
+## Why memory
 
-The full report has 67 measured groups: compile-flag matrices, peak RSS,
-artifact sizes, all 598 `-Z time-passes` records, 778 type layouts, per-crate
-cargo timings, and 354 raw samples.
+`rustc` compiling 1,000,000 generated lines peaks at **8,318.6–8,509.6 MB** (`ru_maxrss`, kB ÷ 1024,
+two `rlib` reps, free Colab CPU runtime, both exit 0 — [experiments/1m-baseline](experiments/1m-baseline)).
+A 10x goal makes the bar a tenth of that: **831.9–851.0 MB** for the whole process at that size
+(ledger PG-2, arithmetic on those two reps).
 
-## Agent harness
+Most of that peak is held before a single instruction is emitted. Everything up to the start of
+`codegen_crate` is **6,093.5 MB, 71.75%** of the instrumented arm's **8,492.5 MB** peak, and
+**5,787.5 MB** is still resident when codegen begins; the **2,606.4 MB** after that boundary is
+codegen and LLVM (ledger FR-2, FR-5 — measured, one host, 1M). So the first question is not how
+fast the compiler walks over a crate but what it keeps while it does, which is why the experiments
+here attack retained state rather than throughput. Wall time is being pushed upstream by rustc's own
+teams; peak memory is what decides whether a million-line crate builds at all on a machine of a given
+size, and it is what this repository measures.
 
-`./busty` is the measurement tool an agent drives. JSON on stdout, no prompts,
-every run its own directory. Built-ins: `quick`, `generated`, `compile`,
-`runtime`, `cargo`, `tools`, `numbers`, `costs`, `bench`, `full`; any JSON plan file works.
+The harness still measures time — that is what it was built for — but its numbers are engineering
+facts about `rustc`, not a result of the rebuild. No experiment page here quotes a wall-time result
+except the generics-cost page, whose wall ratios are paired and explicitly the only claimable form on
+its host; every other page records wall time and never claims it.
+
+## What is proven today
+
+| Result | Number | Scope and basis |
+|---|---:|---|
+| The flat store's own process at 1M, folded | **168.6 MiB** | store only — ingest plus a query pass over the 1M tier, `ru_maxrss`, two reps |
+| The same store, a path row per node | **220.8 MiB** | store only, same run and basis |
+| Store peak ÷ rustc's peak | **49.3–50.5×** (folded), **37.7–38.5×** (path row) | peak against peak, MiB on both sides; denominator 8,318.6–8,509.6 MiB; store only — no type checking, no codegen |
+| Composed front half at 1M | **93.3 MiB** | a prototype: streams one file at a time into the store and a per-item bundle, then reads the bundle back one item at a time; no type check, MIR or codegen; not CI-gated |
+| Composed front half ÷ the bar | **8.92–9.12× under** | 831.9 ÷ 93.291 and 851.0 ÷ 93.291, MiB on both sides |
+| Codegen feed against the batch build, 250k | **62.2 vs 325.8 MiB** (5.24×) | real LLVM 23.1.3, one bundle item at a time; device rungs 100k and 250k only — no 1M arm exists |
+
+The store rows are [experiments/store-peak](experiments/store-peak); the composed row is
+[experiments/target-shape](experiments/target-shape); the feed is
+[experiments/codegen-feed](experiments/codegen-feed). None of them is a compiler result.
+
+What the composed prototype does establish is fidelity, and it is checked as digests rather than
+prose: the streaming front half writes the same store digest as the audited ingest at every tier,
+both modes write one bundle digest, and re-ingesting the bundle compares 181,069 items, 3,261,385 HIR
+rows and 104,526 bodies with **0 mismatches** at 1M (ledger TS-4, TS-5, TS-6 — measured).
+
+## What rustc holds, window by window
+
+These are measurements of `rustc`, made so a rewrite can be told which structure it has to avoid
+keeping. They are not results of the rebuild.
+
+| Window at 1,000,000 lines | MB | Note |
+|---|---:|---|
+| Everything before `codegen_crate` | **6,093.5** | 71.75% of the 8,492.5 MB instrumented arm peak (FR-2) |
+| Expanded AST: `parse_crate` end to `macro_expand_crate` end | **1,424.2** | measured total; three of its six 1M composition rows are extrapolations and say so (AW-1, AW-12) |
+| Type checking | **659.4** | `coherence_checking` is 42.0% of it (PI-1, TW-2) |
+| Monomorphisation collector graph walk | **994.43** | 16.3% of the 6,093.5 MB peak (MW-1) |
+| MIR borrow checking | **2,018.7** | 33.1% of the 6,093.5 MB peak (MS-1) |
+| `codegen_crate` start to the process peak | **2,606.4** | measured increment (FR-5); the phase's own increment is 2.06–3.57 GB depending on the instrument (CG-5) |
+
+Each window has its own directory — [ast-window](experiments/ast-window),
+[typeck-window](experiments/typeck-window), [mono-window](experiments/mono-window),
+[mir-split](experiments/mir-split), [codegen-1m](experiments/codegen-1m) — and the map they are cut
+from is [frontend-1m](experiments/frontend-1m). Inside the codegen window, the codegen-unit split's
+own duplication is **53.1%** of the one-worker IR increment — 1,955.8 MB of 3,685.5 MB (CG-2).
+
+## What the rebuild is
+
+- **A flat store** ([experiments/flat-store](experiments/flat-store)): every tree in typed arenas
+  addressed by 32-bit ids, one structural interner per table, spans that carry their own width,
+  mark-based truncation between phases, and a byte counter per arena. No allocator profiler needed:
+  the counters answer the budget question on any host.
+- **A streaming front half** ([experiments/target-shape](experiments/target-shape)): read the tier
+  file by file, write the store and a per-item bundle, and never hold the crate in `rustc`'s shape.
+  The read pass that follows stands in for the codegen feed.
+- **A per-item codegen feed** ([experiments/codegen-feed](experiments/codegen-feed)): hand LLVM one
+  bundle item at a time in a fresh context so the module, not the crate, bounds the peak. The bundle
+  format itself is prototyped in [experiments/flat-bundle](experiments/flat-bundle).
+- **Per-item type checking and a per-item feed for monomorphisation**: design notes, not code.
+  [docs/typeck-per-item.md](docs/typeck-per-item.md) works out what a checker that finishes one item
+  at a time must still keep crate-wide; [docs/mono-per-item.md](docs/mono-per-item.md) does the same
+  for the instance set.
+- **An equivalence gate** ([experiments/equiv](experiments/equiv)): `scripts/equiv.py` compares a
+  candidate compiler against a reference on object output and diagnostics, and refuses a difference
+  that `known-differences.json` does not name. Today it has only ever compared `rustc` to `rustc` or
+  to nightly — its null test returns **12 cases identical** (ledger EQ-1) — because the second
+  compiler does not exist yet. This gate is what the 10x claim waits on.
+
+The dialect has a price that is also measured: if generics stop being monomorphised and are passed as
+dictionaries instead, one synthetic shape shows **1.48×** for dictionary passing and **1.54×** for
+`dyn` against monomorphisation on its full pipeline ([experiments/generics-cost](experiments/generics-cost);
+wall time, paired, on a busy host where the ratios are the only claimable form — GC-1).
+
+## What is not proven
+
+- **No end-to-end compiler.** Nothing in this repository type-checks a Rust program, borrow-checks it,
+  monomorphises it or emits an object file for it. The composed prototype is a front half with a
+  stand-in backend, and it says so three times on its own page.
+- **No 10x claim.** The only numbers under the bar are store-only (49.3–50.5× folded, no type
+  checking) and the composed front half (8.92–9.12× under, no type checking, no MIR, no codegen). Add
+  a type checker and a feed and neither survives as a claim until the equivalence gate passes.
+- **The feed has no 1M arm.** The 1M attempt did not produce an artifact, so the feed's largest rung
+  is 250k: 62.2 MiB against a batch peak of 325.8 MiB (CF-1, CF-5). The two-point slope is a fit, not
+  a prediction (CF-2).
+- **The 1M budget is not closed.** The composed front half at 1M is 93.3 MiB (97.8 MB), which would
+  leave **52.2 MB** of the 150 MB internal target for a codegen feed — and the 250k feed alone is
+  **65.24 MB**, with no 1M feed measurement to put in its place (PI-10).
+- **The monomorphisation floor is not removed by a per-item feed.** A per-item pipeline removes
+  543.34 MB of the 994.43 MB window (54.6%); the other **451.09 MB (45.4%)** is still created and kept,
+  and is only paid one item's body at a time rather than every item's at once (MW-5, MW-12 to MW-15).
+- **Crate-wide state is priced by judgement, not measurement, in places.** What a per-item type
+  checker must retain for coherence is a **3.3–9.1 MB** layout estimate with a ±2× band at 1M
+  (PI-6, judgement), and the per-node `TypeckResults` cost is **not resolvable** at the rung that was
+  measured — the delta sits inside its own rep spread (TW-8).
+- **One host shape.** The 1M rungs that do not fit this device ran on a free Colab CPU runtime; the
+  CI runner declines the 1M tier at its 5,500 MB ceiling (PG-8). A 1M number is a reading of that
+  host, not a portable constant.
+
+## The 150 MB target, and the bar
+
+The experiments grade their storage against a **150 MB internal target** (ledger FS-20). It is a
+target the programme carries, not the bar: the bar is the **831.9–851.0 MB** tenth of rustc's measured
+1M peak. At 1M the composed front half alone is **65.2%** of the 150 MB target (TS-8, decimal MB on
+both sides), which is why the remaining feed budget above is the open question rather than a
+comfortable margin.
+
+## The harness
+
+`./busty` is the measurement tool an agent drives. JSON on stdout, no prompts, every run its own
+directory and never overwritten. Built-in plans: `quick`, `generated`, `compile`, `runtime`, `cargo`,
+`tools`, `numbers`, `costs`, `costs-10x`, `codegen`, `codegen-split`, `meta`, `bench`, `full`; any JSON
+plan file works. Exit codes: **0** plan finished, **2** bad input, **3** budget exhausted. A run with
+failed cases still exits 0 and records which cases failed and why.
 
 ```bash
 ./busty doctor --json                         # host, toolchain, load: can a delta be claimed
@@ -44,88 +154,71 @@ every run its own directory. Built-ins: `quick`, `generated`, `compile`,
 ./busty stats latest --group hello --text     # medians, CI, drift, verdicts vs the base variant
 ./busty baseline save latest --as main        # then: run --baseline main
 ./busty compare <run-a> <run-b> --json        # regressions / improvements / unchanged
-python3 -m unittest discover -s harness/tests # the harness checks itself
+./busty selftest --json                       # the harness checks itself: 312 tests, exit 2 if broken
 ```
 
-A verdict is `faster`, `slower`, or `no_measurable_difference`, from a
-bootstrapped 95% interval on the difference of medians (paired when reps
-interleave). Noise flags travel with the number: a busy host makes unpaired
-deltas meaningless. The full contract is in `skills/busty-profile/SKILL.md`
-and `AGENTS.md`.
+A verdict is `faster`, `slower`, `no_measurable_difference` or `inconclusive`, from a bootstrapped 95%
+interval on the difference of medians (paired when reps interleave). Noise travels with every number: a
+busy host makes unpaired deltas meaningless, and `noise_floor_abs` bounds what may be claimed. The full
+contract is [skills/busty-profile/SKILL.md](skills/busty-profile/SKILL.md) and [AGENTS.md](AGENTS.md).
 
-## Memory fixture
+## Reproduce anything on the page
 
-A 10x memory target is a tenth of a measured peak, and a tenth of every hello
-and mid peak we have measured (51.7-206.6 MB) is below rustc's own process floor
-(30.4 MB for `rustc --version`, 36% of the default hello peak and 17% of mid's).
-Equivalently, 10 x the floor is 304 MB, larger than all of them, so a 10x claim
-on those inputs would be a number inside the floor. That does not extend to
-`cargo build --timings` at 308.4 MB, just past 10 x floor.
-
-`fixtures/tiers.json` names line counts that can express it — 10k, 100k,
-500k, and 1m only if the runner can hold it — and `scripts/gen_fixture.py` emits
-each one, byte for byte the same for the same seed: many distinct monomorphised
-types, generic-heavy code, trait bounds and impls, a fanout-8 module tree, and
-`#[inline(always)]` functions called across module lines. Generated source is
-gitignored; only the generator and the tier definitions are committed.
+Each experiment directory that publishes a rendered block carries a checker that re-derives the page
+from its own artifact, and most carry a `reproduce.sh` that re-measures it. The checks are the cheap
+way in — they need no build and no measurement:
 
 ```bash
-./scripts/gen_fixture.py --tier 100k     # bench/fixture/100k/src/lib.rs
-./scripts/gen_fixture.py --list          # tiers, seed, fanout
-./busty plan costs-10x --text           # one case per tier: peak RSS, PSS, bytes;
-                                        # plus one pool at 1/2/4 codegen workers on
-                                        # 100k, and the 500k whole-tree RSS series
-./scripts/memory_tiers.py --out memory   # CI: generate, measure, gate, stop at the ceiling
-./busty plan codegen --text              # per-pass boundaries, and the CGU cap sweep
-./scripts/codegen_peak.py --out codegen  # CI: where the codegen peak sits, by pass and by CGU
+./busty selftest --json                    # 312 tests, including most experiments' re-derivation
+python3 scripts/check_ratios.py --text     # every ratio on the store pages
+python3 scripts/check_claims.py \
+    --artifact harness/tests/fixtures/claims/real-source.json \
+    --tier-artifact harness/tests/fixtures/claims/real-source.json   # the flat-store block
+python3 scripts/check_codegen_claims.py    # the codegen window table
+python3 scripts/check_1m_baseline.py --mutate --json                 # the 1M baseline page
+python3 experiments/target-shape/scripts/check_render.py --mutate --text  # the composed shape
 ```
 
-The `codegen` job runs the second and prints, per case, the `-Ztime-passes` row
-the peak lands on (`codegen_crate`/`codegen_to_LLVM_IR`) beside the `total` row
-that must never be read as a peak, and the peak RSS at `-Ccodegen-units` 1, 16,
-64 and 256 with the count of codegen-unit objects each cap actually produced. A
-sweep whose object count does not move fails the job: it would price a cap it
-never applied.
-
-The `memory` job in `.github/workflows/busty.yml` runs that last command and
-gates on `maxrss_kb`, `tree_pss_kb` and `sizes` bytes only. Wall time is
-recorded and never gated, because a shared runner cannot claim it; a larger tier
-is declined, with the measured reason, when the measured slope says its peak
-will not fit in the runner's memory.
-
-## Reproduce
+Each of those exits 0 and reports `ok`; the two `--mutate` checks flip published numbers in turn and
+fail if the page does not move. To re-measure rather than re-read:
 
 ```bash
-./scripts/run.sh
+./scripts/gen_fixture.py --tier 100k       # the deterministic tier crate (gitignored)
+./scripts/memory_tiers.py --out memory     # generate, measure and gate the memory tiers
+./scripts/equiv.py --reference "$(rustc --print sysroot)/bin/rustc" --suite object,diag
+cd experiments/flat-store && cargo test --offline    # 87 passed, 1 ignored: arenas and ingest
+cd experiments/codegen-feed && ./reproduce.sh        # the feed and the batch arm, two rungs
 ```
 
-The runner writes `results/raw.csv`, `results/summary.csv`, phase data, and
-regenerates `results/report.md` and `results/report.html`. It builds a small
-dependency-bearing app (`anyhow`, `regex`, `serde`, `serde_json`) and uses
-nightly only for `-Z time-passes` and frontend-thread measurements.
+The 1M rungs are not in that list: they need more memory than this device has, which is why they were
+taken on a Colab runtime and why the CI gate declines the tier rather than guessing. Each experiment's
+page names the host and the rung it was measured on.
+
+## Where every number lives
+
+[docs/claim-ledger.md](docs/claim-ledger.md) is the manifest: every number stated anywhere in this
+repository, mapped to the artifact behind it and graded **measured**, **extrapolated** or
+**unverified**, with the command that re-derives it. If a number is not in the ledger, this page does
+not quote it.
+
+[results/report.md](results/report.md) (and the [HTML version](results/report.html)) is the original
+measurement study — `rustc` 1.97.1, cargo, clippy, rustdoc and rustfmt on one laptop, 354 samples,
+67 measured groups. It is history now, not the headline; the ledger's §2–§3 still hold its rows.
 
 ## Layout
 
 ```text
-bench/hello/      one-line rustc input
-bench/mid/        dependency-free crate with generics, traits, maps, formatting
-bench/app/        small Cargo app with real dependencies
-bench/fixture/    generated memory tiers (gitignored)
-fixtures/tiers.json      memory tiers: line counts, seed, fanout, ceiling
-scripts/bench.py  measurement harness
-scripts/report.py report generator
-scripts/gen_fixture.py   deterministic crate generator
-scripts/memory_tiers.py  generate, measure, and gate the memory tiers
-scripts/codegen_peak.py  where the codegen peak sits, and whether the CGU cap moves it
-results/          raw CSV, summaries, phase data, Markdown + HTML reports
+busty              the CLI (JSON on stdout, no prompts)
+harness/           CLI and core: exec, stats, store, plan, runner, report
+bench/             rustc inputs: hello, mid, app, and the generated memory tiers (gitignored)
+fixtures/tiers.json    memory tiers: line counts, seed, fanout, ceiling
+experiments/       the rebuild's measurements, one directory per question
+docs/              claim ledger, per-item design notes, the plan's repo-side notes
+scripts/           measurement drivers, the fixture generator, and the block checkers
+results/           the original study: raw CSV, summaries, report.md and report.html
 ```
 
-Timing uses `perf_counter_ns`; CPU and max RSS come from `wait4`; cargo runs
-also poll the process tree for a tree-wide peak RSS. See the report for caveats.
-
-Each row carries the per-process peak and two tree peaks, and they are not the same
-number: `maxrss_kb` is the exact per-process high-water mark from `wait4`, `tree_rss_kb`
-sums `VmRSS` over the process tree (shared pages counted once per process, so it overstates
-a parallel build), and `tree_pss_kb` sums `Pss` from `smaps_rollup` (shared pages split by
-mapping). `env` echoes the `-C`/`-Z` flags the case set; `sizes` and `incremental` record
-artifact and cache bytes.
+Timing uses `perf_counter_ns`; CPU and max RSS come from `wait4`; cargo runs also poll the process
+tree for a tree-wide peak. Each sample row carries three peaks and they are not the same number:
+`maxrss_kb` is the exact per-process high-water mark, `tree_rss_kb` sums `VmRSS` over the tree and
+overstates a parallel build, and `tree_pss_kb` sums `Pss` so shared pages are split by mapping.
