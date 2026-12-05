@@ -571,6 +571,12 @@ impl Store {
         self.def_intern.get(&path_hash)
     }
 
+    /// Every definition row, so a query can resolve them by name without the
+    /// caller having kept the ids the ingest pushed.
+    pub fn def_nodes(&self) -> impl Iterator<Item = (DefId, &DefData)> {
+        self.defs.iter()
+    }
+
     pub fn lookup_string(&self, value: &str) -> Option<StringId> {
         self.strings.lookup(value)
     }

@@ -41,6 +41,16 @@ path row per node, measured on a real 1,000,000-line ingest rather than carried 
 of the 150 MB target and **13.5–13.8% of the 831.9–851.0 MB bar**. The store shape clears the bar a
 10× goal sets by 7.2–7.4×, and nothing measured here shows it missing that goal.
 
+**Every ratio in this README divides arena bytes, not a process.** The counters below are what the
+store reserves and holds, read inside its own process; the rustc peak they are divided by is a whole
+process's. Arena bytes over a process peak is not a peak over a peak, and the ratios are overstated by
+the harness that reading leaves out. The store's process is measured in
+`experiments/store-peak/`: at 1M lines, ingest plus query, `ru_maxrss` reads **220.8 MiB** with a path
+row per node and 168.6 MiB folded, against rustc's 8,318.6–8,509.6 MiB — **37.7–38.5× and
+49.3–50.5×** on a peak basis, beside the 76.5–78.3× and 100.7–103.0× this README's arena counters give.
+Quote the peak-basis figures for a memory claim and these for a store-shape claim; 114.5 MiB and
+88.4 MiB of the process is overhead the arenas do not count.
+
 ## What real source measures (U6)
 
 `scripts/real_source.py` in CI ingests the generated tiers, the bench crates and five cached crates,

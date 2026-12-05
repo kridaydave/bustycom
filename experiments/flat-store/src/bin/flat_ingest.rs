@@ -2,8 +2,13 @@
 //! JSON object.
 //!
 //! ```text
-//! flat_ingest <root> [--text]
+//! flat_ingest <root> [--shape path-row|folded] [--query] [--text]
 //! ```
+//!
+//! `--shape folded` ingests the HIR with a path root folded into the expression
+//! that holds it, so no path keeps an arena row; `--query` runs the lookup pass
+//! over the finished store in this same process, so a peak the instrument reads
+//! is ingest + query and not an ingest alone.
 //!
 //! Every number is a structural count from real source. Nothing here is the HIR
 //! rustc builds; see the `unseen` row in the output.
@@ -11,14 +16,29 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use flat_store::Shape;
+
 fn main() -> ExitCode {
     let mut root = None;
     let mut text = false;
-    for arg in std::env::args().skip(1) {
+    let mut shape = Shape::PathRow;
+    let mut query = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--text" => text = true,
+            "--query" => query = true,
+            "--shape" => match args.next().as_deref() {
+                Some("path-row") => shape = Shape::PathRow,
+                Some("folded") => shape = Shape::Folded,
+                other => {
+                    let got = other.unwrap_or("nothing");
+                    println!("{{\"error\":\"--shape takes path-row or folded, got {got}\"}}");
+                    return ExitCode::from(2);
+                }
+            },
             "--help" | "-h" => {
-                println!("usage: flat_ingest <root> [--text]");
+                println!("usage: flat_ingest <root> [--shape path-row|folded] [--query] [--text]");
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
@@ -33,18 +53,43 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let report = match flat_store::measure(&root) {
-        Ok(report) => report,
+    let measured = flat_store::measure_with_store_shape(&root, shape);
+    let (store, report) = match measured {
+        Ok(pair) => pair,
         Err(err) => {
             println!("{{\"error\":{}}}", json_string(&err));
             return ExitCode::from(2);
         }
     };
+    // The lookup pass runs only when asked for, and before the store is dropped,
+    // so the process a sampler watches is the one that does both halves.
+    let lookups = if query {
+        Some(flat_store::query::run(&store))
+    } else {
+        None
+    };
 
     if text {
         print_text(&report);
+        if let Some(lookups) = &lookups {
+            println!(
+                "  query: {} defs resolved ({} hits), {} names, {:.1} MB read; \
+                 {} spans in file, {} out",
+                lookups.defs,
+                lookups.def_hits,
+                lookups.strings,
+                lookups.bytes_read as f64 / 1e6,
+                lookups.spans_in_file,
+                lookups.spans_out_of_file
+            );
+        }
     } else {
-        println!("{}", report.to_json());
+        match &lookups {
+            Some(lookups) => {
+                println!("{}", flat_store::query::splice(&report.to_json(), lookups))
+            }
+            None => println!("{}", report.to_json()),
+        }
     }
     ExitCode::SUCCESS
 }

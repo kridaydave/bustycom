@@ -32,6 +32,7 @@ mod ingest;
 mod interner;
 pub mod lexer;
 mod mir;
+pub mod query;
 pub mod render;
 mod span;
 mod store;
@@ -49,8 +50,8 @@ pub use id::{
     ScopeId, SigId, StmtId, StringId, TyId,
 };
 pub use ingest::{
-    measure, measure_audited, measure_with_store, Audit, AuditBody, AuditDef, AuditNode, Report,
-    UNSEEN,
+    measure, measure_audited, measure_audited_shape, measure_shape, measure_with_store,
+    measure_with_store_shape, Audit, AuditBody, AuditDef, AuditNode, Report, Shape, UNSEEN,
 };
 pub use interner::{Interner, SliceInterner, StringInterner};
 pub use lexer::{Kind as TokenKind, Lexer, Token};
