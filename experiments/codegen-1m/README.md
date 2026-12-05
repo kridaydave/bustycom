@@ -1,8 +1,9 @@
 # codegen-1m — what the 2.06-3.57 GB inside `codegen_crate` is made of
 
 The plan's 1M baseline puts **5,971.1 → 8,031.6 MB** between
-`monomorphization_collector_graph_walk` and `codegen_to_LLVM_IR`: about **2.4 GB
-built inside one pass**, against a 10× budget of 832-851 MB for the whole process.
+`monomorphization_collector_graph_walk` and `codegen_to_LLVM_IR` — 2,060.5 MB, and
+this measurement puts the same window at **3,574.6 MB**, the difference being the
+instrument (below) — against a 10× budget of 832-851 MB for the whole process.
 This directory measures that phase, prices the levers, and — because the answer
 turned on it — prices its own instrument: the 1M peak without any instrument is
 8,354.4-8,688.7 MB, and with `-Ztime-passes` it is 9,655.2 MB.
@@ -106,7 +107,7 @@ Unmatched (no plain rep at that thread count, so not a difference of one experim
 The matched comparison is the four-worker one; the one-worker instrumented arm has
 no plain rep at the same thread count and is printed as unmatched rather than
 subtracted. The plain rows land where `experiments/1m-baseline` and BUST-39 did
-(8,318.6-8,509.6 MB). So the 1M tier's cost is **~8.3-8.6 GB**, the plan's
+(8,318.6-8,509.6 MB). So the 1M tier's cost is **~8.35-8.69 GB**, the plan's
 8,368.1 MB peak was a plain run, and the 3,574.6 MB increment is an **upper bound**:
 part of it is the table's own retention, and the honest range for the phase's
 increment at 1M is 2.06 GB (the plan's boundary pair, no instrument) to 3.57 GB
