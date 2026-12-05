@@ -1666,11 +1666,12 @@ class StderrKeepTest(unittest.TestCase):
         by_rep = {
             "1": {"rep": 1, "count": 2, "stderr_full": "artifacts/t/stderr_full_rep1.txt",
                   "highest": {"pass": "codegen_crate", "rss_end_kb": 4000000},
-                  "codegen_rows": [{"seconds": 1.0, "rss_start_kb": 3000000,
-                                    "rss_end_kb": 4000000}]},
+                  "codegen_crate_rows": [{"seconds": 1.0,
+                                          "rss_start_kb": 3000000,
+                                          "rss_end_kb": 4000000}]},
             "2": {"rep": 2, "count": 1, "stderr_full": "artifacts/t/stderr_full_rep2.txt",
                   "highest": {"pass": "codegen_crate", "rss_end_kb": 4500000},
-                  "codegen_rows": merged},
+                  "codegen_crate_rows": merged},
         }
         numbers = {"probes": {"time_passes_by_case": {"t/time_passes": {
             "passes": merged, "count": 1, "rep": 2, "by_rep": by_rep}}}}
@@ -1680,6 +1681,9 @@ class StderrKeepTest(unittest.TestCase):
         self.assertEqual(got["gap_kb"], 1000000)
         self.assertEqual(got["gap_pct"], 20.0)
         self.assertTrue(got["boundary_matches_row"])
+        # One `codegen_crate` row in this rep's table, read from the renamed probe
+        # key: the field is the single-row count (D-17), never the map's four.
+        self.assertEqual(got["codegen_crate_rows_in_table"], 1)
         self.assertEqual(got["table_path"], "artifacts/t/stderr_full_rep1.txt")
         # The window above the boundary is read from the same rep's series: both
         # of its kept samples sit above that rep's own 4,000,000 kB boundary.

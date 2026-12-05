@@ -372,10 +372,14 @@ def _probe(case, res, run, numbers, root: str, seen=None, rep=None) -> str:
                 "stderr_full": None if not kept else os.path.relpath(kept, run.path),
                 "highest": None if not highest else {
                     "pass": highest.get("pass"), "rss_end_kb": highest["rss_end_kb"]},
-                "codegen_rows": [{"seconds": p.get("seconds"),
-                                  "rss_start_kb": p.get("rss_start_kb"),
-                                  "rss_end_kb": p.get("rss_end_kb")}
-                                 for p in passes if p.get("pass") == "codegen_crate"],
+                # One pass name, so one name for the rows: this is the
+                # `codegen_crate` row a boundary is read from, never the
+                # map's five-name `codegen_rows_in_table` count (D-17).
+                "codegen_crate_rows": [{"seconds": p.get("seconds"),
+                                        "rss_start_kb": p.get("rss_start_kb"),
+                                        "rss_end_kb": p.get("rss_end_kb")}
+                                       for p in passes
+                                       if p.get("pass") == probes.CODEGEN_CRATE_ROW],
             }
         # The last rep's rows also sit at the top, for the readers that want one
         # table (the human report, the codegen boundaries). `by_rep` is the pair.
@@ -463,7 +467,7 @@ def _codegen_split(case, res, run, numbers, rep) -> str:
         "rep": (rep + 1) if rep is not None else None,
         "pass_rows": len(rows),
         "rows_skipped_no_rss": skipped,
-        "codegen_row_present": "codegen_crate" in present,
+        "codegen_row_present": probes.CODEGEN_CRATE_ROW in present,
         "rows_expected": expected,
         "rows_missing_required": missing,
         "phases": phases,

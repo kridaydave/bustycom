@@ -48,6 +48,21 @@ OPTIONAL_CODEGEN_ROWS = ("LLVM_passes", "join_worker_thread", "finish_ongoing_co
                          "generate_crate_metadata", "LLVM_module_optimize",
                          "LLVM_module_codegen", "optimize", "join_codegen", "link_crate")
 
+# Three counts of codegen rows, three names, because one name for two counts is how
+# D-13 and D-17 happened. Every producer carries the name of the count it publishes:
+#
+#   codegen_rows_in_table      the map's set (experiments/frontend-1m's map.json and
+#                              capture-cut-500k.json publish this count under this name)
+#   codegen_boundary_rows      the pair a codegen window is read from, start and end
+#   codegen_crate_rows         the single row a boundary RSS is taken from
+#
+# `test_codegen_row_names` pins that the three sets stay distinct and that a table
+# carrying all of them reads three different counts.
+CODEGEN_CRATE_ROW = "codegen_crate"
+CODEGEN_BOUNDARY_ROWS = ("codegen_crate", "codegen_to_LLVM_IR")
+CODEGEN_ROWS_IN_TABLE = ("codegen_crate", "codegen_to_LLVM_IR", "LLVM_passes",
+                         "finish_ongoing_codegen", "codegen_module")
+
 
 def parse_row_stamps(stamps) -> tuple:
     """`[[t_s, "time: {...}"], ...]` -> (rows with when they ended, passes skipped).

@@ -85,6 +85,15 @@ def tree_fingerprint(root):
 
 # ---- pass table -----------------------------------------------------------
 
+# The map's five-name codegen-row set. Its count is published as
+# `codegen_rows_in_table` in `map.json`; the counts it is not are
+# `codegen_boundary_rows` (the pair a window is read from, in `capture_cut.py`)
+# and `codegen_crate_rows` (the one row a boundary RSS comes from,
+# `harness/core/runner.py`). `test_codegen_row_names` holds the three apart.
+CODEGEN_ROWS_IN_TABLE = ("codegen_crate", "codegen_to_LLVM_IR", "LLVM_passes",
+                         "finish_ongoing_codegen", "codegen_module")
+
+
 _TS = re.compile(r"^\d{4}")
 
 
@@ -123,9 +132,7 @@ def parse_pass_table(path):
         "counts": counts,
         "first": rows[0] if rows else None,
         "last": rows[-1] if rows else None,
-        "codegen_rows": sum(counts.get(n, 0) for n in (
-            "codegen_crate", "codegen_to_LLVM_IR", "LLVM_passes",
-            "finish_ongoing_codegen", "codegen_module")),
+        "codegen_rows": sum(counts.get(n, 0) for n in CODEGEN_ROWS_IN_TABLE),
         "rows": rows,
     }
 
