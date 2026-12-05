@@ -154,6 +154,13 @@ class TypeckBlanketTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             BUILD.build(os.path.join(ROOT, "experiments", "does-not-exist"))
 
+    def test_the_pair_term_is_not_called_fixed(self):
+        """Five rungs whose term swings 6.5-14.5 MiB do not support the word "fixed"."""
+        flat = " ".join(readme().split())
+        for phrase in ("a fixed few megabytes", "fixed few megabytes"):
+            self.assertNotIn(phrase, flat)
+        self.assertIn("bounded, not proportional to the pairs", flat)
+
     def test_the_block_carries_its_basis(self):
         text = block(readme())
         for word in ("measured", "judgement", "derived"):

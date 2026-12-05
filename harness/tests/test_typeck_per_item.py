@@ -473,6 +473,19 @@ class TypeckPerItemTest(unittest.TestCase):
             with self.assertRaises(AssertionError, msg="an edited %r passed" % good):
                 check_figures(mutated)
 
+    def test_the_blanket_term_is_not_called_fixed(self):
+        """The ladder's term swings across its rungs, so the word "fixed" is a claim it cannot carry.
+
+        The figures are checked from the artifact; this checks the one phrasing the five rungs
+        refute, wherever a later edit puts it back. It is here rather than in the mutation list
+        because it is a claim, not a figure: `figures()` only sees numbers.
+        """
+        flat = " ".join(text().split())
+        for phrase in ("a fixed few megabytes", "fixed few megabytes", "a fixed few MB"):
+            self.assertNotIn(phrase, flat)
+        self.assertIn("bounded, not proportional to the pairs", flat)
+        self.assertIn("a few megabytes that do not scale", flat)
+
     def test_every_figure_carries_its_basis(self):
         """No table row states a byte count without saying what kind of number it is."""
         doc = text()
