@@ -72,8 +72,10 @@ python3 "$HERE/scripts/tier_probe.py" --lines 250000 --reps "$REPS" --out "$WORK
 echo "=== the split, re-derived ==="
 tier_args=(--tier-cells "$WORK/tier/cells-tier-250000.json")
 echo "=== the published block against the fresh artifact ==="
+# --check reads README.md from --out and writes nothing, so it reads the
+# committed document against the fresh artifacts
 python3 "$HERE/scripts/split.py" "${rung_args[@]}" "${flag_args[@]}" "${tier_args[@]}" \
-  --out "$WORK/out" --check
+  --out "$HERE" --check
 
 echo "=== the check passed; the fresh artifacts are the record ==="
 for rung in $RUNGS; do

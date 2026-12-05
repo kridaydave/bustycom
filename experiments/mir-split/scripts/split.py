@@ -934,7 +934,12 @@ def main(argv=None):
         print(json.dumps({"inserted": path, "bytes": len(text)}))
         return 0
     if args.check:
-        with open(os.path.join(args.out, "README.md")) as f:
+        readme = os.path.join(args.out, "README.md")
+        if not os.path.exists(readme):
+            print(json.dumps({"error": "no README.md under --out %s to check the block against"
+                              % args.out}))
+            return 2
+        with open(readme) as f:
             want = block(f.read())
         if want is None:
             print(json.dumps({"error": "README has no rendered block"}))
