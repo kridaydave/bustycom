@@ -13,7 +13,7 @@
   ],
   "measured_stages_as_processes": true,
   "rustc_reference": {
-   "pre_codegen_mb": 6093.5,
+   "pre_codegen_mib": 6093.5,
    "peak_mib": [
     8318.6,
     8509.6
@@ -27,7 +27,8 @@
   },
   "merged_from": [
    "/tmp/rows-rest.json",
-   "/tmp/rows-1m.json"
+   "/tmp/rows-1m.json",
+   "results/peak.json"
   ],
   "reps": [
    1,
@@ -3413,6 +3414,7 @@
     "store_audited_mib": 4.227,
     "audit_cost_mib": -0.166,
     "front_minus_store_mib": 3.615,
+    "front_minus_store_share_pct": 82.29,
     "bundle_bytes": 874683,
     "index_bytes": 71280,
     "items": 1782,
@@ -3452,6 +3454,7 @@
     "store_audited_mib": 44.172,
     "audit_cost_mib": 16.826,
     "front_minus_store_mib": 7.302,
+    "front_minus_store_share_pct": 26.7,
     "bundle_bytes": 22312991,
     "index_bytes": 1810320,
     "items": 45258,
@@ -3491,6 +3494,7 @@
     "store_audited_mib": 167.627,
     "audit_cost_mib": 74.336,
     "front_minus_store_mib": 13.094,
+    "front_minus_store_share_pct": 14.04,
     "bundle_bytes": 89336619,
     "index_bytes": 7242760,
     "items": 181069,
@@ -3517,7 +3521,7 @@
    "batch_stage_mib": 177.228,
    "store_alone_mib": 168.6,
    "peak_minus_store_mib": -75.309,
-   "rustc_pre_codegen_mb": 6093.5,
+   "rustc_pre_codegen_mib": 6093.5,
    "rustc_peak_mib": [
     8318.6,
     8509.6
@@ -3531,7 +3535,7 @@
     8.92,
     9.12
    ],
-   "under_rustc_pre_codegen_x": 62.29,
+   "under_rustc_pre_codegen_x": 65.32,
    "of_the_target_pct": 65.22,
    "store_share_of_peak_pct": 180.72
   },

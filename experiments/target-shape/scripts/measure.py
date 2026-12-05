@@ -59,7 +59,9 @@ MIN_SOURCE_BYTES = 1000
 # The published rows this artifact is read against, and where each came from.
 STORE_PEAK_FOLDED_MIB = 168.6      # experiments/store-peak/peak.json, 1M folded
 STORE_PEAK_PATH_ROW_MIB = 220.8    # the same run, path row per node
-RUSTC_PRECODEGEN_MB = 6093.5       # experiments/frontend-1m/map.json
+# The map's field is named `pre_codegen_peak_mb` but it is kB / 1024, so the
+# basis is MiB: a ratio against this prototype's MiB peak divides MiB by MiB.
+RUSTC_PRECODEGEN_MIB = 6093.5      # experiments/frontend-1m/map.json `pre_codegen_peak_mb`
 RUSTC_PEAK_MIB = (8318.6, 8509.6)  # experiments/1m-baseline
 BAR_MIB = (831.9, 851.0)           # a tenth of the rustc 1M peak (claim-ledger PG-2)
 TARGET_MB = 150.0                  # the internal target, not the bar
@@ -532,6 +534,10 @@ def summarize(rows, fixtures, metadata, problems):
             "audit_cost_mib": round(stages["store-audited"] - stages["front-stream"], 3)
             if stages.get("store-audited") and stages.get("front-stream") else None,
             "front_minus_store_mib": overhead,
+            # The non-store term as a share of the composed peak: the term the
+            # prose is about, rendered rather than typed.
+            "front_minus_store_share_pct": round(100.0 * overhead / composed_peak, 2)
+            if overhead is not None and composed_peak else None,
             "bundle_bytes": _payload(rows, tier, "front-stream", "bundle_bytes"),
             "index_bytes": _payload(rows, tier, "front-stream", "index_bytes"),
             "items": _payload(rows, tier, "front-stream", "items"),
@@ -620,13 +626,15 @@ def comparison(per_rung):
         "batch_stage_mib": stages.get("front-batch"),
         "store_alone_mib": store_mib,
         "peak_minus_store_mib": round(peak - store_mib, 3),
-        "rustc_pre_codegen_mb": RUSTC_PRECODEGEN_MB,
+        "rustc_pre_codegen_mib": RUSTC_PRECODEGEN_MIB,
         "rustc_peak_mib": list(RUSTC_PEAK_MIB),
         "bar_mib": list(BAR_MIB),
         "target_mb": TARGET_MB,
         "under_the_bar_x": [round(BAR_MIB[0] / peak, 2), round(BAR_MIB[1] / peak, 2)],
-        # MB over MB: the peak is MiB, so it is converted before it is divided.
-        "under_rustc_pre_codegen_x": round(RUSTC_PRECODEGEN_MB / (peak * 1.048576), 2),
+        # MiB over MiB: the map's reference set is kB / 1024, the same basis as
+        # this prototype's peak, so nothing is converted here. The 1.048576
+        # conversion belongs to the 150 MB target, which is stated in decimal MB.
+        "under_rustc_pre_codegen_x": round(RUSTC_PRECODEGEN_MIB / peak, 2),
         "of_the_target_pct": round(peak * MIB / 1e6 / TARGET_MB * 100, 2),
         "store_share_of_peak_pct": round(store_mib / peak * 100, 2),
     }
@@ -724,19 +732,22 @@ def render(artifact, text=False):
     lines.append("| the store's published process peak, another session | %s MiB | "
                  "`experiments/store-peak/peak.json`, 1M folded, on a loaded device: most of "
                  "its gap to the arenas is the same audit |" % fmt(cmp["store_alone_mib"]))
-    lines.append("| rustc's pre-codegen resident set | %s MB | `experiments/frontend-1m/map.json` |"
-                 % thousands(cmp["rustc_pre_codegen_mb"]))
-    lines.append("| under rustc's pre-codegen set | %s× | %s MB ÷ %s MB (the peak converted: "
-                 "%s MiB × 1.048576) |"
+    lines.append("| rustc's pre-codegen resident set | %s MiB | `experiments/frontend-1m/map.json` "
+                 "`pre_codegen_peak_mb`, which is kB ÷ 1024 |" % fmt(cmp["rustc_pre_codegen_mib"]))
+    lines.append("| under rustc's pre-codegen set | %s× | %s MiB ÷ %s MiB (MiB both sides: the "
+                 "same kB ÷ 1024 basis as this prototype's peak) |"
                  % (fmt_x(cmp["under_rustc_pre_codegen_x"]),
-                    thousands(cmp["rustc_pre_codegen_mb"]),
-                    fmt(round(cmp["max_over_stages_mib"] * 1.048576, 2)),
-                    fmt(cmp["max_over_stages_mib"])))
-    lines.append("| the 150 MB internal target | %s%% of it | %s MiB = %s MB ÷ 150.0 MB |" % (
-        fmt(cmp["of_the_target_pct"]), fmt(cmp["max_over_stages_mib"]),
-        fmt(round(cmp["max_over_stages_mib"] * MIB / 1e6, 2))))
-    lines.append("| the 832–851 MiB bar a 10× goal sets | %s× under | %s ÷ %s (MiB ÷ MiB) |" % (
-        fmt_x(cmp["under_the_bar_x"]), fmt(BAR_MIB[0]), fmt(cmp["max_over_stages_mib"])))
+                    fmt(cmp["rustc_pre_codegen_mib"]),
+                    fmt(cmp["max_over_stages_mib"], places=3)))
+    lines.append("| the 150 MB internal target | %s%% of it | %s MB ÷ 150.0 MB (decimal MB both "
+                 "sides: the peak converted) |" % (
+                     fmt(cmp["of_the_target_pct"]),
+                     fmt(round(cmp["max_over_stages_mib"] * MIB / 1e6, 2))))
+    lines.append("| the 832–851 MiB bar (a tenth of rustc's 1M peak) | %s× under | %s MiB ÷ %s MiB "
+                 "and %s MiB ÷ %s MiB |" % (
+                     fmt_x(cmp["under_the_bar_x"]), fmt(BAR_MIB[0]),
+                     fmt(cmp["max_over_stages_mib"], places=3), fmt(BAR_MIB[1]),
+                     fmt(cmp["max_over_stages_mib"], places=3)))
     lines.append("")
     lines.append(ONE_RUNG_BASIS + ".")
     lines.append("")
@@ -755,7 +766,33 @@ def render(artifact, text=False):
                                 summary["per_rung"][-1]["host"]))
         lines.append(sentence + ".")
         lines.append("")
+    non_store = [r for r in summary["per_rung"]
+                 if r.get("front_minus_store_mib") is not None
+                 and r.get("front_minus_store_share_pct") is not None]
+    if non_store:
+        lines.append("The non-store term — the composed peak minus the store's reserved arenas, "
+                     "`front_minus_store_mib` — is %s at %s, which is %s of that rung's "
+                     "composed peak (`front_minus_store_share_pct`)." % (
+                         _and([fmt(r["front_minus_store_mib"]) + " MiB" for r in non_store]),
+                         _and([tier_label(r["tier"]) for r in non_store]),
+                         _and([fmt(r["front_minus_store_share_pct"]) + "%" for r in non_store])))
+        lines.append("")
     return "\n".join(lines)
+
+
+def _unique(items):
+    seen, out = set(), []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _and(items):
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def tier_label(tier):
@@ -821,11 +858,16 @@ def main(argv=None):
         print(json.dumps(result, indent=1 if args.text else None))
         return 0 if result["ok"] else 2
     if args.command == "merge":
-        rows, fixtures, problems = [], {}, []
+        rows, fixtures, problems, origins = [], {}, [], []
         for path in [p.strip() for p in args.artifacts.split(",") if p.strip()]:
             part = json.load(open(path))
             rows += part.get("rows") or []
             fixtures.update(part.get("fixtures") or {})
+            # A merge of an artifact into itself re-derives its summary; it does
+            # not erase where the rows came from, so the origins accumulate and
+            # re-deriving twice lists the same sources once.
+            origins += (part.get("instrument") or {}).get("merged_from") or []
+            origins.append(path)
         for rung in summarize(rows, fixtures, None, problems)["per_rung"]:
             if not rung.get("max_over_stages_mib"):
                 problems.append("%s: no stage was measured" % rung["tier"])
@@ -845,11 +887,11 @@ def main(argv=None):
                 "tree_pss": "whole-tree Pss, %.3g ms sampler" % SAMPLE_INTERVAL_S,
                 "stages": [s for s, _ in STAGES + COMPARISON_STAGES],
                 "measured_stages_as_processes": True,
-                "rustc_reference": {"pre_codegen_mb": RUSTC_PRECODEGEN_MB,
+                "rustc_reference": {"pre_codegen_mib": RUSTC_PRECODEGEN_MIB,
                                     "peak_mib": list(RUSTC_PEAK_MIB),
                                     "bar_mib": list(BAR_MIB), "target_mb": TARGET_MB,
                                     "basis": ONE_RUNG_BASIS},
-                "merged_from": [p.strip() for p in args.artifacts.split(",") if p.strip()],
+                "merged_from": _unique(origins),
                 "reps": sorted({(r.get("rep") or 0) for r in rows if r.get("rep")}),
             },
             "fixtures": fixtures,
@@ -921,7 +963,7 @@ def main(argv=None):
             "reps": args.reps,
             "measured_stages_as_processes": True,
             "fork_floor": fork_floor,
-            "rustc_reference": {"pre_codegen_mb": RUSTC_PRECODEGEN_MB,
+            "rustc_reference": {"pre_codegen_mib": RUSTC_PRECODEGEN_MIB,
                                 "peak_mib": list(RUSTC_PEAK_MIB),
                                 "bar_mib": list(BAR_MIB), "target_mb": TARGET_MB,
                                 "basis": ONE_RUNG_BASIS},
