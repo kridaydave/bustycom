@@ -1,0 +1,2400 @@
+{
+ "tiers": [
+  250000,
+  500000,
+  1000000
+ ],
+ "rungs": {
+  "250000": {
+   "lines": 250000,
+   "fixture": {
+    "files": 2144,
+    "lines": 250000,
+    "source_bytes": 6325399,
+    "tree_digest": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d"
+   },
+   "runtime": {
+    "memtotal_mb": 12975,
+    "nproc": 2,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "hostname": "e8593aca5902",
+    "kernel": "6.6.159+",
+    "swap_mb": 0
+   },
+   "rustc": {
+    "path": "/root/.cargo/bin/rustc",
+    "verbose": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2"
+   },
+   "ledger": {
+    "floor_kb": 33272,
+    "points": [
+     {
+      "pass": "parse_crate",
+      "edge": "start",
+      "window": "floor",
+      "kb": 33272,
+      "own_delta_kb": 1732
+     },
+     {
+      "pass": "parse_crate",
+      "edge": "end",
+      "window": "parse",
+      "kb": 35004,
+      "own_delta_kb": 1732
+     },
+     {
+      "pass": "macro_expand_crate",
+      "edge": "end",
+      "window": "expand",
+      "kb": 419256,
+      "own_delta_kb": 379364
+     },
+     {
+      "pass": "resolve_postprocess",
+      "edge": "end",
+      "window": "resolve",
+      "kb": 512764,
+      "own_delta_kb": 0
+     },
+     {
+      "pass": "type_check_crate",
+      "edge": "start",
+      "window": "lower",
+      "kb": 627588,
+      "own_delta_kb": 184204
+     },
+     {
+      "pass": "type_check_crate",
+      "edge": "end",
+      "window": "typeck",
+      "kb": 811792,
+      "own_delta_kb": 184204
+     },
+     {
+      "pass": "MIR_borrow_checking",
+      "edge": "end",
+      "window": "mir",
+      "kb": 1306340,
+      "own_delta_kb": 494548
+     },
+     {
+      "pass": "misc_checking_3",
+      "edge": "end",
+      "window": "misc",
+      "kb": 1333712,
+      "own_delta_kb": 27372
+     },
+     {
+      "pass": "monomorphization_collector_graph_walk",
+      "edge": "end",
+      "window": "mono",
+      "kb": 1600288,
+      "own_delta_kb": 132152
+     },
+     {
+      "pass": "partition_and_assert_distinct_symbols",
+      "edge": "end",
+      "window": "symbols",
+      "kb": 1646640,
+      "own_delta_kb": 41152
+     },
+     {
+      "pass": "generate_crate_metadata",
+      "edge": "end",
+      "window": "metadata",
+      "kb": 1591620,
+      "own_delta_kb": 257908
+     },
+     {
+      "pass": "codegen_crate",
+      "edge": "start",
+      "window": "codegen_start",
+      "kb": 1591428,
+      "own_delta_kb": 587288
+     }
+    ],
+    "windows": [
+     {
+      "window": "parse",
+      "kb_at_edge": 35004,
+      "delta_kb": 1732,
+      "own_delta_kb": 1732,
+      "pass": "parse_crate",
+      "edge": "end",
+      "what": "source text, token streams, the source map's line tables"
+     },
+     {
+      "window": "expand",
+      "kb_at_edge": 419256,
+      "delta_kb": 384252,
+      "own_delta_kb": 379364,
+      "pass": "macro_expand_crate",
+      "edge": "end",
+      "what": "expanded AST: nodes, slice backing, idents, spans"
+     },
+     {
+      "window": "resolve",
+      "kb_at_edge": 512764,
+      "delta_kb": 93508,
+      "own_delta_kb": 0,
+      "pass": "resolve_postprocess",
+      "edge": "end",
+      "what": "name resolution: def maps, imports, and the decoded std metadata it loads"
+     },
+     {
+      "window": "lower",
+      "kb_at_edge": 627588,
+      "delta_kb": 114824,
+      "own_delta_kb": 184204,
+      "pass": "type_check_crate",
+      "edge": "start",
+      "what": "HIR lowering, net: the AST is dropped module by module as HIR is built"
+     },
+     {
+      "window": "typeck",
+      "kb_at_edge": 811792,
+      "delta_kb": 184204,
+      "own_delta_kb": 184204,
+      "pass": "type_check_crate",
+      "edge": "end",
+      "what": "type checking: `Ty` interner, inference tables, `TypeckResults`"
+     },
+     {
+      "window": "mir",
+      "kb_at_edge": 1306340,
+      "delta_kb": 494548,
+      "own_delta_kb": 494548,
+      "pass": "MIR_borrow_checking",
+      "edge": "end",
+      "what": "MIR build and borrow checking: bodies, CFGs, borrow sets"
+     },
+     {
+      "window": "misc",
+      "kb_at_edge": 1333712,
+      "delta_kb": 27372,
+      "own_delta_kb": 27372,
+      "pass": "misc_checking_3",
+      "edge": "end",
+      "what": "lints, privacy, and the leftover analysis passes"
+     },
+     {
+      "window": "mono",
+      "kb_at_edge": 1600288,
+      "delta_kb": 266576,
+      "own_delta_kb": 132152,
+      "pass": "monomorphization_collector_graph_walk",
+      "edge": "end",
+      "what": "monomorphisation collection: instances, symbol names, mono items"
+     },
+     {
+      "window": "symbols",
+      "kb_at_edge": 1646640,
+      "delta_kb": 46352,
+      "own_delta_kb": 41152,
+      "pass": "partition_and_assert_distinct_symbols",
+      "edge": "end",
+      "what": "symbol table and CGU partition"
+     },
+     {
+      "window": "metadata",
+      "kb_at_edge": 1591620,
+      "delta_kb": -55020,
+      "own_delta_kb": 257908,
+      "pass": "generate_crate_metadata",
+      "edge": "end",
+      "what": "rmeta encode: sections built, then freed"
+     },
+     {
+      "window": "codegen_start",
+      "kb_at_edge": 1591428,
+      "delta_kb": -192,
+      "own_delta_kb": 587288,
+      "pass": "codegen_crate",
+      "edge": "start",
+      "what": "the boundary itself: RSS when `codegen_crate` starts"
+     }
+    ],
+    "pre_codegen_peak_kb": 1646640,
+    "peak_at": "partition_and_assert_distinct_symbols",
+    "peak_window": "symbols",
+    "codegen_start_kb": 1591428
+   },
+   "rows": [
+    {
+     "class": "the rustc process itself: loader, argv, the driver's own allocations",
+     "mb": 32.5,
+     "kb": 33272,
+     "share_pct": 2.02,
+     "window": "floor",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary at `parse_crate` start",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "the store is a different process; this floor is rustc's own"
+    },
+    {
+     "class": "source text, token streams, the source map's line tables",
+     "mb": 1.7,
+     "kb": 1732,
+     "share_pct": 0.11,
+     "window": "parse",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`files` holds the file table and `strings` the text; token streams are not held at all",
+     "own_delta_mb": 1.7
+    },
+    {
+     "class": "expanded AST -- nodes",
+     "mb": 95.2,
+     "kb": 97526,
+     "share_pct": 5.92,
+     "window": "expand",
+     "live_at_peak": true,
+     "instrument": "-Zinput-stats: count x size_of over every AST node",
+     "label": "measured",
+     "named_class": true,
+     "store": "new",
+     "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
+     "own_delta_mb": 370.5
+    },
+    {
+     "class": "expanded AST -- slice backing, idents, spans",
+     "mb": 280.0,
+     "kb": 286726,
+     "share_pct": 17.41,
+     "window": "expand",
+     "live_at_peak": true,
+     "instrument": "expand window (time-passes) minus the AST node row",
+     "label": "measured (difference of two measured readings)",
+     "named_class": false,
+     "store": "new",
+     "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
+     "own_delta_mb": 370.5
+    },
+    {
+     "class": "name resolution: def maps, imports, and the decoded std metadata it loads",
+     "mb": 91.3,
+     "kb": 93508,
+     "share_pct": 5.68,
+     "window": "resolve",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it",
+     "own_delta_mb": 0.0
+    },
+    {
+     "class": "HIR -- nodes",
+     "mb": 121.7,
+     "kb": 124660,
+     "share_pct": 7.57,
+     "window": "lower",
+     "live_at_peak": true,
+     "instrument": "-Zinput-stats: count x size_of over every HIR node",
+     "label": "measured",
+     "named_class": true,
+     "store": "new",
+     "store_note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+     "own_delta_mb": 179.9
+    },
+    {
+     "class": "HIR -- storage the node count does not name, net of the AST freed in the same window",
+     "mb": -9.6,
+     "kb": -9836,
+     "share_pct": -0.6,
+     "window": "lower",
+     "live_at_peak": true,
+     "instrument": "lower window (time-passes) minus the HIR node row; a negative value means the AST freed here was larger than that storage, and the two cannot be separated further",
+     "label": "measured (difference of two measured readings)",
+     "named_class": false,
+     "store": "new",
+     "store_note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+     "own_delta_mb": 179.9
+    },
+    {
+     "class": "type checking: `Ty` interner, inference tables, `TypeckResults`",
+     "mb": 179.9,
+     "kb": 184204,
+     "share_pct": 11.19,
+     "window": "typeck",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row",
+     "own_delta_mb": 179.9
+    },
+    {
+     "class": "MIR build and borrow checking: bodies, CFGs, borrow sets",
+     "mb": 483.0,
+     "kb": 494548,
+     "share_pct": 30.04,
+     "window": "mir",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+     "own_delta_mb": 483.0
+    },
+    {
+     "class": "lints, privacy, and the leftover analysis passes",
+     "mb": 26.7,
+     "kb": 27372,
+     "share_pct": 1.66,
+     "window": "misc",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "lint and privacy state is rustc's, and has no store row",
+     "own_delta_mb": 26.7
+    },
+    {
+     "class": "monomorphisation collection: instances, symbol names, mono items",
+     "mb": 260.3,
+     "kb": 266576,
+     "share_pct": 16.19,
+     "window": "mono",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them",
+     "own_delta_mb": 129.1
+    },
+    {
+     "class": "symbol table and CGU partition",
+     "mb": 45.3,
+     "kb": 46352,
+     "share_pct": 2.82,
+     "window": "symbols",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process",
+     "own_delta_mb": 40.2
+    },
+    {
+     "class": "rmeta encode: sections built, then freed",
+     "mb": -53.7,
+     "kb": -55020,
+     "share_pct": -3.34,
+     "window": "metadata",
+     "live_at_peak": false,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts",
+     "own_delta_mb": 251.9
+    }
+   ],
+   "pre_codegen_peak_mb": 1608.0,
+   "pre_codegen_peak_pct_of_ledger_arm_peak": 68.86,
+   "ledger_arm_peak_mb": 2335.2,
+   "process_peak_mb": 2388.6,
+   "process_peak_arm": "rlib",
+   "sampler_agreement_pct": 0.312,
+   "frontend_arm_peak_mb": 2335.2,
+   "metadata_arm_peak_mb": 1359.7,
+   "gap_to_process_peak_mb": 780.6,
+   "sum_of_live_rows_mb": 1608.0,
+   "remainder_mb": 0.0,
+   "unattributed_by_class_mb": 1391.1,
+   "coverage": {
+    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "point": {
+     "lines": 1000000,
+     "files": 8570,
+     "reserved_bytes": 111462744,
+     "payload_bytes": 99649502,
+     "hir_arena_bytes": 79552496,
+     "hir_arena_bytes_scaled": 52182160,
+     "reserved_bytes_scaled": 84092408,
+     "hir_nodes_without_paths": 3261385,
+     "body_arena_bytes": 9129628,
+     "bodies": 104526,
+     "type_arena_bytes": 3408180,
+     "def_index_bytes": 13995248,
+     "strings_bytes": 5308416,
+     "files_bytes": 68560,
+     "preds_bytes": 216
+    },
+    "rows": [
+     {
+      "class": "the rustc process itself",
+      "mb": 32.5,
+      "window": "floor",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the store's process is a separate program; this floor is rustc's"
+     },
+     {
+      "class": "source text, token streams, the source map's line tables",
+      "mb": 1.7,
+      "window": "parse",
+      "live_at_peak": true,
+      "store_rows": [
+       "files_bytes",
+       "strings_bytes"
+      ],
+      "store_mb": 5.38,
+      "store_covered": true,
+      "ratio": 0.3,
+      "note": "`files` holds the file table and `strings` the text; token streams are not held at all"
+     },
+     {
+      "class": "expanded AST",
+      "mb": 375.2,
+      "window": "expand",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row"
+     },
+     {
+      "class": "name resolution",
+      "mb": 91.3,
+      "window": "resolve",
+      "live_at_peak": true,
+      "store_rows": [
+       "def_index_bytes"
+      ],
+      "store_mb": 14.0,
+      "store_covered": true,
+      "ratio": 6.5,
+      "note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it"
+     },
+     {
+      "class": "HIR lowering, net",
+      "mb": 112.1,
+      "window": "lower",
+      "live_at_peak": true,
+      "store_rows": [
+       "hir_arena_bytes"
+      ],
+      "store_mb": 79.55,
+      "store_covered": true,
+      "ratio": 1.4,
+      "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+      "store_count": 3261385,
+      "store_bytes_per_item": 24.4
+     },
+     {
+      "class": "type checking",
+      "mb": 179.9,
+      "window": "typeck",
+      "live_at_peak": true,
+      "store_rows": [
+       "type_arena_bytes",
+       "preds_bytes"
+      ],
+      "store_mb": 3.41,
+      "store_covered": true,
+      "ratio": 52.8,
+      "note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row"
+     },
+     {
+      "class": "MIR build and borrow checking",
+      "mb": 483.0,
+      "window": "mir",
+      "live_at_peak": true,
+      "store_rows": [
+       "body_arena_bytes"
+      ],
+      "store_mb": 9.13,
+      "store_covered": true,
+      "ratio": 52.9,
+      "note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+      "store_count": 104526,
+      "store_bytes_per_item": 87.3
+     },
+     {
+      "class": "lints, privacy, and the leftover analysis passes",
+      "mb": 26.7,
+      "window": "misc",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "lint and privacy state is rustc's, and has no store row"
+     },
+     {
+      "class": "monomorphisation collection",
+      "mb": 260.3,
+      "window": "mono",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them"
+     },
+     {
+      "class": "symbol table and CGU partition",
+      "mb": 45.3,
+      "window": "symbols",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"
+     },
+     {
+      "class": "rmeta encode",
+      "mb": -53.7,
+      "window": "metadata",
+      "live_at_peak": false,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"
+     }
+    ]
+   },
+   "transient_rows_mb": -53.7,
+   "metadata_sections": {
+    "tables": 11025139,
+    "def-ids": 5457896,
+    "def-path-hash-map": 3407924,
+    "hygiene": 1665265,
+    "def-path-table": 1110985,
+    "impls": 981085,
+    "source-map": 637638,
+    "mir": 479520,
+    "dep": 910,
+    "final": 514,
+    "preamble": 53,
+    "traits": 2,
+    "target-modifiers": 0,
+    "exported-symbols": 0,
+    "exportable-items": 0,
+    "debugger-visualizers": 0,
+    "proc-macro-data": 0,
+    "interpret-alloc-index": 0,
+    "incoherent-impls": 0,
+    "foreign-modules": 0,
+    "native-libs": 0,
+    "diagnostic-items": 0,
+    "stripped-cfg-items": 0,
+    "lang-items": 0,
+    "stability-implications": 0,
+    "lib-features": 0,
+    "externally-implementable-items": 0
+   },
+   "metadata_sections_total_bytes": 24766931,
+   "self_profile": {
+    "arm": "frontend",
+    "labels": 1793,
+    "profile_bytes": 427993012,
+    "table_names_present": 55,
+    "table_names_missing": [
+     "codegen_to_LLVM_IR",
+     "total"
+    ]
+   },
+   "ledger_arm": "frontend_no_profile",
+   "repeatability": {
+    "arms": [
+     "frontend_no_profile",
+     "frontend"
+    ],
+    "window_diffs_mb": {
+     "parse": 0.1,
+     "expand": -1.8,
+     "resolve": 0.0,
+     "lower": -5.8,
+     "typeck": 10.8,
+     "mir": -46.4,
+     "misc": -0.3,
+     "mono": 1.2,
+     "symbols": -2.5,
+     "metadata": 5.3,
+     "codegen_start": 0.0
+    },
+    "max_abs_diff_mb": 46.4,
+    "peak_diff_mb": -46.5
+   },
+   "profiler_cost_mb": 46.5,
+   "pass_table": {
+    "rows_present": 57,
+    "rows_in_file": 57,
+    "rows_unparseable": 0,
+    "drop_ast_rows": 1,
+    "codegen_rows_in_table": 4,
+    "distinct_passes": 57,
+    "pass_names": [
+     "parse_crate",
+     "crate_injection",
+     "expand_crate",
+     "check_unused_macros",
+     "macro_expand_crate",
+     "maybe_building_test_harness",
+     "AST_validation",
+     "maybe_create_a_macro_crate",
+     "finalize_imports",
+     "compute_effective_visibilities",
+     "lint_reexports",
+     "finalize_macro_resolutions",
+     "late_resolve_crate",
+     "resolve_main",
+     "resolve_check_unused",
+     "resolve_report_errors",
+     "resolve_postprocess",
+     "resolve_crate",
+     "write_dep_info",
+     "complete_gated_feature_checking",
+     "drop_ast",
+     "looking_for_entry_point",
+     "check_externally_implementable_items",
+     "looking_for_derive_registrar",
+     "unused_lib_feature_checking",
+     "misc_checking_1",
+     "emit_ast_lowering_delayed_lints",
+     "coherence_checking",
+     "type_check_crate",
+     "MIR_borrow_checking",
+     "layout_testing",
+     "abi_testing",
+     "crate_lints",
+     "module_lints",
+     "lint_checking",
+     "privacy_checking_modules",
+     "check_lint_expectations",
+     "misc_checking_3",
+     "monomorphization_collector_root_collections",
+     "monomorphization_collector_graph_walk",
+     "partition_and_assert_distinct_symbols",
+     "generate_crate_metadata",
+     "find_cgu_reuse",
+     "codegen_to_LLVM_IR",
+     "codegen_crate",
+     "serialize_dep_graph",
+     "LLVM_passes",
+     "join_worker_thread",
+     "finish_ongoing_codegen",
+     "serialize_work_products",
+     "link_binary_check_files_are_writeable",
+     "link_rlib",
+     "link_binary_remove_temps",
+     "link_binary",
+     "link_crate",
+     "link",
+     "total"
+    ],
+    "stderr_bytes": 14415,
+    "stderr_sha256": "bb5cbdd156359b6560ee8a92bb3dbbb804a69cd44f0ea977264f9c880032e80d"
+   }
+  },
+  "500000": {
+   "lines": 500000,
+   "fixture": {
+    "files": 4287,
+    "lines": 500000,
+    "source_bytes": 12720338,
+    "tree_digest": "7ce42942089533e923d4b9f934191743a9291c4f88389402387c7d4837cb38c1"
+   },
+   "runtime": {
+    "memtotal_mb": 12975,
+    "nproc": 2,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "hostname": "e8593aca5902",
+    "kernel": "6.6.159+",
+    "swap_mb": 0
+   },
+   "rustc": {
+    "path": "/root/.cargo/bin/rustc",
+    "verbose": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2"
+   },
+   "ledger": {
+    "floor_kb": 33296,
+    "points": [
+     {
+      "pass": "parse_crate",
+      "edge": "start",
+      "window": "floor",
+      "kb": 33296,
+      "own_delta_kb": 1728
+     },
+     {
+      "pass": "parse_crate",
+      "edge": "end",
+      "window": "parse",
+      "kb": 35024,
+      "own_delta_kb": 1728
+     },
+     {
+      "pass": "macro_expand_crate",
+      "edge": "end",
+      "window": "expand",
+      "kb": 770204,
+      "own_delta_kb": 730308
+     },
+     {
+      "pass": "resolve_postprocess",
+      "edge": "end",
+      "window": "resolve",
+      "kb": 952536,
+      "own_delta_kb": 0
+     },
+     {
+      "pass": "type_check_crate",
+      "edge": "start",
+      "window": "lower",
+      "kb": 1192424,
+      "own_delta_kb": 291476
+     },
+     {
+      "pass": "type_check_crate",
+      "edge": "end",
+      "window": "typeck",
+      "kb": 1483900,
+      "own_delta_kb": 291476
+     },
+     {
+      "pass": "MIR_borrow_checking",
+      "edge": "end",
+      "window": "mir",
+      "kb": 2519264,
+      "own_delta_kb": 1035364
+     },
+     {
+      "pass": "misc_checking_3",
+      "edge": "end",
+      "window": "misc",
+      "kb": 2574300,
+      "own_delta_kb": 55036
+     },
+     {
+      "pass": "monomorphization_collector_graph_walk",
+      "edge": "end",
+      "window": "mono",
+      "kb": 3092008,
+      "own_delta_kb": 252608
+     },
+     {
+      "pass": "partition_and_assert_distinct_symbols",
+      "edge": "end",
+      "window": "symbols",
+      "kb": 3182620,
+      "own_delta_kb": 80320
+     },
+     {
+      "pass": "generate_crate_metadata",
+      "edge": "end",
+      "window": "metadata",
+      "kb": 3041636,
+      "own_delta_kb": 467336
+     },
+     {
+      "pass": "codegen_crate",
+      "edge": "start",
+      "window": "codegen_start",
+      "kb": 3041452,
+      "own_delta_kb": 1100348
+     }
+    ],
+    "windows": [
+     {
+      "window": "parse",
+      "kb_at_edge": 35024,
+      "delta_kb": 1728,
+      "own_delta_kb": 1728,
+      "pass": "parse_crate",
+      "edge": "end",
+      "what": "source text, token streams, the source map's line tables"
+     },
+     {
+      "window": "expand",
+      "kb_at_edge": 770204,
+      "delta_kb": 735180,
+      "own_delta_kb": 730308,
+      "pass": "macro_expand_crate",
+      "edge": "end",
+      "what": "expanded AST: nodes, slice backing, idents, spans"
+     },
+     {
+      "window": "resolve",
+      "kb_at_edge": 952536,
+      "delta_kb": 182332,
+      "own_delta_kb": 0,
+      "pass": "resolve_postprocess",
+      "edge": "end",
+      "what": "name resolution: def maps, imports, and the decoded std metadata it loads"
+     },
+     {
+      "window": "lower",
+      "kb_at_edge": 1192424,
+      "delta_kb": 239888,
+      "own_delta_kb": 291476,
+      "pass": "type_check_crate",
+      "edge": "start",
+      "what": "HIR lowering, net: the AST is dropped module by module as HIR is built"
+     },
+     {
+      "window": "typeck",
+      "kb_at_edge": 1483900,
+      "delta_kb": 291476,
+      "own_delta_kb": 291476,
+      "pass": "type_check_crate",
+      "edge": "end",
+      "what": "type checking: `Ty` interner, inference tables, `TypeckResults`"
+     },
+     {
+      "window": "mir",
+      "kb_at_edge": 2519264,
+      "delta_kb": 1035364,
+      "own_delta_kb": 1035364,
+      "pass": "MIR_borrow_checking",
+      "edge": "end",
+      "what": "MIR build and borrow checking: bodies, CFGs, borrow sets"
+     },
+     {
+      "window": "misc",
+      "kb_at_edge": 2574300,
+      "delta_kb": 55036,
+      "own_delta_kb": 55036,
+      "pass": "misc_checking_3",
+      "edge": "end",
+      "what": "lints, privacy, and the leftover analysis passes"
+     },
+     {
+      "window": "mono",
+      "kb_at_edge": 3092008,
+      "delta_kb": 517708,
+      "own_delta_kb": 252608,
+      "pass": "monomorphization_collector_graph_walk",
+      "edge": "end",
+      "what": "monomorphisation collection: instances, symbol names, mono items"
+     },
+     {
+      "window": "symbols",
+      "kb_at_edge": 3182620,
+      "delta_kb": 90612,
+      "own_delta_kb": 80320,
+      "pass": "partition_and_assert_distinct_symbols",
+      "edge": "end",
+      "what": "symbol table and CGU partition"
+     },
+     {
+      "window": "metadata",
+      "kb_at_edge": 3041636,
+      "delta_kb": -140984,
+      "own_delta_kb": 467336,
+      "pass": "generate_crate_metadata",
+      "edge": "end",
+      "what": "rmeta encode: sections built, then freed"
+     },
+     {
+      "window": "codegen_start",
+      "kb_at_edge": 3041452,
+      "delta_kb": -184,
+      "own_delta_kb": 1100348,
+      "pass": "codegen_crate",
+      "edge": "start",
+      "what": "the boundary itself: RSS when `codegen_crate` starts"
+     }
+    ],
+    "pre_codegen_peak_kb": 3182620,
+    "peak_at": "partition_and_assert_distinct_symbols",
+    "peak_window": "symbols",
+    "codegen_start_kb": 3041452
+   },
+   "rows": [
+    {
+     "class": "the rustc process itself: loader, argv, the driver's own allocations",
+     "mb": 32.5,
+     "kb": 33296,
+     "share_pct": 1.05,
+     "window": "floor",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary at `parse_crate` start",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "the store is a different process; this floor is rustc's own"
+    },
+    {
+     "class": "source text, token streams, the source map's line tables",
+     "mb": 1.7,
+     "kb": 1728,
+     "share_pct": 0.05,
+     "window": "parse",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`files` holds the file table and `strings` the text; token streams are not held at all",
+     "own_delta_mb": 1.7
+    },
+    {
+     "class": "expanded AST -- nodes",
+     "mb": 190.6,
+     "kb": 195130,
+     "share_pct": 6.13,
+     "window": "expand",
+     "live_at_peak": true,
+     "instrument": "-Zinput-stats: count x size_of over every AST node",
+     "label": "measured",
+     "named_class": true,
+     "store": "new",
+     "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
+     "own_delta_mb": 713.2
+    },
+    {
+     "class": "expanded AST -- slice backing, idents, spans",
+     "mb": 527.4,
+     "kb": 540050,
+     "share_pct": 16.97,
+     "window": "expand",
+     "live_at_peak": true,
+     "instrument": "expand window (time-passes) minus the AST node row",
+     "label": "measured (difference of two measured readings)",
+     "named_class": false,
+     "store": "new",
+     "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
+     "own_delta_mb": 713.2
+    },
+    {
+     "class": "name resolution: def maps, imports, and the decoded std metadata it loads",
+     "mb": 178.1,
+     "kb": 182332,
+     "share_pct": 5.73,
+     "window": "resolve",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it",
+     "own_delta_mb": 0.0
+    },
+    {
+     "class": "HIR -- nodes",
+     "mb": 243.6,
+     "kb": 249419,
+     "share_pct": 7.84,
+     "window": "lower",
+     "live_at_peak": true,
+     "instrument": "-Zinput-stats: count x size_of over every HIR node",
+     "label": "measured",
+     "named_class": true,
+     "store": "new",
+     "store_note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+     "own_delta_mb": 284.6
+    },
+    {
+     "class": "HIR -- storage the node count does not name, net of the AST freed in the same window",
+     "mb": -9.3,
+     "kb": -9531,
+     "share_pct": -0.3,
+     "window": "lower",
+     "live_at_peak": true,
+     "instrument": "lower window (time-passes) minus the HIR node row; a negative value means the AST freed here was larger than that storage, and the two cannot be separated further",
+     "label": "measured (difference of two measured readings)",
+     "named_class": false,
+     "store": "new",
+     "store_note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+     "own_delta_mb": 284.6
+    },
+    {
+     "class": "type checking: `Ty` interner, inference tables, `TypeckResults`",
+     "mb": 284.6,
+     "kb": 291476,
+     "share_pct": 9.16,
+     "window": "typeck",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row",
+     "own_delta_mb": 284.6
+    },
+    {
+     "class": "MIR build and borrow checking: bodies, CFGs, borrow sets",
+     "mb": 1011.1,
+     "kb": 1035364,
+     "share_pct": 32.53,
+     "window": "mir",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+     "own_delta_mb": 1011.1
+    },
+    {
+     "class": "lints, privacy, and the leftover analysis passes",
+     "mb": 53.7,
+     "kb": 55036,
+     "share_pct": 1.73,
+     "window": "misc",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "lint and privacy state is rustc's, and has no store row",
+     "own_delta_mb": 53.7
+    },
+    {
+     "class": "monomorphisation collection: instances, symbol names, mono items",
+     "mb": 505.6,
+     "kb": 517708,
+     "share_pct": 16.27,
+     "window": "mono",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them",
+     "own_delta_mb": 246.7
+    },
+    {
+     "class": "symbol table and CGU partition",
+     "mb": 88.5,
+     "kb": 90612,
+     "share_pct": 2.85,
+     "window": "symbols",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process",
+     "own_delta_mb": 78.4
+    },
+    {
+     "class": "rmeta encode: sections built, then freed",
+     "mb": -137.7,
+     "kb": -140984,
+     "share_pct": -4.43,
+     "window": "metadata",
+     "live_at_peak": false,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts",
+     "own_delta_mb": 456.4
+    }
+   ],
+   "pre_codegen_peak_mb": 3108.0,
+   "pre_codegen_peak_pct_of_ledger_arm_peak": 69.43,
+   "ledger_arm_peak_mb": 4476.2,
+   "process_peak_mb": 4406.9,
+   "process_peak_arm": "rlib",
+   "sampler_agreement_pct": 0.572,
+   "frontend_arm_peak_mb": 4476.2,
+   "metadata_arm_peak_mb": 2630.0,
+   "gap_to_process_peak_mb": 1298.9,
+   "sum_of_live_rows_mb": 3108.1,
+   "remainder_mb": -0.1,
+   "unattributed_by_class_mb": 2673.9,
+   "coverage": {
+    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "point": {
+     "lines": 1000000,
+     "files": 8570,
+     "reserved_bytes": 111462744,
+     "payload_bytes": 99649502,
+     "hir_arena_bytes": 79552496,
+     "hir_arena_bytes_scaled": 52182160,
+     "reserved_bytes_scaled": 84092408,
+     "hir_nodes_without_paths": 3261385,
+     "body_arena_bytes": 9129628,
+     "bodies": 104526,
+     "type_arena_bytes": 3408180,
+     "def_index_bytes": 13995248,
+     "strings_bytes": 5308416,
+     "files_bytes": 68560,
+     "preds_bytes": 216
+    },
+    "rows": [
+     {
+      "class": "the rustc process itself",
+      "mb": 32.5,
+      "window": "floor",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the store's process is a separate program; this floor is rustc's"
+     },
+     {
+      "class": "source text, token streams, the source map's line tables",
+      "mb": 1.7,
+      "window": "parse",
+      "live_at_peak": true,
+      "store_rows": [
+       "files_bytes",
+       "strings_bytes"
+      ],
+      "store_mb": 5.38,
+      "store_covered": true,
+      "ratio": 0.3,
+      "note": "`files` holds the file table and `strings` the text; token streams are not held at all"
+     },
+     {
+      "class": "expanded AST",
+      "mb": 718.0,
+      "window": "expand",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row"
+     },
+     {
+      "class": "name resolution",
+      "mb": 178.1,
+      "window": "resolve",
+      "live_at_peak": true,
+      "store_rows": [
+       "def_index_bytes"
+      ],
+      "store_mb": 14.0,
+      "store_covered": true,
+      "ratio": 12.7,
+      "note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it"
+     },
+     {
+      "class": "HIR lowering, net",
+      "mb": 234.3,
+      "window": "lower",
+      "live_at_peak": true,
+      "store_rows": [
+       "hir_arena_bytes"
+      ],
+      "store_mb": 79.55,
+      "store_covered": true,
+      "ratio": 2.9,
+      "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+      "store_count": 3261385,
+      "store_bytes_per_item": 24.4
+     },
+     {
+      "class": "type checking",
+      "mb": 284.6,
+      "window": "typeck",
+      "live_at_peak": true,
+      "store_rows": [
+       "type_arena_bytes",
+       "preds_bytes"
+      ],
+      "store_mb": 3.41,
+      "store_covered": true,
+      "ratio": 83.5,
+      "note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row"
+     },
+     {
+      "class": "MIR build and borrow checking",
+      "mb": 1011.1,
+      "window": "mir",
+      "live_at_peak": true,
+      "store_rows": [
+       "body_arena_bytes"
+      ],
+      "store_mb": 9.13,
+      "store_covered": true,
+      "ratio": 110.7,
+      "note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+      "store_count": 104526,
+      "store_bytes_per_item": 87.3
+     },
+     {
+      "class": "lints, privacy, and the leftover analysis passes",
+      "mb": 53.7,
+      "window": "misc",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "lint and privacy state is rustc's, and has no store row"
+     },
+     {
+      "class": "monomorphisation collection",
+      "mb": 505.6,
+      "window": "mono",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them"
+     },
+     {
+      "class": "symbol table and CGU partition",
+      "mb": 88.5,
+      "window": "symbols",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"
+     },
+     {
+      "class": "rmeta encode",
+      "mb": -137.7,
+      "window": "metadata",
+      "live_at_peak": false,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"
+     }
+    ]
+   },
+   "transient_rows_mb": -137.7,
+   "metadata_sections": {
+    "tables": 22058311,
+    "def-ids": 11160387,
+    "def-path-hash-map": 6815796,
+    "hygiene": 3351265,
+    "def-path-table": 2266538,
+    "impls": 2013061,
+    "source-map": 1277398,
+    "mir": 959520,
+    "dep": 910,
+    "final": 518,
+    "preamble": 53,
+    "traits": 2,
+    "target-modifiers": 0,
+    "exported-symbols": 0,
+    "exportable-items": 0,
+    "debugger-visualizers": 0,
+    "proc-macro-data": 0,
+    "interpret-alloc-index": 0,
+    "incoherent-impls": 0,
+    "foreign-modules": 0,
+    "native-libs": 0,
+    "diagnostic-items": 0,
+    "stripped-cfg-items": 0,
+    "lang-items": 0,
+    "stability-implications": 0,
+    "lib-features": 0,
+    "externally-implementable-items": 0
+   },
+   "metadata_sections_total_bytes": 49903759,
+   "self_profile": {
+    "arm": "frontend",
+    "labels": 1871,
+    "profile_bytes": 855526178,
+    "table_names_present": 55,
+    "table_names_missing": [
+     "codegen_to_LLVM_IR",
+     "total"
+    ]
+   },
+   "ledger_arm": "frontend_no_profile",
+   "repeatability": {
+    "arms": [
+     "frontend_no_profile",
+     "frontend"
+    ],
+    "window_diffs_mb": {
+     "parse": 0.1,
+     "expand": -4.8,
+     "resolve": 0.8,
+     "lower": -7.1,
+     "typeck": -34.7,
+     "mir": -37.3,
+     "misc": -0.2,
+     "mono": -5.6,
+     "symbols": 0.8,
+     "metadata": 1.4,
+     "codegen_start": 0.0
+    },
+    "max_abs_diff_mb": 37.3,
+    "peak_diff_mb": -59.3
+   },
+   "profiler_cost_mb": 59.3,
+   "pass_table": {
+    "rows_present": 57,
+    "rows_in_file": 57,
+    "rows_unparseable": 0,
+    "drop_ast_rows": 1,
+    "codegen_rows_in_table": 4,
+    "distinct_passes": 57,
+    "pass_names": [
+     "parse_crate",
+     "crate_injection",
+     "expand_crate",
+     "check_unused_macros",
+     "macro_expand_crate",
+     "maybe_building_test_harness",
+     "AST_validation",
+     "maybe_create_a_macro_crate",
+     "finalize_imports",
+     "compute_effective_visibilities",
+     "lint_reexports",
+     "finalize_macro_resolutions",
+     "late_resolve_crate",
+     "resolve_main",
+     "resolve_check_unused",
+     "resolve_report_errors",
+     "resolve_postprocess",
+     "resolve_crate",
+     "write_dep_info",
+     "complete_gated_feature_checking",
+     "drop_ast",
+     "looking_for_entry_point",
+     "check_externally_implementable_items",
+     "looking_for_derive_registrar",
+     "unused_lib_feature_checking",
+     "misc_checking_1",
+     "emit_ast_lowering_delayed_lints",
+     "coherence_checking",
+     "type_check_crate",
+     "MIR_borrow_checking",
+     "layout_testing",
+     "abi_testing",
+     "crate_lints",
+     "module_lints",
+     "lint_checking",
+     "privacy_checking_modules",
+     "check_lint_expectations",
+     "misc_checking_3",
+     "monomorphization_collector_root_collections",
+     "monomorphization_collector_graph_walk",
+     "partition_and_assert_distinct_symbols",
+     "generate_crate_metadata",
+     "find_cgu_reuse",
+     "codegen_to_LLVM_IR",
+     "codegen_crate",
+     "serialize_dep_graph",
+     "LLVM_passes",
+     "join_worker_thread",
+     "finish_ongoing_codegen",
+     "serialize_work_products",
+     "link_binary_check_files_are_writeable",
+     "link_rlib",
+     "link_binary_remove_temps",
+     "link_binary",
+     "link_crate",
+     "link",
+     "total"
+    ],
+    "stderr_bytes": 14453,
+    "stderr_sha256": "d3f3bf43e905f1b50dbac64191ccf7546a58696d83296619ddcab90f9169344b"
+   }
+  },
+  "1000000": {
+   "lines": 1000000,
+   "fixture": {
+    "files": 8570,
+    "lines": 1000000,
+    "source_bytes": 25541624,
+    "tree_digest": "cc9105bc391c117fd3d42b92220c75a85f1c2c63ce28d88e0892d53d6b37b816"
+   },
+   "runtime": {
+    "memtotal_mb": 12975,
+    "nproc": 2,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "hostname": "e8593aca5902",
+    "kernel": "6.6.159+",
+    "swap_mb": 0
+   },
+   "rustc": {
+    "path": "/root/.cargo/bin/rustc",
+    "verbose": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2"
+   },
+   "ledger": {
+    "floor_kb": 33288,
+    "points": [
+     {
+      "pass": "parse_crate",
+      "edge": "start",
+      "window": "floor",
+      "kb": 33288,
+      "own_delta_kb": 1732
+     },
+     {
+      "pass": "parse_crate",
+      "edge": "end",
+      "window": "parse",
+      "kb": 35020,
+      "own_delta_kb": 1732
+     },
+     {
+      "pass": "macro_expand_crate",
+      "edge": "end",
+      "window": "expand",
+      "kb": 1493380,
+      "own_delta_kb": 1453476
+     },
+     {
+      "pass": "resolve_postprocess",
+      "edge": "end",
+      "window": "resolve",
+      "kb": 1849624,
+      "own_delta_kb": 0
+     },
+     {
+      "pass": "type_check_crate",
+      "edge": "start",
+      "window": "lower",
+      "kb": 2213632,
+      "own_delta_kb": 675216
+     },
+     {
+      "pass": "type_check_crate",
+      "edge": "end",
+      "window": "typeck",
+      "kb": 2888848,
+      "own_delta_kb": 675216
+     },
+     {
+      "pass": "MIR_borrow_checking",
+      "edge": "end",
+      "window": "mir",
+      "kb": 4955964,
+      "own_delta_kb": 2067116
+     },
+     {
+      "pass": "misc_checking_3",
+      "edge": "end",
+      "window": "misc",
+      "kb": 5059636,
+      "own_delta_kb": 103672
+     },
+     {
+      "pass": "monomorphization_collector_graph_walk",
+      "edge": "end",
+      "window": "mono",
+      "kb": 6077936,
+      "own_delta_kb": 497480
+     },
+     {
+      "pass": "partition_and_assert_distinct_symbols",
+      "edge": "end",
+      "window": "symbols",
+      "kb": 6239788,
+      "own_delta_kb": 150224
+     },
+     {
+      "pass": "generate_crate_metadata",
+      "edge": "end",
+      "window": "metadata",
+      "kb": 5926544,
+      "own_delta_kb": 866908
+     },
+     {
+      "pass": "codegen_crate",
+      "edge": "start",
+      "window": "codegen_start",
+      "kb": 5926356,
+      "own_delta_kb": 2183820
+     }
+    ],
+    "windows": [
+     {
+      "window": "parse",
+      "kb_at_edge": 35020,
+      "delta_kb": 1732,
+      "own_delta_kb": 1732,
+      "pass": "parse_crate",
+      "edge": "end",
+      "what": "source text, token streams, the source map's line tables"
+     },
+     {
+      "window": "expand",
+      "kb_at_edge": 1493380,
+      "delta_kb": 1458360,
+      "own_delta_kb": 1453476,
+      "pass": "macro_expand_crate",
+      "edge": "end",
+      "what": "expanded AST: nodes, slice backing, idents, spans"
+     },
+     {
+      "window": "resolve",
+      "kb_at_edge": 1849624,
+      "delta_kb": 356244,
+      "own_delta_kb": 0,
+      "pass": "resolve_postprocess",
+      "edge": "end",
+      "what": "name resolution: def maps, imports, and the decoded std metadata it loads"
+     },
+     {
+      "window": "lower",
+      "kb_at_edge": 2213632,
+      "delta_kb": 364008,
+      "own_delta_kb": 675216,
+      "pass": "type_check_crate",
+      "edge": "start",
+      "what": "HIR lowering, net: the AST is dropped module by module as HIR is built"
+     },
+     {
+      "window": "typeck",
+      "kb_at_edge": 2888848,
+      "delta_kb": 675216,
+      "own_delta_kb": 675216,
+      "pass": "type_check_crate",
+      "edge": "end",
+      "what": "type checking: `Ty` interner, inference tables, `TypeckResults`"
+     },
+     {
+      "window": "mir",
+      "kb_at_edge": 4955964,
+      "delta_kb": 2067116,
+      "own_delta_kb": 2067116,
+      "pass": "MIR_borrow_checking",
+      "edge": "end",
+      "what": "MIR build and borrow checking: bodies, CFGs, borrow sets"
+     },
+     {
+      "window": "misc",
+      "kb_at_edge": 5059636,
+      "delta_kb": 103672,
+      "own_delta_kb": 103672,
+      "pass": "misc_checking_3",
+      "edge": "end",
+      "what": "lints, privacy, and the leftover analysis passes"
+     },
+     {
+      "window": "mono",
+      "kb_at_edge": 6077936,
+      "delta_kb": 1018300,
+      "own_delta_kb": 497480,
+      "pass": "monomorphization_collector_graph_walk",
+      "edge": "end",
+      "what": "monomorphisation collection: instances, symbol names, mono items"
+     },
+     {
+      "window": "symbols",
+      "kb_at_edge": 6239788,
+      "delta_kb": 161852,
+      "own_delta_kb": 150224,
+      "pass": "partition_and_assert_distinct_symbols",
+      "edge": "end",
+      "what": "symbol table and CGU partition"
+     },
+     {
+      "window": "metadata",
+      "kb_at_edge": 5926544,
+      "delta_kb": -313244,
+      "own_delta_kb": 866908,
+      "pass": "generate_crate_metadata",
+      "edge": "end",
+      "what": "rmeta encode: sections built, then freed"
+     },
+     {
+      "window": "codegen_start",
+      "kb_at_edge": 5926356,
+      "delta_kb": -188,
+      "own_delta_kb": 2183820,
+      "pass": "codegen_crate",
+      "edge": "start",
+      "what": "the boundary itself: RSS when `codegen_crate` starts"
+     }
+    ],
+    "pre_codegen_peak_kb": 6239788,
+    "peak_at": "partition_and_assert_distinct_symbols",
+    "peak_window": "symbols",
+    "codegen_start_kb": 5926356
+   },
+   "rows": [
+    {
+     "class": "the rustc process itself: loader, argv, the driver's own allocations",
+     "mb": 32.5,
+     "kb": 33288,
+     "share_pct": 0.53,
+     "window": "floor",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary at `parse_crate` start",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "the store is a different process; this floor is rustc's own"
+    },
+    {
+     "class": "source text, token streams, the source map's line tables",
+     "mb": 1.7,
+     "kb": 1732,
+     "share_pct": 0.03,
+     "window": "parse",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`files` holds the file table and `strings` the text; token streams are not held at all",
+     "own_delta_mb": 1.7
+    },
+    {
+     "class": "expanded AST -- nodes",
+     "mb": 381.1,
+     "kb": 390240,
+     "share_pct": 6.25,
+     "window": "expand",
+     "live_at_peak": true,
+     "instrument": "-Zinput-stats: count x size_of over every AST node",
+     "label": "measured",
+     "named_class": true,
+     "store": "new",
+     "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
+     "own_delta_mb": 1419.4
+    },
+    {
+     "class": "expanded AST -- slice backing, idents, spans",
+     "mb": 1043.1,
+     "kb": 1068120,
+     "share_pct": 17.12,
+     "window": "expand",
+     "live_at_peak": true,
+     "instrument": "expand window (time-passes) minus the AST node row",
+     "label": "measured (difference of two measured readings)",
+     "named_class": false,
+     "store": "new",
+     "store_note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row",
+     "own_delta_mb": 1419.4
+    },
+    {
+     "class": "name resolution: def maps, imports, and the decoded std metadata it loads",
+     "mb": 347.9,
+     "kb": 356244,
+     "share_pct": 5.71,
+     "window": "resolve",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it",
+     "own_delta_mb": 0.0
+    },
+    {
+     "class": "HIR -- nodes",
+     "mb": 487.1,
+     "kb": 498812,
+     "share_pct": 7.99,
+     "window": "lower",
+     "live_at_peak": true,
+     "instrument": "-Zinput-stats: count x size_of over every HIR node",
+     "label": "measured",
+     "named_class": true,
+     "store": "new",
+     "store_note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+     "own_delta_mb": 659.4
+    },
+    {
+     "class": "HIR -- storage the node count does not name, net of the AST freed in the same window",
+     "mb": -131.6,
+     "kb": -134804,
+     "share_pct": -2.16,
+     "window": "lower",
+     "live_at_peak": true,
+     "instrument": "lower window (time-passes) minus the HIR node row; a negative value means the AST freed here was larger than that storage, and the two cannot be separated further",
+     "label": "measured (difference of two measured readings)",
+     "named_class": false,
+     "store": "new",
+     "store_note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+     "own_delta_mb": 659.4
+    },
+    {
+     "class": "type checking: `Ty` interner, inference tables, `TypeckResults`",
+     "mb": 659.4,
+     "kb": 675216,
+     "share_pct": 10.82,
+     "window": "typeck",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row",
+     "own_delta_mb": 659.4
+    },
+    {
+     "class": "MIR build and borrow checking: bodies, CFGs, borrow sets",
+     "mb": 2018.7,
+     "kb": 2067116,
+     "share_pct": 33.13,
+     "window": "mir",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+     "own_delta_mb": 2018.7
+    },
+    {
+     "class": "lints, privacy, and the leftover analysis passes",
+     "mb": 101.2,
+     "kb": 103672,
+     "share_pct": 1.66,
+     "window": "misc",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "lint and privacy state is rustc's, and has no store row",
+     "own_delta_mb": 101.2
+    },
+    {
+     "class": "monomorphisation collection: instances, symbol names, mono items",
+     "mb": 994.4,
+     "kb": 1018300,
+     "share_pct": 16.32,
+     "window": "mono",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them",
+     "own_delta_mb": 485.8
+    },
+    {
+     "class": "symbol table and CGU partition",
+     "mb": 158.1,
+     "kb": 161852,
+     "share_pct": 2.59,
+     "window": "symbols",
+     "live_at_peak": true,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "new",
+     "store_note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process",
+     "own_delta_mb": 146.7
+    },
+    {
+     "class": "rmeta encode: sections built, then freed",
+     "mb": -305.9,
+     "kb": -313244,
+     "share_pct": -5.02,
+     "window": "metadata",
+     "live_at_peak": false,
+     "instrument": "time-passes boundary window",
+     "label": "measured",
+     "named_class": false,
+     "store": "covered",
+     "store_note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts",
+     "own_delta_mb": 846.6
+    }
+   ],
+   "pre_codegen_peak_mb": 6093.5,
+   "pre_codegen_peak_pct_of_ledger_arm_peak": 71.75,
+   "ledger_arm_peak_mb": 8492.5,
+   "process_peak_mb": 8393.9,
+   "process_peak_arm": "rlib",
+   "sampler_agreement_pct": 0.003,
+   "frontend_arm_peak_mb": 8492.5,
+   "metadata_arm_peak_mb": 5156.3,
+   "gap_to_process_peak_mb": 2300.4,
+   "sum_of_live_rows_mb": 6093.6,
+   "remainder_mb": -0.1,
+   "unattributed_by_class_mb": 5225.4,
+   "coverage": {
+    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "point": {
+     "lines": 1000000,
+     "files": 8570,
+     "reserved_bytes": 111462744,
+     "payload_bytes": 99649502,
+     "hir_arena_bytes": 79552496,
+     "hir_arena_bytes_scaled": 52182160,
+     "reserved_bytes_scaled": 84092408,
+     "hir_nodes_without_paths": 3261385,
+     "body_arena_bytes": 9129628,
+     "bodies": 104526,
+     "type_arena_bytes": 3408180,
+     "def_index_bytes": 13995248,
+     "strings_bytes": 5308416,
+     "files_bytes": 68560,
+     "preds_bytes": 216
+    },
+    "rows": [
+     {
+      "class": "the rustc process itself",
+      "mb": 32.5,
+      "window": "floor",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the store's process is a separate program; this floor is rustc's"
+     },
+     {
+      "class": "source text, token streams, the source map's line tables",
+      "mb": 1.7,
+      "window": "parse",
+      "live_at_peak": true,
+      "store_rows": [
+       "files_bytes",
+       "strings_bytes"
+      ],
+      "store_mb": 5.38,
+      "store_covered": true,
+      "ratio": 0.3,
+      "note": "`files` holds the file table and `strings` the text; token streams are not held at all"
+     },
+     {
+      "class": "expanded AST",
+      "mb": 1424.2,
+      "window": "expand",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row"
+     },
+     {
+      "class": "name resolution",
+      "mb": 347.9,
+      "window": "resolve",
+      "live_at_peak": true,
+      "store_rows": [
+       "def_index_bytes"
+      ],
+      "store_mb": 14.0,
+      "store_covered": true,
+      "ratio": 24.8,
+      "note": "`def_index` holds defs, signatures and impl headers, with spans resolved through it"
+     },
+     {
+      "class": "HIR lowering, net",
+      "mb": 355.5,
+      "window": "lower",
+      "live_at_peak": true,
+      "store_rows": [
+       "hir_arena_bytes"
+      ],
+      "store_mb": 79.55,
+      "store_covered": true,
+      "ratio": 4.5,
+      "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
+      "store_count": 3261385,
+      "store_bytes_per_item": 24.4
+     },
+     {
+      "class": "type checking",
+      "mb": 659.4,
+      "window": "typeck",
+      "live_at_peak": true,
+      "store_rows": [
+       "type_arena_bytes",
+       "preds_bytes"
+      ],
+      "store_mb": 3.41,
+      "store_covered": true,
+      "ratio": 193.4,
+      "note": "`types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row"
+     },
+     {
+      "class": "MIR build and borrow checking",
+      "mb": 2018.7,
+      "window": "mir",
+      "live_at_peak": true,
+      "store_rows": [
+       "body_arena_bytes"
+      ],
+      "store_mb": 9.13,
+      "store_covered": true,
+      "ratio": 221.1,
+      "note": "`body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored",
+      "store_count": 104526,
+      "store_bytes_per_item": 87.3
+     },
+     {
+      "class": "lints, privacy, and the leftover analysis passes",
+      "mb": 101.2,
+      "window": "misc",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "lint and privacy state is rustc's, and has no store row"
+     },
+     {
+      "class": "monomorphisation collection",
+      "mb": 994.4,
+      "window": "mono",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "monomorphisation instances and symbol names are codegen-side state; nothing in the store models them"
+     },
+     {
+      "class": "symbol table and CGU partition",
+      "mb": 158.1,
+      "window": "symbols",
+      "live_at_peak": true,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "CGU and symbol tables belong to the codegen phase a rewrite moves out of process"
+     },
+     {
+      "class": "rmeta encode",
+      "mb": -305.9,
+      "window": "metadata",
+      "live_at_peak": false,
+      "store_rows": [],
+      "store_mb": null,
+      "store_covered": false,
+      "ratio": null,
+      "note": "decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts"
+     }
+    ]
+   },
+   "transient_rows_mb": -305.9,
+   "metadata_sections": {
+    "tables": 55683142,
+    "def-ids": 22409194,
+    "def-path-hash-map": 13631540,
+    "hygiene": 6737192,
+    "def-path-table": 4616486,
+    "impls": 4092025,
+    "source-map": 2573530,
+    "mir": 1919040,
+    "dep": 910,
+    "final": 526,
+    "preamble": 53,
+    "traits": 2,
+    "target-modifiers": 0,
+    "exported-symbols": 0,
+    "exportable-items": 0,
+    "debugger-visualizers": 0,
+    "proc-macro-data": 0,
+    "interpret-alloc-index": 0,
+    "incoherent-impls": 0,
+    "foreign-modules": 0,
+    "native-libs": 0,
+    "diagnostic-items": 0,
+    "stripped-cfg-items": 0,
+    "lang-items": 0,
+    "stability-implications": 0,
+    "lib-features": 0,
+    "externally-implementable-items": 0
+   },
+   "metadata_sections_total_bytes": 111663640,
+   "self_profile": {
+    "arm": "frontend",
+    "labels": 3733,
+    "profile_bytes": 1710160175,
+    "table_names_present": 55,
+    "table_names_missing": [
+     "codegen_to_LLVM_IR",
+     "total"
+    ]
+   },
+   "ledger_arm": "frontend_no_profile",
+   "repeatability": {
+    "arms": [
+     "frontend_no_profile",
+     "frontend"
+    ],
+    "window_diffs_mb": {
+     "parse": 0.1,
+     "expand": -1.1,
+     "resolve": -5.1,
+     "lower": 39.8,
+     "typeck": -125.3,
+     "mir": -70.7,
+     "misc": 0.4,
+     "mono": -22.5,
+     "symbols": -1.7,
+     "metadata": 8.3,
+     "codegen_start": 0.0
+    },
+    "max_abs_diff_mb": 125.3,
+    "peak_diff_mb": -1901.6
+   },
+   "profiler_cost_mb": 1901.6,
+   "pass_table": {
+    "rows_present": 57,
+    "rows_in_file": 57,
+    "rows_unparseable": 0,
+    "drop_ast_rows": 1,
+    "codegen_rows_in_table": 4,
+    "distinct_passes": 57,
+    "pass_names": [
+     "parse_crate",
+     "crate_injection",
+     "expand_crate",
+     "check_unused_macros",
+     "macro_expand_crate",
+     "maybe_building_test_harness",
+     "AST_validation",
+     "maybe_create_a_macro_crate",
+     "finalize_imports",
+     "compute_effective_visibilities",
+     "lint_reexports",
+     "finalize_macro_resolutions",
+     "late_resolve_crate",
+     "resolve_main",
+     "resolve_check_unused",
+     "resolve_report_errors",
+     "resolve_postprocess",
+     "resolve_crate",
+     "write_dep_info",
+     "complete_gated_feature_checking",
+     "drop_ast",
+     "looking_for_entry_point",
+     "check_externally_implementable_items",
+     "looking_for_derive_registrar",
+     "unused_lib_feature_checking",
+     "misc_checking_1",
+     "emit_ast_lowering_delayed_lints",
+     "coherence_checking",
+     "type_check_crate",
+     "MIR_borrow_checking",
+     "layout_testing",
+     "abi_testing",
+     "crate_lints",
+     "module_lints",
+     "lint_checking",
+     "privacy_checking_modules",
+     "check_lint_expectations",
+     "misc_checking_3",
+     "monomorphization_collector_root_collections",
+     "monomorphization_collector_graph_walk",
+     "partition_and_assert_distinct_symbols",
+     "generate_crate_metadata",
+     "find_cgu_reuse",
+     "codegen_to_LLVM_IR",
+     "codegen_crate",
+     "serialize_dep_graph",
+     "LLVM_passes",
+     "join_worker_thread",
+     "finish_ongoing_codegen",
+     "serialize_work_products",
+     "link_binary_check_files_are_writeable",
+     "link_rlib",
+     "link_binary_remove_temps",
+     "link_binary",
+     "link_crate",
+     "link",
+     "total"
+    ],
+    "stderr_bytes": 14505,
+    "stderr_sha256": "76da67d9c61db6a08ea1ff7f65ce8274a487dda0988d69b309e6ba1e82fa9c93"
+   }
+  }
+ },
+ "slopes": {
+  "the rustc process itself: loader, argv, the driver's own allocations": {
+   "mb_by_lines": {
+    "250000": 32.5,
+    "500000": 32.5,
+    "1000000": 32.5
+   },
+   "mb_per_mloc": 0.0,
+   "max_fit_residual_mb": 0.0,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 32.5,
+    "measured_mb": 32.5,
+    "error_pct": 0.0
+   },
+   "flat": true
+  },
+  "source text, token streams, the source map's line tables": {
+   "mb_by_lines": {
+    "250000": 1.7,
+    "500000": 1.7,
+    "1000000": 1.7
+   },
+   "mb_per_mloc": 0.0,
+   "max_fit_residual_mb": 0.0,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 1.7,
+    "measured_mb": 1.7,
+    "error_pct": 0.0
+   },
+   "flat": true
+  },
+  "expanded AST -- nodes": {
+   "mb_by_lines": {
+    "250000": 95.2,
+    "500000": 190.6,
+    "1000000": 381.1
+   },
+   "mb_per_mloc": 381.2,
+   "max_fit_residual_mb": 0.1,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 381.4,
+    "measured_mb": 381.1,
+    "error_pct": -0.08
+   },
+   "flat": false
+  },
+  "expanded AST -- slice backing, idents, spans": {
+   "mb_by_lines": {
+    "250000": 280.0,
+    "500000": 527.4,
+    "1000000": 1043.1
+   },
+   "mb_per_mloc": 1019.5,
+   "max_fit_residual_mb": 4.5,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 1022.2,
+    "measured_mb": 1043.1,
+    "error_pct": 2.04
+   },
+   "flat": false
+  },
+  "name resolution: def maps, imports, and the decoded std metadata it loads": {
+   "mb_by_lines": {
+    "250000": 91.3,
+    "500000": 178.1,
+    "1000000": 347.9
+   },
+   "mb_per_mloc": 341.8,
+   "max_fit_residual_mb": 0.8,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 351.7,
+    "measured_mb": 347.9,
+    "error_pct": -1.08
+   },
+   "flat": false
+  },
+  "HIR -- nodes": {
+   "mb_by_lines": {
+    "250000": 121.7,
+    "500000": 243.6,
+    "1000000": 487.1
+   },
+   "mb_per_mloc": 487.2,
+   "max_fit_residual_mb": 0.1,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 487.4,
+    "measured_mb": 487.1,
+    "error_pct": -0.06
+   },
+   "flat": false
+  },
+  "HIR -- storage the node count does not name, net of the AST freed in the same window": {
+   "mb_by_lines": {
+    "250000": -9.6,
+    "500000": -9.3,
+    "1000000": -131.6
+   },
+   "mb_per_mloc": -174.4,
+   "max_fit_residual_mb": 26.3,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": -8.7,
+    "measured_mb": -131.6,
+    "error_pct": 1412.64
+   },
+   "flat": false
+  },
+  "type checking: `Ty` interner, inference tables, `TypeckResults`": {
+   "mb_by_lines": {
+    "250000": 179.9,
+    "500000": 284.6,
+    "1000000": 659.4
+   },
+   "mb_per_mloc": 655.1,
+   "max_fit_residual_mb": 35.4,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 494.0,
+    "measured_mb": 659.4,
+    "error_pct": 33.48
+   },
+   "flat": false
+  },
+  "MIR build and borrow checking: bodies, CFGs, borrow sets": {
+   "mb_by_lines": {
+    "250000": 483.0,
+    "500000": 1011.1,
+    "1000000": 2018.7
+   },
+   "mb_per_mloc": 2043.0,
+   "max_fit_residual_mb": 10.4,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 2067.3,
+    "measured_mb": 2018.7,
+    "error_pct": -2.35
+   },
+   "flat": false
+  },
+  "lints, privacy, and the leftover analysis passes": {
+   "mb_by_lines": {
+    "250000": 26.7,
+    "500000": 53.7,
+    "1000000": 101.2
+   },
+   "mb_per_mloc": 98.7,
+   "max_fit_residual_mb": 1.4,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 107.7,
+    "measured_mb": 101.2,
+    "error_pct": -6.04
+   },
+   "flat": false
+  },
+  "monomorphisation collection: instances, symbol names, mono items": {
+   "mb_by_lines": {
+    "250000": 260.3,
+    "500000": 505.6,
+    "1000000": 994.4
+   },
+   "mb_per_mloc": 978.6,
+   "max_fit_residual_mb": 0.4,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 996.2,
+    "measured_mb": 994.4,
+    "error_pct": -0.18
+   },
+   "flat": false
+  },
+  "symbol table and CGU partition": {
+   "mb_by_lines": {
+    "250000": 45.3,
+    "500000": 88.5,
+    "1000000": 158.1
+   },
+   "mb_per_mloc": 148.8,
+   "max_fit_residual_mb": 3.6,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": 174.9,
+    "measured_mb": 158.1,
+    "error_pct": -9.61
+   },
+   "flat": false
+  },
+  "rmeta encode: sections built, then freed": {
+   "mb_by_lines": {
+    "250000": -53.7,
+    "500000": -137.7,
+    "1000000": -305.9
+   },
+   "mb_per_mloc": -336.3,
+   "max_fit_residual_mb": 0.0,
+   "held_out_top_rung": {
+    "model": "least squares on the rungs below the top one",
+    "fit_rungs": [
+     250000,
+     500000
+    ],
+    "predicted_mb": -305.7,
+    "measured_mb": -305.9,
+    "error_pct": 0.07
+   },
+   "flat": false
+  }
+ },
+ "noise": {
+  "level": "shared vCPU: free Colab CPU runtime, 2 cores, one rep per arm",
+  "can_claim_differences": false,
+  "claimable": "RSS (kB/1024) and byte counts; wall is recorded and never claimed",
+  "sampler_vs_wait4_pct": {
+   "250000": 0.312,
+   "500000": 0.572,
+   "1000000": 0.003
+  },
+  "cross_check": {
+   "peaks_mb": [
+    8318.6,
+    8509.6
+   ],
+   "rep_spread_pct": 2.3,
+   "source": [
+    "04-1m-rlib-rep1.log",
+    "04b-1m-rlib-rep2.log"
+   ],
+   "this_run_rlib_peak_mb": 8393.9,
+   "inside_previous_range": true
+  }
+ }
+}

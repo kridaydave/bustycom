@@ -1,0 +1,16 @@
+{
+ "table_bytes": 20334402,
+ "table_sha256": "8089fd1c4e0830a4fdba175a32c31e8a15435555d07eb22579a8db35d94aa043",
+ "capture_bytes": 4000000,
+ "whole": {
+  "rows": 228548,
+  "codegen_rows": 2
+ },
+ "captured": {
+  "rows": 44947,
+  "codegen_rows": 0
+ },
+ "defect_visible": true,
+ "run_id": "47497980635",
+ "table": "stderr_full_rep1.txt"
+}
