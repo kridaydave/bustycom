@@ -414,6 +414,40 @@ class ClaimsTest(unittest.TestCase):
         self.assertIn("stored", out)
 
 
+class PublishedProseTest(unittest.TestCase):
+    """The sentence beside the block is typed, so the check reads it back.
+
+    D-14 lived in that sentence, not in the block: the percentage was right
+    against one arm's increment and the parenthetical named another's. A gate on
+    the block alone would have passed it.
+    """
+
+    README = os.path.join(ROOT, "experiments", "codegen-1m", "README.md")
+
+    def _check(self, path):
+        return subprocess.run([sys.executable, os.path.join(
+            ROOT, "scripts", "check_codegen_claims.py"), "--readme", path, "--text"],
+            capture_output=True, text=True)
+
+    def test_the_published_page_re_derives(self):
+        res = self._check(self.README)
+        self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_a_moved_prose_denominator_fails(self):
+        import tempfile
+        with open(self.README) as f:
+            text = f.read()
+        self.assertIn("1,955.8 MB of **3,685.5 MB**", text)
+        moved = text.replace("1,955.8 MB of **3,685.5 MB**",
+                             "1,955.8 MB of **3,574.6 MB**")
+        path = os.path.join(tempfile.mkdtemp(prefix="cg-prose-"), "README.md")
+        with open(path, "w") as f:
+            f.write(moved)
+        res = self._check(path)
+        self.assertEqual(res.returncode, 2, res.stdout)
+        self.assertIn("3,685.5 MB", res.stdout)
+
+
 class PerWorkerSignTest(unittest.TestCase):
     """A negative marginal is a reading, never a per-worker cost."""
 
