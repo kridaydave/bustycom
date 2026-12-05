@@ -1,0 +1,26 @@
+{
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "llvm": "22.1.2",
+  "governor": "powersave",
+  "noise": "busy",
+  "text_bytes": {
+    "only-mono1": 256223,
+    "only-mono": 261183,
+    "only-mono16": 270959,
+    "only-dyn": 258655,
+    "only-dict": 258559
+  },
+  "full_mono_symbols": 4,
+  "ni_mix_symbols": 1,
+  "indirect_in_full_dyn": 14,
+  "vector_inside_pipeline": 0,
+  "vector_whole_binary": 2726,
+  "fold_sink": {
+    "k0": 2167954974507207696,
+    "k1": 17229845492455256670,
+    "k2": 1849070082443009580,
+    "k3": 7344924686209062994
+  },
+  "digest_mix": 2651305016158394887,
+  "digest_thin": 8298670831701292294
+}

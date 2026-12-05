@@ -1,0 +1,92 @@
+17 timing records, 6 rss records
+
+per-call medians (ms), paired within round:
+stage/kind/variant         calls   median     min     p25     p75
+A/full/k0/dict                45     2.54    2.06    2.19    3.44
+A/full/k0/dyn                 45     2.65    2.13    2.28    3.49
+A/full/k0/mono                45     1.70    1.46    1.53    2.00
+A/full/k1/dict                45     2.56    2.14    2.30    3.51
+A/full/k1/dyn                 45     2.67    2.23    2.34    3.58
+A/full/k1/mono                45     1.91    1.56    1.64    2.39
+A/full/k2/dict                45     6.66    4.36    6.42    7.42
+A/full/k2/dyn                 45     6.48    4.48    5.73    6.90
+A/full/k2/mono                45     4.70    3.53    4.12    5.64
+A/full/k3/dict                45     2.83    2.32    2.52    3.69
+A/full/k3/dyn                 45     3.07    2.37    2.57    3.69
+A/full/k3/mono                45     2.05    1.78    1.85    2.51
+A/full-ni/k0/mono             45     1.60    1.47    1.51    1.94
+A/full-ni/k0/noinline         45     2.32    2.11    2.17    2.64
+A/proc/k0/dict                86     0.99    0.95    0.97    1.11
+A/proc/k0/dyn                 86     1.05    1.03    1.04    1.14
+A/proc/k0/mono                86     0.42    0.37    0.40    0.46
+A/proc/k1/dict                86     0.99    0.96    0.97    1.07
+A/proc/k1/dyn                 86     1.08    1.04    1.05    1.23
+A/proc/k1/mono                86     0.45    0.40    0.43    0.49
+A/proc/k2/dict                86     2.88    2.52    2.57    3.68
+A/proc/k2/dyn                 86     2.90    2.57    2.63    4.11
+A/proc/k2/mono                86     1.79    1.70    1.73    2.04
+A/proc/k3/dict                86     1.09    1.04    1.06    1.20
+A/proc/k3/dyn                 86     1.18    1.14    1.15    1.28
+A/proc/k3/mono                86     0.55    0.50    0.53    0.59
+A/proc-ni/k0/mono             24     0.53    0.40    0.44    0.67
+A/proc-ni/k0/noinline         24     1.38    1.05    1.14    1.70
+B/mix/k0/dict                 44    10.96    4.94    9.19   16.19
+B/mix/k0/dyn                  44     9.94    4.91    9.18   16.70
+B/mix/k0/mono                 44    11.12    4.94    9.16   16.75
+B/thin/k0/dict                65    13.27    8.13   11.72   14.57
+B/thin/k0/dyn                 65    13.17    8.30   12.06   14.75
+B/thin/k0/mono                65    12.85    7.83   11.27   14.31
+
+best-case ratio (min of all calls per variant) and median paired ratio:
+stage/kind/variant         rounds  median    p25    p75    min    max   best
+A/full/k0/dyn                  45   1.545  1.432  1.774  0.891  2.705  1.463
+A/full/k0/dict                 45   1.478  1.339  1.719  1.003  2.719  1.413
+A/full/k1/dyn                  45   1.504  1.290  1.677  0.810  2.662  1.433
+A/full/k1/dict                 45   1.402  1.205  1.610  0.670  3.013  1.374
+A/full/k2/dyn                  45   1.267  1.167  1.538  0.832  2.279  1.269
+A/full/k2/dict                 45   1.396  1.183  1.699  0.936  2.369  1.236
+A/full/k3/dyn                  45   1.436  1.238  1.875  0.637  2.607  1.333
+A/full/k3/dict                 45   1.356  1.231  1.742  0.626  3.732  1.306
+A/proc/k0/dyn                  86   2.580  2.397  2.762  1.357 11.397  2.806
+A/proc/k0/dict                 86   2.405  2.246  2.565  1.255  5.387  2.597
+A/proc/k1/dyn                  86   2.426  2.309  2.681  1.230 12.730  2.610
+A/proc/k1/dict                 86   2.231  2.108  2.392  1.240 13.880  2.415
+A/proc/k2/dyn                  86   1.574  1.502  2.055  0.736  9.182  1.513
+A/proc/k2/dict                 86   1.537  1.456  1.826  0.657  8.383  1.479
+A/proc/k3/dyn                  86   2.166  2.093  2.283  1.326  6.539  2.258
+A/proc/k3/dict                 86   1.997  1.873  2.137  1.194  3.812  2.060
+A/full-ni/k0/noinline          45   1.429  1.300  1.543  0.961  2.196  1.439
+A/proc-ni/k0/noinline          24   2.583  2.378  2.777  1.705  4.942  2.611
+B/mix/k0/dyn                   44   0.990  0.925  1.056  0.286  1.860  0.994
+B/mix/k0/dict                  44   1.003  0.923  1.047  0.247  1.899  1.001
+B/thin/k0/dyn                  65   1.027  0.961  1.126  0.692  1.671  1.059
+B/thin/k0/dict                 65   1.030  0.965  1.157  0.747  1.482  1.038
+
+peak RSS (VmHWM, MB) per cell:
+  A/full-ni/k0/mono            10.00  n=1
+  A/full-ni/k0/noinline        10.00  n=1
+  A/full/k0/dict                9.93  n=1
+  A/full/k0/dyn                 9.94  n=1
+  A/full/k0/mono                9.94  n=1
+  A/proc-ni/k0/mono             6.12  n=1
+  A/proc-ni/k0/noinline         6.18  n=1
+  A/proc/k0/dict                6.18  n=1
+  A/proc/k0/dyn                 6.10  n=1
+  A/proc/k0/mono                6.12  n=1
+  B/mix/k0/dict                 9.94  n=1
+  B/mix/k0/dyn                  9.94  n=1
+  B/mix/k0/mono                 9.94  n=1
+  B/thin/k0/dict               20.58  n=1
+  B/thin/k0/dyn                20.59  n=1
+  B/thin/k0/mono               20.52  n=1
+
+digest agreement per stage:
+  A/full      AGREE
+  A/full-ni   AGREE
+  A/proc      AGREE
+  A/proc-ni   AGREE
+  B/mix       AGREE
+  B/thin      AGREE
+
+ambient load1 seen: min 5.41 max 6.56
+sessions per stage: {'A/proc': 4, 'A/full': 3, 'A/full-ni': 3, 'A/proc-ni': 2, 'B/thin': 3, 'B/mix': 2}
