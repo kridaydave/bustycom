@@ -1681,6 +1681,9 @@ class StderrKeepTest(unittest.TestCase):
         self.assertEqual(got["gap_kb"], 1000000)
         self.assertEqual(got["gap_pct"], 20.0)
         self.assertTrue(got["boundary_matches_row"])
+        # One `codegen_crate` row in this rep's table, read from the renamed probe
+        # key: the field is the single-row count (D-17), never the map's four.
+        self.assertEqual(got["codegen_crate_rows_in_table"], 1)
         self.assertEqual(got["table_path"], "artifacts/t/stderr_full_rep1.txt")
         # The window above the boundary is read from the same rep's series: both
         # of its kept samples sit above that rep's own 4,000,000 kB boundary.
