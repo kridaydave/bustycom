@@ -1,0 +1,742 @@
+{
+ "sweep": [
+  {
+   "rung": "12k",
+   "label": "n0-p12000-d1-s2",
+   "instances": 0,
+   "plain": 12000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 61.13,
+   "window_kb": 62600.0,
+   "rep_spread_kb": 16,
+   "instances_counted": 0,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n3000-p9000-d1-s2",
+   "instances": 3000,
+   "plain": 9000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 64.3,
+   "window_kb": 65841.0,
+   "rep_spread_kb": 1124,
+   "instances_counted": 3000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d1-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 72.63,
+   "window_kb": 74376.0,
+   "rep_spread_kb": 136,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n12000-p0-d1-s2",
+   "instances": 12000,
+   "plain": 0,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 72.9,
+   "window_kb": 74652.0,
+   "rep_spread_kb": 32,
+   "instances_counted": 12000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d8-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 71.68,
+   "window_kb": 73396.0,
+   "rep_spread_kb": 800,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d64-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 64,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 70.88,
+   "window_kb": 72582.0,
+   "rep_spread_kb": 28,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d512-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 512,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 71.4,
+   "window_kb": 73116.0,
+   "rep_spread_kb": 40,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d6000-s2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 6000,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 110.18,
+   "window_kb": 112828.0,
+   "rep_spread_kb": 8,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d1-s8",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 8,
+   "window_mb": 75.84,
+   "window_kb": 77664.0,
+   "rep_spread_kb": 368,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n6000-p6000-d1-s32",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 32,
+   "window_mb": 149.87,
+   "window_kb": 153462.0,
+   "rep_spread_kb": 420,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n3000-p3000-d1-s2",
+   "instances": 3000,
+   "plain": 3000,
+   "roots": 6000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 37.65,
+   "window_kb": 38556.0,
+   "rep_spread_kb": 24,
+   "instances_counted": 3000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "12k",
+   "label": "n3000-p9000-d1-s2",
+   "instances": 3000,
+   "plain": 9000,
+   "roots": 12000,
+   "distinct": 1,
+   "depth": null,
+   "stmts": 2,
+   "window_mb": 64.3,
+   "window_kb": 65841.0,
+   "rep_spread_kb": 1124,
+   "instances_counted": 3000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k3",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 3,
+   "stmts": 2,
+   "window_mb": 70.59,
+   "window_kb": 72286.0,
+   "rep_spread_kb": 20,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d64-s2-k3",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 64,
+   "depth": 3,
+   "stmts": 2,
+   "window_mb": 71.62,
+   "window_kb": 73340.0,
+   "rep_spread_kb": 1608,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d512-s2-k3",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 512,
+   "depth": 3,
+   "stmts": 2,
+   "window_mb": 71.05,
+   "window_kb": 72760.0,
+   "rep_spread_kb": 456,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k1",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 1,
+   "stmts": 2,
+   "window_mb": 71.89,
+   "window_kb": 73612.0,
+   "rep_spread_kb": 376,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k2",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 2,
+   "stmts": 2,
+   "window_mb": 70.46,
+   "window_kb": 72156.0,
+   "rep_spread_kb": 744,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types",
+   "label": "n6000-p6000-d8-s2-k4",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 8,
+   "depth": 4,
+   "stmts": 2,
+   "window_mb": 71.28,
+   "window_kb": 72988.0,
+   "rep_spread_kb": 2480,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types5",
+   "label": "n6000-p6000-d512-s2-k5",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 512,
+   "depth": 5,
+   "stmts": 2,
+   "window_mb": 73.32,
+   "window_kb": 75076.0,
+   "rep_spread_kb": 312,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types5",
+   "label": "n6000-p6000-d2048-s2-k5",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 2048,
+   "depth": 5,
+   "stmts": 2,
+   "window_mb": 92.53,
+   "window_kb": 94748.0,
+   "rep_spread_kb": 744,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  },
+  {
+   "rung": "types5",
+   "label": "n6000-p6000-d6000-s2-k5",
+   "instances": 6000,
+   "plain": 6000,
+   "roots": 12000,
+   "distinct": 6000,
+   "depth": 5,
+   "stmts": 2,
+   "window_mb": 109.15,
+   "window_kb": 111770.0,
+   "rep_spread_kb": 2172,
+   "instances_counted": 6000,
+   "noise_level": "busy",
+   "can_claim_differences": false,
+   "host": "poopmachine"
+  }
+ ],
+ "units": [
+  {
+   "what": "an instance, in the window",
+   "basis": "6,000 instances against 0, at 12,000 roots",
+   "delta_kb": 11776.0,
+   "units": 6000,
+   "kb_per_unit": 1.9627,
+   "spread_kb": 136,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d1-s2",
+    "n0-p12000-d1-s2"
+   ]
+  },
+  {
+   "what": "an instance, at 12,000 instances",
+   "basis": "12,000 instances against 0, at 12,000 roots",
+   "delta_kb": 12052.0,
+   "units": 12000,
+   "kb_per_unit": 1.0043,
+   "spread_kb": 32,
+   "clears": true,
+   "cells": [
+    "n12000-p0-d1-s2",
+    "n0-p12000-d1-s2"
+   ]
+  },
+  {
+   "what": "a plain root",
+   "basis": "12,000 roots against 6,000, at 3,000 instances",
+   "delta_kb": 27285.0,
+   "units": 6000,
+   "kb_per_unit": 4.5475,
+   "spread_kb": 1124,
+   "clears": true,
+   "cells": [
+    "n3000-p9000-d1-s2",
+    "n3000-p3000-d1-s2"
+   ]
+  },
+  {
+   "what": "a statement of an instance's body",
+   "basis": "32 against 8 statements, at 6,000 instances",
+   "delta_kb": 75798.0,
+   "units": 144000,
+   "kb_per_unit": 0.5264,
+   "spread_kb": 420,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d1-s32",
+    "n6000-p6000-d1-s8"
+   ]
+  },
+  {
+   "what": "a distinct type argument, depth 3 held",
+   "basis": "512 against 8 distinct arguments, at 6,000 instances",
+   "delta_kb": 474.0,
+   "units": 504,
+   "kb_per_unit": 0.9405,
+   "spread_kb": 456,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d512-s2-k3",
+    "n6000-p6000-d8-s2-k3"
+   ]
+  },
+  {
+   "what": "a distinct type argument, depth 5 held",
+   "basis": "6,000 against 512 distinct arguments, at 6,000 instances",
+   "delta_kb": 36694.0,
+   "units": 5488,
+   "kb_per_unit": 6.6862,
+   "spread_kb": 2172,
+   "clears": true,
+   "cells": [
+    "n6000-p6000-d6000-s2-k5",
+    "n6000-p6000-d512-s2-k5"
+   ]
+  },
+  {
+   "what": "a level of type nesting, at 8 distinct types",
+   "basis": "depth 4 against depth 1, at 6,000 instances",
+   "delta_kb": -624.6,
+   "units": 3,
+   "kb_per_unit": -208.2133,
+   "spread_kb": 2480,
+   "clears": false,
+   "cells": [
+    "n6000-p6000-d8-s2-k4",
+    "n6000-p6000-d8-s2-k1"
+   ]
+  }
+ ],
+ "artifact_index": [
+  {
+   "file": "cells-tier-250000.json",
+   "what": "three arms at 250k: window ledger, every rep, the pass table, the mono-item census"
+  },
+  {
+   "file": "cells-tier-500000.json",
+   "what": "the same at 500k"
+  },
+  {
+   "file": "cells-tier-1000000.json",
+   "what": "the same at 1M, plus the generic arm's census at that rung"
+  },
+  {
+   "file": "cells-12k.json",
+   "what": "the construction sweep at 12,000 roots: 12 cells"
+  },
+  {
+   "file": "cells-types.json",
+   "what": "the distinct-type axis at fixed type depth: 6 cells"
+  },
+  {
+   "file": "cells-types5.json",
+   "what": "the distinct-type axis at depth 5: 3 cells"
+  },
+  {
+   "file": "split.json",
+   "what": "the split, the per-unit rows, the store rows and the noise block \u2014 this page is rendered from it"
+  },
+  {
+   "file": "scripts/gen_cell.py",
+   "what": "one sweep cell: instances, distinct type arguments, plain roots, statements"
+  },
+  {
+   "file": "scripts/arms.py",
+   "what": "one cell or arm: the `-Ztime-passes` ledger, `ru_maxrss`, the sampler and the census"
+  },
+  {
+   "file": "scripts/sweep.py",
+   "what": "one rung of the construction sweep, reps interleaved across cells"
+  },
+  {
+   "file": "scripts/tier_probe.py",
+   "what": "the tier's three arms, interleaved, refusing a crate mismatch"
+  },
+  {
+   "file": "scripts/remote.py",
+   "what": "runs `tier_probe.py` on a Colab session with this checkout's own files"
+  },
+  {
+   "file": "scripts/split.py",
+   "what": "reduces everything into `split.json` and renders this page; `--check` re-derives and compares"
+  },
+  {
+   "file": "reproduce.sh",
+   "what": "renders the tiers, checks parity, re-runs, and checks the fresh run against the record"
+  }
+ ],
+ "tiers": {
+  "250000": {
+   "lines": 250000,
+   "arms": {
+    "generic": 260.05,
+    "nongen": 117.72,
+    "tiny": 203.39
+   },
+   "instances": {
+    "generic": 87902,
+    "tiny": 63926,
+    "nongen": 0
+   },
+   "window_mb": {},
+   "window_source": {
+    "generic": "this directory's own arm",
+    "nongen": "this directory's own arm",
+    "tiny": "this directory's own arm"
+   },
+   "instances_counted": {
+    "generic": 98051,
+    "nongen": 10149,
+    "tiny": 74075
+   },
+   "rep_spread_kb": {
+    "generic": 1972,
+    "nongen": 888,
+    "tiny": 32
+   },
+   "noise": {
+    "generic": "busy",
+    "nongen": "busy",
+    "tiny": "busy"
+   },
+   "claimable": {
+    "generic": false,
+    "nongen": false,
+    "tiny": false
+   },
+   "host": {
+    "generic": "085ca4e9b572",
+    "nongen": "085ca4e9b572",
+    "tiny": "085ca4e9b572"
+   },
+   "host_memtotal_mb": {
+    "generic": 12975,
+    "nongen": 12975,
+    "tiny": 12975
+   },
+   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
+   "missing_arms": [],
+   "floor_mb": 117.72,
+   "set_mb": 85.67,
+   "map_window_mb": 260.33,
+   "map_pre_codegen": {
+    "peak_mb": 1608.0,
+    "resident_mb": 1554.13
+   },
+   "map_own_delta_mb": 129.05,
+   "generic_window_source": "measured: this directory's arm",
+   "map_vs_probe_pct": -0.108,
+   "clones_mb": 56.66,
+   "window_mb_used": 260.05,
+   "floor_share_pct": 45.3,
+   "set_share_pct": 32.9,
+   "clones_share_pct": 21.8
+  },
+  "500000": {
+   "lines": 500000,
+   "arms": {
+    "generic": 504.93,
+    "nongen": 230.78,
+    "tiny": 384.52
+   },
+   "instances": {
+    "generic": 175902,
+    "tiny": 127926,
+    "nongen": 0
+   },
+   "window_mb": {},
+   "window_source": {
+    "generic": "this directory's own arm",
+    "nongen": "this directory's own arm",
+    "tiny": "this directory's own arm"
+   },
+   "instances_counted": {
+    "generic": 196194,
+    "nongen": 20292,
+    "tiny": 148218
+   },
+   "rep_spread_kb": {
+    "generic": 2100,
+    "nongen": 356,
+    "tiny": 296
+   },
+   "noise": {
+    "generic": "busy",
+    "nongen": "busy",
+    "tiny": "busy"
+   },
+   "claimable": {
+    "generic": false,
+    "nongen": false,
+    "tiny": false
+   },
+   "host": {
+    "generic": "085ca4e9b572",
+    "nongen": "085ca4e9b572",
+    "tiny": "085ca4e9b572"
+   },
+   "host_memtotal_mb": {
+    "generic": 12975,
+    "nongen": 12975,
+    "tiny": 12975
+   },
+   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26) | binary: rustc | commit-hash: 31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd | commit-date: 2026-06-26 | host: x86_64-unknown-linux-gnu | release: 1.96.1 | LLVM version: 22.1.2",
+   "missing_arms": [],
+   "floor_mb": 230.78,
+   "set_mb": 153.74,
+   "map_window_mb": 505.57,
+   "map_pre_codegen": {
+    "peak_mb": 3108.0,
+    "resident_mb": 2970.17
+   },
+   "map_own_delta_mb": 246.69,
+   "generic_window_source": "measured: this directory's arm",
+   "map_vs_probe_pct": -0.127,
+   "clones_mb": 120.41,
+   "window_mb_used": 504.93,
+   "floor_share_pct": 45.7,
+   "set_share_pct": 30.4,
+   "clones_share_pct": 23.8
+  },
+  "1000000": {
+   "lines": 1000000,
+   "arms": {
+    "nongen": 451.09,
+    "tiny": 755.88,
+    "generic": 994.43
+   },
+   "instances": {
+    "generic": 351818,
+    "tiny": 255866,
+    "nongen": 0
+   },
+   "window_mb": {},
+   "window_source": {
+    "nongen": "this directory's own arm",
+    "tiny": "this directory's own arm",
+    "generic": "census only: this rung's window is the front-end map's"
+   },
+   "instances_counted": {
+    "nongen": 40563,
+    "tiny": 296429,
+    "generic": 392381
+   },
+   "rep_spread_kb": {
+    "nongen": 912,
+    "tiny": 2540,
+    "generic": null
+   },
+   "noise": {
+    "nongen": "busy",
+    "tiny": "busy",
+    "generic": null
+   },
+   "claimable": {
+    "nongen": false,
+    "tiny": false,
+    "generic": null
+   },
+   "host": {
+    "nongen": "085ca4e9b572",
+    "tiny": "085ca4e9b572",
+    "generic": null
+   },
+   "host_memtotal_mb": {
+    "nongen": 12975,
+    "tiny": 12975,
+    "generic": null
+   },
+   "rustc": null,
+   "missing_arms": [],
+   "floor_mb": 451.09,
+   "set_mb": 304.79,
+   "map_window_mb": 994.43,
+   "map_pre_codegen": {
+    "peak_mb": 6093.5,
+    "resident_mb": 5787.46
+   },
+   "map_own_delta_mb": 485.82,
+   "generic_window_source": "carried: experiments/frontend-1m/map.json",
+   "map_vs_probe_pct": null,
+   "clones_mb": 238.55,
+   "window_mb_used": 994.43,
+   "floor_share_pct": 45.4,
+   "set_share_pct": 30.6,
+   "clones_share_pct": 24.0,
+   "map_share_of_peak_pct": 16.3,
+   "map_share_of_resident_pct": 17.2,
+   "clones_carried": true,
+   "host_name": "085ca4e9b572",
+   "host_mem_mb": 12975,
+   "store_type_share_pct": 0.33,
+   "set_bytes_per_instance": 1249.0,
+   "clones_bytes_per_instance": 711.0
+  }
+ },
+ "inputs": {
+  "map": "experiments/frontend-1m/map.json",
+  "store": "experiments/frontend-1m/store-1m.json",
+  "sweeps": [
+   "cells-12k.json",
+   "cells-types.json",
+   "cells-types5.json"
+  ],
+  "tiers": [
+   "cells-tier-250000.json",
+   "cells-tier-500000.json",
+   "cells-tier-1000000.json"
+  ]
+ },
+ "store": {
+  "lines": 1000000,
+  "type_arena_bytes": 3408180,
+  "preds_bytes": 216,
+  "bodies": 104526,
+  "hir_nodes_without_paths": 3261385,
+  "hir_arena_bytes_scaled": 52182160
+ }
+}
