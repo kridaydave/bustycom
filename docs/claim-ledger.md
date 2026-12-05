@@ -2,10 +2,11 @@
 
 Every number this repository states in prose, mapped to the artifact behind it. Built by walking
 `results/`, `runs/` and CI artifacts — not by re-reading the prose. It covers `README.md`,
-`results/report.md`, the flat-store, flat-bundle and equiv experiment READMEs (§2–§6), the four
-1M experiments added on 2026-12-05 (§7), then the programme figures quoted outside them (§8).
+`results/report.md`, the flat-store, flat-bundle and equiv experiment READMEs (§2–§6), the six
+experiments added on 2026-12-05 — the four 1M ones and the two front-end windows (§7) — then the
+programme figures quoted outside them (§8).
 
-**Master at audit time:** `2066872` (2026-12-05, with #22 store process peak, #24 front-end map, #25 MIR split and #26 codegen decomposition merged). **Host:** the device `poopmachine`
+**Master at audit time:** `d37e0be` (2026-12-05, with #27 type-checking window and #28 AST window merged on top of `2066872`). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -28,10 +29,10 @@ Every number this repository states in prose, mapped to the artifact behind it. 
 
 ## 1. Harness self-checks
 
-| Check | Command | Result (2026-12-05, `2066872`) |
+| Check | Command | Result (2026-12-05, `d37e0be`) |
 |---|---|---|
-| `busty` self-test | `./busty selftest --json` | **279 ran, 0 failures, `ok: true`** |
-| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **279 tests, OK (5.9 s)** |
+| `busty` self-test | `./busty selftest --json` | **302 ran, 8 failures + 2 errors, `ok: false` on this host** — all ten are the stderr-capture rows, whose scratch file is hardcoded `/tmp/busty-<pid>-<ns>.{out,err}` (`harness/core/exec.py`) and `/tmp` here is a shared 3.8 GB tmpfs at 80%, refusing a 15-byte write with `EDQUOT` (`echo x >&2` into a `/tmp` file exits 1 with 0 bytes). The **same ten fail identically at `2066872`**, and CI's `selftest` job is green on both heads — host, not code |
+| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **302 tests, 8 failures + 2 errors (6.5 s)** — the same ten, same cause; every other test passes |
 | flat-store tests | `cd experiments/flat-store && cargo test --offline` | **87 passed, 0 failed, 1 ignored**. Needs `TMPDIR` off a full tmpfs: with `/tmp` at 80% the ingest tests die `QuotaExceeded`, which is the host, not the code |
 | flat-store 1M synthetic | `cd experiments/flat-store && cargo test --offline --test bytes -- --ignored --nocapture` | `47.0 MB / 246 B per body`, `16.0 MB / 16.8 B per node`, `52.0 MB / 54.5 B per type` |
 
@@ -184,11 +185,12 @@ That paragraph is prose, not rendered, so `check_claims.py` cannot catch it — 
 | EQ-4b | "and **5 of 12** UI files" | not reproduced: `--suite ui` fetches rustc's `tests/ui/typeck` at the reference tag and needs network access this audit did not use | **unverified** — needs a recorded `equiv.json` from a `--suite ui` run | `./scripts/equiv.py … --suite ui --ui-count 12 --json` |
 | EQ-5 | "A difference passes only when `known-differences.json` names its cause" | `experiments/equiv/known-differences.json` `differences: {}`; the nightly run's object differences read `unexplained: 8` and the gate goes `ok: false` | measured | `cat experiments/equiv/known-differences.json` |
 
-## 7. The four 1M experiments added on 2026-12-05
+## 7. The six experiments added on 2026-12-05
 
-`experiments/store-peak`, `frontend-1m`, `mir-split` and `codegen-1m`. Three of the four ship a
-machine-rendered block with its own checker, and all four ship the artifact the block is derived from;
-each checker was run here.
+`experiments/store-peak`, `frontend-1m`, `mir-split` and `codegen-1m` (§7, rows SP/FR/MS/CG), then the
+two front-end windows: `experiments/ast-window` (#28) and `experiments/typeck-window` (#27), each in
+its own table below. All six ship the artifact a rendered block is derived from, and all six ship the
+checker that re-derives it; every checker was run here.
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
@@ -218,6 +220,51 @@ each checker was run here.
 | CG-4 | "the matched comparison … +1,133.7 MB" of instrument (13.3%) | `1m.json` control: 9,655.2 instrumented − 8,521.5 plain at 4 threads = 1,133.7 (13.30%) | measured | `python3 -c "import json;d=json.load(open('experiments/codegen-1m/evidence/1m.json'));print(d['tiers']['1m'].get('control'))"` |
 | CG-5 | "the honest range for the phase's increment at 1M is **2.06 GB to 3.57 GB**" | 2,060.5 MB (plan boundary pair, no instrument) to 3,574.6 MB (this instrument) | measured (arithmetic on two artifacts) | the two rows above |
 | CG-6 | "64 and 256 units were not measured" at 1M; "per worker … `unclaimable`" | `1m.json` `shape.cgu_spread_kb: null`, `per_worker_above_noise: false`, `per_worker_mb` −84.9 | measured (the refusal is the claim) | same artifact, `shape` |
+
+### The AST window — `experiments/ast-window` (#28, `a34bda5`)
+
+The one window `frontend-1m` left uncut: `parse_crate`'s end boundary to `macro_expand_crate`'s end
+boundary. The 100k grid ran on this device (`poopmachine`, 4 threads, `noise.level: busy`, load 6.77
+on 4 threads = 1.69×, `can_claim_differences: false`) and has a second whole grid in `rep/`; 250k and
+500k ran on the free Colab 2-core host `e0094dceaa79` (busy, one run per cell, so no repeat there).
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| AW-1 | the 1M window is **1,424.2 MB** | `ast-window/split.json` `window_1m.window_mb` 1,424.18, re-derived here from `frontend-1m/arms-1000000.json` arm **`frontend_no_profile`**: `macro_expand_crate` `rss_end` 1,493,380 kB − `parse_crate` `rss_end` 35,020 kB = 1,458,360 kB ÷ 1024. The *profiled* arm in the same file reads 1,425.32 MB (36,632 → 1,496,156 kB) and carries a 10,394.1 MB `ru_maxrss` against the unprofiled arm's 8,492.5 — the anchor takes the unprofiled arm, and the row does not say so | measured | `python3 -c "import json;a=json.load(open('experiments/frontend-1m/arms-1000000.json'))['arms']['frontend_no_profile']['time_passes']['rows'];d={r['pass']:r['rss_end_kb'] for r in a};print(d['macro_expand_crate']-d['parse_crate'],(d['macro_expand_crate']-d['parse_crate'])/1024)"` |
+| AW-2 | "**381.1 MB** is AST node structs (**26.8%**)" | `arms-1000000.json` `arms.frontend_no_profile.input_stats.ast_post.total_bytes` 399,605,816 B = 381.09 MB over `total_items` 7,617,705; 381.09 / 1,424.18 = 26.76% | measured | `python3 -c "import json;s=json.load(open('experiments/frontend-1m/arms-1000000.json'))['arms']['frontend_no_profile']['input_stats']['ast_post'];print(s['total_bytes'],s['total_items'],round(s['total_bytes']/2**20,2))"` |
+| AW-3 | "**58.1 MB** of that is the span field" | 7,617,705 nodes × 8 B = 60,941,640 B = 58.12 MB (4.08%). The 8 B is `Span` = two `u32`s in 1.96.1 — a size read from the compiler, not a measurement here; the block labels the row "measured count x upstream size" | measured count × upstream size | the AW-2 command, then `7_617_705*8/2**20` |
+| AW-4 | "**107.5-253.2 MB** is attribute token streams (**7.5-17.8%**)" | 264,448 attribute nodes (`ast_post.by_class.Attribute` 8,462,336 B ÷ 32 B) × 426.08 B (`base -> attrs-2`, 100k) = 107.46 MB, and × 1,003.8 B (`attrs-dense -> attrs-dense-2`, 250k) = 253.16 MB. The high end rests on a **one-run 250k cell on the Colab host**; the block's range is that spread, not a confidence interval | extrapolated (two slopes, one count) | `python3 -c "import json;s=json.load(open('experiments/frontend-1m/arms-1000000.json'))['arms']['frontend_no_profile']['input_stats']['ast_post']['by_class'];n=s['Attribute']//32;print(n,round(n*426.08/2**20,1),round(n*1003.8/2**20,1))"` |
+| AW-5 | "**7.2 MB** is the interned name text (**0.5%**)" | `census-1000000.json` `symbols.distinct` 100,032 × 75.23 B (`names-locals`, 100k) = 7.18 MB, 0.50%. The same census supports a second, independent estimate: `distinct_bytes` 1,276,395 × 6.19 B/byte (`names-locals -> names-locals-long`) = **7.53 MB**, 5% above the row. The row takes the smaller of the two; either way the table's smallest line | extrapolated | `python3 -c "import json;c=json.load(open('experiments/ast-window/census-1000000.json'))['symbols'];print(c['distinct'],round(c['distinct']*75.23/2**20,2),round(c['distinct_bytes']*6.19/2**20,2))"` |
+| AW-6 | "**25.8 MB** is source text resident (**1.8%**)" | census `source_bytes` 25,541,624 × 1.06 B/byte (`base -> pad-8`, 100k) = 25.82 MB. The lever adds **comment** bytes, so the slope is one long comment token per cell applied to every source byte — the row is labelled extrapolated for that reason | extrapolated | `python3 -c "import json;c=json.load(open('experiments/ast-window/census-1000000.json'));print(c['source_bytes'],round(c['source_bytes']*1.06/2**20,2))"` |
+| AW-7 | "**756.9-902.6 MB** — **53.1-63.4%** — is the container and allocator backing" | the window less the node, source, name and attribute rows (1,424.18 − 381.09 − 25.82 − 7.18 − 107.46 = 902.63; − 253.16 = 756.93). It is a **difference of the rows above**, so it inherits their statuses: the range is the attribute row's spread, and nothing measures backing directly | difference (not an independent measurement) | `python3 -c "import json;w=json.load(open('experiments/ast-window/split.json'))['window_1m'];print(w['backing_low_mb'],w['backing_high_mb'],w['named_low_mb'],w['named_high_mb'])"` |
+| AW-8 | "the held-out error of the residual model … is **1.3%** of the non-node residual" | `split.json` `nodes`: `residual_mb = 22.55 + 2.642 × nodes_mb`, least squares on the `base` cell at 100k / 250k / 500k (measured 107.79 / 244.67 / 458.38 against predicted 109.98 / 241.16 / 459.70); at 1M it predicts **1,029.39 MB** against **1,043.09 MB** measured, 1.33% on the prediction (1.31% on the measurement) | extrapolated (fit validated by one held-out point) | `python3 -c "import json;n=json.load(open('experiments/ast-window/split.json'))['nodes'];print(n['floor_mb'],n['k_bytes_per_node_byte'],[(r['rung'],r['predicted_mb'],r['measured_mb']) for r in n['rows']])"` |
+| AW-9 | the 27-row levers table and every row of the block | `scripts/split.py --check` — ran here: `{"split": "experiments/ast-window/split.json", "problems": []}`. It re-derives `split.json` from the three arms plus the 100k repeat grid and diffs the README's claims block character for character, so no lever, share or sentence above can drift from the artifacts | measured | `python3 experiments/ast-window/scripts/split.py --arms 100000=experiments/ast-window/arms-100000.json --arms 250000=experiments/ast-window/arms-250000.json --arms 500000=experiments/ast-window/arms-500000.json --rep 100000=experiments/ast-window/rep/arms-100000.json --anchor experiments/frontend-1m/arms-1000000.json --census-1m experiments/ast-window/census-1000000.json --out experiments/ast-window --check` |
+| AW-10 | "three malloc arms within 1 MB … the residual is live storage" | `arms-100000.json` cells `malloc-trim` 140.04, `malloc-mmap` 141.05, `malloc-top` 140.86 MB against `base` 140.89 (deltas −0.85 / +0.16 / −0.03). The `base` cell's own rep spread is **0.25 MB**, so two of the three are inside the noise of the same cell and the third is 3.4× it — the claim "no allocator setting returns the bytes" holds, the 1 MB is a bound not a resolution | measured | `python3 -c "import json;c=json.load(open('experiments/ast-window/split.json'))['rungs']['100000']['cells'];b=c['base']['window_mb'];[print(k,c[k]['window_mb'],round(c[k]['window_mb']-b,2)) for k in ('malloc-trim','malloc-mmap','malloc-top')]"` |
+| AW-11 | "resident at the end of expansion **175.1 / 361.9 / 658.4 MB**, the process then peaks at **921.6 / 2,059.9 / 3,806.2 MB**" | each rung's `base` cell `expand_end_mb` and `peak_mb` in `arms-100000/250000/500000.json`; the differences the block prints (746.5 / 1,698.0 / 3,147.8 MB built after the AST exists) are those two numbers subtracted | measured | `python3 -c "import json;d=json.load(open('experiments/ast-window/split.json'))['rungs'];[print(r,d[r]['cells']['base']['expand_end_mb'],d[r]['cells']['base']['peak_mb']) for r in sorted(d)]"` |
+| AW-12 | "the 1M rows … are extrapolations from the rungs it did measure, with their held-out error printed beside them" | checked row by row: of the six 1M rows, **two are measured** (total, node structs), one is a measured count × a compiler constant (spans), one is a difference (backing), and three are extrapolations (source, names, attributes). No 1M number is called measured that is not one of the first two | measured (the labelling) | the AW-1 … AW-7 rows |
+
+### The typeck window — `experiments/typeck-window` (#27, `d37e0be`)
+
+`type_check_crate`'s start boundary to its end boundary, split into the `coherence_checking` pass that
+shares that boundary pair and the checker's own `proper` part. Every arm ran with glibc trim disabled
+(`MALLOC_TRIM_THRESHOLD_=-1`), on this device, 2 reps per cell, `noise.level: busy` (load 8.52 on 4
+threads = 2.13×), `can_claim_differences: false`.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| TW-1 | the 100k window is **118.11 MB** | `split.json` `composition_total_mb` 118.11 — the **no-trim** `base-nt` cell, 2 reps. The ladder's 100k row reads **117.97 MB** because it is the default-allocator `base` cell; both are named in their tables, and the 0.14 MB between them is the allocator basis | measured | `python3 -c "import json;d=json.load(open('experiments/typeck-window/split.json'));print(d['composition_total_mb'],[(r['lines'],r['window_mb']) for r in d['ladder'][:3]])"` |
+| TW-2 | "impl coherence … **49.65 MB**, 42.0%" | `split.json` `composition[0]`, basis "measured (its own pass row)": `coherence_checking`'s `rss_start..rss_end` over every rep of every arm | measured | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['composition'][0])"` |
+| TW-3 | "the type checker on items and signatures **12.21 MB**, 10.3%" | `composition[1]`, basis "measured (stub arm)": the same crate with every `probe_*` body replaced by `unimplemented!()` (`stub-nt` 18.99 MB) | measured | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['composition'][1])"` |
+| TW-4 | "the type checker on bodies **56.2 MB**, 47.6%" | `composition[2]` = TW-1 − TW-2 − TW-3 (118.11 − 49.65 − 12.21 = 56.25); a difference of measured rows, and the block says so | measured (difference) | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['composition'][2])"` |
+| TW-5 | "of which distinct generic instantiations **29.08 MB**, 24.6%" | 9,576 instantiations × 3.11 kB; `types` − `ctrl` = 155.08 MB over 51,072 arm instantiations, corrected for the 102,144 calls the arm also adds at 0.222 kB (22.16 MB) → 3.109 kB each | measured | `python3 -c "import json;d=json.load(open('experiments/typeck-window/split.json'));print(d['per_unit']['per_instantiation'])"` |
+| TW-6 | "of which region and borrowing state **15.41 MB**, 13.0%" | `base` − `loans=False`, same items and bodies (`loans-nt`) | measured | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['composition'][4])"` |
+| TW-7 | "of which generic calls (inference, substitution) **6.92 MB**, 5.9%" | 31,922 calls × 0.222 kB; `infer` − `ctrl` = 11.08 MB over 51,072 calls in the arm | measured | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['per_unit']['per_generic_call'])"` |
+| TW-8 | "per-node `TypeckResults` tables **0.0 MB** … not resolvable on `proper` (band 6.2 MB)", with "`ctrl` minus `pad` is **−3.6 MB** … over **344,736** added nodes" and "the layout arithmetic for `TypeckResults` is **73 B/node**" | `per_unit.per_node`: `mb` −3.62, `units` 344,736, `band_mb` 6.18 (the `ctrl`-nt cell's own rep spread, 6.20, which is wider than the delta, so the band includes zero). The 73 B/node is **layout arithmetic** from `m3-typeck-residency.md`, worth 20.3 MB at this rung's 291,906 nodes and 203.2 MB at the 1M node count; **this crate does not reproduce it** and the row is published as a band, not a cost. The two things a reader must not do: quote 73 B/node as measured, or quote 0.0 MB as "the tables are free" | measured (the negative result is the claim) | `python3 -c "import json;d=json.load(open('experiments/typeck-window/split.json'));print(d['per_unit']['per_node'])"` |
+| TW-9 | "unattributed **4.78 MB**, 4.1%" | `composition[7]`, the residual after the three knobs; 4.78 MB over 3,192 bodies = 1.5 kB per body, the same size as the per-node band | measured (residual) | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['composition'][7])"` |
+| TW-10 | "**38.7 MB** of 659.4 MB measured (5.9%), at most **152.1 MB** by the layout arithmetic (23.1%)" | `attribution_1m`: `droppable_measured_mb` 38.7 = 6.92 / 118.11 × 659.4 — the inference share **measured at 100k** carried to the map's 1M window; `droppable_arithmetic_mb` 152.1 = (6.92 + 20.3) / 118.11 × 659.4, where 20.3 is the 73 B/node figure. So the second figure is arithmetic (labelled), and the first is an extrapolation to 1M that the block calls "measured" (D-16). **Quote the bound, and quote it as arithmetic** | extrapolated to 1M | `python3 -c "import json;a=json.load(open('experiments/typeck-window/split.json'))['attribution_1m'];print(a['droppable_measured_mb'],a['droppable_arithmetic_mb'],a['typeckresults_note'])"` |
+| TW-11 | the ladder and both fits: "**418.8 MB per Mline**, intercept **75.2 MB**", predicted 494.0 against 659.4 held out (+165.4, **33.48%**, "1.32x" the 125.3 MB published repeatability); own fit 978.6 / 20.11 → 264.76 predicted against 283.23 (+18.47, **6.98%**) | `split.json` `ladder` (50k 69.04, 100k 117.97, 250k 283.23 device, 2 reps each; 500k 284.6 and 1M 659.4 from `map.json`, trim on, one rep per arm) and `slope.map_fit` / `slope.own_fit`. The verdict is "not settled at this head", and the block's own numbers support it | measured arithmetic / extrapolated fit | `python3 -c "import json;d=json.load(open('experiments/typeck-window/split.json'))['slope'];print(d['map_fit'],d['own_fit'])"` |
+| TW-12 | the 1M attribution: coherence **276.9**, items **67.9**, bodies **313.9** of which instantiations 162.2, regions 85.7, calls 38.9, tables 0.0, unattributed 27.0 MB | shares measured at 100,000 lines × the map's 659.4 MB; the artifact's own basis says "a composition, not an independent 1M measurement", and each row carries that label | extrapolated | `python3 -c "import json;print(json.load(open('experiments/typeck-window/split.json'))['attribution_1m']['parts'])"` |
+| TW-13 | the window's guards | `harness/tests/test_typeck_window.py` — **10 tests, OK** here: the split re-derives from the committed cells, the README block re-renders character for character, one edited number fails the check, no published number sits outside the block, `base` is the repository's fixture byte for byte, every knob lands exactly once per body | measured | `python3 -m unittest harness.tests.test_typeck_window` |
 
 **One cross-experiment number needs its own label.** The plan's floor row "one codegen unit's IR, if a
 unit is a whole CGU | **~122 MB** (= 1,955.8 / 16)" is arithmetic on CG-2 (1,955.8 ÷ 16 = 122.2), not a
@@ -264,6 +311,8 @@ store, which is not a compiler.
 | D-12 | §8 PG-6 | the published ratios divided the store's **arena bytes** by rustc's **process peak** — different scopes, so the number was not like-for-like | **fixed at `2066872`**: #22 measured the store's own process peak (168.565 / 220.76 MiB), PG-6 is now peak-against-peak, and PG-6b keeps the arena numbers labelled as arena bytes |
 | D-13 | `experiments/frontend-1m/capture-cut-500k.json` | the field `whole.codegen_rows` reads **2**, while `map.json`'s `codegen_rows_in_table` is **4** at every rung and the README says 4. Both are right: `capture_cut.py` counts only `codegen_crate` and `codegen_to_LLVM_IR`, while the map counts those plus `LLVM_passes` and `finish_ongoing_codegen` | **open, on master** — a naming collision, not a bad measurement. Re-derived here: the whole table has 4 codegen rows (one each) and 228,548 rows in total. The fix is to name the pattern in each field |
 | D-14 | `experiments/codegen-1m/README.md` | "the 16-way split's duplication is **53.1%** of the increment (**1,955.8 MB of 3,574.6 MB**)": the 53.1% is 1,955.8 ÷ 3,685.5 MB, the CGU-16 **one-worker** IR increment; 1,955.8 ÷ 3,574.6 (the four-worker increment in the parenthetical) is **54.7%** | **open, on master** — a mixed-arm parenthetical. The percentage is right against its own denominator; the parenthetical names another arm's |
+| D-15 | `experiments/frontend-1m/README.md` (rendered from `scripts/map.py`) | the class row and the window boundary are both named "**expanded AST: nodes, slice backing, idents, spans**". #28 measured what that label is made of: node structs **26.8%**, container and allocator backing **53.1–63.4%**, attribute token streams **7.5–17.8%**, source text **1.8%**, interned names **0.5%**. The label names the majority correctly but calls half a percent of the window "idents" and omits the attributes (up to 17.8%) and the node row (26.8%) it is contrasted with, so a reader takes "slice backing, idents, spans" as the whole remainder | **open, and not docs-only**: the string is rendered from `experiments/frontend-1m/scripts/map.py:62` and `:280` into `map.json` and the README's three tables, and `harness/tests/test_frontend_map.py` re-derives them (7 tests pass here), so a hand edit to the README alone would fail its own check. **Owner of the fix: BUST-55 / KRI-88** (the row was shipped by BUST-50, PR #24, branch `bust-50-frontend-1m-map`). Suggested wording for that thread: "container and allocator backing of the node tree (interned names 0.5%, source text 1.8% and attribute tokens 7.5–17.8% counted separately)" |
+| D-16 | `experiments/typeck-window/README.md` block (rendered from `split.json` by `scripts/split.py`) | "Droppable when a function's check completes: **38.7 MB** of 659.4 MB **measured** (5.9%), at most 152.1 MB by the layout arithmetic … (23.1%)". The 5.9% share is measured at 100,000 lines; the 38.7 MB is that share multiplied by the map's 1,000,000-line window (6.92 / 118.11 × 659.4), so it is carried to 1M, while the figure beside it is correctly called arithmetic. The artifact also holds two 1M readings of `TypeckResults` that differ by 1.8× — 113.3 MB by the window ratio against 203.2 MB by the node count — and the sentence says neither | **open, on master** — both numbers are right on their own basis and the bound is the conservative reading; the word "measured" is what overstates. **Owner of the fix: BUST-55 / KRI-88** (the row was shipped by PR #27, `capy/typeck-window`, whose generator at `experiments/typeck-window/scripts/split.py:607` renders the sentence) |
 
 ## 10. Reusable reproduction commands
 
@@ -332,27 +381,45 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | flat-bundle README (8 rows) | 5 | 3 (FB-3, FB-4, FB-7) | 0 | 0 |
 | equiv README (6 rows) | 5 | 0 | 1 (EQ-4b) | 0 |
 | 1M experiments (§7, 26 rows) | 26 | 0 | 0 | 0 |
+| AST window (§7, 12 rows) | 8 (AW-1, 2, 3, 7, 9, 10, 11, 12) | 4 (AW-4, 5, 6, 8) | 0 | 0 |
+| typeck window (§7, 13 rows) | 11 (TW-1…9, 11, 13) | 2 (TW-10, 12) | 0 | 0 |
 | programme numbers (10 rows) | 7 (PG-1, 3, 6, 6a, 6b, 7, 8) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total** | **98** | **8** | **3** | **2** |
+| **total (136 rows)** | **117** | **14** | **3** | **2** |
 
-**What this pass changed.** PG-6 is now the memory claim and it is peak against peak: the store's own
-process peaks at 1M are **168.565 MiB folded / 220.76 MiB path-row** (#22), and against rustc's plain
-1M peaks the ratio is **49.3–50.5× / 37.7–38.5×** (Colab pair), **49.6–51.5× / 37.8–39.4×** (CI
-4-thread arms) and **50.5–51.1× / 38.5–39.0×** (CI 2-thread arms). The 76.0–103.0× numbers are kept as
-**arena bytes** beside a process peak (PG-6b) and are no longer the memory statement. The instrumented
-rustc arm (9,655.2 MB) is +13.3% instrument and is never a denominator.
+**What this pass changed.** The two front-end windows are now audited against their own artifacts, and
+their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and
+the README block from the three arms plus the 100k repeat (0 problems), and
+`harness/tests/test_typeck_window.py` re-derives the typeck split from the committed cells and
+re-renders its block character for character (10 tests OK).
 
-**New sections.** The four 1M experiments are §7, 26 rows, every number checked against its committed
-artifact: the three rendered blocks re-derive through their own checkers (`check_ratios`,
-`check_codegen_claims`, `split.py --check`; `check_claims` for the store block), and #24's
-"CI cannot hold the 1M tier" claim was checked in both halves — the 4 MB capture truncation was
-re-derived from the CI table (20,334,402 B → 228,548 rows whole, 44,947 in the first 4 MB, 0 codegen
-rows), and the plain 1M peaks exceed the 5,500 MB ceiling the `memory` job runs under.
+The AST window's numbers hold as worded: 1,424.2 MB at 1M, node structs 381.1 MB (26.8%), spans
+58.1 MB, attributes 107.5–253.2 MB, source 25.8 MB, names 7.2 MB (0.5%), and backing 756.9–902.6 MB
+(53.1–63.4%) as the difference. Three things a reader should carry: the window total is the
+**unprofiled** arm of `arms-1000000.json` (the profiled one reads 1,425.3 MB at a 10,394.1 MB peak);
+the attribute range's top end is a **one-run** 250k Colab cell; and the name row has a second,
+independent estimate 5% higher (7.53 MB) that the block does not print.
+
+The typeck window's numbers hold as worded too, with its two negatives stated: the per-node cost is
+**not resolvable** (−3.6 MB over 344,736 added nodes against a 6.2 MB rep spread), and the 73 B/node
+figure is **layout arithmetic** that this crate does not reproduce — 20.3 MB at 291,906 nodes, 203.2 MB
+at the 1M node count — so the droppable share is **38.7 MB** — a share measured at 100k and carried to the map's 1M window —
+and **152.1 MB at most by arithmetic**, and it is the second that should be quoted as the bound.
+
+**New defects, both prose, both open on master:** D-15 (frontend-1m's class label "slice backing,
+idents, spans" against what #28 measured — not docs-only because `map.py` renders the string) and D-16
+(typeck-window's droppable row calls a 100k share carried to 1M "measured", while the arithmetic bound
+beside it is labelled correctly). Both are open with **BUST-55 / KRI-88** as the owner of the fix.
+
+**Two host notes, neither a code defect.** `/tmp` on this device is a shared 3.8 GB tmpfs at 80% and
+refuses even a 15-byte write, so `./busty selftest` reports 8 failures + 2 errors and the harness unit
+tests the same ten: every one is a stderr-capture test whose scratch file is hardcoded
+`/tmp/busty-<pid>-<ns>.{out,err}` in `harness/core/exec.py`, and the same ten fail identically at
+`2066872`. The flat-store suite needs `TMPDIR` off that tmpfs (87 passed, 1 ignored there).
 
 **Still unverified:** the equiv UI count, "5 of 12 files" (EQ-4b), until an `--suite ui` run is
 recorded.
 
-**New defects, both prose and both open on master:** D-13 (the capture-cut JSON calls `codegen_rows`
+**Open from the previous pass, unchanged:** D-13 (the capture-cut JSON calls `codegen_rows`
 2 where the map and the README mean 4 — two different patterns under one name) and D-14 (codegen-1m
 pairs 53.1% with 3,574.6 MB where its own denominator is 3,685.5 MB; on 3,574.6 the share is 54.7%).
 
