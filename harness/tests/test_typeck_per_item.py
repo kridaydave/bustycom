@@ -13,9 +13,11 @@ own cell, which carries both numbers.
 Run with the other self-checks: ./busty selftest
 """
 
+import importlib.util
 import json
 import os
 import re
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -74,6 +76,32 @@ def fit(points):
     mx, my = sum(xs) / n, sum(ys) / n
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
     return slope, my - slope * mx
+
+
+def stub_geometry():
+    """The stub arm's line arithmetic, from the generator's own templates.
+
+    `_ITEM` is what `stub_bodies` matches and `STUB` is what it puts in its place, so the arm's
+    crate is `base - items x (len(_ITEM) - len(STUB))` lines. The note prints 26, 3 and 24.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "gen_variant", os.path.join(ROOT, "experiments", "typeck-window", "scripts", "gen_variant.py"))
+    gv = importlib.util.module_from_spec(spec)
+    sys.modules["gen_variant"] = gv
+    spec.loader.exec_module(gv)
+    sys.path.insert(0, ROOT)
+    from harness.core import fixture
+    item = fixture._ITEM.format(index=1, constant=fixture._constant(20261203, 1))
+    stub_text = gv.STUB.format(index=1)
+    item_lines = len(item.splitlines())
+    stub_lines = len(stub_text.splitlines())
+    cell = load(os.path.join(CELLS, "100k-stub-nt.json"))
+    base = load(os.path.join(CELLS, "100k-base-nt.json"))
+    return {"item_lines": item_lines, "stub_lines": stub_lines,
+            "removed": len(item.split("\n")) - len(stub_text.split("\n")),
+            "items": cell["gen"]["counts"]["bodies"],
+            "drop": base["gen"]["lines"] - cell["gen"]["lines"],
+            "stub_total": cell["gen"]["lines"]}
 
 
 def store_rows():
@@ -157,6 +185,53 @@ def check_figures(doc):
     if stub["gen"]["lines"] != 23392 or stub["reps"][0]["input_stats"]["classes"]["Item"] != 7309:
         raise AssertionError("the stub arm's own counts moved")
 
+    # the stub arm's own arithmetic: the two templates the generator matches and substitutes
+    geo = stub_geometry()
+    if (geo["item_lines"], geo["stub_lines"]) != (26, 3):
+        raise AssertionError("the stub arm's templates moved: %r" % (geo,))
+    if geo["items"] * geo["removed"] != geo["drop"]:
+        raise AssertionError("the stub arm's line arithmetic no longer closes: %r" % (geo,))
+    for printed in ("26 lines of text", "3-line", "%d lines gone per item" % geo["removed"],
+                    "{:,} lines".format(geo["stub_total"])):
+        if printed not in doc:
+            raise AssertionError("the note does not print %r" % printed)
+
+    # the retained rows are judgement, and they are recomputable from the bytes per impl the note
+    # publishes beside each one
+    per_impl_bytes = {"R1": 84, "R2": 12, "R3": 8, "R4": 120, "R5": 60}
+    for row, b in per_impl_bytes.items():
+        if "%d B/impl" % b not in doc:
+            raise AssertionError("%s does not publish its bytes per impl (%d B)" % (row, b))
+    mb = {row: IMPLS_1M * b / 1e6 for row, b in per_impl_bytes.items()}
+    smallest = mb["R1"] + mb["R2"] + mb["R3"]
+    fixture_shapes = smallest + mb["R4"]
+    worst_shapes = fixture_shapes + mb["R5"]
+    if (round(mb["R1"], 1), round(mb["R2"], 1), round(mb["R3"], 1), round(mb["R4"], 1),
+            round(mb["R5"], 1)) != (2.7, 0.4, 0.3, 3.8, 1.9):
+        raise AssertionError("a retained row moved: %r" % mb)
+    if (round(smallest, 1), round(fixture_shapes, 1), round(worst_shapes, 1)) != (3.3, 7.2, 9.1):
+        raise AssertionError("the retained-set sums moved: %r"
+                             % (smallest, fixture_shapes, worst_shapes))
+    for printed in ("**84 B/impl → 2.7 MB**", "**12 B/impl → 0.4 MB**", "**8 B/impl → 0.3 MB**",
+                    "**120 B/impl → 3.8 MB**", "**60 B/impl → 0-1.9 MB**", "3.3 MB", "7.2-9.1 MB"):
+        if printed not in doc:
+            raise AssertionError("the note does not print %r" % printed)
+
+    # every judgement figure says so in the paragraph that carries it
+    paragraphs = [p for p in re.split(r"\n\s*\n", doc)]
+    for figure in ("3.3 MB", "7.2-9.1 MB", "6.7-12.5 MB", "18.2 MB"):
+        hits = [p for p in paragraphs if figure in p]
+        if not hits:
+            raise AssertionError("no paragraph carries %r" % figure)
+        if not any("judgement" in p for p in hits):
+            raise AssertionError("%r is stated without the word judgement in its paragraph" % figure)
+    for word in ("estimate", "estimates", "approximate", "roughly"):
+        if re.search(r"\b%s\b" % word, doc):
+            raise AssertionError("a basis word outside the four is used: %r" % word)
+    for word in ("measured", "derived", "extrapolated", "judgement", "carried", "argument"):
+        if word not in doc:
+            raise AssertionError("the note never uses the basis word %r" % word)
+
     # No figure outside the artifacts' values, so a cell edited anywhere in the note fails. Every
     # value below is either read from an artifact at the top of this function, or one of the
     # judgement rows the note names as judgement: the §2 per-structure bytes (R1-R5), their sums
@@ -169,12 +244,15 @@ def check_figures(doc):
               left, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41, 18.03, 56.2, 3.49,
               194.3, 97.0, 276.9, 1.03, 1.9, 0.3, 0.4, 0.8, 1.9, 2.7, 3.8, 5.31, 9.13, 52.18,
               14.00, 0.07, 3.4, 7.2, 9.1, 6.8, 12.5, 16, 201.1, 3.11, 54.5, 4, 53, 0.66,
-              305, 8.4,
+              8.4, 6.6, 18.2, 21.6, 96.7, 98.0, 99.0, 17.5, 2.6, 5.9,
+              # the retained rows' bytes per impl (R1-R5) and the two sums they close to
+              84, 12, 8, 120, 60, 3.3,
               # the note's other quoted figures: the map's own superlinearity (+33.5%), the 5.9%
               # the typeck window's published droppable share, the 57x rate ratio, the index's 6%
               # of the target, the held-out 7.3%, the >=98% removable share, and the 1.5x the
               # device basis reads above the map's at 250k (rounded from 1.574)
-              33.5, 5.9, 57, 6, 7.3, 98, 1.5]
+              33.5, 5.9, 57, 6, 7.3, 98, 1.5,
+              pts[0]["impls"], pts[1]["impls"], pts[2]["impls"], 76608]
     units = ("MB", "MiB", "kB", "B", "%", "×")
     allowed = set()
     for v in values:
@@ -200,8 +278,12 @@ def check_figures(doc):
              "{:,} lines".format(stub["gen"]["lines"]),
              "`Item` is {:,}".format(stub["reps"][0]["input_stats"]["classes"]["Item"]),
              "{:,} counted impls".format(IMPLS_1M),
-             "%.1f-%.1f MB" % (7.2, 9.1), "%.1f-%.1f MB" % (6.8, 12.5),
-             "%.1f-%.1f MB" % (3.4, 9.1)]
+             "%.1f-%.1f MB" % (7.2, 9.1), "%.1f-%.1f MB" % (6.7, 12.5),
+             "%.1f-%.1f MB" % (3.3, 9.1),
+             "**%.2f MB**" % (point["type_arena_bytes"] / 1e6),
+             "at least %.1f%%" % (100.0 - 100.0 * (2 * worst_shapes + 3.41) / window),
+             "%.1f-%.1f%%" % (100.0 - 100.0 * (worst_shapes + 3.41) / window,
+                              100.0 - 100.0 * (smallest + 3.41) / window)]
     for cell in cells:
         if cell not in doc:
             raise AssertionError("the note does not print %r" % cell)
@@ -273,24 +355,6 @@ class TypeckPerItemTest(unittest.TestCase):
                         "181,069", "31,986", "63,982"):
             self.assertIn(printed.strip("*").strip(), doc, printed)
 
-    def test_the_retained_set_is_the_sum_of_its_rows(self):
-        doc = text()
-        # R1-R3 are the smallest correct set; R1-R5 are rustc's shapes on the fixture and worst case
-        smallest = round(2.7 + 0.4 + 0.3, 1)
-        fixture = round(smallest + 3.8 + 0.0, 1)
-        worst = round(smallest + 3.8 + 1.9, 1)
-        self.assertEqual(smallest, 3.4)
-        self.assertEqual(fixture, 7.2)
-        self.assertEqual(worst, 9.1)
-        for printed in ("**2.7 MB**", "**0.4 MB**", "**0.3 MB**", "**3.8 MB**", "0-1.9 MB",
-                        "**3.4 MB**", "7.2-9.1 MB"):
-            self.assertIn(printed, doc, printed)
-        # the floor is the index plus the type surface it is keyed in
-        self.assertIn("6.8-12.5 MB", doc)
-        self.assertEqual(round(100.0 * (smallest + 3.41) / 659.4, 1), 1.0)
-        self.assertEqual(round(100.0 * (worst + 3.41) / 659.4, 1), 1.9)
-        self.assertIn("1.0-1.9%", doc)
-
     def test_the_stub_arm_is_not_a_body_only_substitution(self):
         """The note's one finding about a published label, checked against the arm's own cell."""
         doc = text()
@@ -321,7 +385,14 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("23,392 lines", "23,300 lines"),
                           ("7.2-9.1 MB", "5-9 MB"),
                           ("1.0-1.9%", "1.1-1.4%"),
-                          ("| 84.10 |", "| 84.11 |")):
+                          ("| 84.10 |", "| 84.11 |"),
+                          ("**3.41 MB**", "**3.40 MB**"),
+                          ("26 lines of text", "36 lines of text"),
+                          ("3-line", "5-line"),
+                          ("per-impl bytes are **judgement**", "per-impl bytes are **derived**"),
+                          ("**84 B/impl → 2.7 MB**", "**84 B/impl → 2.6 MB**"),
+                          ("3.3 MB", "3.4 MB"),
+                          ("at least 96.7%", "at least 98%")):
             self.assertIn(good, doc, good)
             mutated = doc.replace(good, bad)
             self.assertNotEqual(mutated, doc)
@@ -334,7 +405,8 @@ class TypeckPerItemTest(unittest.TestCase):
         for word in ("measured", "derived", "judgement", "extrapolated"):
             self.assertIn(word, doc, word)
         # the retained-set rows are the ones that carry no artifact, and the note says so in words
-        self.assertIn("The bytes are **judgement**", doc)
+        flat = " ".join(doc.split())
+        self.assertIn("per-impl bytes are **judgement**", flat)
 
 
 if __name__ == "__main__":

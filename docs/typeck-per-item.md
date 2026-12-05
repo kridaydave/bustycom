@@ -24,7 +24,7 @@ by share: 276.9 MB.** **Extrapolated from the per-impl ladder**: a least-squares
 device rungs (14.98 kB per impl, intercept 4.3 MB, held out at 250k to −7.3%) predicts 471.2 MB on the
 device's basis, which is 299.3 MB once rescaled by the **1.574×** that the *same* 250k crate reads
 above the map's own 250k reading (283.23 against 179.9 MiB, measured, both in `split.json`'s ladder).
-The two differ by 8%, so coherence at 1M is **277-305 MB** and the share is not the weak part of the
+The two differ by 8%, so coherence at 1M is **277-299 MB** and the share is not the weak part of the
 attribution. What this is *not*: the device basis cannot be carried per line at all (the two 250k
 readings disagree by 1.574×), and the device's coherence figures are no-trim windows — what the phase
 *added*, including pages the allocator kept rather than returned.
@@ -51,8 +51,9 @@ structure, not a measurement) `coherent_trait` reads `tcx.local_trait_impls(trai
 | `impl_trait_header` / `impl_trait_ref` results, and the `Ty` interner entries they create | impl `DefId` → interned `TraitRef` | one per `check_impl` | end of the compilation | structure argument; the interner's cost is the store's `types` row (§3) |
 | per-pair `InferCtxt`/`ObligationCtxt` and the per-impl-item WF and region checks | n/a — scratch | per overlap pair, per impl item | freed at the end of each; **the pages are what a no-trim arm sees retained** | argument for the split; the total is measured |
 
-**So the 42% is mostly not these maps.** The five structures above price at **7-9 MB at 1M** by layout
-arithmetic on 31,920 impls (§3) — about 3% of the 277-305 MB coherence share. What the window
+**So the 42% is mostly not these maps.** Priced as the retained rows §2 lists, the structures in that
+table come to **7.2-9.1 MB at 1M** by layout arithmetic on 31,920 impls — about 3% of the 277-299 MB
+coherence share. What the window
 actually charges is the per-impl work of building each header, comparing it, and checking each impl
 item's signature against the trait's: 15.6-18.4 kB per impl (derived, above). What those kilobytes
 are is an **argument** — a trait with two methods costs a few `InferCtxt` snapshots and their
@@ -62,12 +63,13 @@ which is the falsifier `reports/m3-typeck-residency.md` already asks for.
 
 **One correction to a published label, found while doing this.** The `stub` arm is described as "the
 same crate with every `probe_*` body replaced by `unimplemented!()`", and the split uses it as "the
-type checker on items and signatures". `scripts/gen_variant.py:stub_bodies` replaces each item's
-entire 36-line `_ITEM` template — the `MarkN` struct, the `impl Kernel for MarkN` and the `probe_N`
-body — with a 5-line stub. Re-running the generator on the fixture reproduces the arm's own cell
-(`gen.lines: 23392`, `files: 858`, 3,192 replacements): the arm's crate is **23,392 lines with no
-`Mark` structs and no per-item impls**, and its `-Zinput-stats` count of `Item` is 7,309 against the
-base arm's 23,269. The split's arithmetic still closes (it is nested differences), and the coherence
+type checker on items and signatures". `scripts/gen_variant.py:stub_bodies` matches the item's
+whole `_ITEM` template — 26 lines of text carrying the `MarkN` struct, the `impl Kernel for MarkN`
+and the `probe_N` body — and replaces it with a 3-line `pub fn probe_N` stub, 24 lines gone per item.
+Re-running the generator on the fixture reproduces the arm's own cell (`gen.lines: 23392`,
+`files: 858`, 3,192 replacements), and 3,192 × 24 = 76,608 is exactly the difference between the base
+crate's 100,000 lines and the arm's 23,392: the arm is **23,392 lines with no `Mark` structs and no
+per-item impls**, and its `-Zinput-stats` count of `Item` is 7,309 against the base arm's 23,269. The split's arithmetic still closes (it is nested differences), and the coherence
 row is measured on `base`, so **42.0% is unaffected**. What moves is the reading of the other two
 rows: the **12.21 MB** "items and signatures" row is a thinner crate's proper cost, not the base
 crate's signature cost, and the **56.2 MB** "bodies" row contains the checker's work on 3,192 ADTs
@@ -76,24 +78,28 @@ and 3,192 impls that the stub arm removed. No number in this note depends on eit
 ## 2. What must stay crate-wide
 
 A pipeline that checks one item at a time and drops its state still needs, for coherence to be
-*correct* rather than merely cheap:
+*correct* rather than merely cheap. The byte counts in the table are **judgement** (the prose below
+says how they were computed); the type surface is measured.
 
 | # | retained structure | bytes at 1M | per item or crate-wide | why it cannot be dropped |
 |---|---|---:|---|---|
-| R1 | impl key table: `(SimplifiedType, impl DefId)` per non-blanket impl, one `Vec<DefId>` per blanket impl | **2.7 MB** | crate-wide | overlap is a relation between two impls; the second one's check needs the first one's key, and E0119 needs the first one's span |
-| R2 | per-trait impl list: trait `DefId` → impl `DefId`s | **0.4 MB** | crate-wide | method selection and coherence both start from the trait |
-| R3 | impl spans for E0119/E0117 labels | **0.3 MB** | crate-wide | a conflicting-implementation diagnostic names both spans |
-| R4 | specialization `Graph` (`parent`, `children`) | **3.8 MB** | crate-wide | needed only where specialization is used; without it `default fn` cannot be checked at all |
-| R5 | inherent-impl index (ADT → impls) | **0-1.9 MB** | crate-wide | inherent method resolution; ~0 on the tier fixture (no inherent impls), up to one entry per ADT on real crates |
+| R1 | impl key table: `(SimplifiedType, impl DefId)` per non-blanket impl, one `Vec<DefId>` per blanket impl | **84 B/impl → 2.7 MB** | crate-wide | overlap is a relation between two impls; the second one's check needs the first one's key, and E0119 needs the first one's span |
+| R2 | per-trait impl list: trait `DefId` → impl `DefId`s | **12 B/impl → 0.4 MB** | crate-wide | method selection and coherence both start from the trait |
+| R3 | impl spans for E0119/E0117 labels | **8 B/impl → 0.3 MB** | crate-wide | a conflicting-implementation diagnostic names both spans |
+| R4 | specialization `Graph` (`parent`, `children`) | **120 B/impl → 3.8 MB** | crate-wide | needed only where specialization is used; without it `default fn` cannot be checked at all |
+| R5 | inherent-impl index (ADT → impls) | **60 B/impl → 0-1.9 MB** | crate-wide | inherent method resolution; the tier's only inherent impls are the prelude's `Cell` ones, so this map holds a handful of entries there and up to one per ADT on a real crate |
 | R6 | the type surface: every type an impl header or item signature mentions | **3.41 MB** | crate-wide | two items' obligations are compared through the same interner; measured as the store's `types` row at 1M (63,982 types, 53 B each) |
 | R7 | one body's check state and its MIR, transiently | **18.03 kB** typical, **201.1 kB** at the largest measured body | per item | freed when the body's MIR is built; this is the part the premise is about |
 | R8 | per-pair overlap scratch | not measured | per pair | freed at the end of each pair |
 
-R1-R3 are the **smallest set that keeps coherence correct: 3.4 MB**. R4-R5 are what rustc's own
-shapes add (7-9 MB together with R1-R3). The bytes are **judgement**: counted impls (`31,920` at 1M
-— the fixture's 3,192 items per 100k rung carried ten times; the store's real 1M-line ingest counts
-`impls: 31,986`) multiplied by `size_of` estimates for the upstream structs with a 1.5× hash-map
-capacity factor. They carry ±2×, and the whole set stays under 7% of the 150 MB target either way.
+R1-R3 are the **smallest set that keeps coherence correct: 3.3 MB**. R4-R5 are what rustc's own
+shapes add (9.1 MB at the worst of R5, 7.2 MB when the crate has no inherent impl per ADT). The
+per-impl bytes are **judgement**: `size_of` arithmetic on the upstream structs with a 1.5× hash-map
+capacity factor, over counted impls (`31,920` at 1M — the fixture's 3,192 items per 100k rung carried
+ten times; the store's real 1M-line ingest counts `impls: 31,986`). They carry ±2×, and the band is
+load-bearing for what may be claimed: at the centre the index is 3.3-9.1 MB, **2-6% of the 150 MB
+target**; at the ±2× ceiling it is 6.6-18.2 MB, **4-12%**. What survives the band is that the index is
+single-digit-to-low-teens megabytes and that the floor is set by the store, not by coherence.
 The one term that would not is R6, if a resolved type is retained at what the window charges to
 create one — **3.11 kB per distinct instantiation, measured** — rather than what an interned record
 costs — **54.5 B per type**, measured in the flat-store's own `bytes` test at 1M. The store's 63,982
@@ -118,15 +124,17 @@ At 1M lines, in MiB on the window and decimal MB on the store rows, each labelle
 
 | term | size | basis |
 |---|---:|---|
-| crate-wide index (R1-R3) | 3.4 MB | judgement, layout on 31,920 counted impls |
-| crate-wide index, rustc's shapes (R1-R5) | 7.2-9.1 MB | judgement, same |
+| crate-wide index (R1-R3) | 3.3 MB | judgement, layout on 31,920 counted impls (84 + 12 + 8 B) |
+| crate-wide index, rustc's shapes (R1-R5) | 7.2-9.1 MB | judgement, same (adds 120 B + 0-60 B) |
 | the type surface (R6) | 3.41 MB | measured, store's `types` row at 1M |
 | one body's state (R7) | 18.03 kB | measured, the tier's own per-body cost |
 | **the window it replaces** | **659.4 MB** | measured, `map.json` |
 
-**Floor: 6.8-12.5 MB live** — the index (3.4-9.1 MB) plus the 3.41 MB type surface it is keyed in — of
-which **3.4 MB** is the index coherence cannot do without. That is 1.0-1.9% of the window, so the window
-is **at least 98% removable as a window** — a much larger fraction than the
+**Floor: 6.7-12.5 MB live at the centre** — the **judgement** index (3.3-9.1 MB, so 6.6-18.2 at the
+±2× ceiling) plus the **measured** 3.41 MB type surface it is keyed in — of which **3.3 MB** is the
+index coherence cannot do without. That is 1.0-1.9% of the
+window at the centre and 3.3% at the ±2× ceiling (21.6 MB), so the window is **at least 96.7%
+removable as a window, and 98.1-99.0% at the centre** — a much larger fraction than the
 5.9% `experiments/typeck-window` publishes, and the difference is the phase order, not a
 disagreement. 5.9% is what can be dropped *after* a whole-crate type check while MIR build and
 codegen still wait behind it; 98% needs the check fused to the item's MIR build so that
@@ -141,14 +149,17 @@ The fused order is the structural requirement, and the retained index is its pri
 | per-item codegen feed at 250k | 65.24 | measured, 62.219 MiB in `experiments/codegen-feed/results/feed.json` (`summary.per_rung[1].feed_peak_mib`; no 1M row is claimed) |
 | **total** | **149.34** | derived, mixed bases: 84.10 decimal MB + 65.24 MB converted from 62.219 MiB |
 | **left of 150** | **0.66** | derived |
-| the crate-wide typeck index | 3.4-9.1 | §2 |
+| the crate-wide typeck index, **only** the rows the store does not already hold | 3.3-9.1 (6.6-18.2 at the ±2× ceiling) | §2, R1-R5 |
 
 **The per-item premise survives coherence; the 150 MB target does not survive the store plus the
-feed.** Coherence's retained set is 3.4-9.1 MB — 2-6% of the target — and it arrives at a budget with
-0.66 MB left, so the index is 2.7-8.4 MB over unless the store or the feed gives up that much. That
+feed.** Coherence's retained set is 3.3-9.1 MB — 2-6% of the target, 4-12% at the ±2× ceiling — and it
+arrives at a budget with 0.66 MB left, so the index is 2.6-8.4 MB over, 5.9-17.5 MB at the ceiling,
+unless the store or the feed gives up that much. The 3.41 MB type surface is **not** part of that
+addition: it is the store's own `types` row, already inside the 84.10 MB above, and counting it twice
+is the one double-count this arithmetic can make. That
 is arithmetic showing which term has to give, and it is the store or the feed, not the type checker.
 The 250k feed is also the wrong rung for the comparison — the plan carries no 1M feed row — so the
-feed term is a floor, not an estimate.
+feed term is a floor, not a projection.
 
 ## 4. What a per-item checker cannot do
 
@@ -181,7 +192,7 @@ store, the source being lowered, one body, one CGU or one item's IR — no crate
 The sentence now reads:
 
 > ... with no new measurement (and it is not only the store plus one item: a per-item pipeline also
-> keeps a crate-wide impl/coherence index, **3.4 MB** smallest and **3.4-9.1 MB** in rustc's shapes at
+> keeps a crate-wide impl/coherence index, **3.3 MB** smallest and **3.3-9.1 MB** in rustc's shapes at
 > 1M, because coherence compares impls that are never checked together — `docs/typeck-per-item.md`,
 > judgement on 31,920 counted impls — which is 2-6% of the target but is exactly why the typeck
 > window's 42% coherence share cannot be removed wholesale: the index is the megabytes above, and the
@@ -194,8 +205,9 @@ with that reading and explains why the fused pipeline's 98% is a different quant
 ## What this note does not establish
 
 * No rung above 250k was measured on the device, so coherence's linearity to 1M is extrapolated, and
-  the 277-305 MB agreement is two carries of the same 100k composition, not two 1M measurements.
-* The 5-9 MB index is layout arithmetic on counted impls, ±2×. The only instrument that would settle
+  the 277-299 MB agreement is one share carried from the 100k composition and one extrapolation of the
+  device ladder rescaled through the 250k basis ratio — neither is a 1M measurement.
+* The 3.3-9.1 MB index is layout arithmetic on counted impls, ±2×. The only instrument that would settle
   it is an allocator-tagged build reporting the five structures' bytes at exit — the same falsifier
   `m3` asks for.
 * A stored impl header has never been priced. The blanket-impl case is named and not measured, and it
