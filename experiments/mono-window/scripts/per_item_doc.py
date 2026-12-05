@@ -19,8 +19,8 @@ drift from the measurement it cites:
   ./per_item_doc.py --write      # write the page
   ./per_item_doc.py --check      # re-render and compare, character for character
 
-Exit 0 on a match, 2 on any drift or a missing artifact, 3 when an artifact the
-page needs reports nothing (an empty census is a red result, never a zero).
+Exit 0 on a match; 2 on any drift, a missing artifact, or an artifact that reports
+nothing or the wrong crate (an empty census is a red result, never a zero).
 """
 
 import argparse
@@ -171,9 +171,10 @@ def page(art):
 
     A("# Monomorphisation without a crate-wide collector: what the 451 MB becomes")
     A("")
-    A("`experiments/mono-window/` measured the 1M monomorphisation window at %s MB and found "
-      "**%s MB of it (%s%%) standing with no instantiation in the crate at all**. That arm is a "
-      "reading. What had not been asked is what a *per-item* pipeline pays of it: the page's prose "
+    A("`experiments/mono-window/`'s 1M window is %s MB — itself **carried** from the front-end map "
+      "(`split.json`: `generic_window_source`), since no twin arm can be built at 1M for the published "
+      "crate — and **%s MB of it (%s%%) stands with no instantiation in the crate at all**, which is "
+      "that directory's own 1M measurement. What had not been asked is what a *per-item* pipeline pays of it: the page's prose "
       "drew the conclusion that no feed removes it, because any design that visits an item's body to "
       "find its callees pays it — true of a design that has to *walk to find* callees, and silent "
       "about one that is handed the item. A batch collector holds all of it at once; this note is "
@@ -181,8 +182,10 @@ def page(art):
     A("")
     A("**The answer: it survives as per-item work, not as crate-wide state — and this repository "
       "cannot price one item's worth of it.** Every byte of the %s MB is created per item as the walk "
-      "visits it and kept only because the pipeline is two-phase, so a pipeline that disposes each "
-      "item before the next does not accumulate it; but the two per-item figures that exist are both "
+      "visits it and kept because the pipeline is two-phase — the argument in section 1, not a reading — "
+      "so a pipeline that disposes each item before the next does not accumulate the bodies (the "
+      "records are priced separately, and they are the part a per-item pipeline could still owe); but "
+      "the two per-item figures that exist are both "
       "averages of a *net* RSS window, and the rate itself moves as the heap grows (section 4). "
       "Quoting %s kB as \"one item's cost\" — the window over the arm's own census of %s items — would "
       "be exactly the error this note corrects. The crate-wide part is the part that can be priced: "
@@ -196,8 +199,9 @@ def page(art):
       "bodies and the record maps, no prototype in this repository monomorphises, and **the largest "
       "single item's body — the number a per-item budget actually spends — is measured nowhere.** "
       "That a per-item pipeline holds one item's MIR rather than every item's is an argument from the "
-      "collector's own source and from the %s%% optimizer share in section 4, labelled as an argument "
-      "wherever the note relies on it." % (n(f["window_mb"]), n(d["mir0"]["p12000-s2"]["share_pct"], 1)))
+      "source read in section 1 — the walk forces `optimized_mir` per item and codegen re-reads it — and "
+      "the arms do not measure it: section 4 shows they cannot be read that way."
+      % n(f["window_mb"]))
     A("")
 
     A("## 1. What the walk is over")
@@ -336,13 +340,16 @@ def page(art):
     A("Two consequences for how the %s MB may be read. It is a **live-at-the-end** figure, so it is "
       "the right quantity for a peak budget: every byte of it is still resident when codegen starts. "
       "And it is **not** a sum of per-item costs, so it cannot be scaled down per item by arithmetic: "
-      "splitting it needs an instrument this host does not have. The evidence that most of it is "
-      "body-derived is the optimizer axis — turning the passes off removes %s MB of %s MB, %s%% of the "
-      "window at 2 statements — and the per-item rate itself, %s kB per item at 1M against %s kB at the "
-      "12,000-root rung where a body is two statements."
+      "splitting it needs an instrument this host does not have. **Nothing here says how much of it is "
+      "body-derived.** The optimizer axis prices one component and one only — turning the passes off "
+      "removes %s MB of %s MB, %s%% of the window at 2 statements — and an 11.0%% reading cannot bound "
+      "\"most\", the more so because the same axis inverts at 32 statements and because the per-item "
+      "rate's own direction (%s kB at 2 statements against %s kB at 32) argues against reading body "
+      "derivation off it. The rest of the body's cost, the interned copy the optimizer hands back, is "
+      "not separated from anything on this host."
       % (n(f["window_mb"]), n(_b(d["mir0"]["p12000-s2"]["delta_kb"])),
          n(_b(d["mir0"]["p12000-s2"]["base_kb"])), n(d["mir0"]["p12000-s2"]["share_pct"], 1),
-         n(f["per_item_kb"]), n(arms["p12000-s2"]["per_item_kb"])))
+         n(arms["p12000-s2"]["per_item_kb"]), n(arms["p12000-s32"]["per_item_kb"])))
     A("")
     A("At 32 statements the optimizer axis inverts — with the passes off the window is %s MB against "
       "%s MB with them on — which says the same thing from the other side: the window is net growth "
@@ -368,7 +375,7 @@ def page(art):
          t(f["u_arg5"]["spread_kb"], 0)))
     A("- The index is resident when the window *opens*, so it is inside the opening boundary and not "
       "the delta: nothing in this window's %s MB is index growth, and the store's own type arena at 1M "
-      "is %s MB." % (n(f["window_mb"]), n(f["store_type_mb"])))
+      "is %s MiB." % (n(f["window_mb"]), n(f["store_type_mb"])))
     A("- What per-item instantiation *does* remove is the instance record itself: %s B per instance, "
       "%s MB over the %s instances the `tiny` arm adds — and the instances' MIR clones, which are "
       "removed by the same change and are counted where they belong, in row two of the table above."
@@ -382,7 +389,7 @@ def page(art):
     A("")
     A("It is not open for the reason the window looked like it was, but the mechanism is worth naming, "
       "because it is what a per-item pipeline owes in place of the collector: **one index entry per "
-      "item, on disk, read by `pread`** — %s B per item and %s MB at 1M, measured by the streaming "
+      "item, on disk, read by `pread`** — %s B per item and %s MiB at 1M, measured by the streaming "
       "prototype that writes it. Out-of-line records plus on-demand decode is the whole of the "
       "replacement for a two-way in-memory graph; what it costs is that cross-item decisions (CGU "
       "placement, cross-item inlining) move to a pass that reads the index, which is a scheduling "
@@ -406,7 +413,7 @@ def page(art):
       % (i(f["block_bytes"]), i(f["index_bytes"]), i(f["items_1m"]), n(f["read_mib"], 1)))
     A("| %s MiB per 1,000 items feed, %s batch | `experiments/codegen-feed/results/feed.json` | 100k and 250k, "
       "the device, LLVM 23.1.3 |" % (n(f["feed_slope"], 4), n(f["batch_slope"], 3)))
-    A("| %s MB type arena | `experiments/frontend-1m/store-1m.json` | 1,000,000 lines |"
+    A("| %s MiB type arena | `experiments/frontend-1m/store-1m.json` | 1,000,000 lines |"
       % n(f["store_type_mb"]))
     A("")
     A("Every RSS figure is `kB / 1024`; the 12,000-root arms ran on a busy device "
