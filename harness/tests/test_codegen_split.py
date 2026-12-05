@@ -337,3 +337,49 @@ class ClaimsTest(unittest.TestCase):
         code, out = self.check()
         self.assertEqual(code, 2, out)
         self.assertIn("stored", out)
+
+
+class PerWorkerSignTest(unittest.TestCase):
+    """A negative marginal is a reading, never a per-worker cost."""
+
+    def arms(self, t4, t1, spread=(999_000, 1_000_000)):
+        return {"cgu16-t4": {"maxrss_kb": t4, "per_rep_maxrss_kb": list(spread)},
+                "cgu16-t1": {"maxrss_kb": t1},
+                "cgu64-t4": {"maxrss_kb": t4}, "cgu256-t4": {"maxrss_kb": t4}}
+
+    def test_a_negative_marginal_is_not_claimable(self):
+        shape = _driver().shape_block(self.arms(990_000, 1_010_000, (989_000, 990_000)))
+        self.assertLess(shape["per_worker_kb"], 0)
+        self.assertFalse(shape["per_worker_above_noise"])
+        self.assertIn("negative", shape["per_worker_sign"])
+
+    def test_a_positive_marginal_inside_the_spread_is_not_claimable(self):
+        shape = _driver().shape_block(self.arms(1_010_000, 1_000_000, (990_000, 1_030_000)))
+        self.assertGreater(shape["per_worker_kb"], 0)
+        self.assertFalse(shape["per_worker_above_noise"])
+
+    def test_a_positive_marginal_wider_than_the_spread_is_claimable(self):
+        shape = _driver().shape_block(self.arms(1_100_000, 900_000, (1_090_000, 1_100_000)))
+        self.assertTrue(shape["per_worker_above_noise"])
+
+
+class EmptyRungTest(unittest.TestCase):
+    """A rung that produced no arm is a failure, not a zero-row table."""
+
+    def test_a_requested_rung_with_no_arms_exits_2(self):
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="cg-empty-")
+        artifact = os.path.join(tmp, "a.json")
+        with open(artifact, "w") as f:
+            json.dump({"tool": "codegen-split", "tiers": {"100k": {
+                "lines": 100000, "arms": {"cgu16-t4": {"maxrss_kb": 1_000_000}},
+                "fingerprint": {"lines": 100000, "files": 1, "sha256": "x"}}},
+                "gate": {"ok": True, "failures": []}}, f)
+        out = os.path.join(tmp, "out")
+        res = subprocess.run([sys.executable, DRIVER, "--tiers", "500k", "--out", out,
+                              "--no-generate", "--merge", artifact, "--run", "/dev/null"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 2, res.stderr[-800:])
+        payload = json.load(open(os.path.join(out, "codegen-split.json")))
+        self.assertFalse(payload["gate"]["ok"])
+        self.assertTrue(any("500k" in f for f in payload["gate"]["failures"]))

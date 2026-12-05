@@ -663,6 +663,11 @@ def codegen_split(root: str, rungs=None) -> dict:
     """
     defs = fixture.definitions(root)
     edition = defs.get("edition", "2024")
+    # `rungs` lets a driver expand a rung the fixture does not name (250k, or a
+    # line count): the crate is generated either way, and a plan that could only
+    # compile the named tiers could not price the rung between them.
+    rungs = ([{"name": r["name"], "lines": int(r["lines"])} for r in rungs]
+             if rungs else defs["tiers"])
     # (variant, codegen units, workers, opt level, save-temps, reps, why this
     # many). The two arms the per-worker cost is a difference of carry 3 reps: the
     # spread between identical builds is tens of MB, so one rep each would price a

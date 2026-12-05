@@ -45,10 +45,14 @@ BITCODE_ARM = "cgu16-t4-bc"
 OPT3_ARM = "cgu16-t4-opt3"
 
 
-def _busty(*argv, timeout=None, env=None):
+def _busty(*argv, timeout=None, env=None, progress=False):
+    """Run the CLI. With `progress`, its stderr is inherited so a detached run's
+    log shows each case as it finishes: a driver whose only output is the final
+    artifact is unreadable from another machine for an hour."""
     cmd = [os.path.join(ROOT, "busty")] + list(argv)
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                          timeout=timeout, env=env)
+    return subprocess.run(cmd, cwd=ROOT, capture_output=not progress, text=True,
+                          timeout=timeout, env=env,
+                          stdout=subprocess.PIPE, stderr=None if progress else subprocess.PIPE)
 
 
 def _json(text):
@@ -91,10 +95,12 @@ def _fingerprint(root: str, name: str) -> dict:
     digest = subprocess.run(["bash", "-c",
                              "find . -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum"],
                             cwd=directory, capture_output=True, text=True).stdout.split()[0]
-    lines = 0
+    lines, total = 0, 0
     for path in files:
         with open(path, "rb") as f:
-            lines += f.read().count(b"\n")
+            data = f.read()
+        lines += data.count(b"\n")
+        total += len(data)
     return {"dir": os.path.relpath(directory, root), "files": len(files),
             "lines": lines, "sha256": digest, "bytes": total}
 
@@ -297,8 +303,14 @@ def shape_block(arms: dict) -> dict:
         "per_worker_mb": _mb(per_worker),
         "per_worker_basis": "(median ru_maxrss[cgu16-t4] - median ru_maxrss[cgu16-t1]) / 3, "
                             "3 reps each, interleaved",
+        # Claimable only when positive *and* wider than the identical-build spread.
+        # A negative marginal is a real reading but not a per-worker cost: more
+        # workers can only lower the peak by freeing a module earlier, and M6's
+        # rule is that a derivative smaller than its own spread is not a number.
         "per_worker_above_noise": None if per_worker is None else
-        abs(per_worker * 3) > (_spread((arms.get(DEFAULT_ARM) or {}).get("per_rep_maxrss_kb")) or 0),
+        (per_worker * 3 > (_spread((arms.get(DEFAULT_ARM) or {}).get("per_rep_maxrss_kb")) or 0)),
+        "per_worker_sign": None if per_worker is None else
+        ("negative: extra workers did not add memory on this host" if per_worker < 0 else "positive"),
         "per_worker_noise_basis": "|3 x per_worker| against the spread of the default arm's own reps",
         "cgu_spread_kb": (max(cgu_arms.values()) - min(cgu_arms.values())) if cgu_arms else None,
         "cgu_spread_mb": _mb((max(cgu_arms.values()) - min(cgu_arms.values())) if cgu_arms else None),
@@ -445,6 +457,13 @@ def main(argv=None):
     ap.add_argument("--progress", action="store_true")
     ap.add_argument("--run", help="assemble the artifact from an existing run directory "
                                   "instead of running the plan (the tiers must exist)")
+    ap.add_argument("--arms", help="comma separated arm names to measure (default: every arm)")
+    ap.add_argument("--no-generate", action="store_true",
+                    help="take the fingerprints from the merged artifacts instead of "
+                         "generating the tiers again (assembly of evidence already measured)")
+    ap.add_argument("--merge", action="append", default=[],
+                    help="merge this artifact's arms into the one written (repeatable); "
+                         "used when one rung is measured in several invocations")
     args = ap.parse_args(argv)
 
     def log(message):
@@ -462,6 +481,10 @@ def main(argv=None):
             print(json.dumps({"error": f"unknown tier {token!r}; name it or give a line count"}),
                   file=sys.stderr)
             return 2
+        if args.no_generate:
+            tiers[name] = {"lines": lines}
+            lines_wanted[name] = lines
+            continue
         log(f"generating {name} ({lines} lines)")
         fixture.generate(ROOT, None, lines=lines, dest_dir=fixture.dest(ROOT, name))
         tiers[name] = _fingerprint(ROOT, name)
@@ -477,6 +500,15 @@ def main(argv=None):
                      ((n, tiers[n]["lines"]) for n in tiers)])
     keep = set(tiers) | {"floor"}
     expanded["cases"] = [c for c in expanded["cases"] if c["group"] in keep]
+    if args.arms:
+        wanted = {a.strip() for a in args.arms.split(",") if a.strip()}
+        unknown = wanted - {c["variant"] for c in expanded["cases"]}
+        if unknown:
+            print(json.dumps({"error": f"unknown arms {sorted(unknown)}"}), file=sys.stderr)
+            return 2
+        # `floor` stays: the instrument's floor is read beside every arm.
+        expanded["cases"] = [c for c in expanded["cases"]
+                             if c["variant"] in wanted or c["variant"] == "floor"]
     if not expanded["cases"]:
         print(json.dumps({"error": "the plan expands to zero cases for these tiers"}),
               file=sys.stderr)
@@ -492,7 +524,8 @@ def main(argv=None):
         log(f"running plan {plan_path} for {only}")
         res = _busty("run", "--plan", plan_path, "--only", only,
                      "--budget-s", str(args.budget_s), "--json",
-                     "--progress" if args.progress else "--json")
+                     "--progress" if args.progress else "--json",
+                     progress=args.progress)
         run = _json(res.stdout) or {}
     if not run.get("path"):
         payload = {"tool": "codegen-split", "error": "the plan produced no run",
@@ -505,9 +538,32 @@ def main(argv=None):
     numbers = _numbers(run["path"])
     samples = _rows(run["path"])
     arms = _arms(numbers, samples)
+    for earlier in args.merge:
+        try:
+            with open(earlier) as f:
+                other = json.load(f)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"error": f"{earlier}: {exc}"}), file=sys.stderr)
+            return 2
+        for tier, parts in (other.get("tiers") or {}).items():
+            for arm, entry in (parts.get("arms") or {}).items():
+                arms.setdefault(tier, {}).setdefault(arm, entry)
+            # Only rungs this invocation asked for: an artifact that carries an
+            # unmeasured shell for another rung must not add it to this one.
+            if parts.get("fingerprint") and tier in tiers:
+                tiers[tier] = parts["fingerprint"]
     per_tier = {}
     failures = []
+    dropped = {}
+    # A tier whose arms are all absent is not a rung: a driver that assembled two
+    # invocations carries an empty shell for a rung it did not measure, and
+    # quoting it as a row of dashes would be a hole dressed as a table.
+    for name in list(arms):
+        if not arms[name]:
+            dropped[name] = "no arm measured in any artifact this invocation read"
     for name, fingerprint in tiers.items():
+        if name in dropped:
+            continue
         by_arm = arms.get(name) or {}
         if not by_arm:
             failures.append(f"{name}: no arm produced a codegen_split probe row")
@@ -539,7 +595,8 @@ def main(argv=None):
         "tiers": per_tier,
         "scaling": _scaling(per_tier),
         "gate": {"ok": not failures, "arms": sum(len(p["arms"]) for p in per_tier.values()),
-                 "failures": failures, "exit": 0 if not failures else 2},
+                 "failures": failures, "dropped": dropped,
+                 "exit": 0 if not failures else 2},
     }
     payload["gate"]["exit"] = 3 if run.get("status") == "budget" else payload["gate"]["exit"]
     util.write_json(os.path.join(args.out, "codegen-split.json"), payload)
