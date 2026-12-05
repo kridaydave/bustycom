@@ -99,6 +99,14 @@ def main():
                 "rustc": first[arm]["rustc"],
                 "allocator": "no-trim", "interleaved": True, "rounds": rounds,
                 "reps": per_arm[arm], "gen": gen, "e0119_per_rep": errs[arm]}
+        # refuses a conflict arm whose error count is not the crate's concrete impl count: the
+        # same check `sweep.py` makes on the device, so the arm means the same thing on both hosts
+        if arm == "blx" and gen is not None:
+            wrong = [e for e in errs[arm] if e != gen["concrete_impls"]]
+            if wrong:
+                print(json.dumps({"error": "busty: %s-blx emitted %r E0119s for %d impls"
+                                  % (rung, errs[arm], gen["concrete_impls"])}))
+                return 3
         out = os.path.join(cells, "%s-%s-nt.json" % (rung, arm))
         with open(out, "w") as f:
             json.dump(cell, f, indent=1)

@@ -11,9 +11,11 @@ disabled. This script turns those cells into:
   ./build.py --cells cells --out .            # write the artifact and the block
   ./build.py --cells cells --out . --check    # re-derive and fail if either moved
 
-Exit 2 when a cell is missing, when a cell's tree digest is not the digest the ladder records,
-or when `--check` finds the committed artifact or block differs from the re-derived one.
-Exit 3 when a cell's rustc run failed for an arm that must compile.
+Exit 2 when there are no cells, when the cells mix allocator bases or rustc versions (one basis per
+ladder), or when `--check` finds the committed artifact or the block differs from the re-derived
+one. Nothing here reads a tree or a rustc exit code: the tree identity is checked by
+`fingerprint.py` against this artifact's digests, and an arm that did not compile is refused by
+`sweep.py` at measurement time.
 """
 
 import argparse

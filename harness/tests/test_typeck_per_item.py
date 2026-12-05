@@ -294,7 +294,7 @@ def check_figures(doc):
               # the typeck window's published droppable share, the 57x rate ratio, the index's 6%
               # of the target, the held-out 7.3%, the >=98% removable share, and the 1.5x the
               # device basis reads above the map's at 250k (rounded from 1.574)
-              33.5, 5.9, 57, 6, 7.3, 98, 1.5, 6.3, 2.56, 0.26, 43312,
+              33.5, 5.9, 57, 6, 7.3, 98, 1.5, 6072, 12975, 2.56, 0.26, 43312,
               pts[0]["impls"], pts[1]["impls"], pts[2]["impls"], 76608,
               # the blanket ladder: the pair-term band, its rung range and its index arithmetic
               bl["low_mib"], bl["high_mib"], bl["pairs_low"], bl["pairs_high"],

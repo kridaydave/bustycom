@@ -35,8 +35,8 @@ three rungs on one host, is linear in impls at 15.6-18.4 kB each. No rung above 
 the device, so this says the turn is elsewhere (the bodies' generic content), not that coherence is
 flat to 1M. It also says nothing about a crate whose trait has a blanket impl (§2): this fixture's
 linearity is a property of its shape, not of coherence — the shape with a blanket impl is measured
-in `experiments/typeck-blanket`, and what it adds is a fixed few megabytes rather than a term that
-scales with the impls or with their pairs.
+in `experiments/typeck-blanket`, and what it adds is a few megabytes that do not scale with the impls
+or with their pairs — a band, not a per-impl cost.
 
 ### The structures, keyed and timed
 
@@ -126,7 +126,7 @@ without them stays inside a band of **+6.5 MiB and +14.5 MiB** — a band, not a
 between rungs by about twice its own within-rung spread — and it does not grow as the pair count
 rises tenfold. The per-pair rate the same rows imply falls from 2.56 to 0.26 kB/pair over that
 range, which is the opposite of a per-pair cost. The sixth rung, 1M, reverses sign by more than two
-hundred megabytes on a 6.3 GB process and is published but not used. The mechanism is that
+hundred megabytes on a 6,072 MiB process on a 12,975 MB host and is published but not used. The mechanism is that
 `coherent_trait` does not compare impls at all — it forces `specialization_graph_of`, whose per-pair
 `overlapping_trait_impls` fast-rejects on `DeepRejectCtxt` before building an `InferCtxt`, and whose
 scratch is freed as each pair ends, so a window measured with the allocator's trim off reports one

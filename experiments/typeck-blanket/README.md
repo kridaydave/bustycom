@@ -49,7 +49,7 @@ glibc returned, and **that basis is the same for every row on both hosts**.
 
 rustc is the same binary on both hosts — `1.96.1 (31fca3adb 2026-06-26)`, `-Vv` recorded in
 every cell. The device is `poopmachine` (4 threads, 7.7 GB); the Colab rungs are a free CPU
-runtime (2 vCPU, 12.7 GB) measured from the device's own trees, so the digests the cells record
+runtime (2 vCPU, 12,975 MB) measured from the device's own trees, so the digests the cells record
 are the device's digests and a rung measured there is the same crate.
 
 ## The ladder
@@ -104,8 +104,8 @@ two numbers.
 
 **The sixth rung is measured and excluded.** The band above is five rungs; the sixth, 86,632
 pairs at 1M, is in the block and not in the band, and the block says why on the row. At that size
-the pair term reverses sign by more than two hundred megabytes, on a 6.3 GB process on a 12.7 GB
-VM, in a single round. A crate with the pairs cannot be cheaper than the same crate without them,
+the pair term reverses sign by more than two hundred megabytes, on a 6,072 MiB process on a
+12,975 MB VM, in a single round. A crate with the pairs cannot be cheaper than the same crate without them,
 so that reading is a window that is not well-conditioned at that size on that host, and letting it
 into a slope would let one contaminated point set the direction of the whole ladder.
 
