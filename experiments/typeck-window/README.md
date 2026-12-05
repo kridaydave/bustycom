@@ -80,6 +80,8 @@ re-checks against `harness/core/fixture.py` on every `./busty selftest`.
 | &nbsp;&nbsp;&nbsp;&nbsp;of which unattributed | 4.78 | 4.1% | residual (band 6.2 MB) |
 | **the window the map calls type checking** | **118.11** | **100.0%** | measured (pass boundaries, all reps) |
 
+Rep-to-rep spread of the window (max minus min over reps, MB): base 0.14, pad-k16 0.54, ctrl-k16 6.20, infer-k16 8.34, types-k16 2.48, obl-k16 1.88, loans 0.35, stub 1.17.
+
 | per-unit cost | cost per unit | measured from |
 |---|---|---|
 | one HIR node | not resolvable on `proper`: -3.6 MB over 344736 added nodes, band 6.2 MB (the arm's own rep spread) | `ctrl` minus `pad`; the layout arithmetic for `TypeckResults` is 73 B/node |
@@ -155,12 +157,13 @@ Three readings, in order of how much they are worth:
    two sibling sessions `cg4` and `astw` live throughout; CI cannot hold 1M; 1M is forbidden
    on the device. There are therefore no rung pairs of my own, and that is the honest state
    of the slope question.
-2. **The window's level is the wrong quantity to fit.** At a fixed rung the window is
-   reproducible between reps to within a rounding of the reading, but it is *not* a stable function
-   of type checking's content: the same crate with three hundred and forty-four thousand more
-   nodes reads the same window. A series whose per-node response is zero and whose per-item
-   response tracks generic content can misfit a two-point line without any superlinear term
-   in type checking.
+2. **The window's level is the wrong quantity to fit.** At a fixed rung the window moves
+   between its own reps by the spread the block prints for each arm — small for the arms that
+   add nothing, larger for the ones that move state — and it is *not* a stable
+   function of type checking's content either: the same crate with three hundred and
+   forty-four thousand more nodes reads the window no higher. A series whose per-node response
+   is zero and whose per-item response tracks generic content can misfit a two-point line
+   without any superlinear term in type checking.
 3. **The device rung is not comparable to the Colab rungs per line.** Two things differ at
    once: the host (this box reports the window larger for the same crate shape) and the
    allocator basis (this directory disables trim, the map's rungs did not). Its per-Mloc
@@ -175,14 +178,14 @@ as this directory's arms — `reproduce.sh` runs exactly that.
 
 * **Colab.** `colab new -s <session>` was refused every time it was tried this session with
   `Allocation refused (precondition failed)`; `colab ls` shows the two sibling sessions
-  `cg4` and `astw` active. No 250k, 500k, 750k or 1M arm exists here, so every ladder row
+  `cg4` and `astw` active. No 250k, 500k or 1M arm exists here, so every ladder row
   above 100k is the map's, quoted as such, and no slope claim is made from them beyond the
   arithmetic of the misfit.
 * **1M anywhere.** CI's memory job has a memory ceiling the tier exceeds, and the device has
   less memory than a 1M build needs.
-* **A rung pair for the slope.** `TIERS="250k 500k 750k 1m" ./reproduce.sh` on a
-  thirteen-gigabyte host produces exactly the arms that settle it, under the same no-trim
-  basis.
+* **A rung pair for the slope.** `TIERS="250k 500k" ./reproduce.sh` on a thirteen-gigabyte
+  host produces exactly the arms that settle it, under the same no-trim basis; add 1m for the
+  third point if the host holds it.
 
 ## Reproduce
 

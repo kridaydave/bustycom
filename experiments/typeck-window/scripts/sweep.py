@@ -56,8 +56,6 @@ RUNG = {
     "500k": {"lines": 500000, "need_mb": 4800,
              "cells": [("base", 0, 2), ("ctrl", 16, 2), ("infer", 16, 1),
                        ("types", 16, 1), ("obl", 16, 1), ("loans", 0, 1)]},
-    "750k": {"lines": 750000, "need_mb": 7200,
-             "cells": [("base", 0, 2)]},
     "1m": {"lines": 1000000, "need_mb": 9500,
            "cells": [("base", 0, 2)]},
 }

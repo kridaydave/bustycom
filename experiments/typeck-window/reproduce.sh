@@ -2,7 +2,7 @@
 # Re-run the whole typeck-window split and check it against the committed artifact.
 #
 #   ./reproduce.sh                              # the family this host can hold (100k on the device)
-#   TIERS="250k 500k 750k 1m" ./reproduce.sh    # the ladder, on a host with ~13 GB
+#   TIERS="250k 500k" ./reproduce.sh           # the ladder, on a host with ~13 GB
 #   ./reproduce.sh --check-only                 # re-derive the artifact from the committed cells
 #
 # Exit 2 on a fingerprint mismatch: a tree whose digest is not the one the cells
@@ -39,7 +39,6 @@ need_mb() {
     100k) echo 1600 ;;
     250k) echo 2600 ;;
     500k) echo 4800 ;;
-    750k) echo 7200 ;;
     1m) echo 9500 ;;
     *) echo 9500 ;;
   esac
@@ -62,7 +61,6 @@ rung_lines() {
     100k) echo 100000 ;;
     250k) echo 250000 ;;
     500k) echo 500000 ;;
-    750k) echo 750000 ;;
     1m) echo 1000000 ;;
     *) echo "" ;;
   esac

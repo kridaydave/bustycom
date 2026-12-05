@@ -121,6 +121,8 @@ def summarize(cell):
         "nodes": median([r["nodes"] for r in reps]),
         "spread_mb": ((max(r["window_mb"] for r in reps) - min(r["window_mb"] for r in reps))
                       if len(reps) > 1 else 0.0),
+        "proper_spread_mb": ((max(r["proper_mb"] for r in reps)
+                              - min(r["proper_mb"] for r in reps)) if len(reps) > 1 else 0.0),
         "rep_count": len(reps),
     }
 
@@ -213,7 +215,7 @@ def build(args):
     calls_in_types = (types_nt.get("calls") or 0) - (ctrl_nt.get("calls") or 0)
     per_call = per_unit(infer_nt, ctrl_nt, "proper_mb", "generic call", "calls")
     per_sink = per_unit(obl_nt, ctrl_nt, "proper_mb", "impl-selecting call", "sinks")
-    per_node["band_mb"] = max(abs(per_node["mb"] or 0.0), ctrl_nt["spread_mb"] or 0.0)
+    per_node["band_mb"] = max(abs(per_node["mb"] or 0.0), ctrl_nt["proper_spread_mb"] or 0.0)
     call_cost_in_types_mb = calls_in_types * (per_call["kb_per_unit"] or 0) / 1024.0
     if per_inst["mb"] is not None and per_inst["units"]:
         per_inst["mb"] = per_inst["mb"] - call_cost_in_types_mb
@@ -274,7 +276,7 @@ def build(args):
     # here would make the composition close by construction.
     node_raw_mb = (base_nt["nodes"] or 0) * (per_node["kb_per_unit"] or 0) / 1024.0
     node_mb = max(0.0, node_raw_mb)
-    node_band_mb = max(abs(per_node["mb"] or 0.0), ctrl_nt["spread_mb"] or 0.0)
+    node_band_mb = max(abs(per_node["mb"] or 0.0), ctrl_nt["proper_spread_mb"] or 0.0)
     body_residual = bodies_proper - per_inst_mb - region_mb - per_call_mb
     tyckres_mb = (base_nt["nodes"] or 0) * TYCKRES_BYTES_PER_NODE / (1024.0 * 1024.0)
 
@@ -308,7 +310,7 @@ def build(args):
             "over %d added nodes against a %.1f MB rep spread, so the band includes zero; the "
             "layout arithmetic gives %.1f MB"
             % (base_nt["nodes"], per_node["mb"] or 0.0, per_node["units"] or 0,
-               ctrl_nt["spread_mb"] or 0.0, tyckres_mb),
+               ctrl_nt["proper_spread_mb"] or 0.0, tyckres_mb),
             "yes"),
         row("of which unattributed", body_residual,
             "residual (band %.1f MB)" % node_band_mb,
@@ -446,6 +448,16 @@ def render(split):
                                                 row["basis"]))
     out.append("| **the window the map calls type checking** | **%s** | **100.0%%** | "
                "measured (pass boundaries, all reps) |" % split["composition_total_mb"])
+    out.append("")
+    arms = ("base", "pad", "ctrl", "infer", "types", "obl", "loans", "stub")
+    spreads = ", ".join(
+        "%s %.2f" % (c["label"].replace("-nt", ""), c["spread_mb"])
+        for name in arms
+        for c in [next((x for x in split["cells"]
+                        if x["label"].replace("-nt", "").split("-k")[0] == name
+                        and x["rep_count"] > 1 and x["allocator"] == "no-trim"), None)]
+        if c)
+    out.append("Rep-to-rep spread of the window (max minus min over reps, MB): %s." % spreads)
     out.append("")
     out.append("| per-unit cost | cost per unit | measured from |")
     out.append("|---|---|---|")

@@ -51,6 +51,7 @@
    "proper_mb": 68.40234375,
    "nodes": 291906.0,
    "spread_mb": 0.14453125,
+   "proper_spread_mb": 1.234375,
    "rep_count": 2
   },
   {
@@ -92,6 +93,7 @@
    "proper_mb": 52.990234375,
    "nodes": 276014.0,
    "spread_mb": 0.3515625,
+   "proper_spread_mb": 0.02734375,
    "rep_count": 2
   },
   {
@@ -133,6 +135,7 @@
    "proper_mb": 15.01171875,
    "nodes": 550696.0,
    "spread_mb": 0.0390625,
+   "proper_spread_mb": 0.0703125,
    "rep_count": 2
   },
   {
@@ -164,6 +167,7 @@
    "proper_mb": 147.546875,
    "nodes": 521730,
    "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
    "rep_count": 1
   },
   {
@@ -195,6 +199,7 @@
    "proper_mb": 88.24609375,
    "nodes": 515369,
    "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
    "rep_count": 1
   },
   {
@@ -236,6 +241,7 @@
    "proper_mb": 64.201171875,
    "nodes": 636642.0,
    "spread_mb": 6.203125,
+   "proper_spread_mb": 6.17578125,
    "rep_count": 2
   },
   {
@@ -277,6 +283,7 @@
    "proper_mb": 75.279296875,
    "nodes": 700482.0,
    "spread_mb": 8.3359375,
+   "proper_spread_mb": 8.35546875,
    "rep_count": 2
   },
   {
@@ -318,6 +325,7 @@
    "proper_mb": 67.822265625,
    "nodes": 291906.0,
    "spread_mb": 0.5390625,
+   "proper_spread_mb": 0.22265625,
    "rep_count": 2
   },
   {
@@ -359,6 +367,7 @@
    "proper_mb": 241.43359375,
    "nodes": 751554.0,
    "spread_mb": 2.484375,
+   "proper_spread_mb": 0.7890625,
    "rep_count": 2
   },
   {
@@ -400,6 +409,7 @@
    "proper_mb": 115.349609375,
    "nodes": 745193.0,
    "spread_mb": 1.8828125,
+   "proper_spread_mb": 1.18359375,
    "rep_count": 2
   },
   {
@@ -441,6 +451,7 @@
    "proper_mb": 15.740234375,
    "nodes": 1101230.0,
    "spread_mb": 13.703125,
+   "proper_spread_mb": 12.55078125,
    "rep_count": 2
   },
   {
@@ -482,6 +493,7 @@
    "proper_mb": 12.205078125,
    "nodes": 46122.0,
    "spread_mb": 1.16796875,
+   "proper_spread_mb": 1.18359375,
    "rep_count": 2
   },
   {
@@ -523,6 +535,7 @@
    "proper_mb": 8.025390625,
    "nodes": 137791.0,
    "spread_mb": 0.01953125,
+   "proper_spread_mb": 0.02734375,
    "rep_count": 2
   },
   {
@@ -564,6 +577,7 @@
    "proper_mb": 40.21875,
    "nodes": 145654.0,
    "spread_mb": 0.0234375,
+   "proper_spread_mb": 0.0078125,
    "rep_count": 2
   },
   {
@@ -605,6 +619,7 @@
    "proper_mb": 11.068359375,
    "nodes": 275429.0,
    "spread_mb": 0.01171875,
+   "proper_spread_mb": 0.00390625,
    "rep_count": 2
   },
   {
@@ -646,6 +661,7 @@
    "proper_mb": 40.21875,
    "nodes": 145654.0,
    "spread_mb": 0.0234375,
+   "proper_spread_mb": 0.0078125,
    "rep_count": 2
   },
   {
@@ -687,6 +703,7 @@
    "proper_mb": 15.01171875,
    "nodes": 550696.0,
    "spread_mb": 0.0390625,
+   "proper_spread_mb": 0.0703125,
    "rep_count": 2
   },
   {
@@ -728,6 +745,7 @@
    "proper_mb": 15.740234375,
    "nodes": 1101230.0,
    "spread_mb": 13.703125,
+   "proper_spread_mb": 12.55078125,
    "rep_count": 2
   },
   {
@@ -769,6 +787,7 @@
    "proper_mb": 8.025390625,
    "nodes": 137791.0,
    "spread_mb": 0.01953125,
+   "proper_spread_mb": 0.02734375,
    "rep_count": 2
   },
   {
@@ -810,6 +829,7 @@
    "proper_mb": 11.068359375,
    "nodes": 275429.0,
    "spread_mb": 0.01171875,
+   "proper_spread_mb": 0.00390625,
    "rep_count": 2
   },
   {
@@ -851,6 +871,7 @@
    "proper_mb": 64.201171875,
    "nodes": 636642.0,
    "spread_mb": 6.203125,
+   "proper_spread_mb": 6.17578125,
    "rep_count": 2
   },
   {
@@ -892,6 +913,7 @@
    "proper_mb": 75.279296875,
    "nodes": 700482.0,
    "spread_mb": 8.3359375,
+   "proper_spread_mb": 8.35546875,
    "rep_count": 2
   },
   {
@@ -933,6 +955,7 @@
    "proper_mb": 52.990234375,
    "nodes": 276014.0,
    "spread_mb": 0.3515625,
+   "proper_spread_mb": 0.02734375,
    "rep_count": 2
   },
   {
@@ -974,6 +997,7 @@
    "proper_mb": 115.349609375,
    "nodes": 745193.0,
    "spread_mb": 1.8828125,
+   "proper_spread_mb": 1.18359375,
    "rep_count": 2
   },
   {
@@ -1005,6 +1029,7 @@
    "proper_mb": 88.24609375,
    "nodes": 515369,
    "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
    "rep_count": 1
   },
   {
@@ -1046,6 +1071,7 @@
    "proper_mb": 67.822265625,
    "nodes": 291906.0,
    "spread_mb": 0.5390625,
+   "proper_spread_mb": 0.22265625,
    "rep_count": 2
   },
   {
@@ -1087,6 +1113,7 @@
    "proper_mb": 12.205078125,
    "nodes": 46122.0,
    "spread_mb": 1.16796875,
+   "proper_spread_mb": 1.18359375,
    "rep_count": 2
   },
   {
@@ -1128,6 +1155,7 @@
    "proper_mb": 241.43359375,
    "nodes": 751554.0,
    "spread_mb": 2.484375,
+   "proper_spread_mb": 0.7890625,
    "rep_count": 2
   },
   {
@@ -1159,6 +1187,7 @@
    "proper_mb": 147.546875,
    "nodes": 521730,
    "spread_mb": 0.0,
+   "proper_spread_mb": 0.0,
    "rep_count": 1
   }
  ],
@@ -1183,7 +1212,7 @@
    "units": 344736.0,
    "kb_per_unit": -0.010756056808688387,
    "unit": "HIR node",
-   "band_mb": 6.203125
+   "band_mb": 6.17578125
   },
   "per_instantiation": {
    "mb": 155.076171875,

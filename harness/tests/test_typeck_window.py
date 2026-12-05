@@ -32,6 +32,17 @@ SCRIPTS = os.path.join(EXP, "scripts")
 CELLS = EXP
 CELL_DIR = os.path.join(EXP, "cells")
 
+# Every number this README is not allowed to publish outside the block: digits or
+# number words, then up to two words, then a unit, a ratio or a fraction. Case
+# insensitive, because "Twenty MB" opens a sentence and is the same number.
+NUMBER_PATTERN = re.compile(
+    r"(?:\d[\d,.]*|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|"
+    r"fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozen)\b)"
+    r"\s*(?:[A-Za-z]+\s+){0,2}"
+    r"(?:MB|kB|GB|B/node|%%|percent|per cent|times|fold|quarters?|thirds?|fifths?|"
+    r"halves?|tenths?)", re.IGNORECASE)
+
 
 def _quiet(fn, *a, **kw):
     """The generators print one JSON object per run; a selftest run keeps stdout clean."""
@@ -101,6 +112,8 @@ class TypeckWindowTest(unittest.TestCase):
     def test_no_published_number_sits_outside_the_block(self):
         # A claims check over part of a document is greener than the truth: every
         # number this README publishes has to be inside the block that is checked.
+        # The scan is case-insensitive because a sentence-initial "Twenty MB" is the
+        # same number as "twenty MB", and the units are case-bearing on their own.
         mod = _module("split")
         with open(os.path.join(EXP, "README.md")) as f:
             text = f.read()
@@ -110,21 +123,12 @@ class TypeckWindowTest(unittest.TestCase):
         outside = re.sub(r"```.*?```", "", outside, flags=re.S)
         outside = re.sub(r"`[^`]*`", "", outside)
         outside = re.sub(r"\[[^\]]*\]\([^)]*\)", "", outside)
-        # A gate that only matches digits misses the prose that carries a number as
-        # a word ("three quarters", "seventeen times"), which is how an ungated ratio
-        # survived a review round. Both forms are forbidden outside the block.
-        words = (r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-                 r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-                 r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|"
-                 r"thousand|dozen")
-        # Units are case-bearing (`MB`, `kB`, `GB`), so the scan runs on the text
-        # as written: lowercasing it made every byte unit unfindable and the gate
-        # passed the whole class it exists for.
-        bad = re.findall(r"(?:\d[\d,.]*|\b(?:%s)\b)\s*(?:[A-Za-z]+\s+){0,2}"
-                         r"(?:MB|kB|GB|B/node|%%|percent|per cent|times|fold|"
-                         r"quarters?|thirds?|fifths?|halves?|tenths?)"
-                         % words, outside)
+        bad = NUMBER_PATTERN.findall(outside)
         self.assertEqual(bad, [], "numbers published outside the rendered block: %r" % bad)
+        for probe in ("Twenty MB", "Four times", "Three quarters", "One and a third",
+                      "The arm adds 5 kB", "4 GB", "73 B/node", "12.5 MB"):
+            self.assertRegex("A line. %s of the window." % probe, NUMBER_PATTERN,
+                             "the gate misses a number: %s" % probe)
 
     def test_one_edited_published_number_fails_the_check(self):
         mod = _module("split")
