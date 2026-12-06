@@ -123,13 +123,14 @@ SUBJECTS = [
         intro=(
             'The same interface on a program that is no longer one shape: the block above is what this '
             'crate prints and {exit} is what it exits, through `cargo build` with `RUSTC` naming `bustyc`. '
-            'It has three functions with parameters and return types, a `while` with a `%` loop-carried '
-            'pair, a `loop` with `break`, an early `return`, a recursive `fib`, an `if`/`else` whose other '
-            'arm is a value, and a float comparison — the constructs the language core adds. Every row is '
-            'the same instrument as the first slice\'s: `VmHWM` at one phase boundary, from '
-            '`/proc/self/status`, with the store\'s own counts beside it, so a phase that starts retaining '
-            'more than its budget shows on its row rather than a year later in a profile. These are still '
-            'process-floor readings of a debug build at 26 lines and are not a budget claim.'
+            'It computes a greatest common divisor with a `while` carrying two `%` results, a Collatz '
+            'chain with a `loop` and a `break`, and a Fibonacci number by recursion with an early '
+            '`return`, and it branches on a float comparison — the constructs the language core adds, in '
+            'the shapes a reader writes them. Every row is the same instrument as the first slice\'s: '
+            '`VmHWM` at one phase boundary, from `/proc/self/status`, with the store\'s own counts beside '
+            'it, so a phase that starts retaining more than its budget shows on its row rather than a year '
+            'later in a profile. These are still process-floor readings of a debug build of a few dozen '
+            'lines and are not a budget claim.'
         ),
         output_block=True,
         begin="<!-- compiler-core:phase-stamps (rendered from compiler/slice/phase-stamps-core.json by scripts/compiler_slice.py) -->",

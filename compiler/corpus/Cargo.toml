@@ -58,3 +58,6 @@ path = "src/bin/p15_blocks.rs"
 [[bin]]
 name = "p16_workload"
 path = "src/bin/p16_workload.rs"
+[[bin]]
+name = "p17_void"
+path = "src/bin/p17_void.rs"

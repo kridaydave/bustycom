@@ -532,15 +532,30 @@ impl LlvmBackend {
                                     let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
                                     rendered.push(format!("{} {value}", llvm_ty(param_ty)));
                                 }
-                                let temp = temps.next();
-                                ir.push_str(&format!(
-                                    "  %{temp} = call {} @{}({})\n",
-                                    llvm_ty(sig.ret),
-                                    item_symbol(&self.prefix, *def),
-                                    rendered.join(", ")
-                                ));
-                                if dest_ty != Ty::Unit {
-                                    ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                                let callee_symbol = item_symbol(&self.prefix, *def);
+                                let ret = llvm_ty(sig.ret);
+                                // A call that returns `void` has no result, and LLVM
+                                // refuses a name on it: `%t0 = call void @f()` is the
+                                // shape that made every call to a `()`-returning
+                                // function fail to assemble.
+                                if ret == "void" {
+                                    ir.push_str(&format!(
+                                        "  call void @{callee_symbol}({})\n",
+                                        rendered.join(", ")
+                                    ));
+                                } else {
+                                    let temp = temps.next();
+                                    ir.push_str(&format!(
+                                        "  %{temp} = call {ret} @{callee_symbol}({})\n",
+                                        rendered.join(", ")
+                                    ));
+                                    if dest_ty != Ty::Unit && llvm_ty(dest_ty) != "void" {
+                                        ir.push_str(&format!(
+                                            "  store {} %{temp}, ptr %l{}\n",
+                                            llvm_ty(dest_ty),
+                                            dest.0
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -548,7 +563,7 @@ impl LlvmBackend {
                 }
             }
             match block.terminator {
-                Some(Terminator::Return(value)) => match (is_main, &value) {
+                Some(Terminator::Return(value)) => match (is_main, value) {
                     (true, _) => {
                         // `main` hands the C runtime an `int`; this language's
                         // `main` returns `()` and rustc's exits 0.
@@ -556,8 +571,14 @@ impl LlvmBackend {
                     }
                     (false, None) => ir.push_str("  ret void\n"),
                     (false, Some(operand)) => {
-                        let (value, ty) = value_of(item, &operand.clone(), &mut temps, &mut ir)?;
-                        ir.push_str(&format!("  ret {} {value}\n", llvm_ty(ty)));
+                        let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
+                        match llvm_ty(ty) {
+                            // A return of a value the function does not have is a
+                            // path that never returns — `fn f() -> i32 { loop {} }`
+                            // — and `ret void 0` is not an instruction.
+                            "void" => ir.push_str("  unreachable\n"),
+                            ret => ir.push_str(&format!("  ret {ret} {value}\n")),
+                        }
                     }
                 },
                 Some(Terminator::Goto(target)) => ir.push_str(&format!("  br label %b{target}\n")),

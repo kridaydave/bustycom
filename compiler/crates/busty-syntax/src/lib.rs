@@ -134,6 +134,8 @@ impl TySrc {
 #[derive(Clone, Debug)]
 pub struct ParamTree {
     pub name: String,
+    /// `mut` on the pattern: the body may assign this parameter.
+    pub mutable: bool,
     pub ty: TySrc,
     pub span: Span,
 }
@@ -467,20 +469,17 @@ fn param_tree(arg: &syn::FnArg, lines: &LineIndex<'_>, file: FileId) -> ParamTre
     use syn::spanned::Spanned;
     match arg {
         syn::FnArg::Typed(pat) => {
-            let (name, mutability_span) = match pat.pat.as_ref() {
-                syn::Pat::Ident(ident) => (ident.ident.to_string(), ident.span()),
-                other => (format!("<pattern `{}`>", quote::quote!(#other)), other.span()),
+            // `fn f(mut x: i32)` binds an assignable parameter; `fn f(x: i32)`
+            // binds one rustc refuses to assign (E0384), so the flag is carried.
+            let (name, mutable, mutability_span) = match pat.pat.as_ref() {
+                syn::Pat::Ident(ident) => (ident.ident.to_string(), ident.mutability.is_some(), ident.span()),
+                other => (format!("<pattern `{}`>", quote::quote!(#other)), false, other.span()),
             };
-            ParamTree {
-                name,
-                // A `mut` parameter binding is accepted: it means the local may be
-                // assigned, which is a property of the body and not of the type.
-                ty: ty_src(&pat.ty),
-                span: lines.span_of(mutability_span, file),
-            }
+            ParamTree { name, mutable, ty: ty_src(&pat.ty), span: lines.span_of(mutability_span, file) }
         }
         syn::FnArg::Receiver(receiver) => ParamTree {
             name: "self".to_owned(),
+            mutable: false,
             ty: TySrc::Unsupported("a method receiver (`self`)".to_owned()),
             span: lines.span_of(receiver.span(), file),
         },
@@ -693,18 +692,51 @@ fn expr_tree(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree 
                 None => None,
             },
         },
-        syn::Expr::While(whilst) => ExprKind::While {
-            cond: Box::new(expr_tree(&whilst.cond, lines, file)),
-            body: block_tree(&whilst.body, lines, file),
-        },
-        syn::Expr::Loop(looping) => ExprKind::Loop { body: block_tree(&looping.body, lines, file) },
+        syn::Expr::While(whilst) => {
+            // A label names a loop to break out of. Dropping it retargets
+            // `break 'outer` at the innermost loop, which is a wrong program, so a
+            // labelled loop is refused rather than lowered without its label.
+            if let Some(label) = &whilst.label {
+                let written = label.name.ident.to_string();
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: while …`)")),
+                };
+            }
+            ExprKind::While {
+                cond: Box::new(expr_tree(&whilst.cond, lines, file)),
+                body: block_tree(&whilst.body, lines, file),
+            }
+        }
+        syn::Expr::Loop(looping) => {
+            if let Some(label) = &looping.label {
+                let written = label.name.ident.to_string();
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: loop …`)")),
+                };
+            }
+            ExprKind::Loop { body: block_tree(&looping.body, lines, file) }
+        }
         syn::Expr::Block(block) => ExprKind::Block(block_tree(&block.block, lines, file)),
         syn::Expr::Return(ret) => ExprKind::Return(ret.expr.as_ref().map(|e| Box::new(expr_tree(e, lines, file)))),
-        syn::Expr::Break(broken) => match &broken.expr {
-            None => ExprKind::Break,
-            Some(value) => ExprKind::Unsupported(format!("a `break` with a value (`break {}`)", quote::quote!(#value))),
+        syn::Expr::Break(broken) => match (&broken.label, &broken.expr) {
+            (Some(label), _) => {
+                let written = label.ident.to_string();
+                ExprKind::Unsupported(format!("a labelled `break` (`break {written}`)"))
+            }
+            (None, Some(value)) => {
+                ExprKind::Unsupported(format!("a `break` with a value (`break {}`)", quote::quote!(#value)))
+            }
+            (None, None) => ExprKind::Break,
         },
-        syn::Expr::Continue(_) => ExprKind::Continue,
+        syn::Expr::Continue(went_on) => match &went_on.label {
+            Some(label) => {
+                let written = label.ident.to_string();
+                ExprKind::Unsupported(format!("a labelled `continue` (`continue {written}`)"))
+            }
+            None => ExprKind::Continue,
+        },
         syn::Expr::Assign(assign) => match assign.left.as_ref() {
             syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => ExprKind::Assign {
                 target: path.path.segments[0].ident.to_string(),

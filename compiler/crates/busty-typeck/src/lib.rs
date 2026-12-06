@@ -187,6 +187,7 @@ struct LoopInfo {
 #[derive(Clone, Debug)]
 pub struct ParamName {
     pub name: String,
+    pub mutable: bool,
     pub span: Span,
 }
 
@@ -408,9 +409,10 @@ impl<'a> Checker<'a> {
         for (index, ty) in sig.params.iter().copied().enumerate() {
             let name = names.get(index).map(|p| p.name.clone()).unwrap_or_else(|| format!("arg{index}"));
             let span = names.get(index).map(|p| p.span).unwrap_or(Span::DUMMY);
-            // A parameter is assignable: rustc lets a body write `x = x + 1` on a
-            // binding that was never marked `mut`.
-            self.locals.push(LocalDecl { name, ty, mutable: true, param: true, span, scope: 0 });
+            // A parameter is assignable only when its pattern says `mut`, exactly
+            // as rustc has it: `fn f(x: i32) { x = 2; }` is E0384.
+            let mutable = names.get(index).map(|p| p.mutable).unwrap_or(false);
+            self.locals.push(LocalDecl { name, ty, mutable, param: true, span, scope: 0 });
             declared.push((self.locals.len() - 1) as LocalId);
         }
         declared
@@ -565,8 +567,20 @@ impl<'a> Checker<'a> {
         // types without an annotation on the literal.
         let (unified, unexpected) = match (op, left_ty, right_ty) {
             (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => (Ty::Bool, None),
-            (BinOp::And | BinOp::Or, Ty::Bool, right) => (Ty::Bool, Some(right)),
-            (BinOp::And | BinOp::Or, left, _) => (Ty::Bool, Some(left)),
+            (BinOp::And | BinOp::Or, Ty::Bool, _) | (BinOp::And | BinOp::Or, _, _) => {
+                // rustc types both sides of `&&`/`||` as `bool`, and a non-bool
+                // operand is E0308, not an operator that does not apply.
+                let offender = match left_ty {
+                    Ty::Bool => right_ty,
+                    other => other,
+                };
+                let message = format!(
+                    "mismatched types: expected `bool`, found `{}`",
+                    self.shown(offender)
+                );
+                self.diags.error(Code::TYPE_MISMATCH, span, message);
+                return Err(());
+            }
             _ => match self.unify(left.ty, right.ty) {
                 // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
                 // `a == b` on two bools are legal; every other non-numeric pair is
@@ -673,6 +687,16 @@ impl<'a> Checker<'a> {
                 let inner = self.check_expr(inner, None)?;
                 let inner_ty = self.representative(inner.ty);
                 let ty = match (op, inner_ty) {
+                    // Negation is signed arithmetic: `-x` on a `u8` is E0600, and
+                    // accepting it printed a wrapped value where rustc refuses.
+                    (UnOp::Neg, Ty::Int(int)) if !int.signed() => {
+                        self.diags.error(
+                            Code::BAD_UNARY_OPERAND,
+                            span,
+                            format!("cannot apply unary operator `-` to type `{}`", int.name()),
+                        );
+                        return Err(());
+                    }
                     (UnOp::Neg, ty) if ty.is_numeric() => ty,
                     (UnOp::Not, Ty::Bool) => Ty::Bool,
                     (UnOp::Not, ty) if ty.is_integral() => ty,
@@ -957,9 +981,48 @@ impl Finalize<'_> {
                 self.expr(inner, false);
             }
             TExprKind::Unary(_, inner) => self.expr(inner, false),
-            TExprKind::Binary(_, left, right) => {
+            TExprKind::Binary(op, left, right) => {
                 self.expr(left, false);
                 self.expr(right, false);
+                // Constant folding of the literal subset, for the two errors rustc
+                // reports at compile time and this build would otherwise wrap or
+                // trap at run time: `127i8 + 1` and `1 / 0`. Both are refusals
+                // here, so neither is a program that silently means something else.
+                if matches!(expr.ty, Ty::Int(_)) {
+                    if let (Some(lhs), Some(rhs)) = (const_int(left), const_int(right)) {
+                        match op {
+                            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                                let folded = match op {
+                                    BinOp::Add => lhs.checked_add(rhs),
+                                    BinOp::Sub => lhs.checked_sub(rhs),
+                                    _ => lhs.checked_mul(rhs),
+                                };
+                                let Ty::Int(int) = expr.ty else { unreachable!() };
+                                let out_of_range = match folded {
+                                    None => true,
+                                    Some(value) => value < int.min() || value > int.max(),
+                                };
+                                if out_of_range {
+                                    self.diags.error(
+                                        Code::LITERAL_OUT_OF_RANGE,
+                                        expr.span,
+                                        format!("this arithmetic operation will overflow `{}`", int.name()),
+                                    );
+                                    self.ok = false;
+                                }
+                            }
+                            BinOp::Div | BinOp::Rem if rhs == 0 => {
+                                self.diags.error(
+                                    Code::LITERAL_OUT_OF_RANGE,
+                                    expr.span,
+                                    "this operation will panic at runtime: a constant is divided by zero",
+                                );
+                                self.ok = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             TExprKind::Call { args, .. } => {
                 for arg in args {
@@ -1005,6 +1068,28 @@ impl Finalize<'_> {
                 }
             }
         }
+    }
+}
+
+/// The value of an integer constant expression, as far as this compiler folds
+/// one: a literal, a negated literal, and arithmetic over those.
+fn const_int(expr: &TExpr) -> Option<i128> {
+    match &expr.kind {
+        TExprKind::Int(value) => Some(*value),
+        TExprKind::Unary(UnOp::Neg, inner) => const_int(inner).and_then(i128::checked_neg),
+        TExprKind::Binary(op, left, right) => {
+            let lhs = const_int(left)?;
+            let rhs = const_int(right)?;
+            match op {
+                BinOp::Add => lhs.checked_add(rhs),
+                BinOp::Sub => lhs.checked_sub(rhs),
+                BinOp::Mul => lhs.checked_mul(rhs),
+                BinOp::Div if rhs != 0 => lhs.checked_div(rhs),
+                BinOp::Rem if rhs != 0 => lhs.checked_rem(rhs),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

@@ -151,6 +151,9 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         // not have.
         match checked.ty {
             Ty::Never => builder.terminate(Terminator::Unreachable),
+            // A body of type `()` returns nothing: its last expression's value is
+            // the unit value, and a `return` of that is not a returned value.
+            Ty::Unit => builder.terminate(Terminator::Return(None)),
             _ => builder.terminate(Terminator::Return(value)),
         }
     }

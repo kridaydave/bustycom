@@ -294,6 +294,10 @@ pub struct Session {
     pub items_checked: u32,
     /// Objects the backend produced.
     pub objects: u32,
+    /// Every object file this run wrote, so a failed build can take them back:
+    /// a refusal that leaves an object behind hands a later link an artifact for
+    /// a crate that did not compile.
+    pub written: Vec<PathBuf>,
     /// One lowered body per body row, in `bodies` order. A body is *taken* by the
     /// item pass and dropped with its object, which is the residency rule the
     /// measured per-body cost is a statement about; `None` is a body already
@@ -328,6 +332,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             items_checked: 0,
             objects: 0,
+            written: Vec::new(),
             bodies: Vec::new(),
         }
     }
@@ -699,7 +704,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
                 s.objects += 1;
-                objects.push(write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags));
+                let object = write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags);
+                let _ = wrote_object(s, &object);
+                objects.push(object);
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
@@ -887,7 +894,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Option<BodyTree>]) {
             ItemData::Fn(f) => f
                 .params
                 .iter()
-                .map(|param| ParamName { name: param.name.clone(), span: param.span })
+                .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
                 .collect(),
             _ => Vec::new(),
         };
@@ -957,6 +964,13 @@ fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags
     Object { name: path.display().to_string(), bytes: Vec::new() }
 }
 
+/// What `write_object` returns, recorded so a failed build can remove it.
+fn wrote_object(s: &mut Session, object: &Object) -> PathBuf {
+    let path = PathBuf::from(&object.name);
+    s.written.push(path.clone());
+    path
+}
+
 fn read_input(inv: &Invocation) -> Result<(String, String), String> {
     match &inv.input {
         Some(path) if path.as_os_str() == "-" => {
@@ -972,6 +986,14 @@ fn read_input(inv: &Invocation) -> Result<(String, String), String> {
 }
 
 fn finish(s: &mut Session, inv: &Invocation, input: Option<&Path>) -> Status {
+    if s.diags.has_errors() {
+        // A build that did not finish leaves nothing of its own behind: the objects
+        // it wrote are this run's, and a later link could otherwise find one for a
+        // crate that never compiled.
+        for path in s.written.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     if s.stamps.wanted() {
         if let Err(e) = s.stamps.write(inv, input) {
             s.diags.push(busty_diag::Diagnostic::warning(

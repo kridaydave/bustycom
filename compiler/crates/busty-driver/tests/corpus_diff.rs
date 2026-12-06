@@ -74,7 +74,9 @@ fn run(binary: &Path) -> (String, Option<i32>) {
 fn every_corpus_program_prints_what_rustc_prints() {
     let corpus = repo_corpus();
     let names = programs(&corpus);
-    assert_eq!(names.len(), 16, "the corpus is sixteen programs: {names:?}");
+    // A floor, not an exact count: the corpus grows with the language, and the
+    // number that matters is that it does not shrink to nothing.
+    assert!(names.len() >= 17, "the corpus is at least seventeen programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -182,10 +184,16 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
                 }
             }
         }
-        // A refusal that also wrote an artifact would be a half-built crate.
-        let artifact = out.join("refusal");
-        if artifact.exists() {
-            failures.push(format!("{file}: refused and still wrote {}", artifact.display()));
+        // A refusal that also wrote an artifact would be a half-built crate, and
+        // the object files are artifacts too: this build emits one object per item
+        // before the link, so a refusal has to leave the output directory empty
+        // rather than leave an object behind that a build could pick up.
+        let ours: Vec<String> = std::fs::read_dir(&out)
+            .expect("the output directory")
+            .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        if !ours.is_empty() {
+            failures.push(format!("{file}: refused and still wrote {ours:?}"));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

@@ -29,3 +29,8 @@ arithmetic_on_bool.rs	E0277	cannot apply `+` to `bool` and `i32`
 unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
 missing_main.rs	E0601	`main` function not found in crate
 duplicate_name.rs	E0428	the name `shared` is defined multiple times
+labelled_break.rs	BUSTY002	a labelled loop
+assign_parameter.rs	E0384	cannot assign twice to immutable variable
+negate_unsigned.rs	E0600	cannot apply unary operator `-` to type `u8`
+constant_overflow.rs	BUSTY003	this arithmetic operation will overflow
+constant_division_by_zero.rs	BUSTY003	divided by zero

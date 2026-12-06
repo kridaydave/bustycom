@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — sixteen programs this compiler must compile **and run like rustc**.
+- `src/bin/` — seventeen programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -37,6 +37,7 @@ comparison. Neither is a discovery.
 | `p14_narrow` | `i8`/`i16`/`u8`/`u16`/`u32`/`isize`/`usize` arithmetic and printing |
 | `p15_blocks` | blocks as values, a block that shadows, tail expressions |
 | `p16_workload` | all of it in one program |
+| `p17_void` | functions returning `()`, called from a statement, an `if`, a `while` body and recursively |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -48,7 +49,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   message on stderr and exit 101. This build's arithmetic wraps, exactly as
   rustc's release build does, and the driver says so in a warning on every build
   that asks for overflow checks (which cargo's dev profile does). The corpus
-  keeps every expression inside its type's range.
+  keeps every expression inside its type's range. What *is* refused, because
+  rustc refuses it at compile time, is an overflow that is visible in the
+  constants alone (`let x: i8 = 100 + 100;`) and a constant divided by zero
+  (`10 / 0`) — both are `BUSTY003`.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.

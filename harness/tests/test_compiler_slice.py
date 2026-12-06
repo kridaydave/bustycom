@@ -223,9 +223,18 @@ class SliceBlockTest(unittest.TestCase):
         with open(ARTIFACT) as f:
             good = json.load(f)
 
+        hello = compiler_slice.BY_NAME["hello"]
+
         def page_for(artifact):
+            """The committed page, re-rendered from `artifact` for the hello subject.
+
+            The subject-aware signature matters: rendered with the wrong arity this
+            raised, the bare `except` below swallowed it, and the unmutated page was
+            written instead — so the text diff passed and a rule the review deleted
+            was the only thing left that could fail, and did not.
+            """
             with open(PAGE) as f:
-                return compiler_slice.page_with(f.read(), compiler_slice.render(artifact))
+                return compiler_slice.page_with(f.read(), hello, compiler_slice.render(hello, artifact))
 
         def mutated(change):
             artifact = json.loads(json.dumps(good))
@@ -304,10 +313,10 @@ class SliceBlockTest(unittest.TestCase):
                 json.dump(artifact, f)
                 artifact_path = f.name
             with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
-                try:
-                    f.write(compiler_slice.page_with(open(PAGE).read(), compiler_slice.render(artifact)))
-                except Exception:
-                    f.write(open(PAGE).read())
+                # No fallback: a render that raises is a broken test, and swallowing
+                # it would leave the committed page under test instead of the
+                # mutated one.
+                f.write(page_for(artifact))
                 page_path = f.name
             try:
                 result = run("--check", "--artifact", artifact_path, "--page", page_path)
