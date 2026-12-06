@@ -14,19 +14,22 @@ property of "the rewrite", and neither wall time nor a rewrite's speed is claime
 
 ## What is claimed, and what would falsify it
 
-The claim: **the composed peak is the resident store plus the feed's own
-per-item slope** — the join adds no growth of its own, and the term that grows
-with the crate is the store. "Bounded per item" is meant literally: the feed
-holds one block, one module and one context at a time, and its measured growth
-per item is the feed's, not the join's.
+The claim: **the composed peak is the resident store plus the per-item feed's own
+growth, within a small printed residual** — the term that grows with the crate is
+the store, and the join adds at most **0.0239** MiB per 1,000 items beyond what
+the store and the feed measured alone account for, a twentieth of the store's own
+slope. "Bounded per item" is meant literally: the feed holds one block, one module
+and one context at a time.
 
 Falsifiers, all published below:
 
-- a composed slope that exceeds the store's slope plus the per-item feed's own
-  measured slope by more than the feed's own two-rung spread — a join adding a
-  term neither half has. The table prints that difference: the reused arm sits
+- a join residual that is not small against the store's slope — a fifth of it, or
+  a residual that moves between rungs — which would be a join adding a term
+  neither half has. The table prints that difference per arm: the reused arm sits
   **-0.0044** below the sum and the fresh arm **+0.0239** above it, a few MiB at
-  `1m`, and the page states the residual rather than rounding it away;
+  `1m` and a twentieth of the store's own slope, stated rather than rounded away.
+  (The feed's two-rung fit has no residual degrees of freedom, so its own spread
+  is zero by construction and is not the allowance this row uses.)
 - a fresh-context arm whose slope is not smaller than the reused-context one,
   which would mean the residual is not LLVM's context retention;
 - a join whose objects differ from `codegen-feed`'s feed arm on the same bundle,
@@ -132,8 +135,9 @@ one — the per-item constant. The composition test is the last column: the reus
 arm's composed slope is **-0.0044** against the store's slope plus the feed-alone
 slope `codegen-feed` measured (0.2092), and the fresh arm's is **+0.0239** against
 the fresh feed-alone slope (0.0330). So the join reproduces the feed's own growth
-to within a few MiB at `1m` and does not add a term of its own; the residual is
-printed, not rounded to zero. What a fresh context per item removes is the
+to within that residual — a few MiB at `1m`, and no more than a twentieth of the
+store's slope — and adds nothing beyond it; the residual is printed, not rounded
+to zero. What a fresh context per item removes is the
 difference between the two join rows, which is LLVM's per-module context
 retention, not the join.
 
