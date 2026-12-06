@@ -267,20 +267,6 @@ pub enum BinOp {
 }
 
 impl BinOp {
-    /// The verb rustc's `E0369` uses for the operator ("cannot add `i32` to
-    /// `bool`"), which is the message an arithmetic operand error carries.
-    pub fn word(self) -> &'static str {
-        match self {
-            BinOp::Add => "add",
-            BinOp::Sub => "subtract",
-            BinOp::Mul => "multiply",
-            BinOp::Div => "divide",
-            BinOp::Rem => "calculate the remainder of",
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => "compare",
-            BinOp::And | BinOp::Or => "combine",
-        }
-    }
-
     /// The operator as a reader writes it: what a diagnostic quotes.
     pub fn symbol(self) -> &'static str {
         match self {
@@ -615,7 +601,7 @@ fn macro_expr(mac: &syn::Macro, lines: &LineIndex<'_>, file: FileId) -> ExprKind
         // cannot be chained`).
         Err(err) => {
             return ExprKind::Unsupported(format!(
-                "the argument list of this `{}!` (`{err}`)",
+                "a `{}!` whose arguments are not expressions, because {err},",
                 path.join("::")
             ));
         }

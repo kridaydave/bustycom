@@ -51,9 +51,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   rustc's release build does, and the driver says so in a warning on every build
   that asks for overflow checks (which cargo's dev profile does). The corpus
   keeps every expression inside its type's range. What *is* refused, because
-  rustc refuses it at compile time, is an overflow that is visible in the
-  constants alone (`let x: i8 = 100 + 100;`) and a constant divided by zero
-  (`10 / 0`) — both are `BUSTY003`.
+  rustc refuses it at compile time, is an overflow or a zero divisor that this
+  build's folder can see: literals in one expression (`let x: i8 = 100 + 100;`,
+  `10 / 0`) and the same through immutable bindings initialised with them (`let
+  a: i8 = 100; let b = a; a + b`, `let d = 0; 10 / d`). Both are `BUSTY003`. What
+  the folder does not follow is a value that a `mut` binding or a parameter
+  carries: `let mut a: i8 = 100; a + 100` compiles here and wraps, which is
+  rustc's release behaviour as well, and a divisor this build cannot fold traps
+  at run time instead of panicking.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.

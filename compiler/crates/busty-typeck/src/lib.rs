@@ -572,6 +572,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// rustc's phrasing for an arithmetic operand error, which differs per
+    /// operator: `add X to Y`, `subtract X from Y`, `multiply X by Y`,
+    /// `divide X by Y`, `calculate the remainder of X divided by Y`.
+    fn arithmetic_message(&self, op: BinOp, left: Ty, right: Ty) -> String {
+        let left = self.shown(left);
+        let right = self.shown(right);
+        match op {
+            BinOp::Add => format!("cannot add `{right}` to `{left}`"),
+            BinOp::Sub => format!("cannot subtract `{right}` from `{left}`"),
+            BinOp::Mul => format!("cannot multiply `{left}` by `{right}`"),
+            BinOp::Div => format!("cannot divide `{left}` by `{right}`"),
+            BinOp::Rem => format!("cannot calculate the remainder of `{left}` divided by `{right}`"),
+            _ => format!("binary operation `{}` cannot be applied to type `{left}`", op.symbol()),
+        }
+    }
+
     fn check_binary(
         &mut self,
         op: BinOp,
@@ -611,7 +627,7 @@ impl<'a> Checker<'a> {
                 // comparison.
                 Some(ty) => {
                     let message = match op.is_arithmetic() {
-                        true => format!("cannot {} `{}` to `{}`", op.word(), self.shown(right.ty), self.shown(left.ty)),
+                        true => self.arithmetic_message(op, left.ty, right.ty),
                         false => format!(
                             "binary operation `{}` cannot be applied to type `{}`",
                             op.symbol(),
@@ -630,40 +646,41 @@ impl<'a> Checker<'a> {
                 // operand is E0369, for the right operand E0277, and two concrete
                 // numeric types that do not agree are E0308 against the second.
                 None => {
+                    // A comparison of two types that do not agree is rustc's
+                    // E0277, worded `can't compare `i32` with `f64``.
+                    if !op.is_arithmetic() {
+                        let message = format!(
+                            "can't compare `{}` with `{}`",
+                            self.shown(left_ty),
+                            self.shown(right_ty)
+                        );
+                        self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
+                        return Err(());
+                    }
+                    // Arithmetic names which side failed: the left operand's
+                    // trait is E0369, the right operand's E0277, an unsized
+                    // operand beside a concrete numeric type is E0277 (rustc
+                    // reports the trait, not a mismatch), and two concrete
+                    // numeric types that do not agree are E0308 against the
+                    // second operand.
                     let numeric = |ty: Ty| ty.is_numeric() || matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
                     let unsized_number = |ty: Ty| matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
+                    let both_concrete = !unsized_number(left_ty) && !unsized_number(right_ty);
+                    if !numeric(left_ty) || !numeric(right_ty) || !both_concrete {
+                        let message = self.arithmetic_message(op, left.ty, right.ty);
+                        let code = match (numeric(left_ty), numeric(right_ty)) {
+                            (false, _) => Code::ARITHMETIC_ON_TYPE,
+                            _ => Code::BAD_OPERATOR_OPERAND,
+                        };
+                        self.diags.error(code, span, message);
+                        return Err(());
+                    }
                     let message = format!(
-                        "cannot {} `{}` to `{}`",
-                        op.word(),
-                        self.shown(right.ty),
-                        self.shown(left.ty)
+                        "mismatched types: expected `{}`, found `{}`",
+                        self.shown(right_ty),
+                        self.shown(left_ty)
                     );
-                    let code = match (numeric(left_ty), numeric(right_ty)) {
-                        _ if !op.is_arithmetic() => {
-                            // A comparison of two types that do not agree is
-                            // rustc's E0308 (`true < 1`), not a trait failure.
-                            let message = format!(
-                                "mismatched types: expected `{}`, found `{}`",
-                                self.shown(right_ty),
-                                self.shown(left_ty)
-                            );
-                            self.diags.error(Code::TYPE_MISMATCH, span, message);
-                            return Err(());
-                        }
-                        (false, _) => Code::ARITHMETIC_ON_TYPE,
-                        (_, false) => Code::BAD_OPERATOR_OPERAND,
-                        _ if unsized_number(left_ty) || unsized_number(right_ty) => Code::BAD_OPERATOR_OPERAND,
-                        _ => {
-                            let message = format!(
-                                "mismatched types: expected `{}`, found `{}`",
-                                self.shown(right_ty),
-                                self.shown(left_ty)
-                            );
-                            self.diags.error(Code::TYPE_MISMATCH, span, message);
-                            return Err(());
-                        }
-                    };
-                    self.diags.error(code, span, message);
+                    self.diags.error(Code::TYPE_MISMATCH, span, message);
                     return Err(());
                 }            },
         };
@@ -960,7 +977,13 @@ impl TStmt {
 /// `println!`'s `printf` format. Returns `false` with a diagnostic when a literal
 /// does not fit the type it landed in.
 fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags) -> bool {
-    let mut ctx = Finalize { vars, diags, ok: true };
+    // What each binding is known to hold, for the two errors rustc reports at
+    // compile time: `let a: i8 = 100; let b: i8 = 100; a + b` is rustc's
+    // `arithmetic_overflow`, and `let d = 0; 10 / d` is its `unconditional_panic`.
+    // Only an immutable binding is tracked, because only it cannot be reassigned.
+    let values = vec![None; body.locals.len()];
+    let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
+    let mut ctx = Finalize { vars, diags, ok: true, values, mutable };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
@@ -972,6 +995,11 @@ struct Finalize<'a> {
     vars: &'a [VarCell],
     diags: &'a mut Diags,
     ok: bool,
+    /// The value of each binding the folder knows, by `LocalId`.
+    values: Vec<Option<i128>>,
+    /// Which bindings may be reassigned: a `mut` binding's value is not a
+    /// constant, however it was initialised.
+    mutable: Vec<bool>,
 }
 
 impl Finalize<'_> {
@@ -995,10 +1023,41 @@ impl Finalize<'_> {
         }
     }
 
+    /// The value of an integer constant expression, as far as this compiler
+    /// folds one: a literal, a negated literal, an immutable binding whose
+    /// initialiser folded, and arithmetic over those.
+    fn const_value(&self, expr: &TExpr) -> Option<i128> {
+        match &expr.kind {
+            TExprKind::Int(value) => Some(*value),
+            TExprKind::Unary(UnOp::Neg, inner) => self.const_value(inner).and_then(i128::checked_neg),
+            TExprKind::Local(id) => self.values.get(*id as usize).copied().flatten(),
+            TExprKind::Binary(op, left, right) => {
+                let lhs = self.const_value(left)?;
+                let rhs = self.const_value(right)?;
+                match op {
+                    BinOp::Add => lhs.checked_add(rhs),
+                    BinOp::Sub => lhs.checked_sub(rhs),
+                    BinOp::Mul => lhs.checked_mul(rhs),
+                    BinOp::Div if rhs != 0 => lhs.checked_div(rhs),
+                    BinOp::Rem if rhs != 0 => lhs.checked_rem(rhs),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn block(&mut self, block: &mut TBlock) {
         for stmt in &mut block.stmts {
             match stmt {
-                TStmt::Let { local: _, init } => self.expr(init, false),
+                TStmt::Let { local, init } => {
+                    self.expr(init, false);
+                    let known = match self.mutable[*local as usize] {
+                        true => None,
+                        false => self.const_value(init),
+                    };
+                    self.values[*local as usize] = known;
+                }
                 TStmt::Expr(expr) => self.expr(expr, false),
             }
         }
@@ -1088,7 +1147,7 @@ impl Finalize<'_> {
                 // trap at run time: `127i8 + 1` and `1 / 0`. Both are refusals
                 // here, so neither is a program that silently means something else.
                 if matches!(expr.ty, Ty::Int(_)) {
-                    if let (Some(lhs), Some(rhs)) = (const_int(left), const_int(right)) {
+                    if let (Some(lhs), Some(rhs)) = (self.const_value(left), self.const_value(right)) {
                         match op {
                             BinOp::Add | BinOp::Sub | BinOp::Mul => {
                                 let folded = match op {
@@ -1170,27 +1229,6 @@ impl Finalize<'_> {
     }
 }
 
-/// The value of an integer constant expression, as far as this compiler folds
-/// one: a literal, a negated literal, and arithmetic over those.
-fn const_int(expr: &TExpr) -> Option<i128> {
-    match &expr.kind {
-        TExprKind::Int(value) => Some(*value),
-        TExprKind::Unary(UnOp::Neg, inner) => const_int(inner).and_then(i128::checked_neg),
-        TExprKind::Binary(op, left, right) => {
-            let lhs = const_int(left)?;
-            let rhs = const_int(right)?;
-            match op {
-                BinOp::Add => lhs.checked_add(rhs),
-                BinOp::Sub => lhs.checked_sub(rhs),
-                BinOp::Mul => lhs.checked_mul(rhs),
-                BinOp::Div if rhs != 0 => lhs.checked_div(rhs),
-                BinOp::Rem if rhs != 0 => lhs.checked_rem(rhs),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
 
 /// The `printf` format for one `println!`: every `%` in the source's text is
 /// doubled (a literal percent is not a specifier), each `{}` becomes the
