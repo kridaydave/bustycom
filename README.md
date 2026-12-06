@@ -87,23 +87,24 @@ printed beside the run's maximum rather than assumed monotone.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 4372 | 4372 | 0 | 0 | 0 |
-| expand | 4384 | 4384 | 0 | 0 | 0 |
-| lower | 4384 | 4384 | 1 | 2 | 1 |
-| resolve | 4384 | 4384 | 1 | 2 | 1 |
-| coherence | 4384 | 4384 | 1 | 2 | 1 |
-| typeck | 4384 | 4384 | 1 | 2 | 1 |
-| mir | 4384 | 4384 | 1 | 2 | 1 |
-| borrowck | 4384 | 4384 | 1 | 2 | 1 |
-| mono | 4384 | 4384 | 1 | 2 | 1 |
-| codegen | 4516 | 4516 | 1 | 2 | 1 |
-| link | 4516 | 4516 | 1 | 2 | 1 |
+| parse | 4476 | 4476 | 0 | 0 | 0 |
+| expand | 4476 | 4476 | 0 | 0 | 0 |
+| lower | 4476 | 4476 | 1 | 2 | 1 |
+| resolve | 4476 | 4476 | 1 | 2 | 1 |
+| coherence | 4476 | 4476 | 1 | 2 | 1 |
+| typeck | 4476 | 4476 | 1 | 2 | 1 |
+| mir | 4476 | 4476 | 1 | 2 | 1 |
+| borrowck | 4476 | 4476 | 1 | 2 | 1 |
+| mono | 4476 | 4476 | 1 | 2 | 1 |
+| codegen | 4608 | 4608 | 1 | 2 | 1 |
+| link | 4608 | 4608 | 1 | 2 | 1 |
 
-Peak over the run: **4516 kB**; 11 phases stamped once each, in the driver's order; the module went
-through LLVM `23.1.3` and the object through `cc`. The subject is `compiler/slice/hello/src/main.rs`
-at sha256 `0955a8767e80cb2d`. Measured on the device `poopmachine`, not in CI, and re-derived by
-`./scripts/compiler_slice.py` from `compiler/slice/phase-stamps.json` — which a run writes and no
-one edits, so no figure above is typed.
+Peak over the run: **4608 kB**; 11 phases stamped once each, in the driver's order; the module was
+assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
+`compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
+`poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
+`compiler/slice/phase-stamps.json` — which a run writes and no one edits, so no figure above is
+typed.
 
 <!-- /compiler-slice:phase-stamps -->
 
@@ -162,9 +163,10 @@ wall time, paired, on a busy host where the ratios are the only claimable form �
 
 ## What is not proven
 
-- **No end-to-end compiler.** Nothing in this repository type-checks a Rust program, borrow-checks it,
-  monomorphises it or emits an object file for it. The composed prototype is a front half with a
-  stand-in backend, and it says so three times on its own page.
+- **One program end to end, and nothing beyond it.** The slice above type-checks one body shape and
+  emits an object for it, and it emits nothing for anything else: no trait selection, no borrow check
+  over an actual borrow, no monomorphisation, no macro engine. The composed prototype beside it is a
+  front half with a stand-in backend, and it says so three times on its own page.
 - **No 10x claim.** The only numbers under the bar are store-only (53.3–54.6× folded, no type
   checking) and the composed front half (8.92–9.12× under, no type checking, no MIR, no codegen). Add
   a type checker and a feed and neither survives as a claim until the equivalence gate passes.

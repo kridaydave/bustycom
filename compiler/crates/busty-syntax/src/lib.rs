@@ -97,6 +97,18 @@ pub struct FnTree {
     pub generics: usize,
     /// Whether a return type is written. `fn main()` has none.
     pub has_ret: bool,
+    /// Attributes on the item, counted. `#[cfg]` decides whether an item exists at
+    /// all, so an attribute this front end drops is not a missing feature but a
+    /// wrong program: they are carried and refused, never discarded.
+    pub attrs: usize,
+    /// `unsafe fn`. Carried for the same reason.
+    pub unsafety: bool,
+    /// `extern "…" fn` (an ABI or a bare `extern`).
+    pub abi: bool,
+    /// `const fn`.
+    pub constness: bool,
+    /// `async fn`.
+    pub asyncness: bool,
     pub body: Vec<StmtTree>,
 }
 
@@ -135,6 +147,10 @@ impl MacroCall {
 pub struct ParsedFile {
     pub file: FileId,
     pub items: Vec<ItemTree>,
+    /// Inner attributes (`#![…]`), counted. `#![no_std]` changes what the file
+    /// means, so a crate-level attribute is carried and refused rather than
+    /// ignored.
+    pub attrs: usize,
 }
 
 impl Footprint for ParsedFile {
@@ -200,7 +216,7 @@ impl Frontend for SynFrontend {
                         },
                     })
                     .collect();
-                Some(ParsedFile { file, items })
+                Some(ParsedFile { file, items, attrs: ast.attrs.len() })
             }
             Err(err) => {
                 let start = err.span().start();
@@ -267,6 +283,11 @@ fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
         params: f.sig.inputs.len(),
         generics: f.sig.generics.params.len(),
         has_ret: !matches!(f.sig.output, syn::ReturnType::Default),
+        attrs: f.attrs.len(),
+        unsafety: f.sig.unsafety.is_some(),
+        abi: f.sig.abi.is_some(),
+        constness: f.sig.constness.is_some(),
+        asyncness: f.sig.asyncness.is_some(),
         body: f.block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect(),
     }
 }
@@ -275,6 +296,14 @@ fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
 fn stmt_tree(s: &syn::Stmt, lines: &LineIndex<'_>, file: FileId) -> StmtTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
+    let attributed = match s {
+        syn::Stmt::Macro(m) => !m.attrs.is_empty(),
+        syn::Stmt::Local(l) => !l.attrs.is_empty(),
+        _ => false,
+    };
+    if attributed {
+        return StmtTree { span: lines.span_of(s.span(), file), form: StmtForm::Other("a statement attribute") };
+    }
     let (span, form) = match s {
         syn::Stmt::Macro(m) => (
             m.span(),

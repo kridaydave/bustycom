@@ -47,12 +47,21 @@ pub struct DefRow {
 
 
 const _: () = assert!(std::mem::size_of::<DefRow>() == 16, "the def index row is 16 B/def");
+const _: () = assert!(std::mem::size_of::<BodyData>() == 16, "a body row grew: the 87.3 B/body budget is the prototype's whole-body row");
 
-/// The signature facts a def row carries for a function.
+/// The signature facts a def row carries for a function. One byte holds them all,
+/// and every bit is a construct this compiler refuses by name rather than drops:
+/// an `#[cfg]` the front end discarded would decide which items exist, and an
+/// `unsafe`/`extern`/`const`/`async` it discarded would change what a call means.
 pub mod def_sig {
     pub const PARAMS: u8 = 1;
     pub const GENERICS: u8 = 2;
     pub const RET: u8 = 4;
+    pub const ATTRS: u8 = 8;
+    pub const UNSAFE: u8 = 16;
+    pub const ABI: u8 = 32;
+    pub const CONST: u8 = 64;
+    pub const ASYNC: u8 = 128;
 }
 
 /// The `kind` byte of a HIR row. A row's `def` field carries the id the kind
@@ -75,6 +84,9 @@ pub mod def_kind {
     pub const OTHER: u8 = 3;
 }
 
+/// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
+/// against the budget's 87.3 B per body, which is the prototype's measured row
+/// for a body's *whole* data and not this header's size.
 #[derive(Clone, Debug, Default)]
 pub struct BodyData {
     pub owner: DefId,

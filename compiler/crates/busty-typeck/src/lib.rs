@@ -118,9 +118,22 @@ pub fn check_body(
     let is_main = res.main == Some(row.owner);
     let item_span = Span::new(def.file, def.span_lo, 0);
 
-    if def.sig & def_sig::PARAMS != 0 {
-        refusal(diags, item_span, "a function parameter");
-        return None;
+    // Every one of these is carried from the source and refused here rather than
+    // dropped: an attribute decides which items exist and a qualifier decides what
+    // calling the function means, so discarding either compiles a program rustc
+    // rejects.
+    for (bit, what) in [
+        (def_sig::ATTRS, "a function attribute (`#[…]`)"),
+        (def_sig::UNSAFE, "an `unsafe fn`"),
+        (def_sig::ABI, "an `extern` function"),
+        (def_sig::CONST, "a `const fn`"),
+        (def_sig::ASYNC, "an `async fn`"),
+        (def_sig::PARAMS, "a function parameter"),
+    ] {
+        if def.sig & bit != 0 {
+            refusal(diags, item_span, what);
+            return None;
+        }
     }
     if def.sig & def_sig::GENERICS != 0 {
         refusal(diags, item_span, "a generic parameter");

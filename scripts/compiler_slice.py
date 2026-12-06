@@ -104,11 +104,11 @@ def render(artifact):
     lines.append("")
     lines.extend(textwrap.wrap(
         "Peak over the run: **%d kB**; %d phases stamped once each, in the driver's order; the module "
-        "went through LLVM `%s` and the object through `%s`. The subject is `%s` at sha256 `%s`. "
+        "was assembled by `%s` and the object linked by `%s`. The subject is `%s` at sha256 `%s`. "
         "Measured on the device `%s`, not in CI, and re-derived by `./scripts/compiler_slice.py` from "
         "`compiler/slice/phase-stamps.json` — which a run writes and no one edits, so no figure above "
         "is typed."
-        % (peak, len(stamps), compiler["llvm"].split()[-1], compiler["cc"].split()[0],
+        % (peak, len(stamps), compiler["assembler"], compiler["cc"],
            subject["path"], subject["sha256"][:16], artifact["host"]), width=100))
     return "\n".join(lines)
 
@@ -125,17 +125,24 @@ def page_with(page, block):
 
 
 def check(page_text, artifact):
+    problems = []
+    order = [stamp["phase"] for stamp in artifact["stamps"]]
+    if order != PHASES:
+        problems.append("the artifact's phases are not the driver's documented order: %s" % order)
+    empty = [stamp["phase"] for stamp in artifact["stamps"] if not stamp.get("vm_hwm_kb")]
+    if empty:
+        problems.append("these phases stamped no peak resident set: %s" % empty)
     block = render(artifact)
     expected = page_with(page_text, block)
     if expected is None:
         raise NoSubject("README.md has no compiler-slice block: `%s` and `%s` have to bracket it"
                         % (BEGIN, END))
     if expected == page_text:
-        return []
+        return problems
     import difflib
     diff = list(difflib.unified_diff(page_text.splitlines(), expected.splitlines(),
                                      "README.md", "rendered from the artifact", lineterm=""))
-    return ["the README's slice block does not re-derive from compiler/slice/phase-stamps.json"] + diff[:40]
+    return problems + ["the README's slice block does not re-derive from compiler/slice/phase-stamps.json"] + diff[:40]
 
 
 def mutations(page_text):
@@ -198,12 +205,26 @@ def measure():
         source_bytes = f.read()
 
     def version(*cmd):
+        """The `<program> <release>` that runs, or `absent` — from its own output."""
         try:
             out = subprocess.run(cmd, capture_output=True, text=True)
         except OSError:
             return "absent"
-        first = (out.stdout or out.stderr).strip().splitlines()
-        return first[0] if first else "absent"
+        match = re.search(r"version\s+(\d+(?:\.\d+)*)", out.stdout or out.stderr or "")
+        return "%s %s" % (os.path.basename(cmd[0]), match.group(1)) if match else "absent"
+
+    def first_line(*cmd):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError:
+            return "absent"
+        lines = (out.stdout or out.stderr).strip().splitlines()
+        return lines[0].strip() if lines else "absent"
+
+    # The driver's own preference order: `llc` where it exists, else `clang -x ir`.
+    assembler = version("llc", "--version")
+    if assembler == "absent":
+        assembler = version("clang", "--version")
 
     probe = subprocess.run([BUSTYC, "-vV"], capture_output=True, text=True).stdout.splitlines()
     llvm = next((line for line in probe if line.startswith("LLVM version:")), "LLVM version: absent")
@@ -221,8 +242,11 @@ def measure():
             "version": stamps.get("version", "?"),
             "probe": probe[0] if probe else "absent",
             "llvm": "LLVM version: " + llvm.split()[-1],
-            "cc": version("cc", "--version"),
+            "cc": "cc",
+            "cc_version": first_line("cc", "--version"),
+            "assembler": assembler,
             "llc": version("llc", "--version"),
+            "clang": version("clang", "--version"),
         },
         "host": platform.node(),
         "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

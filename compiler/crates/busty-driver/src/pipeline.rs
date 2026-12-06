@@ -385,6 +385,16 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             "incremental compilation is accepted and ignored: this build recompiles the crate",
         ));
     }
+    if inv.codegen.debuginfo > 0 {
+        s.diags.push(busty_diag::Diagnostic::warning(
+            None,
+            Span::DUMMY,
+            format!(
+                "-C debuginfo={} is accepted and not emitted: this build writes no debug information",
+                inv.codegen.debuginfo
+            ),
+        ));
+    }
 
     // 1. The input. v1 takes the crate root and reads it; `mod` file loading is a
     //    parse-phase detail (each file is parsed and lowered before the next is
@@ -410,6 +420,17 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     };
     s.stamps.stamp(Phase::Parse, &s.store);
+    if parsed.attrs > 0 {
+        // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
+        // file means; this front end carries them and this build refuses them
+        // instead of compiling a crate whose own header it ignored.
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            "a crate-level inner attribute (`#![…]`) is not implemented in this build",
+        );
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // 3. Expand, one file's token trees: item-level macros, then every body's.
     s.trace.push(Phase::Expand);
@@ -494,6 +515,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // `items_checked` says how many bodies went through it.
     s.trace.extend([Phase::Typeck, Phase::Mir, Phase::BorrowCheck, Phase::Mono, Phase::Codegen]);
     let mut items_with_objects: Vec<DefId> = Vec::new();
+    // `--emit=metadata` alone is `cargo check`: rustc stops before codegen, and so
+    // does this, which is why a check needs no IR assembler.
+    let wants_objects = inv.emit.link || inv.emit.obj;
     for (position, body) in bodies.into_iter().enumerate() {
         s.items_checked += 1;
         let Some(checked) = check_body(&mut s.store, &resolution, &coherence, body, &mut s.diags) else {
@@ -518,6 +542,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if position == 0 {
             s.stamps.stamp(Phase::Mono, &s.store);
         }
+        if !wants_objects {
+            drop(mir);
+            continue;
+        }
         let symbol = match resolution.main == Some(mir.owner) {
             true => "main".to_owned(),
             false => s.store.def_name(mir.owner).unwrap_or("item").to_owned(),
@@ -538,7 +566,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-    if bodies_without_objects(&s.store, &items_with_objects) {
+    if wants_objects && bodies_without_objects(&s.store, &items_with_objects) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -636,14 +664,19 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
         let (name, kind, sig) = match &item.data {
             ItemData::Fn(f) => {
                 let mut sig = 0;
-                if f.params > 0 {
-                    sig |= def_sig::PARAMS;
-                }
-                if f.generics > 0 {
-                    sig |= def_sig::GENERICS;
-                }
-                if f.has_ret {
-                    sig |= def_sig::RET;
+                for (set, bit) in [
+                    (f.params > 0, def_sig::PARAMS),
+                    (f.generics > 0, def_sig::GENERICS),
+                    (f.has_ret, def_sig::RET),
+                    (f.attrs > 0, def_sig::ATTRS),
+                    (f.unsafety, def_sig::UNSAFE),
+                    (f.abi, def_sig::ABI),
+                    (f.constness, def_sig::CONST),
+                    (f.asyncness, def_sig::ASYNC),
+                ] {
+                    if set {
+                        sig |= bit;
+                    }
                 }
                 (Some(f.name.as_str()), def_kind::FN, sig)
             }
@@ -914,6 +947,45 @@ mod tests {
             assert!(first.message.contains(named), "{body}: {}", first.message);
             assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
         }
+    }
+
+    /// An attribute or a signature qualifier is carried from the source and
+    /// refused by name. Dropping one would be the silent-acceptance class: `#[cfg]`
+    /// decides which items exist, and `unsafe`/`extern`/`const`/`async` decide what
+    /// calling the function means, so a build that ignored them would compile a
+    /// program rustc rejects and say nothing.
+    #[test]
+    fn an_attribute_or_a_qualifier_is_refused_by_name() {
+        for (source, named) in [
+            ("#[cfg(any())]\nfn main() { println!(\"x\"); }", "a function attribute"),
+            ("unsafe fn main() { println!(\"x\"); }", "an `unsafe fn`"),
+            ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
+            ("const fn main() { println!(\"x\"); }", "a `const fn`"),
+            ("async fn main() { println!(\"x\"); }", "an `async fn`"),
+            ("#![no_std]\nfn main() { println!(\"x\"); }", "crate-level inner attribute"),
+            ("fn main() { #[cfg(any())] println!(\"x\"); }", "a statement attribute"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = &s.diags.items()[0];
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// `--emit=metadata` alone is `cargo check`: the item pass stops before codegen,
+    /// so a check build needs no IR assembler and leaves no object behind.
+    #[test]
+    fn a_check_build_stops_before_codegen() {
+        let path = write_crate("fn main() { println!(\"hello\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.items_checked, 1, "the body is still checked");
+        assert_eq!(s.objects, 0, "and no object is emitted for a check");
+        assert!(!s.trace.contains(&Phase::Link));
     }
 
     /// A `main` this build cannot emit a symbol for is rustc's own error, with
