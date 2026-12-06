@@ -95,7 +95,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: compiler-slice-stamps-${{ github.sha }}
+          name: compiler-slice-stamps-${{ github.event.pull_request.head.sha || github.sha }}
           path: slice-stamps.json
           retention-days: 90
 

@@ -87,19 +87,19 @@ printed beside the run's maximum rather than assumed monotone.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 4376 | 4376 | 0 | 0 | 0 |
-| expand | 4376 | 4376 | 0 | 0 | 0 |
-| lower | 4376 | 4376 | 1 | 2 | 1 |
-| resolve | 4376 | 4376 | 1 | 2 | 1 |
-| coherence | 4376 | 4376 | 1 | 2 | 1 |
-| typeck | 4376 | 4376 | 1 | 2 | 1 |
-| mir | 4376 | 4376 | 1 | 2 | 1 |
-| borrowck | 4376 | 4376 | 1 | 2 | 1 |
-| mono | 4376 | 4376 | 1 | 2 | 1 |
-| codegen | 4508 | 4508 | 1 | 2 | 1 |
-| link | 4508 | 4508 | 1 | 2 | 1 |
+| parse | 4372 | 4372 | 0 | 0 | 0 |
+| expand | 4384 | 4384 | 0 | 0 | 0 |
+| lower | 4384 | 4384 | 1 | 2 | 1 |
+| resolve | 4384 | 4384 | 1 | 2 | 1 |
+| coherence | 4384 | 4384 | 1 | 2 | 1 |
+| typeck | 4384 | 4384 | 1 | 2 | 1 |
+| mir | 4384 | 4384 | 1 | 2 | 1 |
+| borrowck | 4384 | 4384 | 1 | 2 | 1 |
+| mono | 4384 | 4384 | 1 | 2 | 1 |
+| codegen | 4516 | 4516 | 1 | 2 | 1 |
+| link | 4516 | 4516 | 1 | 2 | 1 |
 
-Peak over the run: **4508 kB**; 11 phases stamped once each, in the driver's order; the module went
+Peak over the run: **4516 kB**; 11 phases stamped once each, in the driver's order; the module went
 through LLVM `23.1.3` and the object through `cc`. The subject is `compiler/slice/hello/src/main.rs`
 at sha256 `0955a8767e80cb2d`. Measured on the device `poopmachine`, not in CI, and re-derived by
 `./scripts/compiler_slice.py` from `compiler/slice/phase-stamps.json` — which a run writes and no

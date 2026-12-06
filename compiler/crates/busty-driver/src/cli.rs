@@ -283,8 +283,12 @@ impl Invocation {
              commit-date: 2026-12-06\n\
              host: {HOST}\n\
              release: {RUSTC_COMPAT}\n\
-             LLVM version: 23.1.3\n",
+             LLVM version: {llvm}\n",
             version = env!("CARGO_PKG_VERSION"),
+            // This compiler links no LLVM: the release it reports is the one of
+            // the assembler that lowers its modules, which is the only LLVM in
+            // the build.
+            llvm = busty_codegen::assembler_llvm_version(),
         )
     }
 

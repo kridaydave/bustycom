@@ -167,6 +167,28 @@ impl Assembler {
         self.program.display().to_string()
     }
 
+    /// The LLVM release this assembler is, read from its own `--version`. It is
+    /// what `bustyc -vV` reports: this compiler links no LLVM, so the honest
+    /// version to claim is the one of the tool that lowers its modules.
+    pub fn llvm_version(&self) -> Option<String> {
+        let output = Command::new(&self.program).arg("--version").output().ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            // `?` here would leave the whole search on the first line that carries
+            // no version (`LLVM (http://llvm.org/):` is one), so this is a match.
+            let Some(after) = line.split("version ").nth(1) else { continue };
+            let version: String = after
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if version.matches('.').count() >= 1 {
+                return Some(version);
+            }
+        }
+        None
+    }
+
     /// Probe the system for an LLVM IR assembler. `BUSTY_LLC` names one
     /// explicitly; otherwise `llc` (any versioned `llc-NN`), the toolchain's own
     /// `/usr/lib/llvm-*/bin/llc`, and `clang -x ir` are tried in that order.
@@ -207,6 +229,15 @@ fn flavour_of(program: &Path) -> Flavour {
     match name.contains("clang") {
         true => Flavour::Clang,
         false => Flavour::Llc,
+    }
+}
+
+/// The LLVM release `bustyc -vV` reports: the system assembler's, since this
+/// compiler's IR is lowered by a child and never by a linked LLVM.
+pub fn assembler_llvm_version() -> String {
+    match Assembler::probe() {
+        Ok(assembler) => assembler.llvm_version().unwrap_or_else(|| "unknown".to_owned()),
+        Err(_) => "unknown".to_owned(),
     }
 }
 
