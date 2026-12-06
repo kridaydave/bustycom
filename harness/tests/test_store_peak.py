@@ -110,6 +110,64 @@ class MiBAndDecimalMB(unittest.TestCase):
         self.assertEqual(made["shape_reported"], "path-row")
 
 
+ROOT_README = os.path.join(ROOT, "README.md")
+
+
+def root_store_peak_problems(text, artifact):
+    """The repo README's store-peak rows are a second publication of this artifact.
+
+    No block markers and no renderer reach them, so this is the only thing that
+    sees a stale row: the two process peaks, the peak-basis pair and the bullet
+    that quotes the folded one. Every figure is re-derived from `peak.json`.
+    """
+    rows = {r["shape"]: r for r in artifact["summary"]["ratios"]["rows"]}
+    path, fold = rows["path-row"], rows["folded"]
+    want = [
+        "| The flat store's own process at 1M, folded | **%.1f MiB** |"
+        % fold["store_process_peak_mib"],
+        "| The same store, a path row per node | **%.1f MiB** |"
+        % path["store_process_peak_mib"],
+        "**%.1f–%.1f×** (folded), **%.1f–%.1f×** (path row)"
+        % (fold["peak_basis_ratio"][0], fold["peak_basis_ratio"][1],
+           path["peak_basis_ratio"][0], path["peak_basis_ratio"][1]),
+        "store-only (%.1f–%.1f× folded" % (fold["peak_basis_ratio"][0],
+                                           fold["peak_basis_ratio"][1]),
+    ]
+    return [w for w in want if w not in text]
+
+
+class TheRootReadmeIsChecked(unittest.TestCase):
+    """A number the README prints with no marker and no renderer still has an artifact."""
+
+    artifact = os.path.join(ROOT, "experiments", "store-peak", "peak.json")
+
+    def test_the_store_peak_rows_rederive(self):
+        with open(self.artifact) as f:
+            data = json.load(f)
+        with open(ROOT_README) as f:
+            text = f.read()
+        self.assertEqual(root_store_peak_problems(text, data), [])
+
+    def test_a_moved_peak_in_the_root_readme_fails(self):
+        with open(self.artifact) as f:
+            data = json.load(f)
+        with open(ROOT_README) as f:
+            text = f.read()
+        moved = text.replace("**201.8 MiB**", "**220.8 MiB**", 1)
+        self.assertNotEqual(moved, text, "the README no longer prints the path-row peak")
+        self.assertTrue(root_store_peak_problems(moved, data),
+                        "a stale path-row peak passed the check")
+
+    def test_a_moved_bullet_in_the_root_readme_fails(self):
+        with open(self.artifact) as f:
+            data = json.load(f)
+        with open(ROOT_README) as f:
+            text = f.read()
+        moved = text.replace("store-only (53.3–54.6× folded", "store-only (49.3–50.5× folded", 1)
+        self.assertNotEqual(moved, text)
+        self.assertTrue(root_store_peak_problems(moved, data))
+
+
 class Slope(unittest.TestCase):
     def test_the_held_out_residual_is_a_property_of_the_series(self):
         fit = store_peak.least_squares([(250000, 57.1), (500000, 111.7), (1000000, 220.8)])
