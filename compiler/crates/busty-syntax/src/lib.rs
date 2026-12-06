@@ -267,6 +267,20 @@ pub enum BinOp {
 }
 
 impl BinOp {
+    /// The verb rustc's `E0369` uses for the operator ("cannot add `i32` to
+    /// `bool`"), which is the message an arithmetic operand error carries.
+    pub fn word(self) -> &'static str {
+        match self {
+            BinOp::Add => "add",
+            BinOp::Sub => "subtract",
+            BinOp::Mul => "multiply",
+            BinOp::Div => "divide",
+            BinOp::Rem => "calculate the remainder of",
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => "compare",
+            BinOp::And | BinOp::Or => "combine",
+        }
+    }
+
     /// The operator as a reader writes it: what a diagnostic quotes.
     pub fn symbol(self) -> &'static str {
         match self {
@@ -592,10 +606,19 @@ fn macro_expr(mac: &syn::Macro, lines: &LineIndex<'_>, file: FileId) -> ExprKind
     let span = lines.span_of(mac.span(), file);
     let _ = span;
     let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
-    let Ok(parsed) = parser.parse2(mac.tokens.clone()) else {
-        // A token stream that is not a list of expressions is refused by name in
-        // expansion; carrying the path is enough for it to say which macro.
-        return ExprKind::Macro { path, leading_colon, format: None, args: Vec::new() };
+    let parsed = match parser.parse2(mac.tokens.clone()) {
+        Ok(parsed) => parsed,
+        // The arguments are not a list of expressions, and saying so as "needs a
+        // string literal as its format argument" named the wrong problem: a
+        // chained comparison in the arguments is a syntax error, and `syn` is
+        // rustc's parser, so its own words are rustc's (`comparison operators
+        // cannot be chained`).
+        Err(err) => {
+            return ExprKind::Unsupported(format!(
+                "the argument list of this `{}!` (`{err}`)",
+                path.join("::")
+            ));
+        }
     };
     let mut items = parsed.into_iter();
     let format = match items.next() {

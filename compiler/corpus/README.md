@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — seventeen programs this compiler must compile **and run like rustc**.
+- `src/bin/` — eighteen programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -38,6 +38,7 @@ comparison. Neither is a discovery.
 | `p15_blocks` | blocks as values, a block that shadows, tail expressions |
 | `p16_workload` | all of it in one program |
 | `p17_void` | functions returning `()`, called from a statement, an `if`, a `while` body and recursively |
+| `p18_float_nan` | a `NaN` compared with `==`, `!=` and an ordering: `NaN != NaN` is true, which an ordered `fcmp one` got wrong |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 

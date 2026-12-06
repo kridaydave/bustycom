@@ -64,6 +64,15 @@ impl Code {
     pub const BAD_UNARY_OPERAND: Code = Code("E0600");
     /// A name that resolves to nothing.
     pub const NAME_NOT_FOUND: Code = Code("E0425");
+    /// A parameter list that binds one name twice.
+    pub const DUPLICATE_PARAMETER: Code = Code("E0415");
+    /// A call of something that is not a function: a local shadowing a function
+    /// name is a value in call position, which rustc refuses.
+    pub const NOT_CALLABLE: Code = Code("E0618");
+    /// An arithmetic operator whose two sides agree on a type it has no meaning
+    /// for (`true + 1`). rustc's operator-trait code, separate from `E0308`,
+    /// where the two sides do not agree on a type at all.
+    pub const ARITHMETIC_ON_TYPE: Code = Code("E0369");
     pub const MAIN_WRONG_TYPE: Code = Code("E0580");
     pub const MAIN_NOT_FOUND: Code = Code("E0601");
     /// A check this compiler has not built yet: the pipeline stops here.

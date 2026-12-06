@@ -707,11 +707,12 @@ fn binary_op(
         }
         comparison => {
             let predicate = match (comparison, float, signed) {
-                // A float comparison has two families (`u`nordered and `o`rdered):
-                // Rust's operators are the ordered ones, where a `NaN` makes `==`
-                // false and `!=` true.
+                // A float comparison has two families (`u`nordered and `o`rdered).
+                // Rust's `==` is `oeq` and its `!=` is `une`: `NaN == NaN` is false
+                // and `NaN != NaN` is true, so `!=` is not the negation of an
+                // ordered comparison.
                 (BinOp::Eq, true, _) => "oeq",
-                (BinOp::Ne, true, _) => "one",
+                (BinOp::Ne, true, _) => "une",
                 (BinOp::Eq, false, _) => "eq",
                 (BinOp::Ne, false, _) => "ne",
                 (BinOp::Lt, true, _) => "olt",
@@ -730,8 +731,8 @@ fn binary_op(
             };
             let temp = temps.next();
             let compare = match float {
-                // `oeq`/`one` are the ordered comparisons Rust's operator means:
-                // an `NaN` makes every comparison false, `!=` included.
+                // `oeq`/`une` are the comparisons Rust's operators mean: an `NaN`
+                // makes `==` false and every ordering false, and `!=` true.
                 true => "fcmp",
                 false => "icmp",
             };

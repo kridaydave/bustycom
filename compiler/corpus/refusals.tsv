@@ -25,12 +25,19 @@ if_missing_else.rs	E0317	`if` may be missing an `else` clause
 literal_out_of_range.rs	BUSTY003	literal out of range for `i8`
 main_with_parameter.rs	E0580	`main` function has wrong type
 main_with_return_type.rs	E0277	`main` has invalid return type `i32`
-arithmetic_on_bool.rs	E0277	cannot apply `+` to `bool` and `i32`
+arithmetic_on_bool.rs	E0369	cannot add `i32` to `bool`
 unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
 missing_main.rs	E0601	`main` function not found in crate
 duplicate_name.rs	E0428	the name `shared` is defined multiple times
 labelled_break.rs	BUSTY002	a labelled loop
-assign_parameter.rs	E0384	cannot assign twice to immutable variable
+assign_parameter.rs	E0384	cannot assign to immutable argument `x`
 negate_unsigned.rs	E0600	cannot apply unary operator `-` to type `u8`
 constant_overflow.rs	BUSTY003	this arithmetic operation will overflow
 constant_division_by_zero.rs	BUSTY003	divided by zero
+duplicate_parameter.rs	E0415	is bound more than once in this parameter list
+local_as_callee.rs	E0618	expected function, found
+mixed_widths.rs	E0308	mismatched types
+negated_unsigned_literal.rs	E0600	cannot apply unary operator `-` to type `u8`
+float_out_of_range.rs	BUSTY003	literal out of range for `f64`
+sibling_scope.rs	E0425	cannot find value `b` in this scope
+chained_comparison.rs	BUSTY002	comparison operators cannot be chained

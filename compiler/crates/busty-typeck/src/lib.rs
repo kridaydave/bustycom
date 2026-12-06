@@ -63,9 +63,10 @@ pub struct LocalDecl {
     pub mutable: bool,
     pub param: bool,
     pub span: Span,
-    /// The block depth this binding belongs to. A name is visible in its own
-    /// block and in the blocks nested inside it, which is what lets an inner
-    /// block shadow an outer binding without leaking one out.
+    /// The id of the block this binding was declared in. A name is visible in
+    /// that block and in the blocks nested inside it, never in a sibling: two
+    /// branches of one `if` are two scopes at the same nesting depth, and a
+    /// depth counter made them one scope.
     pub scope: usize,
 }
 
@@ -200,7 +201,12 @@ struct Checker<'a> {
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// The block nesting depth: 0 is the body itself, every nested block one more.
-    depth: usize,
+    /// The ids of the scopes open right now, outermost first. A binding is
+    /// visible when its scope is one of these.
+    scopes: Vec<usize>,
+    /// The next unused scope id. Ids are unique for the whole function, which is
+    /// what a sibling block needs: equal depth is not one scope.
+    next_scope: usize,
     loops: Vec<LoopInfo>,
 }
 
@@ -280,7 +286,10 @@ pub fn check_body(
         ret: sig.ret,
         vars: Vec::new(),
         locals: Vec::new(),
-        depth: 0,
+        // The function body's own scope, open for the whole function: parameters
+        // are declared in it.
+        scopes: vec![0],
+        next_scope: 1,
         loops: Vec::new(),
     };
     let params = checker.declare_params(&sig, params);
@@ -412,6 +421,16 @@ impl<'a> Checker<'a> {
             // A parameter is assignable only when its pattern says `mut`, exactly
             // as rustc has it: `fn f(x: i32) { x = 2; }` is E0384.
             let mutable = names.get(index).map(|p| p.mutable).unwrap_or(false);
+            // One name, one parameter: rustc's E0415. Two parameters named `x`
+            // made the second shadow the first, so `f(1, 2)` read 2 and compiled.
+            if self.locals.iter().any(|local| local.param && local.name == name) {
+                self.diags.error(
+                    Code::DUPLICATE_PARAMETER,
+                    span,
+                    format!("identifier `{name}` is bound more than once in this parameter list"),
+                );
+                continue;
+            }
             self.locals.push(LocalDecl { name, ty, mutable, param: true, span, scope: 0 });
             declared.push((self.locals.len() - 1) as LocalId);
         }
@@ -425,7 +444,7 @@ impl<'a> Checker<'a> {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, local)| local.name == name && local.scope <= self.depth)
+            .find(|(_, local)| local.name == name && self.scopes.contains(&local.scope))
             .map(|(index, _)| index as LocalId)
     }
 
@@ -448,14 +467,16 @@ impl<'a> Checker<'a> {
     }
 
     fn check_block(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
-        self.depth += 1;
+        let scope = self.next_scope;
+        self.next_scope += 1;
+        self.scopes.push(scope);
         let mut diverged = false;
         let mut stmts = Vec::with_capacity(block.stmts.len());
         for stmt in &block.stmts {
             let stmt = match self.check_stmt(stmt) {
                 Ok(stmt) => stmt,
                 Err(()) => {
-                    self.depth -= 1;
+                    self.scopes.pop();
                     return Err(());
                 }
             };
@@ -469,12 +490,12 @@ impl<'a> Checker<'a> {
             Some(tail) => match self.check_expr(tail, expected) {
                 Ok(tail) => Some(Box::new(tail)),
                 Err(()) => {
-                    self.depth -= 1;
+                    self.scopes.pop();
                     return Err(());
                 }
             },
         };
-        self.depth -= 1;
+        self.scopes.pop();
         if tail.as_ref().is_some_and(|tail| matches!(self.representative(tail.ty), Ty::Never)) {
             diverged = true;
         }
@@ -526,7 +547,7 @@ impl<'a> Checker<'a> {
                     mutable: *mutable,
                     param: false,
                     span: stmt.span,
-                    scope: self.depth,
+                    scope: *self.scopes.last().unwrap_or(&0),
                 });
                 Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init })
             }
@@ -565,8 +586,8 @@ impl<'a> Checker<'a> {
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
         // types without an annotation on the literal.
-        let (unified, unexpected) = match (op, left_ty, right_ty) {
-            (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => (Ty::Bool, None),
+        let unified = match (op, left_ty, right_ty) {
+            (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => Ty::Bool,
             (BinOp::And | BinOp::Or, Ty::Bool, _) | (BinOp::And | BinOp::Or, _, _) => {
                 // rustc types both sides of `&&`/`||` as `bool`, and a non-bool
                 // operand is E0308, not an operator that does not apply.
@@ -583,35 +604,69 @@ impl<'a> Checker<'a> {
             }
             _ => match self.unify(left.ty, right.ty) {
                 // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
-                // `a == b` on two bools are legal; every other non-numeric pair is
-                // rustc's E0277.
-                Some(ty) if ty.is_numeric() || (op.is_comparison() && ty == Ty::Bool) => (ty, None),
-                Some(ty) => (ty, Some(ty)),
-                None => (left_ty, Some(right_ty)),
-            },
+                // `a == b` on two bools are legal.
+                Some(ty) if ty.is_numeric() || (op.is_comparison() && ty == Ty::Bool) => ty,
+                // The two sides agree on a type the operator has no meaning for
+                // (`true + 1`): rustc's E0369 for arithmetic, E0277 for a
+                // comparison.
+                Some(ty) => {
+                    let message = match op.is_arithmetic() {
+                        true => format!("cannot {} `{}` to `{}`", op.word(), self.shown(right.ty), self.shown(left.ty)),
+                        false => format!(
+                            "binary operation `{}` cannot be applied to type `{}`",
+                            op.symbol(),
+                            self.shown(ty)
+                        ),
+                    };
+                    let code = match op.is_arithmetic() {
+                        true => Code::ARITHMETIC_ON_TYPE,
+                        false => Code::BAD_OPERATOR_OPERAND,
+                    };
+                    self.diags.error(code, span, message);
+                    return Err(());
+                }
+                // The two sides do not agree on one type, and rustc's code says
+                // which side failed: an operator with no meaning for the left
+                // operand is E0369, for the right operand E0277, and two concrete
+                // numeric types that do not agree are E0308 against the second.
+                None => {
+                    let numeric = |ty: Ty| ty.is_numeric() || matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
+                    let unsized_number = |ty: Ty| matches!(ty, Ty::IntVar(_) | Ty::FloatVar(_));
+                    let message = format!(
+                        "cannot {} `{}` to `{}`",
+                        op.word(),
+                        self.shown(right.ty),
+                        self.shown(left.ty)
+                    );
+                    let code = match (numeric(left_ty), numeric(right_ty)) {
+                        _ if !op.is_arithmetic() => {
+                            // A comparison of two types that do not agree is
+                            // rustc's E0308 (`true < 1`), not a trait failure.
+                            let message = format!(
+                                "mismatched types: expected `{}`, found `{}`",
+                                self.shown(right_ty),
+                                self.shown(left_ty)
+                            );
+                            self.diags.error(Code::TYPE_MISMATCH, span, message);
+                            return Err(());
+                        }
+                        (false, _) => Code::ARITHMETIC_ON_TYPE,
+                        (_, false) => Code::BAD_OPERATOR_OPERAND,
+                        _ if unsized_number(left_ty) || unsized_number(right_ty) => Code::BAD_OPERATOR_OPERAND,
+                        _ => {
+                            let message = format!(
+                                "mismatched types: expected `{}`, found `{}`",
+                                self.shown(right_ty),
+                                self.shown(left_ty)
+                            );
+                            self.diags.error(Code::TYPE_MISMATCH, span, message);
+                            return Err(());
+                        }
+                    };
+                    self.diags.error(code, span, message);
+                    return Err(());
+                }            },
         };
-        if let Some(unexpected) = unexpected {
-            let which = match op.is_arithmetic() {
-                true => format!("cannot apply `{}` to `{}` and `{}`", op.symbol(), self.shown(left.ty), self.shown(right.ty)),
-                false => format!(
-                    "binary operation `{}` cannot be applied to type `{}`",
-                    op.symbol(),
-                    self.shown(unexpected)
-                ),
-            };
-            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, which);
-            return Err(());
-        }
-        // `bool` is `PartialOrd` in Rust, so `true < false` is legal; every other
-        // non-numeric operand is rustc's E0277.
-        if op.is_comparison() && !unified.is_numeric() && unified != Ty::Bool {
-            self.diags.error(
-                Code::BAD_OPERATOR_OPERAND,
-                span,
-                format!("binary operation `{}` cannot be applied to type `{}`", op.symbol(), self.shown(unified)),
-            );
-            return Err(());
-        }
         let ty = match op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
             true => Ty::Bool,
             false => unified,
@@ -626,6 +681,18 @@ impl<'a> Checker<'a> {
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
+        // A binding shadows an item of the same name, so `let big = 42; big()` is
+        // a call of an `i32`: rustc's E0618. Resolving the item anyway called the
+        // function the binding hides.
+        if let Some(local) = self.lookup_local(callee) {
+            let ty = self.representative(self.locals[local as usize].ty);
+            self.diags.error(
+                Code::NOT_CALLABLE,
+                callee_span,
+                format!("expected function, found `{}`", self.shown(ty)),
+            );
+            return Err(());
+        }
         let Some(def) = self.res.lookup(self.store, callee) else {
             self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
             return Err(());
@@ -718,11 +785,14 @@ impl<'a> Checker<'a> {
             ExprKind::Assign { target, target_span, value } => {
                 let local = self.local_of(target, *target_span)?;
                 if !self.locals[local as usize].mutable {
-                    self.diags.error(
-                        Code::ASSIGN_TO_IMMUTABLE,
-                        *target_span,
-                        format!("cannot assign twice to immutable variable `{target}`"),
-                    );
+                    // rustc's two wordings for one code: a parameter is an
+                    // argument, and every other binding has already been
+                    // initialised by its `let`.
+                    let what = match self.locals[local as usize].param {
+                        true => format!("cannot assign to immutable argument `{target}`"),
+                        false => format!("cannot assign twice to immutable variable `{target}`"),
+                    };
+                    self.diags.error(Code::ASSIGN_TO_IMMUTABLE, *target_span, what);
                     return Err(());
                 }
                 let local_ty = self.locals[local as usize].ty;
@@ -961,11 +1031,40 @@ impl Finalize<'_> {
                     self.ok = false;
                 }
             }
-            TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Break | TExprKind::Continue => {}
+            TExprKind::Float(value) => {
+                // `1e400` is an infinity, which no `f32`/`f64` holds: rustc's
+                // `overflowing_literals` refuses it, and without this the module
+                // reached `llc`, which refused the constant instead.
+                if !value.is_finite() {
+                    let Ty::Float(float) = expr.ty else {
+                        self.ok = false;
+                        return;
+                    };
+                    self.diags.error(
+                        Code::LITERAL_OUT_OF_RANGE,
+                        expr.span,
+                        format!("literal out of range for `{}`: {value}", float.name()),
+                    );
+                    self.ok = false;
+                }
+            }
+            TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Break | TExprKind::Continue => {}
             TExprKind::Unary(UnOp::Neg, inner) => {
                 if let TExprKind::Int(value) = &inner.kind {
                     let negated = -(*value);
                     if let Ty::Int(int) = expr.ty {
+                        if !int.signed() {
+                            // `-1` in a `u8` is rustc's E0600, the same refusal a
+                            // negated `u8` variable gets: the fold to a negative
+                            // literal hid the operator behind a range error.
+                            self.diags.error(
+                                Code::BAD_UNARY_OPERAND,
+                                expr.span,
+                                format!("cannot apply unary operator `-` to type `{}`", int.name()),
+                            );
+                            self.ok = false;
+                            return;
+                        }
                         if negated < int.min() || negated > int.max() {
                             self.diags.error(
                                 Code::LITERAL_OUT_OF_RANGE,

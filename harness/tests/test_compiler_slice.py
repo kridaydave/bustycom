@@ -211,6 +211,41 @@ class SliceBlockTest(unittest.TestCase):
         for stamp in artifact["stamps"][PHASES.index("lower"):]:
             self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
 
+    def test_an_artifact_override_is_the_file_the_check_reads(self):
+        """`--artifact name=PATH` names one subject's file, and it is read.
+
+        Without this the override was accepted and ignored: the check re-derived
+        from the committed artifact and passed whatever the caller handed it.
+        """
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        artifact["stamps"][-1]["vm_hwm_kb"] += 7
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(artifact, f)
+            path = f.name
+        try:
+            substituted = run("--check", "--artifact", "hello=" + path)
+        finally:
+            os.unlink(path)
+        self.assertNotEqual(substituted.returncode, 0,
+                           "a substituted hello artifact passed: the override was ignored")
+
+    def test_a_missing_or_empty_artifact_is_exit_four(self):
+        """An artifact that cannot be read is exit 4, not a pass and not a crash."""
+        for name, content in [("empty", {"stamps": []}), ("nosubject", {"program": {}, "compiler": {}})]:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(content, f)
+                path = f.name
+            try:
+                result = run("--check", "--artifact", "core=" + path)
+            finally:
+                os.unlink(path)
+            self.assertEqual(result.returncode, 4, "%s: %s%s" % (name, result.stdout, result.stderr))
+            self.assertIn("no phase stamp", result.stdout, name)
+        absent = run("--check", "--artifact", "core=/nonexistent/phase-stamps-core.json")
+        self.assertEqual(absent.returncode, 4, absent.stdout + absent.stderr)
+        self.assertIn("no such file", (absent.stdout + absent.stderr).lower())
+
     def test_each_gated_rule_has_an_artifact_mutation_that_fails_it(self):
         """Every rule `check()` states must have a test that turns only it red.
 
