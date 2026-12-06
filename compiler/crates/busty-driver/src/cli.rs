@@ -486,7 +486,11 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                 let _ = value("--check-cfg")?;
             }
             "--cap-lints" => inv.cap_lints = Some(value("--cap-lints")?),
-            "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" => {
+            "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid"
+            | "--force-warn" => {
+                // `--force-warn` is a lint level like the rest, and cargo passes it
+                // on a build: it is accepted and has nothing to apply to, because no
+                // lint of this compiler's can fire yet.
                 let _ = value(&flag)?;
             }
             "--print" => {
@@ -628,6 +632,28 @@ mod tests {
         assert_eq!(inv.externs.len(), 1);
         assert_eq!(inv.cfgs, vec!["feature=\"cli\"".to_owned()]);
         assert!(inv.codegen.incremental.is_some(), "the flag is recorded");
+    }
+
+    /// Cargo's bin invocation as a newer cargo emits it, verbatim from a CI run on
+    /// ubuntu-24.04: a `--json` kind cargo grew, and `--force-warn` glued to its
+    /// value. The flag surface moves with cargo's version, and a compiler that
+    /// cannot parse it is a compiler that cannot be `RUSTC`.
+    #[test]
+    fn a_newer_cargos_bin_invocation_is_accepted_whole() {
+        let inv = parse_args(args(
+            "--crate-name hello --edition=2024 src/main.rs --error-format=json \
+             --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent \
+             --crate-type bin --emit=dep-info,link -C embed-bitcode=no -C debuginfo=2 \
+             --check-cfg cfg(docsrs,test) --check-cfg cfg(feature,values()) \
+             -C metadata=04e247529e07b477 --out-dir /t/debug/deps \
+             --force-warn=unused_crate_dependencies",
+        ))
+        .expect("cargo's own argv is accepted");
+        assert_eq!(inv.crate_name, "hello");
+        assert_eq!(inv.crate_types, vec![CrateType::Bin]);
+        assert!(inv.emit.link && inv.emit.dep_info);
+        assert_eq!(inv.error_format, ErrorFormat::Json);
+        assert_eq!(inv.codegen.extra_filename, "");
     }
 
     #[test]

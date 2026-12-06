@@ -71,12 +71,14 @@ jobs:
         # compile, the documented phase order runs, rustc's own cargo argv parses,
         # the exit statuses are rustc's, and `cargo build` with RUSTC naming
         # `bustyc` produces an executable that prints what the program prints.
-        # `llc` is installed here because the backend emits LLVM IR text and hands
-        # each module to the system assembler; without it the slice's end-to-end
-        # test fails rather than skipping, which is what a gate is.
+        # An IR assembler is installed here because the backend emits LLVM IR text
+        # and hands each module to the system one (`llc`, or `clang -x ir`, which is
+        # what this runner has); without it the slice's end-to-end test fails rather
+        # than skipping, which is what a gate is.
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq llvm
+          sudo apt-get install -y -qq clang
+          clang --version | head -1
           cargo test --manifest-path compiler/Cargo.toml
           ./experiments/syn-cost/scripts/check_render.py --mutate
 

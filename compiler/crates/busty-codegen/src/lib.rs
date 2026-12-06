@@ -174,7 +174,7 @@ impl Assembler {
         if let Some(path) = std::env::var_os("BUSTY_LLC") {
             let program = PathBuf::from(path);
             return match program.is_file() {
-                true => Ok(Assembler { program, flavour: Flavour::Llc }),
+                true => Ok(Assembler { flavour: flavour_of(&program), program }),
                 false => Err(format!("BUSTY_LLC names {}, which is not a file", program.display())),
             };
         }
@@ -187,16 +187,26 @@ impl Assembler {
         }
         for candidate in candidates {
             if runs(&candidate, &["--version"]) {
-                return Ok(Assembler { program: candidate, flavour: Flavour::Llc });
+                return Ok(Assembler { flavour: flavour_of(&candidate), program: candidate });
             }
         }
         for name in ["clang", "clang-23", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17"] {
             let candidate = PathBuf::from(name);
             if runs(&candidate, &["--version"]) {
-                return Ok(Assembler { program: candidate, flavour: Flavour::Clang });
+                return Ok(Assembler { flavour: flavour_of(&candidate), program: candidate });
             }
         }
         Err("no LLVM IR assembler found: `llc` and `clang` are both absent, so no module can be lowered to an object (set BUSTY_LLC to one)".to_owned())
+    }
+}
+
+/// Which command line a program wants: `clang` assembles IR with `-x ir`, every
+/// other name here is `llc`.
+fn flavour_of(program: &Path) -> Flavour {
+    let name = program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match name.contains("clang") {
+        true => Flavour::Clang,
+        false => Flavour::Llc,
     }
 }
 
@@ -229,7 +239,7 @@ impl Backend for LlvmBackend {
             return Err("a second LLVM context was requested while one was live".to_owned());
         };
         let module = self.module_text(&item)?;
-        let result = assemble(&assembler, &module, self.opt_level);
+        let result = assemble(&assembler, &module, self.opt_level, &self.triple);
         drop(context);
         result.map(|bytes| Object { name: format!("{}.o", item.symbol), bytes })
     }
@@ -316,7 +326,7 @@ impl LlvmBackend {
 }
 
 /// Assemble one module to one object with the child, in a file of its own.
-fn assemble(assembler: &Assembler, module: &str, opt_level: u8) -> Result<Vec<u8>, String> {
+fn assemble(assembler: &Assembler, module: &str, opt_level: u8, triple: &str) -> Result<Vec<u8>, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir();
@@ -341,6 +351,7 @@ fn assemble(assembler: &Assembler, module: &str, opt_level: u8) -> Result<Vec<u8
                 .arg("ir")
                 .arg("-c")
                 .arg("-fPIC")
+                .arg(format!("--target={triple}"))
                 .arg(format!("-O{opt_level}"))
                 .arg("-o")
                 .arg(&output)
@@ -435,6 +446,14 @@ mod tests {
         assert!(text.contains("define i32 @main()"));
         assert!(text.contains("ret i32 0"));
         assert!(!text.contains("@llvm.module.flags"), "nothing of the last item survives into the next module");
+    }
+
+    #[test]
+    fn an_assembler_is_called_the_way_it_wants_to_be_called() {
+        assert_eq!(flavour_of(Path::new("/usr/bin/llc")), Flavour::Llc);
+        assert_eq!(flavour_of(Path::new("/usr/lib/llvm-18/bin/llc")), Flavour::Llc);
+        assert_eq!(flavour_of(Path::new("/usr/bin/clang")), Flavour::Clang);
+        assert_eq!(flavour_of(Path::new("/usr/bin/clang-18")), Flavour::Clang);
     }
 
     #[test]
