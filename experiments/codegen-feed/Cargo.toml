@@ -7,6 +7,7 @@ description = "Per-item codegen feed through real LLVM: one bundle item at a tim
 
 [dependencies]
 bundle = { path = "../flat-bundle/bundle" }
+flat-store = { path = "../flat-store" }
 llvm-sys = "231.0.3"
 
 [workspace]

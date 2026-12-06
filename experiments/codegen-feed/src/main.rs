@@ -45,7 +45,7 @@ const MIB: f64 = (1u64 << 20) as f64;
 
 const USAGE: &str = "usage: codegen-feed <feed|batch|floor|stats> [flags]
   feed   --bundle <file> --object <file> [--opt O2] [--context reuse|fresh]
-         [--max-items N] [--budget-s N] [--compact]
+         [--object-hashes <file>] [--max-items N] [--budget-s N] [--compact]
   batch  --bundle <file> --object <file> [--opt O2] [--max-items N]
          [--budget-s N] [--compact]
   floor  --trivial <0|1> --object <file> [--opt O2] [--compact]
@@ -166,6 +166,9 @@ impl ContextMode {
 struct Flags {
     bundle: Option<PathBuf>,
     object: Option<PathBuf>,
+    /// One `item<TAB>sha256<TAB>bytes` line per emitted object, so a composed
+    /// pipeline can be shown to have emitted the same bytes item for item.
+    object_hashes: Option<PathBuf>,
     opt: Opt,
     context: ContextMode,
     max_items: Option<u64>,
@@ -179,6 +182,7 @@ impl Default for Flags {
         Self {
             bundle: None,
             object: None,
+            object_hashes: None,
             opt: Opt::O2,
             context: ContextMode::Reuse,
             max_items: None,
@@ -205,6 +209,7 @@ fn parse(args: &[String], allow: &[&str]) -> Result<Flags, String> {
         match key {
             "--bundle" => flags.bundle = Some(PathBuf::from(value(key)?)),
             "--object" => flags.object = Some(PathBuf::from(value(key)?)),
+            "--object-hashes" => flags.object_hashes = Some(PathBuf::from(value(key)?)),
             "--opt" => {
                 flags.opt = match value(key)?.as_str() {
                     "O0" | "0" => Opt::O0,
@@ -245,6 +250,19 @@ fn parse(args: &[String], allow: &[&str]) -> Result<Flags, String> {
         }
     }
     Ok(flags)
+}
+
+/// Read one emitted object into a reusable buffer and give back its sha256.
+fn read_object(path: &Path, buffer: &mut Vec<u8>) -> io::Result<(String, usize)> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len() as usize;
+    if buffer.len() != len {
+        buffer.clear();
+        buffer.resize(len, 0);
+    }
+    file.read_exact(&mut buffer[..len])?;
+    Ok((flat_store::sha256_hex(&buffer[..len]), len))
 }
 
 fn main() -> ExitCode {
@@ -574,6 +592,7 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
         &[
             "--bundle",
             "--object",
+            "--object-hashes",
             "--opt",
             "--max-items",
             "--budget-s",
@@ -583,6 +602,7 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
         &[
             "--bundle",
             "--object",
+            "--object-hashes",
             "--opt",
             "--context",
             "--max-items",
@@ -630,6 +650,8 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
     let mut objects = 0u64;
     let mut object_bytes = 0u64;
     let mut stage_hwm = [0u64; 8];
+    let mut hash_lines = String::new();
+    let mut hashed: Vec<u8> = Vec::new();
 
     unsafe {
         // Built once per process; only `feed --context fresh` replaces the
@@ -738,6 +760,18 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
                 Ok(bytes) => {
                     objects += 1;
                     object_bytes += bytes;
+                    if flags.object_hashes.is_some() {
+                        match read_object(object, &mut hashed) {
+                            Ok((digest, len)) => {
+                                hash_lines.push_str(&format!("{item}\t{digest}\t{len}\n"));
+                            }
+                            Err(e) => {
+                                STOP.store(true, Ordering::Relaxed);
+                                let _ = sampler.join();
+                                return fail(&format!("item {item} object: {e}"));
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     STOP.store(true, Ordering::Relaxed);
@@ -777,6 +811,11 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
                 Ok(bytes) => {
                     objects = 1;
                     object_bytes = bytes;
+                    if flags.object_hashes.is_some() {
+                        if let Ok((digest, len)) = read_object(object, &mut hashed) {
+                            hash_lines.push_str(&format!("0\t{digest}\t{len}\n"));
+                        }
+                    }
                 }
                 Err(e) => {
                     STOP.store(true, Ordering::Relaxed);
@@ -806,6 +845,13 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
         }
 
         LLVMDisposePassBuilderOptions(opts);
+        if let Some(path) = flags.object_hashes.as_deref() {
+            if let Err(e) = std::fs::write(path, hash_lines.as_bytes()) {
+                STOP.store(true, Ordering::Relaxed);
+                let _ = sampler.join();
+                return fail(&format!("cannot write {}: {e}", path.display()));
+            }
+        }
         let peak_kb = vm_hwm_kb();
         // Give the process a moment to report a final high-water, then stop.
         let elapsed = started.elapsed().as_secs_f64();
