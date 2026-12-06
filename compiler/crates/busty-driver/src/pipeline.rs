@@ -275,6 +275,18 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, &objects);
     }
 
+    // A binary with no function in it is refused on every path, not only the
+    // linking one: `cargo check` asks for metadata, and rustc's E0601 comes from
+    // the same place. A bin crate whose only items are types still has no main.
+    if inv.crate_types.contains(&crate::cli::CrateType::Bin) && s.store.counts().bodies == 0 {
+        s.diags.error(
+            Code::NOT_BUILT,
+            Span::DUMMY,
+            "a binary crate needs a main function, and no function was lowered for one",
+        );
+        return finish(s, &objects);
+    }
+
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: 0 };
@@ -305,16 +317,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if inv.emit.link {
         s.trace.push(Phase::Link);
         if objects.is_empty() {
-            // Nothing was emitted, so there is nothing for the linker to do. A
-            // library is that: metadata and no objects. A binary is not — `cc`
-            // would fail with "no input files" and nobody would learn why.
-            if inv.crate_types.contains(&crate::cli::CrateType::Bin) {
-                s.diags.error(
-                    Code::NOT_BUILT,
-                    Span::DUMMY,
-                    "a binary crate needs a main function, and no object was emitted for one",
-                );
-            }
+            // Nothing was emitted, so there is nothing for the linker to do; a
+            // library is exactly that. A binary that got here has already been
+            // refused above for having no function at all.
             return finish(s, &objects);
         }
         let out = inv
@@ -412,7 +417,13 @@ mod tests {
     }
 
     fn write_crate(body: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("bustyc-{}-{}", std::process::id(), body.len()));
+        // A fresh directory per call. Keyed on the body's length the tests shared
+        // one, and two of them writing the same twelve bytes could truncate the
+        // file between a write and another test's read — which CI caught as an
+        // empty crate that compiled successfully.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bustyc-{}-{}", std::process::id(), seq));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("lib.rs");
         std::fs::write(&path, body).unwrap();
@@ -453,16 +464,17 @@ mod tests {
         assert_eq!(s.trace, PHASE_ORDER.to_vec(), "the phases ran in the documented order");
     }
 
-    /// An empty *binary* is not a success: there is no main to link, and `cc`
-    /// saying "no input files" is not a diagnostic anyone can act on.
+    /// An empty *binary* is not a success on either path: there is no main to
+    /// link, and `cargo check` asks for metadata rather than a link.
     #[test]
-    fn an_empty_binary_refuses_at_the_link_step() {
-        let path = write_crate("");
-        let inv = inv_for(&path, "--crate-type bin --emit=link");
-        let mut s = session_with(&inv);
-        assert_eq!(compile(&inv, &mut s), Status::Failure);
-        assert_eq!(s.trace.last(), Some(&Phase::Link));
-        assert!(s.diags.items()[0].message.contains("main"));
+    fn an_empty_binary_is_refused_on_both_artifact_paths() {
+        for extra in ["--crate-type bin --emit=link", "--crate-type bin --emit=metadata"] {
+            let path = write_crate("");
+            let inv = inv_for(&path, extra);
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
+            assert!(s.diags.items()[0].message.contains("main"), "{extra}");
+        }
     }
 
     /// `--emit=metadata` writes the file cargo will look for, which is the
@@ -536,7 +548,7 @@ mod tests {
     #[test]
     fn incremental_is_accepted_and_warned_about() {
         let path = write_crate("");
-        let inv = inv_for(&path, "--emit=metadata -C incremental=/t/inc");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata -C incremental=/t/inc");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let warning = s.diags.items().iter().find(|d| d.level == busty_diag::Level::Warning);

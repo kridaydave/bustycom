@@ -329,9 +329,9 @@ single character of drift; the rows that are judgement say so where they print.
 | expand (AST / tokens) | 1,424.20 | 6.553 | measured, same, one file at a time |
 | lower into the store | 355.50 | 80.197 | measured, `experiments/flat-store` arenas |
 | resolve | 347.90 | 2.0 | judgement: module tree + def map, ≤ 2 MiB |
-| type check | 659.40 | 132.904 | derived: store + coherence index + one body |
+| type check | 659.40 | 132.971 | derived: the ingest stage + the impl index + one body |
 | MIR + borrowck | 2,018.70 | 0.196 | measured, `experiments/mir-split` (one body) |
-| monomorphisation | 994.40 | 6.907 | measured rate, `experiments/target-shape` index |
+| monomorphisation | 994.40 | 6.907 | judgement at the measured 40.0 B per item rate |
 | resident when codegen starts | 6,093.50 | 171.682 | derived: the stage peaks below |
 
 | row the budget is written in | MiB at 1,000,000 lines | basis |
@@ -413,9 +413,9 @@ Stages, because phases compose rather than add:
 
 | stage | MiB at 1,000,000 lines | what is resident |
 |---|---:|---|
-| ingest (parse, expand, lower, resolve) | 129.535 | the measured front half + the module tree + the dependency index |
-| type check and MIR | 132.904 | the ingest stage + the impl index + one body |
-| codegen | 171.682 | the same, plus one per-item index (the instance set) |
+| ingest (parse, expand, lower, resolve) | 129.602 | the measured front half (fresh-context arm) + the module tree + the dependency index |
+| type check and MIR | 132.971 | the ingest stage + the impl index + one body |
+| codegen | 171.682 | the same, plus one item's IR and one per-item index (the instance set) |
 | **peak** | **171.682 MiB = 180.02 MB** | the codegen stage |
 
 Against the two numbers that are not measurements of the design:

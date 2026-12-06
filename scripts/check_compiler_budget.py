@@ -176,7 +176,7 @@ def facts():
     # crate-wide by construction, the module tree is keyed by def, and a decoded
     # dependency image stays live for the next item that needs it.
     resolve_mib = 2.0
-    ingest_stage = ingest_mib + resolve_mib + metadata_mib
+    ingest_stage = ingest_fresh_mib + resolve_mib + metadata_mib
     typeck_stage = ingest_stage + coherence_mib + body_mib
     codegen_stage = composed_fresh + resolve_mib + coherence_mib + metadata_mib + mono_mib
     peak = max(codegen_stage, typeck_stage, ingest_stage)
@@ -286,11 +286,11 @@ def block(f):
                  % (fmt(f["windows"].get("lower"), 2), fmt(f["store_mib"], 3)))
     lines.append("| resolve | %s | %s | judgement: module tree + def map, ≤ 2 MiB |"
                  % (fmt(f["windows"].get("resolve"), 2), "2.0"))
-    lines.append("| type check | %s | %s | derived: store + coherence index + one body |"
+    lines.append("| type check | %s | %s | derived: the ingest stage + the impl index + one body |"
                  % (fmt(f["windows"].get("typeck"), 2), fmt(f["typeck_stage"], 3)))
     lines.append("| MIR + borrowck | %s | %s | measured, `experiments/mir-split` (one body) |"
                  % (fmt(f["windows"].get("mir"), 2), fmt(f["body_mib"], 3)))
-    lines.append("| monomorphisation | %s | %s | measured rate, `experiments/target-shape` index |"
+    lines.append("| monomorphisation | %s | %s | judgement at the measured 40.0 B per item rate |"
                  % (fmt(f["windows"].get("mono"), 2), fmt(f["mono_mib"], 3)))
     lines.append("| resident when codegen starts | %s | %s | derived: the stage peaks below |"
                  % (fmt(f["pre_codegen"], 2), fmt(f["codegen_stage"], 3)))
@@ -388,12 +388,12 @@ def block(f):
     lines.append("")
     lines.append("| stage | MiB at 1,000,000 lines | what is resident |")
     lines.append("|---|---:|---|")
-    lines.append("| ingest (parse, expand, lower, resolve) | %s | the measured front half + the module tree "
-                 "+ the dependency index |" % fmt(f["ingest_stage"], 3))
+    lines.append("| ingest (parse, expand, lower, resolve) | %s | the measured front half (fresh-context arm) "
+                 "+ the module tree + the dependency index |" % fmt(f["ingest_stage"], 3))
     lines.append("| type check and MIR | %s | the ingest stage + the impl index + one body |"
                  % fmt(f["typeck_stage"], 3))
-    lines.append("| codegen | %s | the same, plus one per-item index (the instance set) |"
-                 % fmt(f["codegen_stage"], 3))
+    lines.append("| codegen | %s | the same, plus one item's IR and one per-item index "
+                 "(the instance set) |" % fmt(f["codegen_stage"], 3))
     lines.append("| **peak** | **%s MiB = %s MB** | the codegen stage |"
                  % (fmt(f["peak"], 3), fmt(f["peak_mb"], 2)))
     lines.append("")
