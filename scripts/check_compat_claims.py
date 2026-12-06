@@ -35,10 +35,12 @@ DOC = ROOT / "docs" / "compat-inventory.md"
 LEDGER = ROOT / "docs" / "claim-ledger.md"
 
 MARK = "compat"
-BEGIN = ("<!-- {k}:{{key}} (rendered from results/inventory.json by "
-         "scripts/check_compat_claims.py; re-derived and compared here) -->")
-END = "<!-- /{k}:{{key}} -->"
 INLINE = re.compile(r"\{\{([a-zA-Z0-9_.\-]+)\}\}")
+# A published figure carries the field it came from, in an HTML comment the
+# rendered page does not show: `1,643<!--compat:tree.files-->`. That is what lets
+# the check re-derive a number written in prose, not only one in a table.
+ANCHOR = re.compile(r"(?<![\w,.])([^\s`|<()\[\]]+)<!--compat:([a-zA-Z0-9_.\-]+)-->")
+FENCE = re.compile(r"```.*?```", re.S)
 
 # How each feature cluster is counted, in the words of the counters. Prose only:
 # no number here.
@@ -70,6 +72,9 @@ COUNTER_TEXT = {
 }
 
 POINTERS = {
+    "provenance": ["provenance.blueline_rev", "provenance.cargo_lock_sha256",
+                   "provenance.host_triple", "provenance.rustc", "provenance.cargo",
+                   "provenance.cargo_check"],
     "tree": ["tree.crates", "tree.units", "tree.files", "tree.lines", "tree.editions",
              "tree.proc_macro_crates", "tree.build_scripts", "tree.foreign_units"],
     "features": ["features"],
@@ -80,6 +85,9 @@ POINTERS = {
                      "build_scripts_detail.tools", "build_scripts_detail.commands",
                      "build_scripts_detail.crates"],
     "order": ["order", "tree.crates", "tree.lines"],
+    "bounds": ["maps.bounds_by_name", "totals.bounds"],
+    "editions": ["tree.editions"],
+    "cfgpreds": ["maps.cfg_names", "totals.attrs_cfg", "totals.attrs_cfg_attr"],
     "absent": ["absent", "tree.crates"],
 }
 
@@ -101,6 +109,23 @@ def resolve(m, pointer):
         else:
             raise KeyError(f"{pointer} (no {part!r})")
     return cur
+
+
+def block_provenance(m):
+    p = m["provenance"]
+    rows = [
+        ("repository", f'`{p["blueline_repo"]}`'),
+        ("commit", f'`{p["blueline_rev"]}`'),
+        ("`Cargo.lock` sha256", f'`{p["cargo_lock_sha256"]}`'),
+        ("host triple", f'`{p["host_triple"]}`'),
+        ("compiler", f'`{p["rustc"]}`'),
+        ("cargo", f'`{p["cargo"]}`'),
+        ("what was run", f'`{p["cargo_check"]}`'),
+    ]
+    out = ["| the artifact behind this page | value |", "|---|---|"]
+    for k, v in rows:
+        out.append(f"| {k} | {v} |")
+    return "\n".join(out)
 
 
 def block_tree(m):
@@ -207,7 +232,32 @@ def block_absent(m):
     return "\n".join(out)
 
 
+def block_editions(m):
+    rows = sorted(m["tree"]["editions"].items(), key=lambda kv: (-kv[1], kv[0]))
+    out = ["| edition | crates |", "|---|---:|"]
+    for k, v in rows:
+        out.append(f"| `{k}` | {f_num(v)} |")
+    return "\n".join(out)
+
+
+def block_bounds(m):
+    rows = sorted(m["maps"]["bounds_by_name"].items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+    out = ["| trait bound | uses |", "|---|---:|"]
+    for k, v in rows:
+        out.append(f"| `{k}` | {f_num(v)} |")
+    return "\n".join(out)
+
+
+def block_cfgpreds(m):
+    rows = sorted(m["maps"]["cfg_names"].items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+    out = ["| cfg predicate | occurrences in the compiled files |", "|---|---:|"]
+    for k, v in rows:
+        out.append(f"| `{k}` | {f_num(v)} |")
+    return "\n".join(out)
+
+
 RENDERERS = {
+    "provenance": block_provenance,
     "tree": block_tree,
     "features": block_features,
     "universal": block_universal,
@@ -215,12 +265,18 @@ RENDERERS = {
     "tail": block_tail,
     "buildscripts": block_buildscripts,
     "order": block_order,
+    "bounds": block_bounds,
+    "editions": block_editions,
+    "cfgpreds": block_cfgpreds,
     "absent": block_absent,
 }
 
 
 def markers(key):
-    return (BEGIN.format(k=MARK, key=key), END.format(k=MARK, key=key))
+    begin = (f"<!-- {MARK}:{key} (rendered from results/inventory.json by "
+             f"scripts/check_compat_claims.py; re-derived and compared here) -->")
+    end = f"<!-- /{MARK}:{key} -->"
+    return begin, end
 
 
 def render_blocks(text, m):
@@ -238,29 +294,76 @@ def render_blocks(text, m):
     return out
 
 
-def expand_inline(text, m):
-    def sub(mo):
-        ptr = mo.group(1)
-        try:
-            return f_num(resolve(m, ptr))
-        except KeyError as e:
-            raise ValueError(f"the page publishes {ptr!r}, which the artifact does not carry: {e}")
+def derived(m, key):
+    """Figures the artifact's rows imply rather than carry: arithmetic, not readings."""
+    if key == "steps":
+        return len(m["order"])
+    if key == "root_step":
+        return next((o["step"] for o in m["order"] if o["root_compilable"]), None)
+    if key == "root_edition":
+        root = m["tree"]["root_crate"].split(" ")[0]
+        return next((c["edition"] for c in m["crates"] if c["name"] == root), None)
+    raise KeyError(key)
 
-    return INLINE.sub(sub, text)
+
+def value_of(m, ptr):
+    if ptr.startswith("derived."):
+        return f_num(derived(m, ptr.split(".", 1)[1]))
+    try:
+        return f_num(resolve(m, ptr))
+    except KeyError as e:
+        raise ValueError(f"the page publishes {ptr!r}, which the artifact does not carry: {e}")
+
+
+def expand_inline(text, m):
+    return INLINE.sub(lambda mo: f"{value_of(m, mo.group(1))}<!--compat:{mo.group(1)}-->", text)
+
+
+def unanchor(text):
+    """The pre-render form: every anchored figure back to its pointer token."""
+    return ANCHOR.sub(lambda mo: "{{%s}}" % mo.group(2), text)
 
 
 def render(text, m):
-    return expand_inline(render_blocks(text, m), m)
+    return expand_inline(render_blocks(unanchor(text), m), m)
+
+
+def stray_numbers(text):
+    """Digits in prose that no field produced: a claim with no basis.
+
+    What is exempt by construction, and only this: fenced code, inline code that
+    names something (`x86_64-unknown-linux-gnu`, `cargo:rustc-cfg`), headings, and
+    section references (`§4.1`). A bare number in prose — the form a claim takes —
+    has to carry its field in an anchor.
+    """
+    bare = FENCE.sub("", text)
+    bare = re.sub(r"`[^`\n]*[A-Za-z][^`\n]*`", "", bare)
+    bare = re.sub(r"^#{1,6} .*$", "", bare, flags=re.M)
+    bare = re.sub(r"§\d+(\.\d+)*", "", bare)
+    for key in RENDERERS:
+        begin, end = markers(key)
+        start = bare.find(begin)
+        if start >= 0:
+            stop = bare.find(end, start)
+            bare = bare[:start] + bare[stop + len(end):] if stop >= 0 else bare
+    bare = ANCHOR.sub("", bare)
+    bare = INLINE.sub("", bare)
+    bare = re.sub(r"\]\([^)]*\)", "]", bare)          # link destinations
+    bare = re.sub(r"https?://\S+", "", bare)
+    return re.findall(r"(?<![A-Za-z])\d[\d,]*", bare)
 
 
 def check(text, m):
+    problems = []
     rendered = render(text, m)
-    if rendered == text:
-        return []
-    diff = list(difflib.unified_diff(
-        text.splitlines(), rendered.splitlines(), "committed", "re-derived",
-        lineterm="", n=1))
-    return diff[:60]
+    if rendered != text:
+        problems = list(difflib.unified_diff(
+            text.splitlines(), rendered.splitlines(), "committed", "re-derived",
+            lineterm="", n=1))[:60]
+    stray = stray_numbers(text)
+    if stray:
+        problems.append("numbers with no artifact field behind them: " + ", ".join(stray[:10]))
+    return problems
 
 
 def ledger_problems(m, ledger_text):
@@ -276,26 +379,50 @@ def ledger_problems(m, ledger_text):
     return problems
 
 
+def claim_spans(text):
+    """Where the page's figures live: rendered blocks and anchored prose values.
+
+    Those are the spans a mutation has to break. Headings, section references,
+    inline code and fenced commands are not figures; `stray_numbers` is what keeps
+    a claim from hiding in them.
+    """
+    spans = []
+    for key in RENDERERS:
+        begin, end = markers(key)
+        start = text.find(begin)
+        if start < 0:
+            continue
+        stop = text.find(end, start)
+        if stop >= 0:
+            spans.append((start, stop + len(end)))
+    for mo in ANCHOR.finditer(text):
+        spans.append((mo.start(1), mo.end(1)))
+    return spans
+
+
 def mutations(text, m):
-    """Every number on the page, edited one at a time, must break the check."""
+    """Every figure on the page, edited one at a time, must break the check."""
+    spans = claim_spans(text)
     caught, missed = 0, []
-    for mo in re.finditer(r"\d[\d,]*", text):
-        raw = mo.group(0)
-        try:
-            val = int(raw.replace(",", ""))
-        except ValueError:
-            continue
-        new = f"{val + 1:,}" if "," in raw or val >= 1000 else str(val + 1)
-        if new == raw:
-            continue
-        mutated = text[:mo.start()] + new + text[mo.end():]
-        if check(mutated, m):
-            caught += 1
-        else:
-            missed.append(f"line {text[:mo.start()].count(chr(10)) + 1}: {raw} -> {new}")
+    for lo, hi in spans:
+        for mo in re.finditer(r"\d[\d,]*", text[lo:hi]):
+            raw = mo.group(0)
+            try:
+                val = int(raw.replace(",", ""))
+            except ValueError:
+                continue
+            new = f"{val + 1:,}" if "," in raw or val >= 1000 else str(val + 1)
+            if new == raw:
+                continue
+            at = lo + mo.start()
+            mutated = text[:at] + new + text[at + len(raw):]
+            if check(mutated, m):
+                caught += 1
+            else:
+                missed.append(f"line {text[:at].count(chr(10)) + 1}: {raw} -> {new}")
     for key in RENDERERS:
         begin, _ = markers(key)
-        if begin not in text and key not in ("tree",):
+        if begin not in text:
             missed.append(f"block {key} is not on the page")
     return {"caught": caught, "missed": missed}
 

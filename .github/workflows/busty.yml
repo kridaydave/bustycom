@@ -39,6 +39,18 @@ jobs:
           python-version: '3.12'
       - run: ./busty selftest --json
 
+      - name: Gate the compatibility inventory page against its artifact
+        # docs/compat-inventory.md publishes counts that only exist in
+        # experiments/compat-inventory/results/inventory.json. This re-derives
+        # every one of them from that artifact, then edits each published number
+        # in turn and requires the re-derivation to catch it — a page that no
+        # longer follows its artifact fails here. The unit test pins the counter
+        # that produced the artifact to constructs whose count is known by hand,
+        # and the check to its own failure modes.
+        run: |
+          python3 scripts/check_compat_claims.py --mutate --text
+          python3 scripts/test_check_compat_claims.py -v
+
       - name: Gate the 1M baseline page against its own logs
         # The page publishes both rlib tiers' rep spreads and the -Z time-passes
         # readings, and nothing else re-derives them (bustycom#41): this step
@@ -63,6 +75,11 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check the counter against input whose count is known
+        # A counter nobody has validated is a number with a name. The fixture
+        # carries exactly one of each construct and the test asserts the counts.
+        run: cargo test --manifest-path experiments/compat-inventory/census/Cargo.toml
 
       - name: Inventory blueline's locked tree
         # Clones kridaydave/blueline at a pinned commit (the tree's own
