@@ -7,6 +7,17 @@ use busty_macro_host::process::{HostProcess, Request};
 use busty_macro_host::{crate_name, find_prefixed, ErrorCode, MacroKind, ProcMacroCrate, DECLS_SYMBOL_PREFIX};
 
 #[test]
+fn the_fixture_is_built_by_the_same_compiler_as_the_host() {
+    // The bridge is one protocol spoken by two binaries: a mismatch here would
+    // make every other test in this file meaningless rather than failing.
+    assert_eq!(
+        common::rustc_release(),
+        busty_macro_host::rustc_release(),
+        "the fixture dylib and the host must be built by one rustc generation"
+    );
+}
+
+#[test]
 fn the_declarations_symbol_is_found_and_names_the_crate() {
     let bytes = std::fs::read(common::fixture()).expect("the fixture dylib");
     let symbol = find_prefixed(&bytes, DECLS_SYMBOL_PREFIX).expect("a declarations symbol");

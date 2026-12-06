@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -94,6 +95,10 @@ def require_readings(artifact):
             raise NoSubject("derived row %r is not an integer reading" % row.get("name"))
     if not artifact.get("subject", {}).get("fixture_sha256"):
         raise NoSubject("the artifact does not name the fixture it measured")
+    if artifact.get("subject", {}).get("built_by_rustc") != artifact.get("host", {}).get("pin"):
+        raise NoSubject(
+            "the artifact's dylib was built by %r, not by the pinned %r: the reading is of another bridge"
+            % (artifact.get("subject", {}).get("built_by_rustc"), artifact.get("host", {}).get("pin")))
     host = artifact.get("host", {})
     if not host.get("host_rustc") or host.get("host_rustc") != host.get("pin"):
         raise NoSubject(
@@ -262,10 +267,32 @@ def build_host():
         raise SystemExit("the host binary is not at %s after a build" % HOST)
 
 
-def build_fixture(directory):
+def rustc_for(pin):
+    """The rustc that builds both sides of the bridge.
+
+    A dylib and a host built by different generations do not share the server
+    protocol, so the fixture is built by the pinned release explicitly rather than
+    by whatever `rustc` resolves to outside `compiler/`.
+    """
+    if shutil.which("rustup"):
+        return ["rustup", "run", pin, "rustc"]
+    return [os.environ.get("RUSTC", "rustc")]
+
+
+def rustc_release(pin):
+    done = run(rustc_for(pin) + ["-vV"])
+    if done.returncode != 0:
+        raise SystemExit("`rustc -vV` failed:\n%s" % (done.stdout + done.stderr))
+    for line in done.stdout.splitlines():
+        if line.startswith("release: "):
+            return line[len("release: "):].strip()
+    raise SystemExit("`rustc -vV` printed no release")
+
+
+def build_fixture(directory, pin):
     out = os.path.join(directory, "libhello_derive.so")
-    build = run([
-        os.environ.get("RUSTC", "rustc"), "--edition=2024", "--crate-type=proc-macro",
+    build = run(rustc_for(pin) + [
+        "--edition=2024", "--crate-type=proc-macro",
         "--crate-name=hello_derive", "--extern", "proc_macro", FIXTURE, "-o", out,
     ])
     if build.returncode != 0 or not os.path.isfile(out):
@@ -328,7 +355,12 @@ def measure(reps=REPS):
     pin = pinned_toolchain()
     build_host()
     with tempfile.TemporaryDirectory(prefix="macro-host-cost-") as scratch:
-        dylib = build_fixture(scratch)
+        dylib = build_fixture(scratch, pin)
+        fixture_rustc = rustc_release(pin)
+        if fixture_rustc != pin:
+            raise SystemExit(
+                "the fixture dylib was built by rustc %r, not by the pinned %r: the two sides of the "
+                "bridge would not share a protocol" % (fixture_rustc, pin))
         stages = [stage_reading(stage, dylib, reps) for stage in ["empty", "load", "expand", "expand5"]]
         stages.append(process_reading(dylib, reps))
         host_rustc = stages[0].get("rustc")
@@ -359,6 +391,7 @@ def measure(reps=REPS):
             "what": "one `#[derive(Greeting)]` expansion of a rustc-built proc-macro dylib",
             "fixture": "compiler/slice/derive/src/lib.rs",
             "fixture_sha256": fixture_sha,
+            "built_by_rustc": fixture_rustc,
             "dylib_bytes": fixture_bytes,
         },
         "host": {

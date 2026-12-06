@@ -37,29 +37,29 @@ busy` and `can_claim_differences: false`, so these are resident-byte readings, n
 
 | stage | VmHWM (kB) | VmRSS (kB) |
 |---|---:|---:|
-| empty | 3000 | 3000 |
-| load | 8420 | 3100 |
-| expand | 8388 | 3600 |
-| expand5 | 8408 | 3592 |
-| process (child host, one request) | 8536 | 3608 |
+| empty | 2980 | 2980 |
+| load | 8400 | 3120 |
+| expand | 8416 | 3596 |
+| expand5 | 8400 | 3536 |
+| process (child host, one request) | 8516 | 3588 |
 
 | reading | value | unit | from |
 |---|---:|---|---|
 | the dylib in the compiler's own peak | 5420 | kB | `load` − `empty` |
-| one expansion above the loaded dylib | ≤ 140 | kB | `expand` − `load` |
-| five expansions above one | ≤ 140 | kB | `expand5` − `expand` |
-| one `dlopen`, wall | 5 | ms | `load`, median wall (not claimable) |
-| one expansion, wall | 7 | ms | `expand`, median wall (not claimable) |
-| a child host's peak, one expansion | 8536 | kB | `process` |
+| one expansion above the loaded dylib | ≤ 168 | kB | `expand` − `load` |
+| five expansions above one | ≤ 168 | kB | `expand5` − `expand` |
+| one `dlopen`, wall | 4 | ms | `load`, median wall (not claimable) |
+| one expansion, wall | 4 | ms | `expand`, median wall (not claimable) |
+| a child host's peak, one expansion | 8516 | kB | `process` |
 
 A delta at or below the between-run spread prints as the spread with `≤` (the widest single stage's
-spread here is 140 kB): the host reports `noise.level: busy`, and a difference smaller than the
+spread here is 168 kB): the host reports `noise.level: busy`, and a difference smaller than the
 instrument's own spread is not a measurement. That is why the expansion rows read as a bound and the
 dylib row does not.
 
 The choice follows the two numbers it is a choice between: **in-process**, the dylib adds 5420 kB to
 a peak the memory budget is written in, and a macro that aborts takes the compiler with it;
-**process**, the compiler's rows are untouched and a child peaks at 8536 kB, with a compiler that
+**process**, the compiler's rows are untouched and a child peaks at 8516 kB, with a compiler that
 reads a coded refusal off the pipe when the child dies. That is the trade this build takes.
 
 <!-- /macro-host-cost -->

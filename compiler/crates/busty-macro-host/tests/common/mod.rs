@@ -20,6 +20,10 @@ pub fn build_dylib(name: &str, kind: &str, crate_name: &str, source: &Path) -> P
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let out = dir.join(format!("lib{name}.so"));
     let mut command = Command::new(rustc());
+    // Build from `compiler/`, where `rust-toolchain.toml` pins the release whose
+    // `proc_macro` bridge the host speaks: a dylib from another release does not
+    // share the bridge protocol, and the test must not depend on the caller's cwd.
+    command.current_dir(repo_root().join("compiler"));
     command
         .arg("--edition=2024")
         .arg(format!("--crate-type={kind}"))
@@ -37,6 +41,22 @@ pub fn build_dylib(name: &str, kind: &str, crate_name: &str, source: &Path) -> P
         String::from_utf8_lossy(&output.stderr)
     );
     out
+}
+
+/// The release of the `rustc` that builds the fixture, read from the same directory
+/// the fixture is built in so rustup resolves the workspace's pin.
+pub fn rustc_release() -> String {
+    let output = Command::new(rustc())
+        .arg("-vV")
+        .current_dir(repo_root().join("compiler"))
+        .output()
+        .expect("rustc runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .expect("rustc -vV prints a release")
+        .trim()
+        .to_owned()
 }
 
 /// The fixture crate, built once per test process.
