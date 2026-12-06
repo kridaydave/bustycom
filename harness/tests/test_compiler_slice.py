@@ -89,10 +89,18 @@ class SliceBlockTest(unittest.TestCase):
             path = f.name
         try:
             result = run("--check", "--artifact", path)
+            absent = run("--check", "--artifact", path + ".gone")
         finally:
             os.unlink(path)
-        self.assertNotEqual(result.returncode, 0, "an empty artifact passed as a measurement")
+        for r, why in ((result, "an empty artifact"), (absent, "an absent artifact")):
+            # 4, not 2: the documented code for "there is no artifact to check", so
+            # a caller can tell an unchecked page from a checked-and-wrong one.
+            self.assertEqual(r.returncode, 4, "%s did not exit 4" % why)
         self.assertTrue(json.loads(result.stdout)["problems"])
+        # The message names the file it read, not the default, or a caller who
+        # passed --artifact is told about a file they never named.
+        self.assertIn(path, json.loads(result.stdout)["problems"][0])
+        self.assertIn(path + ".gone", json.loads(absent.stdout)["problems"][0])
 
     def test_the_artifact_matches_the_intent_that_produced_it(self):
         with open(ARTIFACT) as f:

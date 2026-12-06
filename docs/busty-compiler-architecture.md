@@ -578,11 +578,14 @@ bustyc --crate-name hello --edition=2024 --crate-type bin \
 ./hello; echo $?   # 7
 ```
 
-— the slice exercises, end to end: the rustc argv, the front end, lowering, a def
-and a body in the store, MIR for a constant return, one object from one module in
-one context, and `cc` linking it. It deliberately touches **no sysroot metadata**,
-which is what keeps it small: `#![no_std]` means the first slice does not need
-`busty-meta`'s reader to work.
+— that argv is the one the shipped slice runs, on the shipped slice's source
+(`fn main() { println!("hello"); }`), and it exercises the front end, lowering, a
+def and a body in the store, an object from one module in one context, and `cc`
+linking it. The sketch above would exercise the same path plus MIR for a constant
+return, and would deliberately touch **no sysroot metadata**, which is what keeps
+it small: `#![no_std]` means the first slice does not need `busty-meta`'s reader to
+work. It is not built; the attribute on its first line is the first thing the
+build refuses.
 
 The second slice is the one that matters, and its exit criterion is
 `println!("hello")` on stdout. As built, it reaches stdout without the rest of

@@ -61,10 +61,10 @@ class NoSubject(Exception):
     """The artifact a block is rendered from is missing, empty or short: fail."""
 
 
-def require_stamps(stamps):
+def require_stamps(stamps, path=ARTIFACT):
     """A run that stamped nothing measured nothing, whichever path reads it."""
     if not stamps:
-        raise NoSubject("the run carries no phase stamp: a measurement of no phase is not a measurement")
+        raise NoSubject("%s carries no phase stamp: a measurement of no phase is not a measurement" % path)
     return stamps
 
 
@@ -73,13 +73,13 @@ def load_artifact(path=ARTIFACT):
         with open(path) as f:
             artifact = json.load(f)
     except (OSError, ValueError) as e:
-        raise NoSubject("compiler/slice/phase-stamps.json: %s" % e)
-    require_stamps(artifact.get("stamps"))
+        raise NoSubject("%s: %s" % (path, e))
+    require_stamps(artifact.get("stamps"), path)
     if "subject" not in artifact or "program" not in artifact or "compiler" not in artifact:
-        raise NoSubject("compiler/slice/phase-stamps.json is missing its subject, program or compiler block")
+        raise NoSubject("%s is missing its subject, program or compiler block" % path)
     for field in ("assembler", "cc"):
         if not artifact["compiler"].get(field):
-            raise NoSubject("compiler/slice/phase-stamps.json does not say which %s assembled or linked the run" % field)
+            raise NoSubject("%s does not say which %s assembled or linked the run" % (path, field))
     return artifact
 
 
@@ -322,10 +322,10 @@ def measure():
     return artifact
 
 
-def report(ok, problems, artifact=None, mutations_caught=None, text=False):
+def report(ok, problems, artifact=None, mutations_caught=None, text=False, path=None):
     out = {"ok": ok, "problems": problems}
     if artifact is not None:
-        out["artifact"] = os.path.relpath(ARTIFACT, ROOT)
+        out["artifact"] = os.path.relpath(path or ARTIFACT, ROOT)
         out["phases"] = [stamp["phase"] for stamp in artifact["stamps"]]
         out["peak_kb"] = max(stamp["vm_hwm_kb"] for stamp in artifact["stamps"])
     if mutations_caught is not None:
@@ -340,6 +340,12 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False):
     else:
         print(json.dumps(out, indent=2))
     return 0 if ok else 2
+
+
+def missing(problems, text):
+    """Exit 4: the artifact a block renders from is absent, so nothing was checked."""
+    report(False, problems, text=text)
+    return 4
 
 
 def main(argv=None):
@@ -385,7 +391,7 @@ def main(argv=None):
             page = f.read()
         problems = check(page, artifact)
         if problems:
-            return report(False, problems, artifact, text=args.text)
+            return report(False, problems, artifact, text=args.text, path=args.artifact)
         if args.mutate:
             tried = 0
             caught = 0
@@ -398,14 +404,14 @@ def main(argv=None):
                     escaped.append("%s -> %s" % (old, new))
             if escaped:
                 return report(False, ["a mutation of the block passed the check: %s" % ", ".join(escaped[:10])],
-                              artifact, (tried, caught), text=args.text)
+                              artifact, (tried, caught), text=args.text, path=args.artifact)
             if tried == 0:
                 return report(False, ["the block publishes no number, so the check proves nothing"], artifact,
-                              (0, 0), text=args.text)
-            return report(True, [], artifact, (tried, caught), text=args.text)
-        return report(True, [], artifact, text=args.text)
+                              (0, 0), text=args.text, path=args.artifact)
+            return report(True, [], artifact, (tried, caught), text=args.text, path=args.artifact)
+        return report(True, [], artifact, text=args.text, path=args.artifact)
     except NoSubject as e:
-        return report(False, [str(e)], text=args.text)
+        return missing([str(e)], args.text)
 
 
 if __name__ == "__main__":
