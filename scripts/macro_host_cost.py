@@ -473,8 +473,11 @@ def main(argv=None):
     try:
         if args.measure or args.write:
             artifact = measure(max(1, args.reps))
+            if args.out:
+                write_artifact(artifact, args.out)
+            elif args.write:
+                write_artifact(artifact, ARTIFACT)
             if args.write:
-                write_artifact(artifact, args.out or ARTIFACT)
                 write_page(artifact)
             emit(artifact, lambda a: render(a))
             return 0

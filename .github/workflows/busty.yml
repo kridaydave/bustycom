@@ -116,6 +116,9 @@ jobs:
         with:
           name: proc-macro-host-cost-${{ github.event.pull_request.head.sha || github.sha }}
           path: macro-host-cost.json
+          # A measurement step that writes no file must fail here, not pass as an
+          # empty artifact: the run's numbers are what a reviewer opens first.
+          if-no-files-found: error
           retention-days: 90
 
       - name: Measure both slices on the runner, and keep their stamps

@@ -92,6 +92,21 @@ class HostingBlockTest(unittest.TestCase):
             os.unlink(empty)
 
 
+class MeasureStepTest(unittest.TestCase):
+    def test_the_measure_command_writes_the_artifact_it_uploads(self):
+        # The CI step uploads `macro-host-cost.json`; a `--measure --out` that only
+        # printed would upload nothing and leave a green job behind it.
+        with tempfile.TemporaryDirectory() as scratch:
+            out = os.path.join(scratch, "macro-host-cost.json")
+            result = run("--measure", "--reps", "1", "--out", out)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(os.path.isfile(out), "the measure step wrote no artifact")
+            with open(out) as f:
+                artifact = json.load(f)
+            self.assertEqual([stage["stage"] for stage in artifact["stages"]], STAGES)
+            self.assertEqual(artifact["host"]["host_rustc"], artifact["host"]["pin"])
+
+
 class ArtifactIntentTest(unittest.TestCase):
     def test_the_artifact_names_the_fixture_as_committed(self):
         with open(FIXTURE, "rb") as f:
