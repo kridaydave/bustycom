@@ -48,6 +48,57 @@ jobs:
           ./scripts/check_1m_baseline.py --mutate --json
           python3 scripts/test_check_1m_baseline.py -v
 
+  compat:
+    # What the rewrite has to compile before anything else can be claimed: the
+    # language surface of blueline's locked dependency tree, counted from the
+    # files rustc actually opens. The build is the instrument (`cargo check
+    # --locked` behind a recorder that only appends argv), so it runs here and
+    # never on the device.
+    runs-on: ubuntu-24.04
+    needs: selftest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Inventory blueline's locked tree
+        # Clones kridaydave/blueline at a pinned commit (the tree's own
+        # rust-toolchain.toml decides the compiler), resolves Cargo.lock for this
+        # host, runs `cargo check --locked` with RUSTC_WRAPPER recording every
+        # unit's argv, reads each unit's dep-info for the exact set of `.rs` files
+        # it read, and census-parses every one of them. It exits non-zero on a
+        # failed build, an unparsed source, or an inventory too small to be this
+        # tree, so a green job is never a claim about a plan that measured nothing.
+        run: |
+          python3 scripts/compat_inventory.py --out compat-inventory | tee compat-inventory/summary.json
+
+      - name: Gate the committed inventory against this run
+        # The documentation is rendered from the committed artifact. A run that
+        # disagrees with it — a moved count, a different crate set, a different
+        # blueline commit — fails here instead of leaving the page describing a
+        # tree nobody rebuilt.
+        run: python3 scripts/compat_inventory.py --compare compat-inventory/inventory.json
+
+      - name: Keep the inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-inventory-${{ github.sha }}
+          path: compat-inventory/
+          retention-days: 90
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f compat-inventory/summary.json ]; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat compat-inventory/summary.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   memory:
     runs-on: ubuntu-24.04
     needs: selftest

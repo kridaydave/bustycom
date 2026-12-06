@@ -1,0 +1,13 @@
+[package]
+name = "compat-census"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Count the Rust surface a compiled tree uses: one JSON line per file, from syn"
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit", "parsing", "extra-traits"] }
+
+[[bin]]
+name = "compat-census"
+path = "src/main.rs"
