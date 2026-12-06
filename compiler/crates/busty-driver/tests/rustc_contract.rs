@@ -193,6 +193,123 @@ fn a_bad_argument_is_a_coded_refusal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--out-dir` names a directory that does not exist yet, for the build that puts
+/// an object in it. rustc creates it and links; the create used to run after the
+/// first object was written, so a link build failed on a directory it was about to
+/// create while `--emit=metadata` worked — the ordering a metadata-only test misses.
+#[test]
+fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
+    let dir = scratch("fresh-out-dir");
+    std::fs::write(dir.join("b.rs"), "fn main() { println!(\"hello\"); }\n").expect("a source file");
+
+    let status = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name",
+            "fresh",
+            "--edition=2024",
+            "--crate-type",
+            "bin",
+            "--emit=link",
+            "--out-dir",
+            "nested/fresh",
+            "b.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let executed = run(&dir.join("nested/fresh/fresh"));
+    assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a failed `cargo build` shows is the JSON object's `rendered`: it has to
+/// name the place, and the summary line has to be an object of the same stream
+/// rather than a bare line of text underneath it.
+#[test]
+fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
+    let dir = scratch("json-location");
+    std::fs::write(dir.join("bad.rs"), "fn main() {\n    let x = 1;\n}\n").expect("a source file");
+
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name",
+            "bad",
+            "--edition=2024",
+            "--crate-type",
+            "bin",
+            "--emit=link",
+            "--error-format=json",
+            "bad.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(output.status.code(), Some(1));
+    // rustc writes this stream to stderr, and so does this.
+    let text = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "every line of the JSON stream is one object:\n{text}");
+    for line in &lines {
+        assert!(line.starts_with('{') && line.ends_with('}'), "not a JSON object: {line}");
+    }
+    assert!(lines[0].contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {}", lines[0]);
+    assert!(lines[0].contains("bad.rs:2:5"), "the rendered text has no location: {}", lines[0]);
+    assert!(lines[1].contains("\"message\":\"aborting due to 1 previous error(s)\""), "{}", lines[1]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two functions of one name is rustc's `E0428`, and the body lists it among the
+/// refusals this build names: nothing tested the claim until the round-7 review
+/// went looking for the code.
+#[test]
+fn two_functions_of_one_name_are_refused_with_e0428() {
+    let dir = scratch("duplicate");
+    std::fs::write(dir.join("d.rs"), "fn main() { println!(\"a\"); }\nfn main() { println!(\"b\"); }\n")
+        .expect("a source file");
+
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "d", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "d.rs"])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(output.status.code(), Some(1), "a duplicate definition built");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("\"code\":\"E0428\""), "no E0428 in the refusal");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A span is a byte range, and `proc_macro2` counts its columns in characters: a
+/// line with non-ASCII text before the token used to publish a `byte_start` one
+/// short per multi-byte character, which is a location that opens on the wrong
+/// text.
+#[test]
+fn a_span_after_non_ascii_text_is_a_byte_offset() {
+    let dir = scratch("utf8-span");
+    let source = "fn main() { println!(\"café\"); let x = 1; }\n";
+    std::fs::write(dir.join("u.rs"), source).expect("a source file");
+    let expected = source.rfind("let").expect("the refused statement");
+
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "u", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "u.rs"])
+        .output()
+        .expect("bustyc runs");
+    let first = String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or_default().to_owned();
+    let at = first.find("\"byte_start\":").expect("a span") + "\"byte_start\":".len();
+    let printed: u32 = first[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("a number");
+    assert_eq!(printed as usize, expected, "byte_start is not a byte offset: {first}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The invocation `docs/busty-compiler-architecture.md` §12 quotes, verbatim: the
 /// driver's own argv path, `cc` linking an object this compiler emitted.
 #[test]

@@ -162,12 +162,48 @@ class SliceBlockTest(unittest.TestCase):
         def moved_hir(artifact):
             artifact["stamps"][-1]["hir"] = 99
 
+        def wrong_source(artifact):
+            artifact["subject"]["source"] = "fn main() {}\n"
+
+        def no_output(artifact):
+            artifact["program"]["stdout"] = ""
+
+        def lowered_nothing(artifact):
+            for stamp in artifact["stamps"]:
+                for field in ("defs", "hir", "bodies"):
+                    if field in stamp:
+                        stamp[field] = 0
+            artifact["stamps"][PHASES.index("lower")]["defs"] = 0
+
+        def rows_before_the_boundary(artifact):
+            artifact["stamps"][0]["hir"] = 1
+
+        def zero_rss(artifact):
+            artifact["stamps"][5]["vm_rss_kb"] = 0
+
+        def no_assembler(artifact):
+            # Empty, not deleted: a deleted key makes `render` raise, the test falls
+            # back to the unedited page, and the diff fails the check for the wrong
+            # reason — a mutation that also changes the block proves nothing.
+            artifact["compiler"]["assembler"] = ""
+
         cases = [
             ("a wrong subject digest", fake_digest),
             ("a swapped phase order", lambda a: swap(a["stamps"])),
             ("a zero reading", zero_reading),
             ("no stamps at all", no_stamps),
             ("a HIR row that moved", moved_hir),
+            # The four the round-7 review deleted from `check()` and the suite
+            # stayed green on.
+            ("a subject source that is not the fixture", wrong_source),
+            ("no program output", no_output),
+            ("a lower boundary that lowered nothing", lowered_nothing),
+            ("store rows before the lower boundary", rows_before_the_boundary),
+            # The round-7 review's remaining two: a zero resident set (check() read
+            # only the peak) and an artifact that does not say which assembler built
+            # it (`load_artifact` states that rule and nothing tested it).
+            ("a zero resident set", zero_rss),
+            ("an artifact with no assembler", no_assembler),
         ]
         for what, change in cases:
             artifact = mutated(change)

@@ -160,6 +160,11 @@ def check(page_text, artifact):
     empty = [stamp["phase"] for stamp in artifact["stamps"] if not stamp.get("vm_hwm_kb")]
     if empty:
         problems.append("these phases stamped no peak resident set: %s" % empty)
+    # `vm_rss_kb` is its own reading and its own published number; a zero there is
+    # an unstamped phase, not a phase that used no memory.
+    unread = [stamp["phase"] for stamp in artifact["stamps"] if not stamp.get("vm_rss_kb")]
+    if unread:
+        problems.append("these phases stamped no resident set: %s" % unread)
     # The store's own shape across the run: lowering is where it fills, and nothing
     # after it adds a HIR row in this slice. A row that moves is a row someone
     # wrote by hand.

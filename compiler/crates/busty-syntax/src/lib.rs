@@ -241,7 +241,9 @@ impl Frontend for SynFrontend {
             }
             Err(err) => {
                 let start = err.span().start();
-                let lo = src.lines().take(start.line.saturating_sub(1)).map(|l| l.len() + 1).sum::<usize>() + start.column;
+                // Through the same character-to-byte conversion as a real span: a
+                // syntax error after non-ASCII text lands on the same rule.
+                let lo = LineIndex::new(src).offset(start.line, start.column);
                 diags.error(
                     busty_diag::Code::UNSUPPORTED,
                     Span::new(file, lo as u32, 1),
@@ -268,11 +270,10 @@ fn writes_a_value(output: &syn::ReturnType) -> bool {
 
 /// Byte offsets for `proc_macro2` line/column positions.
 ///
-/// A column is counted in characters, not bytes, so a line with non-ASCII text
-/// before a token lands short. The fixture this builds is ASCII and every span is
-/// clamped to its line, which keeps a wrong span inside the file rather than
-/// outside it; the row-for-row span audit that catches a bad extent is the
-/// driver's, not this function's.
+/// A column is counted in characters, not bytes, so `start + column` lands short on
+/// any line with non-ASCII text before the token: `println!("café"); let x = 1;`
+/// published `byte_start: 30` for a `let` at byte 31, and the JSON span is a byte
+/// range. Each column is converted through the line's characters here.
 #[cfg(feature = "syn-frontend")]
 struct LineIndex<'a> {
     starts: Vec<usize>,
@@ -297,7 +298,10 @@ impl<'a> LineIndex<'a> {
             None => return self.src.len(),
         };
         let end = self.starts.get(line).copied().unwrap_or(self.src.len());
-        (start + column).min(end)
+        // `column` counts characters; the span is bytes.
+        let line_text = &self.src[start..end];
+        let bytes = line_text.char_indices().nth(column).map(|(i, _)| i).unwrap_or(line_text.len());
+        (start + bytes).min(end)
     }
 
     fn span_of(&self, span: proc_macro2::Span, file: FileId) -> Span {
@@ -532,7 +536,10 @@ fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
                 return unsupported("`println!` of a literal containing a NUL byte".to_owned());
             }
             if text.contains('{') || text.contains('}') {
-                return unsupported("`println!` of a literal containing a brace: this build prints no format string".to_owned());
+                // A noun phrase: this is appended to "is not implemented in this build", and
+                // the old wording read "…: this build prints no format string is not
+                // implemented in this build".
+                return unsupported("`println!` of a literal containing a brace (this build prints no format string)".to_owned());
             }
             ExpandedStmt::PrintlnStr { text, span: stmt.span }
         }

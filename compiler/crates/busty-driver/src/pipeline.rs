@@ -338,27 +338,36 @@ impl Session {
         }
     }
 
+    /// The location of the diagnostic's primary label, or no location at all.
+    fn located(&self, d: &busty_diag::Diagnostic) -> busty_diag::Located {
+        d.labels.first().map(|label| self.locate(label.span)).unwrap_or_default()
+    }
+
     pub fn emit(&self, mut out: impl Write) -> io::Result<()> {
         let items = self.diags.items();
         match self.error_format_hint {
             ErrorFormat::Json => {
                 for d in items {
-                    // Cargo prints `rendered` when it is there; the same text a
-                    // human gets is what it should show. Each span is resolved to a
-                    // file, a line and a column, because a byte offset into a file id
-                    // is a location nothing can open.
-                    let rendered = busty_diag::render_human(d, None);
+                    // Cargo prints `rendered` when it is there, so `rendered` is the
+                    // whole of what a failed `cargo build` shows: it carries the
+                    // location, not just the spans array. A diagnostic with no place
+                    // in a file gets no arrow, which is what rustc does for one.
+                    let rendered = busty_diag::render_located(d, &self.located(d));
                     busty_diag::write_json_located(&mut out, d, Some(&rendered), &|span| self.locate(span))?;
                 }
                 if self.diags.has_errors() {
+                    // rustc sends the summary on the JSON stream as one more
+                    // diagnostic object. It used to go out as a bare line of text,
+                    // which is what a caller parsing this stream chokes on.
                     let summary = format!("aborting due to {} previous error(s)", self.diags.errors());
-                    out.write_all(summary.as_bytes())?;
-                    out.write_all(b"\n")?;
+                    let d = busty_diag::Diagnostic { level: busty_diag::Level::Error, code: None, labels: Vec::new(), message: summary.clone() };
+                    let rendered = format!("error: {summary}\n");
+                    busty_diag::write_json_located(&mut out, &d, Some(&rendered), &|span| self.locate(span))?;
                 }
             }
             _ => {
                 for d in items {
-                    out.write_all(busty_diag::render_human(d, None).as_bytes())?;
+                    out.write_all(busty_diag::render_located(d, &self.located(d)).as_bytes())?;
                 }
                 if self.diags.has_errors() {
                     writeln!(out, "error: aborting due to {} previous error(s)", self.diags.errors())?;
@@ -578,6 +587,16 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // `--emit=metadata` alone is `cargo check`: rustc stops before codegen, and so
     // does this, which is why a check needs no IR assembler.
     let wants_objects = inv.emit.link || inv.emit.obj;
+    // An out-dir the caller named but did not create is created: rustc does, and a
+    // build system that hands the compiler a fresh directory expects its artifacts.
+    // This runs *before* the first object is written — it used to run after them,
+    // so `--emit=link --out-dir fresh` failed on the object it was about to create
+    // the directory for, while `--emit=metadata` worked, which is how a test that
+    // only checked the metadata ordering let it through.
+    if let Err(e) = std::fs::create_dir_all(&inv.out_dir) {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not create {}: {e}", inv.out_dir.display()));
+        return finish(s, inv, input_path.as_deref());
+    }
     for (position, body) in bodies.into_iter().enumerate() {
         s.items_checked += 1;
         let Some(checked) = check_body(&mut s.store, &resolution, &coherence, body, &mut s.diags) else {
@@ -638,13 +657,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
 
     if s.diags.has_errors() {
-        return finish(s, inv, input_path.as_deref());
-    }
-
-    // An out-dir the caller named but did not create is created: rustc does, and a
-    // build system that hands the compiler a fresh directory expects its artifacts.
-    if let Err(e) = std::fs::create_dir_all(&inv.out_dir) {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not create {}: {e}", inv.out_dir.display()));
         return finish(s, inv, input_path.as_deref());
     }
 

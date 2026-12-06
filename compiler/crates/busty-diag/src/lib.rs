@@ -250,6 +250,18 @@ fn push_str(out: &mut String, s: &str) {
 }
 
 /// The human form, one line per diagnostic in `short` and a block in `human`.
+/// The same text with the location rustc prints under the message: `rendered` for a
+/// JSON build and the human format are both this, so a refused `cargo build` names
+/// the file, line and column it stopped at. A diagnostic with no place in a file
+/// gets no arrow, because a span nothing can open is not a location.
+pub fn render_located(d: &Diagnostic, at: &Located) -> String {
+    let mut s = render_human(d, None);
+    if !at.file_name.is_empty() {
+        let _ = write!(s, " --> {}:{}:{}\n", at.file_name, at.line_start, at.column_start);
+    }
+    s
+}
+
 pub fn render_human(d: &Diagnostic, file_text: Option<&str>) -> String {
     let mut s = String::new();
     let _ = write!(s, "{}", d.level.as_str());

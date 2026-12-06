@@ -10,7 +10,8 @@
 //!
 //! 1. `bustyc -vV` — reads `host:` and `release:` from the last two lines.
 //! 2. `bustyc - --crate-name ___ --print=file-names ...` — learns the artifact
-//!    names it will look for, with `-C metadata` and `-C extra-filename` applied.
+//!    names it will look for; cargo sends no `-C metadata` or `-C extra-filename`
+//!    on this probe, so the names it reads are the ones without a hash.
 //! 3. `bustyc --crate-name X src/lib.rs --edition=2024 --error-format=json
 //!    --json=diagnostic-rendered-ansi,artifacts,future-incompat --crate-type lib
 //!    --emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2
@@ -21,9 +22,8 @@
 //! The one flag in that list whose *implementation* is a memory event is
 //! `-C incremental`. rustc keeps a dep-graph and a query cache across it; this
 //! compiler accepts the flag and ignores it, which is correct and slower (a full
-//! recompile per touch). It is never silently dropped: [fatal warnings] name it.
-//!
-//! [fatal warnings]: crate::pipeline
+//! recompile per touch). It is never silently dropped: the warning the pipeline
+//! emits names it.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -317,9 +317,14 @@ impl Invocation {
             "target_endian=\"little\"".to_owned(),
             "debug_assertions".to_owned(),
             "panic=\"unwind\"".to_owned(),
-            "proc_macro".to_owned(),
             "unix".to_owned(),
         ];
+        // rustc sets this only for a `--crate-type proc-macro` build, and cargo's
+        // probe asks for one; a bin build that reported it would tell a build
+        // script something rustc would not.
+        if self.crate_types.iter().any(|t| matches!(t, CrateType::ProcMacro)) {
+            out.push("proc_macro".to_owned());
+        }
         // The baseline x86-64 feature set rustc reports, and the atomics widths it
         // promises: a build script probing either would otherwise see nothing.
         if arch == "x86_64" {
@@ -651,6 +656,18 @@ mod tests {
         assert_eq!(inv.externs.len(), 1);
         assert_eq!(inv.cfgs, vec!["feature=\"cli\"".to_owned()]);
         assert!(inv.codegen.incremental.is_some(), "the flag is recorded");
+    }
+
+    /// `proc_macro` is a cfg rustc sets for a proc-macro build only, and cargo's
+    /// probe asks for exactly that. Reporting it for a bin would tell a build script
+    /// something rustc does not.
+    #[test]
+    fn proc_macro_cfg_follows_the_crate_type() {
+        let bin = parse_args(args("--crate-name b --crate-type bin --print=cfg -")).expect("a bin probe");
+        assert!(!bin.cfg_lines().iter().any(|line| line == "proc_macro"), "a bin build reported proc_macro");
+        let pm = parse_args(args("--crate-name p --crate-type proc-macro --print=cfg -"))
+            .expect("a proc-macro probe");
+        assert!(pm.cfg_lines().iter().any(|line| line == "proc_macro"), "a proc-macro build lost its proc_macro");
     }
 
     /// Cargo's bin invocation as a newer cargo emits it, verbatim from a CI run on
