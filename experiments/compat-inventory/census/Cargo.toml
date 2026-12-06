@@ -6,8 +6,13 @@ publish = false
 description = "Count the Rust surface a compiled tree uses: one JSON line per file, from syn"
 
 [dependencies]
+proc-macro2 = "1"
 syn = { version = "2", features = ["full", "visit", "parsing", "extra-traits"] }
 
 [[bin]]
 name = "compat-census"
 path = "src/main.rs"
+
+[lib]
+name = "compat_census"
+path = "src/lib.rs"

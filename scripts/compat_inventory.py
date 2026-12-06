@@ -516,10 +516,12 @@ def main(argv=None):
 
     # 5. per-crate needs, from the counters and the unit kinds
     proc_macro_attrs = set()
+    proc_macro_fns = set()
     proc_macro_derives = {}
     for r in crate_rows:
         if "proc-macro" in r["kinds"]:
-            proc_macro_attrs.update(r["maps"]["attr_names"])
+            proc_macro_attrs.update(r["maps"]["proc_macro_attr_names"])
+            proc_macro_fns.update(r["maps"]["proc_macro_fn_names"])
             for d in r["maps"]["proc_macro_derive_names"]:
                 proc_macro_derives.setdefault(d, set()).add(r["name"])
 
@@ -544,7 +546,11 @@ def main(argv=None):
                 needs.add(feat)
         if any(d in proc_macro_derives for d in r["maps"]["derives"]):
             needs.add("derive-macros")
-        if any(a in proc_macro_attrs for a in r["maps"]["attr_names"]):
+        used_attrs = set()
+        for a in r["maps"]["attr_names"]:
+            used_attrs.add(a)
+            used_attrs.add(a.split("::")[-1])
+        if used_attrs & proc_macro_attrs:
             needs.add("attr-macros")
         r["needs"] = sorted(needs)
 
