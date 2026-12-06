@@ -378,15 +378,14 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
             return ""
     stdout, stderr = slurp(out_path), slurp(err_path)
     exit_code = os.waitstatus_to_exitcode(status)
-    tv_maxrss_kb, tv_wall_s = None, None
+    tv_maxrss_kb = None
     if use_tv:
         try:
             with open(tv_path, errors="replace") as f:
                 for line in f:
                     if "Maximum resident set size" in line:
                         tv_maxrss_kb = int(line.rsplit(":", 1)[1].strip())
-                    elif "Elapsed (wall clock)" in line:
-                        tv_wall_s = line.rsplit(":", 1)[1].strip()
+
         except OSError:
             pass
 
@@ -398,7 +397,7 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
         "samples": got["samples"],
         "ru_maxrss_kb": ru.ru_maxrss,
         "gnu_time_maxrss_kb": tv_maxrss_kb,
-        "gnu_time_wall": tv_wall_s,
+
         "curve": {"path": os.path.relpath(curve_path, HERE), "sha256": curve_sha,
                   "interval_ms": INTERVAL_MS, "samples": got["samples"],
                   "t_end_ms": got["t_end_ms"]},
@@ -679,6 +678,7 @@ def cmd_run(args):
     curves = os.path.join(os.path.dirname(os.path.dirname(out_path)), "curves")
     os.makedirs(curves, exist_ok=True)
     artifact = read_json(args.out) if (args.merge and os.path.exists(args.out)) else None
+    held = {(r.get("host"), r["id"]): r for r in (artifact or {}).get("rungs", [])}
     rows = [r for r in (artifact or {}).get("rungs", []) if r.get("host") != host["label"]]
     deadline = time.time() + args.budget_s if args.budget_s else None
     errors, budget_out = [], False
@@ -700,6 +700,7 @@ def cmd_run(args):
             errors.append(str(exc))
             continue
         rec["host"] = host["label"]
+        carried(held.get((host["label"], rec["id"])), rec)
         rec["compiler"] = {"rustc": host["compiler"].get("rustc"),
                            "path": env["RUSTC"], "toolchain": env.get("RUSTUP_TOOLCHAIN")}
         rows.append(rec)
@@ -816,6 +817,14 @@ def _num(v, digits=1, suffix=""):
     return f"{v}{suffix}"
 
 
+def _priors(rec):
+    """Every earlier reading of this (host, rung), or an em dash when it is the first."""
+    prior = rec.get("prior") or []
+    if not prior:
+        return "—"
+    return ", ".join(_num(p.get("tree_pss_mib")) for p in prior)
+
+
 def _group(rungs, kind, arm=None):
     out = [r for r in rungs if r["kind"] == kind]
     if arm is not None:
@@ -879,8 +888,8 @@ def render_block(name, artifact):
             return "| rung | lines |\n|---|---:|\n| (none measured) | — |"
         out = ["| rung | host | lines | sum of `VmHWM` (MiB) | tree PSS 10 ms (MiB) | "
                "PSS KiB/line | fitted residual | own peaks, sum over crates (MiB) | "
-               "wall (s, unclaimable) | bytes |",
-               "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+               "wall (s, unclaimable) | prior readings (MiB) | bytes |",
+               "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|"]
         # A fit is a property of one series on one host: two hosts on one line
         # would be a slope across machines, so each host gets its own fit and
         # each row its own host's residual.
@@ -898,7 +907,7 @@ def render_block(name, artifact):
             out.append(f"| `{r['id']}` | {r['host']} | {r['lines']:,} | **{_num(d['sum_vmhwm_mib'])}** | "
                        f"{_num(d['tree_pss_mib'])} | {_num(d['kib_per_line_tree_pss'], 2)} | {res} | "
                        f"{_num(d['crate_peak_sum_mib'])} | {_num(r['wall_s'], 1)} | "
-                       f"{_num((r['bytes'].get('total') or 0) / 2**20)} MiB |")
+                       f"{_priors(r)} | {_num((r['bytes'].get('total') or 0) / 2**20)} MiB |")
         for key, label in (("tree_pss_kb", "tree PSS"), ("sum_vmhwm_kb", "sum VmHWM")):
             for h, hrows in sorted({r["host"]: [x for x in rows if x["host"] == r["host"]]
                                     for r in rows}.items()):
@@ -915,8 +924,8 @@ def render_block(name, artifact):
             return "| arm |\n|---|\n| (none measured) |"
         out = ["| arm | host | sum of `VmHWM` (MiB) | tree PSS 10 ms (MiB) | `wait4` maxrss (MiB) | "
                "`time -v` maxrss (MiB) | sampler's largest process (MiB) | largest process at the peak | "
-               "rustc units | crates | wall (s, unclaimable) |",
-               "|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|"]
+               "rustc units | crates | wall (s, unclaimable) | prior readings (MiB) |",
+               "|---|---|---:|---:|---:|---:|---:|---|---:|---:|---|---|"]
         for r in rows:
             d = r["derived"]
             single = (r.get("single_process") or {}).get("kb")
@@ -928,7 +937,7 @@ def render_block(name, artifact):
                        f"{_num(d['tree_pss_mib'])} | {_num(mib(r.get('ru_maxrss_kb')))} | "
                        f"{_num(mib(r.get('gnu_time_maxrss_kb')))} | {_num(mib(single))} | {owner} | "
                        f"{(r.get('rustc') or {}).get('invocations', 0)} | "
-                       f"{d['crates_compiled']} | {_num(r['wall_s'], 1)} |")
+                       f"{d['crates_compiled']} | {_num(r['wall_s'], 1)} | {_priors(r)} |")
         first = rows[0]
         dep = first.get("deps") or {}
         out += ["", f"| dependency figure | value |", "|---|---|",
@@ -1027,6 +1036,22 @@ def assemble(artifact):
 
 
 
+def carried(previous, new):
+    """The readings this (host, rung) already had, kept beside the new one.
+
+    A build peak is a range: how many units cargo overlaps decides it, so two
+    readings of one clean build differ. Replacing a row silently would throw
+    that away; the page prints the priors instead.
+    """
+    priors = list((previous or {}).get("prior") or [])
+    if previous and previous.get("peaks"):
+        priors.append({"tree_pss_mib": previous["derived"]["tree_pss_mib"],
+                       "sum_vmhwm_mib": previous["derived"]["sum_vmhwm_mib"],
+                       "wall_s": previous.get("wall_s")})
+    new["prior"] = priors[-5:]
+    return new
+
+
 def cmd_merge(args):
     """Combine artifacts from two hosts into one, without measuring anything.
 
@@ -1043,8 +1068,10 @@ def cmd_merge(args):
         raise SystemExit("denominator: the two artifacts are pinned to different trees; "
                          "merging them would put two pins under one table")
     labels = {h["label"] for h in add.get("hosts") or []}
+    held = {(r.get("host"), r["id"]): r for r in base.get("rungs") or []}
     rungs = [r for r in base.get("rungs") or [] if r.get("host") not in labels]
-    rungs += add["rungs"]
+    for rec in add["rungs"]:
+        rungs.append(carried(held.get((rec.get("host"), rec["id"])), rec))
     order = {r["id"]: i for i, r in enumerate(plan_load(args.plan)["rungs"])}
     rungs.sort(key=lambda r: (order.get(r["id"], 99), r.get("host") or ""))
     hosts = [h for h in base.get("hosts") or [] if h.get("label") not in labels] + (add.get("hosts") or [])

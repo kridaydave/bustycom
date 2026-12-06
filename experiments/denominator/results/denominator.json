@@ -53,18 +53,18 @@
       "cpu": "AMD EPYC 7763 64-Core Processor",
       "threads": 4,
       "mem_total_kb": 16367500,
-      "mem_available_kb_at_start": 15077724,
+      "mem_available_kb_at_start": 15192260,
       "mem_ceiling_kb": 15318924,
       "noise": {
         "level": "quiet",
         "claimable": true,
         "flags": [],
         "load": {
-          "load1": 0.87,
-          "load5": 0.22,
-          "load15": 0.07,
+          "load1": 1.31,
+          "load5": 0.33,
+          "load15": 0.11,
           "threads": 4,
-          "normalized": 0.22
+          "normalized": 0.33
         }
       },
       "compiler": {
@@ -79,29 +79,29 @@
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 1.0,
-      "samples": 76,
-      "ru_maxrss_kb": 302092,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 0.96,
+      "samples": 74,
+      "ru_maxrss_kb": 301660,
+      "gnu_time_maxrss_kb": 301660,
+      "gnu_time_wall": "00.95",
       "curve": {
         "path": "curves/ci-tier-10k.csv",
-        "sha256": "542304a06af91882a3cb6dbacce451e751fbce82eb664912367a0dd22f7416ab",
+        "sha256": "ef89d1ab1dafa71d9e62fb55c9844e794664df65f7f72576b8b91df9340404a4",
         "interval_ms": 10,
-        "samples": 76,
-        "t_end_ms": 990.0
+        "samples": 74,
+        "t_end_ms": 950.0
       },
       "peaks": {
-        "sum_vmhwm_kb": 303652,
-        "tree_pss_kb": 296623,
-        "tree_rss_kb": 300020,
+        "sum_vmhwm_kb": 303228,
+        "tree_pss_kb": 295716,
+        "tree_rss_kb": 299088,
         "at_pss": {
-          "t_ms": 620.5,
-          "rss_kb": 300020,
-          "pss_kb": 296623,
-          "hwm_kb": 300040,
+          "t_ms": 596.7,
+          "rss_kb": 299088,
+          "pss_kb": 295716,
+          "hwm_kb": 299120,
           "procs": 2,
-          "top_pss_kb": 296455,
+          "top_pss_kb": 295547,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_10k",
@@ -109,12 +109,12 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 647.5,
-          "rss_kb": 219444,
-          "pss_kb": 217567,
-          "hwm_kb": 303652,
+          "t_ms": 624.2,
+          "rss_kb": 222824,
+          "pss_kb": 220720,
+          "hwm_kb": 303228,
           "procs": 2,
-          "top_pss_kb": 217399,
+          "top_pss_kb": 220551,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_10k",
@@ -123,8 +123,8 @@
         }
       },
       "single_process": {
-        "pid": 3076,
-        "kb": 296455,
+        "pid": 3060,
+        "kb": 295547,
         "label": {
           "comm": "rustc",
           "crate": "fixture_tier_10k",
@@ -167,8 +167,8 @@
           {
             "crate": "fixture_tier_10k",
             "arm": "fixture",
-            "peak_kb": 302092,
-            "wall_ms": 1000.0,
+            "peak_kb": 301660,
+            "wall_ms": 960.0,
             "opt": null,
             "types": [
               "lib"
@@ -178,7 +178,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 302092,
+        "crate_peak_sum_kb": 301660,
         "crate_set_sha256": "ea753cc733d12e509c085c9c503d12094a38b51be505358728d7c57f5911e4b6"
       },
       "deps": {
@@ -190,6 +190,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 288.8,
+        "sum_vmhwm_mib": 296.1,
+        "tree_rss_mib": 292.1,
+        "kib_per_line_tree_pss": 29.572,
+        "kib_per_line_sum_vmhwm": 30.323,
+        "crate_peak_sum_mib": 294.6,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 2.0
       },
       "identity": {
         "id": "tier-10k",
@@ -209,29 +219,26 @@
         "source_sha256": "9a465fef09b937bd28c9d7d66e4837628cc5e7026887957b622ee9db052eb8ef"
       },
       "fingerprint": "995c0c8d2c0df9e10a5037fe2b491bfc6cdb62f0fbeb75da1f31b65df8a75663",
-      "derived": {
-        "tree_pss_mib": 289.7,
-        "sum_vmhwm_mib": 296.5,
-        "tree_rss_mib": 293.0,
-        "kib_per_line_tree_pss": 29.662,
-        "kib_per_line_sum_vmhwm": 30.365,
-        "crate_peak_sum_mib": 295.0,
-        "crates_compiled": 1,
-        "crosscheck_delta_pct": 1.9
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 302092,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 296455,
-        "delta_pct": 1.9,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "wait4_ru_maxrss_kb": 301660,
+        "gnu_time_maxrss_kb": 301660,
+        "sampler_largest_process_kb": 295547,
+        "delta_pct": 2.0,
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 15022301,
+        "headroom_kb": 15023208,
         "peak_over_ceiling_pct": 1.9
-      }
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 289.7,
+          "sum_vmhwm_mib": 296.5,
+          "wall_s": 1.0
+        }
+      ]
     },
     {
       "exit": 0,
@@ -393,29 +400,29 @@
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 5.05,
+      "wall_s": 5.15,
       "samples": 302,
-      "ru_maxrss_kb": 698280,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "ru_maxrss_kb": 690176,
+      "gnu_time_maxrss_kb": 690176,
+      "gnu_time_wall": "05.14",
       "curve": {
         "path": "curves/ci-tier-50k.csv",
-        "sha256": "fe03109da3df1dbdb5279415f9151b8f87eb85a0da642ce0d3ac85e71102e6d7",
+        "sha256": "9069a1d2f3a3bd6c33b4be46af0c5c6a15ebeaf3903a3edf61f51bf1a79ccf63",
         "interval_ms": 10,
         "samples": 302,
-        "t_end_ms": 5040.7
+        "t_end_ms": 5140.2
       },
       "peaks": {
-        "sum_vmhwm_kb": 699848,
-        "tree_pss_kb": 691100,
-        "tree_rss_kb": 694672,
+        "sum_vmhwm_kb": 691740,
+        "tree_pss_kb": 683094,
+        "tree_rss_kb": 686652,
         "at_pss": {
-          "t_ms": 3867.8,
-          "rss_kb": 694672,
-          "pss_kb": 691100,
-          "hwm_kb": 694752,
+          "t_ms": 3977.5,
+          "rss_kb": 686652,
+          "pss_kb": 683094,
+          "hwm_kb": 686652,
           "procs": 2,
-          "top_pss_kb": 690931,
+          "top_pss_kb": 682929,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_50k",
@@ -423,12 +430,12 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 3889.5,
-          "rss_kb": 682524,
-          "pss_kb": 678948,
-          "hwm_kb": 699848,
+          "t_ms": 3998.9,
+          "rss_kb": 674504,
+          "pss_kb": 669050,
+          "hwm_kb": 691740,
           "procs": 2,
-          "top_pss_kb": 678779,
+          "top_pss_kb": 668885,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_50k",
@@ -437,8 +444,8 @@
         }
       },
       "single_process": {
-        "pid": 3095,
-        "kb": 690931,
+        "pid": 3079,
+        "kb": 682929,
         "label": {
           "comm": "rustc",
           "crate": "fixture_tier_50k",
@@ -481,8 +488,8 @@
           {
             "crate": "fixture_tier_50k",
             "arm": "fixture",
-            "peak_kb": 698280,
-            "wall_ms": 5050.0,
+            "peak_kb": 690176,
+            "wall_ms": 5150.0,
             "opt": null,
             "types": [
               "lib"
@@ -492,7 +499,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 698280,
+        "crate_peak_sum_kb": 690176,
         "crate_set_sha256": "0cbac85e91b1fe8b53a8284afb85e387dca35046f28b238c60e629f4b4869104"
       },
       "deps": {
@@ -504,6 +511,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 667.1,
+        "sum_vmhwm_mib": 675.5,
+        "tree_rss_mib": 670.6,
+        "kib_per_line_tree_pss": 13.662,
+        "kib_per_line_sum_vmhwm": 13.835,
+        "crate_peak_sum_mib": 674.0,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 1.1
       },
       "identity": {
         "id": "tier-50k",
@@ -523,29 +540,26 @@
         "source_sha256": "cdd160ea1136baa3ad41bbe57b17d450b33b9902a4855823c0241881ec87e7d2"
       },
       "fingerprint": "e494900399e0ac955cde720b17600cc3df69233d12d326b5d93b451f200049b8",
-      "derived": {
-        "tree_pss_mib": 674.9,
-        "sum_vmhwm_mib": 683.4,
-        "tree_rss_mib": 678.4,
-        "kib_per_line_tree_pss": 13.822,
-        "kib_per_line_sum_vmhwm": 13.997,
-        "crate_peak_sum_mib": 681.9,
-        "crates_compiled": 1,
-        "crosscheck_delta_pct": 1.1
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 698280,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 690931,
+        "wait4_ru_maxrss_kb": 690176,
+        "gnu_time_maxrss_kb": 690176,
+        "sampler_largest_process_kb": 682929,
         "delta_pct": 1.1,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 14627824,
+        "headroom_kb": 14635830,
         "peak_over_ceiling_pct": 4.5
-      }
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 674.9,
+          "sum_vmhwm_mib": 683.4,
+          "wall_s": 5.05
+        }
+      ]
     },
     {
       "exit": 0,
@@ -707,29 +721,29 @@
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 10.35,
-      "samples": 490,
-      "ru_maxrss_kb": 1212360,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 10.64,
+      "samples": 478,
+      "ru_maxrss_kb": 1213652,
+      "gnu_time_maxrss_kb": 1213652,
+      "gnu_time_wall": "10.63",
       "curve": {
         "path": "curves/ci-tier-100k.csv",
-        "sha256": "e40ba4e4e800875f7da3e73dcbe17e36a03d0fe3f6d860cdf0c65235b92351fb",
+        "sha256": "02d21f2611ae3f58357d19fc723f832106db18c9c61363a7975c97ab98927627",
         "interval_ms": 10,
-        "samples": 490,
-        "t_end_ms": 10345.3
+        "samples": 478,
+        "t_end_ms": 10630.6
       },
       "peaks": {
-        "sum_vmhwm_kb": 1213928,
-        "tree_pss_kb": 1200144,
-        "tree_rss_kb": 1202552,
+        "sum_vmhwm_kb": 1215220,
+        "tree_pss_kb": 1209013,
+        "tree_rss_kb": 1202912,
         "at_pss": {
-          "t_ms": 7963.1,
-          "rss_kb": 1202552,
-          "pss_kb": 1200144,
-          "hwm_kb": 1208428,
+          "t_ms": 8251.1,
+          "rss_kb": 1202912,
+          "pss_kb": 1209013,
+          "hwm_kb": 1203008,
           "procs": 2,
-          "top_pss_kb": 1199975,
+          "top_pss_kb": 1208850,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_100k",
@@ -737,12 +751,12 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 7993.4,
-          "rss_kb": 1179156,
-          "pss_kb": 1142236,
-          "hwm_kb": 1213928,
+          "t_ms": 8282.9,
+          "rss_kb": 1180400,
+          "pss_kb": 1146077,
+          "hwm_kb": 1215220,
           "procs": 2,
-          "top_pss_kb": 1142067,
+          "top_pss_kb": 1145914,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_100k",
@@ -751,8 +765,8 @@
         }
       },
       "single_process": {
-        "pid": 3123,
-        "kb": 1199975,
+        "pid": 3107,
+        "kb": 1208850,
         "label": {
           "comm": "rustc",
           "crate": "fixture_tier_100k",
@@ -795,8 +809,8 @@
           {
             "crate": "fixture_tier_100k",
             "arm": "fixture",
-            "peak_kb": 1212360,
-            "wall_ms": 10350.0,
+            "peak_kb": 1213652,
+            "wall_ms": 10640.0,
             "opt": null,
             "types": [
               "lib"
@@ -806,7 +820,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 1212360,
+        "crate_peak_sum_kb": 1213652,
         "crate_set_sha256": "515122808d7d8b7a313fc7345477d17be4c378f9f082c09c93901f8404eafced"
       },
       "deps": {
@@ -818,6 +832,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 1180.7,
+        "sum_vmhwm_mib": 1186.7,
+        "tree_rss_mib": 1174.7,
+        "kib_per_line_tree_pss": 12.09,
+        "kib_per_line_sum_vmhwm": 12.152,
+        "crate_peak_sum_mib": 1185.2,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 0.4
       },
       "identity": {
         "id": "tier-100k",
@@ -837,29 +861,26 @@
         "source_sha256": "1fcab5ee666e5f592b2b035721bdb5069c9dc9fc9499ddd050374805d51126b3"
       },
       "fingerprint": "a3bc998394c01aa841f231ed863965b36934c943c5d745067d30248b5e3537ad",
-      "derived": {
-        "tree_pss_mib": 1172.0,
-        "sum_vmhwm_mib": 1185.5,
-        "tree_rss_mib": 1174.4,
-        "kib_per_line_tree_pss": 12.001,
-        "kib_per_line_sum_vmhwm": 12.139,
-        "crate_peak_sum_mib": 1183.9,
-        "crates_compiled": 1,
-        "crosscheck_delta_pct": 1.0
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 1212360,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 1199975,
-        "delta_pct": 1.0,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "wait4_ru_maxrss_kb": 1213652,
+        "gnu_time_maxrss_kb": 1213652,
+        "sampler_largest_process_kb": 1208850,
+        "delta_pct": 0.4,
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 14118780,
-        "peak_over_ceiling_pct": 7.8
-      }
+        "headroom_kb": 14109911,
+        "peak_over_ceiling_pct": 7.9
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 1172.0,
+          "sum_vmhwm_mib": 1185.5,
+          "wall_s": 10.35
+        }
+      ]
     },
     {
       "exit": 0,
@@ -1021,29 +1042,29 @@
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 27.26,
-      "samples": 835,
-      "ru_maxrss_kb": 2382876,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 27.14,
+      "samples": 820,
+      "ru_maxrss_kb": 2357332,
+      "gnu_time_maxrss_kb": 2357332,
+      "gnu_time_wall": "27.13",
       "curve": {
         "path": "curves/ci-tier-250k.csv",
-        "sha256": "e91d0475a0674c93503c46fd70d4c70bbc0d21fb30446fafd4e281925e4aa74f",
+        "sha256": "bed54423e3ea6f21a50dda969abf4dcb29c45d1a63be2022416de2b10a20c794",
         "interval_ms": 10,
-        "samples": 835,
-        "t_end_ms": 27259.7
+        "samples": 820,
+        "t_end_ms": 27124.8
       },
       "peaks": {
-        "sum_vmhwm_kb": 2384440,
-        "tree_pss_kb": 2381086,
-        "tree_rss_kb": 2353568,
+        "sum_vmhwm_kb": 2358900,
+        "tree_pss_kb": 2355316,
+        "tree_rss_kb": 2329208,
         "at_pss": {
-          "t_ms": 21163.0,
-          "rss_kb": 2353568,
-          "pss_kb": 2381086,
-          "hwm_kb": 2361612,
+          "t_ms": 20904.2,
+          "rss_kb": 2329208,
+          "pss_kb": 2355316,
+          "hwm_kb": 2335988,
           "procs": 2,
-          "top_pss_kb": 2380921,
+          "top_pss_kb": 2355147,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_250k",
@@ -1051,12 +1072,12 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 21214.6,
-          "rss_kb": 2167900,
-          "pss_kb": 2113074,
-          "hwm_kb": 2384440,
+          "t_ms": 20955.6,
+          "rss_kb": 2220956,
+          "pss_kb": 2171364,
+          "hwm_kb": 2358900,
           "procs": 2,
-          "top_pss_kb": 2112909,
+          "top_pss_kb": 2171195,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_250k",
@@ -1065,8 +1086,8 @@
         }
       },
       "single_process": {
-        "pid": 3153,
-        "kb": 2380921,
+        "pid": 3167,
+        "kb": 2355147,
         "label": {
           "comm": "rustc",
           "crate": "fixture_tier_250k",
@@ -1109,8 +1130,8 @@
           {
             "crate": "fixture_tier_250k",
             "arm": "fixture",
-            "peak_kb": 2382876,
-            "wall_ms": 27260.0,
+            "peak_kb": 2357332,
+            "wall_ms": 27140.0,
             "opt": null,
             "types": [
               "lib"
@@ -1120,7 +1141,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 2382876,
+        "crate_peak_sum_kb": 2357332,
         "crate_set_sha256": "651eb4661844c6bd35aab78d35c23df701cbf88a2dfce2755167701c9edcc417"
       },
       "deps": {
@@ -1132,6 +1153,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 2300.1,
+        "sum_vmhwm_mib": 2303.6,
+        "tree_rss_mib": 2274.6,
+        "kib_per_line_tree_pss": 9.421,
+        "kib_per_line_sum_vmhwm": 9.436,
+        "crate_peak_sum_mib": 2302.1,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 0.1
       },
       "identity": {
         "id": "tier-250k",
@@ -1151,29 +1182,26 @@
         "source_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
       },
       "fingerprint": "f1912004042b90ffbc98bb775759b716a97166050c9a9cc26fa31c1526427580",
-      "derived": {
-        "tree_pss_mib": 2325.3,
-        "sum_vmhwm_mib": 2328.6,
-        "tree_rss_mib": 2298.4,
-        "kib_per_line_tree_pss": 9.524,
-        "kib_per_line_sum_vmhwm": 9.538,
-        "crate_peak_sum_mib": 2327.0,
-        "crates_compiled": 1,
-        "crosscheck_delta_pct": 0.1
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 2382876,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 2380921,
+        "wait4_ru_maxrss_kb": 2357332,
+        "gnu_time_maxrss_kb": 2357332,
+        "sampler_largest_process_kb": 2355147,
         "delta_pct": 0.1,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 12937838,
-        "peak_over_ceiling_pct": 15.5
-      }
+        "headroom_kb": 12963608,
+        "peak_over_ceiling_pct": 15.4
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 2325.3,
+          "sum_vmhwm_mib": 2328.6,
+          "wall_s": 27.26
+        }
+      ]
     },
     {
       "exit": 0,
@@ -1335,29 +1363,29 @@
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 57.74,
-      "samples": 1163,
-      "ru_maxrss_kb": 4415916,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 57.23,
+      "samples": 1143,
+      "ru_maxrss_kb": 4505340,
+      "gnu_time_maxrss_kb": 4505340,
+      "gnu_time_wall": "57.22",
       "curve": {
         "path": "curves/ci-tier-500k.csv",
-        "sha256": "3629c14d63af1a844c76775bcd629e1f7c2cce4ee63c30b810cd47e5c18d6124",
+        "sha256": "c5f26594510ffb429fc951cbb536f3738ababed12efc07d818fb91396b2b06ce",
         "interval_ms": 10,
-        "samples": 1163,
-        "t_end_ms": 57736.0
+        "samples": 1143,
+        "t_end_ms": 57218.2
       },
       "peaks": {
-        "sum_vmhwm_kb": 4417484,
-        "tree_pss_kb": 4412948,
-        "tree_rss_kb": 4363564,
+        "sum_vmhwm_kb": 4506904,
+        "tree_pss_kb": 4503418,
+        "tree_rss_kb": 4461248,
         "at_pss": {
-          "t_ms": 42039.9,
-          "rss_kb": 4307012,
-          "pss_kb": 4412948,
-          "hwm_kb": 4311920,
+          "t_ms": 44255.3,
+          "rss_kb": 4446816,
+          "pss_kb": 4503418,
+          "hwm_kb": 4492172,
           "procs": 2,
-          "top_pss_kb": 4412779,
+          "top_pss_kb": 4503253,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_500k",
@@ -1365,12 +1393,12 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 42131.2,
-          "rss_kb": 4352476,
-          "pss_kb": 4349876,
-          "hwm_kb": 4417484,
+          "t_ms": 44348.3,
+          "rss_kb": 4290964,
+          "pss_kb": 4287350,
+          "hwm_kb": 4506904,
           "procs": 2,
-          "top_pss_kb": 4349707,
+          "top_pss_kb": 4287185,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_500k",
@@ -1379,8 +1407,8 @@
         }
       },
       "single_process": {
-        "pid": 3186,
-        "kb": 4412779,
+        "pid": 3203,
+        "kb": 4503253,
         "label": {
           "comm": "rustc",
           "crate": "fixture_tier_500k",
@@ -1423,8 +1451,8 @@
           {
             "crate": "fixture_tier_500k",
             "arm": "fixture",
-            "peak_kb": 4415916,
-            "wall_ms": 57740.0,
+            "peak_kb": 4505340,
+            "wall_ms": 57230.0,
             "opt": null,
             "types": [
               "lib"
@@ -1434,7 +1462,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 4415916,
+        "crate_peak_sum_kb": 4505340,
         "crate_set_sha256": "278993333f52387effba60f897dc3866c039f8848b986f26607b98e4f42111c8"
       },
       "deps": {
@@ -1446,6 +1474,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 4397.9,
+        "sum_vmhwm_mib": 4401.3,
+        "tree_rss_mib": 4356.7,
+        "kib_per_line_tree_pss": 9.007,
+        "kib_per_line_sum_vmhwm": 9.014,
+        "crate_peak_sum_mib": 4399.7,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 0.0
       },
       "identity": {
         "id": "tier-500k",
@@ -1465,56 +1503,53 @@
         "source_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
       },
       "fingerprint": "d31b92f5c176923a2c98577ed08b39f53b8676abdc8c0f1606dfcaa178c99dd1",
-      "derived": {
-        "tree_pss_mib": 4309.5,
-        "sum_vmhwm_mib": 4313.9,
-        "tree_rss_mib": 4261.3,
-        "kib_per_line_tree_pss": 8.826,
-        "kib_per_line_sum_vmhwm": 8.835,
-        "crate_peak_sum_mib": 4312.4,
-        "crates_compiled": 1,
-        "crosscheck_delta_pct": 0.1
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 4415916,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 4412779,
-        "delta_pct": 0.1,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "wait4_ru_maxrss_kb": 4505340,
+        "gnu_time_maxrss_kb": 4505340,
+        "sampler_largest_process_kb": 4503253,
+        "delta_pct": 0.0,
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 10905976,
-        "peak_over_ceiling_pct": 28.8
-      }
+        "headroom_kb": 10815506,
+        "peak_over_ceiling_pct": 29.4
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 4309.5,
+          "sum_vmhwm_mib": 4313.9,
+          "wall_s": 57.74
+        }
+      ]
     },
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 122.54,
-      "samples": 1455,
-      "ru_maxrss_kb": 8418580,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 120.83,
+      "samples": 1461,
+      "ru_maxrss_kb": 8521284,
+      "gnu_time_maxrss_kb": 8521284,
+      "gnu_time_wall": "00.81",
       "curve": {
         "path": "curves/ci-tier-1m.csv",
-        "sha256": "9c3748e753c16356b67c0a7fafa2ec38331fe552167a240b48c8ae5d4b6fa74e",
+        "sha256": "039dee810a3234dfbfbbe0f11b592b07f5abe24a6bdc2add20f6bcb932938914",
         "interval_ms": 10,
-        "samples": 1455,
-        "t_end_ms": 122533.2
+        "samples": 1461,
+        "t_end_ms": 120823.5
       },
       "peaks": {
-        "sum_vmhwm_kb": 8420320,
-        "tree_pss_kb": 8309776,
-        "tree_rss_kb": 8420320,
+        "sum_vmhwm_kb": 8522848,
+        "tree_pss_kb": 8420360,
+        "tree_rss_kb": 8422128,
         "at_pss": {
-          "t_ms": 91267.7,
-          "rss_kb": 8311500,
-          "pss_kb": 8309776,
-          "hwm_kb": 8420148,
+          "t_ms": 89785.4,
+          "rss_kb": 8422128,
+          "pss_kb": 8420360,
+          "hwm_kb": 8522848,
           "procs": 2,
-          "top_pss_kb": 8309607,
+          "top_pss_kb": 8420195,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_1m",
@@ -1522,12 +1557,12 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 89570.1,
-          "rss_kb": 8420320,
-          "pss_kb": 8287612,
-          "hwm_kb": 8420320,
+          "t_ms": 88102.8,
+          "rss_kb": 8392728,
+          "pss_kb": 8390932,
+          "hwm_kb": 8522848,
           "procs": 2,
-          "top_pss_kb": 8287443,
+          "top_pss_kb": 8390767,
           "top": {
             "comm": "rustc",
             "crate": "fixture_tier_1m",
@@ -1536,8 +1571,8 @@
         }
       },
       "single_process": {
-        "pid": 3225,
-        "kb": 8309607,
+        "pid": 3239,
+        "kb": 8420195,
         "label": {
           "comm": "rustc",
           "crate": "fixture_tier_1m",
@@ -1580,8 +1615,8 @@
           {
             "crate": "fixture_tier_1m",
             "arm": "fixture",
-            "peak_kb": 8418580,
-            "wall_ms": 122540.0,
+            "peak_kb": 8521284,
+            "wall_ms": 120830.0,
             "opt": null,
             "types": [
               "lib"
@@ -1591,7 +1626,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 8418580,
+        "crate_peak_sum_kb": 8521284,
         "crate_set_sha256": "fdad1020108fa12ba875015ec8838fc76f7dd75a56caf8588c9a4ca7ab4856bf"
       },
       "deps": {
@@ -1603,6 +1638,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 8223.0,
+        "sum_vmhwm_mib": 8323.1,
+        "tree_rss_mib": 8224.7,
+        "kib_per_line_tree_pss": 8.42,
+        "kib_per_line_sum_vmhwm": 8.523,
+        "crate_peak_sum_mib": 8321.6,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 1.2
       },
       "identity": {
         "id": "tier-1m",
@@ -1622,69 +1667,66 @@
         "source_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
       },
       "fingerprint": "8df8d71f2977d0c2cb0914f382d9342534f2925c0c372333f307eb3fb1585516",
-      "derived": {
-        "tree_pss_mib": 8115.0,
-        "sum_vmhwm_mib": 8223.0,
-        "tree_rss_mib": 8223.0,
-        "kib_per_line_tree_pss": 8.31,
-        "kib_per_line_sum_vmhwm": 8.42,
-        "crate_peak_sum_mib": 8221.3,
-        "crates_compiled": 1,
-        "crosscheck_delta_pct": 1.3
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 8418580,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 8309607,
-        "delta_pct": 1.3,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "wait4_ru_maxrss_kb": 8521284,
+        "gnu_time_maxrss_kb": 8521284,
+        "sampler_largest_process_kb": 8420195,
+        "delta_pct": 1.2,
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 7009148,
-        "peak_over_ceiling_pct": 54.2
-      }
+        "headroom_kb": 6898564,
+        "peak_over_ceiling_pct": 55.0
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 8115.0,
+          "sum_vmhwm_mib": 8223.0,
+          "wall_s": 122.54
+        }
+      ]
     },
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 105.11,
-      "samples": 2077,
-      "ru_maxrss_kb": 770840,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 104.13,
+      "samples": 2029,
+      "ru_maxrss_kb": 768024,
+      "gnu_time_maxrss_kb": 768024,
+      "gnu_time_wall": "44.12",
       "curve": {
         "path": "curves/ci-blueline-dev.csv",
-        "sha256": "9791b24eb18c557044bbb75e2954be22cd6d90ad95d8766f5249ad63b49ebcde",
+        "sha256": "5db91650b91a128ec6935cd224389178487dbf1dc5f27a76f7eb8cf1a8887c33",
         "interval_ms": 10,
-        "samples": 2077,
-        "t_end_ms": 105105.2
+        "samples": 2029,
+        "t_end_ms": 104126.4
       },
       "peaks": {
-        "sum_vmhwm_kb": 1663628,
-        "tree_pss_kb": 1208653,
-        "tree_rss_kb": 1638088,
+        "sum_vmhwm_kb": 1766028,
+        "tree_pss_kb": 1008744,
+        "tree_rss_kb": 1471108,
         "at_pss": {
-          "t_ms": 59137.4,
-          "rss_kb": 1638088,
-          "pss_kb": 1208653,
-          "hwm_kb": 1660040,
-          "procs": 11,
-          "top_pss_kb": 367491,
+          "t_ms": 67172.5,
+          "rss_kb": 1445756,
+          "pss_kb": 1008744,
+          "hwm_kb": 1766028,
+          "procs": 13,
+          "top_pss_kb": 366088,
           "top": {
-            "comm": "cc1",
-            "crate": null,
-            "argv_head": ""
+            "comm": "rustc",
+            "crate": "rustls",
+            "argv_head": "/home/runner/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc --crate-name rustls"
           }
         },
         "at_vmhwm": {
-          "t_ms": 67545.9,
-          "rss_kb": 1341496,
-          "pss_kb": 954207,
-          "hwm_kb": 1663628,
-          "procs": 10,
-          "top_pss_kb": 267335,
+          "t_ms": 67172.5,
+          "rss_kb": 1445756,
+          "pss_kb": 1008744,
+          "hwm_kb": 1766028,
+          "procs": 13,
+          "top_pss_kb": 366088,
           "top": {
             "comm": "rustc",
             "crate": "rustls",
@@ -1693,15 +1735,15 @@
         }
       },
       "single_process": {
-        "pid": 6910,
-        "kb": 768195,
+        "pid": 6936,
+        "kb": 763800,
         "label": {
           "comm": "rustc",
           "crate": "blueline",
           "argv_head": "/home/runner/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc --crate-name blueline"
         }
       },
-      "stderr_tail": "ng form_urlencoded v1.2.3\n   Compiling parking_lot v0.12.5\n   Compiling document-features v0.2.12\n   Compiling toml_datetime v0.6.11\n   Compiling serde_spanned v0.6.9\n   Compiling flate2 v1.1.10\n   Compiling idna v1.1.0\n   Compiling rustls-webpki v0.103.16\n   Compiling thiserror-impl v2.0.21\n   Compiling block-buffer v0.10.4\n   Compiling crypto-common v0.1.7\n   Compiling enumflags2_derive v0.7.12\n   Compiling webpki-roots v1.0.10\n   Compiling hashlink v0.12.2\n   Compiling heck v0.5.0\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling rusqlite_migration v2.7.0\n   Compiling toml_write v0.1.2\n   Compiling anyhow v1.0.104\n   Compiling option-ext v0.2.0\n   Compiling memchr v2.8.3\n   Compiling fallible-iterator v0.3.0\n   Compiling winnow v0.7.15\n   Compiling serde_json v1.0.152\n   Compiling clap_lex v1.1.0\n   Compiling strsim v0.11.1\n   Compiling subtle v2.6.1\n   Compiling clap_builder v4.6.7\n   Compiling toml_edit v0.22.27\n   Compiling rusqlite v0.41.1\n   Compiling dirs-sys v0.5.0\n   Compiling enumflags2 v0.7.12\n   Compiling clap_derive v4.6.7\n   Compiling webpki-roots v0.26.11\n   Compiling digest v0.10.7\n   Compiling url v2.5.9\n   Compiling crossterm v0.29.0\n   Compiling xattr v1.6.1\n   Compiling filetime v0.2.29\n   Compiling same-file v1.0.6\n   Compiling typed-path v0.12.3\n   Compiling unicode-segmentation v1.13.3\n   Compiling cpufeatures v0.2.17\n   Compiling base64 v0.22.1\n   Compiling fastrand v2.5.0\n   Compiling unicode-width v0.2.2\n   Compiling itoa v1.0.18\n   Compiling comfy-table v7.2.2\n   Compiling clap v4.6.7\n   Compiling tempfile v3.27.0\n   Compiling ureq v2.12.1\n   Compiling sha2 v0.10.9\n   Compiling zip v9.0.5\n   Compiling walkdir v2.5.0\n   Compiling tar v0.4.46\n   Compiling landlock v0.4.7\n   Compiling dirs v6.0.0\n   Compiling toml v0.8.23\n   Compiling similar v2.7.0\n   Compiling semver v1.0.28\n   Compiling blueline v0.4.0 (/home/runner/work/_temp/denominator/src/aeb21c7b0b01)\n    Finished `dev` profile [optimized + debuginfo] target(s) in 1m 45s\n",
+      "stderr_tail": "Compiling document-features v0.2.12\n   Compiling anstream v1.0.0\n   Compiling parking_lot v0.12.5\n   Compiling toml_datetime v0.6.11\n   Compiling serde_spanned v0.6.9\n   Compiling flate2 v1.1.10\n   Compiling idna v1.1.0\n   Compiling rustls-webpki v0.103.16\n   Compiling thiserror-impl v2.0.21\n   Compiling block-buffer v0.10.4\n   Compiling crypto-common v0.1.7\n   Compiling enumflags2_derive v0.7.12\n   Compiling webpki-roots v1.0.10\n   Compiling hashlink v0.12.2\n   Compiling rusqlite_migration v2.7.0\n   Compiling serde_json v1.0.152\n   Compiling subtle v2.6.1\n   Compiling strsim v0.11.1\n   Compiling heck v0.5.0\n   Compiling anyhow v1.0.104\n   Compiling winnow v0.7.15\n   Compiling clap_lex v1.1.0\n   Compiling memchr v2.8.3\n   Compiling option-ext v0.2.0\n   Compiling toml_write v0.1.2\n   Compiling fallible-iterator v0.3.0\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling toml_edit v0.22.27\n   Compiling dirs-sys v0.5.0\n   Compiling clap_builder v4.6.7\n   Compiling clap_derive v4.6.7\n   Compiling rusqlite v0.41.1\n   Compiling enumflags2 v0.7.12\n   Compiling webpki-roots v0.26.11\n   Compiling digest v0.10.7\n   Compiling url v2.5.9\n   Compiling crossterm v0.29.0\n   Compiling xattr v1.6.1\n   Compiling filetime v0.2.29\n   Compiling cpufeatures v0.2.17\n   Compiling fastrand v2.5.0\n   Compiling unicode-segmentation v1.13.3\n   Compiling base64 v0.22.1\n   Compiling unicode-width v0.2.2\n   Compiling itoa v1.0.18\n   Compiling same-file v1.0.6\n   Compiling typed-path v0.12.3\n   Compiling walkdir v2.5.0\n   Compiling comfy-table v7.2.2\n   Compiling zip v9.0.5\n   Compiling ureq v2.12.1\n   Compiling tempfile v3.27.0\n   Compiling sha2 v0.10.9\n   Compiling tar v0.4.46\n   Compiling landlock v0.4.7\n   Compiling clap v4.6.7\n   Compiling toml v0.8.23\n   Compiling dirs v6.0.0\n   Compiling semver v1.0.28\n   Compiling similar v2.7.0\n   Compiling blueline v0.4.0 (/home/runner/work/_temp/denominator/src/aeb21c7b0b01)\n    Finished `dev` profile [optimized + debuginfo] target(s) in 1m 44s\n",
       "stdout_tail": "",
       "id": "blueline-dev",
       "kind": "cargo",
@@ -1727,7 +1769,7 @@
         "edition": "2024"
       },
       "bytes": {
-        "target_total": 387365885,
+        "target_total": 387365886,
         "by_ext": {
           ".rlib": 194514016,
           ".rmeta": 83838106,
@@ -1737,7 +1779,7 @@
           ".o": 5336784,
           ".d": 807403,
           ".rs": 127031,
-          ".json": 105525,
+          ".json": 105526,
           ".timestamp": 8592
         },
         "cargo_lock_sha256": "18ca91c22acdccf077b1732daa70626bcd3c824950bfe62b070b42978bf48d4a",
@@ -1750,8 +1792,8 @@
           {
             "crate": "blueline",
             "arm": "dev",
-            "peak_kb": 770840,
-            "wall_ms": 20516.0,
+            "peak_kb": 768024,
+            "wall_ms": 20839.6,
             "opt": "1",
             "types": [
               "lib"
@@ -1763,8 +1805,8 @@
           {
             "crate": "rustls",
             "arm": "dev",
-            "peak_kb": 461504,
-            "wall_ms": 22898.9,
+            "peak_kb": 460888,
+            "wall_ms": 22721.5,
             "opt": "1",
             "types": [
               "lib"
@@ -1776,8 +1818,8 @@
           {
             "crate": "syn",
             "arm": "dev",
-            "peak_kb": 380496,
-            "wall_ms": 42469.7,
+            "peak_kb": 380920,
+            "wall_ms": 42152.2,
             "opt": "1",
             "types": [
               "lib"
@@ -1789,8 +1831,8 @@
           {
             "crate": "rustix",
             "arm": "dev",
-            "peak_kb": 363312,
-            "wall_ms": 4435.5,
+            "peak_kb": 363012,
+            "wall_ms": 4434.8,
             "opt": "1",
             "types": [
               "lib"
@@ -1802,8 +1844,8 @@
           {
             "crate": "clap_builder",
             "arm": "dev",
-            "peak_kb": 360416,
-            "wall_ms": 14384.4,
+            "peak_kb": 360172,
+            "wall_ms": 13604.3,
             "opt": "1",
             "types": [
               "lib"
@@ -1815,8 +1857,8 @@
           {
             "crate": "serde_derive",
             "arm": "dev",
-            "peak_kb": 352100,
-            "wall_ms": 14649.8,
+            "peak_kb": 352324,
+            "wall_ms": 14305.1,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -1828,8 +1870,8 @@
           {
             "crate": "toml_edit",
             "arm": "dev",
-            "peak_kb": 348528,
-            "wall_ms": 13194.7,
+            "peak_kb": 348864,
+            "wall_ms": 13104.0,
             "opt": "1",
             "types": [
               "lib"
@@ -1841,8 +1883,8 @@
           {
             "crate": "serde_core",
             "arm": "dev",
-            "peak_kb": 345924,
-            "wall_ms": 3040.4,
+            "peak_kb": 345636,
+            "wall_ms": 3030.9,
             "opt": "1",
             "types": [
               "lib"
@@ -1854,8 +1896,8 @@
           {
             "crate": "winnow",
             "arm": "dev",
-            "peak_kb": 329320,
-            "wall_ms": 2475.1,
+            "peak_kb": 329076,
+            "wall_ms": 2533.8,
             "opt": "1",
             "types": [
               "lib"
@@ -1867,8 +1909,8 @@
           {
             "crate": "zip",
             "arm": "dev",
-            "peak_kb": 315708,
-            "wall_ms": 3467.8,
+            "peak_kb": 315688,
+            "wall_ms": 3331.0,
             "opt": "1",
             "types": [
               "lib"
@@ -1880,8 +1922,8 @@
           {
             "crate": "clap_derive",
             "arm": "dev",
-            "peak_kb": 305336,
-            "wall_ms": 11186.9,
+            "peak_kb": 306048,
+            "wall_ms": 10706.3,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -1893,8 +1935,8 @@
           {
             "crate": "cc",
             "arm": "dev",
-            "peak_kb": 303928,
-            "wall_ms": 6519.0,
+            "peak_kb": 303836,
+            "wall_ms": 6364.8,
             "opt": "1",
             "types": [
               "lib"
@@ -1906,8 +1948,8 @@
           {
             "crate": "ureq",
             "arm": "dev",
-            "peak_kb": 301328,
-            "wall_ms": 6473.0,
+            "peak_kb": 301428,
+            "wall_ms": 6703.1,
             "opt": "1",
             "types": [
               "lib"
@@ -1919,8 +1961,8 @@
           {
             "crate": "rusqlite",
             "arm": "dev",
-            "peak_kb": 293004,
-            "wall_ms": 3493.8,
+            "peak_kb": 293172,
+            "wall_ms": 2992.0,
             "opt": "1",
             "types": [
               "lib"
@@ -1932,8 +1974,8 @@
           {
             "crate": "thiserror_impl",
             "arm": "dev",
-            "peak_kb": 288356,
-            "wall_ms": 9196.5,
+            "peak_kb": 288444,
+            "wall_ms": 9527.7,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -1945,8 +1987,8 @@
           {
             "crate": "typed_path",
             "arm": "dev",
-            "peak_kb": 284168,
-            "wall_ms": 3416.1,
+            "peak_kb": 284088,
+            "wall_ms": 3679.9,
             "opt": "1",
             "types": [
               "lib"
@@ -1958,8 +2000,8 @@
           {
             "crate": "ring",
             "arm": "dev",
-            "peak_kb": 283500,
-            "wall_ms": 5837.4,
+            "peak_kb": 283780,
+            "wall_ms": 6796.3,
             "opt": "1",
             "types": [
               "lib"
@@ -1971,8 +2013,8 @@
           {
             "crate": "serde_json",
             "arm": "dev",
-            "peak_kb": 281772,
-            "wall_ms": 3118.9,
+            "peak_kb": 282108,
+            "wall_ms": 3539.4,
             "opt": "1",
             "types": [
               "lib"
@@ -1984,8 +2026,8 @@
           {
             "crate": "zerovec_derive",
             "arm": "dev",
-            "peak_kb": 276464,
-            "wall_ms": 5010.2,
+            "peak_kb": 276684,
+            "wall_ms": 4617.0,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -1997,8 +2039,8 @@
           {
             "crate": "icu_properties",
             "arm": "dev",
-            "peak_kb": 274300,
-            "wall_ms": 2592.5,
+            "peak_kb": 274488,
+            "wall_ms": 2261.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2010,8 +2052,8 @@
           {
             "crate": "url",
             "arm": "dev",
-            "peak_kb": 269552,
-            "wall_ms": 3003.6,
+            "peak_kb": 269636,
+            "wall_ms": 2964.9,
             "opt": "1",
             "types": [
               "lib"
@@ -2021,23 +2063,10 @@
             "exit": 0
           },
           {
-            "crate": "libc",
-            "arm": "dev",
-            "peak_kb": 268548,
-            "wall_ms": 1184.4,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "d017e30400dd9634",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "sha2",
             "arm": "dev",
-            "peak_kb": 268320,
-            "wall_ms": 1722.7,
+            "peak_kb": 268208,
+            "wall_ms": 1639.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2049,8 +2078,8 @@
           {
             "crate": "tar",
             "arm": "dev",
-            "peak_kb": 267812,
-            "wall_ms": 3177.9,
+            "peak_kb": 267936,
+            "wall_ms": 3099.7,
             "opt": "1",
             "types": [
               "lib"
@@ -2060,10 +2089,23 @@
             "exit": 0
           },
           {
+            "crate": "libc",
+            "arm": "dev",
+            "peak_kb": 267344,
+            "wall_ms": 1356.5,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "d017e30400dd9634",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "memchr",
             "arm": "dev",
-            "peak_kb": 266456,
-            "wall_ms": 1700.5,
+            "peak_kb": 266552,
+            "wall_ms": 1643.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2075,8 +2117,8 @@
           {
             "crate": "similar",
             "arm": "dev",
-            "peak_kb": 265936,
-            "wall_ms": 2067.6,
+            "peak_kb": 265764,
+            "wall_ms": 1850.5,
             "opt": "1",
             "types": [
               "lib"
@@ -2088,8 +2130,8 @@
           {
             "crate": "idna",
             "arm": "dev",
-            "peak_kb": 265532,
-            "wall_ms": 3279.9,
+            "peak_kb": 265700,
+            "wall_ms": 2863.3,
             "opt": "1",
             "types": [
               "lib"
@@ -2101,8 +2143,8 @@
           {
             "crate": "webpki",
             "arm": "dev",
-            "peak_kb": 264556,
-            "wall_ms": 3670.4,
+            "peak_kb": 264240,
+            "wall_ms": 3632.9,
             "opt": "1",
             "types": [
               "lib"
@@ -2114,8 +2156,8 @@
           {
             "crate": "toml",
             "arm": "dev",
-            "peak_kb": 261936,
-            "wall_ms": 1951.1,
+            "peak_kb": 262360,
+            "wall_ms": 2356.2,
             "opt": "1",
             "types": [
               "lib"
@@ -2127,8 +2169,8 @@
           {
             "crate": "comfy_table",
             "arm": "dev",
-            "peak_kb": 261740,
-            "wall_ms": 3533.8,
+            "peak_kb": 262164,
+            "wall_ms": 3272.7,
             "opt": "1",
             "types": [
               "lib"
@@ -2140,8 +2182,8 @@
           {
             "crate": "yoke_derive",
             "arm": "dev",
-            "peak_kb": 260208,
-            "wall_ms": 4781.5,
+            "peak_kb": 260012,
+            "wall_ms": 5007.2,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -2153,8 +2195,8 @@
           {
             "crate": "zerofrom_derive",
             "arm": "dev",
-            "peak_kb": 259964,
-            "wall_ms": 6076.3,
+            "peak_kb": 259924,
+            "wall_ms": 6002.7,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -2166,8 +2208,8 @@
           {
             "crate": "crossterm",
             "arm": "dev",
-            "peak_kb": 259652,
-            "wall_ms": 1184.7,
+            "peak_kb": 259820,
+            "wall_ms": 1355.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2179,8 +2221,8 @@
           {
             "crate": "synstructure",
             "arm": "dev",
-            "peak_kb": 259464,
-            "wall_ms": 3244.6,
+            "peak_kb": 258956,
+            "wall_ms": 3255.7,
             "opt": "1",
             "types": [
               "lib"
@@ -2192,8 +2234,8 @@
           {
             "crate": "vcpkg",
             "arm": "dev",
-            "peak_kb": 258108,
-            "wall_ms": 3447.2,
+            "peak_kb": 258044,
+            "wall_ms": 3455.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2205,8 +2247,8 @@
           {
             "crate": "indexmap",
             "arm": "dev",
-            "peak_kb": 257964,
-            "wall_ms": 1095.7,
+            "peak_kb": 257588,
+            "wall_ms": 843.7,
             "opt": "1",
             "types": [
               "lib"
@@ -2218,8 +2260,8 @@
           {
             "crate": "proc_macro2",
             "arm": "dev",
-            "peak_kb": 256632,
-            "wall_ms": 2736.9,
+            "peak_kb": 256580,
+            "wall_ms": 2512.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2231,8 +2273,8 @@
           {
             "crate": "displaydoc",
             "arm": "dev",
-            "peak_kb": 253304,
-            "wall_ms": 3731.3,
+            "peak_kb": 253132,
+            "wall_ms": 3849.8,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -2244,8 +2286,8 @@
           {
             "crate": "pkg_config",
             "arm": "dev",
-            "peak_kb": 252860,
-            "wall_ms": 1952.0,
+            "peak_kb": 252848,
+            "wall_ms": 2071.5,
             "opt": "1",
             "types": [
               "lib"
@@ -2257,8 +2299,8 @@
           {
             "crate": "landlock",
             "arm": "dev",
-            "peak_kb": 251668,
-            "wall_ms": 713.5,
+            "peak_kb": 252144,
+            "wall_ms": 692.7,
             "opt": "1",
             "types": [
               "lib"
@@ -2270,8 +2312,8 @@
           {
             "crate": "serde",
             "arm": "dev",
-            "peak_kb": 251660,
-            "wall_ms": 835.0,
+            "peak_kb": 251976,
+            "wall_ms": 760.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2283,8 +2325,8 @@
           {
             "crate": "enumflags2_derive",
             "arm": "dev",
-            "peak_kb": 249368,
-            "wall_ms": 1939.7,
+            "peak_kb": 248936,
+            "wall_ms": 1776.0,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -2296,8 +2338,8 @@
           {
             "crate": "document_features",
             "arm": "dev",
-            "peak_kb": 248492,
-            "wall_ms": 1573.4,
+            "peak_kb": 248532,
+            "wall_ms": 1784.1,
             "opt": "1",
             "types": [
               "proc-macro"
@@ -2309,8 +2351,8 @@
           {
             "crate": "litrs",
             "arm": "dev",
-            "peak_kb": 247420,
-            "wall_ms": 1466.4,
+            "peak_kb": 247108,
+            "wall_ms": 1541.3,
             "opt": "1",
             "types": [
               "lib"
@@ -2322,8 +2364,8 @@
           {
             "crate": "flate2",
             "arm": "dev",
-            "peak_kb": 246048,
-            "wall_ms": 761.5,
+            "peak_kb": 246108,
+            "wall_ms": 639.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2335,8 +2377,8 @@
           {
             "crate": "rustls_pki_types",
             "arm": "dev",
-            "peak_kb": 245732,
-            "wall_ms": 1048.7,
+            "peak_kb": 245904,
+            "wall_ms": 1156.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2348,8 +2390,8 @@
           {
             "crate": "rusqlite_migration",
             "arm": "dev",
-            "peak_kb": 244500,
-            "wall_ms": 1074.1,
+            "peak_kb": 244360,
+            "wall_ms": 1046.3,
             "opt": "1",
             "types": [
               "lib"
@@ -2361,8 +2403,8 @@
           {
             "crate": "tempfile",
             "arm": "dev",
-            "peak_kb": 243028,
-            "wall_ms": 1084.8,
+            "peak_kb": 243036,
+            "wall_ms": 1100.2,
             "opt": "1",
             "types": [
               "lib"
@@ -2374,8 +2416,8 @@
           {
             "crate": "parking_lot",
             "arm": "dev",
-            "peak_kb": 240424,
-            "wall_ms": 1229.5,
+            "peak_kb": 240428,
+            "wall_ms": 1174.9,
             "opt": "1",
             "types": [
               "lib"
@@ -2387,8 +2429,8 @@
           {
             "crate": "build_script:ring",
             "arm": "dev",
-            "peak_kb": 239824,
-            "wall_ms": 1476.2,
+            "peak_kb": 239632,
+            "wall_ms": 1509.8,
             "opt": "1",
             "types": [
               "bin"
@@ -2400,8 +2442,8 @@
           {
             "crate": "icu_locale_core",
             "arm": "dev",
-            "peak_kb": 238304,
-            "wall_ms": 3374.0,
+            "peak_kb": 238560,
+            "wall_ms": 3631.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2413,8 +2455,8 @@
           {
             "crate": "strsim",
             "arm": "dev",
-            "peak_kb": 237768,
-            "wall_ms": 772.9,
+            "peak_kb": 237796,
+            "wall_ms": 775.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2426,8 +2468,8 @@
           {
             "crate": "anyhow",
             "arm": "dev",
-            "peak_kb": 237720,
-            "wall_ms": 702.3,
+            "peak_kb": 237084,
+            "wall_ms": 731.9,
             "opt": "1",
             "types": [
               "lib"
@@ -2439,8 +2481,8 @@
           {
             "crate": "toml_datetime",
             "arm": "dev",
-            "peak_kb": 236704,
-            "wall_ms": 488.3,
+            "peak_kb": 236828,
+            "wall_ms": 516.9,
             "opt": "1",
             "types": [
               "lib"
@@ -2452,8 +2494,8 @@
           {
             "crate": "anstream",
             "arm": "dev",
-            "peak_kb": 236656,
-            "wall_ms": 591.1,
+            "peak_kb": 236800,
+            "wall_ms": 478.2,
             "opt": "1",
             "types": [
               "lib"
@@ -2465,8 +2507,8 @@
           {
             "crate": "base64",
             "arm": "dev",
-            "peak_kb": 236616,
-            "wall_ms": 523.0,
+            "peak_kb": 236736,
+            "wall_ms": 479.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2476,49 +2518,10 @@
             "exit": 0
           },
           {
-            "crate": "parking_lot_core",
-            "arm": "dev",
-            "peak_kb": 235752,
-            "wall_ms": 521.5,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "4745caf6805ec859",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "semver",
-            "arm": "dev",
-            "peak_kb": 235676,
-            "wall_ms": 736.2,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "db21f02e6d0c8c35",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "dirs_sys",
-            "arm": "dev",
-            "peak_kb": 235572,
-            "wall_ms": 707.9,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "a9c3009ac6de6d59",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "xattr",
             "arm": "dev",
-            "peak_kb": 235448,
-            "wall_ms": 858.3,
+            "peak_kb": 235708,
+            "wall_ms": 810.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2528,10 +2531,49 @@
             "exit": 0
           },
           {
+            "crate": "dirs_sys",
+            "arm": "dev",
+            "peak_kb": 235596,
+            "wall_ms": 648.2,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "a9c3009ac6de6d59",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "semver",
+            "arm": "dev",
+            "peak_kb": 235568,
+            "wall_ms": 607.6,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "db21f02e6d0c8c35",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "parking_lot_core",
+            "arm": "dev",
+            "peak_kb": 235560,
+            "wall_ms": 326.8,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "4745caf6805ec859",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "build_script:libsqlite3-sys",
             "arm": "dev",
-            "peak_kb": 234312,
-            "wall_ms": 594.3,
+            "peak_kb": 234528,
+            "wall_ms": 564.6,
             "opt": "1",
             "types": [
               "bin"
@@ -2543,8 +2585,8 @@
           {
             "crate": "version_check",
             "arm": "dev",
-            "peak_kb": 233684,
-            "wall_ms": 1277.2,
+            "peak_kb": 233756,
+            "wall_ms": 1126.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2556,8 +2598,8 @@
           {
             "crate": "quote",
             "arm": "dev",
-            "peak_kb": 233528,
-            "wall_ms": 655.4,
+            "peak_kb": 233612,
+            "wall_ms": 545.1,
             "opt": "1",
             "types": [
               "lib"
@@ -2569,8 +2611,8 @@
           {
             "crate": "crc32fast",
             "arm": "dev",
-            "peak_kb": 231884,
-            "wall_ms": 416.2,
+            "peak_kb": 232232,
+            "wall_ms": 266.0,
             "opt": "1",
             "types": [
               "lib"
@@ -2582,8 +2624,8 @@
           {
             "crate": "build_script:rustix",
             "arm": "dev",
-            "peak_kb": 231836,
-            "wall_ms": 577.0,
+            "peak_kb": 231708,
+            "wall_ms": 741.5,
             "opt": "1",
             "types": [
               "bin"
@@ -2595,8 +2637,8 @@
           {
             "crate": "find_msvc_tools",
             "arm": "dev",
-            "peak_kb": 230760,
-            "wall_ms": 581.9,
+            "peak_kb": 230500,
+            "wall_ms": 588.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2606,23 +2648,10 @@
             "exit": 0
           },
           {
-            "crate": "build_script:libc",
-            "arm": "dev",
-            "peak_kb": 230232,
-            "wall_ms": 829.4,
-            "opt": "1",
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "f572198f08be78e2",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "walkdir",
             "arm": "dev",
-            "peak_kb": 230184,
-            "wall_ms": 892.5,
+            "peak_kb": 230364,
+            "wall_ms": 805.2,
             "opt": "1",
             "types": [
               "lib"
@@ -2632,10 +2661,23 @@
             "exit": 0
           },
           {
+            "crate": "build_script:libc",
+            "arm": "dev",
+            "peak_kb": 230096,
+            "wall_ms": 835.2,
+            "opt": "1",
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "f572198f08be78e2",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "filetime",
             "arm": "dev",
-            "peak_kb": 229464,
-            "wall_ms": 297.3,
+            "peak_kb": 229252,
+            "wall_ms": 297.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2648,7 +2690,7 @@
             "crate": "clap_lex",
             "arm": "dev",
             "peak_kb": 228600,
-            "wall_ms": 432.9,
+            "wall_ms": 369.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2660,8 +2702,8 @@
           {
             "crate": "hashbrown",
             "arm": "dev",
-            "peak_kb": 227496,
-            "wall_ms": 742.7,
+            "peak_kb": 227320,
+            "wall_ms": 851.3,
             "opt": "1",
             "types": [
               "lib"
@@ -2673,8 +2715,8 @@
           {
             "crate": "bitflags",
             "arm": "dev",
-            "peak_kb": 226640,
-            "wall_ms": 366.2,
+            "peak_kb": 227000,
+            "wall_ms": 520.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2684,23 +2726,10 @@
             "exit": 0
           },
           {
-            "crate": "anstyle",
-            "arm": "dev",
-            "peak_kb": 226320,
-            "wall_ms": 252.1,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "d5e7861e45a9c1b8",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "build_script:proc-macro2",
             "arm": "dev",
-            "peak_kb": 226240,
-            "wall_ms": 419.7,
+            "peak_kb": 226620,
+            "wall_ms": 422.8,
             "opt": "1",
             "types": [
               "bin"
@@ -2712,8 +2741,8 @@
           {
             "crate": "icu_normalizer",
             "arm": "dev",
-            "peak_kb": 226048,
-            "wall_ms": 1491.6,
+            "peak_kb": 226280,
+            "wall_ms": 1560.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2725,8 +2754,8 @@
           {
             "crate": "fastrand",
             "arm": "dev",
-            "peak_kb": 225684,
-            "wall_ms": 281.3,
+            "peak_kb": 225972,
+            "wall_ms": 237.6,
             "opt": "1",
             "types": [
               "lib"
@@ -2736,10 +2765,23 @@
             "exit": 0
           },
           {
+            "crate": "anstyle",
+            "arm": "dev",
+            "peak_kb": 225836,
+            "wall_ms": 278.5,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "d5e7861e45a9c1b8",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "shlex",
             "arm": "dev",
-            "peak_kb": 225668,
-            "wall_ms": 275.4,
+            "peak_kb": 225420,
+            "wall_ms": 271.6,
             "opt": "1",
             "types": [
               "lib"
@@ -2751,8 +2793,8 @@
           {
             "crate": "build_script:thiserror",
             "arm": "dev",
-            "peak_kb": 224884,
-            "wall_ms": 816.3,
+            "peak_kb": 225008,
+            "wall_ms": 695.6,
             "opt": "1",
             "types": [
               "bin"
@@ -2762,23 +2804,10 @@
             "exit": 0
           },
           {
-            "crate": "build_script:anyhow",
-            "arm": "dev",
-            "peak_kb": 224600,
-            "wall_ms": 455.8,
-            "opt": "1",
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "42a28d8bb860eb58",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "percent_encoding",
             "arm": "dev",
-            "peak_kb": 224344,
-            "wall_ms": 256.5,
+            "peak_kb": 224516,
+            "wall_ms": 235.0,
             "opt": "1",
             "types": [
               "lib"
@@ -2788,10 +2817,23 @@
             "exit": 0
           },
           {
+            "crate": "build_script:anyhow",
+            "arm": "dev",
+            "peak_kb": 224216,
+            "wall_ms": 426.8,
+            "opt": "1",
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "42a28d8bb860eb58",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "build_script:serde_core",
             "arm": "dev",
-            "peak_kb": 223944,
-            "wall_ms": 437.9,
+            "peak_kb": 223860,
+            "wall_ms": 498.9,
             "opt": "1",
             "types": [
               "bin"
@@ -2801,49 +2843,10 @@
             "exit": 0
           },
           {
-            "crate": "build_script:serde",
-            "arm": "dev",
-            "peak_kb": 223484,
-            "wall_ms": 545.1,
-            "opt": "1",
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "c11a465e4dfb244c",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "form_urlencoded",
-            "arm": "dev",
-            "peak_kb": 223244,
-            "wall_ms": 223.6,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "25daf9ca2b02f7ac",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "toml_write",
-            "arm": "dev",
-            "peak_kb": 223008,
-            "wall_ms": 281.6,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "62c0451b92790152",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "typenum",
             "arm": "dev",
-            "peak_kb": 222480,
-            "wall_ms": 769.9,
+            "peak_kb": 223600,
+            "wall_ms": 899.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2853,10 +2856,49 @@
             "exit": 0
           },
           {
+            "crate": "build_script:serde",
+            "arm": "dev",
+            "peak_kb": 223484,
+            "wall_ms": 413.3,
+            "opt": "1",
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "c11a465e4dfb244c",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "toml_write",
+            "arm": "dev",
+            "peak_kb": 223268,
+            "wall_ms": 241.8,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "62c0451b92790152",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "form_urlencoded",
+            "arm": "dev",
+            "peak_kb": 223224,
+            "wall_ms": 299.8,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "25daf9ca2b02f7ac",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "build_script:rusqlite_migration",
             "arm": "dev",
-            "peak_kb": 222012,
-            "wall_ms": 376.5,
+            "peak_kb": 221848,
+            "wall_ms": 354.3,
             "opt": "1",
             "types": [
               "bin"
@@ -2868,8 +2910,8 @@
           {
             "crate": "miniz_oxide",
             "arm": "dev",
-            "peak_kb": 221696,
-            "wall_ms": 1936.4,
+            "peak_kb": 221540,
+            "wall_ms": 1867.4,
             "opt": "1",
             "types": [
               "lib"
@@ -2881,8 +2923,8 @@
           {
             "crate": "once_cell",
             "arm": "dev",
-            "peak_kb": 221036,
-            "wall_ms": 304.7,
+            "peak_kb": 221240,
+            "wall_ms": 224.2,
             "opt": "1",
             "types": [
               "lib"
@@ -2894,8 +2936,8 @@
           {
             "crate": "build_script:zmij",
             "arm": "dev",
-            "peak_kb": 220984,
-            "wall_ms": 380.5,
+            "peak_kb": 220988,
+            "wall_ms": 316.2,
             "opt": "1",
             "types": [
               "bin"
@@ -2907,8 +2949,8 @@
           {
             "crate": "digest",
             "arm": "dev",
-            "peak_kb": 220944,
-            "wall_ms": 184.5,
+            "peak_kb": 220716,
+            "wall_ms": 202.5,
             "opt": "1",
             "types": [
               "lib"
@@ -2920,8 +2962,8 @@
           {
             "crate": "build_script:crc32fast",
             "arm": "dev",
-            "peak_kb": 220348,
-            "wall_ms": 333.9,
+            "peak_kb": 220304,
+            "wall_ms": 283.9,
             "opt": "1",
             "types": [
               "bin"
@@ -2933,8 +2975,8 @@
           {
             "crate": "build_script:quote",
             "arm": "dev",
-            "peak_kb": 220268,
-            "wall_ms": 352.0,
+            "peak_kb": 220220,
+            "wall_ms": 317.6,
             "opt": "1",
             "types": [
               "bin"
@@ -2946,8 +2988,8 @@
           {
             "crate": "build_script:parking_lot_core",
             "arm": "dev",
-            "peak_kb": 219416,
-            "wall_ms": 244.7,
+            "peak_kb": 219452,
+            "wall_ms": 273.2,
             "opt": "1",
             "types": [
               "bin"
@@ -2959,8 +3001,8 @@
           {
             "crate": "build_script:getrandom",
             "arm": "dev",
-            "peak_kb": 219132,
-            "wall_ms": 228.5,
+            "peak_kb": 219276,
+            "wall_ms": 267.2,
             "opt": "1",
             "types": [
               "bin"
@@ -2972,8 +3014,8 @@
           {
             "crate": "same_file",
             "arm": "dev",
-            "peak_kb": 218996,
-            "wall_ms": 211.3,
+            "peak_kb": 219128,
+            "wall_ms": 184.7,
             "opt": "1",
             "types": [
               "lib"
@@ -2985,8 +3027,8 @@
           {
             "crate": "serde_spanned",
             "arm": "dev",
-            "peak_kb": 217144,
-            "wall_ms": 95.9,
+            "peak_kb": 217064,
+            "wall_ms": 151.8,
             "opt": "1",
             "types": [
               "lib"
@@ -2998,8 +3040,8 @@
           {
             "crate": "linux_raw_sys",
             "arm": "dev",
-            "peak_kb": 216252,
-            "wall_ms": 446.6,
+            "peak_kb": 215816,
+            "wall_ms": 474.0,
             "opt": "1",
             "types": [
               "lib"
@@ -3011,8 +3053,8 @@
           {
             "crate": "zerovec",
             "arm": "dev",
-            "peak_kb": 213160,
-            "wall_ms": 617.6,
+            "peak_kb": 213336,
+            "wall_ms": 815.3,
             "opt": "1",
             "types": [
               "lib"
@@ -3024,8 +3066,8 @@
           {
             "crate": "icu_collections",
             "arm": "dev",
-            "peak_kb": 212484,
-            "wall_ms": 950.4,
+            "peak_kb": 212668,
+            "wall_ms": 1103.9,
             "opt": "1",
             "types": [
               "lib"
@@ -3037,8 +3079,8 @@
           {
             "crate": "unicode_segmentation",
             "arm": "dev",
-            "peak_kb": 210072,
-            "wall_ms": 824.4,
+            "peak_kb": 209876,
+            "wall_ms": 644.7,
             "opt": "1",
             "types": [
               "lib"
@@ -3050,8 +3092,8 @@
           {
             "crate": "icu_provider",
             "arm": "dev",
-            "peak_kb": 206832,
-            "wall_ms": 719.1,
+            "peak_kb": 206936,
+            "wall_ms": 491.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3063,8 +3105,8 @@
           {
             "crate": "crypto_common",
             "arm": "dev",
-            "peak_kb": 206336,
-            "wall_ms": 90.4,
+            "peak_kb": 206308,
+            "wall_ms": 79.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3076,8 +3118,8 @@
           {
             "crate": "build_script:serde_json",
             "arm": "dev",
-            "peak_kb": 202484,
-            "wall_ms": 152.9,
+            "peak_kb": 202620,
+            "wall_ms": 155.1,
             "opt": "1",
             "types": [
               "bin"
@@ -3087,62 +3129,10 @@
             "exit": 0
           },
           {
-            "crate": "anstyle_query",
-            "arm": "dev",
-            "peak_kb": 201688,
-            "wall_ms": 83.9,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "d787ba40695f55bb",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "unicode_width",
-            "arm": "dev",
-            "peak_kb": 201592,
-            "wall_ms": 360.7,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "a586cd09b1b97f37",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "dirs",
-            "arm": "dev",
-            "peak_kb": 201276,
-            "wall_ms": 108.8,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "7efa6833b04db9a7",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "build_script:icu_properties_data",
-            "arm": "dev",
-            "peak_kb": 201084,
-            "wall_ms": 167.6,
-            "opt": "1",
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "9a7d8b235af639d2",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "build_script:icu_normalizer_data",
             "arm": "dev",
-            "peak_kb": 201072,
-            "wall_ms": 139.6,
+            "peak_kb": 202092,
+            "wall_ms": 147.5,
             "opt": "1",
             "types": [
               "bin"
@@ -3152,10 +3142,62 @@
             "exit": 0
           },
           {
+            "crate": "anstyle_query",
+            "arm": "dev",
+            "peak_kb": 201740,
+            "wall_ms": 64.9,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "d787ba40695f55bb",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "dirs",
+            "arm": "dev",
+            "peak_kb": 201272,
+            "wall_ms": 122.0,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "7efa6833b04db9a7",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "unicode_width",
+            "arm": "dev",
+            "peak_kb": 201216,
+            "wall_ms": 262.1,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "a586cd09b1b97f37",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "build_script:icu_properties_data",
+            "arm": "dev",
+            "peak_kb": 201148,
+            "wall_ms": 186.8,
+            "opt": "1",
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "9a7d8b235af639d2",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "zmij",
             "arm": "dev",
-            "peak_kb": 201056,
-            "wall_ms": 579.7,
+            "peak_kb": 201104,
+            "wall_ms": 432.8,
             "opt": "1",
             "types": [
               "lib"
@@ -3167,8 +3209,8 @@
           {
             "crate": "generic_array",
             "arm": "dev",
-            "peak_kb": 200524,
-            "wall_ms": 658.7,
+            "peak_kb": 200108,
+            "wall_ms": 662.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3180,8 +3222,8 @@
           {
             "crate": "zerotrie",
             "arm": "dev",
-            "peak_kb": 198728,
-            "wall_ms": 628.2,
+            "peak_kb": 199036,
+            "wall_ms": 458.0,
             "opt": "1",
             "types": [
               "lib"
@@ -3193,8 +3235,8 @@
           {
             "crate": "build_script:generic-array",
             "arm": "dev",
-            "peak_kb": 196316,
-            "wall_ms": 107.1,
+            "peak_kb": 196184,
+            "wall_ms": 141.2,
             "opt": "1",
             "types": [
               "bin"
@@ -3204,23 +3246,10 @@
             "exit": 0
           },
           {
-            "crate": "simd_adler32",
-            "arm": "dev",
-            "peak_kb": 195204,
-            "wall_ms": 460.2,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "54674867962ba983",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "zeroize",
             "arm": "dev",
-            "peak_kb": 194944,
-            "wall_ms": 238.2,
+            "peak_kb": 195372,
+            "wall_ms": 166.2,
             "opt": "1",
             "types": [
               "lib"
@@ -3230,10 +3259,23 @@
             "exit": 0
           },
           {
+            "crate": "simd_adler32",
+            "arm": "dev",
+            "peak_kb": 195176,
+            "wall_ms": 439.0,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "54674867962ba983",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "heck",
             "arm": "dev",
-            "peak_kb": 194740,
-            "wall_ms": 767.7,
+            "peak_kb": 194960,
+            "wall_ms": 769.3,
             "opt": "1",
             "types": [
               "lib"
@@ -3243,23 +3285,10 @@
             "exit": 0
           },
           {
-            "crate": "anstyle_parse",
-            "arm": "dev",
-            "peak_kb": 191172,
-            "wall_ms": 187.5,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "9b9b28acbff3cae7",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "webpki_roots",
             "arm": "dev",
-            "peak_kb": 191164,
-            "wall_ms": 123.3,
+            "peak_kb": 191156,
+            "wall_ms": 123.7,
             "opt": "1",
             "types": [
               "lib"
@@ -3271,8 +3300,8 @@
           {
             "crate": "smallvec",
             "arm": "dev",
-            "peak_kb": 191124,
-            "wall_ms": 175.5,
+            "peak_kb": 190984,
+            "wall_ms": 190.7,
             "opt": "1",
             "types": [
               "lib"
@@ -3282,10 +3311,23 @@
             "exit": 0
           },
           {
+            "crate": "anstyle_parse",
+            "arm": "dev",
+            "peak_kb": 190888,
+            "wall_ms": 181.7,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "9b9b28acbff3cae7",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "hashlink",
             "arm": "dev",
-            "peak_kb": 189884,
-            "wall_ms": 319.6,
+            "peak_kb": 190140,
+            "wall_ms": 336.5,
             "opt": "1",
             "types": [
               "lib"
@@ -3297,8 +3339,8 @@
           {
             "crate": "getrandom",
             "arm": "dev",
-            "peak_kb": 189324,
-            "wall_ms": 453.4,
+            "peak_kb": 189580,
+            "wall_ms": 379.4,
             "opt": "1",
             "types": [
               "lib"
@@ -3310,8 +3352,8 @@
           {
             "crate": "build_script:rustls",
             "arm": "dev",
-            "peak_kb": 188632,
-            "wall_ms": 111.7,
+            "peak_kb": 188700,
+            "wall_ms": 124.9,
             "opt": "1",
             "types": [
               "bin"
@@ -3323,8 +3365,8 @@
           {
             "crate": "tinystr",
             "arm": "dev",
-            "peak_kb": 188456,
-            "wall_ms": 218.8,
+            "peak_kb": 188280,
+            "wall_ms": 204.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3336,8 +3378,8 @@
           {
             "crate": "fallible_iterator",
             "arm": "dev",
-            "peak_kb": 187604,
-            "wall_ms": 346.2,
+            "peak_kb": 187384,
+            "wall_ms": 361.2,
             "opt": "1",
             "types": [
               "lib"
@@ -3349,8 +3391,8 @@
           {
             "crate": "idna_adapter",
             "arm": "dev",
-            "peak_kb": 186420,
-            "wall_ms": 125.1,
+            "peak_kb": 186520,
+            "wall_ms": 121.8,
             "opt": "1",
             "types": [
               "lib"
@@ -3362,8 +3404,8 @@
           {
             "crate": "option_ext",
             "arm": "dev",
-            "peak_kb": 186420,
-            "wall_ms": 73.0,
+            "peak_kb": 186260,
+            "wall_ms": 62.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3373,23 +3415,10 @@
             "exit": 0
           },
           {
-            "crate": "thiserror",
-            "arm": "dev",
-            "peak_kb": 185860,
-            "wall_ms": 60.4,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "02264a74e5b17538",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "libsqlite3_sys",
             "arm": "dev",
-            "peak_kb": 185724,
-            "wall_ms": 191.6,
+            "peak_kb": 186236,
+            "wall_ms": 193.8,
             "opt": "1",
             "types": [
               "lib"
@@ -3399,10 +3428,23 @@
             "exit": 0
           },
           {
+            "crate": "thiserror",
+            "arm": "dev",
+            "peak_kb": 186116,
+            "wall_ms": 94.7,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "02264a74e5b17538",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "is_terminal_polyfill",
             "arm": "dev",
-            "peak_kb": 185136,
-            "wall_ms": 61.6,
+            "peak_kb": 185152,
+            "wall_ms": 66.3,
             "opt": "1",
             "types": [
               "lib"
@@ -3412,10 +3454,23 @@
             "exit": 0
           },
           {
+            "crate": "writeable",
+            "arm": "dev",
+            "peak_kb": 183088,
+            "wall_ms": 227.2,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "5813fefc0fad3e84",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "foldhash",
             "arm": "dev",
-            "peak_kb": 183024,
-            "wall_ms": 176.2,
+            "peak_kb": 182896,
+            "wall_ms": 212.7,
             "opt": "1",
             "types": [
               "lib"
@@ -3427,8 +3482,8 @@
           {
             "crate": "log",
             "arm": "dev",
-            "peak_kb": 182836,
-            "wall_ms": 201.5,
+            "peak_kb": 182776,
+            "wall_ms": 234.0,
             "opt": "1",
             "types": [
               "lib"
@@ -3438,23 +3493,10 @@
             "exit": 0
           },
           {
-            "crate": "writeable",
-            "arm": "dev",
-            "peak_kb": 182732,
-            "wall_ms": 269.1,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "5813fefc0fad3e84",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "enumflags2",
             "arm": "dev",
-            "peak_kb": 182212,
-            "wall_ms": 149.9,
+            "peak_kb": 182384,
+            "wall_ms": 163.8,
             "opt": "1",
             "types": [
               "lib"
@@ -3466,8 +3508,8 @@
           {
             "crate": "potential_utf",
             "arm": "dev",
-            "peak_kb": 182120,
-            "wall_ms": 215.4,
+            "peak_kb": 182336,
+            "wall_ms": 155.5,
             "opt": "1",
             "types": [
               "lib"
@@ -3479,8 +3521,8 @@
           {
             "crate": "itoa",
             "arm": "dev",
-            "peak_kb": 181604,
-            "wall_ms": 262.2,
+            "peak_kb": 181452,
+            "wall_ms": 247.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3492,8 +3534,8 @@
           {
             "crate": "lock_api",
             "arm": "dev",
-            "peak_kb": 180360,
-            "wall_ms": 211.4,
+            "peak_kb": 180556,
+            "wall_ms": 350.6,
             "opt": "1",
             "types": [
               "lib"
@@ -3503,23 +3545,10 @@
             "exit": 0
           },
           {
-            "crate": "utf8_iter",
-            "arm": "dev",
-            "peak_kb": 177704,
-            "wall_ms": 133.7,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "0eb27771fc6c1c29",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "block_buffer",
             "arm": "dev",
-            "peak_kb": 177560,
-            "wall_ms": 141.2,
+            "peak_kb": 177628,
+            "wall_ms": 100.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3531,8 +3560,8 @@
           {
             "crate": "adler2",
             "arm": "dev",
-            "peak_kb": 177200,
-            "wall_ms": 152.7,
+            "peak_kb": 177612,
+            "wall_ms": 132.6,
             "opt": "1",
             "types": [
               "lib"
@@ -3542,10 +3571,23 @@
             "exit": 0
           },
           {
+            "crate": "utf8_iter",
+            "arm": "dev",
+            "peak_kb": 177548,
+            "wall_ms": 135.6,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "0eb27771fc6c1c29",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "subtle",
             "arm": "dev",
-            "peak_kb": 174188,
-            "wall_ms": 154.2,
+            "peak_kb": 173808,
+            "wall_ms": 115.6,
             "opt": "1",
             "types": [
               "lib"
@@ -3557,8 +3599,8 @@
           {
             "crate": "untrusted",
             "arm": "dev",
-            "peak_kb": 172464,
-            "wall_ms": 78.5,
+            "peak_kb": 171960,
+            "wall_ms": 106.0,
             "opt": "1",
             "types": [
               "lib"
@@ -3568,23 +3610,10 @@
             "exit": 0
           },
           {
-            "crate": "unicode_ident",
-            "arm": "dev",
-            "peak_kb": 171720,
-            "wall_ms": 103.5,
-            "opt": "1",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "13851d1b33b23e69",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "yoke",
             "arm": "dev",
-            "peak_kb": 171332,
-            "wall_ms": 219.2,
+            "peak_kb": 171672,
+            "wall_ms": 163.9,
             "opt": "1",
             "types": [
               "lib"
@@ -3594,10 +3623,23 @@
             "exit": 0
           },
           {
+            "crate": "unicode_ident",
+            "arm": "dev",
+            "peak_kb": 171440,
+            "wall_ms": 103.2,
+            "opt": "1",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "13851d1b33b23e69",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "clap",
             "arm": "dev",
-            "peak_kb": 171004,
-            "wall_ms": 41.1,
+            "peak_kb": 171076,
+            "wall_ms": 62.8,
             "opt": "1",
             "types": [
               "lib"
@@ -3609,8 +3651,8 @@
           {
             "crate": "litemap",
             "arm": "dev",
-            "peak_kb": 170228,
-            "wall_ms": 174.1,
+            "peak_kb": 169832,
+            "wall_ms": 168.5,
             "opt": "1",
             "types": [
               "lib"
@@ -3622,8 +3664,8 @@
           {
             "crate": "colorchoice",
             "arm": "dev",
-            "peak_kb": 167280,
-            "wall_ms": 82.2,
+            "peak_kb": 167304,
+            "wall_ms": 92.9,
             "opt": "1",
             "types": [
               "lib"
@@ -3635,8 +3677,8 @@
           {
             "crate": "fallible_streaming_iterator",
             "arm": "dev",
-            "peak_kb": 166752,
-            "wall_ms": 109.3,
+            "peak_kb": 166852,
+            "wall_ms": 144.9,
             "opt": "1",
             "types": [
               "lib"
@@ -3648,8 +3690,8 @@
           {
             "crate": "zerofrom",
             "arm": "dev",
-            "peak_kb": 158988,
-            "wall_ms": 125.1,
+            "peak_kb": 159076,
+            "wall_ms": 105.4,
             "opt": "1",
             "types": [
               "lib"
@@ -3661,8 +3703,8 @@
           {
             "crate": "utf8parse",
             "arm": "dev",
-            "peak_kb": 156004,
-            "wall_ms": 81.3,
+            "peak_kb": 156080,
+            "wall_ms": 89.9,
             "opt": "1",
             "types": [
               "lib"
@@ -3674,8 +3716,8 @@
           {
             "crate": "icu_properties_data",
             "arm": "dev",
-            "peak_kb": 155048,
-            "wall_ms": 121.6,
+            "peak_kb": 155284,
+            "wall_ms": 175.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3687,8 +3729,8 @@
           {
             "crate": "scopeguard",
             "arm": "dev",
-            "peak_kb": 154196,
-            "wall_ms": 63.2,
+            "peak_kb": 154636,
+            "wall_ms": 69.6,
             "opt": "1",
             "types": [
               "lib"
@@ -3700,8 +3742,8 @@
           {
             "crate": "equivalent",
             "arm": "dev",
-            "peak_kb": 147568,
-            "wall_ms": 51.5,
+            "peak_kb": 147888,
+            "wall_ms": 42.4,
             "opt": "1",
             "types": [
               "lib"
@@ -3713,8 +3755,8 @@
           {
             "crate": "stable_deref_trait",
             "arm": "dev",
-            "peak_kb": 141744,
-            "wall_ms": 41.4,
+            "peak_kb": 141616,
+            "wall_ms": 46.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3726,8 +3768,8 @@
           {
             "crate": "icu_normalizer_data",
             "arm": "dev",
-            "peak_kb": 134340,
-            "wall_ms": 76.7,
+            "peak_kb": 134412,
+            "wall_ms": 68.3,
             "opt": "1",
             "types": [
               "lib"
@@ -3739,8 +3781,8 @@
           {
             "crate": "cpufeatures",
             "arm": "dev",
-            "peak_kb": 131180,
-            "wall_ms": 47.0,
+            "peak_kb": 131044,
+            "wall_ms": 64.1,
             "opt": "1",
             "types": [
               "lib"
@@ -3752,8 +3794,8 @@
           {
             "crate": "cfg_if",
             "arm": "dev",
-            "peak_kb": 130636,
-            "wall_ms": 59.0,
+            "peak_kb": 130516,
+            "wall_ms": 59.6,
             "opt": "1",
             "types": [
               "lib"
@@ -3763,7 +3805,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 35868560,
+        "crate_peak_sum_kb": 35869072,
         "crate_set_sha256": "340f3f32da499e83dfeb9b947c00ca218ea92adc7ea0a38a03165992363383f0"
       },
       "host": "ci",
@@ -3771,6 +3813,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 985.1,
+        "sum_vmhwm_mib": 1724.6,
+        "tree_rss_mib": 1436.6,
+        "kib_per_line_tree_pss": 17.225,
+        "kib_per_line_sum_vmhwm": 30.156,
+        "crate_peak_sum_mib": 35028.4,
+        "crates_compiled": 155,
+        "crosscheck_delta_pct": 0.5
       },
       "identity": {
         "id": "blueline-dev",
@@ -3787,29 +3839,26 @@
         "cargo_lock_sha256": "18ca91c22acdccf077b1732daa70626bcd3c824950bfe62b070b42978bf48d4a"
       },
       "fingerprint": "b7d74fb78721cffc8b5cc825da82811c5c7304412f90f939b9a76acc2e8d3a0b",
-      "derived": {
-        "tree_pss_mib": 1180.3,
-        "sum_vmhwm_mib": 1624.6,
-        "tree_rss_mib": 1599.7,
-        "kib_per_line_tree_pss": 20.638,
-        "kib_per_line_sum_vmhwm": 28.407,
-        "crate_peak_sum_mib": 35027.9,
-        "crates_compiled": 155,
-        "crosscheck_delta_pct": 0.3
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 770840,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 768195,
-        "delta_pct": 0.3,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "wait4_ru_maxrss_kb": 768024,
+        "gnu_time_maxrss_kb": 768024,
+        "sampler_largest_process_kb": 763800,
+        "delta_pct": 0.5,
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 14110271,
-        "peak_over_ceiling_pct": 7.9
-      }
+        "headroom_kb": 14310180,
+        "peak_over_ceiling_pct": 6.6
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 1180.3,
+          "sum_vmhwm_mib": 1624.6,
+          "wall_s": 105.11
+        }
+      ]
     },
     {
       "exit": 0,
@@ -5979,29 +6028,29 @@
     {
       "exit": 0,
       "timed_out": false,
-      "wall_s": 127.96,
-      "samples": 4547,
-      "ru_maxrss_kb": 763624,
-      "gnu_time_maxrss_kb": null,
-      "gnu_time_wall": null,
+      "wall_s": 126.19,
+      "samples": 4546,
+      "ru_maxrss_kb": 754384,
+      "gnu_time_maxrss_kb": 754384,
+      "gnu_time_wall": "06.18",
       "curve": {
         "path": "curves/ci-blueline-release.csv",
-        "sha256": "128dbb107760651f615c4934a9cc273999535df732095d8dec3c2595a1e5e1be",
+        "sha256": "3b6ef4c5f703a6c06a4fe17a33285bf22f03ea69f1dd84e8e146f250c2b242fb",
         "interval_ms": 10,
-        "samples": 4547,
-        "t_end_ms": 127947.9
+        "samples": 4546,
+        "t_end_ms": 126179.5
       },
       "peaks": {
-        "sum_vmhwm_kb": 1628096,
-        "tree_pss_kb": 1182363,
-        "tree_rss_kb": 1619256,
+        "sum_vmhwm_kb": 1627540,
+        "tree_pss_kb": 1184569,
+        "tree_rss_kb": 1620728,
         "at_pss": {
-          "t_ms": 29207.6,
-          "rss_kb": 1619256,
-          "pss_kb": 1182363,
-          "hwm_kb": 1626400,
+          "t_ms": 30017.0,
+          "rss_kb": 1620728,
+          "pss_kb": 1184569,
+          "hwm_kb": 1625660,
           "procs": 11,
-          "top_pss_kb": 342598,
+          "top_pss_kb": 343080,
           "top": {
             "comm": "cc1",
             "crate": null,
@@ -6009,29 +6058,29 @@
           }
         },
         "at_vmhwm": {
-          "t_ms": 31895.6,
-          "rss_kb": 1503648,
-          "pss_kb": 1156494,
-          "hwm_kb": 1628096,
+          "t_ms": 31058.0,
+          "rss_kb": 1438140,
+          "pss_kb": 1101577,
+          "hwm_kb": 1627540,
           "procs": 11,
-          "top_pss_kb": 344503,
+          "top_pss_kb": 354806,
           "top": {
-            "comm": "cc1",
-            "crate": null,
-            "argv_head": "/usr/libexec/gcc/x86_64-linux-gnu/13/cc1 -quiet -imultiarch"
+            "comm": "rustc",
+            "crate": "rustls",
+            "argv_head": "/home/runner/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc --crate-name rustls"
           }
         }
       },
       "single_process": {
-        "pid": 9914,
-        "kb": 752789,
+        "pid": 9948,
+        "kb": 751907,
         "label": {
           "comm": "rustc",
           "crate": "blueline",
           "argv_head": "/home/runner/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc --crate-name blueline"
         }
       },
-      "stderr_tail": " Compiling document-features v0.2.12\n   Compiling form_urlencoded v1.2.3\n   Compiling flate2 v1.1.10\n   Compiling parking_lot v0.12.5\n   Compiling idna v1.1.0\n   Compiling toml_datetime v0.6.11\n   Compiling serde_spanned v0.6.9\n   Compiling block-buffer v0.10.4\n   Compiling crypto-common v0.1.7\n   Compiling webpki-roots v1.0.10\n   Compiling thiserror-impl v2.0.21\n   Compiling enumflags2_derive v0.7.12\n   Compiling hashlink v0.12.2\n   Compiling rustls-webpki v0.103.16\n   Compiling fallible-iterator v0.3.0\n   Compiling option-ext v0.2.0\n   Compiling strsim v0.11.1\n   Compiling memchr v2.8.3\n   Compiling winnow v0.7.15\n   Compiling rusqlite_migration v2.7.0\n   Compiling anyhow v1.0.104\n   Compiling heck v0.5.0\n   Compiling clap_lex v1.1.0\n   Compiling subtle v2.6.1\n   Compiling toml_write v0.1.2\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling serde_json v1.0.152\n   Compiling clap_derive v4.6.7\n   Compiling toml_edit v0.22.27\n   Compiling clap_builder v4.6.7\n   Compiling dirs-sys v0.5.0\n   Compiling enumflags2 v0.7.12\n   Compiling webpki-roots v0.26.11\n   Compiling digest v0.10.7\n   Compiling url v2.5.9\n   Compiling crossterm v0.29.0\n   Compiling xattr v1.6.1\n   Compiling filetime v0.2.29\n   Compiling typed-path v0.12.3\n   Compiling cpufeatures v0.2.17\n   Compiling itoa v1.0.18\n   Compiling unicode-width v0.2.2\n   Compiling unicode-segmentation v1.13.3\n   Compiling base64 v0.22.1\n   Compiling fastrand v2.5.0\n   Compiling same-file v1.0.6\n   Compiling walkdir v2.5.0\n   Compiling tempfile v3.27.0\n   Compiling zip v9.0.5\n   Compiling comfy-table v7.2.2\n   Compiling ureq v2.12.1\n   Compiling sha2 v0.10.9\n   Compiling tar v0.4.46\n   Compiling landlock v0.4.7\n   Compiling dirs v6.0.0\n   Compiling clap v4.6.7\n   Compiling toml v0.8.23\n   Compiling similar v2.7.0\n   Compiling semver v1.0.28\n   Compiling rusqlite v0.41.1\n   Compiling blueline v0.4.0 (/home/runner/work/_temp/denominator/src/aeb21c7b0b01)\n    Finished `release` profile [optimized] target(s) in 2m 07s\n",
+      "stderr_tail": "v0.2.12\n   Compiling anstream v1.0.0\n   Compiling form_urlencoded v1.2.3\n   Compiling parking_lot v0.12.5\n   Compiling flate2 v1.1.10\n   Compiling idna v1.1.0\n   Compiling serde_spanned v0.6.9\n   Compiling toml_datetime v0.6.11\n   Compiling crypto-common v0.1.7\n   Compiling block-buffer v0.10.4\n   Compiling webpki-roots v1.0.10\n   Compiling thiserror-impl v2.0.21\n   Compiling enumflags2_derive v0.7.12\n   Compiling hashlink v0.12.2\n   Compiling anyhow v1.0.104\n   Compiling fallible-iterator v0.3.0\n   Compiling serde_json v1.0.152\n   Compiling subtle v2.6.1\n   Compiling rusqlite_migration v2.7.0\n   Compiling toml_write v0.1.2\n   Compiling clap_lex v1.1.0\n   Compiling strsim v0.11.1\n   Compiling heck v0.5.0\n   Compiling rustls-webpki v0.103.16\n   Compiling winnow v0.7.15\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling memchr v2.8.3\n   Compiling option-ext v0.2.0\n   Compiling dirs-sys v0.5.0\n   Compiling clap_derive v4.6.7\n   Compiling toml_edit v0.22.27\n   Compiling clap_builder v4.6.7\n   Compiling enumflags2 v0.7.12\n   Compiling webpki-roots v0.26.11\n   Compiling digest v0.10.7\n   Compiling url v2.5.9\n   Compiling crossterm v0.29.0\n   Compiling xattr v1.6.1\n   Compiling filetime v0.2.29\n   Compiling itoa v1.0.18\n   Compiling cpufeatures v0.2.17\n   Compiling unicode-segmentation v1.13.3\n   Compiling base64 v0.22.1\n   Compiling fastrand v2.5.0\n   Compiling unicode-width v0.2.2\n   Compiling same-file v1.0.6\n   Compiling typed-path v0.12.3\n   Compiling comfy-table v7.2.2\n   Compiling walkdir v2.5.0\n   Compiling tempfile v3.27.0\n   Compiling zip v9.0.5\n   Compiling ureq v2.12.1\n   Compiling sha2 v0.10.9\n   Compiling tar v0.4.46\n   Compiling landlock v0.4.7\n   Compiling clap v4.6.7\n   Compiling toml v0.8.23\n   Compiling dirs v6.0.0\n   Compiling semver v1.0.28\n   Compiling similar v2.7.0\n   Compiling rusqlite v0.41.1\n   Compiling blueline v0.4.0 (/home/runner/work/_temp/denominator/src/aeb21c7b0b01)\n    Finished `release` profile [optimized] target(s) in 2m 06s\n",
       "stdout_tail": "",
       "id": "blueline-release",
       "kind": "cargo",
@@ -6058,7 +6107,7 @@
         "edition": "2024"
       },
       "bytes": {
-        "target_total": 335383119,
+        "target_total": 335383120,
         "by_ext": {
           ".rlib": 172156732,
           ".rmeta": 91668568,
@@ -6068,7 +6117,7 @@
           ".o": 8329664,
           ".d": 809790,
           ".rs": 127031,
-          ".json": 105798,
+          ".json": 105799,
           ".timestamp": 8592
         },
         "cargo_lock_sha256": "18ca91c22acdccf077b1732daa70626bcd3c824950bfe62b070b42978bf48d4a",
@@ -6081,8 +6130,8 @@
           {
             "crate": "blueline",
             "arm": "release",
-            "peak_kb": 763624,
-            "wall_ms": 55239.8,
+            "peak_kb": 754384,
+            "wall_ms": 54625.0,
             "opt": "3",
             "types": [
               "lib"
@@ -6094,8 +6143,8 @@
           {
             "crate": "rustls",
             "arm": "release",
-            "peak_kb": 469420,
-            "wall_ms": 12135.8,
+            "peak_kb": 468752,
+            "wall_ms": 12466.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6107,8 +6156,8 @@
           {
             "crate": "rustix",
             "arm": "release",
-            "peak_kb": 359148,
-            "wall_ms": 3195.8,
+            "peak_kb": 361132,
+            "wall_ms": 3242.5,
             "opt": "3",
             "types": [
               "lib"
@@ -6120,8 +6169,8 @@
           {
             "crate": "clap_builder",
             "arm": "release",
-            "peak_kb": 357348,
-            "wall_ms": 7478.6,
+            "peak_kb": 357928,
+            "wall_ms": 7153.7,
             "opt": "3",
             "types": [
               "lib"
@@ -6133,8 +6182,8 @@
           {
             "crate": "syn",
             "arm": "release",
-            "peak_kb": 356324,
-            "wall_ms": 8107.2,
+            "peak_kb": 356212,
+            "wall_ms": 7979.2,
             "opt": null,
             "types": [
               "lib"
@@ -6146,8 +6195,8 @@
           {
             "crate": "serde_core",
             "arm": "release",
-            "peak_kb": 345820,
-            "wall_ms": 2865.8,
+            "peak_kb": 345956,
+            "wall_ms": 2839.8,
             "opt": "3",
             "types": [
               "lib"
@@ -6159,8 +6208,8 @@
           {
             "crate": "toml_edit",
             "arm": "release",
-            "peak_kb": 339336,
-            "wall_ms": 7593.4,
+            "peak_kb": 339060,
+            "wall_ms": 7119.9,
             "opt": "3",
             "types": [
               "lib"
@@ -6172,8 +6221,8 @@
           {
             "crate": "winnow",
             "arm": "release",
-            "peak_kb": 337356,
-            "wall_ms": 2531.5,
+            "peak_kb": 337668,
+            "wall_ms": 2637.0,
             "opt": "3",
             "types": [
               "lib"
@@ -6185,8 +6234,8 @@
           {
             "crate": "serde_derive",
             "arm": "release",
-            "peak_kb": 328856,
-            "wall_ms": 3447.2,
+            "peak_kb": 329544,
+            "wall_ms": 3387.8,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6198,8 +6247,8 @@
           {
             "crate": "zip",
             "arm": "release",
-            "peak_kb": 325992,
-            "wall_ms": 2551.6,
+            "peak_kb": 326260,
+            "wall_ms": 2175.4,
             "opt": "3",
             "types": [
               "lib"
@@ -6211,8 +6260,8 @@
           {
             "crate": "ureq",
             "arm": "release",
-            "peak_kb": 306460,
-            "wall_ms": 3887.8,
+            "peak_kb": 306588,
+            "wall_ms": 3852.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6224,8 +6273,8 @@
           {
             "crate": "rusqlite",
             "arm": "release",
-            "peak_kb": 301620,
-            "wall_ms": 1008.8,
+            "peak_kb": 301604,
+            "wall_ms": 1040.5,
             "opt": "3",
             "types": [
               "lib"
@@ -6237,8 +6286,8 @@
           {
             "crate": "typed_path",
             "arm": "release",
-            "peak_kb": 285596,
-            "wall_ms": 2294.3,
+            "peak_kb": 285608,
+            "wall_ms": 2209.5,
             "opt": "3",
             "types": [
               "lib"
@@ -6250,8 +6299,8 @@
           {
             "crate": "clap_derive",
             "arm": "release",
-            "peak_kb": 284212,
-            "wall_ms": 1991.8,
+            "peak_kb": 284440,
+            "wall_ms": 1928.1,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6263,8 +6312,8 @@
           {
             "crate": "serde_json",
             "arm": "release",
-            "peak_kb": 283852,
-            "wall_ms": 1975.2,
+            "peak_kb": 283900,
+            "wall_ms": 2145.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6276,8 +6325,8 @@
           {
             "crate": "ring",
             "arm": "release",
-            "peak_kb": 280904,
-            "wall_ms": 2949.9,
+            "peak_kb": 281324,
+            "wall_ms": 2953.0,
             "opt": "3",
             "types": [
               "lib"
@@ -6289,8 +6338,8 @@
           {
             "crate": "toml",
             "arm": "release",
-            "peak_kb": 270968,
-            "wall_ms": 1599.6,
+            "peak_kb": 271660,
+            "wall_ms": 1308.3,
             "opt": "3",
             "types": [
               "lib"
@@ -6302,8 +6351,8 @@
           {
             "crate": "cc",
             "arm": "release",
-            "peak_kb": 270728,
-            "wall_ms": 1467.3,
+            "peak_kb": 270800,
+            "wall_ms": 1520.6,
             "opt": null,
             "types": [
               "lib"
@@ -6313,10 +6362,23 @@
             "exit": 0
           },
           {
+            "crate": "similar",
+            "arm": "release",
+            "peak_kb": 269864,
+            "wall_ms": 1261.9,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "f26b69c7fbf1087a",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "icu_properties",
             "arm": "release",
-            "peak_kb": 268976,
-            "wall_ms": 1567.4,
+            "peak_kb": 269076,
+            "wall_ms": 1465.1,
             "opt": "3",
             "types": [
               "lib"
@@ -6328,8 +6390,8 @@
           {
             "crate": "indexmap",
             "arm": "release",
-            "peak_kb": 267544,
-            "wall_ms": 962.6,
+            "peak_kb": 267776,
+            "wall_ms": 954.7,
             "opt": "3",
             "types": [
               "lib"
@@ -6339,23 +6401,10 @@
             "exit": 0
           },
           {
-            "crate": "similar",
-            "arm": "release",
-            "peak_kb": 267172,
-            "wall_ms": 1620.5,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "f26b69c7fbf1087a",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "tar",
             "arm": "release",
-            "peak_kb": 266720,
-            "wall_ms": 1987.5,
+            "peak_kb": 266740,
+            "wall_ms": 1744.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6367,8 +6416,8 @@
           {
             "crate": "url",
             "arm": "release",
-            "peak_kb": 265800,
-            "wall_ms": 1589.8,
+            "peak_kb": 266436,
+            "wall_ms": 1582.3,
             "opt": "3",
             "types": [
               "lib"
@@ -6380,8 +6429,8 @@
           {
             "crate": "libc",
             "arm": "release",
-            "peak_kb": 265016,
-            "wall_ms": 1259.2,
+            "peak_kb": 264992,
+            "wall_ms": 1215.9,
             "opt": "3",
             "types": [
               "lib"
@@ -6393,8 +6442,8 @@
           {
             "crate": "webpki",
             "arm": "release",
-            "peak_kb": 262568,
-            "wall_ms": 1644.8,
+            "peak_kb": 263740,
+            "wall_ms": 1616.1,
             "opt": "3",
             "types": [
               "lib"
@@ -6406,8 +6455,8 @@
           {
             "crate": "comfy_table",
             "arm": "release",
-            "peak_kb": 262120,
-            "wall_ms": 1805.9,
+            "peak_kb": 262284,
+            "wall_ms": 2100.0,
             "opt": "3",
             "types": [
               "lib"
@@ -6419,8 +6468,8 @@
           {
             "crate": "thiserror_impl",
             "arm": "release",
-            "peak_kb": 260100,
-            "wall_ms": 1285.8,
+            "peak_kb": 260092,
+            "wall_ms": 1248.0,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6432,8 +6481,8 @@
           {
             "crate": "zerovec_derive",
             "arm": "release",
-            "peak_kb": 259460,
-            "wall_ms": 1052.7,
+            "peak_kb": 259952,
+            "wall_ms": 1217.5,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6445,8 +6494,8 @@
           {
             "crate": "memchr",
             "arm": "release",
-            "peak_kb": 258088,
-            "wall_ms": 960.1,
+            "peak_kb": 258108,
+            "wall_ms": 916.4,
             "opt": "3",
             "types": [
               "lib"
@@ -6458,8 +6507,8 @@
           {
             "crate": "crossterm",
             "arm": "release",
-            "peak_kb": 255344,
-            "wall_ms": 682.0,
+            "peak_kb": 255364,
+            "wall_ms": 763.7,
             "opt": "3",
             "types": [
               "lib"
@@ -6471,8 +6520,8 @@
           {
             "crate": "idna",
             "arm": "release",
-            "peak_kb": 255148,
-            "wall_ms": 1279.5,
+            "peak_kb": 254932,
+            "wall_ms": 1317.7,
             "opt": "3",
             "types": [
               "lib"
@@ -6484,8 +6533,8 @@
           {
             "crate": "sha2",
             "arm": "release",
-            "peak_kb": 254644,
-            "wall_ms": 922.4,
+            "peak_kb": 254816,
+            "wall_ms": 840.9,
             "opt": "3",
             "types": [
               "lib"
@@ -6495,23 +6544,10 @@
             "exit": 0
           },
           {
-            "crate": "rusqlite_migration",
-            "arm": "release",
-            "peak_kb": 250096,
-            "wall_ms": 430.1,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "2838156dd8251692",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "serde",
             "arm": "release",
-            "peak_kb": 248488,
-            "wall_ms": 689.2,
+            "peak_kb": 248292,
+            "wall_ms": 705.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6521,10 +6557,23 @@
             "exit": 0
           },
           {
+            "crate": "rusqlite_migration",
+            "arm": "release",
+            "peak_kb": 247484,
+            "wall_ms": 422.6,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "2838156dd8251692",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "yoke_derive",
             "arm": "release",
-            "peak_kb": 246880,
-            "wall_ms": 821.9,
+            "peak_kb": 246984,
+            "wall_ms": 758.1,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6536,8 +6585,8 @@
           {
             "crate": "landlock",
             "arm": "release",
-            "peak_kb": 246368,
-            "wall_ms": 516.0,
+            "peak_kb": 246192,
+            "wall_ms": 532.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6549,8 +6598,8 @@
           {
             "crate": "rustls_pki_types",
             "arm": "release",
-            "peak_kb": 244740,
-            "wall_ms": 770.2,
+            "peak_kb": 244684,
+            "wall_ms": 647.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6562,8 +6611,8 @@
           {
             "crate": "zerofrom_derive",
             "arm": "release",
-            "peak_kb": 242932,
-            "wall_ms": 831.7,
+            "peak_kb": 242992,
+            "wall_ms": 805.6,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6575,8 +6624,8 @@
           {
             "crate": "flate2",
             "arm": "release",
-            "peak_kb": 241728,
-            "wall_ms": 524.0,
+            "peak_kb": 240808,
+            "wall_ms": 488.9,
             "opt": "3",
             "types": [
               "lib"
@@ -6586,23 +6635,10 @@
             "exit": 0
           },
           {
-            "crate": "icu_locale_core",
-            "arm": "release",
-            "peak_kb": 240528,
-            "wall_ms": 1910.6,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "dba87da018d93c4c",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "synstructure",
             "arm": "release",
-            "peak_kb": 240504,
-            "wall_ms": 471.9,
+            "peak_kb": 240584,
+            "wall_ms": 442.0,
             "opt": null,
             "types": [
               "lib"
@@ -6612,23 +6648,10 @@
             "exit": 0
           },
           {
-            "crate": "proc_macro2",
-            "arm": "release",
-            "peak_kb": 240356,
-            "wall_ms": 708.1,
-            "opt": null,
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "0a5583807dfd493d",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "tempfile",
             "arm": "release",
-            "peak_kb": 239712,
-            "wall_ms": 600.6,
+            "peak_kb": 239488,
+            "wall_ms": 617.5,
             "opt": "3",
             "types": [
               "lib"
@@ -6638,10 +6661,36 @@
             "exit": 0
           },
           {
+            "crate": "proc_macro2",
+            "arm": "release",
+            "peak_kb": 239380,
+            "wall_ms": 717.8,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "0a5583807dfd493d",
+            "calls": 1,
+            "exit": 0
+          },
+          {
+            "crate": "icu_locale_core",
+            "arm": "release",
+            "peak_kb": 238492,
+            "wall_ms": 2144.5,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "dba87da018d93c4c",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "enumflags2_derive",
             "arm": "release",
-            "peak_kb": 236808,
-            "wall_ms": 492.9,
+            "peak_kb": 236852,
+            "wall_ms": 422.9,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6653,8 +6702,8 @@
           {
             "crate": "vcpkg",
             "arm": "release",
-            "peak_kb": 236384,
-            "wall_ms": 739.4,
+            "peak_kb": 236640,
+            "wall_ms": 731.5,
             "opt": null,
             "types": [
               "lib"
@@ -6666,8 +6715,8 @@
           {
             "crate": "pkg_config",
             "arm": "release",
-            "peak_kb": 235760,
-            "wall_ms": 525.5,
+            "peak_kb": 235788,
+            "wall_ms": 526.5,
             "opt": null,
             "types": [
               "lib"
@@ -6679,8 +6728,8 @@
           {
             "crate": "displaydoc",
             "arm": "release",
-            "peak_kb": 233876,
-            "wall_ms": 585.6,
+            "peak_kb": 233972,
+            "wall_ms": 625.3,
             "opt": null,
             "types": [
               "proc-macro"
@@ -6690,23 +6739,10 @@
             "exit": 0
           },
           {
-            "crate": "anyhow",
-            "arm": "release",
-            "peak_kb": 233172,
-            "wall_ms": 438.9,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "7c6b3da661de4057",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "litrs",
             "arm": "release",
-            "peak_kb": 232852,
-            "wall_ms": 558.6,
+            "peak_kb": 232856,
+            "wall_ms": 503.3,
             "opt": null,
             "types": [
               "lib"
@@ -6716,23 +6752,23 @@
             "exit": 0
           },
           {
-            "crate": "document_features",
+            "crate": "anyhow",
             "arm": "release",
-            "peak_kb": 231704,
-            "wall_ms": 507.1,
-            "opt": null,
+            "peak_kb": 232620,
+            "wall_ms": 559.3,
+            "opt": "3",
             "types": [
-              "proc-macro"
+              "lib"
             ],
-            "argv_sha": "8c7f2ff7c9455807",
+            "argv_sha": "7c6b3da661de4057",
             "calls": 1,
             "exit": 0
           },
           {
             "crate": "strsim",
             "arm": "release",
-            "peak_kb": 231676,
-            "wall_ms": 599.1,
+            "peak_kb": 231744,
+            "wall_ms": 600.8,
             "opt": "3",
             "types": [
               "lib"
@@ -6742,23 +6778,23 @@
             "exit": 0
           },
           {
-            "crate": "base64",
+            "crate": "document_features",
             "arm": "release",
-            "peak_kb": 230824,
-            "wall_ms": 408.8,
-            "opt": "3",
+            "peak_kb": 231624,
+            "wall_ms": 463.4,
+            "opt": null,
             "types": [
-              "lib"
+              "proc-macro"
             ],
-            "argv_sha": "f5383cda7d788845",
+            "argv_sha": "8c7f2ff7c9455807",
             "calls": 1,
             "exit": 0
           },
           {
             "crate": "toml_datetime",
             "arm": "release",
-            "peak_kb": 230784,
-            "wall_ms": 361.9,
+            "peak_kb": 230740,
+            "wall_ms": 323.7,
             "opt": "3",
             "types": [
               "lib"
@@ -6768,10 +6804,23 @@
             "exit": 0
           },
           {
+            "crate": "base64",
+            "arm": "release",
+            "peak_kb": 230572,
+            "wall_ms": 410.8,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "f5383cda7d788845",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "anstream",
             "arm": "release",
-            "peak_kb": 230188,
-            "wall_ms": 345.1,
+            "peak_kb": 230276,
+            "wall_ms": 335.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6783,8 +6832,8 @@
           {
             "crate": "xattr",
             "arm": "release",
-            "peak_kb": 229836,
-            "wall_ms": 487.6,
+            "peak_kb": 229896,
+            "wall_ms": 474.9,
             "opt": "3",
             "types": [
               "lib"
@@ -6796,8 +6845,8 @@
           {
             "crate": "dirs_sys",
             "arm": "release",
-            "peak_kb": 229752,
-            "wall_ms": 330.2,
+            "peak_kb": 229688,
+            "wall_ms": 387.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6809,8 +6858,8 @@
           {
             "crate": "parking_lot",
             "arm": "release",
-            "peak_kb": 229548,
-            "wall_ms": 620.0,
+            "peak_kb": 229516,
+            "wall_ms": 609.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6822,8 +6871,8 @@
           {
             "crate": "semver",
             "arm": "release",
-            "peak_kb": 229368,
-            "wall_ms": 391.9,
+            "peak_kb": 229064,
+            "wall_ms": 420.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6835,8 +6884,8 @@
           {
             "crate": "parking_lot_core",
             "arm": "release",
-            "peak_kb": 227172,
-            "wall_ms": 301.2,
+            "peak_kb": 227112,
+            "wall_ms": 244.7,
             "opt": "3",
             "types": [
               "lib"
@@ -6846,23 +6895,10 @@
             "exit": 0
           },
           {
-            "crate": "walkdir",
-            "arm": "release",
-            "peak_kb": 226580,
-            "wall_ms": 501.4,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "fba4660c4c710a05",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "hashbrown",
             "arm": "release",
-            "peak_kb": 226184,
-            "wall_ms": 918.0,
+            "peak_kb": 226376,
+            "wall_ms": 815.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6872,10 +6908,23 @@
             "exit": 0
           },
           {
+            "crate": "walkdir",
+            "arm": "release",
+            "peak_kb": 226340,
+            "wall_ms": 458.3,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "fba4660c4c710a05",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "crc32fast",
             "arm": "release",
-            "peak_kb": 223400,
-            "wall_ms": 153.7,
+            "peak_kb": 223332,
+            "wall_ms": 203.6,
             "opt": "3",
             "types": [
               "lib"
@@ -6887,8 +6936,8 @@
           {
             "crate": "fastrand",
             "arm": "release",
-            "peak_kb": 222960,
-            "wall_ms": 265.3,
+            "peak_kb": 223060,
+            "wall_ms": 216.4,
             "opt": "3",
             "types": [
               "lib"
@@ -6900,8 +6949,8 @@
           {
             "crate": "clap_lex",
             "arm": "release",
-            "peak_kb": 222716,
-            "wall_ms": 230.4,
+            "peak_kb": 222588,
+            "wall_ms": 259.5,
             "opt": "3",
             "types": [
               "lib"
@@ -6913,8 +6962,8 @@
           {
             "crate": "version_check",
             "arm": "release",
-            "peak_kb": 222464,
-            "wall_ms": 246.2,
+            "peak_kb": 222376,
+            "wall_ms": 343.4,
             "opt": null,
             "types": [
               "lib"
@@ -6926,8 +6975,8 @@
           {
             "crate": "build_script:ring",
             "arm": "release",
-            "peak_kb": 222064,
-            "wall_ms": 431.0,
+            "peak_kb": 222368,
+            "wall_ms": 392.1,
             "opt": null,
             "types": [
               "bin"
@@ -6939,8 +6988,8 @@
           {
             "crate": "find_msvc_tools",
             "arm": "release",
-            "peak_kb": 221364,
-            "wall_ms": 195.1,
+            "peak_kb": 221272,
+            "wall_ms": 199.2,
             "opt": null,
             "types": [
               "lib"
@@ -6952,8 +7001,8 @@
           {
             "crate": "icu_normalizer",
             "arm": "release",
-            "peak_kb": 220456,
-            "wall_ms": 854.0,
+            "peak_kb": 220492,
+            "wall_ms": 966.5,
             "opt": "3",
             "types": [
               "lib"
@@ -6965,8 +7014,8 @@
           {
             "crate": "filetime",
             "arm": "release",
-            "peak_kb": 220200,
-            "wall_ms": 178.0,
+            "peak_kb": 220164,
+            "wall_ms": 174.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6978,8 +7027,8 @@
           {
             "crate": "anstyle",
             "arm": "release",
-            "peak_kb": 219996,
-            "wall_ms": 193.8,
+            "peak_kb": 219884,
+            "wall_ms": 230.2,
             "opt": "3",
             "types": [
               "lib"
@@ -6991,8 +7040,8 @@
           {
             "crate": "miniz_oxide",
             "arm": "release",
-            "peak_kb": 219724,
-            "wall_ms": 1040.7,
+            "peak_kb": 219560,
+            "wall_ms": 1169.4,
             "opt": "3",
             "types": [
               "lib"
@@ -7002,23 +7051,10 @@
             "exit": 0
           },
           {
-            "crate": "build_script:rustix",
-            "arm": "release",
-            "peak_kb": 219096,
-            "wall_ms": 344.6,
-            "opt": null,
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "464e708f3a891037",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "quote",
             "arm": "release",
-            "peak_kb": 218376,
-            "wall_ms": 236.4,
+            "peak_kb": 219184,
+            "wall_ms": 272.5,
             "opt": null,
             "types": [
               "lib"
@@ -7028,10 +7064,23 @@
             "exit": 0
           },
           {
+            "crate": "build_script:rustix",
+            "arm": "release",
+            "peak_kb": 218780,
+            "wall_ms": 244.5,
+            "opt": null,
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "464e708f3a891037",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "bitflags",
             "arm": "release",
-            "peak_kb": 218092,
-            "wall_ms": 303.9,
+            "peak_kb": 217964,
+            "wall_ms": 282.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7043,8 +7092,8 @@
           {
             "crate": "toml_write",
             "arm": "release",
-            "peak_kb": 217780,
-            "wall_ms": 185.3,
+            "peak_kb": 217792,
+            "wall_ms": 177.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7054,23 +7103,10 @@
             "exit": 0
           },
           {
-            "crate": "typenum",
-            "arm": "release",
-            "peak_kb": 217436,
-            "wall_ms": 847.0,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "855c9a948c4fb775",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "percent_encoding",
             "arm": "release",
-            "peak_kb": 216580,
-            "wall_ms": 167.6,
+            "peak_kb": 216700,
+            "wall_ms": 161.1,
             "opt": "3",
             "types": [
               "lib"
@@ -7082,8 +7118,8 @@
           {
             "crate": "digest",
             "arm": "release",
-            "peak_kb": 216024,
-            "wall_ms": 182.9,
+            "peak_kb": 216532,
+            "wall_ms": 196.0,
             "opt": "3",
             "types": [
               "lib"
@@ -7093,10 +7129,23 @@
             "exit": 0
           },
           {
+            "crate": "typenum",
+            "arm": "release",
+            "peak_kb": 216320,
+            "wall_ms": 810.6,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "855c9a948c4fb775",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "once_cell",
             "arm": "release",
-            "peak_kb": 214788,
-            "wall_ms": 180.6,
+            "peak_kb": 214900,
+            "wall_ms": 202.9,
             "opt": "3",
             "types": [
               "lib"
@@ -7108,8 +7157,8 @@
           {
             "crate": "build_script:libsqlite3-sys",
             "arm": "release",
-            "peak_kb": 214228,
-            "wall_ms": 314.6,
+            "peak_kb": 214320,
+            "wall_ms": 318.2,
             "opt": null,
             "types": [
               "bin"
@@ -7121,8 +7170,8 @@
           {
             "crate": "build_script:libc",
             "arm": "release",
-            "peak_kb": 213952,
-            "wall_ms": 258.3,
+            "peak_kb": 214068,
+            "wall_ms": 253.7,
             "opt": null,
             "types": [
               "bin"
@@ -7134,8 +7183,8 @@
           {
             "crate": "build_script:proc-macro2",
             "arm": "release",
-            "peak_kb": 213572,
-            "wall_ms": 189.4,
+            "peak_kb": 213612,
+            "wall_ms": 184.6,
             "opt": null,
             "types": [
               "bin"
@@ -7147,8 +7196,8 @@
           {
             "crate": "build_script:thiserror",
             "arm": "release",
-            "peak_kb": 213052,
-            "wall_ms": 241.0,
+            "peak_kb": 213324,
+            "wall_ms": 247.6,
             "opt": null,
             "types": [
               "bin"
@@ -7160,8 +7209,8 @@
           {
             "crate": "form_urlencoded",
             "arm": "release",
-            "peak_kb": 212888,
-            "wall_ms": 146.9,
+            "peak_kb": 213048,
+            "wall_ms": 172.3,
             "opt": "3",
             "types": [
               "lib"
@@ -7173,8 +7222,8 @@
           {
             "crate": "build_script:anyhow",
             "arm": "release",
-            "peak_kb": 211332,
-            "wall_ms": 247.5,
+            "peak_kb": 211260,
+            "wall_ms": 175.4,
             "opt": null,
             "types": [
               "bin"
@@ -7186,8 +7235,8 @@
           {
             "crate": "shlex",
             "arm": "release",
-            "peak_kb": 211188,
-            "wall_ms": 143.3,
+            "peak_kb": 211132,
+            "wall_ms": 165.6,
             "opt": null,
             "types": [
               "lib"
@@ -7199,8 +7248,8 @@
           {
             "crate": "build_script:serde_core",
             "arm": "release",
-            "peak_kb": 210672,
-            "wall_ms": 225.7,
+            "peak_kb": 210576,
+            "wall_ms": 181.8,
             "opt": null,
             "types": [
               "bin"
@@ -7210,10 +7259,23 @@
             "exit": 0
           },
           {
+            "crate": "serde_spanned",
+            "arm": "release",
+            "peak_kb": 210420,
+            "wall_ms": 104.7,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "3543572da27a07e1",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "zerovec",
             "arm": "release",
-            "peak_kb": 210400,
-            "wall_ms": 785.3,
+            "peak_kb": 210300,
+            "wall_ms": 682.4,
             "opt": "3",
             "types": [
               "lib"
@@ -7225,8 +7287,8 @@
           {
             "crate": "build_script:serde",
             "arm": "release",
-            "peak_kb": 210328,
-            "wall_ms": 203.9,
+            "peak_kb": 210236,
+            "wall_ms": 182.5,
             "opt": null,
             "types": [
               "bin"
@@ -7236,36 +7298,10 @@
             "exit": 0
           },
           {
-            "crate": "serde_spanned",
-            "arm": "release",
-            "peak_kb": 210172,
-            "wall_ms": 105.9,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "3543572da27a07e1",
-            "calls": 1,
-            "exit": 0
-          },
-          {
-            "crate": "build_script:rusqlite_migration",
-            "arm": "release",
-            "peak_kb": 209232,
-            "wall_ms": 171.5,
-            "opt": null,
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "e32447e60bb94854",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "same_file",
             "arm": "release",
             "peak_kb": 209148,
-            "wall_ms": 107.7,
+            "wall_ms": 161.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7275,10 +7311,23 @@
             "exit": 0
           },
           {
+            "crate": "build_script:rusqlite_migration",
+            "arm": "release",
+            "peak_kb": 208976,
+            "wall_ms": 213.9,
+            "opt": null,
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "e32447e60bb94854",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "build_script:getrandom",
             "arm": "release",
-            "peak_kb": 208856,
-            "wall_ms": 152.0,
+            "peak_kb": 208828,
+            "wall_ms": 130.1,
             "opt": null,
             "types": [
               "bin"
@@ -7290,8 +7339,8 @@
           {
             "crate": "build_script:parking_lot_core",
             "arm": "release",
-            "peak_kb": 208816,
-            "wall_ms": 165.4,
+            "peak_kb": 208724,
+            "wall_ms": 178.0,
             "opt": null,
             "types": [
               "bin"
@@ -7304,7 +7353,7 @@
             "crate": "build_script:zmij",
             "arm": "release",
             "peak_kb": 208004,
-            "wall_ms": 169.8,
+            "wall_ms": 178.1,
             "opt": null,
             "types": [
               "bin"
@@ -7314,23 +7363,10 @@
             "exit": 0
           },
           {
-            "crate": "icu_collections",
-            "arm": "release",
-            "peak_kb": 207768,
-            "wall_ms": 518.2,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "110cd1a23ead2515",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "build_script:crc32fast",
             "arm": "release",
-            "peak_kb": 207556,
-            "wall_ms": 146.9,
+            "peak_kb": 207612,
+            "wall_ms": 178.7,
             "opt": null,
             "types": [
               "bin"
@@ -7340,10 +7376,23 @@
             "exit": 0
           },
           {
+            "crate": "icu_collections",
+            "arm": "release",
+            "peak_kb": 207408,
+            "wall_ms": 741.8,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "110cd1a23ead2515",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "build_script:quote",
             "arm": "release",
-            "peak_kb": 207308,
-            "wall_ms": 153.2,
+            "peak_kb": 207360,
+            "wall_ms": 172.5,
             "opt": null,
             "types": [
               "bin"
@@ -7355,8 +7404,8 @@
           {
             "crate": "unicode_segmentation",
             "arm": "release",
-            "peak_kb": 206140,
-            "wall_ms": 517.9,
+            "peak_kb": 206132,
+            "wall_ms": 686.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7368,8 +7417,8 @@
           {
             "crate": "dirs",
             "arm": "release",
-            "peak_kb": 203872,
-            "wall_ms": 116.0,
+            "peak_kb": 203940,
+            "wall_ms": 112.9,
             "opt": "3",
             "types": [
               "lib"
@@ -7381,8 +7430,8 @@
           {
             "crate": "crypto_common",
             "arm": "release",
-            "peak_kb": 202992,
-            "wall_ms": 104.0,
+            "peak_kb": 202948,
+            "wall_ms": 77.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7394,8 +7443,8 @@
           {
             "crate": "linux_raw_sys",
             "arm": "release",
-            "peak_kb": 202004,
-            "wall_ms": 396.6,
+            "peak_kb": 202052,
+            "wall_ms": 461.2,
             "opt": "3",
             "types": [
               "lib"
@@ -7405,23 +7454,10 @@
             "exit": 0
           },
           {
-            "crate": "generic_array",
-            "arm": "release",
-            "peak_kb": 200476,
-            "wall_ms": 687.1,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "20341e8e40b199f6",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "icu_provider",
             "arm": "release",
             "peak_kb": 200332,
-            "wall_ms": 432.7,
+            "wall_ms": 426.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7431,23 +7467,23 @@
             "exit": 0
           },
           {
-            "crate": "zmij",
+            "crate": "generic_array",
             "arm": "release",
-            "peak_kb": 198364,
-            "wall_ms": 399.8,
+            "peak_kb": 200280,
+            "wall_ms": 663.0,
             "opt": "3",
             "types": [
               "lib"
             ],
-            "argv_sha": "21b366356c53f527",
+            "argv_sha": "20341e8e40b199f6",
             "calls": 1,
             "exit": 0
           },
           {
             "crate": "simd_adler32",
             "arm": "release",
-            "peak_kb": 198116,
-            "wall_ms": 499.9,
+            "peak_kb": 198468,
+            "wall_ms": 383.3,
             "opt": "3",
             "types": [
               "lib"
@@ -7457,10 +7493,23 @@
             "exit": 0
           },
           {
+            "crate": "zmij",
+            "arm": "release",
+            "peak_kb": 198324,
+            "wall_ms": 371.1,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "21b366356c53f527",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "unicode_width",
             "arm": "release",
-            "peak_kb": 197052,
-            "wall_ms": 242.3,
+            "peak_kb": 197284,
+            "wall_ms": 241.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7472,8 +7521,8 @@
           {
             "crate": "build_script:serde_json",
             "arm": "release",
-            "peak_kb": 195800,
-            "wall_ms": 134.2,
+            "peak_kb": 197244,
+            "wall_ms": 124.0,
             "opt": null,
             "types": [
               "bin"
@@ -7483,10 +7532,23 @@
             "exit": 0
           },
           {
+            "crate": "build_script:icu_normalizer_data",
+            "arm": "release",
+            "peak_kb": 195284,
+            "wall_ms": 103.6,
+            "opt": null,
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "d9454740824dc460",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "zerotrie",
             "arm": "release",
-            "peak_kb": 195164,
-            "wall_ms": 331.3,
+            "peak_kb": 194812,
+            "wall_ms": 380.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7498,8 +7560,8 @@
           {
             "crate": "hashlink",
             "arm": "release",
-            "peak_kb": 194572,
-            "wall_ms": 355.4,
+            "peak_kb": 194532,
+            "wall_ms": 407.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7511,8 +7573,8 @@
           {
             "crate": "build_script:icu_properties_data",
             "arm": "release",
-            "peak_kb": 194548,
-            "wall_ms": 142.4,
+            "peak_kb": 194428,
+            "wall_ms": 109.3,
             "opt": null,
             "types": [
               "bin"
@@ -7522,23 +7584,10 @@
             "exit": 0
           },
           {
-            "crate": "build_script:icu_normalizer_data",
-            "arm": "release",
-            "peak_kb": 194456,
-            "wall_ms": 116.7,
-            "opt": null,
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "d9454740824dc460",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "anstyle_query",
             "arm": "release",
-            "peak_kb": 190780,
-            "wall_ms": 65.4,
+            "peak_kb": 190916,
+            "wall_ms": 58.4,
             "opt": "3",
             "types": [
               "lib"
@@ -7550,8 +7599,8 @@
           {
             "crate": "build_script:generic-array",
             "arm": "release",
-            "peak_kb": 190232,
-            "wall_ms": 132.4,
+            "peak_kb": 190620,
+            "wall_ms": 118.4,
             "opt": null,
             "types": [
               "bin"
@@ -7561,10 +7610,23 @@
             "exit": 0
           },
           {
+            "crate": "webpki_roots",
+            "arm": "release",
+            "peak_kb": 188724,
+            "wall_ms": 137.1,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "50e3b5358622e7f5",
+            "calls": 2,
+            "exit": 0
+          },
+          {
             "crate": "anstyle_parse",
             "arm": "release",
-            "peak_kb": 188208,
-            "wall_ms": 155.9,
+            "peak_kb": 188372,
+            "wall_ms": 148.1,
             "opt": "3",
             "types": [
               "lib"
@@ -7576,8 +7638,8 @@
           {
             "crate": "zeroize",
             "arm": "release",
-            "peak_kb": 188116,
-            "wall_ms": 131.3,
+            "peak_kb": 187912,
+            "wall_ms": 178.0,
             "opt": "3",
             "types": [
               "lib"
@@ -7587,23 +7649,10 @@
             "exit": 0
           },
           {
-            "crate": "webpki_roots",
-            "arm": "release",
-            "peak_kb": 187900,
-            "wall_ms": 118.4,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "50e3b5358622e7f5",
-            "calls": 2,
-            "exit": 0
-          },
-          {
             "crate": "option_ext",
             "arm": "release",
-            "peak_kb": 186692,
-            "wall_ms": 63.0,
+            "peak_kb": 186868,
+            "wall_ms": 75.6,
             "opt": "3",
             "types": [
               "lib"
@@ -7615,8 +7664,8 @@
           {
             "crate": "thiserror",
             "arm": "release",
-            "peak_kb": 186536,
-            "wall_ms": 69.8,
+            "peak_kb": 186780,
+            "wall_ms": 57.3,
             "opt": "3",
             "types": [
               "lib"
@@ -7628,8 +7677,8 @@
           {
             "crate": "fallible_iterator",
             "arm": "release",
-            "peak_kb": 185640,
-            "wall_ms": 354.3,
+            "peak_kb": 185324,
+            "wall_ms": 391.3,
             "opt": "3",
             "types": [
               "lib"
@@ -7641,8 +7690,8 @@
           {
             "crate": "smallvec",
             "arm": "release",
-            "peak_kb": 184600,
-            "wall_ms": 219.4,
+            "peak_kb": 184584,
+            "wall_ms": 194.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7652,23 +7701,10 @@
             "exit": 0
           },
           {
-            "crate": "build_script:rustls",
-            "arm": "release",
-            "peak_kb": 182972,
-            "wall_ms": 112.6,
-            "opt": null,
-            "types": [
-              "bin"
-            ],
-            "argv_sha": "7d2a0f82c14b2153",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "is_terminal_polyfill",
             "arm": "release",
-            "peak_kb": 182900,
-            "wall_ms": 57.1,
+            "peak_kb": 182844,
+            "wall_ms": 55.1,
             "opt": "3",
             "types": [
               "lib"
@@ -7680,8 +7716,8 @@
           {
             "crate": "tinystr",
             "arm": "release",
-            "peak_kb": 182852,
-            "wall_ms": 187.7,
+            "peak_kb": 182632,
+            "wall_ms": 210.4,
             "opt": "3",
             "types": [
               "lib"
@@ -7693,8 +7729,8 @@
           {
             "crate": "getrandom",
             "arm": "release",
-            "peak_kb": 182676,
-            "wall_ms": 392.8,
+            "peak_kb": 182512,
+            "wall_ms": 298.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7704,10 +7740,23 @@
             "exit": 0
           },
           {
+            "crate": "build_script:rustls",
+            "arm": "release",
+            "peak_kb": 181740,
+            "wall_ms": 93.2,
+            "opt": null,
+            "types": [
+              "bin"
+            ],
+            "argv_sha": "7d2a0f82c14b2153",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "heck",
             "arm": "release",
-            "peak_kb": 180588,
-            "wall_ms": 250.8,
+            "peak_kb": 180660,
+            "wall_ms": 217.7,
             "opt": null,
             "types": [
               "lib"
@@ -7719,8 +7768,8 @@
           {
             "crate": "foldhash",
             "arm": "release",
-            "peak_kb": 179312,
-            "wall_ms": 135.7,
+            "peak_kb": 179500,
+            "wall_ms": 120.8,
             "opt": "3",
             "types": [
               "lib"
@@ -7732,8 +7781,8 @@
           {
             "crate": "itoa",
             "arm": "release",
-            "peak_kb": 179212,
-            "wall_ms": 264.0,
+            "peak_kb": 179172,
+            "wall_ms": 159.2,
             "opt": "3",
             "types": [
               "lib"
@@ -7745,8 +7794,8 @@
           {
             "crate": "log",
             "arm": "release",
-            "peak_kb": 178440,
-            "wall_ms": 149.0,
+            "peak_kb": 178292,
+            "wall_ms": 153.0,
             "opt": "3",
             "types": [
               "lib"
@@ -7758,8 +7807,8 @@
           {
             "crate": "writeable",
             "arm": "release",
-            "peak_kb": 177272,
-            "wall_ms": 195.2,
+            "peak_kb": 177128,
+            "wall_ms": 187.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7771,8 +7820,8 @@
           {
             "crate": "lock_api",
             "arm": "release",
-            "peak_kb": 175828,
-            "wall_ms": 212.5,
+            "peak_kb": 175972,
+            "wall_ms": 225.1,
             "opt": "3",
             "types": [
               "lib"
@@ -7784,8 +7833,8 @@
           {
             "crate": "idna_adapter",
             "arm": "release",
-            "peak_kb": 174508,
-            "wall_ms": 97.1,
+            "peak_kb": 174684,
+            "wall_ms": 93.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7797,8 +7846,8 @@
           {
             "crate": "potential_utf",
             "arm": "release",
-            "peak_kb": 173688,
-            "wall_ms": 132.9,
+            "peak_kb": 172632,
+            "wall_ms": 97.7,
             "opt": "3",
             "types": [
               "lib"
@@ -7808,23 +7857,10 @@
             "exit": 0
           },
           {
-            "crate": "block_buffer",
-            "arm": "release",
-            "peak_kb": 172860,
-            "wall_ms": 103.2,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "63e0e35cf57762b0",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "libsqlite3_sys",
             "arm": "release",
-            "peak_kb": 172360,
-            "wall_ms": 115.5,
+            "peak_kb": 172472,
+            "wall_ms": 115.4,
             "opt": "3",
             "types": [
               "lib"
@@ -7834,10 +7870,23 @@
             "exit": 0
           },
           {
+            "crate": "block_buffer",
+            "arm": "release",
+            "peak_kb": 172200,
+            "wall_ms": 114.1,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "63e0e35cf57762b0",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "yoke",
             "arm": "release",
-            "peak_kb": 169720,
-            "wall_ms": 171.2,
+            "peak_kb": 169948,
+            "wall_ms": 167.5,
             "opt": "3",
             "types": [
               "lib"
@@ -7849,8 +7898,8 @@
           {
             "crate": "utf8_iter",
             "arm": "release",
-            "peak_kb": 169464,
-            "wall_ms": 148.3,
+            "peak_kb": 169516,
+            "wall_ms": 114.3,
             "opt": "3",
             "types": [
               "lib"
@@ -7860,23 +7909,10 @@
             "exit": 0
           },
           {
-            "crate": "litemap",
-            "arm": "release",
-            "peak_kb": 168856,
-            "wall_ms": 183.4,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "c4e127bb4f13392b",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "adler2",
             "arm": "release",
-            "peak_kb": 168816,
-            "wall_ms": 86.5,
+            "peak_kb": 168964,
+            "wall_ms": 108.9,
             "opt": "3",
             "types": [
               "lib"
@@ -7888,8 +7924,8 @@
           {
             "crate": "clap",
             "arm": "release",
-            "peak_kb": 168712,
-            "wall_ms": 56.0,
+            "peak_kb": 168904,
+            "wall_ms": 64.0,
             "opt": "3",
             "types": [
               "lib"
@@ -7899,10 +7935,23 @@
             "exit": 0
           },
           {
+            "crate": "litemap",
+            "arm": "release",
+            "peak_kb": 168808,
+            "wall_ms": 199.9,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "c4e127bb4f13392b",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "enumflags2",
             "arm": "release",
-            "peak_kb": 168616,
-            "wall_ms": 147.4,
+            "peak_kb": 168348,
+            "wall_ms": 157.7,
             "opt": "3",
             "types": [
               "lib"
@@ -7914,8 +7963,8 @@
           {
             "crate": "untrusted",
             "arm": "release",
-            "peak_kb": 168048,
-            "wall_ms": 73.0,
+            "peak_kb": 167984,
+            "wall_ms": 78.2,
             "opt": "3",
             "types": [
               "lib"
@@ -7927,8 +7976,8 @@
           {
             "crate": "unicode_ident",
             "arm": "release",
-            "peak_kb": 167292,
-            "wall_ms": 69.4,
+            "peak_kb": 167200,
+            "wall_ms": 64.9,
             "opt": null,
             "types": [
               "lib"
@@ -7938,23 +7987,10 @@
             "exit": 0
           },
           {
-            "crate": "colorchoice",
-            "arm": "release",
-            "peak_kb": 162956,
-            "wall_ms": 61.1,
-            "opt": "3",
-            "types": [
-              "lib"
-            ],
-            "argv_sha": "e9c685f2ea1a83df",
-            "calls": 1,
-            "exit": 0
-          },
-          {
             "crate": "fallible_streaming_iterator",
             "arm": "release",
-            "peak_kb": 162864,
-            "wall_ms": 116.1,
+            "peak_kb": 162760,
+            "wall_ms": 158.3,
             "opt": "3",
             "types": [
               "lib"
@@ -7964,10 +8000,23 @@
             "exit": 0
           },
           {
+            "crate": "colorchoice",
+            "arm": "release",
+            "peak_kb": 162700,
+            "wall_ms": 54.9,
+            "opt": "3",
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "e9c685f2ea1a83df",
+            "calls": 1,
+            "exit": 0
+          },
+          {
             "crate": "subtle",
             "arm": "release",
-            "peak_kb": 162752,
-            "wall_ms": 113.0,
+            "peak_kb": 162608,
+            "wall_ms": 108.0,
             "opt": "3",
             "types": [
               "lib"
@@ -7979,8 +8028,8 @@
           {
             "crate": "utf8parse",
             "arm": "release",
-            "peak_kb": 157616,
-            "wall_ms": 54.6,
+            "peak_kb": 157808,
+            "wall_ms": 62.7,
             "opt": "3",
             "types": [
               "lib"
@@ -7992,8 +8041,8 @@
           {
             "crate": "zerofrom",
             "arm": "release",
-            "peak_kb": 156872,
-            "wall_ms": 98.2,
+            "peak_kb": 156028,
+            "wall_ms": 119.3,
             "opt": "3",
             "types": [
               "lib"
@@ -8005,8 +8054,8 @@
           {
             "crate": "icu_properties_data",
             "arm": "release",
-            "peak_kb": 152516,
-            "wall_ms": 164.4,
+            "peak_kb": 152740,
+            "wall_ms": 135.8,
             "opt": "3",
             "types": [
               "lib"
@@ -8018,8 +8067,8 @@
           {
             "crate": "scopeguard",
             "arm": "release",
-            "peak_kb": 152184,
-            "wall_ms": 56.7,
+            "peak_kb": 152112,
+            "wall_ms": 64.6,
             "opt": "3",
             "types": [
               "lib"
@@ -8031,8 +8080,8 @@
           {
             "crate": "equivalent",
             "arm": "release",
-            "peak_kb": 145128,
-            "wall_ms": 38.4,
+            "peak_kb": 145248,
+            "wall_ms": 48.5,
             "opt": "3",
             "types": [
               "lib"
@@ -8044,8 +8093,8 @@
           {
             "crate": "stable_deref_trait",
             "arm": "release",
-            "peak_kb": 139312,
-            "wall_ms": 43.5,
+            "peak_kb": 139176,
+            "wall_ms": 36.8,
             "opt": "3",
             "types": [
               "lib"
@@ -8057,8 +8106,8 @@
           {
             "crate": "icu_normalizer_data",
             "arm": "release",
-            "peak_kb": 131972,
-            "wall_ms": 60.5,
+            "peak_kb": 131964,
+            "wall_ms": 53.9,
             "opt": "3",
             "types": [
               "lib"
@@ -8070,8 +8119,8 @@
           {
             "crate": "cpufeatures",
             "arm": "release",
-            "peak_kb": 128944,
-            "wall_ms": 35.2,
+            "peak_kb": 128688,
+            "wall_ms": 60.1,
             "opt": "3",
             "types": [
               "lib"
@@ -8083,8 +8132,8 @@
           {
             "crate": "cfg_if",
             "arm": "release",
-            "peak_kb": 128044,
-            "wall_ms": 38.8,
+            "peak_kb": 128204,
+            "wall_ms": 38.1,
             "opt": "3",
             "types": [
               "lib"
@@ -8094,7 +8143,7 @@
             "exit": 0
           }
         ],
-        "crate_peak_sum_kb": 34831796,
+        "crate_peak_sum_kb": 34823980,
         "crate_set_sha256": "32e1709d074c2cef4d24eafce9a1e15c83f9d61afaf875243205a6ed176d430a"
       },
       "host": "ci",
@@ -8102,6 +8151,16 @@
         "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
         "path": "rustc",
         "toolchain": "1.97.1"
+      },
+      "derived": {
+        "tree_pss_mib": 1156.8,
+        "sum_vmhwm_mib": 1589.4,
+        "tree_rss_mib": 1582.7,
+        "kib_per_line_tree_pss": 20.227,
+        "kib_per_line_sum_vmhwm": 27.791,
+        "crate_peak_sum_mib": 34007.8,
+        "crates_compiled": 155,
+        "crosscheck_delta_pct": 0.3
       },
       "identity": {
         "id": "blueline-release",
@@ -8119,29 +8178,26 @@
         "cargo_lock_sha256": "18ca91c22acdccf077b1732daa70626bcd3c824950bfe62b070b42978bf48d4a"
       },
       "fingerprint": "0c30c2bd73f6ddee7aee3211ff21a73a6fa9f8adca2c1c39c501ab57417e35fd",
-      "derived": {
-        "tree_pss_mib": 1154.7,
-        "sum_vmhwm_mib": 1589.9,
-        "tree_rss_mib": 1581.3,
-        "kib_per_line_tree_pss": 20.189,
-        "kib_per_line_sum_vmhwm": 27.8,
-        "crate_peak_sum_mib": 34015.4,
-        "crates_compiled": 155,
-        "crosscheck_delta_pct": 1.4
-      },
       "crosscheck": {
-        "wait4_ru_maxrss_kb": 763624,
-        "gnu_time_maxrss_kb": null,
-        "sampler_largest_process_kb": 752789,
-        "delta_pct": 1.4,
-        "basis": "wait4 ru_maxrss in-process (the field GNU time prints)"
+        "wait4_ru_maxrss_kb": 754384,
+        "gnu_time_maxrss_kb": 754384,
+        "sampler_largest_process_kb": 751907,
+        "delta_pct": 0.3,
+        "basis": "gnu time -v on the same run"
       },
       "fits": {
         "verdict": "fits",
         "ceiling_kb": 15318924,
-        "headroom_kb": 14136561,
+        "headroom_kb": 14134355,
         "peak_over_ceiling_pct": 7.7
-      }
+      },
+      "prior": [
+        {
+          "tree_pss_mib": 1154.7,
+          "sum_vmhwm_mib": 1589.9,
+          "wall_s": 127.96
+        }
+      ]
     },
     {
       "exit": 0,
