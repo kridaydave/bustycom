@@ -688,12 +688,22 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // Rustc names the dep-info after the artifact stem, `-C extra-filename`
         // included: cargo looks for the file it would have written.
         let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
+        // rustc puts the dep-info at the `-o` path's own stem (`-o sub/y` writes
+        // `sub/y.d` naming `sub/y`) rather than in `--out-dir` naming a file that
+        // is not there, and the target line names the artifact that exists.
+        let output = match (&inv.output, inv.emit.link) {
+            (Some(output), true) => Some(output.clone()),
+            _ => None,
+        };
         let dep = format!(
             "{}: {}\n",
-            out_path(inv, &stem).display(),
+            output.as_ref().unwrap_or(&out_path(inv, &stem)).display(),
             inv.input.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
         );
-        let path = Path::new(&inv.out_dir).join(format!("{stem}.d"));
+        let path = match &output {
+            Some(output) => output.with_extension("d"),
+            None => Path::new(&inv.out_dir).join(format!("{stem}.d")),
+        };
         if let Err(e) = std::fs::write(&path, dep) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
             return finish(s, inv, input_path.as_deref());
@@ -822,7 +832,14 @@ fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
 /// crate's entry point into another. `-C extra-filename` makes the stem unique per
 /// crate, which is why rustc's own objects carry it.
 fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> Object {
-    let path = Path::new(&inv.out_dir).join(format!("{stem}.{def}.o"));
+    // `-o` names the artifact rustc was asked for, and for an object-only build
+    // that artifact is the object: `rustc --emit=obj -o x.o a.rs` writes `x.o`.
+    // Ignoring it left the requested file unwritten and the object under the
+    // out-dir, which is the one thing `-o` exists to decide.
+    let path = match (&inv.output, inv.emit.obj && !inv.emit.link) {
+        (Some(output), true) => output.clone(),
+        _ => Path::new(&inv.out_dir).join(format!("{stem}.{def}.o")),
+    };
     if let Err(e) = std::fs::write(&path, &object.bytes) {
         diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
     }

@@ -80,6 +80,10 @@ def load_artifact(path=ARTIFACT):
     for field in ("assembler", "cc"):
         if not artifact["compiler"].get(field):
             raise NoSubject("%s does not say which %s assembled or linked the run" % (path, field))
+    # The block names its host; the readings are that host's process floor, so an
+    # artifact without one publishes numbers with no place they came from.
+    if not artifact.get("host"):
+        raise NoSubject("%s does not say which host measured it" % path)
     return artifact
 
 
@@ -417,6 +421,10 @@ def main(argv=None):
         return report(True, [], artifact, text=args.text, path=args.artifact)
     except NoSubject as e:
         return missing([str(e)], args.text)
+    except (KeyError, TypeError, ValueError) as e:
+        # A truncated or hand-written artifact used to leave a traceback and exit 1;
+        # a check that cannot read its subject is the documented 4, not a crash.
+        return missing(["%s is not a readable artifact: %r" % (args.artifact, e)], args.text)
 
 
 if __name__ == "__main__":

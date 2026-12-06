@@ -266,6 +266,41 @@ fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `-o` names the artifact rustc was asked for. For an object-only build that is
+/// the object, and beside a link it also names the dep-info — while an object-only
+/// build used to write `{stem}.0.o` under `--out-dir` and leave the requested file
+/// unwritten.
+#[test]
+fn dash_o_names_the_object_and_the_dep_info() {
+    let dir = scratch("dash-o");
+    std::fs::write(dir.join("o.rs"), "fn main() { println!(\"hi\"); }\n").expect("a source file");
+
+    let object = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name", "o", "--edition=2024", "--crate-type", "bin", "--emit=obj", "-o", "named.o", "o.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(object.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&object.stderr));
+    assert!(dir.join("named.o").is_file(), "`-o named.o` wrote no such object");
+
+    std::fs::create_dir_all(dir.join("sub")).expect("a subdirectory");
+    let linked = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name", "o2", "--edition=2024", "--crate-type", "bin", "--emit=link,dep-info", "-o", "sub/y", "o.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(linked.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&linked.stderr));
+    let dep = std::fs::read_to_string(dir.join("sub/y.d")).expect("a dep-info beside `-o`");
+    assert!(dep.starts_with("sub/y: "), "the dep-info does not name the artifact it was written for: {dep}");
+    assert!(dir.join("sub/y").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two functions of one name is rustc's `E0428`, and the body lists it among the
 /// refusals this build names: nothing tested the claim until the round-7 review
 /// went looking for the code.

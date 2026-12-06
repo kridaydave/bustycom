@@ -425,7 +425,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
         // passes); the separate form is handled with the other flags below. No
         // lint of this compiler's can fire yet and `--cap-lints allow` is honoured
         // trivially, so the level is accepted and has nothing to apply to.
-        if arg.len() > 2 && matches!(arg.as_bytes()[1], b'A' | b'W' | b'D' | b'F') {
+        if arg.len() > 2 && arg.starts_with('-') && matches!(arg.as_bytes()[1], b'A' | b'W' | b'D' | b'F') {
             continue;
         }
         let (flag, inline) = match arg.split_once('=') {

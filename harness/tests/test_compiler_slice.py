@@ -102,6 +102,22 @@ class SliceBlockTest(unittest.TestCase):
         self.assertIn(path, json.loads(result.stdout)["problems"][0])
         self.assertIn(path + ".gone", json.loads(absent.stdout)["problems"][0])
 
+    def test_a_truncated_artifact_exits_4_with_json_rather_than_a_traceback(self):
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        del artifact["host"]
+        del artifact["stamps"][0]["vm_rss_kb"]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(artifact, f)
+            path = f.name
+        try:
+            result = run("--check", "--artifact", path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(result.returncode, 4, "a truncated artifact is the documented exit 4")
+        self.assertTrue(json.loads(result.stdout)["problems"], "the failure is not a JSON problem list")
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_the_artifact_matches_the_intent_that_produced_it(self):
         with open(ARTIFACT) as f:
             artifact = json.load(f)
@@ -181,6 +197,12 @@ class SliceBlockTest(unittest.TestCase):
         def zero_rss(artifact):
             artifact["stamps"][5]["vm_rss_kb"] = 0
 
+        def no_cc(artifact):
+            artifact["compiler"]["cc"] = ""
+
+        def no_host(artifact):
+            artifact["host"] = ""
+
         def no_assembler(artifact):
             # Empty, not deleted: a deleted key makes `render` raise, the test falls
             # back to the unedited page, and the diff fails the check for the wrong
@@ -204,6 +226,8 @@ class SliceBlockTest(unittest.TestCase):
             # it (`load_artifact` states that rule and nothing tested it).
             ("a zero resident set", zero_rss),
             ("an artifact with no assembler", no_assembler),
+            ("an artifact with no linker", no_cc),
+            ("an artifact with no host", no_host),
         ]
         for what, change in cases:
             artifact = mutated(change)
