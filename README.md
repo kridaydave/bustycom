@@ -150,6 +150,42 @@ above is typed.
 The budget those rows are measured against is on the architecture page, not here. It allots resident
 bytes per phase at one million lines and says which rows are measured and which are judgement.
 
+## Conformance: busty against rustc
+
+<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by scripts/conformance.py) -->
+
+### Conformance: does busty produce the program rustc does?
+
+Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind
+`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. A
+case that busty refuses with a coded diagnostic is counted `refused`: a result, not a failure, until
+the surface it needs is implemented. A case that busty compiles into a different program, crashes
+on, or refuses without a code is `failed` — a bug. Of 31 cases, 10 pass, 20 are refusals and 1 fail.
+The floor is 10 cases passing and 31 cases in the corpus; the corpus cannot shrink, and the floor
+rises on the commit that implements more of the language.
+
+| category | cases | passed | refused | failed |
+|---|---:|---:|---:|---:|
+| crate | 2 | 0 | 2 | 0 |
+| errors | 3 | 2 | 0 | 1 |
+| expr | 4 | 0 | 4 | 0 |
+| items | 9 | 0 | 9 | 0 |
+| macros | 5 | 0 | 5 | 0 |
+| slice | 8 | 8 | 0 | 0 |
+| **total** | **31** | **10** | **20** | **1** |
+
+The floor exempts 1 named failure, and only while it fails:
+`conformance/corpus/errors/main_returns_value.rs`. Every other failure fails the gate, and so does
+an exemption whose case starts passing.
+
+The corpus is `conformance/corpus` at sha256 `fe99ead80b10a67e`, 31 cases, each one file: a header
+naming the behaviour the case demands, then the source. The two compilers are `bustyc` (which
+answers `rustc 1.99.0 (busty compiler 0.1.0)`) and `rustc 1.96.1 (31fca3adb 2026-06-26)`. Re-derived
+by `./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one
+edits, so no figure above is typed.
+
+<!-- /conformance:scoreboard -->
+
 ## What rustc holds, window by window
 
 These are measurements of `rustc`, made so a rewrite knows which structure it has to avoid keeping.

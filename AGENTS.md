@@ -34,6 +34,9 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   `scripts/compiler_slice.py` renders the README's phase-stamp block from. The proc-macro host is
   `compiler/crates/busty-macro-host`; its decision record is `docs/proc-macro-hosting.md`, gated by
   `scripts/macro_host_cost.py` against `compiler/slice/macro-host-cost.json`.
+- `conformance/` — the differential rig: `corpus/` is one file per case (stdout, exit code and,
+  for a refusal, the code busty must emit), `scoreboard.json` is what a run of them wrote, and
+  `floor.json` is the gate (`scripts/conformance.py --gate`). Adding a case is adding a file.
 - `harness/` — the CLI and its core (exec, stats, store, plan, runner, report).
 - `bench/` — rustc inputs: hello, mid, app, workload.
 - `runs/` — run history (gitignored), `baselines/` — saved references (gitignored).

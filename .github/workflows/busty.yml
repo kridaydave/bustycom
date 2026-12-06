@@ -165,6 +165,28 @@ jobs:
           path: slice-stamps.json
           retention-days: 90
 
+      - name: Gate the conformance corpus against the compiler
+        # The differential rig: every case in conformance/corpus/ is built twice —
+        # with the system rustc and with `bustyc` behind `RUSTC=` — and both
+        # executables are run and compared byte for byte on stdout and exit code.
+        # A coded refusal is a result and counts as `refused`; anything else that
+        # is not an exact match counts as `failed`. This step enforces
+        # conformance/floor.json (cases cannot shrink, N must pass, and the only
+        # exempted failure is named) and requires the live run to agree with the
+        # committed scoreboard, so the README's table cannot describe a corpus
+        # that no longer runs. Exit 2 on any of that, or on an empty corpus.
+        run: |
+          cargo build --manifest-path compiler/Cargo.toml -p busty-driver --bin bustyc
+          ./scripts/conformance.py --gate --json | tee conformance-run.json
+
+      - name: Keep the conformance run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-run-${{ github.event.pull_request.head.sha || github.sha }}
+          path: conformance-run.json
+          retention-days: 90
+
       - name: Gate the 1M baseline page against its own logs
         # The page publishes both rlib tiers' rep spreads and the -Z time-passes
         # readings, and nothing else re-derives them (bustycom#41): this step
