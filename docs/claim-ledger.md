@@ -558,6 +558,43 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | 47384348386 | `4acad88` (= `8ef61c4`'s tree) | `busty-memory-bed2ee54f70a0a50269c9728df1b9ecdeea100e9` | **the artifact the current claims block re-derives from**: measured 1M tier, 86.22 / 86.61 / 113.59 / 113.98 MB, `tier_gate: measured` |
 | 47497980635 | `dbbf70f` | `busty-memory-dbbf70fa1e7ecc79bb39b392d6a9d48841cbf233` | **the artifact this ledger's flat-store rows re-derive from**: measured 1M tier 87.05 / 87.45 / 114.43 / 114.82 MB, `tier_gate: measured`, gate `declined.1m` at 4,095.6 MB |
 
+## 10. The compatibility inventory — `docs/compat-inventory.md` (BUST-72)
+
+The page is rendered, never written: `scripts/check_compat_claims.py --write` fills its ten blocks and
+expands every `{{...}}` in its prose from
+`experiments/compat-inventory/results/inventory.json`, and its default mode re-renders the page and
+compares it character for character, failing on any drift (`--mutate` edits every published number
+one at a time and asserts the comparison catches it). The artifact is the census of
+`kridaydave/blueline` at `aeb21c7b0b016d83613efe890a18004cb5346725` (`Cargo.lock` sha256
+`18ca91c22acdccf077b1732daa70626bcd3c824950bfe62b070b42978bf48d4a`), produced by
+`scripts/compat_inventory.py` in the `compat` job of `.github/workflows/busty.yml`: `cargo check
+--locked` behind a `RUSTC_WRAPPER` that only appends argv, each unit's dep-info for the exact `.rs`
+files it read, and the `syn` visitor in `experiments/compat-inventory/census` over those files. A
+count here is a counter over files rustc opened — **measured** — except where a row says otherwise.
+
+| id | what it publishes | artifact field(s) | class |
+|---|---|---|---|
+| CI-0 | the `provenance` block: the tree's repository, pinned commit, lockfile digest, host triple and compiler the counts came from | `provenance.blueline_rev`, `provenance.cargo_lock_sha256`, `provenance.host_triple`, `provenance.rustc`, `provenance.cargo`, `provenance.cargo_check` | measured (recorded by the run) |
+| CI-1 | §1 `tree` block: crates, cargo units, `.rs` files, lines, editions, proc-macro crates, build scripts, rustc probes made by build scripts | `tree.crates`, `tree.units`, `tree.files`, `tree.lines`, `tree.editions`, `tree.proc_macro_crates`, `tree.build_scripts`, `tree.foreign_units` | measured |
+| CI-2 | §2 `features` block: per-cluster crate and line counts | `features` | measured |
+| CI-3 | §2 `universal` block: clusters every crate needs, and the ones no crate needs | `tree.crates`, `features` | measured |
+| CI-4 | §4.1 `derives` block: derive names, their use counts, and the proc-macro crate that defines each | `maps.derives`, `proc_macro_derives`, `totals.attrs_derive_entries` | measured |
+| CI-5 | §3 `tail` block: the crates with the most needs | `tail`, `tree.crates` | measured |
+| CI-6 | §4.2 `buildscripts` block: `cargo:` directives printed, tools driven, processes run | `tree.build_scripts`, `build_scripts_detail.directives`, `build_scripts_detail.tools`, `build_scripts_detail.commands`, `build_scripts_detail.crates` | measured |
+| CI-7 | §4.5 `order` block: the greedy order of attack and the crates each step makes compilable | `order`, `tree.crates`, `tree.lines` | the counts are measured; **the order is arithmetic** — greedy set cover over those counts, with a crate compilable only when its own needs and all its dependencies' are met |
+| CI-8a | §4.4 `editions` block: crates per edition | `tree.editions` | measured |
+| CI-8 | §4.3 `bounds` block: the most-used trait bounds | `maps.bounds_by_name`, `totals.bounds` | measured |
+| CI-9 | §4.4 `cfgpreds` block: the most-used cfg predicates | `maps.cfg_names`, `totals.attrs_cfg`, `totals.attrs_cfg_attr` | measured |
+| CI-10 | §5 `absent` block: for each cluster, the crates that do **not** need it — the measured zeros | `absent`, `tree.crates` | measured |
+
+Reproduce it:
+
+```bash
+python3 scripts/compat_inventory.py --out /tmp/compat
+python3 scripts/compat_inventory.py --compare /tmp/compat/inventory.json
+python3 scripts/check_compat_claims.py --mutate
+```
+
 ## Counts
 
 | Section | measured | extrapolated | unverified | withdrawn |
@@ -573,6 +610,7 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 | mono window (§6, 16 rows) | 14 (MW-1…10, 12, 13, 14, 16) | 0 | 2 (MW-11, 15) | 0 |
 | runtime dialect cost (§6, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
 | per-item typechecking note (§6, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
+| compatibility inventory (§10, 12 rows) | 11 (CI-0…6, 8, 8a, 9, 10) | 1 (CI-7, the order of attack) | 0 | 0 |
 | codegen feed (§6, 6 rows) | 5 (CF-1, 3, 4, 5, 6) | 1 (CF-2) | 0 | 0 |
 | blanket case (§6, 6 rows) | 5 (TB-1, 2, 3, 5, 6) | 1 (TB-4, judgement, layout) | 0 | 0 |
 | 1M baseline (§6, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
