@@ -237,7 +237,10 @@ fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
 #[test]
 fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     let dir = scratch("json-location");
-    std::fs::write(dir.join("bad.rs"), "fn main() {\n    let x = 1;\n}\n").expect("a source file");
+    // `let x = 1;` was the refusal this test used to write, and the language core
+    // compiles it: the statement refused here is one this build still does not
+    // lower, so the test keeps testing the stream rather than the language.
+    std::fs::write(dir.join("bad.rs"), "fn main() {\n    for i in 0..2 { }\n}\n").expect("a source file");
 
     let output = Command::new(bustyc())
         .current_dir(&dir)
@@ -257,13 +260,22 @@ fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     // rustc writes this stream to stderr, and so does this.
     let text = String::from_utf8_lossy(&output.stderr);
     let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 2, "every line of the JSON stream is one object:\n{text}");
+    // Every line of the stream is one object, warnings included: a build that asks
+    // for overflow checks warns, and that warning is an object like the rest.
     for line in &lines {
         assert!(line.starts_with('{') && line.ends_with('}'), "not a JSON object: {line}");
     }
-    assert!(lines[0].contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {}", lines[0]);
-    assert!(lines[0].contains("bad.rs:2:5"), "the rendered text has no location: {}", lines[0]);
-    assert!(lines[1].contains("\"message\":\"aborting due to 1 previous error(s)\""), "{}", lines[1]);
+    let refusal = lines
+        .iter()
+        .find(|line| line.contains("\"level\":\"error\"") && !line.contains("aborting"))
+        .unwrap_or_else(|| panic!("no refusal in the stream:\n{text}"));
+    assert!(refusal.contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {refusal}");
+    assert!(refusal.contains("bad.rs:2:5"), "the rendered text has no location: {refusal}");
+    let summary = lines
+        .iter()
+        .find(|line| line.contains("\"message\":\"aborting due to 1 previous error(s)\""))
+        .unwrap_or_else(|| panic!("no summary in the stream:\n{text}"));
+    assert!(summary.starts_with('{'), "{summary}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -330,16 +342,23 @@ fn two_functions_of_one_name_are_refused_with_e0428() {
 #[test]
 fn a_span_after_non_ascii_text_is_a_byte_offset() {
     let dir = scratch("utf8-span");
-    let source = "fn main() { println!(\"café\"); let x = 1; }\n";
+    // The refused statement has to be one this build refuses: `let x = 1;` is now
+    // compiled. A `for` after the multi-byte text exercises the same conversion.
+    let source = "fn main() { println!(\"café\"); for i in 0..2 { } }\n";
     std::fs::write(dir.join("u.rs"), source).expect("a source file");
-    let expected = source.rfind("let").expect("the refused statement");
+    let expected = source.rfind("for").expect("the refused statement");
 
     let output = Command::new(bustyc())
         .current_dir(&dir)
         .args(["--crate-name", "u", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "u.rs"])
         .output()
         .expect("bustyc runs");
-    let first = String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or_default().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr
+        .lines()
+        .find(|line| line.contains("\"level\":\"error\""))
+        .unwrap_or_else(|| panic!("no diagnostic in the stream:\n{stderr}"))
+        .to_owned();
     let at = first.find("\"byte_start\":").expect("a span") + "\"byte_start\":".len();
     let printed: u32 = first[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("a number");
     assert_eq!(printed as usize, expected, "byte_start is not a byte offset: {first}");

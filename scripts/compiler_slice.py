@@ -346,7 +346,7 @@ def measure(subject):
         raise NoSubject("the build wrote no stamps at %s: %s" % (stamps_path, e))
     # `--measure` is the CI step: a green measurement over an empty instrument is
     # the failure this repository's rules name first, so it is refused here too.
-    require_stamps(stamps.get("stamps"))
+    require_stamps(stamps.get("stamps"), stamps_path)
 
     source_path = os.path.join(ROOT, subject.path)
     with open(source_path, "rb") as f:
