@@ -80,15 +80,19 @@ def compare(readme, data, carried_rows):
 
 
 def mutate(readme, data, carried_rows):
-    """Edit one published figure at a time; every edit must break the comparison."""
+    """Edit one published figure inside the block at a time; every edit must break
+    the comparison. A prose figure is covered by `outside_figures` instead: it must
+    also appear in the block, so the block's copy is the one this edits."""
     text = read_text(readme)
     body = measure.block_body(text)
     problems = []
+    start = text.find(measure.BLOCK_BEGIN)
+    start = text.index(chr(10), start) + 1
     for figure in figures(body or ""):
         moved = ("0" if figure != "0" else "1").rjust(len(figure), "9")
         if moved == figure:
             continue
-        edited = text.replace(figure, moved, 1)
+        edited = text[:start] + body.replace(figure, moved, 1) + text[start + len(body):]
         if edited == text:
             problems.append("mutate: could not edit %r" % figure)
             continue

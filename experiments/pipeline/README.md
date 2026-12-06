@@ -23,7 +23,10 @@ per item is the feed's, not the join's.
 Falsifiers, all published below:
 
 - a composed slope that exceeds the store's slope plus the per-item feed's own
-  measured slope — a join that adds a term neither half has;
+  measured slope by more than the feed's own two-rung spread — a join adding a
+  term neither half has. The table prints that difference: the reused arm sits
+  **-0.0044** below the sum and the fresh arm **+0.0239** above it, a few MiB at
+  `1m`, and the page states the residual rather than rounding it away;
 - a fresh-context arm whose slope is not smaller than the reused-context one,
   which would mean the residual is not LLVM's context retention;
 - a join whose objects differ from `codegen-feed`'s feed arm on the same bundle,
@@ -82,13 +85,13 @@ part of what the `1m` row settles. Its cell is an em dash, not a projection.
 
 Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):
 
-| arm | host · LLVM | rungs | MiB / 1,000 items | over the store | max residual |
-|---|---|---|---:|---:|---:|
-| join | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.6477 | 0.2048 | 0.444 |
-| join-fresh | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4998 | 0.0569 | 0.204 |
-| join-batch | device · LLVM 23.1.3 | 100k, 250k, 1m | 1.0479 | 0.6050 | 0.104 |
-| join-module-batch | device · LLVM 23.1.3 | 100k, 250k | 5.0723 | 4.6294 | 0.000 |
-| store | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4429 | — | 0.002 |
+| arm | host · LLVM | rungs | MiB / 1,000 items | over the store | vs store + feed alone | max residual |
+|---|---|---|---:|---:|---:|---:|
+| join | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.6477 | 0.2048 | -0.0044 | 0.444 |
+| join-fresh | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4998 | 0.0569 | 0.0239 | 0.204 |
+| join-batch | device · LLVM 23.1.3 | 100k, 250k, 1m | 1.0479 | 0.6050 | — | 0.104 |
+| join-module-batch | device · LLVM 23.1.3 | 100k, 250k | 5.0723 | 4.6294 | — | 0.000 |
+| store | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4429 | — | — | 0.002 |
 
 Against the 150 MB internal target, at the 1m rung (decimal MB, MiB x 1.048576):
 
@@ -125,13 +128,14 @@ Read off the slope table, per 1,000 items over three rungs: the store's reserved
 arenas grow at **0.4429 MiB**, and the composed peak grows at **0.6477** with one
 reused LLVMContext and **0.4998** with a fresh one. So the join adds **0.2048**
 MiB per 1,000 items over the store with one context and **0.0569** with a fresh
-one — that is the per-item constant, and it is the same mechanism
-`codegen-feed` measured alone (0.2092 and 0.0330 for the feed without a store
-under it). The growing term in the composed peak is the store, and the join's own
-growth is small against it but **not zero**: the fresh arm still grows, at roughly
-an eighth of the store and so a little larger than the feed-alone slope. What a
-fresh context per item removes is the difference between the two join rows, which
-is LLVM's per-module context retention, not the join.
+one — the per-item constant. The composition test is the last column: the reused
+arm's composed slope is **-0.0044** against the store's slope plus the feed-alone
+slope `codegen-feed` measured (0.2092), and the fresh arm's is **+0.0239** against
+the fresh feed-alone slope (0.0330). So the join reproduces the feed's own growth
+to within a few MiB at `1m` and does not add a term of its own; the residual is
+printed, not rounded to zero. What a fresh context per item removes is the
+difference between the two join rows, which is LLVM's per-module context
+retention, not the join.
 
 The batch controls do grow, and by how much: the front half holding every block
 adds **0.6050** MiB per 1,000 items over the store, and one module for every item

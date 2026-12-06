@@ -26,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SCRIPTS = os.path.join(ROOT, "experiments", "pipeline", "scripts")
 README = os.path.join(ROOT, "experiments", "pipeline", "README.md")
 ARTIFACT = os.path.join(ROOT, "experiments", "pipeline", "results", "pipeline.json")
+ROOT_README = os.path.join(ROOT, "README.md")
 
 
 def _load(name, filename):
@@ -38,6 +39,22 @@ def _load(name, filename):
 
 measure = _load("pipeline_measure", "measure.py")
 check_render = _load("pipeline_check_render", "check_render.py")
+
+
+def root_budget_problems(text, data):
+    """The repo README's two budget bullets are a third publication of these
+    figures, and no other check reads them. They are derived here the same way."""
+    rung = next(r for r in data["summary"]["per_rung"] if r["lines"] == 1000000)
+    join = rung["arms"]["join"]
+    fresh = rung["arms"]["join-fresh"]
+    join_mb = round(join["composed_mib"] * measure.MB_PER_MIB, 2)
+    fresh_mb = round(fresh["composed_mib"] * measure.MB_PER_MIB, 2)
+    ingest_mb = round(join["ingest_mib"] * measure.MB_PER_MIB, 2)
+    want = ["**%.2f MB**" % join_mb, "**%.2f MB**" % fresh_mb,
+            "**%.2f and %.2f MB over**" % (join_mb - measure.TARGET_MB,
+                                           fresh_mb - measure.TARGET_MB),
+            "ingest+lower alone is %.2f MB" % ingest_mb]
+    return [w for w in want if w not in text]
 
 
 class PipelineClaims(unittest.TestCase):
@@ -55,26 +72,34 @@ class PipelineClaims(unittest.TestCase):
         self.assertEqual(check_render.outside_figures(README, self.data, self.carried), [])
 
     def test_one_edited_figure_fails_the_check(self):
-        text = open(README).read()
+        # check_render.mutate edits each published figure inside the block, one at
+        # a time, and requires every edit to break the comparison.
+        self.assertEqual(check_render.mutate(README, self.data, self.carried), [])
+        text = check_render.read_text(README)
         body = measure.block_body(text)
-        self.assertIsNotNone(body, "the README carries no pipeline:claims block")
-        figures = check_render.figures(body)
-        self.assertTrue(figures, "the block publishes no figures, so nothing is checked")
-        for figure in figures:
-            moved = ("0" if figure != "0" else "1").rjust(len(figure), "9")
-            edited = text.replace(figure, moved, 1)
-            self.assertNotEqual(edited, text, figure)
-            path = os.path.join("/tmp", "pipeline-mutated-%s.md" % os.getpid())
-            with open(path, "w") as f:
-                f.write(edited)
-            try:
-                self.assertTrue(check_render.compare(path, self.data, self.carried),
-                                "an edited %r passed the check" % figure)
-            finally:
-                os.unlink(path)
+        self.assertTrue(check_render.figures(body), "the block publishes no figures")
+        start = text.index(measure.BLOCK_BEGIN)
+        start = text.index(chr(10), start) + 1
+        edited = text[:start] + body.replace("65.527", "65.528", 1) + text[start + len(body):]
+        path = os.path.join("/tmp", "pipeline-hand-mutated-%s.md" % os.getpid())
+        with open(path, "w") as f:
+            f.write(edited)
+        try:
+            self.assertTrue(check_render.compare(path, self.data, self.carried),
+                            "an edited 65.527 passed the check")
+        finally:
+            os.unlink(path)
 
     def test_an_artifact_value_the_renderer_reads_moves_the_block(self):
         self.assertEqual(check_render.mutate_artifact(self.data, self.carried), [])
+
+    def test_the_root_readme_budget_bullets_rederive(self):
+        text = check_render.read_text(ROOT_README)
+        self.assertEqual(root_budget_problems(text, self.data), [])
+        edited = text.replace("**179.72 MB**", "**179.73 MB**", 1)
+        self.assertNotEqual(edited, text, "the README no longer prints the composed reading")
+        self.assertTrue(root_budget_problems(edited, self.data),
+                        "an edited 1m budget figure passed")
 
     def test_the_gates_are_green_in_the_committed_artifact(self):
         for row in self.data["checks"]:

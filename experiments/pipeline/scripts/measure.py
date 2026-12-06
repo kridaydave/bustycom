@@ -588,8 +588,16 @@ def render_block(data, carried=None):
     lines.append("")
     lines.append("Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):")
     lines.append("")
-    lines.append("| arm | host · LLVM | rungs | MiB / 1,000 items | over the store | max residual |")
-    lines.append("|---|---|---|---:|---:|---:|")
+    # The composition test, printed rather than asserted: an arm's composed slope
+    # against the store's slope plus that arm's feed-alone slope from the other
+    # experiment's artifact. A join that adds a term of its own lands above zero.
+    # Only the two arms whose feed-alone slope the other experiment measured: the
+    # batch controls hold a crate, and their analogue is not a per-item feed.
+    alone = {"join": carried["codegen-feed"].get("feed_slope"),
+             "join-fresh": carried["codegen-feed"].get("fresh_slope")}
+    lines.append("| arm | host · LLVM | rungs | MiB / 1,000 items | over the store | "
+                 "vs store + feed alone | max residual |")
+    lines.append("|---|---|---|---:|---:|---:|---:|")
     for host, arms in summary["slopes"].items():
         store = (arms.get("store") or {}).get("mib_per_kitem")
         for arm in list(ARMS) + ["store"]:
@@ -598,9 +606,12 @@ def render_block(data, carried=None):
                 continue
             over = "—" if arm == "store" or store is None else fmt(
                 got["mib_per_kitem"] - store, 4)
-            lines.append("| %s | %s | %s | %s | %s | %s |" % (
+            expected = None
+            if arm in alone and alone[arm] is not None and store is not None:
+                expected = fmt(got["mib_per_kitem"] - (store + alone[arm]), 4)
+            lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
                 arm, host, ", ".join(got["rungs"]), fmt(got["mib_per_kitem"], 4),
-                over, fmt(got["max_abs_residual_mib"])))
+                over, expected or "—", fmt(got["max_abs_residual_mib"])))
     lines.append("")
     lines.append("Against the 150 MB internal target, at the 1m rung (decimal MB, MiB x 1.048576):")
     lines.append("")
