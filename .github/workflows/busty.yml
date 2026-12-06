@@ -82,10 +82,13 @@ jobs:
         # `RUSTC_BOOTSTRAP=busty_macro_host` to the one crate that speaks the
         # unstable `proc_macro` bridge, and cargo only reads the config beside the
         # directory it runs in. Every other crate in the workspace stays stable.
+        # `compiler/rust-toolchain.toml` pins the rustc release whose bridge the host
+        # speaks; the install line reads that pin instead of naming the version here.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
           clang --version | head -1
+          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)" --profile minimal
           (cd compiler && cargo test)
           ./experiments/syn-cost/scripts/check_render.py --mutate
 

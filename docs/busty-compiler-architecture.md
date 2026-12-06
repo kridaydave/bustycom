@@ -138,7 +138,9 @@ That choice is now measured rather than assumed: `docs/proc-macro-hosting.md`
 records what in-process loading and a host process each cost on the device for one
 expansion, the working derive the compiler expands end to end, and every
 `proc_macro` API the host refuses by name. Its figures are rendered from
-`compiler/slice/macro-host-cost.json` and gated by `./scripts/macro_host_cost.py`.
+`compiler/slice/macro-host-cost.json` and gated by `./scripts/macro_host_cost.py`;
+the compiler workspace pins the rustc release whose bridge the host speaks, because
+that boundary is unstable.
 
 ## 4. Type checking and borrow checking: the minimum, and what is deferred
 

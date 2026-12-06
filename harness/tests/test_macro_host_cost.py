@@ -16,6 +16,7 @@ Run with the other self-checks: ./busty selftest
 import hashlib
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -130,6 +131,16 @@ class ArtifactIntentTest(unittest.TestCase):
         for row in data["derived"]:
             self.assertIn(row["unit"], ("kB", "ms"))
             self.assertTrue(row["from"], "a derived row must say what it is derived from")
+
+    def test_the_artifact_was_measured_with_the_pinned_toolchain(self):
+        data = artifact()
+        self.assertEqual(data["host"]["host_rustc"], data["host"]["pin"],
+                         "the host that was measured was built by a different rustc than the pin")
+        with open(os.path.join(ROOT, "compiler", "rust-toolchain.toml")) as f:
+            match = re.search(r'^channel\s*=\s*"([^"]+)"', f.read(), re.MULTILINE)
+        self.assertIsNotNone(match, "the compiler workspace names no toolchain")
+        self.assertEqual(match.group(1), data["host"]["pin"],
+                         "the artifact's pin is not the pin the workspace commits")
 
     def test_the_page_carries_no_measurement_outside_the_block(self):
         with open(PAGE) as f:

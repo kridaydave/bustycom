@@ -47,6 +47,7 @@ ROOT = os.path.dirname(HERE)
 PAGE = os.path.join(ROOT, "docs", "proc-macro-hosting.md")
 ARTIFACT = os.path.join(ROOT, "compiler", "slice", "macro-host-cost.json")
 FIXTURE = os.path.join(ROOT, "compiler", "slice", "derive", "src", "lib.rs")
+TOOLCHAIN = os.path.join(ROOT, "compiler", "rust-toolchain.toml")
 WORKSPACE = os.path.join(ROOT, "compiler")
 HOST = os.path.join(WORKSPACE, "target", "debug", "busty-macro-host")
 
@@ -59,6 +60,24 @@ REPS = 7
 
 class NoSubject(Exception):
     """The artifact a block is rendered from is missing, empty or short: fail."""
+
+
+def pinned_toolchain():
+    """The release `compiler/rust-toolchain.toml` names.
+
+    The bridge is unstable and version-locked, so the workspace pins one release;
+    a measurement whose host was built by anything else is a measurement of another
+    protocol, which is why the artifact records the pin beside the reading.
+    """
+    try:
+        with open(TOOLCHAIN) as f:
+            text = f.read()
+    except OSError as e:
+        raise NoSubject("compiler/rust-toolchain.toml: %s" % e)
+    match = re.search(r'^channel\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if not match:
+        raise NoSubject("compiler/rust-toolchain.toml names no channel")
+    return match.group(1)
 
 
 def require_readings(artifact):
@@ -75,6 +94,11 @@ def require_readings(artifact):
             raise NoSubject("derived row %r is not an integer reading" % row.get("name"))
     if not artifact.get("subject", {}).get("fixture_sha256"):
         raise NoSubject("the artifact does not name the fixture it measured")
+    host = artifact.get("host", {})
+    if not host.get("host_rustc") or host.get("host_rustc") != host.get("pin"):
+        raise NoSubject(
+            "the artifact's host was built by %r, not by the pinned %r: the reading is of another bridge"
+            % (host.get("host_rustc"), host.get("pin")))
     return artifact
 
 
@@ -147,7 +171,7 @@ def render(artifact):
         "host answering one request over its pipe. Medians of %d runs each; `%s` reports "
         "`noise.level: %s` and `can_claim_differences: %s`, so these are resident-byte readings, "
         "not wall-time claims." % (
-            host["rustc"], subject["fixture"], subject["dylib_bytes"], reps,
+            host["host_rustc"], subject["fixture"], subject["dylib_bytes"], reps,
             host["hostname"], noise["level"], str(noise["claimable"]).lower()),
         width=100))
     lines.append("")
@@ -266,7 +290,8 @@ def stage_reading(stage, dylib, reps):
         readings.append(row["vm_hwm_kb"])
         rss.append(row["vm_rss_kb"])
         wall.append(row["wall_ns"] / 1e6)
-    return {"stage": stage, "vm_hwm_kb": readings, "vm_rss_kb": rss, "wall_ms": wall}
+    return {"stage": stage, "vm_hwm_kb": readings, "vm_rss_kb": rss, "wall_ms": wall,
+            "rustc": row.get("rustc")}
 
 
 def process_reading(dylib, reps):
@@ -300,11 +325,18 @@ def doctor():
 
 
 def measure(reps=REPS):
+    pin = pinned_toolchain()
     build_host()
     with tempfile.TemporaryDirectory(prefix="macro-host-cost-") as scratch:
         dylib = build_fixture(scratch)
         stages = [stage_reading(stage, dylib, reps) for stage in ["empty", "load", "expand", "expand5"]]
         stages.append(process_reading(dylib, reps))
+        host_rustc = stages[0].get("rustc")
+        if host_rustc != pin:
+            raise SystemExit(
+                "the host was built by rustc %r but compiler/rust-toolchain.toml pins %r: "
+                "the bridge is version-locked, so this is not the protocol being measured"
+                % (host_rustc, pin))
         fixture_bytes = os.path.getsize(dylib)
         with open(FIXTURE, "rb") as f:
             fixture_sha = hashlib.sha256(f.read()).hexdigest()
@@ -332,6 +364,8 @@ def measure(reps=REPS):
         "host": {
             "hostname": host.get("hostname"),
             "rustc": host.get("rustc"),
+            "pin": pin,
+            "host_rustc": host_rustc,
             "kernel": host.get("kernel"),
             "units": "kB; VmHWM and VmRSS from /proc/self/status",
         },

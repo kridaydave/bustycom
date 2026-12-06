@@ -29,7 +29,8 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   (`fn main() { println!("hello"); }` through `RUSTC=`); `docs/busty-compiler-architecture.md` is
   its design and its per-phase memory budget. `cd compiler && cargo test` runs in the `selftest`
   job — from `compiler/`, because its `.cargo/config.toml` scopes the proc-macro host's
-  `RUSTC_BOOTSTRAP` to that one crate — and `compiler/slice/phase-stamps.json` is the artifact
+  `RUSTC_BOOTSTRAP` to that one crate and its `rust-toolchain.toml` pins the rustc whose
+  `proc_macro` bridge the host speaks — and `compiler/slice/phase-stamps.json` is the artifact
   `scripts/compiler_slice.py` renders the README's phase-stamp block from. The proc-macro host is
   `compiler/crates/busty-macro-host`; its decision record is `docs/proc-macro-hosting.md`, gated by
   `scripts/macro_host_cost.py` against `compiler/slice/macro-host-cost.json`.

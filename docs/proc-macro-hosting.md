@@ -37,29 +37,29 @@ busy` and `can_claim_differences: false`, so these are resident-byte readings, n
 
 | stage | VmHWM (kB) | VmRSS (kB) |
 |---|---:|---:|
-| empty | 3008 | 3008 |
-| load | 8404 | 3116 |
-| expand | 8420 | 3584 |
-| expand5 | 8420 | 3572 |
-| process (child host, one request) | 8548 | 3592 |
+| empty | 3000 | 3000 |
+| load | 8420 | 3100 |
+| expand | 8388 | 3600 |
+| expand5 | 8408 | 3592 |
+| process (child host, one request) | 8536 | 3608 |
 
 | reading | value | unit | from |
 |---|---:|---|---|
-| the dylib in the compiler's own peak | 5396 | kB | `load` − `empty` |
-| one expansion above the loaded dylib | ≤ 240 | kB | `expand` − `load` |
-| five expansions above one | ≤ 240 | kB | `expand5` − `expand` |
-| one `dlopen`, wall | 18 | ms | `load`, median wall (not claimable) |
-| one expansion, wall | 17 | ms | `expand`, median wall (not claimable) |
-| a child host's peak, one expansion | 8548 | kB | `process` |
+| the dylib in the compiler's own peak | 5420 | kB | `load` − `empty` |
+| one expansion above the loaded dylib | ≤ 140 | kB | `expand` − `load` |
+| five expansions above one | ≤ 140 | kB | `expand5` − `expand` |
+| one `dlopen`, wall | 5 | ms | `load`, median wall (not claimable) |
+| one expansion, wall | 7 | ms | `expand`, median wall (not claimable) |
+| a child host's peak, one expansion | 8536 | kB | `process` |
 
 A delta at or below the between-run spread prints as the spread with `≤` (the widest single stage's
-spread here is 240 kB): the host reports `noise.level: busy`, and a difference smaller than the
+spread here is 140 kB): the host reports `noise.level: busy`, and a difference smaller than the
 instrument's own spread is not a measurement. That is why the expansion rows read as a bound and the
 dylib row does not.
 
-The choice follows the two numbers it is a choice between: **in-process**, the dylib adds 5396 kB to
+The choice follows the two numbers it is a choice between: **in-process**, the dylib adds 5420 kB to
 a peak the memory budget is written in, and a macro that aborts takes the compiler with it;
-**process**, the compiler's rows are untouched and a child peaks at 8548 kB, with a compiler that
+**process**, the compiler's rows are untouched and a child peaks at 8536 kB, with a compiler that
 reads a coded refusal off the pipe when the child dies. That is the trade this build takes.
 
 <!-- /macro-host-cost -->
@@ -148,8 +148,12 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   and the crate is built with `RUSTC_BOOTSTRAP=busty_macro_host`, scoped to this one
   crate in `compiler/.cargo/config.toml` — every other crate in the workspace is
   still the stable channel, and `#![feature]` elsewhere is still E0554. The bridge's
-  ABI is locked to one rustc release, so the host records the release it was built
-  by in every measurement; a toolchain bump is the event that reloads this decision.
+  ABI is locked to one rustc generation: the client's entry point and the macro
+  declaration type are not the same shape in later releases, so
+  `compiler/rust-toolchain.toml` pins the release this host speaks instead of
+  following `stable`, and `scripts/macro_host_cost.py` refuses to record a
+  measurement whose host was built by anything else. A toolchain bump is a code
+  change here, and the release the measurement was taken on is printed either way.
 - **A derive's input is the item without its `#[derive]` attribute**, which is what
   rustc passes and what `busty-syntax` hands over. A macro that expects to see its
   own attribute will not.

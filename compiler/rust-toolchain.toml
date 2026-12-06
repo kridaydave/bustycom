@@ -1,0 +1,11 @@
+# The proc-macro host speaks the *server* half of `proc_macro::bridge`, which is
+# unstable and changes shape between releases (the client's `run` entry point and
+# the macro declaration type are not the same in later ones). A bridge is only
+# correct when the host and the dylib it expands were built by the same generation,
+# so this workspace names its toolchain instead of following `stable`: a stable
+# bump then fails here, at one pin, rather than silently moving the ABI. Nothing
+# outside `compiler/` is affected — rustup applies this file to this directory only,
+# and `.cargo/config.toml` scopes the instability hatch to the host crate itself.
+[toolchain]
+channel = "1.96.1"
+profile = "minimal"
