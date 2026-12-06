@@ -721,7 +721,11 @@ def cmd_run(args):
 
 
 def write_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # A bare file name has no directory to make; CI writes `denominator.json`
+    # in the workspace root and makedirs("") is an error.
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
     with open(path, "w") as f:
         json.dump(data, f, indent=2, sort_keys=False)
         f.write("\n")
