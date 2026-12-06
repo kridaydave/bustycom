@@ -190,6 +190,7 @@ def facts():
         "arenas_mb": arenas_mb,
         "arena_rows": [(k, v["reserved_bytes"] / MB) for k, v in sorted(arena.items())],
         "hir_mb": point["hir_arena_bytes_scaled"] / MB,
+        "hir_node_b": (point["hir_arena_bytes_scaled"] // point["hir_nodes_without_paths"]) if point.get("hir_nodes_without_paths") else 0,
         "body_arena_mb": arena["body"]["reserved_bytes"] / MB,
         "def_index_mb": arena["def_index"]["reserved_bytes"] / MB,
         "strings_mb": arena["strings"]["reserved_bytes"] / MB,
@@ -303,8 +304,8 @@ def block(f):
                  % (fmt(f["parse_stream_mib"], 3), f["parse_crate"]))
     lines.append("| the flat store, every arena reserved | %s | measured: %s MB of arenas, both artifacts agreeing |"
                  % (fmt(f["store_mib"], 3), fmt(f["arenas_mb"], 2)))
-    lines.append("| *of which* HIR, at 16 B per node | %s MB | measured, `real-source.json` 1M row |"
-                 % fmt(f["hir_mb"], 2))
+    lines.append("| *of which* HIR, at %d B per node | %s MB | measured, `real-source.json` 1M row |"
+                 % (f["hir_node_b"], fmt(f["hir_mb"], 2)))
     lines.append("| *of which* bodies | %s MB | measured, same |" % fmt(f["body_arena_mb"], 2))
     lines.append("| *of which* def index | %s MB | measured, same |" % fmt(f["def_index_mb"], 2))
     lines.append("| *of which* strings | %s MB | measured, same |" % fmt(f["strings_mb"], 2))
@@ -402,17 +403,17 @@ def block(f):
     lines.append("")
     lines.append("| against | value | reading |")
     lines.append("|---|---:|---|")
-    lines.append("| the internal target, %s MB | %s MiB | over by %s%% |"
-                 % (fmt(f["target_mb"], 0), fmt(f["target_mib"], 3), fmt(f["over_pct"], 1)))
+    lines.append("| the internal target, %s MB | %s MiB | %s |"
+                 % (fmt(f["target_mb"], 0), fmt(f["target_mib"], 3), over_under(f["over_pct"])))
     lines.append("| the 10x bar, a tenth of rustc's measured 1M peak | %s-%s MiB | under by %sx |"
                  % (fmt(f["bar_lo"], 1), fmt(f["bar_hi"], 1), fmt(f["under_bar"], 2)))
-    lines.append("| with both levers: no instance set, no decoded image after resolve | %s MiB | over by %s%% |"
-                 % (fmt(f["peak_with_levers"], 3), fmt(f["over_pct_levers"], 1)))
+    lines.append("| with both levers: no instance set, no decoded image after resolve | %s MiB | %s |"
+                 % (fmt(f["peak_with_levers"], 3), over_under(f["over_pct_levers"])))
     lines.append("| what the design adds to the composed arm | %s MiB | four rows: module tree, impl index, "
                  "dependency index, instance set |" % fmt(f["addons_mib"], 3))
-    lines.append("| the instance set at its ±2x ceiling | %s MiB | over by %s%% |"
+    lines.append("| the instance set at its ±2x ceiling | %s MiB | %s |"
                  % (fmt(f["peak_at_mono_ceiling"], 3),
-                    fmt((f["peak_at_mono_ceiling"] / f["target_mib"] - 1.0) * 100.0, 1)))
+                    over_under((f["peak_at_mono_ceiling"] / f["target_mib"] - 1.0) * 100.0)))
     lines.append("| the bar, with the instance set at its ±2x ceiling | %s-%s MiB | under by %sx |"
                  % (fmt(f["bar_lo"], 1), fmt(f["bar_hi"], 1), fmt(f["under_bar_ceiling"], 2)))
     lines.append("")
@@ -439,6 +440,18 @@ def block(f):
                  % (f["parse_crate"], fmt(f["real_source"], 0), fmt(f["real_largest"], 0)))
     lines.append("")
     return "\n".join(lines) + "\n"
+
+
+def over_under(pct):
+    """`over by 11.5%` or `under by 3.3%`, never `over by -3.3%`.
+
+    A percentage over a budget is signed, and the store's packed HIR node is the
+    first change that moves this design's peak under the target: the row has to
+    say so in words rather than in a double negative.
+    """
+    if pct is None:
+        return "—"
+    return "%s by %s%%" % ("over" if pct >= 0 else "under", fmt(abs(pct), 1))
 
 
 def fmt(value, places):

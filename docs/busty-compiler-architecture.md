@@ -41,7 +41,7 @@ Two of the boundaries are not rustc's, and both are load-bearing:
 | 7 | MIR | one body | no | same row | measured, `mir-split` |
 | 8 | borrowck | one body | no | same row | measured, `mir-split` |
 | 9 | monomorphise | one item | the instance set | 6.907 MiB | judgement at a measured 40.0 B per item, ±2x |
-| 10 | codegen | one item | the feed's per-item index | 32.000 MiB + 6.907 + 0.0330 MiB per 1,000 items | measured, `pipeline` + `feed` |
+| 10 | codegen | one item | the feed's per-item index | 32.012 MiB + 6.907 + 0.0330 MiB per 1,000 items | measured, `pipeline` + `feed` |
 | 11 | link | out of process | no | 0 in our RSS | judgement: `cc` is a child |
 
 The numbering is `busty_driver::PHASE_ORDER`'s, and a test asserts a session's trace
@@ -60,7 +60,7 @@ One `Store`, six arenas, all of them `Vec`-backed rows addressed by `u32` ids:
 
 | arena | row | measured at 1M | why it is that size |
 |---|---|---:|---|
-| `hir` | 16 B per node | 52.18 MB | the pack from 20 B is worth 22.71 MB at 1M lines and is a `size_of` assertion in the skeleton |
+| `hir` | 12 B per node | 39.14 MB | a span plus one packed kind/definition word: the pack from 20 B was worth 22.71 MB at 1M lines, and the pack from 16 B is the same kind of `size_of` assertion in the skeleton |
 | `body` | 87.3 B per body | 9.13 MB | one span and a statement count per body; the body's *nodes* are HIR rows |
 | `def_index` | per def | 14.00 MB | the path index name resolution is keyed in |
 | `strings` | 69.3 B per string | 5.31 MB | 76,559 distinct strings at 1M lines |
@@ -188,7 +188,7 @@ index, **40.0 B per item** — 7,242,760 B over 181,069 items, the 6.907 MiB row
 the block — and it is the *feed's*, not a monomorphisation index: what it maps is
 an item to its bytes on disk. The instance set a real monomorphiser keeps has no
 artifact behind it, so the block prices it at the same 40.0 B per item and labels
-it judgement with a ±2x band; at the ceiling the peak is 178.589 MiB. The
+it judgement with a ±2x band; at the ceiling the peak is 166.425 MiB. The
 collector's walk does not disappear; it becomes one item's instantiation at a
 time.
 
@@ -202,9 +202,9 @@ The measured shape, and the one the budget is written on:
 | feed, a fresh context per item | 55.145 MiB | 0.0330 MiB | and LLVM's own retention goes too |
 | batch, one module | 162.156 MiB | 6.0210 MiB | rustc's one-CGU shape |
 
-Composed with the front half in one process at 1M lines: 145.297 MiB with a fresh
-context per item, 171.391 with one reused, and 242.133 with every item's block
-held. A fresh context per item is worth 26.094 MiB at that size, which is why
+Composed with the front half in one process at 1M lines: 133.133 MiB with a fresh
+context per item, 159.234 with one reused, and 230.949 with every item's block
+held. A fresh context per item is worth 26.101 MiB at that size, which is why
 `busty-codegen` owns a `ContextPool` whose whole job is to refuse a second live
 context.
 
@@ -327,18 +327,18 @@ single character of drift; the rows that are judgement say so where they print.
 |---|---:|---:|---|
 | lex + parse | 1.70 | 6.553 | measured, `experiments/syn-cost` (one file at a time) |
 | expand (AST / tokens) | 1,424.20 | 6.553 | measured, the same run as the parse row: one file's tokens are the parse phase's peak, and expansion is the same unit |
-| lower into the store | 355.50 | 80.197 | measured, `experiments/flat-store` arenas |
+| lower into the store | 355.50 | 67.756 | measured, `experiments/flat-store` arenas |
 | resolve | 347.90 | 2.0 | judgement: module tree + def map, ≤ 2 MiB |
-| type check | 659.40 | 132.971 | derived: the ingest stage + the impl index + one body |
+| type check | 659.40 | 120.795 | derived: the ingest stage + the impl index + one body |
 | MIR + borrowck | 2,018.70 | 0.196 | measured, `experiments/mir-split` (one body) |
 | monomorphisation | 994.40 | 6.907 | judgement at the measured 40.0 B per item rate |
-| resident when codegen starts | 6,093.50 | 171.682 | derived: the stage peaks below |
+| resident when codegen starts | 6,093.50 | 159.518 | derived: the stage peaks below |
 
 | row the budget is written in | MiB at 1,000,000 lines | basis |
 |---|---:|---|
 | one file's parse, token buffer included | 6.553 | measured, `regex-automata-0.4.19`: the whole crate's stream peak, whose largest single file dominates it |
-| the flat store, every arena reserved | 80.197 | measured: 84.09 MB of arenas, both artifacts agreeing |
-| *of which* HIR, at 16 B per node | 52.18 MB | measured, `real-source.json` 1M row |
+| the flat store, every arena reserved | 67.756 | measured: 71.05 MB of arenas, both artifacts agreeing |
+| *of which* HIR, at 12 B per node | 39.14 MB | measured, `real-source.json` 1M row |
 | *of which* bodies | 9.13 MB | measured, same |
 | *of which* def index | 14.00 MB | measured, same |
 | *of which* strings | 5.31 MB | measured, same |
@@ -351,7 +351,7 @@ single character of drift; the rows that are judgement say so where they print.
 | the codegen feed's per-item index, 40.0 B per item | 6.907 | measured, the prototype's own bundle index: 7,242,760 B over 181,069 items |
 | the monomorphisation instance set | 6.907 | judgement at the same 40.0 B per item; no artifact prices an instance set, so ±2x and the ceiling is 13.814 MiB |
 | the module tree and def map | 2.0 | judgement, and no measurement of one exists |
-| one item's IR, one module, one fresh context | 32.000 | derived: composed fresh minus the front half's own peak |
+| one item's IR, one module, one fresh context | 32.012 | derived: composed fresh minus the front half's own peak |
 | one module over an empty context | 24.629 | measured, `feed.json`: 52.62 against 28.00 |
 | the CLI and driver | 4.0 | judgement: argv, one response file |
 
@@ -359,7 +359,7 @@ The store's own shapes, at 1,000,000 lines (arena bytes are decimal MB, the basi
 
 | arena | count | arena bytes (MB) | bytes per row | source |
 |---|---:|---:|---:|---|
-| HIR, the folded shape | 3,261,385 | 52.18 | 16.0 | measured, `real-source.json` |
+| HIR, the folded shape | 3,261,385 | 39.14 | 12.0 | measured, `real-source.json` |
 | bodies | 104,526 | 9.13 | 87.3 | measured, same |
 | strings | 76,559 | 5.31 | 69.3 | measured, same |
 | types | 63,982 | 3.41 | 53.3 | measured, same |
@@ -413,31 +413,31 @@ Stages, because phases compose rather than add:
 
 | stage | MiB at 1,000,000 lines | what is resident |
 |---|---:|---|
-| ingest (parse, expand, lower, resolve) | 129.602 | the measured front half (fresh-context arm) + the module tree + the dependency index |
-| type check and MIR | 132.971 | the ingest stage + the impl index + one body |
-| codegen | 171.682 | the ingest stage + the impl index + one item's IR + one per-item index (the instance set) |
-| **peak** | **171.682 MiB = 180.02 MB** | the codegen stage |
+| ingest (parse, expand, lower, resolve) | 117.426 | the measured front half (fresh-context arm) + the module tree + the dependency index |
+| type check and MIR | 120.795 | the ingest stage + the impl index + one body |
+| codegen | 159.518 | the ingest stage + the impl index + one item's IR + one per-item index (the instance set) |
+| **peak** | **159.518 MiB = 167.27 MB** | the codegen stage |
 
 Against the two numbers that are not measurements of the design:
 
 | against | value | reading |
 |---|---:|---|
-| the internal target, 150 MB | 143.051 MiB | over by 20.0% |
-| the 10x bar, a tenth of rustc's measured 1M peak | 831.9-851.0 MiB | under by 4.85x |
-| with both levers: no instance set, no decoded image after resolve | 150.469 MiB | over by 5.2% |
+| the internal target, 150 MB | 143.051 MiB | over by 11.5% |
+| the 10x bar, a tenth of rustc's measured 1M peak | 831.9-851.0 MiB | under by 5.22x |
+| with both levers: no instance set, no decoded image after resolve | 138.305 MiB | under by 3.3% |
 | what the design adds to the composed arm | 26.385 MiB | four rows: module tree, impl index, dependency index, instance set |
-| the instance set at its ±2x ceiling | 178.589 MiB | over by 24.8% |
-| the bar, with the instance set at its ±2x ceiling | 831.9-851.0 MiB | under by 4.66x |
+| the instance set at its ±2x ceiling | 166.425 MiB | over by 16.3% |
+| the bar, with the instance set at its ±2x ceiling | 831.9-851.0 MiB | under by 5.00x |
 
 Carried rows, read from the prototypes in this repository at the rung named:
 
 | source | rung | row | value |
 |---|---|---|---:|
-| `pipeline.json` | 1M | composed, one reused context | 171.391 MiB |
-| `pipeline.json` | 1M | composed, a fresh context per item | 145.297 MiB |
-| `pipeline.json` | 1M | composed, every item's block held | 242.133 MiB |
-| `pipeline.json` | 1M | what a fresh context saves | 26.094 MiB |
-| `pipeline.json` | 1M | the front half's own peak, the arm the feed is subtracted from | 113.297 MiB |
+| `pipeline.json` | 1M | composed, one reused context | 159.234 MiB |
+| `pipeline.json` | 1M | composed, a fresh context per item | 133.133 MiB |
+| `pipeline.json` | 1M | composed, every item's block held | 230.949 MiB |
+| `pipeline.json` | 1M | what a fresh context saves | 26.101 MiB |
+| `pipeline.json` | 1M | the front half's own peak, the arm the feed is subtracted from | 101.121 MiB |
 | `feed.json` | 100k | feed slope, one context | 0.2092 MiB per 1,000 items |
 | `feed.json` | 100k | feed slope, fresh context | 0.0330 MiB per 1,000 items |
 | `feed.json` | 100k | batch slope | 6.0210 MiB per 1,000 items |
@@ -450,25 +450,25 @@ Carried rows, read from the prototypes in this repository at the rung named:
 <!-- /budget:compiler -->
 
 What the table says, in one paragraph: **the design's peak is the codegen stage,
-171.682 MiB = 180.02 MB, which is 20.0% over the 150 MB internal target and 4.85x
+159.518 MiB = 167.27 MB, which is 11.5% over the 150 MB internal target and 5.22x
 under the 10x bar.** The overage is not the front end's: the composed prototype
-is 145.297 MiB and everything the design adds on top of it — the module tree, the
+is 133.133 MiB and everything the design adds on top of it — the module tree, the
 impl index, a decoded dependency image and the instance set — is 26.385 MiB,
-which is where the target goes. The honest reading is the one
-`docs/typeck-per-item.md` already published: **the internal target does not
-survive the store plus a per-item feed**, and the design's additions make it
-worse rather than better. Three levers would close it, and none is measured as a
+which is where the target goes. Two levers close it, and neither is measured as a
 saving yet:
 
 - **stream the item pass in store order** and drop the instance set (−6.907 MiB),
   at the cost of two passes over the store;
 - **intern eagerly and drop the decoded images after resolve** (−14.305 MiB),
   which trades a re-decode per late item for resident pages;
-- with both, **150.469 MiB, still 5.2% over** — so the target would need a cut the
-  store itself has to make, and the measured reserve slack at 1M is 0.00%, which
-  is why that lever is named as open rather than as a plan.
+- with both, **138.305 MiB, 3.3% under the target** — so the target closes with
+  two levers this page prices by judgement, while the codegen stage alone misses
+  it by 11.5%. The store's own HIR reservation is exact (slack 0.00%), and the
+  megabytes that *are* reserved-but-unused at 1M sits in the smaller rows' interners
+  (`strings`, `def_index`, `types`): the second lever this programme has priced
+  and not spent.
 
-Against the bar the design is comfortable: 4.85x under 831.9 MiB, and 4.66x under
+Against the bar the design is comfortable: 5.22x under 831.9 MiB, and 5.00x under
 it with the instance set at its ±2x ceiling.
 
 ## 11. The crate layout
@@ -609,12 +609,12 @@ not there yet.
   The store, the front half, the feed and the parse cost are measured; the module
   tree, the metadata allowance and the coherence index are judgement; the peak is
   arithmetic on one measured composed arm plus one measured index rate.
-- **The real IR's cost is unmeasured.** 32.000 MiB of feed is measured with a
+- **The real IR's cost is unmeasured.** 32.012 MiB of feed is measured with a
   stand-in IR built from bundle rows. Real MIR may make LLVM's per-module floor
   larger, and the first crate with a function in it is where that shows.
-- **The 150 MB internal target is missed by 20.0%** and the levers that would
-  narrow it are named and unpriced; with both, 5.2% still stands between the
-  design and the target. The bar that was actually decided — 10x, a tenth of
-  rustc's measured 1M peak — is met with 4.85x of headroom.
+- **The 150 MB internal target is missed by 11.5%** on the design's own peak, and
+  the two levers that would narrow it are judged, not measured: with both the
+  design reads 3.3% under. The bar that was actually decided — 10x, a tenth of
+  rustc's measured 1M peak — is met with 5.22x of headroom.
 - **No language-coverage claim.** Everything in §4 is a plan with a refusal for
   each gap, not evidence that blueline compiles.
