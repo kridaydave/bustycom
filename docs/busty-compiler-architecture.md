@@ -599,11 +599,43 @@ this document is a skeleton for.
 
 The workspace as shipped runs all eleven phases on an **empty library** crate —
 the link step runs with nothing to link, which is what an empty library is — and
-the slice's program, `fn main() { println!("hello"); }`, now runs the same phases
+the slice's program, `fn main() { println!("hello"); }`, runs the same phases
 through the `RUSTC` contract to an executable that prints and exits. Everything
 else the front end meets is a coded refusal naming what it met, so the honest
-state is: the order is real, and the language surface behind it is one shape
+state is: the order is real, and the language surface behind it is small
 (`compiler/slice`, gated in `./busty selftest`).
+
+### The language core
+
+The surface on top of that slice is the language's control and arithmetic core,
+and it is checked rather than promised: parameters with their types, return
+types, typed locals plus inference for the literal-inference cases rustc has,
+integer and float arithmetic with the usual operators, comparison, logical
+operators with their short-circuit order, ordinary calls including recursion and
+mutual recursion, `if`/`else` as a statement and as a value, `while`, `loop`,
+`break`, `continue`, early `return`, assignment to `mut` bindings, and
+`println!` of integers and booleans. A construct outside that list is a
+**coded refusal naming it** — `BUSTY002` for something this compiler does not
+implement, and rustc's own code where the error is rustc's (a mismatch, a wrong
+arity, an unknown name, an assignment to an immutable binding, a `break` outside
+a loop, an `if` missing its `else`, an operator that does not apply, a literal
+that does not fit, and `main`'s two shape errors).
+
+The evidence is a differential corpus rather than an assertion:
+`compiler/corpus` holds programs covering exactly that list, and
+`compiler/crates/busty-driver/tests/corpus_diff.rs` builds every one of them
+through `cargo` with `RUSTC` naming this compiler **and** with rustc, runs both
+executables, and compares stdout and exit status; the same test compiles each
+refusal and requires its code. That test runs in the `selftest` job, so a
+regression is a red check and not a discovery.
+
+Three divergences from rustc are runtime behaviour this layer does not
+implement, and they are named here rather than left to be found: integer
+arithmetic **wraps** where rustc's debug build panics on overflow (the driver
+warns on every build that asks for overflow checks), division by zero traps
+instead of panicking, and `println!` formats integers and booleans only — a
+float argument is refused by name rather than printed with a format that differs
+from Rust's `Display`. The corpus avoids all three, and says so where it does.
 
 ## 13. Risks, each with its earliest signal
 

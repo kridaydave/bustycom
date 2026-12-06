@@ -1,0 +1,60 @@
+# The language core's differential corpus. Its own workspace root so it is never
+# built by `cargo test --manifest-path compiler/Cargo.toml`: each file under
+# `src/bin` is one program, and `crates/busty-driver/tests/corpus_diff.rs` builds
+# every one of them twice — once with `RUSTC=bustyc` and once with rustc — and
+# compares stdout and exit status.
+[workspace]
+
+[package]
+name = "corpus"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "p01_arithmetic"
+path = "src/bin/p01_arithmetic.rs"
+[[bin]]
+name = "p02_float"
+path = "src/bin/p02_float.rs"
+[[bin]]
+name = "p03_comparison"
+path = "src/bin/p03_comparison.rs"
+[[bin]]
+name = "p04_short_circuit"
+path = "src/bin/p04_short_circuit.rs"
+[[bin]]
+name = "p05_params"
+path = "src/bin/p05_params.rs"
+[[bin]]
+name = "p06_recursion"
+path = "src/bin/p06_recursion.rs"
+[[bin]]
+name = "p07_locals"
+path = "src/bin/p07_locals.rs"
+[[bin]]
+name = "p08_if_else"
+path = "src/bin/p08_if_else.rs"
+[[bin]]
+name = "p09_while"
+path = "src/bin/p09_while.rs"
+[[bin]]
+name = "p10_loop"
+path = "src/bin/p10_loop.rs"
+[[bin]]
+name = "p11_early_return"
+path = "src/bin/p11_early_return.rs"
+[[bin]]
+name = "p12_mutual"
+path = "src/bin/p12_mutual.rs"
+[[bin]]
+name = "p13_signed_division"
+path = "src/bin/p13_signed_division.rs"
+[[bin]]
+name = "p14_narrow"
+path = "src/bin/p14_narrow.rs"
+[[bin]]
+name = "p15_blocks"
+path = "src/bin/p15_blocks.rs"
+[[bin]]
+name = "p16_workload"
+path = "src/bin/p16_workload.rs"

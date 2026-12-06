@@ -1,0 +1,72 @@
+# The language core's differential corpus
+
+Two directories, one test:
+
+- `src/bin/` — sixteen programs this compiler must compile **and run like rustc**.
+  `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
+  interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
+  `cargo build` with rustc), runs both executables, and compares stdout and exit
+  status byte for byte.
+- `refusals/` + `refusals.tsv` — one construct per file, one step above this
+  layer or wrong in a way rustc has a code for. The same test compiles each with
+  `bustyc` directly and requires exit 1, the code in the table, the phrase in the
+  table, and no artifact.
+
+Both halves run in the `selftest` job: `cargo test --manifest-path
+compiler/Cargo.toml`. A construct that starts compiling when it should be refused
+breaks the table; a construct that compiles to the wrong program breaks the
+comparison. Neither is a discovery.
+
+## What the programs cover
+
+| program | the construct it pins |
+|---|---|
+| `p01_arithmetic` | `+ - * / %` on `i32`, `i64`, `u8`, `u16`, `u64`, unary `-` |
+| `p02_float` | `f64`/`f32` arithmetic and comparison, observed through branches |
+| `p03_comparison` | `== != < <= > >=` on integers, floats and bools |
+| `p04_short_circuit` | `&&`/`\|\|` evaluate their right-hand side only when it decides the answer |
+| `p05_params` | parameters of several types, calls between items, forward references |
+| `p06_recursion` | self-recursion, a `u64` factorial, a loop-driven power |
+| `p07_locals` | typed locals, inference from the expected type, inference from the other operand, shadowing, `mut` |
+| `p08_if_else` | `if`/`else` as a statement and as a value, `else if` chains, nesting |
+| `p09_while` | `while` with counters, nesting, `break`, `continue` |
+| `p10_loop` | `loop` with `break`/`continue`, and a nested pair where only the inner loop breaks |
+| `p11_early_return` | early `return` in the middle of a body and from inside a loop |
+| `p12_mutual` | mutual recursion between two items |
+| `p13_signed_division` | truncating division and remainder across the sign quadrants |
+| `p14_narrow` | `i8`/`i16`/`u8`/`u16`/`u32`/`isize`/`usize` arithmetic and printing |
+| `p15_blocks` | blocks as values, a block that shadows, tail expressions |
+| `p16_workload` | all of it in one program |
+
+## What the two compilers do *not* agree on, and why the corpus avoids it
+
+The comparison is only honest if the divergences are named. These are real
+differences between this compiler and rustc that the corpus does not exercise,
+because they are runtime behaviour this layer deliberately does not implement:
+
+- **Integer overflow.** rustc's debug build panics on an overflowing `+`, with a
+  message on stderr and exit 101. This build's arithmetic wraps, exactly as
+  rustc's release build does, and the driver says so in a warning on every build
+  that asks for overflow checks (which cargo's dev profile does). The corpus
+  keeps every expression inside its type's range.
+- **Division by zero.** rustc panics with exit 101; this build emits a plain
+  `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
+  divides by zero.
+- **Float printing.** `println!` formats integers and `bool`s; a float argument
+  is refused by name (`BUSTY002`) rather than printed with a format that differs
+  from Rust's `Display`. The float programs therefore read their values through
+  comparisons.
+- **Panics and unwinding.** There is no panic runtime in this build, so
+  `panic!`, array indexing and `unwrap` do not exist here at all — they are
+  refusals, not runtime divergences.
+- **Optimisation and codegen shape.** Every item is one module assembled by a
+  system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
+  whose result depends on optimiser behaviour (uninitialised reads, pointer
+  provenance) cannot arise: this language has no pointers.
+
+## Adding a case
+
+Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —
+if it prints — nothing else: the test finds it by name. A refusal case needs a
+file in `refusals/` **and** a row in `refusals.tsv`, because a refusal nothing
+asserts is a claim nothing holds.

@@ -14,33 +14,106 @@
 //! one item at a time. What the check may hold per item is one body's state,
 //! 18.03 kB typical and 201.1 kB at the largest measured body.
 //!
-//! What this check covers today is exactly one shape, and it says so rather than
-//! passing anything else: a function with no parameters, no generics and no
-//! return type whose every statement is `println!` of one string literal. Every
-//! other statement, signature or item it meets is a **coded refusal**
-//! (`BUSTY002`, or `E0580` for a `main` with a return type) — a false acceptance
-//! corrupts a program, so a gap in the checker is never expressed as a pass.
+//! ## What this checker accepts
+//!
+//! Function parameters and return types, typed and inferred locals, integer and
+//! float arithmetic, comparison, logical operators, ordinary calls (recursive and
+//! across items), `if`/`else`, `while`, `loop`, `break`/`continue`, early `return`,
+//! assignment to `mut` locals, and `println!` of integers. Local inference is the
+//! integer/float literal variable rustc has: an unsuffixed literal unifies with
+//! the type expected of it and falls back to `i32`/`f64` exactly as rustc's
+//! fallback does.
+//!
+//! Everything else is a **coded refusal** naming what it met: `BUSTY002` for a
+//! construct this compiler does not implement, and rustc's own code where the
+//! error is rustc's (`E0308` mismatch, `E0061` wrong arity, `E0425` unknown name,
+//! `E0384` assignment to an immutable binding, `E0268` `break` outside a loop,
+//! `E0317` an `if` missing its `else`, `E0277` a binary operator that does not
+//! apply to its operands). A false acceptance corrupts a program, so a gap in the
+//! checker is never expressed as a pass.
 
 use busty_diag::{Code, Diags};
 use busty_resolve::Resolution;
 use busty_span::{Footprint, Span};
-use busty_store::{def_sig, hir_kind, BodyId, DefId, Store, StrId};
+use busty_store::{def_sig, DefId, FnSig, IntTy, Store, Ty};
+use busty_syntax::{BinOp, BodyTree, ExprKind, ExprTree, StmtForm, StmtTree, TySrc, UnOp};
+
+pub use busty_store::BodyId;
+
+pub type LocalId = u32;
 
 /// What a body's check produced, and what MIR construction consumes. It is
 /// dropped as soon as the body's MIR exists.
 pub struct CheckedBody {
     pub owner: DefId,
     pub body: BodyId,
-    pub ty: busty_store::TyId,
-    /// The body's statements, typed and resolved. This is the whole of what
-    /// survives a body's check.
-    pub stmts: Vec<CheckedStmt>,
+    /// The body's own type: the tail expression's, or `()`.
+    pub ty: Ty,
+    pub sig: FnSig,
+    /// Every local, parameters first, then each binding in source order.
+    pub locals: Vec<LocalDecl>,
+    pub params: Vec<LocalId>,
+    pub block: TBlock,
 }
 
-/// One checked statement. The slice's only form is a print of one literal.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CheckedStmt {
-    Println { lit: StrId },
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub param: bool,
+    pub span: Span,
+    /// The block depth this binding belongs to. A name is visible in its own
+    /// block and in the blocks nested inside it, which is what lets an inner
+    /// block shadow an outer binding without leaking one out.
+    pub scope: usize,
+}
+
+/// A checked block: its statements, its tail value, and the type it has.
+#[derive(Clone, Debug)]
+pub struct TBlock {
+    pub stmts: Vec<TStmt>,
+    pub tail: Option<Box<TExpr>>,
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub enum TStmt {
+    Let { local: LocalId, init: TExpr },
+    Expr(TExpr),
+}
+
+#[derive(Clone, Debug)]
+pub struct TExpr {
+    pub ty: Ty,
+    pub span: Span,
+    pub kind: TExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum TExprKind {
+    /// An integer literal, kept at full width so a range check against its
+    /// resolved type is exact; codegen narrows it to the type's own width.
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Local(LocalId),
+    Binary(BinOp, Box<TExpr>, Box<TExpr>),
+    Unary(UnOp, Box<TExpr>),
+    Call { callee: DefId, args: Vec<TExpr> },
+    Assign { local: LocalId, value: Box<TExpr> },
+    If { cond: Box<TExpr>, then: TBlock, otherwise: Option<Box<TExpr>> },
+    While { cond: Box<TExpr>, body: TBlock },
+    Loop { body: TBlock },
+    Block(TBlock),
+    Return(Option<Box<TExpr>>),
+    Break,
+    Continue,
+    /// `println!`: during checking `format` is the source's format string with
+    /// `{}` placeholders; [`finalize_body`] replaces it with the `printf` format
+    /// this compiler calls with, which is where each argument's specifier is
+    /// known.
+    Print { format: String, args: Vec<TExpr> },
 }
 
 /// The crate-wide index coherence is checked against. R1–R3 in
@@ -89,36 +162,64 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
     let mut index = CoherenceIndex::default();
     for (i, impl_row) in store.impls.iter().enumerate() {
         let span = Span::new(impl_row.file, impl_row.span_lo, 0);
-        index.insert(impl_row.self_ty as u64, i as DefId, impl_row.trait_ty, span);
+        index.insert(i as u64, i as DefId, impl_row.trait_ty, span);
     }
     index
 }
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
-    diags.error(
-        Code::UNSUPPORTED,
-        span,
-        format!("{what} is not implemented in this build; this compiler type-checks a function with no parameters, no generics and no return type whose statements are `println!` of one string literal"),
-    );
+    diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
-/// Check one body against the complete registration and the coherence index.
-/// Returns `None` when the body is not checkable yet, with a coded diagnostic:
-/// a deferral is an error, never an acceptance.
+/// One inference variable: an unsuffixed integer or float literal whose type is
+/// still open, or a `let` binding that inherited such a variable.
+#[derive(Clone, Copy, Debug)]
+struct VarCell {
+    bound: Option<Ty>,
+}
+
+struct LoopInfo {
+    broken: bool,
+}
+
+/// What a parameter is called, so a body can name it. Registration carries types
+/// and lowering carries the body; the names come from the source between them.
+#[derive(Clone, Debug)]
+pub struct ParamName {
+    pub name: String,
+    pub span: Span,
+}
+
+struct Checker<'a> {
+    store: &'a Store,
+    res: &'a Resolution,
+    diags: &'a mut Diags,
+    owner_name: String,
+    ret: Ty,
+    vars: Vec<VarCell>,
+    locals: Vec<LocalDecl>,
+    /// The block nesting depth: 0 is the body itself, every nested block one more.
+    depth: usize,
+    loops: Vec<LoopInfo>,
+}
+
+/// Check one body against the complete registration. Returns `None` when the body
+/// is not checkable, with a coded diagnostic: a deferral is an error, never an
+/// acceptance.
 pub fn check_body(
-    store: &mut Store,
+    store: &Store,
     res: &Resolution,
-    coherence: &CoherenceIndex,
+    ast: &BodyTree,
+    params: &[ParamName],
     body: BodyId,
     diags: &mut Diags,
 ) -> Option<CheckedBody> {
-    let _ = coherence;
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
-    let is_main = res.main == Some(row.owner);
     let item_span = Span::new(def.file, def.span_lo, 0);
+    let owner_name = store.def_name(row.owner).unwrap_or("this function").to_owned();
 
-    // Every one of these is carried from the source and refused here rather than
+    // Every one of these is carried from the source and refused rather than
     // dropped: an attribute decides which items exist and a qualifier decides what
     // calling the function means, so discarding either compiles a program rustc
     // rejects.
@@ -128,7 +229,6 @@ pub fn check_body(
         (def_sig::ABI, "an `extern` function"),
         (def_sig::CONST, "a `const fn`"),
         (def_sig::ASYNC, "an `async fn`"),
-        (def_sig::PARAMS, "a function parameter"),
     ] {
         if def.sig & bit != 0 {
             refusal(diags, item_span, what);
@@ -137,37 +237,814 @@ pub fn check_body(
     }
     if def.sig & def_sig::GENERICS != 0 {
         // One bit, two spellings: a generic parameter list and a `where` clause
-        // constrain an item the same way, and the sig byte has no ninth bit.
+        // constrain an item the same way.
         refusal(diags, item_span, "a generic parameter or a `where` clause");
         return None;
     }
-    if def.sig & def_sig::RET != 0 {
-        if is_main {
-            diags.error(Code::MAIN_WRONG_TYPE, item_span, "`main` function has a return type; this build requires `fn main()`");
-        } else {
-            refusal(diags, item_span, "a return type");
+    let Some(sig) = res.sig(row.owner).cloned() else {
+        diags.error(
+            Code::NOT_BUILT,
+            item_span,
+            format!("`{owner_name}` has no registered signature: registration and lowering disagree"),
+        );
+        return None;
+    };
+
+    // `main`'s shape is rustc's, with rustc's codes: parameters are E0580 and a
+    // return type that is not `()` is E0277.
+    if res.main == Some(row.owner) {
+        if !sig.params.is_empty() {
+            diags.error(
+                Code::MAIN_WRONG_TYPE,
+                item_span,
+                "`main` function has wrong type: `main` is not allowed to have parameters",
+            );
+            return None;
         }
+        if sig.ret != Ty::Unit {
+            diags.error(
+                Code::INVALID_MAIN_RETURN,
+                item_span,
+                format!("`main` has invalid return type `{}`: `main` can only return `()` in this build", sig.ret.name()),
+            );
+            return None;
+        }
+    }
+
+    let mut checker = Checker {
+        store,
+        res,
+        diags,
+        owner_name,
+        ret: sig.ret,
+        vars: Vec::new(),
+        locals: Vec::new(),
+        depth: 0,
+        loops: Vec::new(),
+    };
+    let params = checker.declare_params(&sig, params);
+    let block = match checker.check_block(ast, Some(sig.ret), item_span) {
+        Ok(block) => block,
+        Err(()) => return None,
+    };
+    if checker.diags.has_errors() {
         return None;
     }
+    let vars = checker.vars.clone();
+    let mut checked = CheckedBody {
+        owner: row.owner,
+        body,
+        ty: block.ty,
+        sig,
+        locals: std::mem::take(&mut checker.locals),
+        params,
+        block,
+    };
+    // Everything downstream of here reads concrete types: the inference variables
+    // are resolved (with rustc's `i32`/`f64` fallback), every literal is checked
+    // against the type it landed in, and each `println!`'s `printf` format is built.
+    if !finalize_body(&mut checked, &vars, diags) {
+        return None;
+    }
+    Some(checked)
+}
 
-    let nodes = store.body_nodes(body)?.to_vec();
-    let mut stmts = Vec::with_capacity(nodes.len());
-    for node in &nodes {
-        match node.kind {
-            hir_kind::PRINTLN_STMT => stmts.push(CheckedStmt::Println { lit: node.def }),
-            hir_kind::UNSUPPORTED => {
-                let what = store.get_str(node.def).unwrap_or("a statement").to_owned();
-                refusal(diags, node.span, &what);
-                return None;
+impl<'a> Checker<'a> {
+    fn fresh_var(&mut self, float: bool) -> Ty {
+        self.vars.push(VarCell { bound: None });
+        match float {
+            true => Ty::FloatVar((self.vars.len() - 1) as u32),
+            false => Ty::IntVar((self.vars.len() - 1) as u32),
+        }
+    }
+
+    /// The type a variable stands for right now, following the chain its
+    /// unification wrote.
+    fn representative(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::IntVar(i) | Ty::FloatVar(i) => match self.vars[i as usize].bound {
+                Some(bound) => self.representative(bound),
+                None => ty,
+            },
+            other => other,
+        }
+    }
+
+    /// Unify two types, returning the type they agree on. `None` is a mismatch,
+    /// and the caller reports it where it knows what it expected.
+    fn unify(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        let a = self.representative(a);
+        let b = self.representative(b);
+        match (a, b) {
+            // A diverging expression takes any type: that is what lets
+            // `if c { return 1 } else { 2 }` type.
+            (Ty::Never, other) | (other, Ty::Never) => Some(other),
+            (Ty::IntVar(i), Ty::IntVar(j)) => match i == j {
+                true => Some(a),
+                false => {
+                    self.vars[i as usize].bound = Some(Ty::IntVar(j));
+                    Some(Ty::IntVar(j))
+                }
+            },
+            (Ty::IntVar(i), Ty::Int(t)) => {
+                self.vars[i as usize].bound = Some(Ty::Int(t));
+                Some(Ty::Int(t))
             }
-            other => {
-                let what = format!("HIR node kind {other}");
-                refusal(diags, node.span, &what);
-                return None;
+            (Ty::Int(t), Ty::IntVar(i)) => {
+                self.vars[i as usize].bound = Some(Ty::Int(t));
+                Some(Ty::Int(t))
+            }
+            (Ty::FloatVar(i), Ty::FloatVar(j)) => match i == j {
+                true => Some(a),
+                false => {
+                    self.vars[i as usize].bound = Some(Ty::FloatVar(j));
+                    Some(Ty::FloatVar(j))
+                }
+            },
+            (Ty::FloatVar(i), Ty::Float(t)) => {
+                self.vars[i as usize].bound = Some(Ty::Float(t));
+                Some(Ty::Float(t))
+            }
+            (Ty::Float(t), Ty::FloatVar(i)) => {
+                self.vars[i as usize].bound = Some(Ty::Float(t));
+                Some(Ty::Float(t))
+            }
+            (Ty::Int(x), Ty::Int(y)) if x == y => Some(a),
+            (Ty::Float(x), Ty::Float(y)) if x == y => Some(a),
+            (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
+            (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
+            _ => None,
+        }
+    }
+
+    /// How a still-open variable prints in a diagnostic: rustc writes the
+    /// fallback, and so does this.
+    fn shown(&self, ty: Ty) -> String {
+        match self.representative(ty) {
+            Ty::IntVar(_) => IntTy::I32.name().to_owned(),
+            Ty::FloatVar(_) => "f64".to_owned(),
+            other => other.name(),
+        }
+    }
+
+    fn mismatch<T>(&mut self, span: Span, expected: Ty, found: Ty) -> Result<T, ()> {
+        let message = format!("mismatched types: expected `{}`, found `{}`", self.shown(expected), self.shown(found));
+        self.diags.error(Code::TYPE_MISMATCH, span, message);
+        Err(())
+    }
+
+    fn expect(&mut self, span: Span, ty: Ty, expected: Option<Ty>) -> Result<Ty, ()> {
+        match expected {
+            None => Ok(self.representative(ty)),
+            Some(expected) => match self.unify(ty, expected) {
+                Some(ty) => Ok(self.representative(ty)),
+                None => self.mismatch(span, expected, ty),
+            },
+        }
+    }
+
+    fn declare_params(&mut self, sig: &FnSig, names: &[ParamName]) -> Vec<LocalId> {
+        let mut declared = Vec::with_capacity(sig.params.len());
+        for (index, ty) in sig.params.iter().copied().enumerate() {
+            let name = names.get(index).map(|p| p.name.clone()).unwrap_or_else(|| format!("arg{index}"));
+            let span = names.get(index).map(|p| p.span).unwrap_or(Span::DUMMY);
+            // A parameter is assignable: rustc lets a body write `x = x + 1` on a
+            // binding that was never marked `mut`.
+            self.locals.push(LocalDecl { name, ty, mutable: true, param: true, span, scope: 0 });
+            declared.push((self.locals.len() - 1) as LocalId);
+        }
+        declared
+    }
+
+    /// The binding a bare name resolves to: the most recent declaration of it in
+    /// this block or any block enclosing it.
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        self.locals
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, local)| local.name == name && local.scope <= self.depth)
+            .map(|(index, _)| index as LocalId)
+    }
+
+    fn local_of(&mut self, name: &str, span: Span) -> Result<LocalId, ()> {
+        match self.lookup_local(name) {
+            Some(local) => Ok(local),
+            None if self.res.lookup(self.store, name).is_some() => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("using the function `{name}` as a value (a function pointer)"),
+                );
+                Err(())
+            }
+            None => {
+                self.diags.error(Code::NAME_NOT_FOUND, span, format!("cannot find value `{name}` in this scope"));
+                Err(())
             }
         }
     }
 
-    let ty = store.unit_ty();
-    Some(CheckedBody { owner: row.owner, body, ty, stmts })
+    fn check_block(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
+        self.depth += 1;
+        let mut diverged = false;
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        for stmt in &block.stmts {
+            let stmt = match self.check_stmt(stmt) {
+                Ok(stmt) => stmt,
+                Err(()) => {
+                    self.depth -= 1;
+                    return Err(());
+                }
+            };
+            if matches!(self.representative(stmt.ty()), Ty::Never) {
+                diverged = true;
+            }
+            stmts.push(stmt);
+        }
+        let tail = match &block.tail {
+            None => None,
+            Some(tail) => match self.check_expr(tail, expected) {
+                Ok(tail) => Some(Box::new(tail)),
+                Err(()) => {
+                    self.depth -= 1;
+                    return Err(());
+                }
+            },
+        };
+        self.depth -= 1;
+        if tail.as_ref().is_some_and(|tail| matches!(self.representative(tail.ty), Ty::Never)) {
+            diverged = true;
+        }
+        // A block whose statements diverge has the type `!`, which is rustc's rule
+        // and what makes `fn f() -> i32 { return 1; }` type.
+        let ty = match (diverged, &tail) {
+            (true, _) => Ty::Never,
+            (false, Some(tail)) => tail.ty,
+            (false, None) => Ty::Unit,
+        };
+        let ty = self.expect(span, ty, expected)?;
+        Ok(TBlock { stmts, tail, ty })
+    }
+
+    fn check_stmt(&mut self, stmt: &StmtTree) -> Result<TStmt, ()> {
+        match &stmt.form {
+            StmtForm::Let { name, mutable, ty, init, .. } => {
+                let declared = match ty {
+                    None => None,
+                    Some(ty) => match self.ty_of(ty, stmt.span) {
+                        Some(ty) => Some(ty),
+                        None => return Err(()),
+                    },
+                };
+                let Some(init) = init else {
+                    refusal(self.diags, stmt.span, "a `let` without an initializer");
+                    return Err(());
+                };
+                let init = self.check_expr(init, declared)?;
+                let ty = match declared {
+                    Some(_) => init.ty,
+                    None => match self.representative(init.ty) {
+                        // A binding of a diverging initializer has no type to infer
+                        // from; rustc requires an annotation there and so does this.
+                        Ty::Never => {
+                            refusal(
+                                self.diags,
+                                stmt.span,
+                                "a `let` whose initializer diverges (`!`) without a type annotation",
+                            );
+                            return Err(());
+                        }
+                        other => other,
+                    },
+                };
+                self.locals.push(LocalDecl {
+                    name: name.clone(),
+                    ty,
+                    mutable: *mutable,
+                    param: false,
+                    span: stmt.span,
+                    scope: self.depth,
+                });
+                Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init })
+            }
+            StmtForm::Expr(expr) => Ok(TStmt::Expr(self.check_expr(expr, None)?)),
+            StmtForm::Unsupported(what) => {
+                refusal(self.diags, stmt.span, what);
+                Err(())
+            }
+        }
+    }
+
+    fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
+        match ty {
+            TySrc::Unit => Some(Ty::Unit),
+            TySrc::Int(int) => Some(Ty::Int(*int)),
+            TySrc::Float(float) => Some(Ty::Float(*float)),
+            TySrc::Bool => Some(Ty::Bool),
+            TySrc::Unsupported(text) => {
+                refusal(self.diags, span, &format!("a binding declared with {text}"));
+                None
+            }
+        }
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinOp,
+        left: &ExprTree,
+        right: &ExprTree,
+        span: Span,
+    ) -> Result<(Ty, TExpr, TExpr), ()> {
+        let left = self.check_expr(left, None)?;
+        let right = self.check_expr(right, None)?;
+        let left_ty = self.representative(left.ty);
+        let right_ty = self.representative(right.ty);
+        // The operator decides what the two sides must agree on. An open literal
+        // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
+        // types without an annotation on the literal.
+        let (unified, unexpected) = match (op, left_ty, right_ty) {
+            (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => (Ty::Bool, None),
+            (BinOp::And | BinOp::Or, Ty::Bool, right) => (Ty::Bool, Some(right)),
+            (BinOp::And | BinOp::Or, left, _) => (Ty::Bool, Some(left)),
+            _ => match self.unify(left.ty, right.ty) {
+                // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
+                // `a == b` on two bools are legal; every other non-numeric pair is
+                // rustc's E0277.
+                Some(ty) if ty.is_numeric() || (op.is_comparison() && ty == Ty::Bool) => (ty, None),
+                Some(ty) => (ty, Some(ty)),
+                None => (left_ty, Some(right_ty)),
+            },
+        };
+        if let Some(unexpected) = unexpected {
+            let which = match op.is_arithmetic() {
+                true => format!("cannot apply `{}` to `{}` and `{}`", op.symbol(), self.shown(left.ty), self.shown(right.ty)),
+                false => format!(
+                    "binary operation `{}` cannot be applied to type `{}`",
+                    op.symbol(),
+                    self.shown(unexpected)
+                ),
+            };
+            self.diags.error(Code::BAD_OPERATOR_OPERAND, span, which);
+            return Err(());
+        }
+        // `bool` is `PartialOrd` in Rust, so `true < false` is legal; every other
+        // non-numeric operand is rustc's E0277.
+        if op.is_comparison() && !unified.is_numeric() && unified != Ty::Bool {
+            self.diags.error(
+                Code::BAD_OPERATOR_OPERAND,
+                span,
+                format!("binary operation `{}` cannot be applied to type `{}`", op.symbol(), self.shown(unified)),
+            );
+            return Err(());
+        }
+        let ty = match op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
+            true => Ty::Bool,
+            false => unified,
+        };
+        Ok((ty, left, right))
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &str,
+        callee_span: Span,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let Some(def) = self.res.lookup(self.store, callee) else {
+            self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
+            return Err(());
+        };
+        let Some(sig) = self.res.sig(def).cloned() else {
+            refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
+            return Err(());
+        };
+        if args.len() != sig.params.len() {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!(
+                    "this function takes {} argument{} but {} {} supplied",
+                    sig.params.len(),
+                    if sig.params.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" }
+                ),
+            );
+            return Err(());
+        }
+        let mut checked = Vec::with_capacity(args.len());
+        for (arg, param) in args.iter().zip(sig.params.iter().copied()) {
+            checked.push(self.check_expr(arg, Some(param))?);
+        }
+        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, args: checked } })
+    }
+
+    fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
+        let span = expr.span;
+        if let ExprKind::Call { callee, callee_span, args } = &expr.kind {
+            let call = self.check_call(callee, *callee_span, args, span)?;
+            let ty = self.expect(span, call.ty, expected)?;
+            return Ok(TExpr { ty, ..call });
+        }
+        let (ty, kind) = match &expr.kind {
+            ExprKind::Call { .. } => unreachable!("handled above"),
+            ExprKind::Int { value, suffix } => {
+                let ty = match suffix {
+                    Some(suffix) => Ty::Int(*suffix),
+                    None => self.fresh_var(false),
+                };
+                (ty, TExprKind::Int(*value))
+            }
+            ExprKind::Float { value, suffix } => {
+                let ty = match suffix {
+                    Some(suffix) => Ty::Float(*suffix),
+                    None => self.fresh_var(true),
+                };
+                (ty, TExprKind::Float(*value))
+            }
+            ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
+            ExprKind::Path(name) => {
+                let local = self.local_of(name, span)?;
+                (self.locals[local as usize].ty, TExprKind::Local(local))
+            }
+            ExprKind::Unary(op, inner) => {
+                let inner = self.check_expr(inner, None)?;
+                let inner_ty = self.representative(inner.ty);
+                let ty = match (op, inner_ty) {
+                    (UnOp::Neg, ty) if ty.is_numeric() => ty,
+                    (UnOp::Not, Ty::Bool) => Ty::Bool,
+                    (UnOp::Not, ty) if ty.is_integral() => ty,
+                    (op, ty) => {
+                        self.diags.error(
+                            Code::BAD_UNARY_OPERAND,
+                            span,
+                            format!("cannot apply unary operator `{}` to type `{}`", op.symbol(), self.shown(ty)),
+                        );
+                        return Err(());
+                    }
+                };
+                (ty, TExprKind::Unary(*op, Box::new(inner)))
+            }
+            ExprKind::Binary(op, left, right) => {
+                let (ty, left, right) = self.check_binary(*op, left, right, span)?;
+                (ty, TExprKind::Binary(*op, Box::new(left), Box::new(right)))
+            }
+            ExprKind::Assign { target, target_span, value } => {
+                let local = self.local_of(target, *target_span)?;
+                if !self.locals[local as usize].mutable {
+                    self.diags.error(
+                        Code::ASSIGN_TO_IMMUTABLE,
+                        *target_span,
+                        format!("cannot assign twice to immutable variable `{target}`"),
+                    );
+                    return Err(());
+                }
+                let local_ty = self.locals[local as usize].ty;
+                let value = self.check_expr(value, Some(local_ty))?;
+                (Ty::Unit, TExprKind::Assign { local, value: Box::new(value) })
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                let cond = self.check_expr(cond, Some(Ty::Bool))?;
+                let then_block = self.check_block(then, expected, span)?;
+                let else_expr = match otherwise {
+                    None => {
+                        // rustc's E0317: an `if` with no `else` is only allowed
+                        // where the `then` arm has the type `()`.
+                        let then_ty = self.representative(then_block.ty);
+                        if then_ty != Ty::Unit && then_ty != Ty::Never {
+                            self.diags.error(
+                                Code::IF_MISSING_ELSE,
+                                span,
+                                format!(
+                                    "`if` may be missing an `else` clause: the `if` has type `{}`",
+                                    self.shown(then_ty)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        None
+                    }
+                    Some(branch) => Some(self.check_expr(branch, expected.or(Some(then_block.ty)))?),
+                };
+                let ty = match &else_expr {
+                    None => Ty::Unit,
+                    Some(branch) => match self.unify(then_block.ty, branch.ty) {
+                        Some(ty) => ty,
+                        None => {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!(
+                                    "`if` and `else` have incompatible types: expected `{}`, found `{}`",
+                                    self.shown(then_block.ty),
+                                    self.shown(branch.ty)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    },
+                };
+                (ty, TExprKind::If { cond: Box::new(cond), then: then_block, otherwise: else_expr.map(Box::new) })
+            }
+            ExprKind::While { cond, body } => {
+                let cond = self.check_expr(cond, Some(Ty::Bool))?;
+                self.loops.push(LoopInfo { broken: false });
+                let body = self.check_block(body, Some(Ty::Unit), span)?;
+                self.loops.pop();
+                (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
+            }
+            ExprKind::Loop { body } => {
+                self.loops.push(LoopInfo { broken: false });
+                let body = self.check_block(body, Some(Ty::Unit), span)?;
+                let broken = self.loops.pop().map(|info| info.broken).unwrap_or(false);
+                // `loop` with a `break` has the type `()`; without one it diverges.
+                let ty = match broken {
+                    true => Ty::Unit,
+                    false => Ty::Never,
+                };
+                (ty, TExprKind::Loop { body })
+            }
+            ExprKind::Block(body) => {
+                let block = self.check_block(body, expected, span)?;
+                (block.ty, TExprKind::Block(block))
+            }
+            ExprKind::Return(value) => {
+                let ret = self.representative(self.ret);
+                let value = match value {
+                    None if ret == Ty::Unit => None,
+                    None => {
+                        self.diags.error(
+                            Code::RETURN_STATEMENT_WITHOUT_VALUE,
+                            span,
+                            format!("`return;` in a function whose return type is `{}`", self.shown(ret)),
+                        );
+                        return Err(());
+                    }
+                    Some(_) if ret == Ty::Unit => {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!("`return` with a value in the function `{}`, whose return type is `()`", self.owner_name),
+                        );
+                        return Err(());
+                    }
+                    Some(value) => Some(Box::new(self.check_expr(value, Some(ret))?)),
+                };
+                (Ty::Never, TExprKind::Return(value))
+            }
+            ExprKind::Break => {
+                match self.loops.last_mut() {
+                    Some(info) => info.broken = true,
+                    None => {
+                        self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`break` outside of a loop");
+                        return Err(());
+                    }
+                }
+                (Ty::Never, TExprKind::Break)
+            }
+            ExprKind::Continue => {
+                if self.loops.is_empty() {
+                    self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`continue` outside of a loop");
+                    return Err(());
+                }
+                (Ty::Never, TExprKind::Continue)
+            }
+            ExprKind::Print { format, args } => {
+                let mut checked = Vec::with_capacity(args.len());
+                for arg in args {
+                    let arg = self.check_expr(arg, None)?;
+                    let ty = self.representative(arg.ty);
+                    match ty {
+                        Ty::Int(_) | Ty::Bool => {}
+                        Ty::IntVar(_) => {
+                            // An unsuffixed literal in a print position is an
+                            // integer: `println!("{}", 1)` prints an `i32`.
+                            let int = self.fresh_var(false);
+                            self.unify(arg.ty, int);
+                        }
+                        other => {
+                            refusal(
+                                self.diags,
+                                arg.span,
+                                &format!("`println!` of a `{}` (only integers and `bool`s are formatted here)", other.name()),
+                            );
+                            return Err(());
+                        }
+                    }
+                    checked.push(arg);
+                }
+                (Ty::Unit, TExprKind::Print { format: format.clone(), args: checked })
+            }
+            ExprKind::Macro { path, .. } => {
+                // Expansion owns macros: one that reached the checker is this
+                // compiler's own bug, not a construct.
+                self.diags.not_built(span, &format!("the macro `{}!`", path.join("::")));
+                return Err(());
+            }
+            ExprKind::Unsupported(what) => {
+                refusal(self.diags, span, what);
+                return Err(());
+            }
+        };
+        let ty = self.expect(span, ty, expected)?;
+        Ok(TExpr { ty, span, kind })
+    }
+}
+
+impl TStmt {
+    fn ty(&self) -> Ty {
+        match self {
+            TStmt::Let { .. } => Ty::Unit,
+            TStmt::Expr(expr) => expr.ty,
+        }
+    }
+}
+
+/// Resolve every inference variable, range-check every literal, and build each
+/// `println!`'s `printf` format. Returns `false` with a diagnostic when a literal
+/// does not fit the type it landed in.
+fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags) -> bool {
+    let mut ctx = Finalize { vars, diags, ok: true };
+    for local in &mut body.locals {
+        local.ty = ctx.resolve(local.ty);
+    }
+    ctx.block(&mut body.block);
+    ctx.ok
+}
+
+struct Finalize<'a> {
+    vars: &'a [VarCell],
+    diags: &'a mut Diags,
+    ok: bool,
+}
+
+impl Finalize<'_> {
+    fn representative(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::IntVar(i) | Ty::FloatVar(i) => match self.vars[i as usize].bound {
+                Some(bound) => self.representative(bound),
+                None => ty,
+            },
+            other => other,
+        }
+    }
+
+    /// The concrete type a variable stands for: rustc's fallback is `i32` for an
+    /// unconstrained integer and `f64` for an unconstrained float.
+    fn resolve(&self, ty: Ty) -> Ty {
+        match self.representative(ty) {
+            Ty::IntVar(_) => Ty::Int(IntTy::I32),
+            Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
+            other => other,
+        }
+    }
+
+    fn block(&mut self, block: &mut TBlock) {
+        for stmt in &mut block.stmts {
+            match stmt {
+                TStmt::Let { local: _, init } => self.expr(init, false),
+                TStmt::Expr(expr) => self.expr(expr, false),
+            }
+        }
+        if let Some(tail) = &mut block.tail {
+            self.expr(tail, false);
+        }
+        block.ty = self.resolve(block.ty);
+    }
+
+    fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
+        expr.ty = self.resolve(expr.ty);
+        match &mut expr.kind {
+            TExprKind::Int(value) => {
+                if negated_literal {
+                    // `-128i8` is a negation of the literal 128: the range that
+                    // matters is the negative one, and it is checked at the
+                    // negation.
+                    return;
+                }
+                let Ty::Int(int) = expr.ty else {
+                    self.ok = false;
+                    return;
+                };
+                if *value < int.min() || *value > int.max() {
+                    self.diags.error(
+                        Code::LITERAL_OUT_OF_RANGE,
+                        expr.span,
+                        format!("literal out of range for `{}`: {value}", int.name()),
+                    );
+                    self.ok = false;
+                }
+            }
+            TExprKind::Float(_) | TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Break | TExprKind::Continue => {}
+            TExprKind::Unary(UnOp::Neg, inner) => {
+                if let TExprKind::Int(value) = &inner.kind {
+                    let negated = -(*value);
+                    if let Ty::Int(int) = expr.ty {
+                        if negated < int.min() || negated > int.max() {
+                            self.diags.error(
+                                Code::LITERAL_OUT_OF_RANGE,
+                                expr.span,
+                                format!("literal out of range for `{}`: {negated}", int.name()),
+                            );
+                            self.ok = false;
+                        }
+                    }
+                    inner.ty = expr.ty;
+                    return;
+                }
+                self.expr(inner, false);
+            }
+            TExprKind::Unary(_, inner) => self.expr(inner, false),
+            TExprKind::Binary(_, left, right) => {
+                self.expr(left, false);
+                self.expr(right, false);
+            }
+            TExprKind::Call { args, .. } => {
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            TExprKind::Assign { value, .. } => self.expr(value, false),
+            TExprKind::If { cond, then, otherwise } => {
+                self.expr(cond, false);
+                self.block(then);
+                if let Some(branch) = otherwise {
+                    self.expr(branch, false);
+                }
+            }
+            TExprKind::While { cond, body } => {
+                self.expr(cond, false);
+                self.block(body);
+            }
+            TExprKind::Loop { body } => self.block(body),
+            TExprKind::Block(block) => self.block(block),
+            TExprKind::Return(value) => {
+                if let Some(value) = value {
+                    self.expr(value, false);
+                }
+            }
+            TExprKind::Print { format, args } => {
+                for arg in args.iter_mut() {
+                    self.expr(arg, false);
+                }
+                match printf_format(format, args) {
+                    Some(printf) => *format = printf,
+                    None => {
+                        // Unreachable: the checker refused every non-integer
+                        // argument. Kept because a format that silently lost a
+                        // specifier would print the wrong number of values.
+                        self.diags.error(
+                            Code::NOT_BUILT,
+                            expr.span,
+                            "a `println!` argument had no integer type after finalization",
+                        );
+                        self.ok = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The `printf` format for one `println!`: every `%` in the source's text is
+/// doubled (a literal percent is not a specifier), each `{}` becomes the
+/// specifier of its argument's own width, and `println!`'s newline is appended.
+fn printf_format(format: &str, args: &[TExpr]) -> Option<String> {
+    let mut out = String::with_capacity(format.len() + args.len() * 3);
+    let mut args = args.iter();
+    let chars: Vec<char> = format.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '%' => {
+                out.push_str("%%");
+                index += 1;
+            }
+            '{' => {
+                // `{}` is two characters and one specifier; the closing brace is
+                // consumed here so it is not printed as text.
+                match args.next()?.ty {
+                    Ty::Int(int) => out.push_str(match (int.signed(), int.bits()) {
+                        (true, 64) => "%ld",
+                        (true, _) => "%d",
+                        (false, 64) => "%lu",
+                        (false, _) => "%u",
+                    }),
+                    // A `bool` prints as `true`/`false`: codegen passes one of two
+                    // string constants to this `%s`, so the text is Rust's.
+                    Ty::Bool => out.push_str("%s"),
+                    _ => return None,
+                }
+                index += 2;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    out.push('\n');
+    Some(out)
 }

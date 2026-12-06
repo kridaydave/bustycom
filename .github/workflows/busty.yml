@@ -82,13 +82,14 @@ jobs:
           cargo test --manifest-path compiler/Cargo.toml
           ./experiments/syn-cost/scripts/check_render.py --mutate
 
-      - name: Measure the first slice on the runner, and keep its stamps
-        # The README's phase-stamp block is rendered from the device's artifact,
-        # because a `VmHWM` reading is a property of the host. This builds the
-        # same fixture through the same `RUSTC=` interface on the runner and
-        # uploads what it stamped, so a reviewer reads a run of their own on this
-        # head instead of trusting a number from someone's laptop. It is not
-        # compared to the committed artifact: two hosts do not have one floor.
+      - name: Measure both slices on the runner, and keep their stamps
+        # The README's phase-stamp blocks are rendered from the device's
+        # artifacts, because a `VmHWM` reading is a property of the host. This
+        # builds both fixtures — the hello slice and the language core's program —
+        # through the same `RUSTC=` interface on the runner and uploads what they
+        # stamped, so a reviewer reads a run of their own on this head instead of
+        # trusting a number from someone's laptop. It is not compared to the
+        # committed artifacts: two hosts do not have one floor.
         run: ./scripts/compiler_slice.py --measure --out slice-stamps.json --json
 
       - name: Keep the slice stamps

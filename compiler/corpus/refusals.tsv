@@ -1,0 +1,31 @@
+# The refusals the differential corpus asserts: one construct per file, the code
+# it must carry, and the words that must name it. The test in
+# crates/busty-driver/tests/corpus_diff.rs reads this table, compiles each file
+# with `bustyc` directly, and requires exit 1, that code, that phrase, and no
+# artifact. A construct this compiler starts accepting breaks this table on
+# purpose: a language surface that grew has to say so.
+#
+# file<TAB>code<TAB>phrase in the refusal
+match.rs	BUSTY002	a `match` expression
+for_loop.rs	BUSTY002	a `for` loop
+method_call.rs	BUSTY002	a method call
+reference_type.rs	BUSTY002	the type `& i64`
+struct_item.rs	BUSTY002	a `struct` item
+generic_param.rs	BUSTY002	the type `T`
+cast.rs	BUSTY002	a cast (`as`)
+tuple.rs	BUSTY002	a tuple expression
+nested_item.rs	BUSTY002	a nested item
+print_float.rs	BUSTY002	`println!` of a `f64`
+type_mismatch.rs	E0308	mismatched types
+wrong_arity.rs	E0061	this function takes 1 argument but 2 were supplied
+unknown_name.rs	E0425	cannot find value `y` in this scope
+assign_immutable.rs	E0384	cannot assign twice to immutable variable `x`
+break_outside_loop.rs	E0268	`break` outside of a loop
+if_missing_else.rs	E0317	`if` may be missing an `else` clause
+literal_out_of_range.rs	BUSTY003	literal out of range for `i8`
+main_with_parameter.rs	E0580	`main` function has wrong type
+main_with_return_type.rs	E0277	`main` has invalid return type `i32`
+arithmetic_on_bool.rs	E0277	cannot apply `+` to `bool` and `i32`
+unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
+missing_main.rs	E0601	`main` function not found in crate
+duplicate_name.rs	E0428	the name `shared` is defined multiple times

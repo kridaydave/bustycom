@@ -29,22 +29,36 @@
 //! rather than in a `ContextGuard` of our own. `ContextPool` still enforces the
 //! one-context-at-a-time rule here, because the module text *is* this backend's
 //! context: it is built, handed over, and dropped before the next item starts.
+//!
+//! ## The IR this backend generates
+//!
+//! Every local is an `alloca` in the function's entry block and every MIR block is
+//! an LLVM block; a call's arguments are the callee's own parameter types, and a
+//! `println!` is a `printf` call with one specifier per argument, chosen from the
+//! argument's width and signedness (the type checker built that format). One
+//! symbol is exported — `main` — and every other item is a plain external symbol
+//! named from the crate's artifact stem and the item's def id, because a call
+//! between items crosses objects: an `internal` symbol cannot be linked across the
+//! object files this backend writes one per item.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use busty_diag::{Code, Diags};
-use busty_mir::{Callee, MirBody, Operand, Statement, Terminator};
+use busty_mir::{Callee, Local, MirBody, Operand, Rvalue, Statement, Terminator};
 use busty_mono::Instance;
 use busty_span::Span;
-use busty_store::DefId;
+use busty_store::{DefId, FnSig, Ty};
+use busty_syntax::{BinOp, UnOp};
 
-/// One item's worth of work: the body, and the instantiations it needs.
+/// One item's worth of work: the body, the instantiations it needs, and the
+/// crate's signatures (a call declares its callee, and a declaration is a type).
 pub struct CodegenItem<'a> {
     pub def: DefId,
     pub symbol: &'a str,
     pub mir: &'a MirBody,
     pub instances: &'a [Instance],
+    pub sigs: &'a [(DefId, FnSig)],
 }
 
 /// One emitted object file's bytes.
@@ -101,6 +115,14 @@ pub fn codegen_item(
     }
 }
 
+/// The linker symbol for one item: derived from the crate's artifact stem and the
+/// item's own def, never from its Rust name. `fn puts()` redefined libc's, a
+/// non-ASCII identifier is not an LLVM identifier, and a Rust name's meaning is
+/// not a linker's business.
+pub fn item_symbol(prefix: &str, def: DefId) -> String {
+    format!("{prefix}_{def}")
+}
+
 /// One `LLVMContext` per item is what the fresh-context arm measures, and the
 /// type is here so the shape is visible in the tree rather than only in prose.
 #[derive(Default)]
@@ -144,6 +166,8 @@ pub struct LlvmBackend {
     pool: ContextPool,
     opt_level: u8,
     triple: String,
+    /// The prefix every item symbol of this crate shares.
+    prefix: String,
 }
 
 /// The IR assembler this build found, and how to call it.
@@ -249,8 +273,14 @@ fn runs(program: &Path, args: &[&str]) -> bool {
 }
 
 impl LlvmBackend {
-    pub fn new(triple: impl Into<String>, opt_level: u8) -> LlvmBackend {
-        LlvmBackend { assembler: None, pool: ContextPool::default(), opt_level, triple: triple.into() }
+    pub fn new(triple: impl Into<String>, opt_level: u8, prefix: impl Into<String>) -> LlvmBackend {
+        LlvmBackend {
+            assembler: None,
+            pool: ContextPool::default(),
+            opt_level,
+            triple: triple.into(),
+            prefix: prefix.into(),
+        }
     }
 
     /// The assembler this build will use, probed once and remembered — a refusal
@@ -280,6 +310,38 @@ impl Backend for LlvmBackend {
     }
 }
 
+/// The LLVM type of one of this compiler's types. `void` is not a first-class LLVM
+/// type and every `void` here is a function's return, never a local's.
+fn llvm_ty(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Bool => "i1",
+        Ty::Int(int) => match int.bits() {
+            8 => "i8",
+            16 => "i16",
+            32 => "i32",
+            _ => "i64",
+        },
+        Ty::Float(busty_store::FloatTy::F32) => "float",
+        Ty::Float(busty_store::FloatTy::F64) => "double",
+        Ty::Unit | Ty::Never => "void",
+        // An inference variable here would be a body that left the checker
+        // unresolved; the checker finalizes every type before MIR exists.
+        Ty::IntVar(_) | Ty::FloatVar(_) => "i32",
+    }
+}
+
+/// A float constant, written with enough decimal digits that its round trip is
+/// exact: 17 significant digits for `f64` and 9 for `f32` are the widths those
+/// formats need to name every value they have, and LLVM's parser rounds a decimal
+/// correctly. (`llc` rejects the 8-digit hex form for a `float`, and the exponent
+/// form is what both types accept.)
+fn float_literal(value: f64, ty: Ty) -> String {
+    match ty {
+        Ty::Float(busty_store::FloatTy::F32) => format!("{:.9e}", value as f32),
+        _ => format!("{:.17e}", value),
+    }
+}
+
 impl LlvmBackend {
     /// One item's module, as LLVM IR text. This is the whole of this backend's
     /// context: it exists between the call and the assembler, and nothing of it
@@ -301,59 +363,364 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
-        let mut declared: Vec<&'static str> = Vec::new();
+        // What this module has to call: libc's `printf` for a `println!`, and one
+        // declaration per item it calls. A declaration carries the callee's real
+        // signature, because that is what the call passes.
+        let mut declares = String::new();
+        let mut needs_printf = false;
+        // A `bool` printed with `{}` becomes `%s` of one of two constants, so the
+        // module carries them when any argument is a bool.
+        let needs_bool_words = item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|statement| {
+                let Statement::Assign(_, Rvalue::Call { callee: Callee::Println(_), args }) = statement else {
+                    return false;
+                };
+                args.iter().any(|arg| operand_ty(item, arg) == Some(Ty::Bool))
+            })
+        });
+        let mut declared: Vec<DefId> = Vec::new();
         for block in &item.mir.blocks {
             for statement in &block.statements {
-                let Statement::Call { callee, .. } = statement;
-                if !declared.contains(&callee.symbol()) {
-                    declared.push(callee.symbol());
+                let Statement::Assign(_, rvalue) = statement;
+                let Rvalue::Call { callee, .. } = rvalue else { continue };
+                match callee {
+                    Callee::Println(_) => needs_printf = true,
+                    // A recursive call needs no declaration: this module is where
+                    // the callee is defined.
+                    Callee::Func(def) if *def != item.def && !declared.contains(def) => {
+                        let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
+                            return Err(format!("a call to def {def} has no registered signature"));
+                        };
+                        declared.push(*def);
+                        let params: Vec<String> = sig
+                            .params
+                            .iter()
+                            .map(|ty| format!("{} noundef", llvm_ty(*ty)))
+                            .collect();
+                        declares.push_str(&format!(
+                            "declare {} @{}({})\n",
+                            llvm_ty(sig.ret),
+                            item_symbol(&self.prefix, *def),
+                            params.join(", ")
+                        ));
+                    }
+                    Callee::Func(_) => {}
                 }
             }
         }
-        for symbol in &declared {
-            match *symbol {
-                "puts" => ir.push_str("declare i32 @puts(ptr noundef)\n"),
-                other => return Err(format!("no LLVM declaration for `{other}`")),
-            }
+        if needs_bool_words {
+            ir.push_str("@.bool.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
+            ir.push_str("@.bool.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n\n");
         }
-        if !declared.is_empty() {
+        if needs_printf {
+            declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
+        }
+        ir.push_str(&declares);
+        if !declares.is_empty() {
             ir.push('\n');
         }
 
         let is_main = item.symbol == "main";
-        match is_main {
-            true => ir.push_str("define i32 @main() {\n"),
-            false => ir.push_str(&format!("define internal void @{}() {{\n", item.symbol)),
+        let params: Vec<String> = (0..item.mir.params)
+            .map(|index| {
+                let ty = item.mir.locals.get(index as usize).copied().unwrap_or(Ty::Unit);
+                format!("{} noundef %p{index}", llvm_ty(ty))
+            })
+            .collect();
+        // `main` returns `int` to the C runtime whatever this compiler's `()` is:
+        // a `void main` would leave the exit status to whatever the caller's
+        // register held.
+        let ret_ty = match is_main {
+            true => "i32",
+            false => llvm_ty(item.mir.ret),
+        };
+        ir.push_str(&format!("define {} @{}({}) {{\n", ret_ty, item.symbol, params.join(", ")));
+        ir.push_str("entry:\n");
+        for index in 0..item.mir.locals.len() {
+            let ty = llvm_ty(item.mir.locals[index]);
+            if ty == "void" {
+                continue;
+            }
+            ir.push_str(&format!("  %l{index} = alloca {ty}\n"));
         }
-        ir.push_str("start:\n");
-        for block in &item.mir.blocks {
-            for (i, statement) in block.statements.iter().enumerate() {
-                match statement {
-                    Statement::Call { callee, args, .. } => {
+        for index in 0..item.mir.params {
+            let ty = llvm_ty(item.mir.locals[index as usize]);
+            if ty == "void" {
+                continue;
+            }
+            ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
+        }
+        ir.push_str("  br label %b0\n");
+
+        // `%t{n}` names the temporaries a statement produces; the count is per
+        // module, so two blocks never reuse one.
+        let mut temps = TempCounter::default();
+        for (index, block) in item.mir.blocks.iter().enumerate() {
+            ir.push_str(&format!("b{index}:\n"));
+            for statement in &block.statements {
+                let Statement::Assign(dest, rvalue) = statement;
+                let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
+                match rvalue {
+                    Rvalue::Use(operand) => {
+                        let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                        if dest_ty != Ty::Unit {
+                            ir.push_str(&format!("  store {} {value}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::Binary(op, left, right) => {
+                        let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
+                        if dest_ty != Ty::Unit {
+                            ir.push_str(&format!("  store {} {text}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::Unary(op, operand) => {
+                        let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let temp = temps.next();
+                        match (op, ty) {
+                            (UnOp::Neg, Ty::Float(_)) => {
+                                ir.push_str(&format!("  %{temp} = fneg {} {value}\n", llvm_ty(ty)))
+                            }
+                            (UnOp::Neg, _) => ir.push_str(&format!(
+                                "  %{temp} = sub {} 0, {value}\n",
+                                llvm_ty(ty)
+                            )),
+                            (UnOp::Not, Ty::Bool) => {
+                                ir.push_str(&format!("  %{temp} = xor i1 {value}, true\n"))
+                            }
+                            (UnOp::Not, _) => ir.push_str(&format!(
+                                "  %{temp} = xor {} {value}, -1\n",
+                                llvm_ty(ty)
+                            )),
+                        }
+                        if dest_ty != Ty::Unit {
+                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::Call { callee, args } => {
                         let mut rendered = Vec::with_capacity(args.len());
-                        for arg in args {
-                            match arg {
-                                Operand::Str(index) => rendered.push(format!("ptr @.str.{index}")),
+                        match callee {
+                            Callee::Println(_) => {
+                                let mut pointer = None;
+                                for arg in args {
+                                    let (value, ty) = value_of(item, arg, &mut temps, &mut ir)?;
+                                    rendered.push(match ty {
+                                        Ty::Bool => {
+                                            let temp = temps.next();
+                                            ir.push_str(&format!(
+                                                "  %{temp} = select i1 {value}, ptr @.bool.true, ptr @.bool.false\n"
+                                            ));
+                                            format!("ptr %{temp}")
+                                        }
+                                        other => promote(&mut ir, &mut temps, value, other),
+                                    });
+                                }
+                                if let Callee::Println(index) = callee {
+                                    pointer = Some(format!("@.str.{index}"));
+                                }
+                                let pointer = pointer.unwrap_or_default();
+                                let mut all = vec![format!("ptr noundef {pointer}")];
+                                all.extend(rendered);
+                                let temp = temps.next();
+                                ir.push_str(&format!("  %{temp} = call i32 @printf({})\n", all.join(", ")));
+                            }
+                            Callee::Func(def) => {
+                                let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
+                                    return Err(format!("a call to def {def} has no registered signature"));
+                                };
+                                for (position, arg) in args.iter().enumerate() {
+                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
+                                    let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
+                                    rendered.push(format!("{} {value}", llvm_ty(param_ty)));
+                                }
+                                let temp = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{temp} = call {} @{}({})\n",
+                                    llvm_ty(sig.ret),
+                                    item_symbol(&self.prefix, *def),
+                                    rendered.join(", ")
+                                ));
+                                if dest_ty != Ty::Unit {
+                                    ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                                }
                             }
                         }
-                        let callee = match callee {
-                            Callee::Puts => Callee::Puts.symbol(),
-                        };
-                        ir.push_str(&format!(
-                            "  %call.{i} = call i32 @{callee}({})\n",
-                            rendered.join(", ")
-                        ));
                     }
                 }
             }
             match block.terminator {
-                Terminator::Return if is_main => ir.push_str("  ret i32 0\n"),
-                Terminator::Return => ir.push_str("  ret void\n"),
+                Some(Terminator::Return(value)) => match (is_main, &value) {
+                    (true, _) => {
+                        // `main` hands the C runtime an `int`; this language's
+                        // `main` returns `()` and rustc's exits 0.
+                        ir.push_str("  ret i32 0\n");
+                    }
+                    (false, None) => ir.push_str("  ret void\n"),
+                    (false, Some(operand)) => {
+                        let (value, ty) = value_of(item, &operand.clone(), &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  ret {} {value}\n", llvm_ty(ty)));
+                    }
+                },
+                Some(Terminator::Goto(target)) => ir.push_str(&format!("  br label %b{target}\n")),
+                Some(Terminator::Switch { cond, then_bb, else_bb }) => {
+                    let (value, _) = value_of(item, &cond, &mut temps, &mut ir)?;
+                    ir.push_str(&format!("  br i1 {value}, label %b{then_bb}, label %b{else_bb}\n"));
+                }
+                Some(Terminator::Unreachable) | None => ir.push_str("  unreachable\n"),
             }
         }
         ir.push_str("}\n");
         Ok(ir)
     }
+}
+
+#[derive(Default)]
+struct TempCounter {
+    next: u32,
+}
+
+impl TempCounter {
+    fn next(&mut self) -> String {
+        let name = format!("t{}", self.next);
+        self.next += 1;
+        name
+    }
+}
+
+/// An operand's type without emitting anything: a local's own type, or the
+/// type a constant carries.
+fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty> {
+    match operand {
+        Operand::Copy(Local(index)) => item.mir.locals.get(*index as usize).copied(),
+        Operand::Int(_, ty) | Operand::Float(_, ty) => Some(*ty),
+        Operand::Bool(_) => Some(Ty::Bool),
+        Operand::Unit => Some(Ty::Unit),
+    }
+}
+
+/// One operand as an SSA value: a constant, or a load of the local it names.
+fn value_of(
+    item: &CodegenItem<'_>,
+    operand: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty), String> {
+    match operand {
+        Operand::Int(value, ty) => Ok((value.to_string(), *ty)),
+        Operand::Float(value, ty) => Ok((float_literal(*value, *ty), *ty)),
+        Operand::Bool(value) => Ok((format!("{}", u8::from(*value)), Ty::Bool)),
+        Operand::Unit => Ok(("0".to_owned(), Ty::Unit)),
+        Operand::Copy(Local(index)) => {
+            let ty = item.mir.locals.get(*index as usize).copied().unwrap_or(Ty::Unit);
+            if ty == Ty::Unit {
+                return Ok(("0".to_owned(), Ty::Unit));
+            }
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = load {}, ptr %l{index}\n", llvm_ty(ty)));
+            Ok((format!("%{temp}"), ty))
+        }
+    }
+}
+
+/// Widen an integer to the width `printf` reads from its varargs list: the C
+/// calling convention passes `int` and `long`, so a narrow argument is extended
+/// before the call and never passed at its own width.
+fn promote(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> String {
+    match ty {
+        Ty::Int(int) => {
+            let bits = int.bits();
+            if bits >= 32 {
+                return format!("i{bits} {value}");
+            }
+            let temp = temps.next();
+            let (from, op) = match (bits, int.signed()) {
+                (_, true) => (format!("i{bits}"), "sext"),
+                (_, false) => (format!("i{bits}"), "zext"),
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from} {value} to i32\n"));
+            format!("i32 %{temp}")
+        }
+        Ty::Bool => {
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = zext i1 {value} to i32\n"));
+            format!("i32 %{temp}")
+        }
+        _ => format!("{} {value}", llvm_ty(ty)),
+    }
+}
+
+/// One binary operation, as its own instruction (never a compound).
+fn binary_op(
+    ir: &mut String,
+    temps: &mut TempCounter,
+    item: &CodegenItem<'_>,
+    op: BinOp,
+    left: Operand,
+    right: Operand,
+) -> Result<String, String> {
+    let (lhs, lhs_ty) = value_of(item, &left, temps, ir)?;
+    let (rhs, rhs_ty) = value_of(item, &right, temps, ir)?;
+    if lhs_ty == Ty::Unit || rhs_ty == Ty::Unit {
+        return Err(format!("the operator `{}` was applied to a unit value", op.symbol()));
+    }
+    let float = lhs_ty.is_floating();
+    let signed = match lhs_ty {
+        Ty::Int(int) => int.signed(),
+        _ => false,
+    };
+    let ty = llvm_ty(lhs_ty);
+    let instruction = match op {
+        BinOp::Add if float => "fadd",
+        BinOp::Sub if float => "fsub",
+        BinOp::Mul if float => "fmul",
+        BinOp::Div if float => "fdiv",
+        BinOp::Rem if float => "frem",
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::Mul => "mul",
+        BinOp::Div if signed => "sdiv",
+        BinOp::Div => "udiv",
+        BinOp::Rem if signed => "srem",
+        BinOp::Rem => "urem",
+        BinOp::And | BinOp::Or => {
+            return Err("`&&`/`||` must be lowered to control flow, never to a binary op".to_owned());
+        }
+        comparison => {
+            let predicate = match (comparison, float, signed) {
+                // A float comparison has two families (`u`nordered and `o`rdered):
+                // Rust's operators are the ordered ones, where a `NaN` makes `==`
+                // false and `!=` true.
+                (BinOp::Eq, true, _) => "oeq",
+                (BinOp::Ne, true, _) => "one",
+                (BinOp::Eq, false, _) => "eq",
+                (BinOp::Ne, false, _) => "ne",
+                (BinOp::Lt, true, _) => "olt",
+                (BinOp::Le, true, _) => "ole",
+                (BinOp::Gt, true, _) => "ogt",
+                (BinOp::Ge, true, _) => "oge",
+                (BinOp::Lt, false, true) => "slt",
+                (BinOp::Le, false, true) => "sle",
+                (BinOp::Gt, false, true) => "sgt",
+                (BinOp::Ge, false, true) => "sge",
+                (BinOp::Lt, false, false) => "ult",
+                (BinOp::Le, false, false) => "ule",
+                (BinOp::Gt, false, false) => "ugt",
+                (BinOp::Ge, false, false) => "uge",
+                _ => return Err(format!("no comparison for `{}`", comparison.symbol())),
+            };
+            let temp = temps.next();
+            let compare = match float {
+                // `oeq`/`one` are the ordered comparisons Rust's operator means:
+                // an `NaN` makes every comparison false, `!=` included.
+                true => "fcmp",
+                false => "icmp",
+            };
+            ir.push_str(&format!("  %{temp} = {compare} {predicate} {ty} {lhs}, {rhs}\n"));
+            return Ok(format!("%{temp}"));
+        }
+    };
+    let temp = temps.next();
+    ir.push_str(&format!("  %{temp} = {instruction} {ty} {lhs}, {rhs}\n"));
+    Ok(format!("%{temp}"))
 }
 
 /// Assemble one module to one object with the child, in a file of its own.
@@ -440,7 +807,8 @@ fn escape_c_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busty_mir::{BasicBlock, Local, UnwindAction};
+    use busty_mir::{BasicBlock, Local};
+    use busty_store::{FnSig, IntTy};
 
     #[test]
     fn a_second_context_is_refused_while_one_is_live() {
@@ -452,31 +820,84 @@ mod tests {
         assert!(pool.acquire().is_some(), "the context is taken again after disposal");
     }
 
+    fn backend() -> LlvmBackend {
+        LlvmBackend {
+            assembler: Some(Err("test".to_owned())),
+            pool: ContextPool::default(),
+            opt_level: 0,
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            prefix: "hello".to_owned(),
+        }
+    }
+
+    /// A body that prints one literal: one block, one `printf`, one return.
     fn hello_mir() -> MirBody {
-        let mut mir = MirBody { owner: 0, locals: 1, literals: vec!["hello".to_owned()], ..MirBody::default() };
+        let mut mir = MirBody {
+            owner: 0,
+            ret: Ty::Unit,
+            locals: vec![Ty::Unit],
+            params: 0,
+            blocks: Vec::new(),
+            literals: vec!["hello\n".to_owned()],
+        };
         let mut block = BasicBlock::default();
-        block.statements.push(Statement::Call {
-            callee: Callee::Puts,
-            args: vec![Operand::Str(0)],
-            dest: Local(0),
-            unwind: UnwindAction::Unreachable,
-        });
+        block.statements.push(Statement::Assign(
+            Local(0),
+            Rvalue::Call { callee: Callee::Println(0), args: Vec::new() },
+        ));
+        block.terminator = Some(Terminator::Return(None));
         mir.blocks.push(block);
         mir
     }
 
     #[test]
     fn one_item_is_one_module_with_its_literal_and_its_call() {
-        let backend = LlvmBackend { assembler: Some(Err("test".to_owned())), pool: ContextPool::default(),
-                                    opt_level: 0, triple: "x86_64-unknown-linux-gnu".to_owned() };
+        let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[] };
         let text = backend.module_text(&item).expect("a module");
-        assert!(text.contains("@.str.0 = private unnamed_addr constant [6 x i8] c\"hello\\00\""), "{text}");
-        assert!(text.contains("declare i32 @puts(ptr noundef)"));
-        assert!(text.contains("define i32 @main()"));
-        assert!(text.contains("ret i32 0"));
+        assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
+        assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
+        assert!(text.contains("define i32 @main()"), "{text}");
+        assert!(text.contains("ret i32 0"), "{text}");
         assert!(!text.contains("@llvm.module.flags"), "nothing of the last item survives into the next module");
+    }
+
+    #[test]
+    fn an_item_that_takes_parameters_declares_them_and_stores_them() {
+        let backend = backend();
+        let mut mir = hello_mir();
+        mir.locals = vec![Ty::Int(IntTy::I32), Ty::Int(IntTy::I64)];
+        mir.params = 2;
+        mir.ret = Ty::Int(IntTy::I64);
+        mir.literals.clear();
+        mir.blocks[0].statements.clear();
+        mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[] };
+        let text = backend.module_text(&item).expect("a module");
+        assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
+        assert!(text.contains("%l0 = alloca i32"), "{text}");
+        assert!(text.contains("store i64 %p1, ptr %l1"), "{text}");
+        assert!(text.contains("ret i64"), "{text}");
+    }
+
+    #[test]
+    fn a_call_to_another_item_is_declared_with_its_own_signature() {
+        let backend = backend();
+        let mut mir = hello_mir();
+        mir.locals = vec![Ty::Int(IntTy::I32), Ty::Int(IntTy::I32)];
+        mir.literals.clear();
+        mir.blocks[0].statements.clear();
+        mir.blocks[0].statements.push(Statement::Assign(
+            Local(1),
+            Rvalue::Call { callee: Callee::Func(7), args: vec![Operand::Int(2, Ty::Int(IntTy::I32))] },
+        ));
+        mir.blocks[0].terminator = Some(Terminator::Return(None));
+        let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs };
+        let text = backend.module_text(&item).expect("a module");
+        assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
+        assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
     }
 
     #[test]
@@ -492,5 +913,11 @@ mod tests {
         assert_eq!(escape_c_string("a\"b\\c"), "a\\22b\\\\c\\00");
         assert_eq!(escape_c_string("caf\u{e9}"), "caf\\C3\\A9\\00");
         assert_eq!(escape_c_string(""), "\\00");
+    }
+
+    #[test]
+    fn a_float_is_written_as_its_bit_pattern() {
+        assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F64)), "1.50000000000000000e0");
+        assert_eq!(float_literal(1.5, Ty::Float(busty_store::FloatTy::F32)), "1.500000000e0");
     }
 }

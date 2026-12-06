@@ -41,8 +41,29 @@ pub struct Code(pub &'static str);
 
 impl Code {
     pub const CONFLICTING_IMPL: Code = Code("E0119");
+    /// A `main` whose return type is not `()`: rustc reports this against
+    /// `Termination`, which is the trait this compiler does not have.
+    pub const INVALID_MAIN_RETURN: Code = Code("E0277");
     pub const TYPE_MISMATCH: Code = Code("E0308");
+    /// A `let` given a name that is already bound in the same pattern space, and
+    /// any other second definition of one name in a crate.
     pub const DUPLICATE_DEFINITION: Code = Code("E0428");
+    /// A call with the wrong number of arguments.
+    pub const WRONG_ARG_COUNT: Code = Code("E0061");
+    /// `return;` in a function whose return type is not `()`.
+    pub const RETURN_STATEMENT_WITHOUT_VALUE: Code = Code("E0069");
+    /// An assignment to a binding that was not declared `mut`.
+    pub const ASSIGN_TO_IMMUTABLE: Code = Code("E0384");
+    /// `break`/`continue` with no enclosing loop.
+    pub const BREAK_OUTSIDE_LOOP: Code = Code("E0268");
+    /// An `if` with no `else` where the `then` arm's type is not `()`.
+    pub const IF_MISSING_ELSE: Code = Code("E0317");
+    /// A binary operator applied to operand types it does not have.
+    pub const BAD_OPERATOR_OPERAND: Code = Code("E0277");
+    /// A unary operator applied to a type it does not have.
+    pub const BAD_UNARY_OPERAND: Code = Code("E0600");
+    /// A name that resolves to nothing.
+    pub const NAME_NOT_FOUND: Code = Code("E0425");
     pub const MAIN_WRONG_TYPE: Code = Code("E0580");
     pub const MAIN_NOT_FOUND: Code = Code("E0601");
     /// A check this compiler has not built yet: the pipeline stops here.
@@ -50,6 +71,10 @@ impl Code {
     /// A construct this compiler does not implement: refused by name, never
     /// accepted and never silently dropped.
     pub const UNSUPPORTED: Code = Code("BUSTY002");
+    /// An error rustc reports with no code at all — a literal that does not fit
+    /// the type it landed in. It carries one here so a build system can classify
+    /// it like every other refusal.
+    pub const LITERAL_OUT_OF_RANGE: Code = Code("BUSTY003");
 }
 
 /// One annotated region of source.
