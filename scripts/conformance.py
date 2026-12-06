@@ -24,12 +24,16 @@ A case is one file. Its header is a handful of `// key = value` lines, then a
   error   the program is invalid and rustc rejects it with `code`; busty must
           reject it with the same code.
 
-Three verdicts, and only three. `passed` means the two compilers agreed, byte for
-byte. `refused` means busty stopped with a coded diagnostic and emitted nothing,
-so there is nothing to compare and nothing was claimed. `failed` means something
-is wrong: a miscompile, a crash, a refusal with no code, a coded refusal a build
-system cannot classify. A refusal is never counted as a pass; neither is an empty
-corpus counted as a pass.
+Three verdicts, and only three. `passed` means the two compilers agreed: the same
+stdout bytes and the same exit code, or — for an `error` case, whose whole demand
+is that the program be rejected — the same diagnostic code. `refused` means busty
+stopped with a coded diagnostic and emitted nothing, so there is nothing to compare
+and nothing was claimed. `failed` means something is wrong: a miscompile, a crash, a
+refusal with no code, a coded refusal a build system cannot classify.
+
+A refusal is never counted as a pass of a program that must run, and the artifact
+keeps the two kinds of pass apart (`passed_behaviour`, `passed_diagnostic`) so the
+published sentence cannot blur them. Neither is an empty corpus counted as a pass.
 
   ./scripts/conformance.py --run              # run the corpus, JSON on stdout
   ./scripts/conformance.py --write            # run, write the artifact, render the page
@@ -38,9 +42,9 @@ corpus counted as a pass.
   ./scripts/conformance.py --gate             # run, then enforce conformance/floor.json
   ./scripts/conformance.py --text             # for humans; JSON is the default
 
-Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreement
-or an unmet floor, 4 when the artifact is missing, empty, or about a corpus that is
-no longer the one on disk.
+Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreement or
+an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
+tell "regenerate the artifact" from "the gate failed".
 
 No build, no link, no measurement of the host: the observable behaviour of a
 program is deterministic, so a run here is comparable across machines and the
@@ -167,6 +171,15 @@ def parse_case(path):
     if kind == "error" and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
         raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r" % (
             os.path.relpath(path, ROOT), "E0277"))
+    # A key that cannot mean anything for this kind is an error: it is a case that
+    # says one thing in its header and another in its kind, and a header is the
+    # whole contract.
+    if kind != "error" and "rustc_code" in header:
+        raise CaseError("%s: `rustc_code` belongs to an `error` case, and this one is %r"
+                        % (os.path.relpath(path, ROOT), kind))
+    if kind == "pass" and "code" in header:
+        raise CaseError("%s: `code` belongs to a `refuse` or `error` case, and a `pass` case is compared on "
+                        "stdout and exit" % os.path.relpath(path, ROOT))
     return {
         "path": repo_path(path),
         "category": os.path.basename(os.path.dirname(path)),
@@ -316,12 +329,21 @@ def observe(crate_dir, name, rustc):
     return {
         "status": "ran" if ran["status"] == "ran" else ran["status"],
         "code": None,
+        # The bytes are what is compared and what the hash is taken of; `stdout` is
+        # the same bytes decoded for a reader, and decoding is not injective, so it
+        # is a rendering and never the comparison.
+        "stdout_bytes": ran["stdout_bytes"],
         "stdout": ran["stdout_bytes"].decode("utf-8", "backslashreplace") if ran["stdout_bytes"] is not None else None,
         "stdout_sha256": hashlib.sha256(ran["stdout_bytes"]).hexdigest() if ran["stdout_bytes"] is not None else None,
         "exit": ran["exit"],
         "detail": ran["detail"],
         "executable": build_obs["executable"],
     }
+
+
+def same_output(one, other):
+    """Byte-for-byte equality of two runs' stdout, plus their exit codes."""
+    return one.get("stdout_bytes") == other.get("stdout_bytes") and one.get("exit") == other.get("exit")
 
 
 def stage(case, root):
@@ -366,7 +388,7 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
 
     if kind == "pass":
         if busty_obs["status"] == "ran":
-            if busty_obs["stdout"] == rustc_obs["stdout"] and busty_obs["exit"] == rustc_obs["exit"]:
+            if same_output(busty_obs, rustc_obs):
                 return "passed", {}
             return "failed", {"reason": "mismatch",
                               "detail": "busty printed %r and exited %r; rustc printed %r and exited %r"
@@ -387,7 +409,7 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
         if busty_obs["status"] == "ran":
             # A refusal the compiler has outgrown. Not a pass — the corpus is stale
             # and the case wants promoting — but not a failure either.
-            if busty_obs["stdout"] == rustc_obs["stdout"] and busty_obs["exit"] == rustc_obs["exit"]:
+            if same_output(busty_obs, rustc_obs):
                 return "passed", {"promote": True}
             return "failed", {"reason": "mismatch",
                               "detail": "busty now compiles this case and prints %r; rustc prints %r"
@@ -429,9 +451,11 @@ def run_case(case, work, bustyc):
         "kind": case["kind"],
         "verdict": verdict,
         "rustc": {"status": rustc_obs["status"], "code": rustc_obs.get("code"),
-                  "stdout": rustc_obs.get("stdout"), "exit": rustc_obs.get("exit")},
+                  "stdout": rustc_obs.get("stdout"), "stdout_sha256": rustc_obs.get("stdout_sha256"),
+                  "exit": rustc_obs.get("exit")},
         "busty": {"status": busty_obs["status"], "code": busty_obs.get("code"),
-                  "stdout": busty_obs.get("stdout"), "exit": busty_obs.get("exit")},
+                  "stdout": busty_obs.get("stdout"), "stdout_sha256": busty_obs.get("stdout_sha256"),
+                  "exit": busty_obs.get("exit")},
     }
     if extra.get("reason"):
         row["reason"] = extra["reason"]
@@ -486,6 +510,10 @@ def gate_of(floor, totals, rows=()):
         reasons.append("conformance/floor.json declares no integer `min_passed`, so a regression would pass")
     elif totals["passed"] < min_passed:
         reasons.append("%d cases pass and the floor is %d" % (totals["passed"], min_passed))
+    elif totals["passed"] > min_passed:
+        # A floor below the count is slack: the next regression eats it silently.
+        reasons.append("%d cases pass and the floor is %d: raise `min_passed` to %d in the same commit, so the "
+                       "floor rises with the compiler" % (totals["passed"], min_passed, totals["passed"]))
 
     normalized = []
     for row in rows or []:
@@ -518,8 +546,39 @@ def gate_of(floor, totals, rows=()):
             "failed_exempt": sorted(exempt), "ok": not reasons, "reasons": reasons}
 
 
+def require_artifact(artifact):
+    """The committed scoreboard has to hold rows before anything reads them."""
+    totals = artifact.get("totals")
+    if not isinstance(totals, dict) or not isinstance(totals.get("cases"), int) or totals["cases"] < 1:
+        raise NoArtifact("conformance/scoreboard.json records no case: a scoreboard of nothing is not a result")
+    if not isinstance(artifact.get("cases"), list) or not artifact["cases"]:
+        raise NoArtifact("conformance/scoreboard.json carries no case row: a scoreboard of nothing is not a result")
+    return artifact
+
+
 def failing_cases(artifact):
     return [row for row in artifact.get("cases") or [] if row["verdict"] == "failed"]
+
+
+def derive_totals(rows):
+    """The totals a set of rows implies, including the two kinds of pass."""
+    totals = {"cases": len(rows)}
+    for verdict in VERDICTS:
+        totals[verdict] = sum(1 for row in rows if row["verdict"] == verdict)
+    totals["passed_behaviour"] = sum(1 for row in rows
+                                     if row["verdict"] == "passed" and row["kind"] == "pass")
+    totals["passed_diagnostic"] = sum(1 for row in rows
+                                      if row["verdict"] == "passed" and row["kind"] == "error")
+    return totals
+
+
+def derive_categories(rows):
+    categories = []
+    for category in sorted({row["category"] for row in rows}):
+        members = [row for row in rows if row["category"] == category]
+        categories.append({"category": category, "cases": len(members), **{
+            verdict: sum(1 for row in members if row["verdict"] == verdict) for verdict in VERDICTS}})
+    return categories
 
 
 def measure(corpus=CORPUS, bustyc=BUSTYC):
@@ -539,21 +598,12 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
         rows = [run_case(case, work, bustyc) for case in cases]
         elapsed = time.time() - started
 
-    totals = {"cases": len(rows)}
-    for verdict in VERDICTS:
-        totals[verdict] = sum(1 for row in rows if row["verdict"] == verdict)
     # Two ways to pass, and the prose has to say which: a `pass` case agrees on the
     # bytes its binary writes, an `error` case agrees on refusing the program with
     # rustc's own code. Only the first is a program that runs.
-    totals["passed_behaviour"] = sum(1 for row in rows
-                                     if row["verdict"] == "passed" and row["kind"] == "pass")
-    totals["passed_diagnostic"] = sum(1 for row in rows
-                                      if row["verdict"] == "passed" and row["kind"] == "error")
-    categories = []
-    for category in sorted({row["category"] for row in rows}):
-        members = [row for row in rows if row["category"] == category]
-        categories.append({"category": category, "cases": len(members), **{
-            verdict: sum(1 for row in members if row["verdict"] == verdict) for verdict in VERDICTS}})
+    rows = sorted(rows, key=lambda row: row["case"])
+    totals = derive_totals(rows)
+    categories = derive_categories(rows)
     probe = version([bustyc, "-vV"]).splitlines()
     return {
         "tool": "scripts/conformance.py",
@@ -574,7 +624,7 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
         "run_s": round(elapsed, 1),
         "totals": totals,
         "categories": categories,
-        "cases": sorted(rows, key=lambda row: row["case"]),
+        "cases": rows,
         "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the "
                  "program's exit code. `refused` means busty stopped with a coded diagnostic and emitted "
                  "nothing, so nothing was claimed about its behaviour. `failed` is a bug in one of the two "
@@ -656,21 +706,19 @@ def block_of(page_text):
 def check(page_text, artifact, corpus=CORPUS):
     """Every property the published block claims, against the artifact and the disk."""
     problems = []
+    require_artifact(artifact)
     totals = artifact.get("totals") or {}
-    if not totals.get("cases"):
-        raise NoArtifact("conformance/scoreboard.json records no case: a scoreboard of nothing is not a result")
     if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
         problems.append("the artifact's totals say %s cases and it carries %d rows"
                         % (totals.get("cases"), len(artifact.get("cases") or [])))
-    counted = {verdict: sum(1 for row in artifact["cases"] if row["verdict"] == verdict) for verdict in VERDICTS}
-    for verdict in VERDICTS:
-        if totals.get(verdict) != counted[verdict]:
-            problems.append("the artifact's totals say %d %s and its rows say %d"
-                            % (totals.get(verdict), verdict, counted[verdict]))
-    category_total = sum(row["cases"] for row in artifact.get("categories") or [])
-    if category_total != totals.get("cases"):
-        problems.append("the artifact's category rows cover %d cases and its totals say %s"
-                        % (category_total, totals.get("cases")))
+    derived = derive_totals(artifact["cases"])
+    for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic"):
+        if totals.get(field) != derived[field]:
+            problems.append("the artifact's totals say %s %s and its rows say %d"
+                            % (totals.get(field), field, derived[field]))
+    derived_categories = derive_categories(artifact["cases"])
+    if artifact.get("categories") != derived_categories:
+        problems.append("the artifact's category table does not re-derive from its rows")
     # The corpus on disk must be the corpus the scoreboard describes, or a case
     # could be deleted and the published fraction would survive it.
     try:
@@ -734,11 +782,13 @@ def gate(artifact, committed, floor):
         elif _row_fingerprint(live[case]) != _row_fingerprint(recorded[case]):
             problems.append("%s reads %s in this run and %r in the committed scoreboard: re-run `--write`"
                             % (case, _row_fingerprint(live[case]), _row_fingerprint(recorded[case])))
-    for verdict in ("cases",) + VERDICTS:
+    for verdict in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic"):
         if artifact["totals"].get(verdict) != (committed.get("totals") or {}).get(verdict):
-            problems.append("this run has %d %s and the committed scoreboard says %s: re-run `--write`"
+            problems.append("this run has %s %s and the committed scoreboard says %s: re-run `--write`"
                             % (artifact["totals"].get(verdict), verdict,
                                (committed.get("totals") or {}).get(verdict)))
+    if artifact["categories"] != (committed.get("categories") or []):
+        problems.append("the committed scoreboard's category table does not match this run: re-run `--write`")
     # A case whose recorded expectation rustc itself no longer meets is a corpus
     # decision, not a numerical drift, and `--write` must not silently rebase the
     # corpus onto whatever compiler the runner happens to have.
@@ -751,9 +801,17 @@ def gate(artifact, committed, floor):
 
 
 def _row_fingerprint(row):
+    """Everything a row claims about one case, both compilers included.
+
+    The first version of this compared the busty half only, and a committed
+    scoreboard could say rustc printed anything at all and the gate stayed green.
+    """
     busty = row.get("busty") or {}
-    return (row.get("verdict"), row.get("reason"), row.get("refusal"),
-            busty.get("status"), busty.get("code"), busty.get("stdout"), busty.get("exit"))
+    rustc = row.get("rustc") or {}
+    return (row.get("kind"), row.get("category"), row.get("verdict"), row.get("reason"),
+            row.get("refusal"), row.get("promote"),
+            rustc.get("status"), rustc.get("code"), rustc.get("stdout_sha256"), rustc.get("exit"),
+            busty.get("status"), busty.get("code"), busty.get("stdout_sha256"), busty.get("exit"))
 
 
 def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra=None, code=2):
@@ -847,13 +905,22 @@ def main(argv=None):
                               extra={"verdicts": {verdict: [row["case"] for row in artifact["cases"]
                                                             if row["verdict"] == verdict] for verdict in VERDICTS}})
             if args.text:
-                return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text)
+                # `--run` is a recording of the corpus, not a verdict: `--text` is a
+                # rendering of the same recording and exits the same way.
+                totals = artifact["totals"]
+                print("%d cases: %d passed (%d byte-for-byte, %d diagnostic), %d refused, %d failed"
+                      % (totals["cases"], totals["passed"], totals["passed_behaviour"],
+                         totals["passed_diagnostic"], totals["refused"], totals["failed"]))
+                for row in artifact["cases"]:
+                    if row["verdict"] != "passed":
+                        print("  %-8s %s %s" % (row["verdict"], row["case"], row.get("reason") or row.get("refusal") or ""))
+                return 0
             print(json.dumps(artifact, indent=2))
             return 0
 
-        artifact = load_json(args.artifact, "conformance/scoreboard.json")
+        artifact = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
         floor = load_floor(args.floor)
-        artifact.setdefault("gate", gate_of(floor, artifact.get("totals") or {}, failing_cases(artifact)))
+        artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"]))
         with open(args.page) as f:
             page = f.read()
         problems = check(page, artifact, args.corpus)

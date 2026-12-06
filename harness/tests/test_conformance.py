@@ -25,6 +25,7 @@ live run is judged by, against synthetic observations.
 Run with the other self-checks: ./busty selftest
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -56,7 +57,8 @@ def run(*args):
 
 
 def ran(stdout, exit_code=0):
-    return {"status": "ran", "code": None, "stdout": stdout, "exit": exit_code, "detail": ""}
+    return {"status": "ran", "code": None, "stdout": stdout, "stdout_bytes": stdout.encode(),
+            "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(), "exit": exit_code, "detail": ""}
 
 
 def refused(code):
@@ -165,6 +167,18 @@ class CorpusTest(unittest.TestCase):
                     conformance.load_corpus(corpus)
                 self.assertIn(why, str(raised.exception))
 
+    def test_a_header_key_its_kind_cannot_use_is_an_error(self):
+        for body in [
+            '// kind = "refuse"\n// code = "BUSTY002"\n// rustc_code = "E0999"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
+            '// kind = "pass"\n// code = "BUSTY001"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
+        ]:
+            with tempfile.TemporaryDirectory() as corpus:
+                os.makedirs(os.path.join(corpus, "slice"))
+                with open(os.path.join(corpus, "slice", "case.rs"), "w") as f:
+                    f.write(body)
+                with self.assertRaises(conformance.CaseError):
+                    conformance.load_corpus(corpus)
+
     def test_editing_a_header_changes_the_corpus_digest(self):
         """The header is the contract, so a moved `code` is a changed corpus."""
         cases, _ = conformance.load_corpus(CORPUS)
@@ -177,8 +191,10 @@ class CorpusTest(unittest.TestCase):
                     f.write(open(os.path.join(ROOT, case["path"]), "rb").read())
             _, before = conformance.load_corpus(corpus)
             victim = os.path.join(corpus, "items", "struct.rs")
-            text = open(victim).read().replace('// code = "BUSTY002"', '// code = "BUSTY999"')
-            open(victim, "w").write(text)
+            with open(victim) as f:
+                text = f.read().replace('// code = "BUSTY002"', '// code = "BUSTY999"')
+            with open(victim, "w") as f:
+                f.write(text)
             _, after = conformance.load_corpus(corpus)
         self.assertNotEqual(after, before, "a changed header left the digest alone")
 
@@ -190,6 +206,29 @@ class CorpusTest(unittest.TestCase):
             result = run("--run", "--corpus", corpus)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("// ---", json.loads(result.stdout)["problems"][0])
+
+    def test_an_artifact_with_no_case_is_exit_4_not_a_traceback(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write("{}")
+            path = f.name
+        try:
+            result = run("--check", "--artifact", path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("no case", json.loads(result.stdout)["problems"][0])
+
+    def test_run_text_is_a_rendering_and_not_a_verdict(self):
+        """The same corpus cannot be exit 0 as JSON and exit 2 as text."""
+        import shutil as _shutil
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            _shutil.copy(os.path.join(CORPUS, "slice", "hello.rs"), os.path.join(corpus, "slice", "hello.rs"))
+            as_json = run("--run", "--corpus", corpus)
+            as_text = subprocess.run([sys.executable, SCRIPT, "--run", "--corpus", corpus, "--text"],
+                                     capture_output=True, text=True)
+        self.assertEqual(as_json.returncode, as_text.returncode, as_text.stdout + as_text.stderr)
+        self.assertEqual(as_json.returncode, 0, as_text.stdout)
 
     def test_a_missing_artifact_exits_4(self):
         result = run("--check", "--artifact", "/tmp/conformance-no-such-artifact.json")
@@ -214,19 +253,18 @@ class GateTest(unittest.TestCase):
     """The live run against the committed scoreboard, row by row."""
 
     def artifact(self, rows):
-        totals = {"cases": len(rows)}
-        for verdict in conformance.VERDICTS:
-            totals[verdict] = sum(1 for row in rows if row["verdict"] == verdict)
-        return {"subject": {"sha256": "abc", "cases": len(rows)}, "totals": totals,
-                "categories": [], "cases": rows}
+        return {"subject": {"sha256": "abc", "cases": len(rows)},
+                "totals": conformance.derive_totals(rows),
+                "categories": conformance.derive_categories(rows), "cases": rows}
 
     def row(self, case, stdout="x\n", verdict="passed"):
+        record = {"status": "ran", "code": None, "stdout": stdout,
+                  "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(), "exit": 0}
         return {"case": case, "category": "slice", "kind": "pass", "verdict": verdict,
-                "rustc": {"status": "ran", "code": None, "stdout": stdout, "exit": 0},
-                "busty": {"status": "ran", "code": None, "stdout": stdout, "exit": 0}}
+                "rustc": dict(record), "busty": dict(record)}
 
-    def floor(self):
-        return {"min_cases": 1, "min_passed": 1, "failed_exempt": []}
+    def floor(self, min_passed=2):
+        return {"min_cases": 1, "min_passed": min_passed, "failed_exempt": []}
 
     def test_a_matching_run_passes(self):
         live = self.artifact([self.row("a"), self.row("b")])
@@ -236,12 +274,27 @@ class GateTest(unittest.TestCase):
         live = self.artifact([self.row("a"), self.row("b")])
         committed = self.artifact([self.row("a", stdout="TAMPERED\n"), self.row("b")])
         problems = conformance.gate(live, committed, self.floor())
-        self.assertTrue(any("TAMPERED" in problem for problem in problems), problems)
+        self.assertTrue(any("a reads" in problem and "re-run `--write`" in problem for problem in problems), problems)
 
     def test_two_cases_swapping_verdicts_fails_with_the_totals_unmoved(self):
         live = self.artifact([self.row("a"), self.row("b", verdict="refused")])
         committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
         self.assertEqual(live["totals"], committed["totals"])
+        self.assertTrue(conformance.gate(live, committed, self.floor()))
+
+    def test_a_false_rustc_column_fails_the_gate(self):
+        """The row is both compilers: the first fingerprint compared the busty half only."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["rustc"]["stdout_sha256"] = hashlib.sha256(b"TAMPERED-RUSTC\n").hexdigest()
+        committed["cases"][0]["rustc"]["exit"] = 42
+        self.assertTrue(conformance.gate(live, committed, self.floor()))
+
+    def test_a_category_or_kind_that_moved_fails_the_gate(self):
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["category"] = "items"
+        committed["categories"] = conformance.derive_categories(committed["cases"])
         self.assertTrue(conformance.gate(live, committed, self.floor()))
 
     def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
@@ -397,6 +450,12 @@ class FloorTest(unittest.TestCase):
         gate = conformance.gate_of(floor, self.totals(), [self.failed("a", "mismatch")])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("covers only" in reason for reason in gate["reasons"]))
+
+    def test_a_floor_below_the_count_fails_until_it_is_raised(self):
+        """Slack is slack: the next regression would eat it in silence."""
+        gate = conformance.gate_of(self.floor(min_passed=10), self.totals(passed=11, refused=20, failed=0), [])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("raise `min_passed`" in reason for reason in gate["reasons"]))
 
     def test_a_promoted_case_fails_the_floor_until_it_is_promoted(self):
         """A refusal the compiler outgrew has to become a pass and raise the floor."""
