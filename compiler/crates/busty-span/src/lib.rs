@@ -117,7 +117,7 @@ impl fmt::Display for SpanMap<'_> {
 /// the capacity the allocator handed out, not the live length. A resident page
 /// counts toward a process peak whether its contents are live or not, which is
 /// why the store's own rows are read on the capacity basis
-/// (`reports/m7-c1.md`).
+/// (the Busting Bro drive's `reports/m7-c1.md`).
 
 pub trait Footprint {
     /// Capacity bytes this structure holds, the unit `docs/busty-compiler-architecture.md` prices.

@@ -390,13 +390,13 @@ the checker holds it as a constant so a reader can see it is not a re-derivation
 |---|---:|---|
 | rustc's measured 1M peak (two reps) | 8,318.6-8,509.6 MB | `experiments/1m-baseline`, quoted by the plan |
 | the front end's share of it | 6,093.50 MB | `frontend-1m` |
-| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata.md` |
+| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata.md`, Busting Bro drive |
 | serde_json's image, and what touching it costs | 1.42 MB / +7.1 MB | same |
 | the sysroot's `.rmeta` in total | 105.8 MB | same |
 | coherence's share of the type-check window | 42.0% | `docs/typeck-per-item.md` |
-| the HIR row's pack, 20 B to 16 B | 22.71 MB saved at 1M | `reports/m7-c1.md` |
+| the HIR row's pack, 20 B to 16 B | 22.71 MB saved at 1M | `reports/m7-c1.md`, Busting Bro drive |
 | a resolved type vs an interned one | 3.11 kB / 54.5 B | `docs/typeck-per-item.md` |
-| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata.md` |
+| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata.md`, Busting Bro drive |
 | the file-id ceiling | 65,535 files | `experiments/flat-store` |
 
 Stages, because phases compose rather than add:

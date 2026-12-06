@@ -10,7 +10,7 @@
 //! of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when
 //! touched, while serde_json's 1.42 MB costs +7.1 MB — 0.13x to 5.0x, so the row
 //! is charged per touched image and never as a fraction of the sysroot's 105.8 MB
-//! (`reports/m1-metadata.md`, `docs/claim-ledger.md`). What a per-item pipeline
+//! (the Busting Bro drive's `reports/m1-metadata.md`, and `docs/claim-ledger.md`). What a per-item pipeline
 //! keeps is the index of the images it has touched, lazily decoded.
 
 use busty_span::Footprint;

@@ -21,7 +21,7 @@ pub type ImplId = u32;
 ///
 /// `{kind u8, span {file u16, lo u32, width u16}, def u32}` is 13 bytes and 16 by
 /// alignment; the pack that took the row from 20 B to 16 B is worth −22.71 MB at
-/// 1M lines (`reports/m7-c1.md`, merged as `3085ce4`). The assertion below is the
+/// 1M lines (the Busting Bro drive's `reports/m7-c1.md`, merged as `3085ce4`). The assertion below is the
 /// budget row, in the type system.
 #[derive(Clone, Copy, Debug)]
 pub struct HirNode {
