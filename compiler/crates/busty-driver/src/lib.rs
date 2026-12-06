@@ -139,12 +139,24 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
 /// Whether the invocation asked for machine-readable diagnostics, read from the
 /// raw argv so it survives a parse that failed.
 fn wants_json(argv: &[std::ffi::OsString]) -> bool {
-    argv.iter().any(|arg| {
+    for (i, arg) in argv.iter().enumerate() {
         let text = arg.to_string_lossy();
-        text == "--error-format=json"
-            || text == "--error-format"
-            || text.starts_with("--json=") && text.contains("diagnostic")
-    })
+        if text == "--error-format" {
+            // The *value* decides: matching the bare token answered
+            // `--error-format human` with a JSON object, which is the format bug
+            // the round-4 review found behind my own disposition.
+            return argv.get(i + 1).map(|v| v.to_string_lossy() == "json").unwrap_or(false);
+        }
+        if let Some(value) = text.strip_prefix("--error-format=") {
+            return value == "json";
+        }
+        if let Some(value) = text.strip_prefix("--json=") {
+            if value.split(',').any(|kind| kind.contains("diagnostic")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The directory `bustyc` runs from, for the one `--print=sysroot` line.

@@ -185,6 +185,8 @@ fn a_bad_argument_is_a_coded_refusal() {
         assert!(stderr.contains("-Z"), "and names the flag: {stderr}");
         if format == "json" {
             assert!(stderr.contains("\"code\":{\"code\":\"BUSTY002\""), "a JSON refusal is a JSON object: {stderr}");
+        } else {
+            assert!(!stderr.contains('{'), "a human refusal carries no JSON object: {stderr}");
         }
     }
 
