@@ -527,7 +527,7 @@ def fingerprint_of(identity):
     return sha256_bytes(json.dumps(identity, sort_keys=True).encode())
 
 
-def rung_fixture(rung, plan, work, env, timeout_s, curves):
+def rung_fixture(rung, plan, work, env, timeout_s, curves, host):
     tier = rung.get("tier")
     lines = int(rung["lines"])
     dest = os.path.join(work, "fixture", f"{rung['id']}")
@@ -541,8 +541,8 @@ def rung_fixture(rung, plan, work, env, timeout_s, curves):
     cname = "fixture_" + str(rung["id"]).replace("-", "_")
     argv = [env["RUSTC"], "--edition", "2024", "--crate-name", cname,
             "--crate-type", "lib", src, "-o", artifact]
-    rec = measure_process(argv, ROOT, env, os.path.join(curves, f"{rung['id']}.csv"),
-                          timeout_s)
+    rec = measure_process(argv, ROOT, env,
+                          os.path.join(curves, f"{host}-{rung['id']}.csv"), timeout_s)
     rec.update({"id": rung["id"], "kind": "fixture", "lines": lines,
                 "source": {"sha256": gen["sha256"], "files": gen.get("files"),
                            "lines": gen.get("lines", lines)},
@@ -563,7 +563,7 @@ def rung_fixture(rung, plan, work, env, timeout_s, curves):
     return rec
 
 
-def rung_cargo(rung, plan, work, env, timeout_s, checkout, curves):
+def rung_cargo(rung, plan, work, env, timeout_s, checkout, curves, host):
     arm = rung["arm"]
     target = os.path.join(work, "target", f"{rung['id']}")
     if os.path.isdir(target):
@@ -584,8 +584,8 @@ def rung_cargo(rung, plan, work, env, timeout_s, checkout, curves):
     argv = ["cargo", "build", "--locked"]
     if arm == "release":
         argv.append("--release")
-    rec = measure_process(argv, checkout, penv, os.path.join(curves, f"{rung['id']}.csv"),
-                          timeout_s)
+    rec = measure_process(argv, checkout, penv,
+                          os.path.join(curves, f"{host}-{rung['id']}.csv"), timeout_s)
     rows, counts = crate_rows(log, arm)
     meta = cargo_metadata(checkout, env, arm, plan)
     total, by_ext = dir_bytes(target)
@@ -675,10 +675,11 @@ def cmd_run(args):
             print(f"=== {rung['id']} ===", file=sys.stderr, flush=True)
         try:
             if rung["kind"] == "fixture":
-                rec = rung_fixture(rung, plan, work, env, rung.get("timeout_s") or 3600, curves)
+                rec = rung_fixture(rung, plan, work, env, rung.get("timeout_s") or 3600,
+                                   curves, host["label"])
             else:
                 rec = rung_cargo(rung, plan, work, env, rung.get("timeout_s") or 3600,
-                                 checkout, curves)
+                                 checkout, curves, host["label"])
         except SystemExit as exc:
             errors.append(str(exc))
             continue
