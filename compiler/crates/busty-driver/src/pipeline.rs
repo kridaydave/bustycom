@@ -443,7 +443,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                     let body = s.expansion.expand_body(&f.body, &mut s.diags);
                     expanded.push(ExpandedItem { body: Some(body) });
                 }
-                ItemData::Other => expanded.push(ExpandedItem { body: None }),
+                ItemData::Other | ItemData::Macro(_) => expanded.push(ExpandedItem { body: None }),
             }
         }
         let _ = produced;
@@ -585,15 +585,12 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if inv.emit.metadata {
         let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: s.items_checked as usize };
         let bytes = busty_meta::write_meta(&index);
-        // The `.rmeta`'s own name, not the first name `--print file-names` prints:
-        // cargo looks up the artifact it asked for, and that is not the rlib.
-        let names = inv.file_names();
-        let name = names
-            .iter()
-            .find(|n| n.ends_with(".rmeta"))
-            .or_else(|| names.first())
-            .cloned()
-            .unwrap_or_else(|| format!("lib{}.rmeta", inv.crate_name));
+        // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
+        // name rustc actually writes, and `--print=file-names` does not print it for
+        // a bin, so deriving it from that list landed the metadata on the binary's
+        // own name. (The review caught this: two bins checked with rustc leave
+        // `liba-<hash>.rmeta`; ours left `a-<hash>`.)
+        let name = format!("lib{}{}.rmeta", inv.crate_name, inv.codegen.extra_filename);
         let path = crate::cli::output_path(inv, &name);
         if let Err(e) = std::fs::write(&path, bytes) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
@@ -684,7 +681,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
                 }
                 (Some(f.name.as_str()), def_kind::FN, sig)
             }
-            ItemData::Other => (None, item_kind(item.kind), 0),
+            ItemData::Other | ItemData::Macro(_) => (None, item_kind(item.kind), 0),
         };
         let name = match name {
             Some(name) => s.store.intern_str(name),
@@ -920,6 +917,49 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success);
         assert!(dir.join("libw.rmeta").exists(), "expected libw.rmeta in {}", dir.display());
+    }
+
+    /// A binary's metadata is `lib<crate>.rmeta`, which is what rustc writes and
+    /// what `--print=file-names` does not list for a bin: deriving the name from
+    /// that list put the metadata on the binary's own path.
+    #[test]
+    fn a_binarys_metadata_is_named_like_a_librarys() {
+        let path = write_crate("fn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let out = path.parent().unwrap().join("out");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert!(out.join("libhello.rmeta").exists(), "expected libhello.rmeta in {}", out.display());
+        assert!(!out.join("hello").exists(), "and nothing under the binary's own name");
+    }
+
+    /// `-> ()` is the unit type, as rustc has it: a `main` that writes it is the
+    /// same program as one that does not.
+    #[test]
+    fn a_unit_return_type_is_no_return_type() {
+        let path = write_crate("fn main() -> () { println!(\"hello\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.items_checked, 1);
+    }
+
+    /// An item-level macro is refused naming the macro, not "a macro".
+    #[test]
+    fn an_item_level_macro_is_refused_by_its_name() {
+        for source in ["foo!();\nfn main() { println!(\"x\"); }", "macro_rules! m { () => {} }\nfn main() { println!(\"x\"); }"] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = &s.diags.items()[0];
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(
+                first.message.contains("`foo!`") || first.message.contains("`macro_rules!`"),
+                "{source}: {}",
+                first.message
+            );
+        }
     }
 
     /// The slice's own program: one body, one object, every phase, in order.

@@ -3,7 +3,7 @@
 
 The slice is `compiler/slice/hello`: one file, `fn main() { println!("hello"); }`,
 built the way any crate is built — `cargo build` with `RUSTC` naming `bustyc`. What
-this script produces is not a benchmark result and says so: at five lines the
+this script produces is not a benchmark result and says so: at one line the
 phase stamps are the process floor of a debug build. They are here because the
 instrument has to exist before the compiler is big enough to need it, and because
 a phase that starts retaining more than its budget shows up on its own row on the
@@ -61,15 +61,20 @@ class NoSubject(Exception):
     """The artifact a block is rendered from is missing, empty or short: fail."""
 
 
+def require_stamps(stamps):
+    """A run that stamped nothing measured nothing, whichever path reads it."""
+    if not stamps:
+        raise NoSubject("the run carries no phase stamp: a measurement of no phase is not a measurement")
+    return stamps
+
+
 def load_artifact(path=ARTIFACT):
     try:
         with open(path) as f:
             artifact = json.load(f)
     except (OSError, ValueError) as e:
         raise NoSubject("compiler/slice/phase-stamps.json: %s" % e)
-    stamps = artifact.get("stamps") or []
-    if not stamps:
-        raise NoSubject("compiler/slice/phase-stamps.json carries no phase stamp: a run that stamped nothing measured nothing")
+    require_stamps(artifact.get("stamps"))
     if "subject" not in artifact or "program" not in artifact or "compiler" not in artifact:
         raise NoSubject("compiler/slice/phase-stamps.json is missing its subject, program or compiler block")
     for field in ("assembler", "cc"):
@@ -93,7 +98,7 @@ def render(artifact):
         "hard-links prints `%s` and exits %d. Each row below is the kernel's peak resident set "
         "(`VmHWM`) at one phase boundary, read from `/proc/self/status` by the driver when the build "
         "is asked for `BUSTY_PHASE_STAMPS`: the instrument, on the phase order the design document "
-        "fixes, from the first commit that runs a program. At five lines these readings are the "
+        "fixes, from the first commit that runs a program. At one line these readings are the "
         "process floor of a debug build and are not a budget claim; `VmHWM` is a peak the kernel may "
         "lower under reclaim, so the series is printed beside the run's maximum rather than assumed "
         "monotone. The five per-item phases are stamped at the first item's boundary, because the "
@@ -225,6 +230,9 @@ def measure():
             stamps = json.load(f)
     except (OSError, ValueError) as e:
         raise NoSubject("the build wrote no stamps at %s: %s" % (stamps_path, e))
+    # `--measure` is the CI step: a green measurement over an empty instrument is
+    # the failure this repository's rules name first, so it is refused here too.
+    require_stamps(stamps.get("stamps"))
 
     source_path = os.path.join(FIXTURE, "src", "main.rs")
     with open(source_path, "rb") as f:
@@ -293,8 +301,8 @@ def measure():
         "notes": "VmHWM and VmRSS are kB readings from /proc/self/status at each phase boundary; "
                  "VmHWM is a peak the kernel may lower under reclaim. The five per-item phases "
                  "(typeck, mir, borrowck, mono, codegen) are stamped at the first item's boundary, "
-                 "because the pass fuses them per item. A debug build of the driver compiling five "
-                 "lines: these are process-floor readings, not a budget claim.",
+                 "because the pass fuses them per item. A debug build of the driver compiling one "
+                 "line: these are process-floor readings, not a budget claim.",
         "stamps": stamps.get("stamps", []),
     }
     shutil.rmtree(work, ignore_errors=True)

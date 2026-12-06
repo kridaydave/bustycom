@@ -310,14 +310,25 @@ impl Invocation {
             format!("target_arch=\"{arch}\""),
             format!("target_os=\"{os}\""),
             format!("target_env=\"{env}\""),
-            format!("target_family=\"unix\""),
+            "target_abi=\"\"".to_owned(),
+            "target_vendor=\"unknown\"".to_owned(),
+            "target_family=\"unix\"".to_owned(),
             "target_pointer_width=\"64\"".to_owned(),
             "target_endian=\"little\"".to_owned(),
             format!("target=\"{HOST}\""),
             "debug_assertions".to_owned(),
             "panic=\"unwind\"".to_owned(),
+            "proc_macro".to_owned(),
             "unix".to_owned(),
         ];
+        // The baseline x86-64 feature set rustc reports, and the atomics widths it
+        // promises: a build script probing either would otherwise see nothing.
+        if arch == "x86_64" {
+            out.extend(["target_feature=\"fxsr\"", "target_feature=\"sse\"", "target_feature=\"sse2\""].map(str::to_owned));
+            out.extend(
+                ["16", "32", "64", "8", "ptr"].map(|w| format!("target_has_atomic=\"{w}\"")),
+            );
+        }
         out.sort();
         out
     }

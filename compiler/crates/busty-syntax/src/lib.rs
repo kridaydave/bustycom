@@ -84,6 +84,9 @@ impl ItemKind {
 #[derive(Clone, Debug)]
 pub enum ItemData {
     Fn(FnTree),
+    /// An item-level macro invocation, with the path it names: a refusal has to say
+    /// which macro it met, not that it met "a macro".
+    Macro(String),
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
 }
@@ -216,6 +219,15 @@ impl Frontend for SynFrontend {
                         tokens: item.to_token_stream(),
                         data: match item {
                             syn::Item::Fn(f) => ItemData::Fn(fn_tree(f, &lines, file)),
+                            syn::Item::Macro(m) => ItemData::Macro(
+                                m.mac
+                                    .path
+                                    .segments
+                                    .iter()
+                                    .map(|seg| seg.ident.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("::"),
+                            ),
                             _ => ItemData::Other,
                         },
                     })
@@ -233,6 +245,19 @@ impl Frontend for SynFrontend {
                 None
             }
         }
+    }
+}
+
+/// Whether a signature writes a return type that is not the unit type. `-> ()` is
+/// `()` either way, and rustc accepts `fn main() -> ()`.
+#[cfg(feature = "syn-frontend")]
+fn writes_a_value(output: &syn::ReturnType) -> bool {
+    match output {
+        syn::ReturnType::Default => false,
+        syn::ReturnType::Type(_, ty) => match ty.as_ref() {
+            syn::Type::Tuple(tuple) => !tuple.elems.is_empty(),
+            _ => true,
+        },
     }
 }
 
@@ -287,7 +312,7 @@ fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
         params: f.sig.inputs.len(),
         generics: f.sig.generics.params.len(),
         where_clause: f.sig.generics.where_clause.is_some(),
-        has_ret: !matches!(f.sig.output, syn::ReturnType::Default),
+        has_ret: writes_a_value(&f.sig.output),
         attrs: f.attrs.len(),
         unsafety: f.sig.unsafety.is_some(),
         abi: f.sig.abi.is_some(),
@@ -425,15 +450,22 @@ pub struct BuiltinExpansion;
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, parsed: &ParsedFile, diags: &mut Diags) -> Vec<ItemTree> {
         for item in &parsed.items {
-            match item.kind {
-                ItemKind::MacroDef => {
+            match (&item.kind, &item.data) {
+                (ItemKind::MacroDef, _) => {
                     diags.error(
                         busty_diag::Code::UNSUPPORTED,
                         item.span,
                         "`macro_rules!` definitions are not implemented in this build",
                     );
                 }
-                ItemKind::MacroCall => {
+                (ItemKind::MacroCall, ItemData::Macro(path)) => {
+                    diags.error(
+                        busty_diag::Code::UNSUPPORTED,
+                        item.span,
+                        format!("the item-level macro `{path}!` is not expanded in this build"),
+                    );
+                }
+                (ItemKind::MacroCall, _) => {
                     diags.error(
                         busty_diag::Code::UNSUPPORTED,
                         item.span,

@@ -66,6 +66,20 @@ class SliceBlockTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, "a hand-edited row passed the check")
         self.assertIn("does not re-derive", json.loads(result.stdout)["problems"][0])
 
+    def test_an_artifact_that_stamped_no_phase_fails(self):
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        artifact["stamps"] = []
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(artifact, f)
+            path = f.name
+        try:
+            result = run("--check", "--artifact", path)
+        finally:
+            os.unlink(path)
+        self.assertNotEqual(result.returncode, 0, "a run that stamped no phase passed as a measurement")
+        self.assertIn("no phase stamp", json.loads(result.stdout)["problems"][0])
+
     def test_a_missing_artifact_fails_rather_than_passing_on_nothing(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             f.write("{}")
