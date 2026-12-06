@@ -85,6 +85,21 @@ fn line_field(rest: &str, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Every file named `name` under `root`, depth first.
+fn objects_named(root: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else { return found };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(objects_named(&path, name));
+        } else if path.file_name().map(|n| n == name).unwrap_or(false) {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// The requirement, in one test: `RUSTC=<bustyc> cargo build` produces a working
 /// executable, and the executable prints what the program prints.
 #[test]
@@ -108,10 +123,13 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustyc_and_runs() {
     assert_eq!(executed.status.code(), Some(0), "the program exits 0");
     assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n", "and prints what it prints");
 
-    // The object in cargo's deps directory is this compiler's: rustc would have
-    // named the crate's CGUs `hello-<hash>.<n>.rcgu.o`, and this build writes one
-    // object per item named after its symbol.
-    assert!(dir.join("target/debug/deps/main.o").exists(), "one object per item, in cargo's deps directory");
+    // The object cargo's directory holds is this compiler's: rustc names a crate's
+    // CGUs `hello-<hash>.<n>.rcgu.o`, and this build writes one object per item
+    // named after its symbol. Where cargo puts it depends on its version and
+    // profile (`deps/` here, `build/<pkg>/<hash>/out/` on a runner with
+    // CARGO_INCREMENTAL=0), so the search is for the object rather than a path.
+    let objects = objects_named(&dir.join("target"), "main.o");
+    assert_eq!(objects.len(), 1, "one object per item, under cargo's target: {objects:?}");
 
     // The stamps: every phase once, in the documented order, each a reading.
     let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its phase stamps");
