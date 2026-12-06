@@ -472,6 +472,14 @@ fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
         return ExpandedStmt::PrintlnStr { text: String::new(), span: stmt.span };
     }
     let has_braces = call.args.contains('{') || call.args.contains('}');
+    // `puts` stops at a NUL, so a literal carrying one would print a prefix and
+    // drop the rest: the object holds the bytes and the program is still wrong.
+    // Refused, like a placeholder, rather than printed short.
+    if let Ok(literal) = syn::parse_str::<syn::LitStr>(&call.args) {
+        if literal.value().contains('\0') {
+            return unsupported("`println!` of a literal containing a NUL byte".to_owned());
+        }
+    }
     match syn::parse_str::<syn::LitStr>(&call.args).map(|lit| lit.value()) {
         Ok(_) if has_braces => unsupported("`println!` with a format placeholder".to_owned()),
         Ok(text) => ExpandedStmt::PrintlnStr { text, span: stmt.span },

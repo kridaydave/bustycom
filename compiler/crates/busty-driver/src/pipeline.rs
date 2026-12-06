@@ -933,6 +933,9 @@ mod tests {
         for (body, named) in [
             ("fn main() { let x = 1; }", "`let` binding"),
             ("fn main() { println!(\"a {}\", 1); }", "format placeholder"),
+            // `puts` stops at a NUL: the literal would print a prefix and the rest
+            // would vanish, which is a wrong program and not a refused one.
+            ("fn main() { println!(\"a\\0b\"); }", "NUL byte"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");

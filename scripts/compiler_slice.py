@@ -28,6 +28,7 @@ machines: `--write` on this device, the block from the artifact.
 """
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -231,9 +232,16 @@ def measure():
     if forced:
         assembler = version(forced, "--version")
     else:
-        assembler = version("llc", "--version")
-        if assembler == "absent":
-            assembler = version("clang", "--version")
+        # The driver's whole search, in its order: `llc` on PATH (any version),
+        # the toolchain's own /usr/lib/llvm-NN/bin/llc, then `clang -x ir`.
+        candidates = ["llc"] + ["llc-%d" % n for n in range(23, 16, -1)]
+        candidates += sorted(glob.glob("/usr/lib/llvm-*/bin/llc"), reverse=True)
+        candidates += ["clang"] + ["clang-%d" % n for n in range(23, 16, -1)]
+        assembler = "absent"
+        for candidate in candidates:
+            assembler = version(candidate, "--version")
+            if assembler != "absent":
+                break
 
     probe = subprocess.run([BUSTYC, "-vV"], capture_output=True, text=True).stdout.splitlines()
     llvm = next((line for line in probe if line.startswith("LLVM version:")), "LLVM version: absent")
