@@ -39,6 +39,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -315,15 +316,17 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
     sampler runs alongside from the same instant; one process tree, two
     instruments.
     """
-    tmp = os.path.join(os.path.dirname(curve_path), f".{label}.{{}}")
-    os.makedirs(os.path.dirname(curve_path), exist_ok=True)
-    out_path, err_path = tmp.format("out"), tmp.format("err")
+    # Scratch output never lands beside the curves: a curve directory holds
+    # evidence, and a run that died mid-build would otherwise leave its pipes
+    # there for the next `git add -A`.
+    scratch = tempfile.mkdtemp(prefix="denominator-io-")
+    out_path, err_path = os.path.join(scratch, "out"), os.path.join(scratch, "err")
     # GNU time's `-v` prints `ru_maxrss` for the whole reaped tree; it is a
     # second instrument on the same run, not an extra build. Where it is absent
     # (this device), the wait4 reading is the same kernel field and the row says
     # so through `crosscheck.basis`.
     timetool = "/usr/bin/time"
-    tv_path = os.path.join(os.path.dirname(curve_path), f".{label}.time")
+    tv_path = os.path.join(scratch, "time.txt")
     use_tv = os.path.exists(timetool)
     spawn = [timetool, "-v", "-o", tv_path] + list(cmd) if use_tv else list(cmd)
     t0 = time.perf_counter()
@@ -374,11 +377,7 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
         except OSError:
             return ""
     stdout, stderr = slurp(out_path), slurp(err_path)
-    for path in (out_path, err_path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    shutil.rmtree(scratch, ignore_errors=True)
     exit_code = os.waitstatus_to_exitcode(status)
     tv_maxrss_kb, tv_wall_s = None, None
     if use_tv:
