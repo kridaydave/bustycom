@@ -59,7 +59,7 @@ jobs:
           RUNGS: ${{ github.event.inputs.rungs || 'all' }}
         run: |
           python3 experiments/denominator/scripts/measure.py run \
-            --rungs "$RUNGS" --out denominator.json \
+            --rungs "$RUNGS" --out experiments/denominator/results/ci.json \
             --work "$RUNNER_TEMP/denominator" --progress
 
       - name: Gate the artifact against its own curves
@@ -69,14 +69,14 @@ jobs:
         # empty artifact exits 2 here.
         run: |
           python3 experiments/denominator/scripts/measure.py check \
-            --artifact denominator.json --no-readme
+            --artifact experiments/denominator/results/ci.json --no-readme
 
       - name: Name the rungs this run measured
         if: always()
         run: |
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import json, os
-          p = "denominator.json"
+          p = "experiments/denominator/results/ci.json"
           if not os.path.exists(p):
               print("no artifact was written"); raise SystemExit(0)
           a = json.load(open(p))
@@ -92,7 +92,7 @@ jobs:
         with:
           name: denominator-${{ github.run_id }}
           path: |
-            denominator.json
+            experiments/denominator/results/ci.json
             experiments/denominator/curves/
             doctor.json
           retention-days: 30
