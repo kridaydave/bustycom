@@ -134,8 +134,8 @@ pair's high-water mark rather than the sum over pairs.
 
 **What that leaves the floor is R1 unchanged.** A blanket impl adds one `Vec<DefId>` of children,
 eight bytes per non-blanket impl, which R1's 84 B per impl already covers, so the 3.3 MB smallest
-set, the 6.7-12.5 MB floor and the 0.66 MB of headroom are all as they were — the first two on §3's
-judgement, the third on the store and feed rows. What a `SimplifiedType`
+set and the 6.7-12.5 MB floor are unchanged — both on §3's judgement — and the budget they arrive at
+is §3's measured composed reading, not the withdrawn 0.66 MB subtraction. What a `SimplifiedType`
 index cannot do is prune these pairs: a blanket impl's self type is a type parameter, whose head is
 the parameter, so it is a candidate against every impl of the trait however the non-blanket impls are
 keyed — measured, the pair count is the concrete impl count at every rung. The index itself costs
@@ -167,28 +167,31 @@ codegen still wait behind it; 98% needs the check fused to the item's MIR build 
 `TypeckResults`, the inference state and the body's region data can go when the item's MIR exists.
 The fused order is the structural requirement, and the retained index is its price.
 
-**Against the 150 MB internal target, with the composed front half measured at 1M:**
+**Against the 150 MB internal target, with the composed pipeline measured at 1M on the device:**
 
 | term | MB | source |
 |---|---:|---|
-| streaming front half, composed at 1M (the flat store resident, one file at a time) | 97.82 | measured, 93.291 MiB in `experiments/target-shape/results/peak.json` (`summary.per_rung`, tier `1m`, `stages_mib.front-stream`), converted at 1.048576 MB/MiB |
+| ingest+lower, composed at 1M (the flat store resident, one file at a time) | 118.73 | measured, 113.230 MiB in `experiments/pipeline/results/pipeline.json` (`summary.per_rung`, tier `1m`, `arms.join.ingest_mib`), converted at 1.048576 MB/MiB |
 | *of which* the flat store's counted arenas | 84.10 | measured, `experiments/flat-store/README.md` 1M tier rows (0.07 + 9.13 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31); inside the row above and not added to it |
-| **left of 150, before any per-item feed or crate-wide index** | **52.18** | derived, 150.00 − 97.82 |
+| **left of 150, before any per-item feed or crate-wide index** | **31.27** | derived, 150.00 − 118.73 |
 | the crate-wide typeck index, **only** the rows the store does not already hold | 3.3-9.1 (6.6-18.2 at the ±2× ceiling) | §2, R1-R5 |
 
 **The per-item premise survives coherence; the 150 MB target does not survive the store plus a
 per-item feed, and this note now says so from a measured composed pipeline instead of a subtraction
 across rungs.** Coherence's retained set is 3.3-9.1 MB — 2-6% of the target, 4-12% at the ±2× ceiling
-— and it arrives at a budget with 52.18 MB left after the composed front half, so the index fits only
-if the feed takes less than that. It takes more: the composed pipeline in `experiments/pipeline`
-peaks at **179.72 MB at 1M** with one reused LLVM context (171.391 MiB) and **152.35 MB** with a fresh
-context per item (145.297 MiB) — 29.72 and 2.35 MB over the 150 MB target. The term that decides this
-is the store: 84.10 MB of the 150 MB is the flat store's own arenas and the front half alone is
-97.82 MB, so the feed's per-item floor is what tips a nearly-full budget over. An earlier version of
-this section subtracted the 250k feed peak (62.219 MiB) from the 1M budget and published 0.66 MB of
-headroom; that was a subtraction across rungs and across bases, and it is withdrawn. The 3.41 MB type
-surface is **not** part of the index addition: it is the store's own `types` row, already inside both
-84.10 MB and 97.82 MB, and counting it twice is the one double-count this arithmetic can make.
+— and it arrives at a budget with 31.27 MB left after the composed front half, so the index fits only
+if the feed takes less than that. It takes more: the composed pipeline in `experiments/pipeline` peaks
+at **179.72 MB at 1M** with one reused LLVM context (171.391 MiB) and **152.35 MB** with a fresh
+context per item (145.297 MiB) — 29.72 and 2.35 MB over the 150 MB target, one basis throughout
+(MiB x 1.048576). The term that decides this is the store: 84.10 MB of the 150 MB is the flat store's
+own arenas, and the front half that holds them is 118.73 MB before any codegen. The front half
+measured on its own in `experiments/target-shape` reads 93.291 MiB at 1M, but that process has no
+LLVM behind it and its row is the Colab CPU runtime's, so it is carried here as a different process
+and not used as the composed term. An earlier version of this section subtracted the 250k feed peak
+(62.219 MiB) from the 1M budget and published 0.66 MB of headroom; that was a subtraction across
+rungs and across bases, and it is withdrawn. The 3.41 MB type surface is **not** part of the index
+addition: it is the store's own `types` row, already inside both 84.10 MB and 118.73 MB, and counting
+it twice is the one double-count this arithmetic can make.
 
 ## 4. What a per-item checker cannot do
 

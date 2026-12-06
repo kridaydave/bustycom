@@ -115,12 +115,15 @@ wall time, paired, on a busy host where the ratios are the only claimable form �
 - **No 10x claim.** The only numbers under the bar are store-only (49.3–50.5× folded, no type
   checking) and the composed front half (8.92–9.12× under, no type checking, no MIR, no codegen). Add
   a type checker and a feed and neither survives as a claim until the equivalence gate passes.
-- **The feed has no 1M arm.** The 1M attempt did not produce an artifact, so the feed's largest rung
-  is 250k: 62.2 MiB against a batch peak of 325.8 MiB (CF-1, CF-5). The two-point slope is a fit, not
-  a prediction (CF-2).
-- **The 1M budget is not closed.** The composed front half at 1M is 93.3 MiB (97.8 MB), which would
-  leave **52.2 MB** of the 150 MB internal target for a codegen feed — and the 250k feed alone is
-  **65.24 MB**, with no 1M feed measurement to put in its place (PI-10).
+- **The feed has a 1M arm, composed but not standalone.** `experiments/pipeline` runs the per-item
+  feed over a 1M bundle in the same process as the streaming store: 181,069 items, one object per
+  item, and every object's sha256 equal to `codegen-feed`'s on the same bundle. What is still missing
+  is a standalone arm — `codegen-feed`'s own largest rung is 250k, 62.2 MiB against a batch peak of
+  325.8 MiB (CF-1, CF-5), and its two-point slope is a fit, not a prediction (CF-2).
+- **The 1M budget is measured, and it does not close.** Composed in one process at 1M the pipeline
+  reads **179.72 MB** with one reused LLVM context and **152.35 MB** with a fresh context per item,
+  against the 150 MB internal target — **29.72 and 2.35 MB over** — and the store is the term that
+  decides it: ingest+lower alone is 118.73 MB (PI-8, `experiments/pipeline/results/pipeline.json`).
 - **The monomorphisation floor is not removed by a per-item feed.** A per-item pipeline removes
   543.34 MB of the 994.43 MB window (54.6%); the other **451.09 MB (45.4%)** is still created and kept,
   and is only paid one item's body at a time rather than every item's at once (MW-5, MW-12 to MW-15).

@@ -14,14 +14,18 @@ property of "the rewrite", and neither wall time nor a rewrite's speed is claime
 
 ## What is claimed, and what would falsify it
 
-The claim: **the composed peak is the resident store plus a bounded per-item
-constant** — the join adds no term that grows with the crate except the store
-itself, and the one residual that does grow is LLVM's own context retention when
-the context is reused across modules, which a fresh context per item removes.
+The claim: **the composed peak is the resident store plus the feed's own
+per-item slope** — the join adds no growth of its own, and the term that grows
+with the crate is the store. "Bounded per item" is meant literally: the feed
+holds one block, one module and one context at a time, and its measured growth
+per item is the feed's, not the join's.
 
 Falsifiers, all published below:
 
-- a read+feed peak that grows with item count faster than the store does;
+- a composed slope that exceeds the store's slope plus the per-item feed's own
+  measured slope — a join that adds a term neither half has;
+- a fresh-context arm whose slope is not smaller than the reused-context one,
+  which would mean the residual is not LLVM's context retention;
 - a join whose objects differ from `codegen-feed`'s feed arm on the same bundle,
   or whose store or bundle digests differ from `target-shape`'s committed rows —
   a pipeline that is cheaper because it dropped work is not a result;
@@ -40,6 +44,10 @@ One process, two stages, each stamped when it ends:
 2. **read+feed** — `codegen-feed`'s reader and LLVM feed: one index entry read at
    a time, one block decoded, one module built, verified, optimised, one object
    emitted and the module (or the context) disposed before the next item.
+
+Every arm hashes each object it emits, through one reusable buffer, so the join's
+measured peak carries the read-back as well; `codegen-feed` only hashes when
+`--object-hashes` is passed, so its own arms are unchanged.
 
 `join` is the composed arm. `join-fresh` is the same feed with a fresh
 `LLVMContext` per item, `join-batch` is the front half holding every item's block
@@ -74,13 +82,13 @@ part of what the `1m` row settles. Its cell is an em dash, not a projection.
 
 Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):
 
-| arm | host | rungs | MiB / 1,000 items | over the store | max residual |
+| arm | host · LLVM | rungs | MiB / 1,000 items | over the store | max residual |
 |---|---|---|---:|---:|---:|
-| join | device | 100k, 250k, 1m | 0.6477 | 0.2048 | 0.444 |
-| join-fresh | device | 100k, 250k, 1m | 0.4998 | 0.0569 | 0.204 |
-| join-batch | device | 100k, 250k, 1m | 1.0479 | 0.6050 | 0.104 |
-| join-module-batch | device | 100k, 250k | 5.0723 | 4.6294 | 0.000 |
-| store | device | 100k, 250k, 1m | 0.4429 | — | 0.002 |
+| join | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.6477 | 0.2048 | 0.444 |
+| join-fresh | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4998 | 0.0569 | 0.204 |
+| join-batch | device · LLVM 23.1.3 | 100k, 250k, 1m | 1.0479 | 0.6050 | 0.104 |
+| join-module-batch | device · LLVM 23.1.3 | 100k, 250k | 5.0723 | 4.6294 | 0.000 |
+| store | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4429 | — | 0.002 |
 
 Against the 150 MB internal target, at the 1m rung (decimal MB, MiB x 1.048576):
 
@@ -103,7 +111,7 @@ Carried rows, read from the two experiments' committed artifacts in this run:
 
 | source | rung | row | value |
 |---|---|---|---:|
-| target-shape | 1m | front half, read pass a stand-in, MiB | 93.291 |
+| target-shape (colab-cpu) | 1m | front half, read pass a stand-in, MiB | 93.291 |
 | codegen-feed | 250k | feed, one reused context, MiB | 62.219 |
 | codegen-feed | 250k | batch, one module, MiB | 325.758 |
 | codegen-feed | 100k–250k | feed slope, one reused context, MiB per 1,000 items | 0.2092 |
@@ -119,9 +127,11 @@ reused LLVMContext and **0.4998** with a fresh one. So the join adds **0.2048**
 MiB per 1,000 items over the store with one context and **0.0569** with a fresh
 one — that is the per-item constant, and it is the same mechanism
 `codegen-feed` measured alone (0.2092 and 0.0330 for the feed without a store
-under it). The growing term in the composed peak is the store. The only growing
-term the join adds is LLVM's context retention, and the difference between the
-two join rows is what a fresh context per item removes.
+under it). The growing term in the composed peak is the store, and the join's own
+growth is small against it but **not zero**: the fresh arm still grows, at roughly
+an eighth of the store and so a little larger than the feed-alone slope. What a
+fresh context per item removes is the difference between the two join rows, which
+is LLVM's per-module context retention, not the join.
 
 The batch controls do grow, and by how much: the front half holding every block
 adds **0.6050** MiB per 1,000 items over the store, and one module for every item
@@ -151,7 +161,7 @@ rungs has one residual degree of freedom and the table prints it: the join's is
 `VmHWM` at this host because libLLVM's code pages are shared by the runs above
 it — `VmHWM` is the basis for every MB row here and the curve is beside it.
 
-## What the join costs, per stage## What the join costs, per stage
+## What the join costs, per stage
 
 The table's `ingest+lower` and `read+feed` columns are the process's own
 `VmHWM` at the two stage boundaries, and `composed` is the same high-water at
@@ -220,6 +230,6 @@ TIERS=100k,250k ./reproduce.sh     # fingerprints, then peaks beside the committ
 The script exits 2 on any fingerprint drift, re-renders the block above from the
 artifact and mutates every published figure, and prints fresh peaks beside the
 committed ones — it never compares a peak, because process peaks move with the
-host. The `1m` rung is measured on the free Colab CPU runtime by
-`scripts/remote_run.py`; `scripts/measure.py merge` combines the two hosts'
-artifacts into the committed one.
+host. `scripts/measure.py merge` combines rung artifacts measured in separate
+sessions into the committed one, and `scripts/remote_run.py` exists for a host
+whose LLVM differs from this one's.

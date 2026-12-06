@@ -760,16 +760,16 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
                 Ok(bytes) => {
                     objects += 1;
                     object_bytes += bytes;
-                    match read_object(object, &mut hashed) {
-                        Ok((digest, len)) => {
-                            if flags.object_hashes.is_some() {
+                    if flags.object_hashes.is_some() {
+                        match read_object(object, &mut hashed) {
+                            Ok((digest, len)) => {
                                 hash_lines.push_str(&format!("{item}\t{digest}\t{len}\n"));
                             }
-                        }
-                        Err(e) => {
-                            STOP.store(true, Ordering::Relaxed);
-                            let _ = sampler.join();
-                            return fail(&format!("item {item} object: {e}"));
+                            Err(e) => {
+                                STOP.store(true, Ordering::Relaxed);
+                                let _ = sampler.join();
+                                return fail(&format!("item {item} object: {e}"));
+                            }
                         }
                     }
                 }
@@ -811,8 +811,8 @@ fn run_arm(args: &[String], is_batch: bool) -> ExitCode {
                 Ok(bytes) => {
                     objects = 1;
                     object_bytes = bytes;
-                    if let Ok((digest, len)) = read_object(object, &mut hashed) {
-                        if flags.object_hashes.is_some() {
+                    if flags.object_hashes.is_some() {
+                        if let Ok((digest, len)) = read_object(object, &mut hashed) {
                             hash_lines.push_str(&format!("0\t{digest}\t{len}\n"));
                         }
                     }

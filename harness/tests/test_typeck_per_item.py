@@ -136,10 +136,16 @@ def blanket():
     }
 
 
-def front_half_mib():
-    """The composed front half's 1M peak, MiB: the term the note's target table starts from."""
+def shape_front_mib():
+    """`target-shape`'s own front half at 1M, MiB: carried on a different host, no LLVM linked."""
     rung = [r for r in load(SHAPE)["summary"]["per_rung"] if r["tier"] == "1m"][0]
     return rung["stages_mib"]["front-stream"]
+
+
+def pipeline_ingest_mib():
+    """The composed pipeline's ingest+lower at 1M, MiB: the term the target table starts from."""
+    rung = [r for r in load(PIPELINE)["summary"]["per_rung"] if r["lines"] == 1000000][0]
+    return rung["arms"]["join"]["ingest_mib"]
 
 
 def composed_1m():
@@ -192,7 +198,8 @@ def check_figures(doc):
     rows, point = store_rows()
     total = round(sum(rows), 2)
     feed = feed_mib()
-    front = front_half_mib()
+    shape_front = shape_front_mib()
+    front = pipeline_ingest_mib()
     front_mb = round(front * 1.048576, 2)
     left = round(150.0 - front_mb, 2)
     join_mib, fresh_mib = composed_1m()
@@ -237,7 +244,7 @@ def check_figures(doc):
                     "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"])):
         if " ".join(printed.split()) not in " ".join(doc.split()):
             raise AssertionError("the note does not print %r" % printed)
-    if (total, front_mb, left) != (84.10, 97.82, 52.18):
+    if (total, front_mb, left) != (84.10, 118.73, 31.27):
         raise AssertionError("the headroom arithmetic moved: %r" % ((total, front_mb, left),))
     if (join_mb, fresh_mb, join_over, fresh_over) != (179.72, 152.35, 29.72, 2.35):
         raise AssertionError("the composed 1M readings moved: %r"
@@ -307,8 +314,8 @@ def check_figures(doc):
               pts[2]["coherence_mib"], per_impl[0], per_impl[1], per_impl[2], slope * 1024.0,
               slope * IMPLS_1M + intercept, intercept, rescaled, ratio * 100.0, ratio,
               ladder[250000]["map_mb"], ladder[250000]["window_mb"], total, feed,
-              front, front_mb, left, join_mib, fresh_mib, join_mb, fresh_mb, join_over,
-              fresh_over, 1.048576, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41,
+              shape_front, front, front_mb, left, join_mib, fresh_mib, join_mb, fresh_mb,
+              join_over, fresh_over, 1.048576, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41,
               18.03, 56.2, 3.49,
               194.3, 97.0, 276.9, 1.03, 1.9, 0.3, 0.4, 0.8, 1.9, 2.7, 3.8, 5.31, 9.13, 52.18,
               14.00, 0.07, 7.2, 9.1, 6.7, 12.5, 16, 201.1, 3.11, 54.5, 4, 53, 0.66,
@@ -367,6 +374,7 @@ def check_figures(doc):
              "from %.2f to %.2f kB/pair" % (bl["high_kb_per_pair"], bl["low_kb_per_pair"]),
              "so the index fits only if the feed takes less than that",
              "84.10 MB of the 150 MB is the flat store's own arenas",
+             "the front half that holds them is 118.73 MB before any codegen",
              "removable as a window, and 98.1-99.0% at the centre",
              "at least %.1f%%" % (100.0 - 100.0 * (2 * worst_shapes + 3.41) / window),
              "%.1f-%.1f%%" % (100.0 - 100.0 * (worst_shapes + 3.41) / window,
@@ -427,7 +435,8 @@ class TypeckPerItemTest(unittest.TestCase):
         rows, point = store_rows()
         total = round(sum(rows), 2)
         feed = feed_mib()
-        front = front_half_mib()
+        shape_front = shape_front_mib()
+        front = pipeline_ingest_mib()
         front_mb = round(front * 1.048576, 2)
         left = round(150.0 - front_mb, 2)
         join_mib, fresh_mib = composed_1m()
@@ -436,14 +445,15 @@ class TypeckPerItemTest(unittest.TestCase):
         self.assertEqual(rows, [0.07, 9.13, 52.18, 3.41, 0.0, 14.0, 5.31])
         self.assertEqual(total, 84.10)
         self.assertEqual(round(feed, 3), 62.219)
-        self.assertEqual(front_mb, 97.82)
-        self.assertEqual(left, 52.18)
+        self.assertEqual(round(shape_front, 3), 93.291)
+        self.assertEqual(front_mb, 118.73)
+        self.assertEqual(left, 31.27)
         self.assertEqual(join_mb, 179.72)
         self.assertEqual(fresh_mb, 152.35)
         self.assertEqual(point["counts"]["items"], 181069)
         self.assertEqual(point["counts"]["impls"], 31986)
         self.assertEqual(point["store"]["types"], 63982)
-        for printed in ("84.10", "62.219 MiB", "| 97.82 |", "**52.18**",
+        for printed in ("84.10", "62.219 MiB", "| 118.73 |", "**31.27**",
                         "**179.72 MB at 1M**", "**152.35 MB**", "29.72 and 2.35 MB over",
                         "181,069", "31,986", "63,982"):
             self.assertIn(printed.strip("*").strip(), doc, printed)
@@ -490,8 +500,8 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("the prelude's single", "the prelude's two"),
                           ("the **measured** 3.41 MB type surface", "the **measured** 3.40 MB type surface"),
                           ("3,192 ADTs and 3,192 impls", "3,193 ADTs and 3,192 impls"),
-                          ("| 97.82 |", "| 97.83 |"),
-                          ("**52.18**", "**52.19**"),
+                          ("| 118.73 |", "| 118.74 |"),
+                          ("**31.27**", "**31.28**"),
                           ("**179.72 MB at 1M**", "**179.73 MB at 1M**"),
                           ("**152.35 MB**", "**152.36 MB**"),
                           ("29.72 and 2.35 MB over", "29.72 and 2.36 MB over"),

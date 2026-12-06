@@ -102,6 +102,11 @@ def mib_of_kb(kb):
     return None if kb is None else kb / 1024.0
 
 
+def read_json(path):
+    with open(path) as handle:
+        return json.load(handle)
+
+
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -152,7 +157,7 @@ def build():
 def shape_rows(artifact, tier):
     """The committed `target-shape` rows this rung's digests are read against."""
     try:
-        data = json.load(open(artifact))
+        data = read_json(artifact)
     except (OSError, ValueError):
         return {}
     out = {}
@@ -455,24 +460,28 @@ def analyze(artifact):
                 "model": "least squares over (items, composed MiB at VmHWM)",
                 "max_abs_residual_mib": round(max(resid), 3)}
 
-    def slope(arm, host):
+    def same(r, host, llvm):
+        return r["host"] == host and r["llvm"] == llvm
+
+    def slope(arm, host, llvm):
         pts = [(r["items"], r["arms"][arm]["composed_mib"]) for r in per_rung
-               if r["host"] == host and arm in r["arms"] and r["items"]]
+               if same(r, host, llvm) and arm in r["arms"] and r["items"]]
         got = slope_pts(pts)
         if got is None:
             return None
         got["rungs"] = [r["tier"] for r in per_rung
-                        if r["host"] == host and arm in r["arms"]]
+                        if same(r, host, llvm) and arm in r["arms"]]
         return got
 
-    def store_slope(host):
+    def store_slope(host, llvm):
         pts = [(r["items"], r["arms"]["join"]["store_reserved_mib"]) for r in per_rung
-               if r["host"] == host and r["arms"].get("join", {}).get("store_reserved_mib")]
+               if same(r, host, llvm)
+               and r["arms"].get("join", {}).get("store_reserved_mib")]
         got = slope_pts(pts)
         if got is None:
             return None
         got["model"] = "least squares over (items, store reserved MiB)"
-        got["rungs"] = [r["tier"] for r in per_rung if r["host"] == host and r["items"]]
+        got["rungs"] = [r["tier"] for r in per_rung if same(r, host, llvm) and r["items"]]
         return got
         n = len(pts)
         mx = sum(p[0] for p in pts) / n
@@ -488,10 +497,15 @@ def analyze(artifact):
                 "model": "least squares over (items, composed MiB at VmHWM)",
                 "max_abs_residual_mib": round(max(resid), 3)}
 
+    # A slope is computed inside one host *and* one LLVM major: the runtime's
+    # LLVM is not the device's, and a line across two of them is not a series.
     slopes = {}
-    for host in sorted({r["host"] for r in per_rung}):
-        slopes[host] = {arm: slope(arm, host) for arm in ARMS}
-        slopes[host]["store"] = store_slope(host)
+    for host, llvm in [(r["host"], r["llvm"]) for r in per_rung]:
+        key = "%s · LLVM %s" % (host, llvm)
+        if key in slopes:
+            continue
+        slopes[key] = {arm: slope(arm, host, llvm) for arm in ARMS}
+        slopes[key]["store"] = store_slope(host, llvm)
     # A slope is only computed inside one LLVM major and one host: the 1M rung's
     # LLVM is the runtime's, not the device's.
     by_llvm = []
@@ -532,8 +546,8 @@ def analyze(artifact):
 def carried_rows():
     """The two committed rows the composed peak is read against, from their own
     artifacts, so a carried figure cannot drift from its source."""
-    shape = json.load(open(SHAPE_ARTIFACT))
-    feed = json.load(open(FEED_ARTIFACT))
+    shape = read_json(SHAPE_ARTIFACT)
+    feed = read_json(FEED_ARTIFACT)
     front = next(r for r in shape["summary"]["per_rung"] if r["tier"] == "1m")
     rung = next(r for r in feed["summary"]["per_rung"] if r["tier"] == "250k")
     slopes = feed["summary"].get("slopes") or {}
@@ -574,7 +588,7 @@ def render_block(data, carried=None):
     lines.append("")
     lines.append("Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):")
     lines.append("")
-    lines.append("| arm | host | rungs | MiB / 1,000 items | over the store | max residual |")
+    lines.append("| arm | host · LLVM | rungs | MiB / 1,000 items | over the store | max residual |")
     lines.append("|---|---|---|---:|---:|---:|")
     for host, arms in summary["slopes"].items():
         store = (arms.get("store") or {}).get("mib_per_kitem")
@@ -632,8 +646,8 @@ def render_block(data, carried=None):
     lines.append("|---|---|---|---:|")
     shape = carried["target-shape"]
     feed = carried["codegen-feed"]
-    lines.append("| target-shape | %s | front half, read pass a stand-in, MiB | %s |"
-                 % (shape["tier"], fmt(shape["front_stream_mib"])))
+    lines.append("| target-shape (%s) | %s | front half, read pass a stand-in, MiB | %s |"
+                 % (shape["host"], shape["tier"], fmt(shape["front_stream_mib"])))
     lines.append("| codegen-feed | %s | feed, one reused context, MiB | %s |"
                  % (feed["tier"], fmt(feed["feed_mib"])))
     lines.append("| codegen-feed | %s | batch, one module, MiB | %s |"
@@ -680,7 +694,7 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
     fixtures, rows, checks = {}, [], []
     if resume and os.path.exists(state_path):
         try:
-            state = json.load(open(state_path))
+            state = read_json(state_path)
         except ValueError:
             state = {}
         fixtures = state.get("fixtures") or {}
@@ -786,7 +800,7 @@ def merge(paths, out_dir):
     merged = {"experiment": "pipeline", "instrument": {}, "noise": {},
               "host": {"name": "multiple"}, "fixtures": {}, "rows": [], "checks": []}
     for path in paths:
-        data = json.load(open(path))
+        data = read_json(path)
         merged["fixtures"].update(data.get("fixtures") or {})
         merged["rows"].extend(data.get("rows") or [])
         merged["checks"].extend(data.get("checks") or [])
@@ -794,6 +808,10 @@ def merge(paths, out_dir):
             merged["instrument"] = data.get("instrument") or {}
         if not merged["noise"]:
             merged["noise"] = data.get("noise") or {}
+    for row in merged["checks"]:
+        row["gates_ok"] = all(row.get(k) is True for k in (
+            "store_digest_equal", "store_audited_equal", "bundle_digest_equal",
+            "verify_ok", "same_functions", "same_rows", "same_objects"))
     summary, verdict, problems = analyze(merged)
     merged["summary"] = summary
     merged["verdict"] = verdict
@@ -900,7 +918,7 @@ def main():
             raise SystemExit("--tiers resolved to nothing: an empty plan must not pass")
         raise SystemExit(verify(args.artifact, tiers, args.out))
     if args.command == "render":
-        data = json.load(open(args.artifact))
+        data = read_json(args.artifact)
         print(render_block(data), end="")
         return 0
     return 2
