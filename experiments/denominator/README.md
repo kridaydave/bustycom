@@ -58,6 +58,7 @@ that `rustc -V` on a row is the compiler that actually ran.
 | toolchain pin | `1.97.1` |
 | edition | 2024 |
 | host `device` | Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz · 4 threads · 7725.3 MiB total, 3123.7 MiB available at the start · kernel 7.2.15-4-omarchy · noise busy · `rustc 1.97.1 (8bab26f4f 2026-07-14)` · `cargo 1.97.1 (c980f4866 2026-06-30)` |
+| host `ci` | AMD EPYC 7763 64-Core Processor · 4 threads · 15983.9 MiB total, 14724.3 MiB available at the start · kernel 7.0.0-1020-azure · noise quiet · `rustc 1.97.1 (8bab26f4f 2026-07-14)` · `cargo 1.97.1 (c980f4866 2026-06-30)` |
 <!-- /denominator:pin -->
 
 `blueline` is pinned at a commit, and its `Cargo.lock` is pinned by sha256:
@@ -78,11 +79,19 @@ the ladder ran, and arrive with the first merged CI artifact.
 <!-- denominator:ladder (rendered from results/denominator.json by scripts/measure.py; re-derived by --check) -->
 | rung | host | lines | sum of `VmHWM` (MiB) | tree PSS 10 ms (MiB) | PSS KiB/line | fitted residual | own peaks, sum over crates (MiB) | wall (s, unclaimable) | bytes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tier-10k` | ci | 10,000 | **296.5** | 289.7 | 29.66 | -36.0% | 295.0 | 1.0 | 6.5 MiB |
 | `tier-10k` | device | 10,000 | **211.3** | 208.6 | 21.36 | -26.8% | 210.9 | 1.5 | 6.5 MiB |
+| `tier-50k` | ci | 50,000 | **683.4** | 674.9 | 13.82 | -4.9% | 681.9 | 5.0 | 33.7 MiB |
 | `tier-50k` | device | 50,000 | **641.5** | 634.0 | 12.98 | +6.0% | 641.5 | 10.9 | 33.7 MiB |
+| `tier-100k` | ci | 100,000 | **1185.5** | 1172.0 | 12.00 | +6.1% | 1183.9 | 10.3 | 68.1 MiB |
 | `tier-100k` | device | 100,000 | **1059.2** | 1048.7 | 10.74 | +3.7% | 1059.2 | 23.6 | 68.1 MiB |
+| `tier-250k` | ci | 250,000 | **2328.6** | 2325.3 | 9.52 | +2.0% | 2327.0 | 27.3 | 178.2 MiB |
 | `tier-250k` | device | 250,000 | **2232.6** | 2231.4 | 9.14 | -0.9% | 2232.6 | 49.2 | 178.1 MiB |
+| `tier-500k` | ci | 500,000 | **4313.9** | 4309.5 | 8.83 | +1.6% | 4312.4 | 57.7 | 358.1 MiB |
+| `tier-1m` | ci | 1,000,000 | **8223.0** | 8115.0 | 8.31 | -0.6% | 8221.3 | 122.5 | 714.9 MiB |
+| **fit tree PSS, `ci`** | ci | | | | 7.85 MiB/kLOC · b=315.3 MiB · max residual 36.0% over 6 rows | | | | |
 | **fit tree PSS, `device`** | device | | | | 8.28 MiB/kLOC · b=181.8 MiB · max residual 26.8% over 4 rows | | | | |
+| **fit sum VmHWM, `ci`** | ci | | | | 7.94 MiB/kLOC · b=309.8 MiB · max residual 31.2% over 6 rows | | | | |
 | **fit sum VmHWM, `device`** | device | | | | 8.27 MiB/kLOC · b=188.7 MiB · max residual 28.5% over 4 rows | | | | |
 <!-- /denominator:ladder -->
 
@@ -102,7 +111,9 @@ target directory, `-j` at the host's core count.
 <!-- denominator:blueline (rendered from results/denominator.json by scripts/measure.py; re-derived by --check) -->
 | arm | host | sum of `VmHWM` (MiB) | tree PSS 10 ms (MiB) | `wait4` maxrss (MiB) | `time -v` maxrss (MiB) | sampler's largest process (MiB) | largest process at the peak | rustc units | crates | wall (s, unclaimable) |
 |---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `dev` | ci | **1624.6** | 1180.3 | 752.8 | — | 750.2 | `cc1` | 159 | 155 | 105.1 |
 | `dev` | device | **1406.0** | 1095.1 | 688.2 | — | 684.9 | `cc1` | 159 | 155 | 278.7 |
+| `release` | ci | **1589.9** | 1154.7 | 745.7 | — | 735.1 | `cc1` | 159 | 155 | 128.0 |
 | `release` | device | **1396.5** | 1091.2 | 725.3 | — | 720.3 | `cc1` | 159 | 155 | 321.7 |
 
 | dependency figure | value |
@@ -114,12 +125,12 @@ target directory, `-j` at the host's core count.
 | workspace members | blueline |
 | `Cargo.lock` sha256 | `18ca91c22acdccf077b1732daa70626bcd3c824950bfe62b070b42978bf48d4a` |
 
-| artefacts under `target/` | dev (MiB) | release (MiB) |
-|---|---:|---:|
-| total bytes | 367.3 | 315.2 |
-| `.rlib` | 184.7 | 162.5 |
-| `.rmeta` | 80.0 | 87.4 |
-| `.o` | 4.3 | 6.3 |
+| artefacts under `target/` | `ci` dev (MiB) | `device` dev (MiB) | `ci` release (MiB) | `device` release (MiB) |
+|---|---:|---:|---:|---:|
+| total bytes | 369.4 | 367.3 | 319.8 | 315.2 |
+| `.rlib` | 185.5 | 184.7 | 164.2 | 162.5 |
+| `.rmeta` | 80.0 | 80.0 | 87.4 | 87.4 |
+| `.o` | 5.1 | 4.3 | 7.9 | 6.3 |
 <!-- /denominator:blueline -->
 
 On both arms the widest single process at the build peak is **`cc1`**, the C
@@ -132,9 +143,9 @@ against a compilers' memory should be read on the ladder, and a ratio against
 
 `wait4` and `time -v` print the same kernel field (`ru_maxrss`, the widest
 single process in the reaped tree) and are read here as two instruments on one
-run: where the host has GNU time (CI) both fill in, and where it does not (this
-device) the cell is an em dash and `crosscheck.basis` in the artifact says which
-one was read. They are a **floor**, not a build peak — one process at a time.
+run: a host with GNU time fills both cells in, and one without it leaves the
+`time -v` cell an em dash, with `crosscheck.basis` in the artifact saying which
+instrument was read. They are a **floor**, not a build peak — one process at a time.
 The sampler's largest process agrees with them to a few tenths of a percent; a
 larger gap would be the sampler's known blind spot (a process that exits between
 two polls), never a disagreement about the build. The bundled C of `rusqlite` is compiled by `cc`
@@ -145,24 +156,24 @@ it, and it does.
 ## Per-crate peaks
 
 <!-- denominator:crates (rendered from results/denominator.json by scripts/measure.py; re-derived by --check) -->
-| crate | `device` dev own peak (MiB) | `device` release own peak (MiB) | share of that arm's build peak |
-|---|---:|---:|---:|
-| `blueline` | 688.2 | 725.3 | `device` dev 62.8%, `device` release 66.5% |
-| `rustls` | 383.1 | 393.6 | `device` dev 35.0%, `device` release 36.1% |
-| `syn` | 293.8 | 283.5 | `device` dev 26.8%, `device` release 26.0% |
-| `rustix` | 291.1 | 287.7 | `device` dev 26.6%, `device` release 26.4% |
-| `clap_builder` | 278.6 | 281.6 | `device` dev 25.4%, `device` release 25.8% |
-| `serde_core` | 279.7 | 272.4 | `device` dev 25.5%, `device` release 25.0% |
-| `toml_edit` | 272.4 | 258.6 | `device` dev 24.9%, `device` release 23.7% |
-| `serde_derive` | 269.2 | 255.5 | `device` dev 24.6%, `device` release 23.4% |
-| `winnow` | 245.6 | 255.9 | `device` dev 22.4%, `device` release 23.5% |
-| `zip` | 254.5 | 249.3 | `device` dev 23.2%, `device` release 22.8% |
-| `rusqlite` | 228.6 | 240.4 | `device` dev 20.9%, `device` release 22.0% |
-| `ring` | 232.4 | 225.1 | `device` dev 21.2%, `device` release 20.6% |
-| `ureq` | 220.6 | 231.5 | `device` dev 20.1%, `device` release 21.2% |
-| `cc` | 226.9 | 206.4 | `device` dev 20.7%, `device` release 18.9% |
-| `clap_derive` | 225.8 | 203.9 | `device` dev 20.6%, `device` release 18.7% |
-| _other crates_ | 20117.0 | 19779.6 | — |
+| crate | `ci` dev own peak (MiB) | `ci` release own peak (MiB) | `device` dev own peak (MiB) | `device` release own peak (MiB) | share of that arm's build peak |
+|---|---:|---:|---:|---:|---:|
+| `blueline` | 752.8 | 745.7 | 688.2 | 725.3 | `ci` dev 63.8%, `ci` release 64.6%, `device` dev 62.8%, `device` release 66.5% |
+| `rustls` | 450.7 | 458.4 | 383.1 | 393.6 | `ci` dev 38.2%, `ci` release 39.7%, `device` dev 35.0%, `device` release 36.1% |
+| `syn` | 371.6 | 348.0 | 293.8 | 283.5 | `ci` dev 31.5%, `ci` release 30.1%, `device` dev 26.8%, `device` release 26.0% |
+| `rustix` | 354.8 | 350.7 | 291.1 | 287.7 | `ci` dev 30.1%, `ci` release 30.4%, `device` dev 26.6%, `device` release 26.4% |
+| `clap_builder` | 352.0 | 349.0 | 278.6 | 281.6 | `ci` dev 29.8%, `ci` release 30.2%, `device` dev 25.4%, `device` release 25.8% |
+| `serde_derive` | 343.8 | 321.1 | 269.2 | 255.5 | `ci` dev 29.1%, `ci` release 27.8%, `device` dev 24.6%, `device` release 23.4% |
+| `toml_edit` | 340.4 | 331.4 | 272.4 | 258.6 | `ci` dev 28.8%, `ci` release 28.7%, `device` dev 24.9%, `device` release 23.7% |
+| `serde_core` | 337.8 | 337.7 | 279.7 | 272.4 | `ci` dev 28.6%, `ci` release 29.2%, `device` dev 25.5%, `device` release 25.0% |
+| `winnow` | 321.6 | 329.4 | 245.6 | 255.9 | `ci` dev 27.2%, `ci` release 28.5%, `device` dev 22.4%, `device` release 23.5% |
+| `zip` | 308.3 | 318.4 | 254.5 | 249.3 | `ci` dev 26.1%, `ci` release 27.6%, `device` dev 23.2%, `device` release 22.8% |
+| `ureq` | 294.3 | 299.3 | 220.6 | 231.5 | `ci` dev 24.9%, `ci` release 25.9%, `device` dev 20.1%, `device` release 21.2% |
+| `clap_derive` | 298.2 | 277.6 | 225.8 | 203.9 | `ci` dev 25.3%, `ci` release 24.0%, `device` dev 20.6%, `device` release 18.7% |
+| `cc` | 296.8 | 264.4 | 226.9 | 206.4 | `ci` dev 25.1%, `ci` release 22.9%, `device` dev 20.7%, `device` release 18.9% |
+| `rusqlite` | 286.1 | 294.6 | 228.6 | 240.4 | `ci` dev 24.2%, `ci` release 25.5%, `device` dev 20.9%, `device` release 22.0% |
+| `thiserror_impl` | 281.6 | 254.0 | 211.4 | 182.8 | `ci` dev 23.9%, `ci` release 22.0%, `device` dev 19.3%, `device` release 16.8% |
+| _other crates_ | 29637.2 | 28735.8 | 20138.0 | 19821.9 | — |
 <!-- /denominator:crates -->
 
 Each crate's own peak is that crate's rustc `ru_maxrss`, including any child the
@@ -185,6 +196,14 @@ is.
 <!-- denominator:hostfit (rendered from results/denominator.json by scripts/measure.py; re-derived by --check) -->
 | rung | host | peak tree PSS (MiB) | host ceiling (MiB) | headroom (MiB) | verdict |
 |---|---|---:|---:|---:|---|
+| `tier-10k` | ci | 289.7 | 14960 | 14670.2 | fits |
+| `tier-50k` | ci | 674.9 | 14960 | 14285.0 | fits |
+| `blueline-dev` | ci | 1180.3 | 14960 | 13779.6 | fits |
+| `blueline-release` | ci | 1154.7 | 14960 | 13805.2 | fits |
+| `tier-100k` | ci | 1172.0 | 14960 | 13787.9 | fits |
+| `tier-250k` | ci | 2325.3 | 14960 | 12634.6 | fits |
+| `tier-500k` | ci | 4309.5 | 14960 | 10650.4 | fits |
+| `tier-1m` | ci | 8115.0 | 14960 | 6844.9 | fits |
 | `tier-10k` | device | 208.6 | 6701 | 6492.7 | fits |
 | `tier-50k` | device | 634.0 | 6701 | 6067.2 | fits |
 | `blueline-dev` | device | 1095.1 | 6701 | 5606.2 | fits |

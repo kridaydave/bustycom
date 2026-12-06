@@ -377,7 +377,6 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
         except OSError:
             return ""
     stdout, stderr = slurp(out_path), slurp(err_path)
-    shutil.rmtree(scratch, ignore_errors=True)
     exit_code = os.waitstatus_to_exitcode(status)
     tv_maxrss_kb, tv_wall_s = None, None
     if use_tv:
@@ -390,10 +389,8 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
                         tv_wall_s = line.rsplit(":", 1)[1].strip()
         except OSError:
             pass
-        try:
-            os.remove(tv_path)
-        except OSError:
-            pass
+
+    shutil.rmtree(scratch, ignore_errors=True)
     rec = {
         "exit": exit_code,
         "timed_out": timed_out,
@@ -508,9 +505,23 @@ def identity_of(rec):
     """
     command = rec.get("command")
     if rec.get("kind") == "fixture" and command:
-        # argv[0] is whatever `RUSTC` was set to; the compiler is identified by
-        # its version, so the same compiler at another path is the same rung.
-        command = [os.path.basename(command[0])] + list(command[1:])
+        # The fixture command is a function of its flags and its generated
+        # source, never of where this host put either: argv[0] is whatever
+        # `RUSTC` was set to (the version identifies the compiler), and the
+        # source and output paths are scratch. Keeping them made two hosts
+        # disagree about a fingerprint they share.
+        flags, skip = [], False
+        for arg in command[1:]:
+            if skip:
+                skip = False
+                continue
+            if arg == "-o":
+                skip = True
+                continue
+            if arg.startswith("/") or arg.endswith(".rs") or arg.endswith(".rlib"):
+                continue
+            flags.append(arg)
+        command = [os.path.basename(command[0])] + flags
     keep = {"id": rec.get("id"), "kind": rec.get("kind"), "lines": rec.get("lines"),
             "command": command, "arm": rec.get("arm"),
             "compiler": (rec.get("compiler") or {}).get("rustc")}
@@ -691,8 +702,6 @@ def cmd_run(args):
         rec["host"] = host["label"]
         rec["compiler"] = {"rustc": host["compiler"].get("rustc"),
                            "path": env["RUSTC"], "toolchain": env.get("RUSTUP_TOOLCHAIN")}
-        rec["identity"] = identity_of(rec)
-        rec["fingerprint"] = fingerprint_of(rec["identity"])
         rows.append(rec)
         if rec["exit"] != 0:
             errors.append(f"{rung['id']}: exited {rec['exit']}")
@@ -752,6 +761,8 @@ def render_artifact(artifact):
             "crates_compiled": len((rec.get("rustc") or {}).get("crates") or []),
             "crosscheck_delta_pct": crosscheck_delta(rec),
         }
+        rec["identity"] = identity_of(rec)
+        rec["fingerprint"] = fingerprint_of(rec["identity"])
         rec["crosscheck"] = {
             "wait4_ru_maxrss_kb": rec.get("ru_maxrss_kb"),
             "gnu_time_maxrss_kb": rec.get("gnu_time_maxrss_kb"),
@@ -879,10 +890,11 @@ def render_block(name, artifact):
         for h, fit in fits.items():
             host_rows = [r for r in rows if r["host"] == h]
             for r, res in zip(host_rows, (fit or {}).get("residual_pct") or []):
-                resid_of[r["id"]] = res
+                resid_of[(r["host"], r["id"])] = res
         for r in rows:
             d = r["derived"]
-            res = f"{resid_of[r['id']]:+.1f}%" if r["id"] in resid_of else "—"
+            res = (f"{resid_of[(r['host'], r['id'])]:+.1f}%"
+                   if (r["host"], r["id"]) in resid_of else "—")
             out.append(f"| `{r['id']}` | {r['host']} | {r['lines']:,} | **{_num(d['sum_vmhwm_mib'])}** | "
                        f"{_num(d['tree_pss_mib'])} | {_num(d['kib_per_line_tree_pss'], 2)} | {res} | "
                        f"{_num(d['crate_peak_sum_mib'])} | {_num(r['wall_s'], 1)} | "
@@ -927,7 +939,7 @@ def render_block(name, artifact):
                 f"| workspace members | {', '.join(dep.get('members') or []) or '—'} |",
                 f"| `Cargo.lock` sha256 | `{((first.get('bytes') or {}).get('cargo_lock_sha256'))}` |"]
         out += ["", "| artefacts under `target/` | " + " | ".join(
-            f"{r['arm']} (MiB)" for r in rows) + " |", "|---|" + "---:|" * len(rows)]
+            f"`{r['host']}` {r['arm']} (MiB)" for r in rows) + " |", "|---|" + "---:|" * len(rows)]
         for label, key in (("total bytes", None), ("`.rlib`", ".rlib"),
                            ("`.rmeta`", ".rmeta"), ("`.o`", ".o")):
             cells = []
@@ -1068,7 +1080,7 @@ def cmd_check(args):
     if fresh.get("rungs"):
         render_artifact(fresh)
         for old, new in zip(artifact["rungs"], fresh["rungs"]):
-            for key in ("derived", "fits", "crosscheck"):
+            for key in ("derived", "fits", "crosscheck", "identity", "fingerprint"):
                 if old.get(key) != new.get(key):
                     bad = sorted(k for k in set(old.get(key) or {}) | set(new.get(key) or {})
                                  if (old.get(key) or {}).get(k) != (new.get(key) or {}).get(k))
@@ -1142,11 +1154,13 @@ def cmd_compare(args):
     old = read_json(args.artifact)
     new = read_json(args.new)
     problems, rows = [], []
-    new_by_id = {r["id"]: r for r in new.get("rungs") or []}
+    # A rung id repeats across hosts; the comparison is per (host, rung).
+    new_by_id = {(r.get("host"), r["id"]): r for r in new.get("rungs") or []}
     for rec in old.get("rungs") or []:
-        other = new_by_id.get(rec["id"])
+        other = new_by_id.get((rec.get("host"), rec["id"]))
         if other is None:
-            problems.append(f"{rec['id']}: the new artifact never measured this rung")
+            problems.append(f"{rec['id']} on `{rec.get('host')}`: the new artifact never "
+                            f"measured this rung")
             continue
         if other.get("exit") != 0:
             problems.append(f"{rec['id']}: the new run exited {other.get('exit')} — that rung did "
