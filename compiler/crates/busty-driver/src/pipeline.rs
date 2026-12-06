@@ -619,9 +619,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.trace.push(Phase::Link);
         if objects.is_empty() {
             // Nothing was emitted, so there is nothing for the linker to do; a
-            // library is exactly that. A binary that got here has already been
-            // refused above for having no main.
-            s.stamps.stamp(Phase::Link, &s.store);
+            // library is exactly that, and a binary that got here has already been
+            // refused for having no main. No stamp: a phase that did not run is not
+            // a reading, and an empty crate is the one path that reaches this.
             return finish(s, inv, input_path.as_deref());
         }
         if !inv.crate_types.contains(&CrateType::Bin) {
