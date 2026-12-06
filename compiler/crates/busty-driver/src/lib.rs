@@ -71,16 +71,46 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
         print!("{}", inv.verbose_version());
         return Status::Success;
     }
-    if inv.print == Some(Print::Cfg) {
-        for line in inv.cfg_lines() {
-            println!("{line}");
+    if !inv.prints.is_empty() && !Session::is_print_memory(&inv) {
+        // Cargo's target-specific probe passes five of these in one invocation and
+        // reads the answers positionally, one block after another with no blank
+        // line between them — the shape rustc prints.
+        let mut out = String::new();
+        for kind in &inv.prints {
+            match kind {
+                Print::FileNames => {
+                    for name in inv.file_names() {
+                        out.push_str(&name);
+                        out.push('\n');
+                    }
+                }
+                Print::Cfg => {
+                    for line in inv.cfg_lines() {
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                }
+                Print::Sysroot => {
+                    // This build has no sysroot: the line names the compiler's own
+                    // directory so cargo's probe parses, and nothing is ever looked
+                    // up under it (there is no `.rmeta` this compiler reads).
+                    out.push_str(&compiler_dir());
+                    out.push('\n');
+                }
+                Print::SplitDebugInfo => {
+                    for line in Invocation::split_debuginfo_lines() {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                Print::CrateName => {
+                    out.push_str(&inv.crate_name);
+                    out.push('\n');
+                }
+                Print::Memory => {}
+            }
         }
-        return Status::Success;
-    }
-    if inv.print == Some(Print::FileNames) {
-        for name in inv.file_names() {
-            println!("{name}");
-        }
+        print!("{out}");
         return Status::Success;
     }
 
@@ -94,6 +124,14 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     status
 }
 
+/// The directory `bustyc` runs from, for the one `--print=sysroot` line.
+fn compiler_dir() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|p| p.display().to_string()))
+        .unwrap_or_default()
+}
+
 pub const HELP: &str = "\
 busty compiler — a drop-in RUSTC
 
@@ -105,7 +143,8 @@ busty compiler — a drop-in RUSTC
   --cfg SPEC  --check-cfg SPEC  --cap-lints LEVEL  -A/-W/-D/-F LINT
   -C opt-level=N  -C debuginfo=N  -C codegen-units=N  -C metadata=HASH
   -C extra-filename=SUFFIX  -C linker=CC  -C link-arg=ARG  -C incremental=DIR (accepted, ignored)
-  --print file-names|cfg   -vV  --version  --help
+  --print file-names|cfg|sysroot|split-debuginfo|crate-name|busty-memory
+  -vV  --version  --help
 
 Exit status: 0 finished, 1 compilation error, 101 internal error.
 ";

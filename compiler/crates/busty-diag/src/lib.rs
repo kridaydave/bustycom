@@ -42,7 +42,13 @@ pub struct Code(pub &'static str);
 impl Code {
     pub const CONFLICTING_IMPL: Code = Code("E0119");
     pub const TYPE_MISMATCH: Code = Code("E0308");
+    pub const DUPLICATE_DEFINITION: Code = Code("E0428");
+    pub const MAIN_WRONG_TYPE: Code = Code("E0580");
+    pub const MAIN_NOT_FOUND: Code = Code("E0601");
+    /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
+    /// A construct this compiler does not implement: refused by name, never
+    /// accepted and never silently dropped.
     pub const UNSUPPORTED: Code = Code("BUSTY002");
 }
 

@@ -25,9 +25,11 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 
 ## Layout
 
-- `compiler/` — the new compiler's workspace: crates, empty phases, and the interfaces between
-  them; `docs/busty-compiler-architecture.md` is its design and its per-phase memory budget.
-  `cargo test --manifest-path compiler/Cargo.toml` runs in the `selftest` job.
+- `compiler/` — the new compiler's workspace: crates, the phase interfaces, and one working slice
+  (`fn main() { println!("hello"); }` through `RUSTC=`); `docs/busty-compiler-architecture.md` is
+  its design and its per-phase memory budget. `cargo test --manifest-path compiler/Cargo.toml`
+  runs in the `selftest` job, and `compiler/slice/phase-stamps.json` is the artifact
+  `scripts/compiler_slice.py` renders the README's phase-stamp block from.
 - `harness/` — the CLI and its core (exec, stats, store, plan, runner, report).
 - `bench/` — rustc inputs: hello, mid, app, workload.
 - `runs/` — run history (gitignored), `baselines/` — saved references (gitignored).

@@ -584,10 +584,13 @@ sysroot metadata reader (`core::fmt`, `Display`), trait selection, allocation, a
 a `std` link line. Everything between those two slices is the work this document
 is a skeleton for.
 
-The workspace as shipped compiles an **empty library** crate through all eleven
-phases — the link step runs with nothing to link, which is what an empty library
-is — and it refuses a crate with a function in it at type checking with `BUSTY001`. That is the honest state: the order is real, the semantics are
-not there yet.
+The workspace as shipped runs all eleven phases on an **empty library** crate —
+the link step runs with nothing to link, which is what an empty library is — and
+the slice's program, `fn main() { println!("hello"); }`, now runs the same phases
+through the `RUSTC` contract to an executable that prints and exits. Everything
+else the front end meets is a coded refusal naming what it met, so the honest
+state is: the order is real, and the language surface behind it is one shape
+(`compiler/slice`, gated in `./busty selftest`).
 
 ## 13. Risks, each with its earliest signal
 

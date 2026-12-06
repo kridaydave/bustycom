@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Measure the compiler's first working slice, and render its README block.
+
+The slice is `compiler/slice/hello`: one file, `fn main() { println!("hello"); }`,
+built the way any crate is built — `cargo build` with `RUSTC` naming `bustyc`. What
+this script produces is not a benchmark result and says so: at five lines the
+phase stamps are the process floor of a debug build. They are here because the
+instrument has to exist before the compiler is big enough to need it, and because
+a phase that starts retaining more than its budget shows up on its own row on the
+commit that adds the retention.
+
+  ./scripts/compiler_slice.py --write        # measure, write the artifact, render the page
+  ./scripts/compiler_slice.py                # check the committed page against the artifact
+  ./scripts/compiler_slice.py --check
+  ./scripts/compiler_slice.py --mutate       # ... and require every number in it to be gated
+  ./scripts/compiler_slice.py --measure      # measure only, one JSON object on stdout
+  ./scripts/compiler_slice.py --text
+
+Exit 0 when the page re-derives and no mutation passes, 2 on any disagreement, 4
+when the artifact is missing or empty — a page rendered from nothing is not a page
+that passed.
+
+The check never rebuilds. The artifact is what a run wrote; the check re-renders
+the block from it and fails on a single character of drift, so no number in the
+block can be typed by hand. Values are host readings (`VmHWM`, a peak the kernel
+may lower under reclaim), so they are re-measured rather than compared across
+machines: `--write` on this device, the block from the artifact.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+PAGE = os.path.join(ROOT, "README.md")
+ARTIFACT = os.path.join(ROOT, "compiler", "slice", "phase-stamps.json")
+FIXTURE = os.path.join(ROOT, "compiler", "slice", "hello")
+BUSTYC = os.path.join(ROOT, "compiler", "target", "debug", "bustyc")
+
+BEGIN = "<!-- compiler-slice:phase-stamps (rendered from compiler/slice/phase-stamps.json by scripts/compiler_slice.py) -->"
+END = "<!-- /compiler-slice:phase-stamps -->"
+
+# The driver's documented order (`busty_driver::PHASE_ORDER`), spelled out so the
+# check compares the artifact against the document rather than against itself.
+PHASES = ["parse", "expand", "lower", "resolve", "coherence", "typeck", "mir",
+          "borrowck", "mono", "codegen", "link"]
+
+
+class NoSubject(Exception):
+    """The artifact a block is rendered from is missing, empty or short: fail."""
+
+
+def load_artifact(path=ARTIFACT):
+    try:
+        with open(path) as f:
+            artifact = json.load(f)
+    except (OSError, ValueError) as e:
+        raise NoSubject("compiler/slice/phase-stamps.json: %s" % e)
+    stamps = artifact.get("stamps") or []
+    if not stamps:
+        raise NoSubject("compiler/slice/phase-stamps.json carries no phase stamp: a run that stamped nothing measured nothing")
+    if "subject" not in artifact or "program" not in artifact or "compiler" not in artifact:
+        raise NoSubject("compiler/slice/phase-stamps.json is missing its subject, program or compiler block")
+    return artifact
+
+
+def render(artifact):
+    """The block, character for character, from the artifact alone."""
+    subject = artifact["subject"]
+    program = artifact["program"]
+    compiler = artifact["compiler"]
+    stamps = artifact["stamps"]
+    peak = max(stamp["vm_hwm_kb"] for stamp in stamps)
+    lines = []
+    lines.append("### The first slice: `fn main() { println!(\"hello\"); }`, through `RUSTC=`")
+    lines.append("")
+    lines.extend(textwrap.wrap(
+        "`cargo build` with `RUSTC` naming `bustyc` compiles this crate, and the executable cargo "
+        "hard-links prints `%s` and exits %d. Each row below is the kernel's peak resident set "
+        "(`VmHWM`) at one phase boundary, read from `/proc/self/status` by the driver when the build "
+        "is asked for `BUSTY_PHASE_STAMPS`: the instrument, on the phase order the design document "
+        "fixes, from the first commit that runs a program. At five lines these readings are the "
+        "process floor of a debug build and are not a budget claim; `VmHWM` is a peak the kernel may "
+        "lower under reclaim, so the series is printed beside the run's maximum rather than assumed "
+        "monotone."
+        % (program["stdout"].rstrip("\n"), program["exit"]), width=100))
+    lines.append("")
+    lines.append("| phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for stamp in stamps:
+        lines.append("| %s | %d | %d | %d | %d | %d |" % (
+            stamp["phase"], stamp["vm_hwm_kb"], stamp["vm_rss_kb"],
+            stamp["defs"], stamp["hir"], stamp["bodies"]))
+    lines.append("")
+    lines.extend(textwrap.wrap(
+        "Peak over the run: **%d kB**; %d phases stamped once each, in the driver's order; the module "
+        "went through LLVM `%s` and the object through `%s`. The subject is `%s` at sha256 `%s`. "
+        "Measured on the device `%s`, not in CI, and re-derived by `./scripts/compiler_slice.py` from "
+        "`compiler/slice/phase-stamps.json` — which a run writes and no one edits, so no figure above "
+        "is typed."
+        % (peak, len(stamps), compiler["llvm"].split()[-1], compiler["cc"].split()[0],
+           subject["path"], subject["sha256"][:16], artifact["host"]), width=100))
+    return "\n".join(lines)
+
+
+def page_with(page, block):
+    start = page.find(BEGIN)
+    if start < 0:
+        return None
+    start += len(BEGIN)
+    end = page.find(END, start)
+    if end < 0:
+        return None
+    return page[:start] + "\n\n" + block + "\n\n" + page[end:]
+
+
+def check(page_text, artifact):
+    block = render(artifact)
+    expected = page_with(page_text, block)
+    if expected is None:
+        raise NoSubject("README.md has no compiler-slice block: `%s` and `%s` have to bracket it"
+                        % (BEGIN, END))
+    if expected == page_text:
+        return []
+    import difflib
+    diff = list(difflib.unified_diff(page_text.splitlines(), expected.splitlines(),
+                                     "README.md", "rendered from the artifact", lineterm=""))
+    return ["the README's slice block does not re-derive from compiler/slice/phase-stamps.json"] + diff[:40]
+
+
+def mutations(page_text):
+    """Every integer the block publishes, one at a time, moved by one."""
+    start = page_text.find(BEGIN)
+    end = page_text.find(END, start)
+    if start < 0 or end < 0:
+        raise NoSubject("README.md has no compiler-slice block to mutate")
+    block_start, block_end = start + len(BEGIN), end
+    block = page_text[block_start:block_end]
+    out = []
+    for match in re.finditer(r"(?<![\w.])\d+(?![\w.])", block):
+        moved = str(int(match.group(0)) + 1)
+        mutated = page_text[:block_start] + block[:match.start()] + moved + block[match.end():] + page_text[block_end:]
+        out.append((match.group(0), moved, mutated))
+    return out
+
+
+def measure():
+    """Build the driver, build the slice through cargo, run it, read the stamps."""
+    if not os.path.exists(BUSTYC):
+        build = subprocess.run(["cargo", "build", "--manifest-path",
+                                os.path.join(ROOT, "compiler", "Cargo.toml"), "-p", "busty-driver"],
+                               capture_output=True, text=True)
+        if build.returncode != 0:
+            raise SystemExit("could not build bustyc:\n%s\n%s" % (build.stdout, build.stderr))
+    if not os.path.exists(BUSTYC):
+        raise NoSubject("no driver binary at compiler/target/debug/bustyc after a build")
+
+    work = tempfile.mkdtemp(prefix="busty-slice-")
+    stamps_path = os.path.join(work, "stamps.json")
+    env = dict(os.environ)
+    env.update({
+        "RUSTC": BUSTYC,
+        "CARGO_TARGET_DIR": os.path.join(work, "target"),
+        "BUSTY_PHASE_STAMPS": stamps_path,
+    })
+    for unset in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP"):
+        env.pop(unset, None)
+    started = time.time()
+    build = subprocess.run(["cargo", "build", "--offline"], cwd=FIXTURE, env=env,
+                           capture_output=True, text=True)
+    elapsed = time.time() - started
+    if build.returncode != 0:
+        raise NoSubject("cargo build of the slice failed with RUSTC=%s:\n%s\n%s"
+                        % (BUSTYC, build.stdout, build.stderr))
+    binary = os.path.join(env["CARGO_TARGET_DIR"], "debug", "hello")
+    if not os.path.exists(binary):
+        raise NoSubject("cargo reported success and wrote no binary at %s" % binary)
+    ran = subprocess.run([binary], capture_output=True, text=True)
+
+    try:
+        with open(stamps_path) as f:
+            stamps = json.load(f)
+    except (OSError, ValueError) as e:
+        raise NoSubject("the build wrote no stamps at %s: %s" % (stamps_path, e))
+
+    source_path = os.path.join(FIXTURE, "src", "main.rs")
+    with open(source_path, "rb") as f:
+        source_bytes = f.read()
+
+    def version(*cmd):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError:
+            return "absent"
+        first = (out.stdout or out.stderr).strip().splitlines()
+        return first[0] if first else "absent"
+
+    probe = subprocess.run([BUSTYC, "-vV"], capture_output=True, text=True).stdout.splitlines()
+    llvm = next((line for line in probe if line.startswith("LLVM version:")), "LLVM version: absent")
+
+    artifact = {
+        "subject": {
+            "crate": "hello",
+            "path": "compiler/slice/hello/src/main.rs",
+            "source": source_bytes.decode("utf-8", "replace"),
+            "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        },
+        "interface": "cargo build with RUSTC naming bustyc",
+        "program": {"stdout": ran.stdout, "exit": ran.returncode},
+        "compiler": {
+            "version": stamps.get("version", "?"),
+            "probe": probe[0] if probe else "absent",
+            "llvm": "LLVM version: " + llvm.split()[-1],
+            "cc": version("cc", "--version"),
+            "llc": version("llc", "--version"),
+        },
+        "host": platform.node(),
+        "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "build_s": round(elapsed, 3),
+        "notes": "VmHWM and VmRSS are kB readings from /proc/self/status at each phase boundary; "
+                 "VmHWM is a peak the kernel may lower under reclaim. A debug build of the driver "
+                 "compiling five lines: these are process-floor readings, not a budget claim.",
+        "stamps": stamps.get("stamps", []),
+    }
+    shutil.rmtree(work, ignore_errors=True)
+    return artifact
+
+
+def report(ok, problems, artifact=None, mutations_caught=None, text=False):
+    out = {"ok": ok, "problems": problems}
+    if artifact is not None:
+        out["artifact"] = os.path.relpath(ARTIFACT, ROOT)
+        out["phases"] = [stamp["phase"] for stamp in artifact["stamps"]]
+        out["peak_kb"] = max(stamp["vm_hwm_kb"] for stamp in artifact["stamps"])
+    if mutations_caught is not None:
+        out["mutations_caught"] = mutations_caught
+    if text:
+        print(("ok" if ok else "FAILED") + (" — " + "; ".join(problems[:3]) if problems else ""))
+        if mutations_caught is not None:
+            print("%d mutations, %d caught" % (mutations_caught[0], mutations_caught[1]))
+        if not ok:
+            for problem in problems[:40]:
+                print(problem)
+    else:
+        print(json.dumps(out, indent=2))
+    return 0 if ok else 2
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--write", action="store_true", help="measure, write the artifact and render the page")
+    ap.add_argument("--check", action="store_true", help="check the committed page against the artifact (default)")
+    ap.add_argument("--mutate", action="store_true", help="check, then require every published number to be gated")
+    ap.add_argument("--measure", action="store_true", help="measure only; one JSON object on stdout")
+    ap.add_argument("--out", help="with --measure, write the measured artifact here instead of stdout")
+    ap.add_argument("--artifact", default=ARTIFACT)
+    ap.add_argument("--page", default=PAGE)
+    ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
+    ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.measure:
+            artifact = measure()
+            if args.out:
+                with open(args.out, "w") as f:
+                    json.dump(artifact, f, indent=2)
+                    f.write("\n")
+            else:
+                print(json.dumps(artifact, indent=2))
+            return 0
+        if args.write:
+            artifact = measure()
+            os.makedirs(os.path.dirname(args.artifact), exist_ok=True)
+            with open(args.artifact, "w") as f:
+                json.dump(artifact, f, indent=2)
+                f.write("\n")
+            with open(args.page) as f:
+                page = f.read()
+            rendered = page_with(page, render(artifact))
+            if rendered is None:
+                return report(False, ["README.md has no compiler-slice block to write into"], text=args.text)
+            with open(args.page, "w") as f:
+                f.write(rendered)
+            return report(True, [], artifact, text=args.text)
+
+        artifact = load_artifact(args.artifact)
+        with open(args.page) as f:
+            page = f.read()
+        problems = check(page, artifact)
+        if problems:
+            return report(False, problems, artifact, text=args.text)
+        if args.mutate:
+            tried = 0
+            caught = 0
+            escaped = []
+            for old, new, mutated_page in mutations(page):
+                tried += 1
+                if check(mutated_page, artifact):
+                    caught += 1
+                else:
+                    escaped.append("%s -> %s" % (old, new))
+            if escaped:
+                return report(False, ["a mutation of the block passed the check: %s" % ", ".join(escaped[:10])],
+                              artifact, (tried, caught), text=args.text)
+            if tried == 0:
+                return report(False, ["the block publishes no number, so the check proves nothing"], artifact,
+                              (0, 0), text=args.text)
+            return report(True, [], artifact, (tried, caught), text=args.text)
+        return report(True, [], artifact, text=args.text)
+    except NoSubject as e:
+        return report(False, [str(e)], text=args.text)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

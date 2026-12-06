@@ -13,11 +13,18 @@
 //! So the fused order is: register, check coherence once, then check → MIR → drop
 //! one item at a time. What the check may hold per item is one body's state,
 //! 18.03 kB typical and 201.1 kB at the largest measured body.
+//!
+//! What this check covers today is exactly one shape, and it says so rather than
+//! passing anything else: a function with no parameters, no generics and no
+//! return type whose every statement is `println!` of one string literal. Every
+//! other statement, signature or item it meets is a **coded refusal**
+//! (`BUSTY002`, or `E0580` for a `main` with a return type) — a false acceptance
+//! corrupts a program, so a gap in the checker is never expressed as a pass.
 
 use busty_diag::{Code, Diags};
 use busty_resolve::Resolution;
 use busty_span::{Footprint, Span};
-use busty_store::{BodyId, DefId, Store};
+use busty_store::{def_sig, hir_kind, BodyId, DefId, Store, StrId};
 
 /// What a body's check produced, and what MIR construction consumes. It is
 /// dropped as soon as the body's MIR exists.
@@ -25,6 +32,15 @@ pub struct CheckedBody {
     pub owner: DefId,
     pub body: BodyId,
     pub ty: busty_store::TyId,
+    /// The body's statements, typed and resolved. This is the whole of what
+    /// survives a body's check.
+    pub stmts: Vec<CheckedStmt>,
+}
+
+/// One checked statement. The slice's only form is a print of one literal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CheckedStmt {
+    Println { lit: StrId },
 }
 
 /// The crate-wide index coherence is checked against. R1–R3 in
@@ -78,6 +94,14 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
     index
 }
 
+fn refusal(diags: &mut Diags, span: Span, what: &str) {
+    diags.error(
+        Code::UNSUPPORTED,
+        span,
+        format!("{what} is not implemented in this build; this compiler type-checks a function with no parameters, no generics and no return type whose statements are `println!` of one string literal"),
+    );
+}
+
 /// Check one body against the complete registration and the coherence index.
 /// Returns `None` when the body is not checkable yet, with a coded diagnostic:
 /// a deferral is an error, never an acceptance.
@@ -88,13 +112,47 @@ pub fn check_body(
     body: BodyId,
     diags: &mut Diags,
 ) -> Option<CheckedBody> {
-    let _ = (res, coherence);
-    let row = store.bodies.get(body as usize)?;
-    let owner = row.owner;
-    diags.error(
-        Code::NOT_BUILT,
-        Span::DUMMY,
-        format!("type inference for body {body} of def {owner} is not implemented in this build"),
-    );
-    None
+    let _ = coherence;
+    let row = store.bodies.get(body as usize)?.clone();
+    let def = store.defs.get(row.owner as usize)?.clone();
+    let is_main = res.main == Some(row.owner);
+    let item_span = Span::new(def.file, def.span_lo, 0);
+
+    if def.sig & def_sig::PARAMS != 0 {
+        refusal(diags, item_span, "a function parameter");
+        return None;
+    }
+    if def.sig & def_sig::GENERICS != 0 {
+        refusal(diags, item_span, "a generic parameter");
+        return None;
+    }
+    if def.sig & def_sig::RET != 0 {
+        if is_main {
+            diags.error(Code::MAIN_WRONG_TYPE, item_span, "`main` function has a return type; this build requires `fn main()`");
+        } else {
+            refusal(diags, item_span, "a return type");
+        }
+        return None;
+    }
+
+    let nodes = store.body_nodes(body)?.to_vec();
+    let mut stmts = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        match node.kind {
+            hir_kind::PRINTLN_STMT => stmts.push(CheckedStmt::Println { lit: node.def }),
+            hir_kind::UNSUPPORTED => {
+                let what = store.get_str(node.def).unwrap_or("a statement").to_owned();
+                refusal(diags, node.span, &what);
+                return None;
+            }
+            other => {
+                let what = format!("HIR node kind {other}");
+                refusal(diags, node.span, &what);
+                return None;
+            }
+        }
+    }
+
+    let ty = store.unit_ty();
+    Some(CheckedBody { owner: row.owner, body, ty, stmts })
 }

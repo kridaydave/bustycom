@@ -168,11 +168,20 @@ impl Default for CodegenOpts {
     }
 }
 
-/// `--print`, of which cargo uses two: `file-names` (step 2 above) and `cfg`.
+/// `--print`. Cargo's second call passes five of these at once (its
+/// target-specific probe: `file-names`, `sysroot`, `split-debuginfo`,
+/// `crate-name`, `cfg`) and reads the answers positionally, so the order the
+/// flags arrive in is the order they are printed in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Print {
     FileNames,
     Cfg,
+    /// This build has no sysroot: the line names the compiler's own directory so
+    /// cargo's probe parses, and no artifact is ever looked up under it.
+    Sysroot,
+    /// The three strategies rustc reports; this build writes none of them.
+    SplitDebugInfo,
+    CrateName,
     /// This compiler's own: the resident bytes of every crate-wide structure the
     /// budget table names. Not a rustc flag; cargo never passes it.
     Memory,
@@ -194,7 +203,7 @@ pub struct Invocation {
     pub json_kinds: Vec<String>,
     pub target: String,
     pub cap_lints: Option<String>,
-    pub print: Option<Print>,
+    pub prints: Vec<Print>,
     pub verbose_version: bool,
     pub version: bool,
     pub help: bool,
@@ -227,7 +236,7 @@ impl Default for Invocation {
             json_kinds: Vec::new(),
             target: HOST.to_owned(),
             cap_lints: None,
-            print: None,
+            prints: Vec::new(),
             version: false,
             verbose_version: false,
             help: false,
@@ -259,7 +268,8 @@ impl Invocation {
                 out.push(format!("{stem}.d"));
             }
         }
-        out.dedup();
+        // One name per crate type, not a set: rustc prints a line for each type
+        // it was asked for, and cargo's probe counts them.
         out
     }
 
@@ -284,6 +294,12 @@ impl Invocation {
 
     /// `--print cfg`: the target's configuration. One line per cfg, the shape
     /// build scripts and `cc` parse.
+    /// The three debug-info strategies rustc reports: this build writes none of
+    /// them, and says so by offering no strategy but `off`.
+    pub fn split_debuginfo_lines() -> [&'static str; 3] {
+        ["off", "packed", "unpacked"]
+    }
+
     pub fn cfg_lines(&self) -> Vec<String> {
         let (arch, os, env) = host_cfg();
         let mut out = vec![
@@ -381,6 +397,15 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
         if arg.starts_with("-Z") && arg.len() > 2 {
             return Err(usage("unstable options (`-Z`) are not implemented".to_owned()));
         }
+        // A lint level, either glued (`-Wwarnings`, which cargo's probe passes) or
+        // separate (`-W warnings`). No lint of this compiler's can fire yet, and
+        // `--cap-lints allow` is honoured trivially, so the level is recorded by
+        // being accepted and has nothing to apply to.
+        if arg.len() > 2 && ["-A", "-W", "-D", "-F"].iter().any(|flag| arg.starts_with(flag)) {
+            if arg.as_bytes()[1].is_ascii_uppercase() {
+                continue;
+            }
+        }
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with('-') => (flag.to_owned(), Some(value.to_owned())),
             _ => (arg.clone(), None),
@@ -468,16 +493,21 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             }
             "--print" => {
                 let v = value("--print")?;
-                inv.print = Some(match v.as_str() {
+                let kind = match v.as_str() {
                     "file-names" => Print::FileNames,
                     "cfg" => Print::Cfg,
+                    "sysroot" => Print::Sysroot,
+                    "split-debuginfo" => Print::SplitDebugInfo,
+                    "crate-name" => Print::CrateName,
                     "busty-memory" => Print::Memory,
                     other => {
                         return Err(usage(format!(
-                            "`--print={other}` is not implemented (cargo uses file-names and cfg)"
+                            "`--print={other}` is not implemented (cargo's probe passes file-names, sysroot, \
+                             split-debuginfo, crate-name and cfg)"
                         )))
                     }
-                });
+                };
+                inv.prints.push(kind);
             }
             "-C" => {
                 let v = value("-C")?;
@@ -506,7 +536,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
     if inv.crate_types.is_empty() {
         inv.crate_types.push(CrateType::Bin);
     }
-    if !saw_emit && inv.print.is_some() {
+    if !saw_emit && !inv.prints.is_empty() {
         inv.emit = EmitSet::default();
     }
     Ok(inv)
@@ -617,7 +647,7 @@ mod tests {
             "- --crate-name ___ --crate-type lib --emit=metadata -C extra-filename=-abc --print=file-names",
         ))
         .unwrap();
-        assert_eq!(inv.print, Some(Print::FileNames));
+        assert_eq!(inv.prints, vec![Print::FileNames]);
         assert_eq!(inv.file_names(), vec!["lib___-abc.rlib".to_owned(), "lib___-abc.rmeta".to_owned()]);
     }
 

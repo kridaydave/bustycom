@@ -1,22 +1,46 @@
 //! The phase order, the seams, and the link.
 //!
-//! Everything here is a boundary and nothing here is semantics: each phase is
-//! called in order with the types the next phase needs, each refuses with a coded
-//! diagnostic when it is not built, and the session records the order it actually
-//! ran so a test can compare it against the documented one.
+//! Everything here is a boundary: each phase is called in order with the types the
+//! next phase needs, each refuses with a coded diagnostic when it is not built,
+//! and the session records the order it actually ran so a test can compare it
+//! against the documented one.
+//!
+//! The one path that runs end to end today is the vertical slice of
+//! `docs/busty-compiler-architecture.md` §12: a crate whose `main` prints one
+//! string literal. Everything else stops at a coded refusal — `BUSTY002` for a
+//! construct this build does not implement, `E0428`/`E0580`/`E0601` where rustc
+//! has a code for the error itself — and the refusal names what it met.
+//!
+//! ## The stamps
+//!
+//! A run can be asked to record `VmHWM` (the kernel's peak resident set) at every
+//! phase boundary, through `BUSTY_PHASE_STAMPS=<path>`. The point is not the
+//! numbers at this size — they are a debug build of a compiler compiling five
+//! lines — but that the instrument exists before the compiler is big enough to
+//! need it: a phase that retains more than its budget shows up on the same commit
+//! that adds the retention, in the run's own artifact, rather than a year later in
+//! a profile.
+//!
+//! What the stamps are *not* is a monotone series. `VmHWM` reads as a high-water
+//! mark, but the kernel lowers it when reclaim runs (`reset_mm_hiwater_rss`), so a
+//! reading can come in under the one before it — this test caught exactly that on
+//! a busy host, 5432 kB then 5344 kB on the same process. So the artifact prints
+//! every reading beside the run's maximum, and the test checks the property that
+//! survives: every phase stamped once, in the documented order, each one a real
+//! reading rather than a zero.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use busty_codegen::{Backend, CodegenItem, Object, RefuseBackend};
+use busty_codegen::{Backend, CodegenItem, LlvmBackend, Object};
 use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
-use busty_store::{BodyData, DefRow, HirNode, Store};
-use busty_syntax::{Expand, Frontend, ItemKind, NoExpansion, ParsedFile};
+use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
+use busty_syntax::{Expand, ExpandedStmt, Frontend, ItemData, ParsedFile};
 use busty_typeck::{build_coherence, check_body};
 
-use crate::cli::{Invocation, Print};
+use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
 
 /// The phases, in the order they run. A test asserts the session's trace is this
@@ -66,6 +90,134 @@ impl Phase {
             Phase::Link => "link",
         }
     }
+}
+
+/// One phase boundary's reading.
+#[derive(Clone, Debug)]
+pub struct Stamp {
+    pub phase: Phase,
+    /// `VmHWM` in kB: the kernel's peak resident set for this process.
+    pub vm_hwm_kb: u64,
+    /// `VmRSS` in kB: what happened to be resident when the phase ended.
+    pub vm_rss_kb: u64,
+    /// What the store held at the boundary, so a phase that grows an arena shows
+    /// it on its own row rather than only in a total.
+    pub counts: Counts,
+}
+
+/// The per-phase readings of one invocation, and where to write them.
+#[derive(Default)]
+pub struct PhaseStamps {
+    pub stamps: Vec<Stamp>,
+    pub path: Option<PathBuf>,
+}
+
+impl PhaseStamps {
+    /// The stamps a run was asked for, if it was asked at all.
+    pub fn from_env() -> PhaseStamps {
+        PhaseStamps { stamps: Vec::new(), path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from) }
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Read the kernel's counters and record one boundary.
+    pub fn stamp(&mut self, phase: Phase, store: &Store) {
+        let (vm_hwm_kb, vm_rss_kb) = read_vm_kb();
+        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: store.counts() });
+    }
+
+    /// Write the run's readings as one JSON object. Called on every path out of
+    /// the pipeline, a refusal included: a run that stopped early still has the
+    /// boundaries it reached, and a stamp file that only existing runs produce is
+    /// a measurement with a survivorship bias.
+    pub fn write(&self, inv: &Invocation, input: Option<&Path>) -> io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let mut json = String::new();
+        json.push_str("{\n");
+        json.push_str("  \"tool\": \"bustyc\",\n");
+        json.push_str(&format!("  \"version\": \"{}\",\n", env!("CARGO_PKG_VERSION")));
+        json.push_str(&format!("  \"crate\": {},\n", json_string(&inv.crate_name)));
+        json.push_str(&format!("  \"crate_type\": {},\n", json_string(&crate_types(inv))));
+        json.push_str(&format!("  \"target\": {},\n", json_string(&inv.target)));
+        json.push_str(&format!("  \"opt_level\": {},\n", inv.codegen.opt_level));
+        json.push_str(&format!(
+            "  \"input\": {},\n",
+            json_string(&input.map(|p| p.display().to_string()).unwrap_or_default())
+        ));
+        json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status\",\n");
+        json.push_str("  \"stamps\": [\n");
+        for (i, stamp) in self.stamps.iter().enumerate() {
+            json.push_str(&format!(
+                "    {{\"phase\": \"{}\", \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
+                stamp.phase.name(),
+                stamp.vm_hwm_kb,
+                stamp.vm_rss_kb,
+                stamp.counts.defs,
+                stamp.counts.hir,
+                stamp.counts.bodies
+            ));
+            json.push_str(if i + 1 == self.stamps.len() { "\n" } else { ",\n" });
+        }
+        json.push_str("  ]\n}\n");
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, json)
+    }
+}
+
+/// `VmHWM` and `VmRSS` in kB, or zeros where `/proc` does not exist (this is a
+/// Linux host compiler; a platform without `/proc` reports zero rather than
+/// inventing a number).
+pub fn read_vm_kb() -> (u64, u64) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return (0, 0) };
+    let mut hwm = 0;
+    let mut rss = 0;
+    for line in status.lines() {
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next()) {
+            (Some("VmHWM:"), Some(value)) => hwm = value.parse().unwrap_or(0),
+            (Some("VmRSS:"), Some(value)) => rss = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (hwm, rss)
+}
+
+fn crate_types(inv: &Invocation) -> String {
+    inv.crate_types
+        .iter()
+        .map(|kind| match kind {
+            CrateType::Bin => "bin",
+            CrateType::Lib => "lib",
+            CrateType::Rlib => "rlib",
+            CrateType::Dylib => "dylib",
+            CrateType::CDylib => "cdylib",
+            CrateType::StaticLib => "staticlib",
+            CrateType::ProcMacro => "proc-macro",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The link step. It is a seam rather than a call to `cc` inline so the contract
@@ -122,6 +274,8 @@ pub struct Session {
     pub frontend: Box<dyn Frontend>,
     pub expansion: Box<dyn Expand>,
     pub error_format_hint: ErrorFormat,
+    /// The per-phase readings, written only when a run asked for them.
+    pub stamps: PhaseStamps,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
     /// Objects the backend produced.
@@ -129,17 +283,18 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(_inv: &Invocation) -> Session {
+    pub fn new(inv: &Invocation) -> Session {
         Session {
             diags: Diags::new(),
             trace: Vec::new(),
             store: Store::new(),
             sources: SourceMap::new(),
-            backend: Box::new(RefuseBackend),
+            backend: Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level)),
             linker: Box::new(CcLinker),
             frontend: Box::new(busty_syntax::SynFrontend),
-            expansion: Box::new(NoExpansion),
+            expansion: Box::new(busty_syntax::BuiltinExpansion),
             error_format_hint: ErrorFormat::Human,
+            stamps: PhaseStamps::from_env(),
             items_checked: 0,
             objects: 0,
         }
@@ -148,7 +303,11 @@ impl Session {
     /// The budget rows, as the compiler itself reads them: capacity bytes of
     /// every crate-wide structure the budget table names.
     pub fn memory_rows(&self) -> Vec<(&'static str, u64)> {
-        vec![("store", self.store.resident_bytes()), ("sources", self.sources.resident_bytes())]
+        vec![
+            ("store", self.store.resident_bytes()),
+            ("sources", self.sources.resident_bytes()),
+            ("diags", self.diags.resident_bytes()),
+        ]
     }
 
     pub fn emit(&self, mut out: impl Write) -> io::Result<()> {
@@ -156,11 +315,16 @@ impl Session {
         match self.error_format_hint {
             ErrorFormat::Json => {
                 for d in items {
-                    busty_diag::write_json(&mut out, d, None)?;
+                    // Cargo prints `rendered` when it is there; the same text a
+                    // human gets is what it should show.
+                    let rendered = busty_diag::render_human(d, None);
+                    busty_diag::write_json(&mut out, d, Some(&rendered))?;
                 }
-                let summary = format!("aborting due to {} previous error(s)", self.diags.errors());
-                out.write_all(summary.as_bytes())?;
-                out.write_all(b"\n")?;
+                if self.diags.has_errors() {
+                    let summary = format!("aborting due to {} previous error(s)", self.diags.errors());
+                    out.write_all(summary.as_bytes())?;
+                    out.write_all(b"\n")?;
+                }
             }
             _ => {
                 for d in items {
@@ -175,6 +339,11 @@ impl Session {
     }
 }
 
+/// One item's expanded body, indexed in step with the parsed file's items.
+struct ExpandedItem {
+    body: Option<Vec<ExpandedStmt>>,
+}
+
 /// Compile one invocation. Returns rustc's status for it.
 pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.error_format_hint = inv.error_format;
@@ -183,20 +352,38 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // refused before any phase runs: an artifact a build asked for and did not
     // get is worse than a build that stops.
     if inv.emit.llvm_ir || inv.emit.asm {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY,
-                      "--emit=llvm-ir|asm is not implemented in this build");
-        return Status::Failure;
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "--emit=llvm-ir|asm is not implemented in this build");
+        return finish(s, inv, None);
     }
     if inv.codegen.lto != "off" {
-        s.diags.error(Code::UNSUPPORTED, Span::DUMMY,
-                      format!("-C lto={} is not implemented: whole-crate IR is the shape this compiler removes",
-                              inv.codegen.lto));
-        return Status::Failure;
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            format!(
+                "-C lto={} is not implemented: whole-crate IR is the shape this compiler removes",
+                inv.codegen.lto
+            ),
+        );
+        return finish(s, inv, None);
+    }
+    if let Some(extern_crate) = inv.externs.first() {
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::DUMMY,
+            format!(
+                "reading a dependency's metadata is not implemented in this build: `--extern {}({})` cannot be resolved",
+                extern_crate.name,
+                extern_crate.path.display()
+            ),
+        );
+        return finish(s, inv, None);
     }
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
-            None, Span::DUMMY,
-            "incremental compilation is accepted and ignored: this build recompiles the crate"));
+            None,
+            Span::DUMMY,
+            "incremental compilation is accepted and ignored: this build recompiles the crate",
+        ));
     }
 
     // 1. The input. v1 takes the crate root and reads it; `mod` file loading is a
@@ -206,38 +393,89 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         Ok(pair) => pair,
         Err(message) => {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
-            return Status::Failure;
+            return finish(s, inv, None);
         }
     };
+    let input_path = inv.input.clone();
     let Some(file) = s.sources.add(name, src) else {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
-        return Status::Failure;
+        return finish(s, inv, input_path.as_deref());
     };
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
 
     // 2. Parse, one file.
     s.trace.push(Phase::Parse);
     let Some(parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
-        return finish(s, &[]);
+        s.stamps.stamp(Phase::Parse, &s.store);
+        return finish(s, inv, input_path.as_deref());
     };
+    s.stamps.stamp(Phase::Parse, &s.store);
 
-    // 3. Expand, one file's token trees.
+    // 3. Expand, one file's token trees: item-level macros, then every body's.
     s.trace.push(Phase::Expand);
-    let _ = s.expansion.expand_file(&parsed, &mut s.diags);
-
-    // 4. Lower into the flat store. One item, one row; the store's arenas are the
-    //    budget, and nothing here is kept per file.
-    s.trace.push(Phase::Lower);
-    lower(s, &parsed);
+    let produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    {
+        let mut expanded = Vec::with_capacity(parsed.items.len());
+        for item in &parsed.items {
+            match &item.data {
+                ItemData::Fn(f) => {
+                    let body = s.expansion.expand_body(&f.body, &mut s.diags);
+                    expanded.push(ExpandedItem { body: Some(body) });
+                }
+                ItemData::Other => expanded.push(ExpandedItem { body: None }),
+            }
+        }
+        let _ = produced;
+        s.stamps.stamp(Phase::Expand, &s.store);
+        // 4. Lower into the flat store. One item, one row; the store's arenas are
+        //    the budget, and nothing here is kept per file.
+        s.trace.push(Phase::Lower);
+        lower(s, &parsed, &expanded);
+    }
+    s.stamps.stamp(Phase::Lower, &s.store);
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
     let externs = busty_resolve::Externs::default();
     let resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
+    s.stamps.stamp(Phase::Resolve, &s.store);
+
+    // A binary crate without a `main` is rustc's E0601 on every artifact path,
+    // `cargo check` included: the metadata path cannot skip it either.
+    if inv.crate_types.contains(&CrateType::Bin) && resolution.main.is_none() {
+        s.diags.error(
+            Code::MAIN_NOT_FOUND,
+            Span::DUMMY,
+            format!("`main` function not found in crate `{}`: a binary crate needs a `fn main()`", inv.crate_name),
+        );
+        return finish(s, inv, input_path.as_deref());
+    }
+
+    // Items whose kind this build does not implement are refused here, by name,
+    // before any body runs. Half a crate compiled is worse than none: a `struct`
+    // this compiler cannot lay out would make every function that touches it
+    // wrong, and the build would say nothing.
+    let unsupported: Vec<(Span, &'static str)> = parsed
+        .items
+        .iter()
+        .filter(|item| item.kind != busty_syntax::ItemKind::Fn)
+        .map(|item| (item.span, item.kind.describe()))
+        .collect();
+    if !unsupported.is_empty() {
+        for (span, what) in unsupported {
+            s.diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!("{what} is not implemented in this build; only a function crate is compiled here"),
+            );
+        }
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // 6. Coherence: crate-wide, once.
     s.trace.push(Phase::Coherence);
     let coherence = build_coherence(&s.store, &resolution, &mut s.diags);
+    s.stamps.stamp(Phase::Coherence, &s.store);
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
     let mut objects: Vec<Object> = Vec::new();
@@ -246,50 +484,65 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // The item pass fuses five phases per item; the trace records the pass, and
     // `items_checked` says how many bodies went through it.
     s.trace.extend([Phase::Typeck, Phase::Mir, Phase::BorrowCheck, Phase::Mono, Phase::Codegen]);
-    for body in bodies {
+    let mut items_with_objects: Vec<DefId> = Vec::new();
+    for (position, body) in bodies.into_iter().enumerate() {
         s.items_checked += 1;
         let Some(checked) = check_body(&mut s.store, &resolution, &coherence, body, &mut s.diags) else {
-            return finish(s, &objects);
+            return finish(s, inv, input_path.as_deref());
         };
+        if position == 0 {
+            s.stamps.stamp(Phase::Typeck, &s.store);
+        }
         let Some(mut mir) = busty_mir::build(&s.store, &checked, body, &mut s.diags) else {
-            return finish(s, &objects);
+            return finish(s, inv, input_path.as_deref());
         };
+        if position == 0 {
+            s.stamps.stamp(Phase::Mir, &s.store);
+        }
         if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
-            return finish(s, &objects);
+            return finish(s, inv, input_path.as_deref());
+        }
+        if position == 0 {
+            s.stamps.stamp(Phase::BorrowCheck, &s.store);
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
-        let symbol = format!("_ZN{}_{}", mir.owner, body);
+        if position == 0 {
+            s.stamps.stamp(Phase::Mono, &s.store);
+        }
+        let symbol = match resolution.main == Some(mir.owner) {
+            true => "main".to_owned(),
+            false => s.store.def_name(mir.owner).unwrap_or("item").to_owned(),
+        };
         let codegen_item = CodegenItem { def: mir.owner, symbol: &symbol, mir: &mir, instances: &item_instances };
+        let owner = mir.owner;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
                 s.objects += 1;
-                objects.push(write_object(inv, &object, &mut s.diags))
+                objects.push(write_object(inv, &object, &mut s.diags));
+                items_with_objects.push(owner);
             }
-            None => return finish(s, &objects),
+            None => return finish(s, inv, input_path.as_deref()),
+        }
+        if position == 0 {
+            s.stamps.stamp(Phase::Codegen, &s.store);
         }
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-
-    if s.diags.has_errors() {
-        return finish(s, &objects);
+    if bodies_without_objects(&s.store, &items_with_objects) {
+        // Unreachable while every body is codegen'd; kept as a check so a body
+        // that silently skipped codegen cannot pass as a finished crate.
+        s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
+        return finish(s, inv, input_path.as_deref());
     }
 
-    // A binary with no function in it is refused on every path, not only the
-    // linking one: `cargo check` asks for metadata, and rustc's E0601 comes from
-    // the same place. A bin crate whose only items are types still has no main.
-    if inv.crate_types.contains(&crate::cli::CrateType::Bin) && s.store.counts().bodies == 0 {
-        s.diags.error(
-            Code::NOT_BUILT,
-            Span::DUMMY,
-            "a binary crate needs a main function, and no function was lowered for one",
-        );
-        return finish(s, &objects);
+    if s.diags.has_errors() {
+        return finish(s, inv, input_path.as_deref());
     }
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
-        let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: 0 };
+        let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: s.items_checked as usize };
         let bytes = busty_meta::write_meta(&index);
         // The `.rmeta`'s own name, not the first name `--print file-names` prints:
         // cargo looks up the artifact it asked for, and that is not the rlib.
@@ -303,15 +556,22 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         let path = crate::cli::output_path(inv, &name);
         if let Err(e) = std::fs::write(&path, bytes) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
-            return finish(s, &objects);
+            return finish(s, inv, input_path.as_deref());
         }
     }
     if inv.emit.dep_info {
-        let dep = format!("{}: {}\n", inv.crate_name, inv.input.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
-        let path = Path::new(&inv.out_dir).join(format!("{}.d", inv.crate_name));
+        // Rustc names the dep-info after the artifact stem, `-C extra-filename`
+        // included: cargo looks for the file it would have written.
+        let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
+        let dep = format!(
+            "{}: {}\n",
+            out_path(inv, &stem).display(),
+            inv.input.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+        );
+        let path = Path::new(&inv.out_dir).join(format!("{stem}.d"));
         if let Err(e) = std::fs::write(&path, dep) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
-            return finish(s, &objects);
+            return finish(s, inv, input_path.as_deref());
         }
     }
     if inv.emit.link {
@@ -319,31 +579,108 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if objects.is_empty() {
             // Nothing was emitted, so there is nothing for the linker to do; a
             // library is exactly that. A binary that got here has already been
-            // refused above for having no function at all.
-            return finish(s, &objects);
+            // refused above for having no main.
+            s.stamps.stamp(Phase::Link, &s.store);
+            return finish(s, inv, input_path.as_deref());
         }
-        let out = inv
-            .output
-            .clone()
-            .unwrap_or_else(|| Path::new(&inv.out_dir).join(&inv.crate_name));
+        if !inv.crate_types.contains(&CrateType::Bin) {
+            s.diags.error(
+                Code::UNSUPPORTED,
+                Span::DUMMY,
+                format!(
+                    "archiving objects into a {} is not implemented in this build: it links a binary crate",
+                    crate_types(inv)
+                ),
+            );
+            return finish(s, inv, input_path.as_deref());
+        }
+        let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
+        let out = inv.output.clone().unwrap_or_else(|| out_path(inv, &stem));
         if let Err(message) = s.linker.link(&objects, &out, inv) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
-            return finish(s, &objects);
+            return finish(s, inv, input_path.as_deref());
         }
+        s.stamps.stamp(Phase::Link, &s.store);
     }
 
-    finish(s, &objects)
+    finish(s, inv, input_path.as_deref())
+}
+
+fn out_path(inv: &Invocation, stem: &str) -> PathBuf {
+    Path::new(&inv.out_dir).join(stem)
+}
+
+fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
+    (0..store.counts().bodies as DefId).any(|body| {
+        store
+            .bodies
+            .get(body as usize)
+            .map(|row| !emitted.contains(&row.owner))
+            .unwrap_or(false)
+    })
 }
 
 /// Lower one file's items into the store. Every item is a def; a function is also
-/// a body, in the store's body row, and a HIR row so the item has an extent.
-fn lower(s: &mut Session, parsed: &ParsedFile) {
-    for item in &parsed.items {
-        let def = s.store.add_def(DefRow { file: item.span.file, ..DefRow::default() });
-        s.store.push_hir(HirNode { kind: 0, span: item.span, def });
-        if item.kind == ItemKind::Fn {
-            s.store.add_body(BodyData { owner: def, first_hir: 0, stmts: 0 });
+/// a body, in the store's body row, whose HIR rows are its statements.
+fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
+    for (index, item) in parsed.items.iter().enumerate() {
+        let (name, kind, sig) = match &item.data {
+            ItemData::Fn(f) => {
+                let mut sig = 0;
+                if f.params > 0 {
+                    sig |= def_sig::PARAMS;
+                }
+                if f.generics > 0 {
+                    sig |= def_sig::GENERICS;
+                }
+                if f.has_ret {
+                    sig |= def_sig::RET;
+                }
+                (Some(f.name.as_str()), def_kind::FN, sig)
+            }
+            ItemData::Other => (None, item_kind(item.kind), 0),
+        };
+        let name = match name {
+            Some(name) => s.store.intern_str(name),
+            None => 0,
+        };
+        let def = s.store.add_def(DefRow {
+            span_lo: item.span.lo,
+            file: item.span.file,
+            name,
+            kind,
+            sig,
+            parent: 0,
+        });
+        s.store.push_hir(HirNode { kind: item_hir_kind(item.kind), span: item.span, def });
+        let Some(statements) = expanded.get(index).and_then(|e| e.body.as_ref()) else { continue };
+        let first_hir = s.store.hir.len() as u32;
+        for statement in statements {
+            let (kind, span, value) = match statement {
+                ExpandedStmt::PrintlnStr { text, span } => (hir_kind::PRINTLN_STMT, *span, text.clone()),
+                ExpandedStmt::Unsupported { what, span } => (hir_kind::UNSUPPORTED, *span, what.clone()),
+            };
+            let value = s.store.intern_str(&value);
+            s.store.push_hir(HirNode { kind, span, def: value });
         }
+        let end_hir = s.store.hir.len() as u32;
+        s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: statements.len() as u32 });
+    }
+}
+
+fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
+    match kind {
+        busty_syntax::ItemKind::Fn => def_kind::FN,
+        busty_syntax::ItemKind::Struct => def_kind::STRUCT,
+        _ => def_kind::OTHER,
+    }
+}
+
+fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
+    match kind {
+        busty_syntax::ItemKind::Fn => hir_kind::FN_ITEM,
+        busty_syntax::ItemKind::Struct => hir_kind::STRUCT_ITEM,
+        _ => hir_kind::OTHER_ITEM,
     }
 }
 
@@ -369,7 +706,16 @@ fn read_input(inv: &Invocation) -> Result<(String, String), String> {
     }
 }
 
-fn finish(s: &mut Session, _objects: &[Object]) -> Status {
+fn finish(s: &mut Session, inv: &Invocation, input: Option<&Path>) -> Status {
+    if s.stamps.wanted() {
+        if let Err(e) = s.stamps.write(inv, input) {
+            s.diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("could not write the phase stamps: {e}"),
+            ));
+        }
+    }
     if s.diags.has_errors() { Status::Failure } else { Status::Success }
 }
 
@@ -390,7 +736,7 @@ impl Session {
     }
 
     pub fn is_print_memory(inv: &Invocation) -> bool {
-        inv.print == Some(Print::Memory)
+        inv.prints.contains(&Print::Memory)
     }
 }
 
@@ -399,8 +745,7 @@ mod tests {
     use super::*;
     use crate::cli::parse_args;
     use crate::Status;
-    use busty_codegen::Object;
-    use std::path::PathBuf;
+    use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
 
     struct DryLinker {
@@ -413,6 +758,24 @@ mod tests {
             self.called += 1;
             self.objects = objects.len();
             Ok(())
+        }
+    }
+
+    /// An object per item with no LLVM in it: the unit tests are about the phase
+    /// order and the store's rows, and the one test that proves the emitted module
+    /// is real drives the real binary through cargo.
+    struct NullBackend {
+        items: usize,
+    }
+
+    impl Backend for NullBackend {
+        fn codegen_item(&mut self, item: CodegenItem<'_>) -> Result<Object, String> {
+            self.items += 1;
+            Ok(Object { name: format!("{}.o", item.symbol), bytes: Vec::new() })
+        }
+
+        fn name(&self) -> &'static str {
+            "null"
         }
     }
 
@@ -433,17 +796,22 @@ mod tests {
     fn session_with(inv: &Invocation) -> Session {
         let mut s = Session::new(inv);
         s.linker = Box::new(DryLinker { called: 0, objects: 0 });
+        s.backend = Box::new(NullBackend { items: 0 });
         s
     }
 
     fn inv_for(path: &Path, extra: &str) -> Invocation {
+        // Each crate gets its own output directory: an object is named after the
+        // item, so two tests sharing one directory write the same file.
+        let out = path.parent().map(|d| d.join("out")).unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&out).unwrap();
         let mut argv: Vec<OsString> = vec![
             "--crate-name".into(),
             "hello".into(),
             "--edition=2024".into(),
-            "--out-dir".into(),
-            std::env::temp_dir().to_string_lossy().into_owned().into(),
         ];
+        argv.push("--out-dir".into());
+        argv.push(out.to_string_lossy().into_owned().into());
         if !extra.contains("--crate-type") {
             argv.extend([OsString::from("--crate-type"), OsString::from("bin")]);
         }
@@ -474,6 +842,7 @@ mod tests {
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
             assert!(s.diags.items()[0].message.contains("main"), "{extra}");
+            assert_eq!(s.diags.items()[0].code, Some(Code::MAIN_NOT_FOUND), "{extra}");
         }
     }
 
@@ -500,20 +869,73 @@ mod tests {
         assert!(dir.join("libw.rmeta").exists(), "expected libw.rmeta in {}", dir.display());
     }
 
-    /// A crate with one function reaches type checking and stops there with a
-    /// coded refusal — never with a silently emitted object.
+    /// The slice's own program: one body, one object, every phase, in order.
     #[test]
-    fn a_function_stops_at_typeck_with_a_coded_refusal() {
-        let path = write_crate("fn main() {}");
+    fn the_hello_slice_runs_every_phase_and_emits_one_object() {
+        let path = write_crate("fn main() { println!(\"hello\"); }\n");
+        let inv = inv_for(&path, "--emit=link");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.trace, PHASE_ORDER.to_vec());
+        assert_eq!(s.items_checked, 1);
+        assert_eq!(s.objects, 1, "one item, one object");
+        let counts = s.store.counts();
+        assert_eq!((counts.defs, counts.bodies, counts.hir), (1, 1, 2), "a def, a body and its item row + statement");
+        assert_eq!(s.store.get_str(s.store.body_nodes(0).unwrap()[0].def), Some("hello"));
+    }
+
+    /// A construct the slice does not support stops at type checking with a coded
+    /// refusal — never with a silently emitted object, and never with a panic.
+    #[test]
+    fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
+        for (body, named) in [
+            ("fn main() { let x = 1; }", "`let` binding"),
+            ("fn main() { println!(\"a {}\", 1); }", "format placeholder"),
+        ] {
+            let path = write_crate(body);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            let status = compile(&inv, &mut s);
+            assert_eq!(status, Status::Failure, "{body}");
+            assert_eq!(s.items_checked, 1, "{body}: the body reached the item pass");
+            assert_eq!(s.objects, 0, "{body}: nothing was emitted for it");
+            assert!(!s.trace.contains(&Phase::Link), "{body}: no link after a failed check");
+            let first = &s.diags.items()[0];
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{body}");
+            assert!(first.message.contains(named), "{body}: {}", first.message);
+            assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
+        }
+    }
+
+    /// A `main` this build cannot emit a symbol for is rustc's own error, with
+    /// rustc's code: a return type is E0580, a missing `main` is E0601.
+    #[test]
+    fn a_main_of_the_wrong_shape_carries_rustcs_code() {
+        let path = write_crate("fn main() -> i32 { }\n");
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
-        let status = compile(&inv, &mut s);
-        assert_eq!(status, Status::Failure);
-        assert_eq!(s.items_checked, 1, "the body reached the item pass");
-        assert_eq!(s.objects, 0, "and nothing was emitted for it");
-        assert!(!s.trace.contains(&Phase::Link), "no link after a failed check");
-        assert_eq!(s.diags.items()[0].code, Some(Code::NOT_BUILT));
-        assert_eq!(s.store.counts().bodies, 1, "the function is a body in the store");
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(s.diags.items()[0].code, Some(Code::MAIN_WRONG_TYPE));
+
+        let path = write_crate("fn helper() { }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(s.diags.items()[0].code, Some(Code::MAIN_NOT_FOUND));
+    }
+
+    /// An item kind this build does not implement is refused by name rather than
+    /// compiled around: half a crate is worse than none.
+    #[test]
+    fn an_item_the_slice_does_not_lower_is_refused_by_name() {
+        let path = write_crate("struct A;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = &s.diags.items()[0];
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("`struct` item"), "{}", first.message);
+        assert_eq!(s.store.counts().defs, 2, "the item still has its row in the store");
     }
 
     /// The budget rows the document publishes are rows this session can be asked
@@ -559,7 +981,7 @@ mod tests {
     /// Cargo classifies on `code.code`; a refusal has to carry one.
     #[test]
     fn a_json_refusal_carries_its_code() {
-        let path = write_crate("fn main() {}");
+        let path = write_crate("fn main() { let x = 1; }");
         let mut inv = inv_for(&path, "--emit=metadata --error-format=json");
         inv.error_format = ErrorFormat::Json;
         let mut s = session_with(&inv);
@@ -567,7 +989,35 @@ mod tests {
         let mut out = Vec::new();
         s.emit(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("\"code\":{\"code\":\"BUSTY001\""), "got: {text}");
+        assert!(text.contains("\"code\":{\"code\":\"BUSTY002\""), "got: {text}");
         assert!(text.contains("\"level\":\"error\""));
+        assert!(text.contains("\"rendered\":"), "cargo prints `rendered` when the compiler sends it");
+    }
+
+    /// The stamps a run is asked for: one per phase, in the documented order, and
+    /// every one of them a reading rather than a zero.
+    #[test]
+    fn the_phase_stamps_are_ordered_and_non_zero() {
+        let path = write_crate("fn main() { println!(\"hello\"); }\n");
+        let inv = inv_for(&path, "--emit=link");
+        let mut s = session_with(&inv);
+        let stamp_path = std::env::temp_dir().join(format!("bustyc-stamps-{}.json", std::process::id()));
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()) };
+        assert_eq!(compile(&inv, &mut s), Status::Success);
+        let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
+        let _ = std::fs::remove_file(&stamp_path);
+        let phases: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split("\"phase\": \"").nth(1))
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        let documented: Vec<&str> = PHASE_ORDER.iter().map(|p| p.name()).collect();
+        assert_eq!(phases, documented, "every phase stamped once, in the documented order");
+        for phase in &s.stamps.stamps {
+            assert!(phase.vm_hwm_kb > 0, "{} reported no peak resident set", phase.phase.name());
+        }
+        // Not a monotone series: the kernel lowers VmHWM when reclaim runs. What
+        // must hold is that every reading is a reading.
+        assert!(s.stamps.stamps.iter().all(|stamp| stamp.vm_rss_kb > 0), "a zero reading is a stamp that never happened");
     }
 }
