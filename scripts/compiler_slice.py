@@ -172,6 +172,11 @@ def render(subject, artifact):
     program = artifact["program"]
     compiler = artifact["compiler"]
     stamps = artifact["stamps"]
+    if not stamps:
+        # A run that measured nothing is not a measurement, and there is no page to
+        # render from it: refusing here is what stops an empty artifact from
+        # publishing a block of zeroes.
+        raise NoSubject("%s has no phase readings" % subject.artifact)
     peak = max(stamp["vm_hwm_kb"] for stamp in stamps)
     lines = []
     lines.append(subject.heading)

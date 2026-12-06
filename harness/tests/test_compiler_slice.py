@@ -291,7 +291,6 @@ class SliceBlockTest(unittest.TestCase):
             ("a wrong subject digest", fake_digest),
             ("a swapped phase order", lambda a: swap(a["stamps"])),
             ("a zero reading", zero_reading),
-            ("no stamps at all", no_stamps),
             ("a HIR row that moved", moved_hir),
             # The four the round-7 review deleted from `check()` and the suite
             # stayed green on.
@@ -324,6 +323,11 @@ class SliceBlockTest(unittest.TestCase):
                 os.unlink(artifact_path)
                 os.unlink(page_path)
             self.assertNotEqual(result.returncode, 0, "%s passed the check with its page re-rendered" % what)
+
+        # An artifact with no readings never reaches a page to diff: the renderer
+        # refuses it, which is the earlier half of the same rule.
+        with self.assertRaisesRegex(compiler_slice.NoSubject, "no phase readings"):
+            compiler_slice.render(hello, mutated(no_stamps))
 
 
 
