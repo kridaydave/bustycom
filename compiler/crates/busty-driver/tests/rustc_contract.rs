@@ -1,0 +1,384 @@
+//! The drop-in `RUSTC` contract, end to end, through the interface cargo uses.
+//!
+//! A bespoke `bustyc file.rs` proves nothing about the contract this compiler is
+//! meant to fill: cargo probes the compiler, learns its artifact names, and then
+//! compiles one crate with the full flag set. This test drives all three steps
+//! with `RUSTC` pointing at the built binary and then **runs the executable cargo
+//! hard-linked**, which is the only evidence that the slice is real.
+//!
+//! It needs an LLVM IR assembler (`llc` or `clang`) and a C linker (`cc`); both
+//! are what the shipped build requires, so their absence fails the test rather
+//! than skipping it — a check that cannot be required is not a gate.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The phases the driver's trace promises, in order. Spelled out here rather than
+/// imported so the test checks the documented sequence, not the one the code
+/// happens to hold.
+const PHASES: [&str; 11] = [
+    "parse", "expand", "lower", "resolve", "coherence", "typeck", "mir", "borrowck", "mono", "codegen", "link",
+];
+
+fn bustyc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustyc"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bustyc-rustc-contract-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("a scratch directory");
+    dir
+}
+
+fn write_crate(dir: &Path, name: &str, source: &str) {
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[workspace]\n\n[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [[bin]]\nname = \"{name}\"\npath = \"src/main.rs\"\n"
+        ),
+    )
+    .expect("a manifest");
+    std::fs::write(dir.join("src/main.rs"), source).expect("a source file");
+}
+
+/// `cargo build` with this compiler standing where rustc stands.
+fn cargo_build(dir: &Path, stamps: Option<&Path>) -> std::process::Output {
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .arg("build")
+        .arg("--offline")
+        .current_dir(dir)
+        .env("RUSTC", bustyc())
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTC_BOOTSTRAP");
+    if let Some(path) = stamps {
+        command.env("BUSTY_PHASE_STAMPS", path);
+    }
+    command.output().expect("cargo runs")
+}
+
+fn run(binary: &Path) -> std::process::Output {
+    Command::new(binary).output().expect("the produced binary runs")
+}
+
+/// The stamps a run wrote, as `(phase, vm_hwm_kb)` pairs.
+fn stamps(text: &str) -> Vec<(String, u64)> {
+    text.lines()
+        .filter_map(|line| line.split("\"phase\": \"").nth(1))
+        .map(|rest| {
+            let phase = rest.split('"').next().unwrap_or("").to_owned();
+            let hwm = line_field(rest, "\"vm_hwm_kb\": ");
+            (phase, hwm)
+        })
+        .collect()
+}
+
+fn line_field(rest: &str, key: &str) -> u64 {
+    rest.split(key)
+        .nth(1)
+        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Every file named `name` under `root`, depth first.
+fn objects_named(root: &Path, matches: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else { return found };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(objects_named(&path, matches));
+        } else if path.file_name().map(|n| matches(&n.to_string_lossy())).unwrap_or(false) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The requirement, in one test: `RUSTC=<bustyc> cargo build` produces a working
+/// executable, and the executable prints what the program prints.
+#[test]
+fn hello_compiles_through_cargo_with_rustc_pointing_at_bustyc_and_runs() {
+    let dir = scratch("hello");
+    write_crate(&dir, "hello", "fn main() { println!(\"hello\"); }\n");
+    let stamp_path = dir.join("stamps.json");
+
+    let build = cargo_build(&dir, Some(&stamp_path));
+    assert!(
+        build.status.success(),
+        "cargo build failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Cargo's artifact is the real one: a hard link of what the driver wrote.
+    let binary = dir.join("target/debug/hello");
+    assert!(binary.exists(), "cargo's own binary is at {}", binary.display());
+    let executed = run(&binary);
+    assert_eq!(executed.status.code(), Some(0), "the program exits 0");
+    assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n", "and prints what it prints");
+
+    // The object cargo's directory holds is this compiler's: rustc names a crate's
+    // CGUs `hello-<hash>.<n>.rcgu.o`, and this build writes one object per item
+    // named after its symbol. Where cargo puts it depends on its version and
+    // profile (`deps/` here, `build/<pkg>/<hash>/out/` on a runner with
+    // CARGO_INCREMENTAL=0), so the search is for the object rather than a path.
+    // Named for the crate's artifact stem, not for the symbol: every bin crate's
+    // entry point is `main`, and two bins in one `--out-dir` would collide.
+    let objects = objects_named(&dir.join("target"), &|name: &str| name.starts_with("hello") && name.ends_with(".0.o"));
+    assert_eq!(objects.len(), 1, "one object per item, under cargo's target: {objects:?}");
+
+    // The stamps: every phase once, in the documented order, each a reading.
+    let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its phase stamps");
+    let read: Vec<(String, u64)> = stamps(&text);
+    let order: Vec<String> = read.iter().map(|(phase, _)| phase.clone()).collect();
+    assert_eq!(order, PHASES.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>(), "stamped in the documented order");
+    for (phase, hwm) in &read {
+        assert!(*hwm > 0, "{phase} reported no peak resident set");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A construct the slice does not implement is a **coded** refusal through the
+/// same interface — not a panic, not silence, and no artifact.
+#[test]
+fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
+    let dir = scratch("refusal");
+    write_crate(&dir, "refusal", "fn main() {\n    let x = 1;\n}\n");
+
+    let build = cargo_build(&dir, None);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal carries its code; cargo prints it as error[BUSTY002]:\n{stderr}");
+    assert!(
+        stderr.contains("`let` binding"),
+        "the refusal names the construct it met, not a generic message:\n{stderr}"
+    );
+    assert!(!dir.join("target/debug/refusal").exists(), "a refused crate produces no executable");
+    assert!(!stderr.contains("panicked"), "a refusal is a diagnostic, never a panic:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bad argument is a coded refusal in the requested format, on stderr, with
+/// rustc's exit status — not a bare line a build system cannot classify.
+#[test]
+fn a_bad_argument_is_a_coded_refusal() {
+    let dir = scratch("badflag");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("a source file");
+
+    for format in ["human", "json"] {
+        let out = Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--error-format", format, "-Zunpretty=hir", "main.rs"])
+            .output()
+            .expect("bustyc runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "rustc's status for a refused argument\n{stderr}");
+        assert!(stderr.contains("BUSTY002"), "the refusal carries its code in {format}: {stderr}");
+        assert!(stderr.contains("-Z"), "and names the flag: {stderr}");
+        if format == "json" {
+            assert!(stderr.contains("\"code\":{\"code\":\"BUSTY002\""), "a JSON refusal is a JSON object: {stderr}");
+        } else {
+            assert!(!stderr.contains('{'), "a human refusal carries no JSON object: {stderr}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--out-dir` names a directory that does not exist yet, for the build that puts
+/// an object in it. rustc creates it and links; the create used to run after the
+/// first object was written, so a link build failed on a directory it was about to
+/// create while `--emit=metadata` worked — the ordering a metadata-only test misses.
+#[test]
+fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
+    let dir = scratch("fresh-out-dir");
+    std::fs::write(dir.join("b.rs"), "fn main() { println!(\"hello\"); }\n").expect("a source file");
+
+    let status = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name",
+            "fresh",
+            "--edition=2024",
+            "--crate-type",
+            "bin",
+            "--emit=link",
+            "--out-dir",
+            "nested/fresh",
+            "b.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let executed = run(&dir.join("nested/fresh/fresh"));
+    assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a failed `cargo build` shows is the JSON object's `rendered`: it has to
+/// name the place, and the summary line has to be an object of the same stream
+/// rather than a bare line of text underneath it.
+#[test]
+fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
+    let dir = scratch("json-location");
+    std::fs::write(dir.join("bad.rs"), "fn main() {\n    let x = 1;\n}\n").expect("a source file");
+
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name",
+            "bad",
+            "--edition=2024",
+            "--crate-type",
+            "bin",
+            "--emit=link",
+            "--error-format=json",
+            "bad.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(output.status.code(), Some(1));
+    // rustc writes this stream to stderr, and so does this.
+    let text = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "every line of the JSON stream is one object:\n{text}");
+    for line in &lines {
+        assert!(line.starts_with('{') && line.ends_with('}'), "not a JSON object: {line}");
+    }
+    assert!(lines[0].contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {}", lines[0]);
+    assert!(lines[0].contains("bad.rs:2:5"), "the rendered text has no location: {}", lines[0]);
+    assert!(lines[1].contains("\"message\":\"aborting due to 1 previous error(s)\""), "{}", lines[1]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `-o` names the artifact rustc was asked for. For an object-only build that is
+/// the object, and beside a link it also names the dep-info — while an object-only
+/// build used to write `{stem}.0.o` under `--out-dir` and leave the requested file
+/// unwritten.
+#[test]
+fn dash_o_names_the_object_and_the_dep_info() {
+    let dir = scratch("dash-o");
+    std::fs::write(dir.join("o.rs"), "fn main() { println!(\"hi\"); }\n").expect("a source file");
+
+    let object = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name", "o", "--edition=2024", "--crate-type", "bin", "--emit=obj", "-o", "named.o", "o.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(object.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&object.stderr));
+    assert!(dir.join("named.o").is_file(), "`-o named.o` wrote no such object");
+
+    std::fs::create_dir_all(dir.join("sub")).expect("a subdirectory");
+    let linked = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name", "o2", "--edition=2024", "--crate-type", "bin", "--emit=link,dep-info", "-o", "sub/y", "o.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(linked.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&linked.stderr));
+    let dep = std::fs::read_to_string(dir.join("sub/y.d")).expect("a dep-info beside `-o`");
+    assert!(dep.starts_with("sub/y: "), "the dep-info does not name the artifact it was written for: {dep}");
+    assert!(dir.join("sub/y").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two functions of one name is rustc's `E0428`, and the body lists it among the
+/// refusals this build names: nothing tested the claim until the round-7 review
+/// went looking for the code.
+#[test]
+fn two_functions_of_one_name_are_refused_with_e0428() {
+    let dir = scratch("duplicate");
+    std::fs::write(dir.join("d.rs"), "fn main() { println!(\"a\"); }\nfn main() { println!(\"b\"); }\n")
+        .expect("a source file");
+
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "d", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "d.rs"])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(output.status.code(), Some(1), "a duplicate definition built");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("\"code\":\"E0428\""), "no E0428 in the refusal");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A span is a byte range, and `proc_macro2` counts its columns in characters: a
+/// line with non-ASCII text before the token used to publish a `byte_start` one
+/// short per multi-byte character, which is a location that opens on the wrong
+/// text.
+#[test]
+fn a_span_after_non_ascii_text_is_a_byte_offset() {
+    let dir = scratch("utf8-span");
+    let source = "fn main() { println!(\"café\"); let x = 1; }\n";
+    std::fs::write(dir.join("u.rs"), source).expect("a source file");
+    let expected = source.rfind("let").expect("the refused statement");
+
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "u", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "u.rs"])
+        .output()
+        .expect("bustyc runs");
+    let first = String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or_default().to_owned();
+    let at = first.find("\"byte_start\":").expect("a span") + "\"byte_start\":".len();
+    let printed: u32 = first[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("a number");
+    assert_eq!(printed as usize, expected, "byte_start is not a byte offset: {first}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The invocation `docs/busty-compiler-architecture.md` §12 quotes, verbatim: the
+/// driver's own argv path, `cc` linking an object this compiler emitted.
+#[test]
+fn the_slice_invocation_from_the_architecture_document_compiles_and_runs() {
+    let dir = scratch("argv");
+    std::fs::write(dir.join("main.rs"), "fn main() { println!(\"hello\"); }\n").expect("a source file");
+
+    let status = Command::new(bustyc())
+        .current_dir(&dir)
+        .args([
+            "--crate-name",
+            "hello",
+            "--edition=2024",
+            "--crate-type",
+            "bin",
+            "--emit=link",
+            "-C",
+            "extra-filename=-1",
+            "-o",
+            "hello",
+            "main.rs",
+        ])
+        .output()
+        .expect("bustyc runs");
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let executed = run(&dir.join("hello"));
+    assert_eq!(executed.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

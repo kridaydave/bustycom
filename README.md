@@ -8,16 +8,20 @@ it, and every run leaves a directory of samples, a host fingerprint and a noise 
 prototypes of a memory-lean compiler that streams a crate through a flat store instead of holding
 `rustc`'s trees. The goal is to compile that crate in a tenth of the memory `rustc` takes.
 
-**No part of this repository type-checks or compiles a program end to end.** The store ingests
-source, the composed prototype streams it into a per-item bundle, and a feed drives real LLVM one
-item at a time — but there is no type checker for Rust in this repo, no MIR borrow check, no
-monomorphiser and no code generation of a Rust program. **The 10x claim is therefore not made**, and
-will not be made until the equivalence gate passes on a real compiler: same diagnostics, same object
-output.
+**One program compiles end to end, and it is one program.** `compiler/` now holds a working slice —
+parse, expansion, lower, resolve, coherence, type check, MIR, code generation and the link — that
+takes `fn main() { println!("hello"); }` from `cargo build` with `RUSTC=` naming it to an executable
+that prints `hello`. Every other construct in the language stops at a coded refusal (`BUSTY002`, or
+rustc's own code where it has one), by name. There is still no type inference beyond that shape, no
+trait selection, no borrow check over borrows, no monomorphiser and no macro engine. **The 10x claim
+is therefore not made**, and will not be made until the equivalence gate passes on a real compiler:
+same diagnostics, same object output.
 
 Everything below says what is measured, what it costs, what is still open, and how to re-derive each
 line. Every number on this page is a row in [docs/claim-ledger.md](docs/claim-ledger.md), which names
-the artifact, the commit and the command behind it; each row here carries the same scope.
+the artifact, the commit and the command behind it; each row here carries the same scope. The one
+exception is the slice's phase-stamp block, which is rendered from `compiler/slice/phase-stamps.json`
+by `scripts/compiler_slice.py` and gated against it in `./busty selftest`.
 
 ## Why memory
 
@@ -60,6 +64,51 @@ prose: the streaming front half writes the same store digest as the audited inge
 both modes write one bundle digest, and re-ingesting the bundle compares 181,069 items, 3,261,385 HIR
 rows and 104,526 bodies with **0 mismatches** at 1M (ledger TS-4, TS-5, TS-6 — measured).
 
+## The compiler's first slice
+
+The rewrite's first vertical slice is in `compiler/`: a driver that stands where `rustc` stands, and
+a pipeline whose phases are the ones [docs/busty-compiler-architecture.md](docs/busty-compiler-architecture.md)
+fixes. What it compiles is one shape — `fn main() { println!("hello"); }` — and what it does with
+everything else is refuse, by name, with a code. The numbers below are the slice's *instrument*, not
+a result: a debug build of a compiler compiling one line is a process floor, and the table exists
+so that a phase which starts retaining memory shows up on its own row on the commit that adds it.
+
+<!-- compiler-slice:phase-stamps (rendered from compiler/slice/phase-stamps.json by scripts/compiler_slice.py) -->
+
+### The first slice: `fn main() { println!("hello"); }`, through `RUSTC=`
+
+`cargo build` with `RUSTC` naming `bustyc` compiles this crate, and the executable cargo hard-links
+prints `hello` and exits 0. Each row below is the kernel's peak resident set (`VmHWM`) at one phase
+boundary, read from `/proc/self/status` by the driver when the build is asked for
+`BUSTY_PHASE_STAMPS`: the instrument, on the phase order the design document fixes, from the first
+commit that runs a program. At one line these readings are the process floor of a debug build and
+are not a budget claim; `VmHWM` is a peak the kernel may lower under reclaim, so the series is
+printed beside the run's maximum rather than assumed monotone. The five per-item phases are stamped
+at the first item's boundary, because the pass fuses them per item.
+
+| phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
+|---|---:|---:|---:|---:|---:|
+| parse | 4404 | 4404 | 0 | 0 | 0 |
+| expand | 4404 | 4404 | 0 | 0 | 0 |
+| lower | 4404 | 4404 | 1 | 2 | 1 |
+| resolve | 4404 | 4404 | 1 | 2 | 1 |
+| coherence | 4404 | 4404 | 1 | 2 | 1 |
+| typeck | 4404 | 4404 | 1 | 2 | 1 |
+| mir | 4404 | 4404 | 1 | 2 | 1 |
+| borrowck | 4404 | 4404 | 1 | 2 | 1 |
+| mono | 4404 | 4404 | 1 | 2 | 1 |
+| codegen | 4536 | 4536 | 1 | 2 | 1 |
+| link | 4536 | 4536 | 1 | 2 | 1 |
+
+Peak over the run: **4536 kB**; 11 phases stamped once each, in the driver's order; the module was
+assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
+`compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
+`poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
+`compiler/slice/phase-stamps.json` — which a run writes and no one edits, so no figure above is
+typed.
+
+<!-- /compiler-slice:phase-stamps -->
+
 ## What rustc holds, window by window
 
 These are measurements of `rustc`, made so a rewrite can be told which structure it has to avoid
@@ -101,7 +150,8 @@ own duplication is **53.1%** of the one-worker IR increment — 1,955.8 MB of 3,
   pass of check, MIR, borrowck, instantiate and codegen), which phases may hold crate-wide state and
   which may not, the rustc CLI contract a drop-in `RUSTC` has to honour, and the resident bytes each
   phase is allowed at one million lines. The workspace compiles and runs the phase order end to end;
-  its phases are empty of semantics by design.
+  the one path with semantics behind it is the slice above, and every other construct is refused with a
+  code rather than passed.
 - **An equivalence gate** ([experiments/equiv](experiments/equiv)): `scripts/equiv.py` compares a
   candidate compiler against a reference on object output and diagnostics, and refuses a difference
   that `known-differences.json` does not name. Today it has only ever compared `rustc` to `rustc` or
@@ -115,9 +165,10 @@ wall time, paired, on a busy host where the ratios are the only claimable form �
 
 ## What is not proven
 
-- **No end-to-end compiler.** Nothing in this repository type-checks a Rust program, borrow-checks it,
-  monomorphises it or emits an object file for it. The composed prototype is a front half with a
-  stand-in backend, and it says so three times on its own page.
+- **One program end to end, and nothing beyond it.** The slice above type-checks one body shape and
+  emits an object for it, and it emits nothing for anything else: no trait selection, no borrow check
+  over an actual borrow, no monomorphisation, no macro engine. The composed prototype beside it is a
+  front half with a stand-in backend, and it says so three times on its own page.
 - **No 10x claim.** The only numbers under the bar are store-only (53.3–54.6× folded, no type
   checking) and the composed front half (8.92–9.12× under, no type checking, no MIR, no codegen). Add
   a type checker and a feed and neither survives as a claim until the equivalence gate passes.

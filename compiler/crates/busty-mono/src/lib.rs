@@ -51,7 +51,7 @@ impl Footprint for InstanceIndex {
 pub fn instantiate(mir: &MirBody, index: &mut InstanceIndex, span: Span) -> Vec<Instance> {
     let _ = span;
     let mut out = Vec::new();
-    if mir.blocks > 0 {
+    if !mir.blocks.is_empty() {
         index.push(mir.owner, 0);
         out.push(Instance { def: mir.owner, subst: [0, 0] });
     }

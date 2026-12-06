@@ -66,15 +66,38 @@ jobs:
           ./scripts/check_compiler_budget.py --mutate --json
           python3 scripts/test_check_compiler_budget.py -v
 
-      - name: Test the compiler workspace skeleton
-        # The skeleton is empty of semantics by design, so what this proves is
-        # the interface: every phase's types compile, the documented phase order
-        # runs, rustc's own cargo argv parses, the exit statuses are rustc's, and
-        # the store's HIR row is 16 B. No LLVM is installed: the backend is a
-        # feature and the default build refuses at codegen with a code.
+      - name: Test the compiler workspace, including the slice's RUSTC contract
+        # What this proves is the interface *and* one program: every phase's types
+        # compile, the documented phase order runs, rustc's own cargo argv parses,
+        # the exit statuses are rustc's, and `cargo build` with RUSTC naming
+        # `bustyc` produces an executable that prints what the program prints.
+        # An IR assembler is installed here because the backend emits LLVM IR text
+        # and hands each module to the system one (`llc`, or `clang -x ir`, which is
+        # what this runner has); without it the slice's end-to-end test fails rather
+        # than skipping, which is what a gate is.
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          clang --version | head -1
           cargo test --manifest-path compiler/Cargo.toml
           ./experiments/syn-cost/scripts/check_render.py --mutate
+
+      - name: Measure the first slice on the runner, and keep its stamps
+        # The README's phase-stamp block is rendered from the device's artifact,
+        # because a `VmHWM` reading is a property of the host. This builds the
+        # same fixture through the same `RUSTC=` interface on the runner and
+        # uploads what it stamped, so a reviewer reads a run of their own on this
+        # head instead of trusting a number from someone's laptop. It is not
+        # compared to the committed artifact: two hosts do not have one floor.
+        run: ./scripts/compiler_slice.py --measure --out slice-stamps.json --json
+
+      - name: Keep the slice stamps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-slice-stamps-${{ github.event.pull_request.head.sha || github.sha }}
+          path: slice-stamps.json
+          retention-days: 90
 
       - name: Gate the 1M baseline page against its own logs
         # The page publishes both rlib tiers' rep spreads and the -Z time-passes

@@ -38,13 +38,62 @@ pub struct DefRow {
     pub file: FileId,
     pub name: StrId,
     pub kind: u8,
+    /// A function's signature bits, [`def_sig`]: three flags in the row's eighth
+    /// byte, which is padding otherwise.
+    pub sig: u8,
     pub parent: DefId,
 }
 
+
+
+const _: () = assert!(std::mem::size_of::<DefRow>() == 16, "the def index row is 16 B/def");
+const _: () = assert!(std::mem::size_of::<BodyData>() == 16, "a body row grew: the 87.3 B/body budget is the prototype's whole-body row");
+
+/// The signature facts a def row carries for a function. One byte holds them all,
+/// and every bit is a construct this compiler refuses by name rather than drops:
+/// an `#[cfg]` the front end discarded would decide which items exist, and an
+/// `unsafe`/`extern`/`const`/`async` it discarded would change what a call means.
+pub mod def_sig {
+    pub const PARAMS: u8 = 1;
+    pub const GENERICS: u8 = 2;
+    pub const RET: u8 = 4;
+    pub const ATTRS: u8 = 8;
+    pub const UNSAFE: u8 = 16;
+    pub const ABI: u8 = 32;
+    pub const CONST: u8 = 64;
+    pub const ASYNC: u8 = 128;
+}
+
+/// The `kind` byte of a HIR row. A row's `def` field carries the id the kind
+/// names: the owning def for an item, the `StrId` of a statement's text.
+pub mod hir_kind {
+    pub const FN_ITEM: u8 = 1;
+    pub const STRUCT_ITEM: u8 = 2;
+    pub const OTHER_ITEM: u8 = 3;
+    /// `println!` with one string literal, already expanded: `def` is the literal's `StrId`.
+    pub const PRINTLN_STMT: u8 = 4;
+    /// A statement or item this compiler does not lower yet: `def` is the `StrId`
+    /// of what it is (`"let binding"`), so the refusal can name it.
+    pub const UNSUPPORTED: u8 = 5;
+}
+
+/// The `kind` byte of a def row.
+pub mod def_kind {
+    pub const FN: u8 = 1;
+    pub const STRUCT: u8 = 2;
+    pub const OTHER: u8 = 3;
+}
+
+/// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
+/// against the budget's 87.3 B per body, which is the prototype's measured row
+/// for a body's *whole* data and not this header's size.
 #[derive(Clone, Debug, Default)]
 pub struct BodyData {
     pub owner: DefId,
     pub first_hir: HirId,
+    /// One past the body's last HIR row. The body's nodes are `first_hir..end_hir`
+    /// and are dropped together by [`Store::truncate`].
+    pub end_hir: HirId,
     pub stmts: u32,
 }
 
@@ -155,6 +204,28 @@ impl Store {
         self.strings.intern(s)
     }
 
+    pub fn get_str(&self, id: StrId) -> Option<&str> {
+        self.strings.get(id)
+    }
+
+    /// The unit type `()`, interned once. A zero-arity tuple is `()` and the type
+    /// surface has one row for it, which is what every statement of the slice has.
+    pub fn unit_ty(&mut self) -> TyId {
+        self.intern_ty(TyData { kind: TyKind::Tuple, arg0: 0, arg1: 0, def: 0 })
+    }
+
+    /// One body's HIR rows, in source order.
+    pub fn body_nodes(&self, body: BodyId) -> Option<&[HirNode]> {
+        let row = self.bodies.get(body as usize)?;
+        self.hir.get(row.first_hir as usize..row.end_hir as usize)
+    }
+
+    /// One def's name, as lowering interned it.
+    pub fn def_name(&self, def: DefId) -> Option<&str> {
+        let row = self.defs.get(def as usize)?;
+        self.strings.get(row.name)
+    }
+
     pub fn intern_ty(&mut self, ty: TyData) -> TyId {
         if let Some(i) = self.types.iter().position(|t| same_ty(t, &ty)) {
             return i as TyId;
@@ -242,12 +313,26 @@ mod tests {
         let def = store.add_def(DefRow { file, ..DefRow::default() });
         let mark = store.mark();
         store.push_hir(HirNode { kind: 1, span: Span::new(file, 0, 1), def });
-        store.add_body(BodyData { owner: def, first_hir: 0, stmts: 1 });
+        store.add_body(BodyData { owner: def, first_hir: 0, end_hir: 1, stmts: 1 });
         assert_eq!(store.counts().hir, 1);
         store.truncate(mark);
         assert_eq!(store.counts().hir, 0);
         assert_eq!(store.counts().bodies, 0);
         assert_eq!(store.counts().defs, 1, "a def is crate-wide and is never truncated");
+    }
+
+    #[test]
+    fn a_body_keeps_its_own_extent_and_drops_it_whole() {
+        let mut store = Store::new();
+        let file = store.add_file("a.rs", 10).unwrap();
+        let def = store.add_def(DefRow { file, ..DefRow::default() });
+        let text = store.intern_str("hello");
+        let first = store.push_hir(HirNode { kind: hir_kind::PRINTLN_STMT, span: Span::new(file, 0, 1), def: text });
+        store.push_hir(HirNode { kind: hir_kind::PRINTLN_STMT, span: Span::new(file, 2, 1), def: text });
+        let body = store.add_body(BodyData { owner: def, first_hir: first, end_hir: first + 2, stmts: 2 });
+        let nodes = store.body_nodes(body).expect("the body has an extent");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(store.get_str(nodes[1].def), Some("hello"), "a statement row carries its literal");
     }
 
     #[test]

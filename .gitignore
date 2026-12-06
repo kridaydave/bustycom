@@ -17,3 +17,6 @@ coverage/results/
 experiments/flat-bundle/out/
 experiments/ast-window/raw/
 experiments/ast-window/rep/raw/
+
+# Objects a direct bustyc run leaves beside its input
+*.o
