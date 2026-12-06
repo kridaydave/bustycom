@@ -279,13 +279,13 @@ pub fn check_keeping_renders(root: &Path) -> Result<(Finding, Renders), String> 
         finding.widest_span_stored = finding.widest_span_stored.max(u32::from(node.span.width));
     }
     for (id, node) in store.hir_nodes() {
-        if node.def.index() >= store.counts().defs {
+        if node.def().index() >= store.counts().defs {
             finding.dangling_owners += 1;
             if finding.dangling_owners <= 3 {
                 finding.clamped_span_examples.push(format!(
                     "dangling_owner: hir={} def={} defs={}",
                     id.raw(),
-                    node.def.raw(),
+                    node.def().raw(),
                     store.counts().defs
                 ));
             }

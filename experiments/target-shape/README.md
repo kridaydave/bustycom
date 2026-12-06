@@ -188,6 +188,14 @@ passed every counter it had.
 
 ## The published store peak carries the ingest's audit
 
+**This page's store rows were measured before the store's HIR node was packed** (a span plus one
+kind/definition word where a kind byte and three bytes of alignment padding used to sit), and its 1M
+rung came from the Colab CPU runtime, which cannot be re-reached from this host — so the artifact
+below still prices the larger store. `experiments/store-peak` carries the store's current process
+peak and `docs/claim-ledger.md` §12 tabulates this file's own fields beside what the same host would
+read now, labelled as arithmetic. Nothing else on this page moved: the composition it measures is a
+difference of two stages of the same front end.
+
 `experiments/store-peak` published the store as a process at **168.6 MiB** (1M,
 folded) against its arena counters — the block's `store arenas` column. This
 experiment reproduces that number in its own session — `flat_ingest` through the same instrument reads **167.6 MiB**

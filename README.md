@@ -44,9 +44,9 @@ its host; every other page records wall time and never claims it.
 
 | Result | Number | Scope and basis |
 |---|---:|---|
-| The flat store's own process at 1M, folded | **168.6 MiB** | store only — ingest plus a query pass over the 1M tier, `ru_maxrss`, two reps |
-| The same store, a path row per node | **220.8 MiB** | store only, same run and basis |
-| Store peak ÷ rustc's peak | **49.3–50.5×** (folded), **37.7–38.5×** (path row) | peak against peak, MiB on both sides; denominator 8,318.6–8,509.6 MiB; store only — no type checking, no codegen |
+| The flat store's own process at 1M, folded | **156.0 MiB** | store only — ingest plus a query pass over the 1M tier, `ru_maxrss`, two reps |
+| The same store, a path row per node | **201.8 MiB** | store only, same run and basis |
+| Store peak ÷ rustc's peak | **53.3–54.6×** (folded), **41.2–42.2×** (path row) | peak against peak, MiB on both sides; denominator 8,318.6–8,509.6 MiB; store only — no type checking, no codegen |
 | Composed front half at 1M | **93.3 MiB** | a prototype: streams one file at a time into the store and a per-item bundle, then reads the bundle back one item at a time; no type check, MIR or codegen; not CI-gated |
 | Composed front half ÷ the bar | **8.92–9.12× under** | 831.9 ÷ 93.291 and 851.0 ÷ 93.291, MiB on both sides |
 | Codegen feed against the batch build, 250k | **62.2 vs 325.8 MiB** (5.24×) | real LLVM 23.1.3, one bundle item at a time; device rungs 100k and 250k only — no 1M arm exists |
@@ -118,7 +118,7 @@ wall time, paired, on a busy host where the ratios are the only claimable form �
 - **No end-to-end compiler.** Nothing in this repository type-checks a Rust program, borrow-checks it,
   monomorphises it or emits an object file for it. The composed prototype is a front half with a
   stand-in backend, and it says so three times on its own page.
-- **No 10x claim.** The only numbers under the bar are store-only (49.3–50.5× folded, no type
+- **No 10x claim.** The only numbers under the bar are store-only (53.3–54.6× folded, no type
   checking) and the composed front half (8.92–9.12× under, no type checking, no MIR, no codegen). Add
   a type checker and a feed and neither survives as a claim until the equivalence gate passes.
 - **The feed has a 1M arm, composed but not standalone.** `experiments/pipeline` runs the per-item
@@ -126,10 +126,13 @@ wall time, paired, on a busy host where the ratios are the only claimable form �
   item, and every object's sha256 equal to `codegen-feed`'s on the same bundle. What is still missing
   is a standalone arm — `codegen-feed`'s own largest rung is 250k, 62.2 MiB against a batch peak of
   325.8 MiB (CF-1, CF-5), and its two-point slope is a fit, not a prediction (CF-2).
-- **The 1M budget is measured, and it does not close.** Composed in one process at 1M the pipeline
-  reads **179.72 MB** with one reused LLVM context and **152.35 MB** with a fresh context per item,
-  against the 150 MB internal target — **29.72 and 2.35 MB over** — and the store is the term that
-  decides it: ingest+lower alone is 118.73 MB (PI-8, `experiments/pipeline/results/pipeline.json`).
+- **The 1M budget is measured, and it closes on the arm the design specifies.** Composed in one
+  process at 1M the pipeline reads **166.97 MB** with one reused LLVM context and **139.60 MB** with a
+  fresh context per item, against the 150 MB internal target — **16.97 MB over and 10.40 MB under**.
+  The reused-context arm is not the design, since it holds LLVM's per-module context table. On the
+  fresh-context arm the target is met, and the store is the term that decided it: **ingest+lower alone is 106.06 MB**
+  and the store's own arenas are 71.06 MB of the 150, with the HIR node packed from 16 B to 12 B
+  worth 13.05 MB (PI-8 to PI-10, `experiments/pipeline/results/pipeline.json`).
 - **The monomorphisation floor is not removed by a per-item feed.** A per-item pipeline removes
   543.34 MB of the 994.43 MB window (54.6%); the other **451.09 MB (45.4%)** is still created and kept,
   and is only paid one item's body at a time rather than every item's at once (MW-5, MW-12 to MW-15).

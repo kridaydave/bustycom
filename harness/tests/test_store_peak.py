@@ -23,11 +23,11 @@ import store_peak  # noqa: E402
 
 # The measured 1M rows this instrument has to reproduce from the store's own
 # counters: experiments/store-peak/peak.json, and the artifact the plan's 1M row
-# was read from (reserved 111,462,744 B, HIR 79,552,496 B = 4,972,031 x 16).
+# was read from (reserved 91,574,620 B, HIR 59,664,372 B = 4,972,031 x 12).
 FIXTURE_CLAIMS = os.path.join(ROOT, "harness", "tests", "fixtures", "claims", "real-source.json")
-RESERVED_1M = 111_462_744
-RESERVED_1M_FOLDED = 84_092_408
-PEAK_1M_MIB = 220.8
+RESERVED_1M = 91_574_620
+RESERVED_1M_FOLDED = 71_046_868
+PEAK_1M_MIB = 201.774
 
 
 def row(tier="1m", shape="path-row", rep=1, peak=PEAK_1M_MIB, reserved=RESERVED_1M,
@@ -44,7 +44,7 @@ def row(tier="1m", shape="path-row", rep=1, peak=PEAK_1M_MIB, reserved=RESERVED_
         "arenas": {"reserved_mb": reserved / 1e6, "payload_mb": reserved / 1e6 * 0.9,
                    "reserved_bytes": reserved, "payload_bytes": int(reserved * 0.9),
                    "hir_bytes": (hir_bytes if hir_bytes is not None
-                                 else (79_552_496 if shape == "path-row" else 52_182_160))},
+                                 else (59_664_372 if shape == "path-row" else 39_136_620))},
         "query": {"defs": defs, "def_hits": def_hits if def_hits is not None else defs,
                   "spans_in_file": store_hir if store_hir is not None else defs,
                   "spans_out_of_file": spans_out},
@@ -64,30 +64,30 @@ class MiBAndDecimalMB(unittest.TestCase):
     def test_a_decimal_mb_row_converts_before_it_is_subtracted(self):
         # 111.46 MB is 106.30 MiB, not 111.46 MiB: the 4.86% a mixed-basis
         # subtraction would quietly hand back.
-        self.assertAlmostEqual(store_peak.mib_of_decimal_mb(111.462), 106.298, places=3)
-        peak = 220.8
-        self.assertAlmostEqual(store_peak.overhead_mib(peak, RESERVED_1M), 114.5, places=1)
-        # 220.8 - 111.46 = 109.34 would be the wrong, mixed-basis answer.
-        self.assertGreater(store_peak.overhead_mib(peak, RESERVED_1M), 109.34)
+        self.assertAlmostEqual(store_peak.mib_of_decimal_mb(91.575), 87.33, places=2)
+        peak = PEAK_1M_MIB
+        self.assertAlmostEqual(store_peak.overhead_mib(peak, RESERVED_1M), 114.4, places=1)
+        # 201.77 - 91.58 = 110.20 would be the wrong, mixed-basis answer.
+        self.assertGreater(store_peak.overhead_mib(peak, RESERVED_1M), 110.20)
 
     def test_the_arena_basis_ratio_reproduces_the_published_row(self):
-        # The published 1M path-row row is 113.98 MB: the arena counters plus the
-        # 2.52 MB metadata index term. 113.98 MB is 108.70 MiB, and against
-        # rustc's measured 8,318.6 / 8,509.6 MiB that is 76.5-78.3x, exactly what
+        # The published 1M path-row row is 94.09 MB: the arena counters plus the
+        # 2.52 MB metadata index term. 94.09 MB is 89.74 MiB, and against rustc's
+        # measured 8,318.6 / 8,509.6 MiB that is 92.7-94.8x, exactly what
         # claim-ledger PG-6 prints.
         lo, hi = store_peak.arena_basis_ratio(
             RESERVED_1M + store_peak.PUBLISHED_METADATA_BYTES)
-        self.assertEqual((round(lo, 1), round(hi, 1)), (76.5, 78.3))
+        self.assertEqual((round(lo, 1), round(hi, 1)), (92.7, 94.8))
         self.assertAlmostEqual(
-            (RESERVED_1M + store_peak.PUBLISHED_METADATA_BYTES) / 1e6, 113.98, places=2)
-        # The folded shape is the other published row, 86.61 MB = 100.7-103.0x.
+            (RESERVED_1M + store_peak.PUBLISHED_METADATA_BYTES) / 1e6, 94.09, places=2)
+        # The folded shape is the other published row, 73.57 MB = 118.6-121.3x.
         lo, hi = store_peak.arena_basis_ratio(
             RESERVED_1M_FOLDED + store_peak.PUBLISHED_METADATA_BYTES)
-        self.assertEqual((round(lo, 1), round(hi, 1)), (100.7, 103.0))
+        self.assertEqual((round(lo, 1), round(hi, 1)), (118.6, 121.3))
 
     def test_the_peak_basis_ratio_is_the_other_number(self):
         lo, hi = store_peak.peak_basis_ratio(PEAK_1M_MIB)
-        self.assertEqual((round(lo, 1), round(hi, 1)), (37.7, 38.5))
+        self.assertEqual((round(lo, 1), round(hi, 1)), (41.2, 42.2))
         # And it is not the arena ratio, which is the point of measuring it.
         lo2, hi2 = store_peak.arena_basis_ratio(
             RESERVED_1M + store_peak.PUBLISHED_METADATA_BYTES)
@@ -98,16 +98,74 @@ class MiBAndDecimalMB(unittest.TestCase):
             "maxrss_kb": 226056, "tree_pss_kb": 224_200, "pss_samples": 250,
             "rss_interval_s": 0.01, "wall_ms": 3000, "exit": 0,
             "rss_series_path": "rss/1m-path-row-rep1.csv"}, {
-            "reserved_bytes": RESERVED_1M, "payload_bytes": 99_649_502,
-            "hir_bytes": 79_552_496, "shape": "path-row",
+            "reserved_bytes": RESERVED_1M, "payload_bytes": 79_761_378,
+            "hir_bytes": 59_664_372, "shape": "path-row",
             "query": {"defs": 181069, "def_hits": 181069, "spans_out_of_file": 0}},
             "abc")
         self.assertEqual(made["process_peak"]["mib"], 220.758)
-        self.assertAlmostEqual(made["overhead_mib"], 114.459, places=3)
-        self.assertAlmostEqual(made["overhead_vs_published_mib"], 112.055, places=3)
+        self.assertAlmostEqual(made["overhead_mib"], 133.425, places=3)
+        self.assertAlmostEqual(made["overhead_vs_published_mib"], 131.022, places=3)
         self.assertEqual(made["peak_basis_ratio"], [37.7, 38.5])
-        self.assertEqual(made["arena_basis_ratio_published_row"], [76.5, 78.3])
+        self.assertEqual(made["arena_basis_ratio_published_row"], [92.7, 94.8])
         self.assertEqual(made["shape_reported"], "path-row")
+
+
+ROOT_README = os.path.join(ROOT, "README.md")
+
+
+def root_store_peak_problems(text, artifact):
+    """The repo README's store-peak rows are a second publication of this artifact.
+
+    No block markers and no renderer reach them, so this is the only thing that
+    sees a stale row: the two process peaks, the peak-basis pair and the bullet
+    that quotes the folded one. Every figure is re-derived from `peak.json`.
+    """
+    rows = {r["shape"]: r for r in artifact["summary"]["ratios"]["rows"]}
+    path, fold = rows["path-row"], rows["folded"]
+    want = [
+        "| The flat store's own process at 1M, folded | **%.1f MiB** |"
+        % fold["store_process_peak_mib"],
+        "| The same store, a path row per node | **%.1f MiB** |"
+        % path["store_process_peak_mib"],
+        "**%.1f–%.1f×** (folded), **%.1f–%.1f×** (path row)"
+        % (fold["peak_basis_ratio"][0], fold["peak_basis_ratio"][1],
+           path["peak_basis_ratio"][0], path["peak_basis_ratio"][1]),
+        "store-only (%.1f–%.1f× folded" % (fold["peak_basis_ratio"][0],
+                                           fold["peak_basis_ratio"][1]),
+    ]
+    return [w for w in want if w not in text]
+
+
+class TheRootReadmeIsChecked(unittest.TestCase):
+    """A number the README prints with no marker and no renderer still has an artifact."""
+
+    artifact = os.path.join(ROOT, "experiments", "store-peak", "peak.json")
+
+    def test_the_store_peak_rows_rederive(self):
+        with open(self.artifact) as f:
+            data = json.load(f)
+        with open(ROOT_README) as f:
+            text = f.read()
+        self.assertEqual(root_store_peak_problems(text, data), [])
+
+    def test_a_moved_peak_in_the_root_readme_fails(self):
+        with open(self.artifact) as f:
+            data = json.load(f)
+        with open(ROOT_README) as f:
+            text = f.read()
+        moved = text.replace("**201.8 MiB**", "**220.8 MiB**", 1)
+        self.assertNotEqual(moved, text, "the README no longer prints the path-row peak")
+        self.assertTrue(root_store_peak_problems(moved, data),
+                        "a stale path-row peak passed the check")
+
+    def test_a_moved_bullet_in_the_root_readme_fails(self):
+        with open(self.artifact) as f:
+            data = json.load(f)
+        with open(ROOT_README) as f:
+            text = f.read()
+        moved = text.replace("store-only (53.3–54.6× folded", "store-only (49.3–50.5× folded", 1)
+        self.assertNotEqual(moved, text)
+        self.assertTrue(root_store_peak_problems(moved, data))
 
 
 class Slope(unittest.TestCase):
@@ -359,7 +417,7 @@ class TheArtifactIsTheInstrument(unittest.TestCase):
         folded = next(r for r in rows if r["shape"] == "folded")
         self.assertEqual(path["arenas"]["reserved_bytes"], RESERVED_1M)
         self.assertEqual(folded["arenas"]["reserved_bytes"], RESERVED_1M_FOLDED)
-        self.assertEqual(path["arenas"]["hir_bytes"], 79_552_496)
+        self.assertEqual(path["arenas"]["hir_bytes"], 59_664_372)
 
     def test_the_metadata_term_is_the_1m_rung_only(self):
         self.assertEqual(store_peak.metadata_bytes_at(1_000_000), 2_520_000)
@@ -380,8 +438,8 @@ class TheArtifactIsTheInstrument(unittest.TestCase):
     def test_the_plan_row_can_be_cited_from_the_artifact(self):
         data = json.load(open(self.artifact))
         table = {r["shape"]: r for r in data["summary"]["ratios"]["rows"]}
-        self.assertEqual(table["path-row"]["peak_basis_ratio"], [37.7, 38.5])
-        self.assertEqual(table["folded"]["peak_basis_ratio"], [49.3, 50.5])
+        self.assertEqual(table["path-row"]["peak_basis_ratio"], [41.2, 42.2])
+        self.assertEqual(table["folded"]["peak_basis_ratio"], [53.3, 54.6])
 
 
 if __name__ == "__main__":
@@ -418,7 +476,7 @@ class PublishedRatiosAreRendered(unittest.TestCase):
     def test_a_number_typed_over_in_a_block_fails(self):
         text = open(os.path.join(ROOT, self.page)).read()
         body = store_peak.block_body(text, "claims")
-        moved = body.replace("220.8 MiB", "215.8 MiB", 1)
+        moved = body.replace("201.8 MiB", "196.8 MiB", 1)
         self.assertNotEqual(moved, body)
         problems = check_ratios.check(self.artifact, root=self.temp_root(
             text.replace(body, moved)))
@@ -447,8 +505,8 @@ class PublishedRatiosAreRendered(unittest.TestCase):
         # mutating 12.9-13.2% to 17.9-19.2% must fail the check, not pass it.
         page = "experiments/flat-store/README.md"
         text = open(os.path.join(ROOT, page)).read()
-        self.assertIn("12.9–13.2%", text)
-        mutated = text.replace("12.9–13.2%", "17.9–19.2%")
+        self.assertIn("10.6–10.9%", text)
+        mutated = text.replace("10.6–10.9%", "17.9–19.2%")
         root = self.temp_root_page(page, mutated)
         problems = check_ratios.check(self.artifact, root=root)
         self.assertTrue(any("does not match the artifact" in p for p in problems), problems)

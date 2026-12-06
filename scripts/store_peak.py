@@ -72,7 +72,7 @@ PUBLISHED_METADATA_LINES = 1_000_000
 # carries them: the target is that artifact's ceiling, and the worst measured row is
 # its `points/3.total_mb`. The block below prints both with their operands.
 PUBLISHED_TARGET_MB = 150.0
-PUBLISHED_WORST_FIT_MB = 114.82
+PUBLISHED_WORST_FIT_MB = 94.93
 # rustc's process peak is measured at 1M lines and nowhere else, so every
 # peak-basis cell divides its rung's peak by that one denominator. The row says so
 # on every line: a 250k cell is "how many times rustc's 1M peak fits in this
@@ -842,6 +842,23 @@ def render_claims(payload):
     return "\n".join(out)
 
 
+def published_worst_fit_mb():
+    """The worst measured tier fit at 1M, from the artifact that publishes it.
+
+    `PUBLISHED_WORST_FIT_MB` is the same figure when the fixture cannot be read; a
+    constant that only ever agrees with a file is a number typed twice, and this
+    one moved once already (111.46 -> 91.58 path-row when the HIR node was packed).
+    """
+    path = os.path.join(ROOT, "harness", "tests", "fixtures", "claims", "real-source.json")
+    try:
+        with open(path) as f:
+            fits = ((json.load(f).get("verdict") or {}).get("fits") or {}).get("tier") or {}
+        totals = [entry["total_mb"] for shape in fits.values() for entry in shape or []]
+    except (OSError, ValueError, KeyError, TypeError):
+        return PUBLISHED_WORST_FIT_MB
+    return max(totals) if totals else PUBLISHED_WORST_FIT_MB
+
+
 def render_process(payload):
     """What the flat-store README says about the store's process and the bar.
 
@@ -854,7 +871,7 @@ def render_process(payload):
     lo, hi = BAR_MIB
     mb_lo, mb_hi = lo * 1.048576, hi * 1.048576
     target_mb = PUBLISHED_TARGET_MB
-    worst_mb = PUBLISHED_WORST_FIT_MB
+    worst_mb = published_worst_fit_mb()
     share_lo, share_hi = worst_mb / mb_hi * 100.0, worst_mb / mb_lo * 100.0
     clear_lo, clear_hi = mb_lo / worst_mb, mb_hi / worst_mb
     strict_lo, strict_hi = mb_lo / target_mb, mb_hi / target_mb
@@ -871,8 +888,8 @@ def render_process(payload):
         "| the bar itself | %.1f–%.1f MiB = %.1f–%.1f MB | a tenth of 8,318.6–8,509.6 MiB, "
         "then the MiB figure times 1.048576 | claim-ledger PG-2; `experiments/1m-baseline` |\n"
         "| the worst measured store row against the %.1f MB target | %.2f MB, %.2f MB of "
-        "headroom | %.1f MB − %.2f MB = %.2f MB, and %.2f MB ÷ %.1f MB = 76.5%% (MB both sides) "
-        "| `harness/tests/fixtures/claims/real-source.json` `points/3.total_mb` |\n"
+        "headroom | %.1f MB − %.2f MB = %.2f MB, and %.2f MB ÷ %.1f MB = %.1f%% (MB both sides) "
+        "| `harness/tests/fixtures/claims/real-source.json` `verdict.fits.tier` |\n"
         "| that row against the bar | share %.1f–%.1f%%, clearance %.2f–%.2f× | %.2f MB ÷ "
         "%.1f MB and %.2f MB ÷ %.1f MB, then both reciprocals (MB both sides) | this row |\n"
         "| the target against the bar | %.2f–%.2f× stricter | %.1f–%.1f MB ÷ %.1f MB (MB both "
@@ -885,7 +902,7 @@ def render_process(payload):
            row["overhead_mib"], fold["overhead_mib"],
            lo, hi, mb_lo, mb_hi,
            target_mb, worst_mb, target_mb - worst_mb, target_mb, worst_mb,
-           target_mb - worst_mb, worst_mb, target_mb,
+           target_mb - worst_mb, worst_mb, target_mb, 100.0 * worst_mb / target_mb,
            share_lo, share_hi, clear_lo, clear_hi, worst_mb, mb_lo, worst_mb, mb_hi,
            strict_lo, strict_hi, mb_lo, mb_hi, target_mb))
 

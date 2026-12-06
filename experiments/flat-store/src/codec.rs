@@ -116,9 +116,9 @@ pub fn encode(store: &Store) -> Vec<u8> {
     // HIR nodes
     put_u32(&mut out, counts.hir as u32);
     for (_, row) in store.hir_nodes() {
-        put_u8(&mut out, hir_kind_byte(row.kind));
+        put_u8(&mut out, hir_kind_byte(row.kind()));
         put_span(&mut out, row.span);
-        put_u32(&mut out, row.def.raw());
+        put_u32(&mut out, row.def().raw());
     }
 
     // bodies and their flat tables

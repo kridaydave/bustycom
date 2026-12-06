@@ -462,15 +462,15 @@
    "remainder_mb": 0.0,
    "unattributed_by_class_mb": 1391.1,
    "coverage": {
-    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "source": "re-measured on the device at this head from the flat store's 1m tier ingest (harness/tests/fixtures/claims/real-source.json, point '1m'); the store's HIR node is now 12 B, a span plus one packed kind/definition word, where it was 16 B",
     "point": {
      "lines": 1000000,
      "files": 8570,
-     "reserved_bytes": 111462744,
-     "payload_bytes": 99649502,
-     "hir_arena_bytes": 79552496,
-     "hir_arena_bytes_scaled": 52182160,
-     "reserved_bytes_scaled": 84092408,
+     "reserved_bytes": 91574620,
+     "payload_bytes": 79761378,
+     "hir_arena_bytes": 59664372,
+     "hir_arena_bytes_scaled": 39136620,
+     "reserved_bytes_scaled": 71046868,
      "hir_nodes_without_paths": 3261385,
      "body_arena_bytes": 9129628,
      "bodies": 104526,
@@ -538,12 +538,12 @@
       "store_rows": [
        "hir_arena_bytes"
       ],
-      "store_mb": 79.55,
+      "store_mb": 59.66,
       "store_covered": true,
-      "ratio": 1.4,
+      "ratio": 1.9,
       "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
       "store_count": 3261385,
-      "store_bytes_per_item": 24.4
+      "store_bytes_per_item": 18.3
      },
      {
       "class": "type checking",
@@ -1211,15 +1211,15 @@
    "remainder_mb": -0.1,
    "unattributed_by_class_mb": 2673.9,
    "coverage": {
-    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "source": "re-measured on the device at this head from the flat store's 1m tier ingest (harness/tests/fixtures/claims/real-source.json, point '1m'); the store's HIR node is now 12 B, a span plus one packed kind/definition word, where it was 16 B",
     "point": {
      "lines": 1000000,
      "files": 8570,
-     "reserved_bytes": 111462744,
-     "payload_bytes": 99649502,
-     "hir_arena_bytes": 79552496,
-     "hir_arena_bytes_scaled": 52182160,
-     "reserved_bytes_scaled": 84092408,
+     "reserved_bytes": 91574620,
+     "payload_bytes": 79761378,
+     "hir_arena_bytes": 59664372,
+     "hir_arena_bytes_scaled": 39136620,
+     "reserved_bytes_scaled": 71046868,
      "hir_nodes_without_paths": 3261385,
      "body_arena_bytes": 9129628,
      "bodies": 104526,
@@ -1287,12 +1287,12 @@
       "store_rows": [
        "hir_arena_bytes"
       ],
-      "store_mb": 79.55,
+      "store_mb": 59.66,
       "store_covered": true,
-      "ratio": 2.9,
+      "ratio": 3.9,
       "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
       "store_count": 3261385,
-      "store_bytes_per_item": 24.4
+      "store_bytes_per_item": 18.3
      },
      {
       "class": "type checking",
@@ -1960,15 +1960,15 @@
    "remainder_mb": -0.1,
    "unattributed_by_class_mb": 5225.4,
    "coverage": {
-    "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+    "source": "re-measured on the device at this head from the flat store's 1m tier ingest (harness/tests/fixtures/claims/real-source.json, point '1m'); the store's HIR node is now 12 B, a span plus one packed kind/definition word, where it was 16 B",
     "point": {
      "lines": 1000000,
      "files": 8570,
-     "reserved_bytes": 111462744,
-     "payload_bytes": 99649502,
-     "hir_arena_bytes": 79552496,
-     "hir_arena_bytes_scaled": 52182160,
-     "reserved_bytes_scaled": 84092408,
+     "reserved_bytes": 91574620,
+     "payload_bytes": 79761378,
+     "hir_arena_bytes": 59664372,
+     "hir_arena_bytes_scaled": 39136620,
+     "reserved_bytes_scaled": 71046868,
      "hir_nodes_without_paths": 3261385,
      "body_arena_bytes": 9129628,
      "bodies": 104526,
@@ -2036,12 +2036,12 @@
       "store_rows": [
        "hir_arena_bytes"
       ],
-      "store_mb": 79.55,
+      "store_mb": 59.66,
       "store_covered": true,
-      "ratio": 4.5,
+      "ratio": 6.0,
       "note": "HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc",
       "store_count": 3261385,
-      "store_bytes_per_item": 24.4
+      "store_bytes_per_item": 18.3
      },
      {
       "class": "type checking",

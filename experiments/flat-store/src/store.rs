@@ -451,7 +451,16 @@ impl Store {
     }
 
     pub fn push_hir(&mut self, kind: HirKind, span: Span, def: DefId) -> HirId {
-        self.hir.push(HirData { kind, span, def })
+        // The node packs its definition into 29 bits, so a def id at or above
+        // that aliases onto a smaller one. The ingest refuses such a tree with a
+        // named error first; this is the backstop for every other caller.
+        assert!(
+            def.raw() < HirData::MAX_DEFS,
+            "a HIR node addresses at most {} definitions, and this one is {}",
+            HirData::MAX_DEFS - 1,
+            def.raw()
+        );
+        self.hir.push(HirData::new(kind, span, def))
     }
 
     pub fn hir(&self, id: HirId) -> &HirData {

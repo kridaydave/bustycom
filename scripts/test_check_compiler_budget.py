@@ -60,15 +60,15 @@ class BudgetCheck(unittest.TestCase):
         self.assertTrue(json.loads(result.stdout)["ok"])
 
     def test_a_block_figure_mutated_fails(self):
-        self.assertIn("171.682", self.text)
-        self.assert_fails(self.text.replace("171.682", "161.682", 1), "a block figure")
+        self.assertIn("159.518", self.text)
+        self.assert_fails(self.text.replace("159.518", "149.518", 1), "a block figure")
 
     def test_a_prose_figure_mutated_fails(self):
         # The 10x bar appears in the prose and in the block; a prose copy that
         # drifts to another value is exactly what this rule exists to catch.
-        needle = "4.85x under"
+        needle = "5.22x under"
         self.assertIn(needle, self.text)
-        self.assert_fails(self.text.replace(needle, "9.85x under", 1), "a prose figure")
+        self.assert_fails(self.text.replace(needle, "9.22x under", 1), "a prose figure")
 
     def test_a_retyped_block_fails(self):
         start = self.text.index("<!-- budget:compiler")

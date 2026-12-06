@@ -31,7 +31,7 @@ use crate::bytes::ArenaStats;
 use crate::count::{self, Body, Counts, Item, ItemKind, NodeKind, Sink};
 use crate::defs::{DefData, DefKind, DefPathHash, Signature, Visibility};
 use crate::hash::Fnv;
-use crate::hir::HirKind;
+use crate::hir::{HirData, HirKind};
 use crate::id::DefId;
 use crate::id::FileId;
 use crate::mir::{BodyData, LocalDecl, SourceScope, Stmt, StmtKind};
@@ -977,6 +977,18 @@ fn ingest_shape<R: Rows + ?Sized>(
         let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
         let rel = rel_name(root, path);
         sizing.add(count::count(&text, &module_for(&rel), &mut count::Discard));
+    }
+    if sizing.items as u64 >= HirData::MAX_DEFS as u64 {
+        // A HIR node packs its definition into the word's upper 29 bits. A
+        // truncated id would point one node at another item's rows, so this is a
+        // named refusal like the file-id one rather than a clamp.
+        return Err(format!(
+            "{} definitions under {}: a HIR node addresses at most {} definitions, so this \
+             tree is outside the packed node's escape row",
+            sizing.items,
+            root.display(),
+            HirData::MAX_DEFS - 1
+        ));
     }
 
     let mut store = Store::new();

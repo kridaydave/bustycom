@@ -23,7 +23,7 @@
    "files": 858,
    "source_bytes": 2521971,
    "source_sha256": "54fb0f59311e97ea2fd4b1717822c8655d2c493fdc03007060462b96f969f35a",
-   "host": "device"
+   "host": "poopmachine"
   },
   "250k": {
    "tier": "250k",
@@ -31,7 +31,7 @@
    "files": 2144,
    "source_bytes": 6325399,
    "source_sha256": "a44cd17a635f4613d9a6e49a35ad362187775b230c0dcfcc6aa9633431fcfb3d",
-   "host": "device"
+   "host": "poopmachine"
   },
   "1m": {
    "tier": "1m",
@@ -39,7 +39,7 @@
    "files": 8570,
    "source_bytes": 25541619,
    "source_sha256": "555e9ade7f3fb1e099c2812114285dc99ff2619763258db9dc5a4370e6dc5c63",
-   "host": "device"
+   "host": "poopmachine"
   }
  },
  "rows": [
@@ -49,36 +49,36 @@
    "items": 18086,
    "arm": "join",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 67100,
+   "maxrss_kb": 66104,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 67384,
-   "tree_pss_peak_kb": 63984,
-   "rss_samples": 4123,
+   "tree_rss_peak_kb": 66316,
+   "tree_pss_peak_kb": 48567,
+   "rss_samples": 3545,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0136,
-     "end_at_s": 0.2629,
-     "seconds": 0.249349,
+     "start_at_s": 0.0082,
+     "end_at_s": 0.2043,
+     "seconds": 0.196057,
      "rss_start_kb": 22,
-     "rss_end_kb": 31,
-     "window_rss_peak_kb": 34316,
-     "window_pss_peak_kb": 30577,
-     "samples": 24
+     "rss_end_kb": 30,
+     "window_rss_peak_kb": 33196,
+     "window_pss_peak_kb": 15570,
+     "samples": 26
     },
     "feed": {
-     "start_at_s": 0.2629,
-     "end_at_s": 51.3629,
-     "seconds": 51.09998,
-     "rss_start_kb": 31,
-     "rss_end_kb": 65,
-     "window_rss_peak_kb": 67384,
-     "window_pss_peak_kb": 63984,
-     "samples": 4091
+     "start_at_s": 0.2043,
+     "end_at_s": 39.4203,
+     "seconds": 39.216008,
+     "rss_start_kb": 30,
+     "rss_end_kb": 64,
+     "window_rss_peak_kb": 66316,
+     "window_pss_peak_kb": 48567,
+     "samples": 3513
     }
    },
-   "elapsed_s": 51.35,
+   "elapsed_s": 39.413,
    "mode": "stream",
    "llvm_mode": "feed",
    "context": "reuse",
@@ -90,12 +90,156 @@
    "block_bytes": 8160013,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 8394296,
-   "store_payload_bytes": 7207888,
+   "store_reserved_bytes": 7091772,
+   "store_payload_bytes": 5905364,
    "store_defs": 18086,
    "store_hir": 325631,
    "store_bodies": 10438,
    "store_stmts": 20871,
+   "store_scopes": 10440,
+   "store_locals": 16820,
+   "store_strings": 7664,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 6864,
+     "reserved": 6864
+    },
+    "body": {
+     "len": 911580,
+     "reserved": 911580
+    },
+    "hir": {
+     "len": 3907572,
+     "reserved": 3907572
+    },
+    "types": {
+     "len": 256188,
+     "reserved": 311604
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 1293264,
+     "reserved": 1536144
+    },
+    "strings": {
+     "len": 322712,
+     "reserved": 417792
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 6398,
+     "len": 153552,
+     "capacity": 196608
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 3194,
+     "len": 102208,
+     "capacity": 102208
+    },
+    "defs": {
+     "entries": 18086,
+     "len": 578752,
+     "capacity": 578752
+    },
+    "sigs": {
+     "entries": 10441,
+     "len": 167056,
+     "capacity": 167056
+    },
+    "hir": {
+     "entries": 325631,
+     "len": 3907572,
+     "capacity": 3907572
+    },
+    "bodies": {
+     "entries": 10438,
+     "len": 375768,
+     "capacity": 375768
+    },
+    "stmts": {
+     "entries": 20871,
+     "len": 250452,
+     "capacity": 250452
+    },
+    "locals": {
+     "entries": 16820,
+     "len": 201840,
+     "capacity": 201840
+    },
+    "scopes": {
+     "entries": 10440,
+     "len": 83520,
+     "capacity": 83520
+    },
+    "files": {
+     "entries": 858,
+     "len": 6864,
+     "capacity": 6864
+    },
+    "strings": {
+     "entries": 77464,
+     "len": 77464,
+     "capacity": 81920
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 6398,
+     "capacity": 7168,
+     "held": 102368,
+     "reserved": 114688
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 18086,
+     "capacity": 28672,
+     "held": 361720,
+     "reserved": 573440
+    },
+    "sigs": {
+     "entries": 10441,
+     "capacity": 14336,
+     "held": 83528,
+     "reserved": 114688
+    },
+    "strings": {
+     "entries": 7664,
+     "capacity": 14336,
+     "held": 245248,
+     "reserved": 335872
+    }
+   },
    "bundle_hir": 325631,
    "bundle_bodies": 10438,
    "bundle_stmts": 20871,
@@ -110,24 +254,24 @@
    "object_fold": "0x79021e1fcd14437b",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 33.512,
-    "read": 65.805,
-    "decode": 65.805,
-    "build": 65.805,
-    "verify": 65.805,
-    "opt": 65.805,
-    "emit": 65.805,
-    "drop": 65.805
+    "ingest": 32.418,
+    "read": 64.762,
+    "decode": 64.762,
+    "build": 64.762,
+    "verify": 64.762,
+    "opt": 64.762,
+    "emit": 64.762,
+    "drop": 64.762
    },
-   "samples": 44192,
+   "samples": 34893,
    "ok": true,
-   "ingest_peak_mib": 33.414,
-   "feed_peak_mib": 65.527,
-   "peak_mib": 65.527,
-   "ingest_seconds": 0.249,
-   "feed_seconds": 51.1,
+   "ingest_peak_mib": 32.379,
+   "feed_peak_mib": 64.555,
+   "peak_mib": 64.555,
+   "ingest_seconds": 0.196,
+   "feed_seconds": 39.216,
    "error": null,
-   "run_at": "2026-12-05T19:14:08Z"
+   "run_at": "2026-12-06T09:00:51Z"
   },
   {
    "tier": "100k",
@@ -135,36 +279,36 @@
    "items": 18086,
    "arm": "join-fresh",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 65236,
+   "maxrss_kb": 64248,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 65668,
-   "tree_pss_peak_kb": 61955,
-   "rss_samples": 4659,
+   "tree_rss_peak_kb": 64484,
+   "tree_pss_peak_kb": 46781,
+   "rss_samples": 3902,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0116,
-     "end_at_s": 0.2447,
-     "seconds": 0.233092,
+     "start_at_s": 0.0078,
+     "end_at_s": 0.1992,
+     "seconds": 0.191408,
      "rss_start_kb": 22,
-     "rss_end_kb": 31,
-     "window_rss_peak_kb": 34372,
-     "window_pss_peak_kb": 31037,
-     "samples": 24
+     "rss_end_kb": 30,
+     "window_rss_peak_kb": 33128,
+     "window_pss_peak_kb": 15541,
+     "samples": 25
     },
     "feed": {
-     "start_at_s": 0.2448,
-     "end_at_s": 59.923,
-     "seconds": 59.678222,
-     "rss_start_kb": 31,
-     "rss_end_kb": 64,
-     "window_rss_peak_kb": 65668,
-     "window_pss_peak_kb": 61955,
-     "samples": 4627
+     "start_at_s": 0.1992,
+     "end_at_s": 43.799,
+     "seconds": 43.599771,
+     "rss_start_kb": 30,
+     "rss_end_kb": 62,
+     "window_rss_peak_kb": 64484,
+     "window_pss_peak_kb": 46781,
+     "samples": 3871
     }
    },
-   "elapsed_s": 59.913,
+   "elapsed_s": 43.792,
    "mode": "stream",
    "llvm_mode": "feed",
    "context": "fresh",
@@ -176,12 +320,156 @@
    "block_bytes": 8160013,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 8394296,
-   "store_payload_bytes": 7207888,
+   "store_reserved_bytes": 7091772,
+   "store_payload_bytes": 5905364,
    "store_defs": 18086,
    "store_hir": 325631,
    "store_bodies": 10438,
    "store_stmts": 20871,
+   "store_scopes": 10440,
+   "store_locals": 16820,
+   "store_strings": 7664,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 6864,
+     "reserved": 6864
+    },
+    "body": {
+     "len": 911580,
+     "reserved": 911580
+    },
+    "hir": {
+     "len": 3907572,
+     "reserved": 3907572
+    },
+    "types": {
+     "len": 256188,
+     "reserved": 311604
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 1293264,
+     "reserved": 1536144
+    },
+    "strings": {
+     "len": 322712,
+     "reserved": 417792
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 6398,
+     "len": 153552,
+     "capacity": 196608
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 3194,
+     "len": 102208,
+     "capacity": 102208
+    },
+    "defs": {
+     "entries": 18086,
+     "len": 578752,
+     "capacity": 578752
+    },
+    "sigs": {
+     "entries": 10441,
+     "len": 167056,
+     "capacity": 167056
+    },
+    "hir": {
+     "entries": 325631,
+     "len": 3907572,
+     "capacity": 3907572
+    },
+    "bodies": {
+     "entries": 10438,
+     "len": 375768,
+     "capacity": 375768
+    },
+    "stmts": {
+     "entries": 20871,
+     "len": 250452,
+     "capacity": 250452
+    },
+    "locals": {
+     "entries": 16820,
+     "len": 201840,
+     "capacity": 201840
+    },
+    "scopes": {
+     "entries": 10440,
+     "len": 83520,
+     "capacity": 83520
+    },
+    "files": {
+     "entries": 858,
+     "len": 6864,
+     "capacity": 6864
+    },
+    "strings": {
+     "entries": 77464,
+     "len": 77464,
+     "capacity": 81920
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 6398,
+     "capacity": 7168,
+     "held": 102368,
+     "reserved": 114688
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 18086,
+     "capacity": 28672,
+     "held": 361720,
+     "reserved": 573440
+    },
+    "sigs": {
+     "entries": 10441,
+     "capacity": 14336,
+     "held": 83528,
+     "reserved": 114688
+    },
+    "strings": {
+     "entries": 7664,
+     "capacity": 14336,
+     "held": 245248,
+     "reserved": 335872
+    }
+   },
    "bundle_hir": 325631,
    "bundle_bodies": 10438,
    "bundle_stmts": 20871,
@@ -196,24 +484,24 @@
    "object_fold": "0x79021e1fcd14437b",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 33.566,
-    "read": 64.094,
-    "decode": 64.113,
-    "build": 64.129,
-    "verify": 64.129,
-    "opt": 64.129,
-    "emit": 64.129,
-    "drop": 64.129
+    "ingest": 32.352,
+    "read": 62.926,
+    "decode": 62.926,
+    "build": 62.973,
+    "verify": 62.973,
+    "opt": 62.973,
+    "emit": 62.973,
+    "drop": 62.973
    },
-   "samples": 50484,
+   "samples": 38291,
    "ok": true,
-   "ingest_peak_mib": 33.449,
-   "feed_peak_mib": 63.707,
-   "peak_mib": 63.707,
-   "ingest_seconds": 0.233,
-   "feed_seconds": 59.678,
+   "ingest_peak_mib": 32.32,
+   "feed_peak_mib": 62.742,
+   "peak_mib": 62.742,
+   "ingest_seconds": 0.191,
+   "feed_seconds": 43.6,
    "error": null,
-   "run_at": "2026-12-05T19:15:08Z"
+   "run_at": "2026-12-06T09:01:35Z"
   },
   {
    "tier": "100k",
@@ -221,36 +509,36 @@
    "items": 18086,
    "arm": "join-batch",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 72980,
+   "maxrss_kb": 72284,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 73080,
-   "tree_pss_peak_kb": 69651,
-   "rss_samples": 3947,
+   "tree_rss_peak_kb": 72488,
+   "tree_pss_peak_kb": 54769,
+   "rss_samples": 3804,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0139,
-     "end_at_s": 0.3077,
-     "seconds": 0.293754,
+     "start_at_s": 0.0113,
+     "end_at_s": 0.2482,
+     "seconds": 0.236919,
      "rss_start_kb": 22,
-     "rss_end_kb": 39,
-     "window_rss_peak_kb": 41408,
-     "window_pss_peak_kb": 37493,
+     "rss_end_kb": 38,
+     "window_rss_peak_kb": 40360,
+     "window_pss_peak_kb": 22772,
      "samples": 27
     },
     "feed": {
-     "start_at_s": 0.3079,
-     "end_at_s": 49.3327,
-     "seconds": 49.024847,
-     "rss_start_kb": 39,
-     "rss_end_kb": 71,
-     "window_rss_peak_kb": 73080,
-     "window_pss_peak_kb": 69651,
-     "samples": 3913
+     "start_at_s": 0.2481,
+     "end_at_s": 43.0029,
+     "seconds": 42.754818,
+     "rss_start_kb": 38,
+     "rss_end_kb": 70,
+     "window_rss_peak_kb": 72488,
+     "window_pss_peak_kb": 54769,
+     "samples": 3769
     }
    },
-   "elapsed_s": 49.32,
+   "elapsed_s": 42.994,
    "mode": "batch",
    "llvm_mode": "feed",
    "context": "reuse",
@@ -262,12 +550,156 @@
    "block_bytes": 8160013,
    "max_block_bytes": 1549,
    "held_block_bytes": 8160013,
-   "store_reserved_bytes": 8394296,
-   "store_payload_bytes": 7207888,
+   "store_reserved_bytes": 7091772,
+   "store_payload_bytes": 5905364,
    "store_defs": 18086,
    "store_hir": 325631,
    "store_bodies": 10438,
    "store_stmts": 20871,
+   "store_scopes": 10440,
+   "store_locals": 16820,
+   "store_strings": 7664,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 6864,
+     "reserved": 6864
+    },
+    "body": {
+     "len": 911580,
+     "reserved": 911580
+    },
+    "hir": {
+     "len": 3907572,
+     "reserved": 3907572
+    },
+    "types": {
+     "len": 256188,
+     "reserved": 311604
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 1293264,
+     "reserved": 1536144
+    },
+    "strings": {
+     "len": 322712,
+     "reserved": 417792
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 6398,
+     "len": 153552,
+     "capacity": 196608
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 3194,
+     "len": 102208,
+     "capacity": 102208
+    },
+    "defs": {
+     "entries": 18086,
+     "len": 578752,
+     "capacity": 578752
+    },
+    "sigs": {
+     "entries": 10441,
+     "len": 167056,
+     "capacity": 167056
+    },
+    "hir": {
+     "entries": 325631,
+     "len": 3907572,
+     "capacity": 3907572
+    },
+    "bodies": {
+     "entries": 10438,
+     "len": 375768,
+     "capacity": 375768
+    },
+    "stmts": {
+     "entries": 20871,
+     "len": 250452,
+     "capacity": 250452
+    },
+    "locals": {
+     "entries": 16820,
+     "len": 201840,
+     "capacity": 201840
+    },
+    "scopes": {
+     "entries": 10440,
+     "len": 83520,
+     "capacity": 83520
+    },
+    "files": {
+     "entries": 858,
+     "len": 6864,
+     "capacity": 6864
+    },
+    "strings": {
+     "entries": 77464,
+     "len": 77464,
+     "capacity": 81920
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 6398,
+     "capacity": 7168,
+     "held": 102368,
+     "reserved": 114688
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 18086,
+     "capacity": 28672,
+     "held": 361720,
+     "reserved": 573440
+    },
+    "sigs": {
+     "entries": 10441,
+     "capacity": 14336,
+     "held": 83528,
+     "reserved": 114688
+    },
+    "strings": {
+     "entries": 7664,
+     "capacity": 14336,
+     "held": 245248,
+     "reserved": 335872
+    }
+   },
    "bundle_hir": 325631,
    "bundle_bodies": 10438,
    "bundle_stmts": 20871,
@@ -281,25 +713,25 @@
    "row_fold": "0xb1fad0813efac613",
    "object_fold": "0x79021e1fcd14437b",
    "stage_peak_mib": {
-    "init": 22.234,
-    "ingest": 41.168,
-    "read": 71.367,
-    "decode": 71.367,
-    "build": 71.367,
-    "verify": 71.367,
-    "opt": 71.367,
-    "emit": 71.367,
-    "drop": 71.367
+    "init": 0.0,
+    "ingest": 39.965,
+    "read": 70.789,
+    "decode": 70.789,
+    "build": 70.789,
+    "verify": 70.789,
+    "opt": 70.789,
+    "emit": 70.789,
+    "drop": 70.789
    },
-   "samples": 42459,
+   "samples": 37919,
    "ok": true,
-   "ingest_peak_mib": 41.055,
-   "feed_peak_mib": 71.27,
-   "peak_mib": 71.27,
-   "ingest_seconds": 0.294,
-   "feed_seconds": 49.025,
+   "ingest_peak_mib": 39.926,
+   "feed_peak_mib": 70.59,
+   "peak_mib": 70.59,
+   "ingest_seconds": 0.237,
+   "feed_seconds": 42.755,
    "error": null,
-   "run_at": "2026-12-05T19:15:58Z"
+   "run_at": "2026-12-06T09:02:18Z"
   },
   {
    "tier": "100k",
@@ -307,36 +739,36 @@
    "items": 18086,
    "arm": "join-module-batch",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 174860,
+   "maxrss_kb": 174004,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 175304,
-   "tree_pss_peak_kb": 171850,
-   "rss_samples": 18624,
+   "tree_rss_peak_kb": 174228,
+   "tree_pss_peak_kb": 156465,
+   "rss_samples": 15950,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0315,
-     "end_at_s": 0.4695,
-     "seconds": 0.43803,
+     "start_at_s": 0.0161,
+     "end_at_s": 0.3703,
+     "seconds": 0.354166,
      "rss_start_kb": 22,
-     "rss_end_kb": 31,
-     "window_rss_peak_kb": 34404,
-     "window_pss_peak_kb": 31029,
-     "samples": 32
+     "rss_end_kb": 30,
+     "window_rss_peak_kb": 33124,
+     "window_pss_peak_kb": 15478,
+     "samples": 33
     },
     "feed": {
-     "start_at_s": 0.4717,
-     "end_at_s": 238.374,
-     "seconds": 237.902345,
-     "rss_start_kb": 31,
-     "rss_end_kb": 165,
-     "window_rss_peak_kb": 175304,
-     "window_pss_peak_kb": 171850,
-     "samples": 18582
+     "start_at_s": 0.3722,
+     "end_at_s": 186.1566,
+     "seconds": 185.78445,
+     "rss_start_kb": 30,
+     "rss_end_kb": 164,
+     "window_rss_peak_kb": 174228,
+     "window_pss_peak_kb": 156465,
+     "samples": 15908
     }
    },
-   "elapsed_s": 238.346,
+   "elapsed_s": 186.141,
    "mode": "stream",
    "llvm_mode": "batch",
    "context": "reuse",
@@ -348,12 +780,156 @@
    "block_bytes": 8160013,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 8394296,
-   "store_payload_bytes": 7207888,
+   "store_reserved_bytes": 7091772,
+   "store_payload_bytes": 5905364,
    "store_defs": 18086,
    "store_hir": 325631,
    "store_bodies": 10438,
    "store_stmts": 20871,
+   "store_scopes": 10440,
+   "store_locals": 16820,
+   "store_strings": 7664,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 6864,
+     "reserved": 6864
+    },
+    "body": {
+     "len": 911580,
+     "reserved": 911580
+    },
+    "hir": {
+     "len": 3907572,
+     "reserved": 3907572
+    },
+    "types": {
+     "len": 256188,
+     "reserved": 311604
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 1293264,
+     "reserved": 1536144
+    },
+    "strings": {
+     "len": 322712,
+     "reserved": 417792
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 6398,
+     "len": 153552,
+     "capacity": 196608
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 3194,
+     "len": 102208,
+     "capacity": 102208
+    },
+    "defs": {
+     "entries": 18086,
+     "len": 578752,
+     "capacity": 578752
+    },
+    "sigs": {
+     "entries": 10441,
+     "len": 167056,
+     "capacity": 167056
+    },
+    "hir": {
+     "entries": 325631,
+     "len": 3907572,
+     "capacity": 3907572
+    },
+    "bodies": {
+     "entries": 10438,
+     "len": 375768,
+     "capacity": 375768
+    },
+    "stmts": {
+     "entries": 20871,
+     "len": 250452,
+     "capacity": 250452
+    },
+    "locals": {
+     "entries": 16820,
+     "len": 201840,
+     "capacity": 201840
+    },
+    "scopes": {
+     "entries": 10440,
+     "len": 83520,
+     "capacity": 83520
+    },
+    "files": {
+     "entries": 858,
+     "len": 6864,
+     "capacity": 6864
+    },
+    "strings": {
+     "entries": 77464,
+     "len": 77464,
+     "capacity": 81920
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 6398,
+     "capacity": 7168,
+     "held": 102368,
+     "reserved": 114688
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 18086,
+     "capacity": 28672,
+     "held": 361720,
+     "reserved": 573440
+    },
+    "sigs": {
+     "entries": 10441,
+     "capacity": 14336,
+     "held": 83528,
+     "reserved": 114688
+    },
+    "strings": {
+     "entries": 7664,
+     "capacity": 14336,
+     "held": 245248,
+     "reserved": 335872
+    }
+   },
    "bundle_hir": 325631,
    "bundle_bodies": 10438,
    "bundle_stmts": 20871,
@@ -368,24 +944,24 @@
    "object_fold": "0x954ba6d52d96abb5",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 33.598,
-    "read": 73.719,
-    "decode": 71.438,
-    "build": 73.785,
-    "verify": 73.785,
-    "opt": 171.195,
-    "emit": 169.309,
-    "drop": 169.309
+    "ingest": 32.348,
+    "read": 72.578,
+    "decode": 72.398,
+    "build": 72.645,
+    "verify": 72.645,
+    "opt": 170.145,
+    "emit": 168.23,
+    "drop": 168.23
    },
-   "samples": 203657,
+   "samples": 163923,
    "ok": true,
-   "ingest_peak_mib": 33.207,
-   "feed_peak_mib": 170.762,
-   "peak_mib": 170.762,
-   "ingest_seconds": 0.438,
-   "feed_seconds": 237.902,
+   "ingest_peak_mib": 32.336,
+   "feed_peak_mib": 169.926,
+   "peak_mib": 169.926,
+   "ingest_seconds": 0.354,
+   "feed_seconds": 185.784,
    "error": null,
-   "run_at": "2026-12-05T19:19:56Z"
+   "run_at": "2026-12-06T09:05:24Z"
   },
   {
    "tier": "250k",
@@ -393,36 +969,36 @@
    "items": 45258,
    "arm": "join",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 85956,
+   "maxrss_kb": 83000,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 85260,
-   "tree_pss_peak_kb": 81580,
-   "rss_samples": 9836,
+   "tree_rss_peak_kb": 82196,
+   "tree_pss_peak_kb": 64446,
+   "rss_samples": 11020,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0113,
-     "end_at_s": 0.5609,
-     "seconds": 0.549577,
+     "start_at_s": 0.0084,
+     "end_at_s": 0.7404,
+     "seconds": 0.732009,
      "rss_start_kb": 22,
-     "rss_end_kb": 46,
-     "window_rss_peak_kb": 48532,
-     "window_pss_peak_kb": 45210,
-     "samples": 52
+     "rss_end_kb": 43,
+     "window_rss_peak_kb": 45248,
+     "window_pss_peak_kb": 27617,
+     "samples": 74
     },
     "feed": {
-     "start_at_s": 0.561,
-     "end_at_s": 123.4833,
-     "seconds": 122.922317,
-     "rss_start_kb": 46,
-     "rss_end_kb": 80,
-     "window_rss_peak_kb": 85260,
-     "window_pss_peak_kb": 81580,
-     "samples": 9778
+     "start_at_s": 0.7404,
+     "end_at_s": 129.3162,
+     "seconds": 128.575812,
+     "rss_start_kb": 43,
+     "rss_end_kb": 77,
+     "window_rss_peak_kb": 82196,
+     "window_pss_peak_kb": 64446,
+     "samples": 10939
     }
    },
-   "elapsed_s": 123.474,
+   "elapsed_s": 129.309,
    "mode": "stream",
    "llvm_mode": "feed",
    "context": "reuse",
@@ -434,12 +1010,156 @@
    "block_bytes": 20427237,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 21017768,
-   "store_payload_bytes": 18050038,
+   "store_reserved_bytes": 17757516,
+   "store_payload_bytes": 14789786,
    "store_defs": 45258,
    "store_hir": 815063,
    "store_bodies": 26124,
    "store_stmts": 52243,
+   "store_scopes": 26126,
+   "store_locals": 42106,
+   "store_strings": 19150,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 17152,
+     "reserved": 17152
+    },
+    "body": {
+     "len": 2281660,
+     "reserved": 2281660
+    },
+    "hir": {
+     "len": 9780756,
+     "reserved": 9780756
+    },
+    "types": {
+     "len": 640188,
+     "reserved": 852276
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 3236272,
+     "reserved": 3498352
+    },
+    "strings": {
+     "len": 816654,
+     "reserved": 1327104
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 15998,
+     "len": 383952,
+     "capacity": 393216
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 7994,
+     "len": 255808,
+     "capacity": 255808
+    },
+    "defs": {
+     "entries": 45258,
+     "len": 1448256,
+     "capacity": 1448256
+    },
+    "sigs": {
+     "entries": 26127,
+     "len": 418032,
+     "capacity": 418032
+    },
+    "hir": {
+     "entries": 815063,
+     "len": 9780756,
+     "capacity": 9780756
+    },
+    "bodies": {
+     "entries": 26124,
+     "len": 940464,
+     "capacity": 940464
+    },
+    "stmts": {
+     "entries": 52243,
+     "len": 626916,
+     "capacity": 626916
+    },
+    "locals": {
+     "entries": 42106,
+     "len": 505272,
+     "capacity": 505272
+    },
+    "scopes": {
+     "entries": 26126,
+     "len": 209008,
+     "capacity": 209008
+    },
+    "files": {
+     "entries": 2144,
+     "len": 17152,
+     "capacity": 17152
+    },
+    "strings": {
+     "entries": 203854,
+     "len": 203854,
+     "capacity": 327680
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 15998,
+     "capacity": 28672,
+     "held": 255968,
+     "reserved": 458752
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 45258,
+     "capacity": 57344,
+     "held": 905160,
+     "reserved": 1146880
+    },
+    "sigs": {
+     "entries": 26127,
+     "capacity": 28672,
+     "held": 209016,
+     "reserved": 229376
+    },
+    "strings": {
+     "entries": 19150,
+     "capacity": 28672,
+     "held": 612800,
+     "reserved": 999424
+    }
+   },
    "bundle_hir": 815063,
    "bundle_bodies": 26124,
    "bundle_stmts": 52243,
@@ -454,24 +1174,24 @@
    "object_fold": "0xf778ba037b873fcc",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 47.395,
-    "read": 83.262,
-    "decode": 83.051,
-    "build": 84.305,
-    "verify": 83.25,
-    "opt": 83.262,
-    "emit": 83.262,
-    "drop": 83.262
+    "ingest": 44.188,
+    "read": 80.27,
+    "decode": 80.129,
+    "build": 80.27,
+    "verify": 80.27,
+    "opt": 80.27,
+    "emit": 80.27,
+    "drop": 80.27
    },
-   "samples": 106658,
+   "samples": 111958,
    "ok": true,
-   "ingest_peak_mib": 47.219,
-   "feed_peak_mib": 83.941,
-   "peak_mib": 83.941,
-   "ingest_seconds": 0.55,
-   "feed_seconds": 122.922,
+   "ingest_peak_mib": 44.051,
+   "feed_peak_mib": 81.055,
+   "peak_mib": 81.055,
+   "ingest_seconds": 0.732,
+   "feed_seconds": 128.576,
    "error": null,
-   "run_at": "2026-12-05T19:27:11Z"
+   "run_at": "2026-12-06T09:11:17Z"
   },
   {
    "tier": "250k",
@@ -479,36 +1199,36 @@
    "items": 45258,
    "arm": "join-fresh",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 79524,
+   "maxrss_kb": 75996,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 79796,
-   "tree_pss_peak_kb": 76422,
-   "rss_samples": 9581,
+   "tree_rss_peak_kb": 76396,
+   "tree_pss_peak_kb": 58691,
+   "rss_samples": 11315,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0135,
-     "end_at_s": 0.8473,
-     "seconds": 0.833789,
+     "start_at_s": 0.0095,
+     "end_at_s": 0.5092,
+     "seconds": 0.499674,
      "rss_start_kb": 22,
-     "rss_end_kb": 46,
-     "window_rss_peak_kb": 48608,
-     "window_pss_peak_kb": 44859,
-     "samples": 69
+     "rss_end_kb": 43,
+     "window_rss_peak_kb": 45204,
+     "window_pss_peak_kb": 27620,
+     "samples": 51
     },
     "feed": {
-     "start_at_s": 0.8474,
-     "end_at_s": 116.2614,
-     "seconds": 115.414026,
-     "rss_start_kb": 46,
-     "rss_end_kb": 77,
-     "window_rss_peak_kb": 79796,
-     "window_pss_peak_kb": 76422,
-     "samples": 9506
+     "start_at_s": 0.5094,
+     "end_at_s": 132.6831,
+     "seconds": 132.173714,
+     "rss_start_kb": 43,
+     "rss_end_kb": 74,
+     "window_rss_peak_kb": 76396,
+     "window_pss_peak_kb": 58691,
+     "samples": 11256
     }
    },
-   "elapsed_s": 116.249,
+   "elapsed_s": 132.675,
    "mode": "stream",
    "llvm_mode": "feed",
    "context": "fresh",
@@ -520,98 +1240,156 @@
    "block_bytes": 20427237,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 21017768,
-   "store_payload_bytes": 18050038,
+   "store_reserved_bytes": 17757516,
+   "store_payload_bytes": 14789786,
    "store_defs": 45258,
    "store_hir": 815063,
    "store_bodies": 26124,
    "store_stmts": 52243,
-   "bundle_hir": 815063,
-   "bundle_bodies": 26124,
-   "bundle_stmts": 52243,
-   "fed_items": 45258,
-   "fed_bodies": 26124,
-   "fed_stmts": 52243,
-   "functions": 45258,
-   "objects_emitted": 45258,
-   "object_bytes": 24654408,
-   "function_hash": "0x5611ba6bc9f6d38b",
-   "row_fold": "0x9d9b786ca988b163",
-   "object_fold": "0xf778ba037b873fcc",
-   "stage_peak_mib": {
-    "init": 22.266,
-    "ingest": 47.469,
-    "read": 77.918,
-    "decode": 77.918,
-    "build": 77.926,
-    "verify": 77.926,
-    "opt": 77.926,
-    "emit": 77.926,
-    "drop": 77.926
-   },
-   "samples": 101874,
-   "ok": true,
-   "ingest_peak_mib": 47.285,
-   "feed_peak_mib": 77.66,
-   "peak_mib": 77.66,
-   "ingest_seconds": 0.834,
-   "feed_seconds": 115.414,
-   "error": null,
-   "run_at": "2026-12-05T19:29:08Z"
-  },
-  {
-   "tier": "250k",
-   "lines": 250000,
-   "items": 45258,
-   "arm": "join-batch",
-   "rep": 1,
-   "host": "device",
-   "exit": 0,
-   "maxrss_kb": 102332,
-   "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 102716,
-   "tree_pss_peak_kb": 99322,
-   "rss_samples": 8905,
-   "stage_windows": {
-    "ingest": {
-     "start_at_s": 0.0081,
-     "end_at_s": 0.5513,
-     "seconds": 0.543223,
-     "rss_start_kb": 22,
-     "rss_end_kb": 66,
-     "window_rss_peak_kb": 68832,
-     "window_pss_peak_kb": 65498,
-     "samples": 56
+   "store_scopes": 26126,
+   "store_locals": 42106,
+   "store_strings": 19150,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 17152,
+     "reserved": 17152
     },
-    "feed": {
-     "start_at_s": 0.5513,
-     "end_at_s": 104.5708,
-     "seconds": 104.019508,
-     "rss_start_kb": 66,
-     "rss_end_kb": 97,
-     "window_rss_peak_kb": 102716,
-     "window_pss_peak_kb": 99322,
-     "samples": 8842
+    "body": {
+     "len": 2281660,
+     "reserved": 2281660
+    },
+    "hir": {
+     "len": 9780756,
+     "reserved": 9780756
+    },
+    "types": {
+     "len": 640188,
+     "reserved": 852276
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 3236272,
+     "reserved": 3498352
+    },
+    "strings": {
+     "len": 816654,
+     "reserved": 1327104
     }
    },
-   "elapsed_s": 104.563,
-   "mode": "batch",
-   "llvm_mode": "feed",
-   "context": "reuse",
-   "opt": "O2",
-   "llvm": "23.1.3",
-   "shape": "folded",
-   "bundle_bytes": 22312991,
-   "index_bytes": 1810320,
-   "block_bytes": 20427237,
-   "max_block_bytes": 1549,
-   "held_block_bytes": 20427237,
-   "store_reserved_bytes": 21017768,
-   "store_payload_bytes": 18050038,
-   "store_defs": 45258,
-   "store_hir": 815063,
-   "store_bodies": 26124,
-   "store_stmts": 52243,
+   "store_arenas": {
+    "types": {
+     "entries": 15998,
+     "len": 383952,
+     "capacity": 393216
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 7994,
+     "len": 255808,
+     "capacity": 255808
+    },
+    "defs": {
+     "entries": 45258,
+     "len": 1448256,
+     "capacity": 1448256
+    },
+    "sigs": {
+     "entries": 26127,
+     "len": 418032,
+     "capacity": 418032
+    },
+    "hir": {
+     "entries": 815063,
+     "len": 9780756,
+     "capacity": 9780756
+    },
+    "bodies": {
+     "entries": 26124,
+     "len": 940464,
+     "capacity": 940464
+    },
+    "stmts": {
+     "entries": 52243,
+     "len": 626916,
+     "capacity": 626916
+    },
+    "locals": {
+     "entries": 42106,
+     "len": 505272,
+     "capacity": 505272
+    },
+    "scopes": {
+     "entries": 26126,
+     "len": 209008,
+     "capacity": 209008
+    },
+    "files": {
+     "entries": 2144,
+     "len": 17152,
+     "capacity": 17152
+    },
+    "strings": {
+     "entries": 203854,
+     "len": 203854,
+     "capacity": 327680
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 15998,
+     "capacity": 28672,
+     "held": 255968,
+     "reserved": 458752
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 45258,
+     "capacity": 57344,
+     "held": 905160,
+     "reserved": 1146880
+    },
+    "sigs": {
+     "entries": 26127,
+     "capacity": 28672,
+     "held": 209016,
+     "reserved": 229376
+    },
+    "strings": {
+     "entries": 19150,
+     "capacity": 28672,
+     "held": 612800,
+     "reserved": 999424
+    }
+   },
    "bundle_hir": 815063,
    "bundle_bodies": 26124,
    "bundle_stmts": 52243,
@@ -626,24 +1404,254 @@
    "object_fold": "0xf778ba037b873fcc",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 67.219,
-    "read": 100.309,
-    "decode": 100.309,
-    "build": 100.309,
-    "verify": 100.309,
-    "opt": 100.309,
-    "emit": 100.309,
-    "drop": 100.309
+    "ingest": 44.145,
+    "read": 74.605,
+    "decode": 74.578,
+    "build": 74.605,
+    "verify": 74.605,
+    "opt": 74.605,
+    "emit": 74.605,
+    "drop": 74.605
    },
-   "samples": 92523,
+   "samples": 114231,
    "ok": true,
-   "ingest_peak_mib": 67.055,
-   "feed_peak_mib": 99.934,
-   "peak_mib": 99.934,
-   "ingest_seconds": 0.543,
-   "feed_seconds": 104.02,
+   "ingest_peak_mib": 44.035,
+   "feed_peak_mib": 74.215,
+   "peak_mib": 74.215,
+   "ingest_seconds": 0.5,
+   "feed_seconds": 132.174,
    "error": null,
-   "run_at": "2026-12-05T19:30:52Z"
+   "run_at": "2026-12-06T09:13:30Z"
+  },
+  {
+   "tier": "250k",
+   "lines": 250000,
+   "items": 45258,
+   "arm": "join-batch",
+   "rep": 1,
+   "host": "poopmachine",
+   "exit": 0,
+   "maxrss_kb": 100772,
+   "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
+   "tree_rss_peak_kb": 99576,
+   "tree_pss_peak_kb": 81815,
+   "rss_samples": 19652,
+   "stage_windows": {
+    "ingest": {
+     "start_at_s": 0.0272,
+     "end_at_s": 1.55,
+     "seconds": 1.522832,
+     "rss_start_kb": 22,
+     "rss_end_kb": 63,
+     "window_rss_peak_kb": 65676,
+     "window_pss_peak_kb": 48036,
+     "samples": 122
+    },
+    "feed": {
+     "start_at_s": 1.55,
+     "end_at_s": 262.9088,
+     "seconds": 261.358812,
+     "rss_start_kb": 63,
+     "rss_end_kb": 94,
+     "window_rss_peak_kb": 99576,
+     "window_pss_peak_kb": 81815,
+     "samples": 19525
+    }
+   },
+   "elapsed_s": 262.885,
+   "mode": "batch",
+   "llvm_mode": "feed",
+   "context": "reuse",
+   "opt": "O2",
+   "llvm": "23.1.3",
+   "shape": "folded",
+   "bundle_bytes": 22312991,
+   "index_bytes": 1810320,
+   "block_bytes": 20427237,
+   "max_block_bytes": 1549,
+   "held_block_bytes": 20427237,
+   "store_reserved_bytes": 17757516,
+   "store_payload_bytes": 14789786,
+   "store_defs": 45258,
+   "store_hir": 815063,
+   "store_bodies": 26124,
+   "store_stmts": 52243,
+   "store_scopes": 26126,
+   "store_locals": 42106,
+   "store_strings": 19150,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 17152,
+     "reserved": 17152
+    },
+    "body": {
+     "len": 2281660,
+     "reserved": 2281660
+    },
+    "hir": {
+     "len": 9780756,
+     "reserved": 9780756
+    },
+    "types": {
+     "len": 640188,
+     "reserved": 852276
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 3236272,
+     "reserved": 3498352
+    },
+    "strings": {
+     "len": 816654,
+     "reserved": 1327104
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 15998,
+     "len": 383952,
+     "capacity": 393216
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 7994,
+     "len": 255808,
+     "capacity": 255808
+    },
+    "defs": {
+     "entries": 45258,
+     "len": 1448256,
+     "capacity": 1448256
+    },
+    "sigs": {
+     "entries": 26127,
+     "len": 418032,
+     "capacity": 418032
+    },
+    "hir": {
+     "entries": 815063,
+     "len": 9780756,
+     "capacity": 9780756
+    },
+    "bodies": {
+     "entries": 26124,
+     "len": 940464,
+     "capacity": 940464
+    },
+    "stmts": {
+     "entries": 52243,
+     "len": 626916,
+     "capacity": 626916
+    },
+    "locals": {
+     "entries": 42106,
+     "len": 505272,
+     "capacity": 505272
+    },
+    "scopes": {
+     "entries": 26126,
+     "len": 209008,
+     "capacity": 209008
+    },
+    "files": {
+     "entries": 2144,
+     "len": 17152,
+     "capacity": 17152
+    },
+    "strings": {
+     "entries": 203854,
+     "len": 203854,
+     "capacity": 327680
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 15998,
+     "capacity": 28672,
+     "held": 255968,
+     "reserved": 458752
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 45258,
+     "capacity": 57344,
+     "held": 905160,
+     "reserved": 1146880
+    },
+    "sigs": {
+     "entries": 26127,
+     "capacity": 28672,
+     "held": 209016,
+     "reserved": 229376
+    },
+    "strings": {
+     "entries": 19150,
+     "capacity": 28672,
+     "held": 612800,
+     "reserved": 999424
+    }
+   },
+   "bundle_hir": 815063,
+   "bundle_bodies": 26124,
+   "bundle_stmts": 52243,
+   "fed_items": 45258,
+   "fed_bodies": 26124,
+   "fed_stmts": 52243,
+   "functions": 45258,
+   "objects_emitted": 45258,
+   "object_bytes": 24654408,
+   "function_hash": "0x5611ba6bc9f6d38b",
+   "row_fold": "0x9d9b786ca988b163",
+   "object_fold": "0xf778ba037b873fcc",
+   "stage_peak_mib": {
+    "init": 0.0,
+    "ingest": 64.137,
+    "read": 97.242,
+    "decode": 97.242,
+    "build": 98.52,
+    "verify": 97.242,
+    "opt": 97.242,
+    "emit": 97.242,
+    "drop": 97.242
+   },
+   "samples": 219404,
+   "ok": true,
+   "ingest_peak_mib": 63.812,
+   "feed_peak_mib": 98.41,
+   "peak_mib": 98.41,
+   "ingest_seconds": 1.523,
+   "feed_seconds": 261.359,
+   "error": null,
+   "run_at": "2026-12-06T09:17:53Z"
   },
   {
    "tier": "250k",
@@ -651,36 +1659,36 @@
    "items": 45258,
    "arm": "join-module-batch",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 315992,
+   "maxrss_kb": 352036,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 316644,
-   "tree_pss_peak_kb": 312727,
-   "rss_samples": 92305,
+   "tree_rss_peak_kb": 352516,
+   "tree_pss_peak_kb": 334768,
+   "rss_samples": 107725,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0102,
-     "end_at_s": 0.5795,
-     "seconds": 0.569275,
+     "start_at_s": 0.0323,
+     "end_at_s": 1.3524,
+     "seconds": 1.320066,
      "rss_start_kb": 22,
-     "rss_end_kb": 46,
-     "window_rss_peak_kb": 48592,
-     "window_pss_peak_kb": 45247,
-     "samples": 55
+     "rss_end_kb": 43,
+     "window_rss_peak_kb": 45208,
+     "window_pss_peak_kb": 27576,
+     "samples": 113
     },
     "feed": {
-     "start_at_s": 0.581,
-     "end_at_s": 1190.7993,
-     "seconds": 1190.218317,
-     "rss_start_kb": 46,
-     "rss_end_kb": 290,
-     "window_rss_peak_kb": 316644,
-     "window_pss_peak_kb": 312727,
-     "samples": 92240
+     "start_at_s": 1.3527,
+     "end_at_s": 1366.7704,
+     "seconds": 1365.417693,
+     "rss_start_kb": 43,
+     "rss_end_kb": 321,
+     "window_rss_peak_kb": 352516,
+     "window_pss_peak_kb": 334768,
+     "samples": 107599
     }
    },
-   "elapsed_s": 1190.793,
+   "elapsed_s": 1366.74,
    "mode": "stream",
    "llvm_mode": "batch",
    "context": "reuse",
@@ -692,12 +1700,156 @@
    "block_bytes": 20427237,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 21017768,
-   "store_payload_bytes": 18050038,
+   "store_reserved_bytes": 17757516,
+   "store_payload_bytes": 14789786,
    "store_defs": 45258,
    "store_hir": 815063,
    "store_bodies": 26124,
    "store_stmts": 52243,
+   "store_scopes": 26126,
+   "store_locals": 42106,
+   "store_strings": 19150,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 17152,
+     "reserved": 17152
+    },
+    "body": {
+     "len": 2281660,
+     "reserved": 2281660
+    },
+    "hir": {
+     "len": 9780756,
+     "reserved": 9780756
+    },
+    "types": {
+     "len": 640188,
+     "reserved": 852276
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 3236272,
+     "reserved": 3498352
+    },
+    "strings": {
+     "len": 816654,
+     "reserved": 1327104
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 15998,
+     "len": 383952,
+     "capacity": 393216
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 7994,
+     "len": 255808,
+     "capacity": 255808
+    },
+    "defs": {
+     "entries": 45258,
+     "len": 1448256,
+     "capacity": 1448256
+    },
+    "sigs": {
+     "entries": 26127,
+     "len": 418032,
+     "capacity": 418032
+    },
+    "hir": {
+     "entries": 815063,
+     "len": 9780756,
+     "capacity": 9780756
+    },
+    "bodies": {
+     "entries": 26124,
+     "len": 940464,
+     "capacity": 940464
+    },
+    "stmts": {
+     "entries": 52243,
+     "len": 626916,
+     "capacity": 626916
+    },
+    "locals": {
+     "entries": 42106,
+     "len": 505272,
+     "capacity": 505272
+    },
+    "scopes": {
+     "entries": 26126,
+     "len": 209008,
+     "capacity": 209008
+    },
+    "files": {
+     "entries": 2144,
+     "len": 17152,
+     "capacity": 17152
+    },
+    "strings": {
+     "entries": 203854,
+     "len": 203854,
+     "capacity": 327680
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 15998,
+     "capacity": 28672,
+     "held": 255968,
+     "reserved": 458752
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 45258,
+     "capacity": 57344,
+     "held": 905160,
+     "reserved": 1146880
+    },
+    "sigs": {
+     "entries": 26127,
+     "capacity": 28672,
+     "held": 209016,
+     "reserved": 229376
+    },
+    "strings": {
+     "entries": 19150,
+     "capacity": 28672,
+     "held": 612800,
+     "reserved": 999424
+    }
+   },
    "bundle_hir": 815063,
    "bundle_bodies": 26124,
    "bundle_stmts": 52243,
@@ -712,24 +1864,24 @@
    "object_fold": "0xabc949b5e1bda4d3",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 47.453,
-    "read": 123.562,
-    "decode": 123.047,
-    "build": 123.602,
-    "verify": 123.602,
-    "opt": 309.223,
-    "emit": 298.945,
-    "drop": 299.0
+    "ingest": 44.148,
+    "read": 134.453,
+    "decode": 132.945,
+    "build": 134.777,
+    "verify": 134.781,
+    "opt": 344.254,
+    "emit": 329.996,
+    "drop": 329.996
    },
-   "samples": 1038548,
+   "samples": 1183834,
    "ok": true,
-   "ingest_peak_mib": 47.422,
-   "feed_peak_mib": 308.586,
-   "peak_mib": 308.586,
-   "ingest_seconds": 0.569,
-   "feed_seconds": 1190.218,
+   "ingest_peak_mib": 44.0,
+   "feed_peak_mib": 343.785,
+   "peak_mib": 343.785,
+   "ingest_seconds": 1.32,
+   "feed_seconds": 1365.418,
    "error": null,
-   "run_at": "2026-12-05T19:50:43Z"
+   "run_at": "2026-12-06T09:52:31Z"
   },
   {
    "tier": "1m",
@@ -737,36 +1889,36 @@
    "items": 181069,
    "arm": "join",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 175504,
+   "maxrss_kb": 163056,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 171632,
-   "tree_pss_peak_kb": 154037,
-   "rss_samples": 38866,
+   "tree_rss_peak_kb": 158888,
+   "tree_pss_peak_kb": 141198,
+   "rss_samples": 40688,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0249,
-     "end_at_s": 3.1191,
-     "seconds": 3.094164,
+     "start_at_s": 0.0131,
+     "end_at_s": 2.1409,
+     "seconds": 2.127765,
      "rss_start_kb": 22,
-     "rss_end_kb": 112,
-     "window_rss_peak_kb": 116208,
-     "window_pss_peak_kb": 99039,
-     "samples": 259
+     "rss_end_kb": 100,
+     "window_rss_peak_kb": 103672,
+     "window_pss_peak_kb": 86129,
+     "samples": 187
     },
     "feed": {
-     "start_at_s": 3.1191,
-     "end_at_s": 448.6179,
-     "seconds": 445.498837,
-     "rss_start_kb": 112,
-     "rss_end_kb": 155,
-     "window_rss_peak_kb": 171632,
-     "window_pss_peak_kb": 154037,
-     "samples": 38599
+     "start_at_s": 2.1387,
+     "end_at_s": 533.9203,
+     "seconds": 531.781612,
+     "rss_start_kb": 100,
+     "rss_end_kb": 143,
+     "window_rss_peak_kb": 158888,
+     "window_pss_peak_kb": 141198,
+     "samples": 40493
     }
    },
-   "elapsed_s": 448.595,
+   "elapsed_s": 533.917,
    "mode": "stream",
    "llvm_mode": "feed",
    "context": "reuse",
@@ -778,12 +1930,156 @@
    "block_bytes": 81788979,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 84092408,
-   "store_payload_bytes": 72279166,
+   "store_reserved_bytes": 71046868,
+   "store_payload_bytes": 59233626,
    "store_defs": 181069,
    "store_hir": 3261385,
    "store_bodies": 104526,
    "store_stmts": 209047,
+   "store_scopes": 104528,
+   "store_locals": 168492,
+   "store_strings": 76559,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 68560,
+     "reserved": 68560
+    },
+    "body": {
+     "len": 9129628,
+     "reserved": 9129628
+    },
+    "hir": {
+     "len": 39136620,
+     "reserved": 39136620
+    },
+    "types": {
+     "len": 2559548,
+     "reserved": 3408180
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 12947836,
+     "reserved": 13995248
+    },
+    "strings": {
+     "len": 3322598,
+     "reserved": 5308416
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 63982,
+     "len": 1535568,
+     "capacity": 1572864
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 31986,
+     "len": 1023552,
+     "capacity": 1023552
+    },
+    "defs": {
+     "entries": 181069,
+     "len": 5794208,
+     "capacity": 5794208
+    },
+    "sigs": {
+     "entries": 104529,
+     "len": 1672464,
+     "capacity": 1672464
+    },
+    "hir": {
+     "entries": 3261385,
+     "len": 39136620,
+     "capacity": 39136620
+    },
+    "bodies": {
+     "entries": 104526,
+     "len": 3762936,
+     "capacity": 3762936
+    },
+    "stmts": {
+     "entries": 209047,
+     "len": 2508564,
+     "capacity": 2508564
+    },
+    "locals": {
+     "entries": 168492,
+     "len": 2021904,
+     "capacity": 2021904
+    },
+    "scopes": {
+     "entries": 104528,
+     "len": 836224,
+     "capacity": 836224
+    },
+    "files": {
+     "entries": 8570,
+     "len": 68560,
+     "capacity": 68560
+    },
+    "strings": {
+     "entries": 872710,
+     "len": 872710,
+     "capacity": 1310720
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 63982,
+     "capacity": 114688,
+     "held": 1023712,
+     "reserved": 1835008
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 181069,
+     "capacity": 229376,
+     "held": 3621380,
+     "reserved": 4587520
+    },
+    "sigs": {
+     "entries": 104529,
+     "capacity": 114688,
+     "held": 836232,
+     "reserved": 917504
+    },
+    "strings": {
+     "entries": 76559,
+     "capacity": 114688,
+     "held": 2449888,
+     "reserved": 3997696
+    }
+   },
    "bundle_hir": 3261385,
    "bundle_bodies": 104526,
    "bundle_stmts": 209047,
@@ -797,25 +2093,25 @@
    "row_fold": "0x7d8888c56d2140bc",
    "object_fold": "0xd4873f71de8b4ffe",
    "stage_peak_mib": {
-    "init": 22.027,
-    "ingest": 113.543,
-    "read": 167.586,
-    "decode": 167.586,
-    "build": 167.586,
-    "verify": 167.586,
-    "opt": 171.656,
-    "emit": 167.586,
-    "drop": 167.609
+    "init": 0.0,
+    "ingest": 101.363,
+    "read": 155.164,
+    "decode": 155.164,
+    "build": 155.164,
+    "verify": 155.117,
+    "opt": 159.375,
+    "emit": 155.164,
+    "drop": 155.164
    },
-   "samples": 392237,
+   "samples": 459903,
    "ok": true,
-   "ingest_peak_mib": 113.23,
-   "feed_peak_mib": 171.391,
-   "peak_mib": 171.391,
-   "ingest_seconds": 3.094,
-   "feed_seconds": 445.499,
+   "ingest_peak_mib": 101.145,
+   "feed_peak_mib": 159.234,
+   "peak_mib": 159.234,
+   "ingest_seconds": 2.128,
+   "feed_seconds": 531.782,
    "error": null,
-   "run_at": "2026-12-06T08:24:05Z"
+   "run_at": "2026-12-06T10:15:25Z"
   },
   {
    "tier": "1m",
@@ -823,36 +2119,36 @@
    "items": 181069,
    "arm": "join-fresh",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 148784,
+   "maxrss_kb": 136328,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 149204,
-   "tree_pss_peak_kb": 131586,
-   "rss_samples": 41705,
+   "tree_rss_peak_kb": 136588,
+   "tree_pss_peak_kb": 118836,
+   "rss_samples": 46166,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0131,
-     "end_at_s": 2.5471,
-     "seconds": 2.534016,
+     "start_at_s": 0.025,
+     "end_at_s": 5.4888,
+     "seconds": 5.463775,
      "rss_start_kb": 22,
-     "rss_end_kb": 112,
-     "window_rss_peak_kb": 116352,
-     "window_pss_peak_kb": 98850,
-     "samples": 232
+     "rss_end_kb": 100,
+     "window_rss_peak_kb": 103864,
+     "window_pss_peak_kb": 86259,
+     "samples": 436
     },
     "feed": {
-     "start_at_s": 2.5467,
-     "end_at_s": 487.9491,
-     "seconds": 485.402406,
-     "rss_start_kb": 112,
-     "rss_end_kb": 145,
-     "window_rss_peak_kb": 149204,
-     "window_pss_peak_kb": 131586,
-     "samples": 41456
+     "start_at_s": 5.4888,
+     "end_at_s": 633.608,
+     "seconds": 628.11917,
+     "rss_start_kb": 100,
+     "rss_end_kb": 133,
+     "window_rss_peak_kb": 136588,
+     "window_pss_peak_kb": 118836,
+     "samples": 45722
     }
    },
-   "elapsed_s": 487.938,
+   "elapsed_s": 633.589,
    "mode": "stream",
    "llvm_mode": "feed",
    "context": "fresh",
@@ -864,12 +2160,156 @@
    "block_bytes": 81788979,
    "max_block_bytes": 1549,
    "held_block_bytes": 0,
-   "store_reserved_bytes": 84092408,
-   "store_payload_bytes": 72279166,
+   "store_reserved_bytes": 71046868,
+   "store_payload_bytes": 59233626,
    "store_defs": 181069,
    "store_hir": 3261385,
    "store_bodies": 104526,
    "store_stmts": 209047,
+   "store_scopes": 104528,
+   "store_locals": 168492,
+   "store_strings": 76559,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 68560,
+     "reserved": 68560
+    },
+    "body": {
+     "len": 9129628,
+     "reserved": 9129628
+    },
+    "hir": {
+     "len": 39136620,
+     "reserved": 39136620
+    },
+    "types": {
+     "len": 2559548,
+     "reserved": 3408180
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 12947836,
+     "reserved": 13995248
+    },
+    "strings": {
+     "len": 3322598,
+     "reserved": 5308416
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 63982,
+     "len": 1535568,
+     "capacity": 1572864
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 31986,
+     "len": 1023552,
+     "capacity": 1023552
+    },
+    "defs": {
+     "entries": 181069,
+     "len": 5794208,
+     "capacity": 5794208
+    },
+    "sigs": {
+     "entries": 104529,
+     "len": 1672464,
+     "capacity": 1672464
+    },
+    "hir": {
+     "entries": 3261385,
+     "len": 39136620,
+     "capacity": 39136620
+    },
+    "bodies": {
+     "entries": 104526,
+     "len": 3762936,
+     "capacity": 3762936
+    },
+    "stmts": {
+     "entries": 209047,
+     "len": 2508564,
+     "capacity": 2508564
+    },
+    "locals": {
+     "entries": 168492,
+     "len": 2021904,
+     "capacity": 2021904
+    },
+    "scopes": {
+     "entries": 104528,
+     "len": 836224,
+     "capacity": 836224
+    },
+    "files": {
+     "entries": 8570,
+     "len": 68560,
+     "capacity": 68560
+    },
+    "strings": {
+     "entries": 872710,
+     "len": 872710,
+     "capacity": 1310720
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 63982,
+     "capacity": 114688,
+     "held": 1023712,
+     "reserved": 1835008
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 181069,
+     "capacity": 229376,
+     "held": 3621380,
+     "reserved": 4587520
+    },
+    "sigs": {
+     "entries": 104529,
+     "capacity": 114688,
+     "held": 836232,
+     "reserved": 917504
+    },
+    "strings": {
+     "entries": 76559,
+     "capacity": 114688,
+     "held": 2449888,
+     "reserved": 3997696
+    }
+   },
    "bundle_hir": 3261385,
    "bundle_bodies": 104526,
    "bundle_stmts": 209047,
@@ -884,24 +2324,24 @@
    "object_fold": "0xd4873f71de8b4ffe",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 113.715,
-    "read": 145.707,
-    "decode": 145.684,
-    "build": 145.715,
-    "verify": 145.707,
-    "opt": 145.707,
-    "emit": 145.715,
-    "drop": 145.707
+    "ingest": 101.469,
+    "read": 133.363,
+    "decode": 133.375,
+    "build": 133.387,
+    "verify": 133.387,
+    "opt": 133.395,
+    "emit": 133.395,
+    "drop": 133.395
    },
-   "samples": 425140,
+   "samples": 537376,
    "ok": true,
-   "ingest_peak_mib": 113.297,
-   "feed_peak_mib": 145.297,
-   "peak_mib": 145.297,
-   "ingest_seconds": 2.534,
-   "feed_seconds": 485.402,
+   "ingest_peak_mib": 101.121,
+   "feed_peak_mib": 133.133,
+   "peak_mib": 133.133,
+   "ingest_seconds": 5.464,
+   "feed_seconds": 628.119,
    "error": null,
-   "run_at": "2026-12-06T08:32:13Z"
+   "run_at": "2026-12-06T10:25:59Z"
   },
   {
    "tier": "1m",
@@ -909,36 +2349,36 @@
    "items": 181069,
    "arm": "join-batch",
    "rep": 1,
-   "host": "device",
+   "host": "poopmachine",
    "exit": 0,
-   "maxrss_kb": 247944,
+   "maxrss_kb": 236492,
    "maxrss_instrument": "wait4 ru_maxrss; survives exec, printed beside VmHWM",
-   "tree_rss_peak_kb": 243404,
-   "tree_pss_peak_kb": 230228,
-   "rss_samples": 34825,
+   "tree_rss_peak_kb": 235892,
+   "tree_pss_peak_kb": 218539,
+   "rss_samples": 35809,
    "stage_windows": {
     "ingest": {
-     "start_at_s": 0.0132,
-     "end_at_s": 2.8814,
-     "seconds": 2.868232,
+     "start_at_s": 0.0191,
+     "end_at_s": 3.3149,
+     "seconds": 3.295814,
      "rss_start_kb": 22,
-     "rss_end_kb": 193,
-     "window_rss_peak_kb": 202164,
-     "window_pss_peak_kb": 184677,
-     "samples": 241
+     "rss_end_kb": 180,
+     "window_rss_peak_kb": 189452,
+     "window_pss_peak_kb": 171871,
+     "samples": 265
     },
     "feed": {
-     "start_at_s": 2.8814,
-     "end_at_s": 443.3656,
-     "seconds": 440.484151,
-     "rss_start_kb": 193,
-     "rss_end_kb": 224,
-     "window_rss_peak_kb": 243404,
-     "window_pss_peak_kb": 230228,
-     "samples": 34575
+     "start_at_s": 3.3126,
+     "end_at_s": 418.8517,
+     "seconds": 415.539084,
+     "rss_start_kb": 180,
+     "rss_end_kb": 213,
+     "window_rss_peak_kb": 235892,
+     "window_pss_peak_kb": 218539,
+     "samples": 35532
     }
    },
-   "elapsed_s": 443.354,
+   "elapsed_s": 418.836,
    "mode": "batch",
    "llvm_mode": "feed",
    "context": "reuse",
@@ -950,12 +2390,156 @@
    "block_bytes": 81788979,
    "max_block_bytes": 1549,
    "held_block_bytes": 81788979,
-   "store_reserved_bytes": 84092408,
-   "store_payload_bytes": 72279166,
+   "store_reserved_bytes": 71046868,
+   "store_payload_bytes": 59233626,
    "store_defs": 181069,
    "store_hir": 3261385,
    "store_bodies": 104526,
    "store_stmts": 209047,
+   "store_scopes": 104528,
+   "store_locals": 168492,
+   "store_strings": 76559,
+   "store_hir_node_bytes": 12,
+   "store_rows": {
+    "files": {
+     "len": 68560,
+     "reserved": 68560
+    },
+    "body": {
+     "len": 9129628,
+     "reserved": 9129628
+    },
+    "hir": {
+     "len": 39136620,
+     "reserved": 39136620
+    },
+    "types": {
+     "len": 2559548,
+     "reserved": 3408180
+    },
+    "preds": {
+     "len": 216,
+     "reserved": 216
+    },
+    "def_index": {
+     "len": 12947836,
+     "reserved": 13995248
+    },
+    "strings": {
+     "len": 3322598,
+     "reserved": 5308416
+    }
+   },
+   "store_arenas": {
+    "types": {
+     "entries": 63982,
+     "len": 1535568,
+     "capacity": 1572864
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len": 56,
+     "capacity": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len": 44,
+     "capacity": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len": 216,
+     "capacity": 216
+    },
+    "impls": {
+     "entries": 31986,
+     "len": 1023552,
+     "capacity": 1023552
+    },
+    "defs": {
+     "entries": 181069,
+     "len": 5794208,
+     "capacity": 5794208
+    },
+    "sigs": {
+     "entries": 104529,
+     "len": 1672464,
+     "capacity": 1672464
+    },
+    "hir": {
+     "entries": 3261385,
+     "len": 39136620,
+     "capacity": 39136620
+    },
+    "bodies": {
+     "entries": 104526,
+     "len": 3762936,
+     "capacity": 3762936
+    },
+    "stmts": {
+     "entries": 209047,
+     "len": 2508564,
+     "capacity": 2508564
+    },
+    "locals": {
+     "entries": 168492,
+     "len": 2021904,
+     "capacity": 2021904
+    },
+    "scopes": {
+     "entries": 104528,
+     "len": 836224,
+     "capacity": 836224
+    },
+    "files": {
+     "entries": 8570,
+     "len": 68560,
+     "capacity": 68560
+    },
+    "strings": {
+     "entries": 872710,
+     "len": 872710,
+     "capacity": 1310720
+    }
+   },
+   "store_interners": {
+    "types": {
+     "entries": 63982,
+     "capacity": 114688,
+     "held": 1023712,
+     "reserved": 1835008
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held": 168,
+     "reserved": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held": 0,
+     "reserved": 0
+    },
+    "defs": {
+     "entries": 181069,
+     "capacity": 229376,
+     "held": 3621380,
+     "reserved": 4587520
+    },
+    "sigs": {
+     "entries": 104529,
+     "capacity": 114688,
+     "held": 836232,
+     "reserved": 917504
+    },
+    "strings": {
+     "entries": 76559,
+     "capacity": 114688,
+     "held": 2449888,
+     "reserved": 3997696
+    }
+   },
    "bundle_hir": 3261385,
    "bundle_bodies": 104526,
    "bundle_stmts": 209047,
@@ -970,31 +2554,31 @@
    "object_fold": "0xd4873f71de8b4ffe",
    "stage_peak_mib": {
     "init": 0.0,
-    "ingest": 197.426,
-    "read": 236.371,
-    "decode": 236.371,
-    "build": 236.371,
-    "verify": 236.371,
-    "opt": 241.699,
-    "emit": 236.371,
-    "drop": 236.371
+    "ingest": 185.012,
+    "read": 225.246,
+    "decode": 225.246,
+    "build": 225.246,
+    "verify": 225.246,
+    "opt": 231.281,
+    "emit": 225.246,
+    "drop": 225.246
    },
-   "samples": 386891,
+   "samples": 368922,
    "ok": true,
-   "ingest_peak_mib": 197.07,
-   "feed_peak_mib": 242.133,
-   "peak_mib": 242.133,
-   "ingest_seconds": 2.868,
-   "feed_seconds": 440.484,
+   "ingest_peak_mib": 184.762,
+   "feed_peak_mib": 230.949,
+   "peak_mib": 230.949,
+   "ingest_seconds": 3.296,
+   "feed_seconds": 415.539,
    "error": null,
-   "run_at": "2026-12-06T08:39:37Z"
+   "run_at": "2026-12-06T10:32:58Z"
   }
  ],
  "checks": [
   {
    "tier": "100k",
    "lines": 100000,
-   "host": "device",
+   "host": "poopmachine",
    "items": 18086,
    "store_sha256": "e2df5333d052b8228e0c5f45ea4cc5de9f8fc6d43d8ca8c19d87388f3c75cdd2",
    "store_sha256_target_shape": "e2df5333d052b8228e0c5f45ea4cc5de9f8fc6d43d8ca8c19d87388f3c75cdd2",
@@ -1052,13 +2636,13 @@
    "feed_objects_sha256": "04429db82d6281dd9e1f96a64ea2b65068459f3cbed62c868f0eb0b69546cc38",
    "same_functions": true,
    "same_rows": true,
-   "gates_ok": true,
-   "same_objects": true
+   "same_objects": true,
+   "gates_ok": true
   },
   {
    "tier": "250k",
    "lines": 250000,
-   "host": "device",
+   "host": "poopmachine",
    "items": 45258,
    "store_sha256": "eac07397089f9f674b9b7804f7999d83692196e3373f0e519733a428bb5282e2",
    "store_sha256_target_shape": "eac07397089f9f674b9b7804f7999d83692196e3373f0e519733a428bb5282e2",
@@ -1116,13 +2700,13 @@
    "feed_objects_sha256": "c6ed7edca9cbc7a41dd219b17888788e75f96991ea424f1cb7edf6da99f5facf",
    "same_functions": true,
    "same_rows": true,
-   "gates_ok": true,
-   "same_objects": true
+   "same_objects": true,
+   "gates_ok": true
   },
   {
    "tier": "1m",
    "lines": 1000000,
-   "host": "device",
+   "host": "poopmachine",
    "items": 181069,
    "store_sha256": "8a7b9b98095985c34df0ebe8dcfdbbc5585a9394e5518e44e909182c6c1f10c7",
    "store_sha256_target_shape": "8a7b9b98095985c34df0ebe8dcfdbbc5585a9394e5518e44e909182c6c1f10c7",
@@ -1180,8 +2764,8 @@
    "feed_objects_sha256": "ee7b95f534e82c13d468c7a141dd3b4597c5049c0bfd09a40fa75b0091c34fad",
    "same_functions": true,
    "same_rows": true,
-   "gates_ok": true,
-   "same_objects": true
+   "same_objects": true,
+   "gates_ok": true
   }
  ],
  "summary": {
@@ -1190,57 +2774,469 @@
     "tier": "100k",
     "lines": 100000,
     "files": 858,
-    "host": "device",
+    "host": "poopmachine",
     "llvm": "23.1.3",
     "items": 18086,
     "arms": {
      "join": {
       "reps": 1,
-      "ingest_mib": 33.414,
-      "feed_mib": 65.527,
-      "composed_mib": 65.527,
-      "tree_pss_peak_mib": 62.484,
-      "store_reserved_mib": 8.005,
+      "ingest_mib": 32.379,
+      "feed_mib": 64.555,
+      "composed_mib": 64.555,
+      "tree_pss_peak_mib": 47.429,
+      "store_reserved_mib": 6.763,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 6864,
+        "reserved": 6864
+       },
+       "body": {
+        "len": 911580,
+        "reserved": 911580
+       },
+       "hir": {
+        "len": 3907572,
+        "reserved": 3907572
+       },
+       "types": {
+        "len": 256188,
+        "reserved": 311604
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 1293264,
+        "reserved": 1536144
+       },
+       "strings": {
+        "len": 322712,
+        "reserved": 417792
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 6398,
+        "len": 153552,
+        "capacity": 196608
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 3194,
+        "len": 102208,
+        "capacity": 102208
+       },
+       "defs": {
+        "entries": 18086,
+        "len": 578752,
+        "capacity": 578752
+       },
+       "sigs": {
+        "entries": 10441,
+        "len": 167056,
+        "capacity": 167056
+       },
+       "hir": {
+        "entries": 325631,
+        "len": 3907572,
+        "capacity": 3907572
+       },
+       "bodies": {
+        "entries": 10438,
+        "len": 375768,
+        "capacity": 375768
+       },
+       "stmts": {
+        "entries": 20871,
+        "len": 250452,
+        "capacity": 250452
+       },
+       "locals": {
+        "entries": 16820,
+        "len": 201840,
+        "capacity": 201840
+       },
+       "scopes": {
+        "entries": 10440,
+        "len": 83520,
+        "capacity": 83520
+       },
+       "files": {
+        "entries": 858,
+        "len": 6864,
+        "capacity": 6864
+       },
+       "strings": {
+        "entries": 77464,
+        "len": 77464,
+        "capacity": 81920
+       }
+      },
       "items": 18086,
       "objects": 18086,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-fresh": {
       "reps": 1,
-      "ingest_mib": 33.449,
-      "feed_mib": 63.707,
-      "composed_mib": 63.707,
-      "tree_pss_peak_mib": 60.503,
-      "store_reserved_mib": 8.005,
+      "ingest_mib": 32.32,
+      "feed_mib": 62.742,
+      "composed_mib": 62.742,
+      "tree_pss_peak_mib": 45.685,
+      "store_reserved_mib": 6.763,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 6864,
+        "reserved": 6864
+       },
+       "body": {
+        "len": 911580,
+        "reserved": 911580
+       },
+       "hir": {
+        "len": 3907572,
+        "reserved": 3907572
+       },
+       "types": {
+        "len": 256188,
+        "reserved": 311604
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 1293264,
+        "reserved": 1536144
+       },
+       "strings": {
+        "len": 322712,
+        "reserved": 417792
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 6398,
+        "len": 153552,
+        "capacity": 196608
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 3194,
+        "len": 102208,
+        "capacity": 102208
+       },
+       "defs": {
+        "entries": 18086,
+        "len": 578752,
+        "capacity": 578752
+       },
+       "sigs": {
+        "entries": 10441,
+        "len": 167056,
+        "capacity": 167056
+       },
+       "hir": {
+        "entries": 325631,
+        "len": 3907572,
+        "capacity": 3907572
+       },
+       "bodies": {
+        "entries": 10438,
+        "len": 375768,
+        "capacity": 375768
+       },
+       "stmts": {
+        "entries": 20871,
+        "len": 250452,
+        "capacity": 250452
+       },
+       "locals": {
+        "entries": 16820,
+        "len": 201840,
+        "capacity": 201840
+       },
+       "scopes": {
+        "entries": 10440,
+        "len": 83520,
+        "capacity": 83520
+       },
+       "files": {
+        "entries": 858,
+        "len": 6864,
+        "capacity": 6864
+       },
+       "strings": {
+        "entries": 77464,
+        "len": 77464,
+        "capacity": 81920
+       }
+      },
       "items": 18086,
       "objects": 18086,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-batch": {
       "reps": 1,
-      "ingest_mib": 41.055,
-      "feed_mib": 71.27,
-      "composed_mib": 71.27,
-      "tree_pss_peak_mib": 68.019,
-      "store_reserved_mib": 8.005,
+      "ingest_mib": 39.926,
+      "feed_mib": 70.59,
+      "composed_mib": 70.59,
+      "tree_pss_peak_mib": 53.485,
+      "store_reserved_mib": 6.763,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 6864,
+        "reserved": 6864
+       },
+       "body": {
+        "len": 911580,
+        "reserved": 911580
+       },
+       "hir": {
+        "len": 3907572,
+        "reserved": 3907572
+       },
+       "types": {
+        "len": 256188,
+        "reserved": 311604
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 1293264,
+        "reserved": 1536144
+       },
+       "strings": {
+        "len": 322712,
+        "reserved": 417792
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 6398,
+        "len": 153552,
+        "capacity": 196608
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 3194,
+        "len": 102208,
+        "capacity": 102208
+       },
+       "defs": {
+        "entries": 18086,
+        "len": 578752,
+        "capacity": 578752
+       },
+       "sigs": {
+        "entries": 10441,
+        "len": 167056,
+        "capacity": 167056
+       },
+       "hir": {
+        "entries": 325631,
+        "len": 3907572,
+        "capacity": 3907572
+       },
+       "bodies": {
+        "entries": 10438,
+        "len": 375768,
+        "capacity": 375768
+       },
+       "stmts": {
+        "entries": 20871,
+        "len": 250452,
+        "capacity": 250452
+       },
+       "locals": {
+        "entries": 16820,
+        "len": 201840,
+        "capacity": 201840
+       },
+       "scopes": {
+        "entries": 10440,
+        "len": 83520,
+        "capacity": 83520
+       },
+       "files": {
+        "entries": 858,
+        "len": 6864,
+        "capacity": 6864
+       },
+       "strings": {
+        "entries": 77464,
+        "len": 77464,
+        "capacity": 81920
+       }
+      },
       "items": 18086,
       "objects": 18086,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-module-batch": {
       "reps": 1,
-      "ingest_mib": 33.207,
-      "feed_mib": 170.762,
-      "composed_mib": 170.762,
-      "tree_pss_peak_mib": 167.822,
-      "store_reserved_mib": 8.005,
+      "ingest_mib": 32.336,
+      "feed_mib": 169.926,
+      "composed_mib": 169.926,
+      "tree_pss_peak_mib": 152.798,
+      "store_reserved_mib": 6.763,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 6864,
+        "reserved": 6864
+       },
+       "body": {
+        "len": 911580,
+        "reserved": 911580
+       },
+       "hir": {
+        "len": 3907572,
+        "reserved": 3907572
+       },
+       "types": {
+        "len": 256188,
+        "reserved": 311604
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 1293264,
+        "reserved": 1536144
+       },
+       "strings": {
+        "len": 322712,
+        "reserved": 417792
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 6398,
+        "len": 153552,
+        "capacity": 196608
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 3194,
+        "len": 102208,
+        "capacity": 102208
+       },
+       "defs": {
+        "entries": 18086,
+        "len": 578752,
+        "capacity": 578752
+       },
+       "sigs": {
+        "entries": 10441,
+        "len": 167056,
+        "capacity": 167056
+       },
+       "hir": {
+        "entries": 325631,
+        "len": 3907572,
+        "capacity": 3907572
+       },
+       "bodies": {
+        "entries": 10438,
+        "len": 375768,
+        "capacity": 375768
+       },
+       "stmts": {
+        "entries": 20871,
+        "len": 250452,
+        "capacity": 250452
+       },
+       "locals": {
+        "entries": 16820,
+        "len": 201840,
+        "capacity": 201840
+       },
+       "scopes": {
+        "entries": 10440,
+        "len": 83520,
+        "capacity": 83520
+       },
+       "files": {
+        "entries": 858,
+        "len": 6864,
+        "capacity": 6864
+       },
+       "strings": {
+        "entries": 77464,
+        "len": 77464,
+        "capacity": 81920
+       }
+      },
       "items": 18086,
       "objects": 1,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      }
     }
    },
@@ -1248,57 +3244,469 @@
     "tier": "250k",
     "lines": 250000,
     "files": 2144,
-    "host": "device",
+    "host": "poopmachine",
     "llvm": "23.1.3",
     "items": 45258,
     "arms": {
      "join": {
       "reps": 1,
-      "ingest_mib": 47.219,
-      "feed_mib": 83.941,
-      "composed_mib": 83.941,
-      "tree_pss_peak_mib": 79.668,
-      "store_reserved_mib": 20.044,
+      "ingest_mib": 44.051,
+      "feed_mib": 81.055,
+      "composed_mib": 81.055,
+      "tree_pss_peak_mib": 62.936,
+      "store_reserved_mib": 16.935,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 17152,
+        "reserved": 17152
+       },
+       "body": {
+        "len": 2281660,
+        "reserved": 2281660
+       },
+       "hir": {
+        "len": 9780756,
+        "reserved": 9780756
+       },
+       "types": {
+        "len": 640188,
+        "reserved": 852276
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 3236272,
+        "reserved": 3498352
+       },
+       "strings": {
+        "len": 816654,
+        "reserved": 1327104
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 15998,
+        "len": 383952,
+        "capacity": 393216
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 7994,
+        "len": 255808,
+        "capacity": 255808
+       },
+       "defs": {
+        "entries": 45258,
+        "len": 1448256,
+        "capacity": 1448256
+       },
+       "sigs": {
+        "entries": 26127,
+        "len": 418032,
+        "capacity": 418032
+       },
+       "hir": {
+        "entries": 815063,
+        "len": 9780756,
+        "capacity": 9780756
+       },
+       "bodies": {
+        "entries": 26124,
+        "len": 940464,
+        "capacity": 940464
+       },
+       "stmts": {
+        "entries": 52243,
+        "len": 626916,
+        "capacity": 626916
+       },
+       "locals": {
+        "entries": 42106,
+        "len": 505272,
+        "capacity": 505272
+       },
+       "scopes": {
+        "entries": 26126,
+        "len": 209008,
+        "capacity": 209008
+       },
+       "files": {
+        "entries": 2144,
+        "len": 17152,
+        "capacity": 17152
+       },
+       "strings": {
+        "entries": 203854,
+        "len": 203854,
+        "capacity": 327680
+       }
+      },
       "items": 45258,
       "objects": 45258,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-fresh": {
       "reps": 1,
-      "ingest_mib": 47.285,
-      "feed_mib": 77.66,
-      "composed_mib": 77.66,
-      "tree_pss_peak_mib": 74.631,
-      "store_reserved_mib": 20.044,
+      "ingest_mib": 44.035,
+      "feed_mib": 74.215,
+      "composed_mib": 74.215,
+      "tree_pss_peak_mib": 57.315,
+      "store_reserved_mib": 16.935,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 17152,
+        "reserved": 17152
+       },
+       "body": {
+        "len": 2281660,
+        "reserved": 2281660
+       },
+       "hir": {
+        "len": 9780756,
+        "reserved": 9780756
+       },
+       "types": {
+        "len": 640188,
+        "reserved": 852276
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 3236272,
+        "reserved": 3498352
+       },
+       "strings": {
+        "len": 816654,
+        "reserved": 1327104
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 15998,
+        "len": 383952,
+        "capacity": 393216
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 7994,
+        "len": 255808,
+        "capacity": 255808
+       },
+       "defs": {
+        "entries": 45258,
+        "len": 1448256,
+        "capacity": 1448256
+       },
+       "sigs": {
+        "entries": 26127,
+        "len": 418032,
+        "capacity": 418032
+       },
+       "hir": {
+        "entries": 815063,
+        "len": 9780756,
+        "capacity": 9780756
+       },
+       "bodies": {
+        "entries": 26124,
+        "len": 940464,
+        "capacity": 940464
+       },
+       "stmts": {
+        "entries": 52243,
+        "len": 626916,
+        "capacity": 626916
+       },
+       "locals": {
+        "entries": 42106,
+        "len": 505272,
+        "capacity": 505272
+       },
+       "scopes": {
+        "entries": 26126,
+        "len": 209008,
+        "capacity": 209008
+       },
+       "files": {
+        "entries": 2144,
+        "len": 17152,
+        "capacity": 17152
+       },
+       "strings": {
+        "entries": 203854,
+        "len": 203854,
+        "capacity": 327680
+       }
+      },
       "items": 45258,
       "objects": 45258,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-batch": {
       "reps": 1,
-      "ingest_mib": 67.055,
-      "feed_mib": 99.934,
-      "composed_mib": 99.934,
-      "tree_pss_peak_mib": 96.994,
-      "store_reserved_mib": 20.044,
+      "ingest_mib": 63.812,
+      "feed_mib": 98.41,
+      "composed_mib": 98.41,
+      "tree_pss_peak_mib": 79.897,
+      "store_reserved_mib": 16.935,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 17152,
+        "reserved": 17152
+       },
+       "body": {
+        "len": 2281660,
+        "reserved": 2281660
+       },
+       "hir": {
+        "len": 9780756,
+        "reserved": 9780756
+       },
+       "types": {
+        "len": 640188,
+        "reserved": 852276
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 3236272,
+        "reserved": 3498352
+       },
+       "strings": {
+        "len": 816654,
+        "reserved": 1327104
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 15998,
+        "len": 383952,
+        "capacity": 393216
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 7994,
+        "len": 255808,
+        "capacity": 255808
+       },
+       "defs": {
+        "entries": 45258,
+        "len": 1448256,
+        "capacity": 1448256
+       },
+       "sigs": {
+        "entries": 26127,
+        "len": 418032,
+        "capacity": 418032
+       },
+       "hir": {
+        "entries": 815063,
+        "len": 9780756,
+        "capacity": 9780756
+       },
+       "bodies": {
+        "entries": 26124,
+        "len": 940464,
+        "capacity": 940464
+       },
+       "stmts": {
+        "entries": 52243,
+        "len": 626916,
+        "capacity": 626916
+       },
+       "locals": {
+        "entries": 42106,
+        "len": 505272,
+        "capacity": 505272
+       },
+       "scopes": {
+        "entries": 26126,
+        "len": 209008,
+        "capacity": 209008
+       },
+       "files": {
+        "entries": 2144,
+        "len": 17152,
+        "capacity": 17152
+       },
+       "strings": {
+        "entries": 203854,
+        "len": 203854,
+        "capacity": 327680
+       }
+      },
       "items": 45258,
       "objects": 45258,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-module-batch": {
       "reps": 1,
-      "ingest_mib": 47.422,
-      "feed_mib": 308.586,
-      "composed_mib": 308.586,
-      "tree_pss_peak_mib": 305.397,
-      "store_reserved_mib": 20.044,
+      "ingest_mib": 44.0,
+      "feed_mib": 343.785,
+      "composed_mib": 343.785,
+      "tree_pss_peak_mib": 326.922,
+      "store_reserved_mib": 16.935,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 17152,
+        "reserved": 17152
+       },
+       "body": {
+        "len": 2281660,
+        "reserved": 2281660
+       },
+       "hir": {
+        "len": 9780756,
+        "reserved": 9780756
+       },
+       "types": {
+        "len": 640188,
+        "reserved": 852276
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 3236272,
+        "reserved": 3498352
+       },
+       "strings": {
+        "len": 816654,
+        "reserved": 1327104
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 15998,
+        "len": 383952,
+        "capacity": 393216
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 7994,
+        "len": 255808,
+        "capacity": 255808
+       },
+       "defs": {
+        "entries": 45258,
+        "len": 1448256,
+        "capacity": 1448256
+       },
+       "sigs": {
+        "entries": 26127,
+        "len": 418032,
+        "capacity": 418032
+       },
+       "hir": {
+        "entries": 815063,
+        "len": 9780756,
+        "capacity": 9780756
+       },
+       "bodies": {
+        "entries": 26124,
+        "len": 940464,
+        "capacity": 940464
+       },
+       "stmts": {
+        "entries": 52243,
+        "len": 626916,
+        "capacity": 626916
+       },
+       "locals": {
+        "entries": 42106,
+        "len": 505272,
+        "capacity": 505272
+       },
+       "scopes": {
+        "entries": 26126,
+        "len": 209008,
+        "capacity": 209008
+       },
+       "files": {
+        "entries": 2144,
+        "len": 17152,
+        "capacity": 17152
+       },
+       "strings": {
+        "entries": 203854,
+        "len": 203854,
+        "capacity": 327680
+       }
+      },
       "items": 45258,
       "objects": 1,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      }
     }
    },
@@ -1306,55 +3714,364 @@
     "tier": "1m",
     "lines": 1000000,
     "files": 8570,
-    "host": "device",
+    "host": "poopmachine",
     "llvm": "23.1.3",
     "items": 181069,
     "arms": {
      "join": {
       "reps": 1,
-      "ingest_mib": 113.23,
-      "feed_mib": 171.391,
-      "composed_mib": 171.391,
-      "tree_pss_peak_mib": 150.427,
-      "store_reserved_mib": 80.197,
+      "ingest_mib": 101.145,
+      "feed_mib": 159.234,
+      "composed_mib": 159.234,
+      "tree_pss_peak_mib": 137.889,
+      "store_reserved_mib": 67.756,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 68560,
+        "reserved": 68560
+       },
+       "body": {
+        "len": 9129628,
+        "reserved": 9129628
+       },
+       "hir": {
+        "len": 39136620,
+        "reserved": 39136620
+       },
+       "types": {
+        "len": 2559548,
+        "reserved": 3408180
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 12947836,
+        "reserved": 13995248
+       },
+       "strings": {
+        "len": 3322598,
+        "reserved": 5308416
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 63982,
+        "len": 1535568,
+        "capacity": 1572864
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 31986,
+        "len": 1023552,
+        "capacity": 1023552
+       },
+       "defs": {
+        "entries": 181069,
+        "len": 5794208,
+        "capacity": 5794208
+       },
+       "sigs": {
+        "entries": 104529,
+        "len": 1672464,
+        "capacity": 1672464
+       },
+       "hir": {
+        "entries": 3261385,
+        "len": 39136620,
+        "capacity": 39136620
+       },
+       "bodies": {
+        "entries": 104526,
+        "len": 3762936,
+        "capacity": 3762936
+       },
+       "stmts": {
+        "entries": 209047,
+        "len": 2508564,
+        "capacity": 2508564
+       },
+       "locals": {
+        "entries": 168492,
+        "len": 2021904,
+        "capacity": 2021904
+       },
+       "scopes": {
+        "entries": 104528,
+        "len": 836224,
+        "capacity": 836224
+       },
+       "files": {
+        "entries": 8570,
+        "len": 68560,
+        "capacity": 68560
+       },
+       "strings": {
+        "entries": 872710,
+        "len": 872710,
+        "capacity": 1310720
+       }
+      },
       "items": 181069,
       "objects": 181069,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-fresh": {
       "reps": 1,
-      "ingest_mib": 113.297,
-      "feed_mib": 145.297,
-      "composed_mib": 145.297,
-      "tree_pss_peak_mib": 128.502,
-      "store_reserved_mib": 80.197,
+      "ingest_mib": 101.121,
+      "feed_mib": 133.133,
+      "composed_mib": 133.133,
+      "tree_pss_peak_mib": 116.051,
+      "store_reserved_mib": 67.756,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 68560,
+        "reserved": 68560
+       },
+       "body": {
+        "len": 9129628,
+        "reserved": 9129628
+       },
+       "hir": {
+        "len": 39136620,
+        "reserved": 39136620
+       },
+       "types": {
+        "len": 2559548,
+        "reserved": 3408180
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 12947836,
+        "reserved": 13995248
+       },
+       "strings": {
+        "len": 3322598,
+        "reserved": 5308416
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 63982,
+        "len": 1535568,
+        "capacity": 1572864
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 31986,
+        "len": 1023552,
+        "capacity": 1023552
+       },
+       "defs": {
+        "entries": 181069,
+        "len": 5794208,
+        "capacity": 5794208
+       },
+       "sigs": {
+        "entries": 104529,
+        "len": 1672464,
+        "capacity": 1672464
+       },
+       "hir": {
+        "entries": 3261385,
+        "len": 39136620,
+        "capacity": 39136620
+       },
+       "bodies": {
+        "entries": 104526,
+        "len": 3762936,
+        "capacity": 3762936
+       },
+       "stmts": {
+        "entries": 209047,
+        "len": 2508564,
+        "capacity": 2508564
+       },
+       "locals": {
+        "entries": 168492,
+        "len": 2021904,
+        "capacity": 2021904
+       },
+       "scopes": {
+        "entries": 104528,
+        "len": 836224,
+        "capacity": 836224
+       },
+       "files": {
+        "entries": 8570,
+        "len": 68560,
+        "capacity": 68560
+       },
+       "strings": {
+        "entries": 872710,
+        "len": 872710,
+        "capacity": 1310720
+       }
+      },
       "items": 181069,
       "objects": 181069,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      },
      "join-batch": {
       "reps": 1,
-      "ingest_mib": 197.07,
-      "feed_mib": 242.133,
-      "composed_mib": 242.133,
-      "tree_pss_peak_mib": 224.832,
-      "store_reserved_mib": 80.197,
+      "ingest_mib": 184.762,
+      "feed_mib": 230.949,
+      "composed_mib": 230.949,
+      "tree_pss_peak_mib": 213.417,
+      "store_reserved_mib": 67.756,
+      "hir_node_b": 12,
+      "store_rows": {
+       "files": {
+        "len": 68560,
+        "reserved": 68560
+       },
+       "body": {
+        "len": 9129628,
+        "reserved": 9129628
+       },
+       "hir": {
+        "len": 39136620,
+        "reserved": 39136620
+       },
+       "types": {
+        "len": 2559548,
+        "reserved": 3408180
+       },
+       "preds": {
+        "len": 216,
+        "reserved": 216
+       },
+       "def_index": {
+        "len": 12947836,
+        "reserved": 13995248
+       },
+       "strings": {
+        "len": 3322598,
+        "reserved": 5308416
+       }
+      },
+      "store_arenas": {
+       "types": {
+        "entries": 63982,
+        "len": 1535568,
+        "capacity": 1572864
+       },
+       "arg_slices": {
+        "entries": 7,
+        "len": 56,
+        "capacity": 64
+       },
+       "arg_elems": {
+        "entries": 11,
+        "len": 44,
+        "capacity": 64
+       },
+       "preds": {
+        "entries": 9,
+        "len": 216,
+        "capacity": 216
+       },
+       "impls": {
+        "entries": 31986,
+        "len": 1023552,
+        "capacity": 1023552
+       },
+       "defs": {
+        "entries": 181069,
+        "len": 5794208,
+        "capacity": 5794208
+       },
+       "sigs": {
+        "entries": 104529,
+        "len": 1672464,
+        "capacity": 1672464
+       },
+       "hir": {
+        "entries": 3261385,
+        "len": 39136620,
+        "capacity": 39136620
+       },
+       "bodies": {
+        "entries": 104526,
+        "len": 3762936,
+        "capacity": 3762936
+       },
+       "stmts": {
+        "entries": 209047,
+        "len": 2508564,
+        "capacity": 2508564
+       },
+       "locals": {
+        "entries": 168492,
+        "len": 2021904,
+        "capacity": 2021904
+       },
+       "scopes": {
+        "entries": 104528,
+        "len": 836224,
+        "capacity": 836224
+       },
+       "files": {
+        "entries": 8570,
+        "len": 68560,
+        "capacity": 68560
+       },
+       "strings": {
+        "entries": 872710,
+        "len": 872710,
+        "capacity": 1310720
+       }
+      },
       "items": 181069,
       "objects": 181069,
       "llvm": "23.1.3",
-      "host": "device"
+      "host": "poopmachine"
      }
     }
    }
   ],
   "slopes": {
-   "device \u00b7 LLVM 23.1.3": {
+   "poopmachine \u00b7 LLVM 23.1.3": {
     "join": {
-     "mib_per_kitem": 0.6477,
+     "mib_per_kitem": 0.5792,
      "model": "least squares over (items, composed MiB at VmHWM)",
-     "max_abs_residual_mib": 0.444,
+     "max_abs_residual_mib": 0.415,
      "rungs": [
       "100k",
       "250k",
@@ -1362,9 +4079,9 @@
      ]
     },
     "join-fresh": {
-     "mib_per_kitem": 0.4998,
+     "mib_per_kitem": 0.4325,
      "model": "least squares over (items, composed MiB at VmHWM)",
-     "max_abs_residual_mib": 0.204,
+     "max_abs_residual_mib": 0.152,
      "rungs": [
       "100k",
       "250k",
@@ -1372,9 +4089,9 @@
      ]
     },
     "join-batch": {
-     "mib_per_kitem": 1.0479,
+     "mib_per_kitem": 0.9813,
      "model": "least squares over (items, composed MiB at VmHWM)",
-     "max_abs_residual_mib": 0.104,
+     "max_abs_residual_mib": 0.63,
      "rungs": [
       "100k",
       "250k",
@@ -1382,7 +4099,7 @@
      ]
     },
     "join-module-batch": {
-     "mib_per_kitem": 5.0723,
+     "mib_per_kitem": 6.3985,
      "model": "least squares over (items, composed MiB at VmHWM)",
      "max_abs_residual_mib": 0.0,
      "rungs": [
@@ -1391,7 +4108,7 @@
      ]
     },
     "store": {
-     "mib_per_kitem": 0.4429,
+     "mib_per_kitem": 0.3742,
      "model": "least squares over (items, store reserved MiB)",
      "max_abs_residual_mib": 0.002,
      "rungs": [
@@ -1404,7 +4121,7 @@
   },
   "series": [
    {
-    "host": "device",
+    "host": "poopmachine",
     "llvm": "23.1.3",
     "tiers": [
      "100k",
