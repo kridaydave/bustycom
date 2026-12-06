@@ -269,8 +269,12 @@ class Fingerprint(unittest.TestCase):
         self.assertIn("error", json.loads(out.stdout))
 
     def test_partial_run_refuses_to_drop_committed_rungs(self):
+        # The guard is about the rungs *this host* already holds, and CI labels
+        # itself `ci` while the committed artifact is a device run, so the host
+        # is named here rather than inherited from wherever the test runs.
         out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "measure.py"), "run",
-                              "--rungs", "tier-10k"], capture_output=True, text=True, cwd=ROOT)
+                              "--rungs", "tier-10k"], capture_output=True, text=True, cwd=ROOT,
+                             env=dict(os.environ, DENOM_HOST_LABEL="device"))
         self.assertEqual(out.returncode, 2)
         self.assertIn("refusing to drop committed rungs", json.loads(out.stdout)["error"])
 
