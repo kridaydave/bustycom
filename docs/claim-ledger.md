@@ -439,6 +439,28 @@ pair on a no-trim allocator — four rounds per device rung, one per Colab rung.
 | TB-6 | the three arms at a rung are one crate but for `src/prelude.rs`: the prelude-free digest is the same bytes in all three | `cells[].code_sha256` (identical), `prelude_sha256` and `tree_digest` (distinct) | measured (digests recorded at generation) | same test, `test_the_arms_at_a_rung_are_one_crate_but_the_prelude` |
 
 
+### `experiments/denominator` — the denominator for the 10x bar (2026-12-06)
+
+The ruler the compiler programme is measured against: what rustc costs, as a
+process, on the fixture ladder and on `kridaydave/blueline`. Every block on that
+page is rendered from `results/denominator.json`, each peak must equal the
+maximum of the 10 ms curve the artifact names, and a number in the prose that no
+block publishes fails `test_denominator` inside `./busty selftest`.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| DN-1 | "blueline at `aeb21c7`, `Cargo.lock` sha256 `18ca91c2…`" | `results/denominator.json` `pin` | measured (the sha is read, not typed) | `python3 -c "import json;print(json.load(open('experiments/denominator/results/denominator.json'))['pin'])"` |
+| DN-2 | ladder peaks at 10k/50k/100k/250k: tree PSS **208.6 / 634.0 / 1048.7 / 2231.4 MiB** (ΣVmHWM 211.3 / 641.5 / 1059.2 / 2232.6) | `rungs[]` where `kind == "fixture"`, `peaks.tree_pss_kb` / `peaks.sum_vmhwm_kb`, each equal to its curve's maximum | measured | `./experiments/denominator/scripts/measure.py check` |
+| DN-3 | "**8.34 MiB/kLOC**, b = 179.9 MiB, max residual **25.9%** over 4 measured rows" | `README` block `ladder`; `slope()` over the measured rungs only, residual printed per row | measured (fit; the residual is printed because the 10k rung is floor-dominated) | `python3 experiments/denominator/scripts/measure.py render` |
+| DN-4 | blueline dev **1095.1 MiB** tree PSS / **1406.0** ΣVmHWM; release **1091.2** / **1396.5**; `wait4` maxrss 688 / 725 MiB | `rungs[]` where `kind == "cargo"`: `peaks.tree_pss_kb`, `peaks.sum_vmhwm_kb`, `ru_maxrss_kb`; the sampler's largest process (`single_process.kb` 701,309 / 737,613) is **3.3 / 4.9 MiB** under `wait4` (704,680 / 742,688) | measured | `python3 -c "import json;[print(r['id'],r['ru_maxrss_kb'],r['single_process']['kb']) for r in json.load(open('experiments/denominator/results/denominator.json'))['rungs'] if r['kind']=='cargo']"` |
+| DN-5 | "the widest single process at the peak is `cc1` on both arms" | `rungs[].peaks.at_pss.top` (`comm: cc1`) | measured | `python3 -c "import json;[print(r['id'],r['peaks']['at_pss']['top']) for r in json.load(open('experiments/denominator/results/denominator.json'))['rungs']]"` |
+| DN-6 | "202 packages in `Cargo.lock`, 24 direct deps, 155 crates from 159 rustc units" | `rungs[].deps` and `rungs[].rustc` | measured | same artifact |
+| DN-7 | "`target/` 367.3 / 315.2 MiB, `.rlib` 184.7 / 162.5, `.rmeta` 80.0 / 87.4" | `rungs[].bytes` | measured | same artifact |
+| DN-8 | "per-crate peaks do not sum to the build peak" — **24,507.6 MiB** of dev crate peaks (25,095,824 kB, 155 crates) against a 1095.1 MiB build | `rungs[].rustc.crate_peak_sum_kb` against `peaks.tree_pss_kb` | measured (both operands on the row) | `python3 -c "import json;[print(r['id'],r['rustc']['crate_peak_sum_kb']) for r in json.load(open('experiments/denominator/results/denominator.json'))['rungs'] if r['kind']=='cargo']"` |
+| DN-10 | CI ladder, 500k and 1m: tree PSS **4,397.9 / 8,223.0 MiB** (ΣVmHWM 4,401.3 / 8,323.1) on a 16-core EPYC runner with 15.6 GiB, `noise.level` quiet; the six-row CI fit is 7.98 MiB/kLOC with a 32.6% max residual, printed on the page | `rungs[]` where `host == "ci"`; per-host fits in the `ladder` block | measured | `python3 -c "import json;[print(r['id'],r['derived']['tree_pss_mib']) for r in json.load(open('experiments/denominator/results/denominator.json'))['rungs'] if r['host']=='ci']"` |
+| DN-11 | "A **ladder** row repeats to a couple of percent; a **whole-crate** row does not — CI's two readings of blueline's dev arm are 1180.3 and 985.1 MiB" | `rungs[].prior` — every earlier reading of that host and rung, printed in the `prior readings` column | measured (both readings are in the artifact) | `python3 -c "import json;[print(r['id'],r['host'],r['derived']['tree_pss_mib'],[p['tree_pss_mib'] for p in r.get('prior') or []]) for r in json.load(open('experiments/denominator/results/denominator.json'))['rungs']]"` |
+| DN-9 | "the gate fails on an edited figure, an artifact peak its curve cannot contain, an empty artifact, a cached `derived`/`fits` field that drifted, zero measured crates, a rung below its output floor, and a moved pin" | `harness/tests/test_denominator.py`, inside `./busty selftest` | measured — each mutation was run and caught, on the artifacts each test names | `./busty selftest` |
+
 ## 7. Programme numbers quoted outside the repo
 
 These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appears in a README; the rest are programme figures outside the docs this ledger covers.

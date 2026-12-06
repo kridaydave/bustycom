@@ -1,0 +1,98 @@
+name: denominator
+
+# The ruler for the 10x bar: what rustc costs, as a process, on every rung the
+# programme quotes — the fixture ladder (10k, 100k, 500k, 1m plus two
+# intermediate sizes) and a real crate, kridaydave/blueline at a pinned commit.
+#
+# This runs on a runner because the top of the ladder does not fit on a 7.7 GB
+# device: 500k and 1m are 5 GB and 10 GB peaks. The artifact this job uploads is
+# the one a pull request that changes the measurement names in its body — the
+# committed page is rendered from the merged device + CI artifact, never from a
+# green check alone.
+on:
+  pull_request:
+    paths:
+      - 'experiments/denominator/**'
+      - 'harness/core/fixture.py'
+      - 'harness/core/sampler.py'
+      - 'fixtures/tiers.json'
+  workflow_dispatch:
+    inputs:
+      rungs:
+        description: 'comma separated rungs, or all'
+        default: 'all'
+        required: false
+
+concurrency:
+  group: denominator-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    # Two clean blueline builds (~5 min each) plus the 1m rung alone is ~20 min.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # The toolchain blueline pins in its own rust-toolchain.toml, so every
+          # rung and the real crate build with one compiler.
+          toolchain: 1.97.1
+
+      - name: Install GNU time (the /usr/bin/time -v cross-check)
+        run: sudo apt-get update -qq && sudo apt-get install -y time
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Measure every rung, clean, under the tree sampler
+        env:
+          RUNGS: ${{ github.event.inputs.rungs || 'all' }}
+        run: |
+          python3 experiments/denominator/scripts/measure.py run \
+            --rungs "$RUNGS" --out experiments/denominator/results/ci.json \
+            --work "$RUNNER_TEMP/denominator" --progress
+
+      - name: Gate the artifact against its own curves
+        # Every selected rung measured, both peak bases non-zero, and each peak
+        # equal to the maximum of the curve file the artifact names. A job that
+        # writes `rungs: []` and exits 0 is a red result wearing green, so an
+        # empty artifact exits 2 here.
+        run: |
+          python3 experiments/denominator/scripts/measure.py check \
+            --artifact experiments/denominator/results/ci.json --no-readme
+
+      - name: Name the rungs this run measured
+        if: always()
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os
+          p = "experiments/denominator/results/ci.json"
+          if not os.path.exists(p):
+              print("no artifact was written"); raise SystemExit(0)
+          a = json.load(open(p))
+          print("| rung | lines | tree PSS (MiB) | sum VmHWM (MiB) | wall (s) |")
+          print("|---|---:|---:|---:|---:|")
+          for r in a["rungs"]:
+              d = r["derived"]
+              print(f"| {r['id']} | {r.get('lines') or ''} | {d['tree_pss_mib']} | "
+                    f"{d['sum_vmhwm_mib']} | {r['wall_s']} |")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: denominator-${{ github.run_id }}
+          path: |
+            experiments/denominator/results/ci.json
+            experiments/denominator/curves/
+            doctor.json
+          retention-days: 30
