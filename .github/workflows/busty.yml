@@ -176,6 +176,7 @@ jobs:
         # committed scoreboard, so the README's table cannot describe a corpus
         # that no longer runs. Exit 2 on any of that, or on an empty corpus.
         run: |
+          set -o pipefail
           cargo build --manifest-path compiler/Cargo.toml -p busty-driver --bin bustyc
           ./scripts/conformance.py --gate --json | tee conformance-run.json
 

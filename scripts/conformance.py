@@ -72,6 +72,7 @@ BEGIN = "<!-- conformance:scoreboard (rendered from conformance/scoreboard.json 
 END = "<!-- /conformance:scoreboard -->"
 
 KINDS = ("pass", "refuse", "error")
+CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
 CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
@@ -81,6 +82,11 @@ RUN_TIMEOUT_S = 20
 
 class NoSubject(Exception):
     """The artifact or corpus a verdict is drawn from is missing or empty: fail."""
+
+
+class NoArtifact(NoSubject):
+    """The committed scoreboard is missing or empty: exit 4, so a caller can tell
+    `regenerate the artifact` from `the gate failed`."""
 
 
 class CaseError(Exception):
@@ -108,8 +114,9 @@ def repo_path(path):
 
 def parse_case(path):
     """One case file: its header, and the source below the `// ---` line."""
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
+    with open(path, "rb") as f:
+        raw = f.read()
+    text = raw.decode("utf-8", "replace")
     lines = text.splitlines()
     header = {}
     body_start = None
@@ -124,7 +131,15 @@ def parse_case(path):
         if "=" not in content:
             continue
         key, _, value = content.partition("=")
-        header[key.strip()] = parse_value(value.strip())
+        key = key.strip()
+        # A header is the whole contract, so a key it does not know or states
+        # twice is an error rather than the last one winning silently.
+        if key in header:
+            raise CaseError("%s line %d: `%s` is declared twice" % (os.path.relpath(path, ROOT), i + 1, key))
+        if key not in CASE_KEYS:
+            raise CaseError("%s line %d: `%s` is not a case key (%s)"
+                            % (os.path.relpath(path, ROOT), i + 1, key, ", ".join(CASE_KEYS)))
+        header[key] = parse_value(value.strip())
     if body_start is None:
         raise CaseError("%s: no `// ---` line separating the header from the source" % os.path.relpath(path, ROOT))
     source = "\n".join(lines[body_start:]).strip("\n") + "\n"
@@ -148,27 +163,45 @@ def parse_case(path):
         if not isinstance(code, str) or not CODED.match(code):
             raise CaseError("%s: a `%s` case must declare `code`, the diagnostic code expected (e.g. %r)" % (
                 os.path.relpath(path, ROOT), kind, "BUSTY002"))
+    rustc_code = header.get("rustc_code", header.get("code"))
+    if kind == "error" and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
+        raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r" % (
+            os.path.relpath(path, ROOT), "E0277"))
     return {
         "path": repo_path(path),
         "category": os.path.basename(os.path.dirname(path)),
         "name": os.path.splitext(os.path.basename(path))[0],
         "kind": kind,
         "expect_code": header.get("code"),
+        "rustc_code": rustc_code if kind == "error" else header.get("code"),
         "expect_stdout": header.get("stdout"),
         "expect_exit": header.get("exit"),
         "notes": header.get("notes", ""),
         "source": source,
         "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        # The header is part of the contract too: a case whose declared code moved
+        # is a changed case, even when the source under it did not.
+        "file_sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
 def load_corpus(corpus=CORPUS):
-    """Every case, sorted, with a digest over the set — so a deleted case shows."""
-    paths = sorted(glob.glob(os.path.join(corpus, "*", "*.rs")))
+    """Every case, sorted, with a digest over the set — so a deleted case shows.
+
+    The glob is recursive and a file anywhere under the corpus that is not
+    `corpus/<category>/<name>.rs` is an error: adding a file is the documented way
+    to grow the corpus, so a misplaced file has to fail rather than not run.
+    """
+    paths = sorted(glob.glob(os.path.join(corpus, "**", "*.rs"), recursive=True))
+    for path in paths:
+        parts = os.path.relpath(path, corpus).split(os.sep)
+        if len(parts) != 2:
+            raise CaseError("%s: a case is `corpus/<category>/<name>.rs`, and this is %d levels deep"
+                            % (os.path.relpath(path, ROOT), len(parts) - 1))
     cases = [parse_case(path) for path in paths]
     digest = hashlib.sha256()
     for case in sorted(cases, key=lambda c: c["path"]):
-        digest.update(case["path"].encode("utf-8") + b"\0" + case["source_sha256"].encode("ascii") + b"\n")
+        digest.update(case["path"].encode("utf-8") + b"\0" + case["file_sha256"].encode("ascii") + b"\n")
     return cases, digest.hexdigest()
 
 
@@ -305,7 +338,7 @@ def stage(case, root):
 # --- the verdict ------------------------------------------------------------
 
 
-def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs):
+def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None):
     """What conformance says about one case, from the two observations alone.
 
     Pure and total: every path returns one of the three verdicts with a reason, so
@@ -326,10 +359,10 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
         if rustc_obs["status"] == "ran":
             return "failed", {"reason": "corpus-invalid",
                               "detail": "rustc built a program this case declares invalid"}
-        if rustc_obs.get("code") != expect_code:
+        if rustc_obs.get("code") != (rustc_code or expect_code):
             return "failed", {"reason": "corpus-invalid",
                               "detail": "rustc rejected with %r; the case declares %r"
-                                        % (rustc_obs.get("code"), expect_code)}
+                                        % (rustc_obs.get("code"), rustc_code or expect_code)}
 
     if kind == "pass":
         if busty_obs["status"] == "ran":
@@ -363,11 +396,21 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
 
     # kind == "error": rustc rejected it with a code, and busty must agree.
     if busty_obs["status"] == "refused":
-        if busty_obs.get("code") == expect_code:
-            return "passed", {}
-        return "failed", {"reason": "wrong-code",
-                          "detail": "busty refused with %r; rustc rejected with %r"
-                                    % (busty_obs.get("code"), expect_code)}
+        if busty_obs.get("code") != expect_code:
+            return "failed", {"reason": "wrong-code",
+                              "detail": "busty refused with %r; this case expects %r"
+                                        % (busty_obs.get("code"), expect_code)}
+        # Both compilers refused the program. Where the case records that rustc's
+        # code differs, that divergence is the finding: a build that switches
+        # compilers still gets refused, so it is not a miscompile, but the codes
+        # are not yet conformant and the exemption that carries it must be retired
+        # once they are.
+        if rustc_code and rustc_code != expect_code:
+            return "failed", {"reason": "code-divergence",
+                              "detail": "busty refuses with %r and rustc refuses with %r; both reject the "
+                                        "program and neither compiles it, but the codes differ"
+                                        % (expect_code, rustc_code)}
+        return "passed", {}
     if busty_obs["status"] == "ran":
         return "failed", {"reason": "silent-accept",
                           "detail": "busty compiled and ran a program rustc rejects with %r" % expect_code}
@@ -379,7 +422,7 @@ def run_case(case, work, bustyc):
     rustc_obs = observe(crate_dir, crate_name(case), None)
     busty_obs = observe(crate_dir, crate_name(case), bustyc)
     verdict, extra = classify(case["kind"], case["expect_code"], case["expect_stdout"],
-                              case["expect_exit"], rustc_obs, busty_obs)
+                              case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"])
     row = {
         "case": case["path"],
         "category": case["category"],
@@ -420,12 +463,16 @@ def digest_of(path):
         return None
 
 
-def gate_of(floor, totals, failing=()):
-    """The floor, applied to one run's totals and to the cases that failed in it.
+def gate_of(floor, totals, rows=()):
+    """The floor, applied to one run's totals and to the rows behind them.
 
-    `failed_exempt` is a named list, not a count: a new failure always fails the
-    gate, and an exemption whose case now passes fails it too, so the bug budget
-    can only ever be paid down.
+    `failed_exempt` names a case *and the reason it fails for*, so the exemption
+    covers the defect it was written for and nothing else: a miscompile, a crash or
+    a stale case that lands on the same file still fails the gate. An exemption
+    whose case stops failing — or starts failing for another reason — fails the gate
+    too, so the bug budget can only be paid down. A `refuse` case the compiler has
+    outgrown is the same kind of debt: it passes now, so the corpus must promote it
+    and the floor must rise.
     """
     reasons = []
     min_cases, min_passed = floor.get("min_cases"), floor.get("min_passed")
@@ -439,31 +486,54 @@ def gate_of(floor, totals, failing=()):
         reasons.append("conformance/floor.json declares no integer `min_passed`, so a regression would pass")
     elif totals["passed"] < min_passed:
         reasons.append("%d cases pass and the floor is %d" % (totals["passed"], min_passed))
-    # floor.json names each exemption with its reason; the artifact carries the same
-    # list as bare case names, so the same function reads both.
-    exempt = {entry["case"] if isinstance(entry, dict) else entry for entry in floor.get("failed_exempt") or []}
-    failed = set(failing)
-    for case in sorted(failed - exempt):
-        reasons.append("%s fails and the floor exempts no failure of that case" % case)
-    for case in sorted(exempt - failed):
-        reasons.append("the exemption for %s is stale: it passes now, so remove the entry and raise `min_passed`" % case)
+
+    normalized = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            row = {"case": row, "verdict": "failed", "reason": None}
+        elif "verdict" not in row:
+            row = dict(row, verdict="failed")
+        normalized.append(row)
+    rows = normalized
+    exempt = {}
+    for entry in floor.get("failed_exempt") or []:
+        if isinstance(entry, dict):
+            exempt[entry["case"]] = entry.get("reason")
+        else:
+            exempt[entry] = None
+    failed = {row["case"]: row.get("reason") for row in rows if row.get("verdict") == "failed"}
+    for case in sorted(failed):
+        if case not in exempt:
+            reasons.append("%s fails (%s) and the floor exempts no failure of that case" % (case, failed[case]))
+        elif exempt[case] and failed[case] != exempt[case]:
+            reasons.append("%s fails as %r and the exemption covers only %r" % (case, failed[case], exempt[case]))
+    for case in sorted(set(exempt) - set(failed)):
+        reasons.append("the exemption for %s is stale: it does not fail as %r now, so remove the entry and "
+                       "either raise `min_passed` or fix the record" % (case, exempt[case]))
+    for row in rows:
+        if row.get("promote"):
+            reasons.append("%s now compiles and matches rustc: a refusal the compiler outgrew must be promoted "
+                           "to `pass` and `min_passed` raised in the same commit" % row["case"])
     return {"min_cases": min_cases, "min_passed": min_passed,
             "failed_exempt": sorted(exempt), "ok": not reasons, "reasons": reasons}
 
 
 def failing_cases(artifact):
-    return [row["case"] for row in artifact.get("cases") or [] if row["verdict"] == "failed"]
+    return [row for row in artifact.get("cases") or [] if row["verdict"] == "failed"]
 
 
 def measure(corpus=CORPUS, bustyc=BUSTYC):
-    if not os.path.exists(bustyc):
-        raise NoSubject("no bustyc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
-                        "-p busty-driver --bin bustyc` — a gate that skips is not a gate"
-                        % os.path.relpath(bustyc, ROOT))
+    # The corpus is read before the compiler is looked for: an empty corpus is the
+    # failure the rules name first, and it must be reported as that even on a
+    # machine where nothing has been built yet.
     cases, corpus_digest = load_corpus(corpus)
     if not cases:
         raise NoSubject("%s holds no case: an empty corpus is not a corpus that passed"
                         % repo_path(corpus))
+    if not os.path.exists(bustyc):
+        raise NoSubject("no bustyc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
+                        "-p busty-driver --bin bustyc` — a gate that skips is not a gate"
+                        % os.path.relpath(bustyc, ROOT))
     with tempfile.TemporaryDirectory(prefix="conformance-") as work:
         started = time.time()
         rows = [run_case(case, work, bustyc) for case in cases]
@@ -472,6 +542,13 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
     totals = {"cases": len(rows)}
     for verdict in VERDICTS:
         totals[verdict] = sum(1 for row in rows if row["verdict"] == verdict)
+    # Two ways to pass, and the prose has to say which: a `pass` case agrees on the
+    # bytes its binary writes, an `error` case agrees on refusing the program with
+    # rustc's own code. Only the first is a program that runs.
+    totals["passed_behaviour"] = sum(1 for row in rows
+                                     if row["verdict"] == "passed" and row["kind"] == "pass")
+    totals["passed_diagnostic"] = sum(1 for row in rows
+                                      if row["verdict"] == "passed" and row["kind"] == "error")
     categories = []
     for category in sorted({row["category"] for row in rows}):
         members = [row for row in rows if row["category"] == category]
@@ -522,9 +599,13 @@ def render(artifact):
         "A case that busty refuses with a coded diagnostic is counted `refused`: a result, not a failure, "
         "until the surface it needs is implemented. A case that busty compiles into a different program, "
         "crashes on, or refuses without a code is `failed` — a bug. Of %d cases, %d pass, %d are refusals "
-        "and %d fail. The floor is %d cases passing and %d cases in the corpus; the corpus cannot shrink, "
-        "and the floor rises on the commit that implements more of the language."
-        % (totals["cases"], totals["passed"], totals["refused"], totals["failed"],
+        "and %d fail. The %d passes are of two kinds: %d are programs that wrote the bytes rustc's binary "
+        "wrote, and %d are invalid programs both compilers refused with the same code — a refusal is never "
+        "counted as a pass of a program that must run. The floor is %d cases passing and %d cases in the "
+        "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
+        "language."
+        % (totals["cases"], totals["passed"], totals["refused"], totals["failed"], totals["passed"],
+           totals["passed_behaviour"], totals["passed_diagnostic"],
            artifact["gate"]["min_passed"], artifact["gate"]["min_cases"]), width=100))
     lines.append("")
     lines.append("| category | cases | passed | refused | failed |")
@@ -577,7 +658,7 @@ def check(page_text, artifact, corpus=CORPUS):
     problems = []
     totals = artifact.get("totals") or {}
     if not totals.get("cases"):
-        raise NoSubject("conformance/scoreboard.json records no case: a scoreboard of nothing is not a result")
+        raise NoArtifact("conformance/scoreboard.json records no case: a scoreboard of nothing is not a result")
     if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
         problems.append("the artifact's totals say %s cases and it carries %d rows"
                         % (totals.get("cases"), len(artifact.get("cases") or [])))
@@ -611,7 +692,7 @@ def check(page_text, artifact, corpus=CORPUS):
         problems.append("the conformance block does not re-derive from conformance/scoreboard.json")
     floor = artifact.get("gate") or {}
     if isinstance(floor.get("min_cases"), int) and isinstance(floor.get("min_passed"), int):
-        recomputed = gate_of(floor, totals, failing_cases(artifact))
+        recomputed = gate_of(floor, totals, artifact["cases"])
         if recomputed["ok"] != floor.get("ok"):
             problems.append("the artifact says the floor is %s and re-deriving it from the totals disagrees"
                             % ("met" if floor.get("ok") else "unmet"))
@@ -640,17 +721,42 @@ def gate(artifact, committed, floor):
         problems.append("the corpus is sha256 %s and the committed scoreboard describes %s: re-run `--write`"
                         % (artifact["subject"]["sha256"][:16],
                            str(committed.get("subject", {}).get("sha256"))[:16]))
-    live = artifact["totals"]
-    recorded = committed.get("totals") or {}
+    # Row by row, not totals: two cases can swap verdicts with the totals unmoved,
+    # and a row that says the binary printed something it did not is exactly the
+    # record a reviewer is told to trust over the code.
+    live = {row["case"]: row for row in artifact["cases"]}
+    recorded = {row["case"]: row for row in committed.get("cases") or []}
+    for case in sorted(set(live) | set(recorded)):
+        if case not in recorded:
+            problems.append("%s is not in the committed scoreboard: re-run `--write`" % case)
+        elif case not in live:
+            problems.append("%s is in the committed scoreboard and not in the corpus: re-run `--write`" % case)
+        elif _row_fingerprint(live[case]) != _row_fingerprint(recorded[case]):
+            problems.append("%s reads %s in this run and %r in the committed scoreboard: re-run `--write`"
+                            % (case, _row_fingerprint(live[case]), _row_fingerprint(recorded[case])))
     for verdict in ("cases",) + VERDICTS:
-        if live.get(verdict) != recorded.get(verdict):
+        if artifact["totals"].get(verdict) != (committed.get("totals") or {}).get(verdict):
             problems.append("this run has %d %s and the committed scoreboard says %s: re-run `--write`"
-                            % (live.get(verdict), verdict, recorded.get(verdict)))
-    problems.extend(gate_of(floor, live, failing_cases(artifact))["reasons"])
+                            % (artifact["totals"].get(verdict), verdict,
+                               (committed.get("totals") or {}).get(verdict)))
+    # A case whose recorded expectation rustc itself no longer meets is a corpus
+    # decision, not a numerical drift, and `--write` must not silently rebase the
+    # corpus onto whatever compiler the runner happens to have.
+    for row in artifact["cases"]:
+        if row.get("reason") == "corpus-invalid":
+            problems.append("%s: the reference compiler no longer does what this case records (%s) — this is a "
+                            "corpus decision, not a `--write`" % (row["case"], row.get("detail", "")))
+    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"])["reasons"])
     return problems
 
 
-def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra=None):
+def _row_fingerprint(row):
+    busty = row.get("busty") or {}
+    return (row.get("verdict"), row.get("reason"), row.get("refusal"),
+            busty.get("status"), busty.get("code"), busty.get("stdout"), busty.get("exit"))
+
+
+def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra=None, code=2):
     out = {"ok": ok, "problems": problems}
     if artifact is not None:
         out["totals"] = artifact["totals"]
@@ -672,7 +778,7 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
                 print(problem)
     else:
         print(json.dumps(out, indent=2))
-    return 0 if ok else 2
+    return 0 if ok else code
 
 
 def write_artifact(artifact, path):
@@ -681,16 +787,16 @@ def write_artifact(artifact, path):
         f.write("\n")
 
 
-def load_json(path, what):
+def load_json(path, what, missing=NoArtifact):
     try:
         with open(path) as f:
             return json.load(f)
     except (OSError, ValueError) as e:
-        raise NoSubject("%s: %s" % (what, e))
+        raise missing("%s: %s" % (what, e))
 
 
 def load_floor(path=FLOOR):
-    floor = load_json(path, "conformance/floor.json")
+    floor = load_json(path, "conformance/floor.json", missing=NoSubject)
     for key in ("min_cases", "min_passed"):
         if not isinstance(floor.get(key), int):
             raise NoSubject("conformance/floor.json declares no integer `%s`: a floor with no rung is not a floor" % key)
@@ -720,7 +826,7 @@ def main(argv=None):
         if args.run or args.write or args.gate:
             artifact = measure(args.corpus, args.bustyc)
             floor = load_floor(args.floor)
-            artifact["gate"] = gate_of(floor, artifact["totals"], failing_cases(artifact))
+            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"])
             if args.write:
                 os.makedirs(os.path.dirname(args.artifact), exist_ok=True)
                 write_artifact(artifact, args.artifact)
@@ -771,7 +877,11 @@ def main(argv=None):
                               artifact, (0, 0), text=args.text)
             return report(True, [], artifact, (tried, caught), text=args.text)
         return report(True, [], artifact, text=args.text)
+    except NoArtifact as e:
+        return report(False, [str(e)], text=args.text, code=4)
     except NoSubject as e:
+        return report(False, [str(e)], text=args.text)
+    except CaseError as e:
         return report(False, [str(e)], text=args.text)
 
 

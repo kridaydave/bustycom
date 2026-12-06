@@ -161,8 +161,10 @@ Each case is one crate, built twice — once with the system rustc and once with
 case that busty refuses with a coded diagnostic is counted `refused`: a result, not a failure, until
 the surface it needs is implemented. A case that busty compiles into a different program, crashes
 on, or refuses without a code is `failed` — a bug. Of 31 cases, 10 pass, 20 are refusals and 1 fail.
-The floor is 10 cases passing and 31 cases in the corpus; the corpus cannot shrink, and the floor
-rises on the commit that implements more of the language.
+The 10 passes are of two kinds: 8 are programs that wrote the bytes rustc's binary wrote, and 2 are
+invalid programs both compilers refused with the same code — a refusal is never counted as a pass of
+a program that must run. The floor is 10 cases passing and 31 cases in the corpus; the corpus cannot
+shrink, and the floor rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
@@ -178,7 +180,7 @@ The floor exempts 1 named failure, and only while it fails:
 `conformance/corpus/errors/main_returns_value.rs`. Every other failure fails the gate, and so does
 an exemption whose case starts passing.
 
-The corpus is `conformance/corpus` at sha256 `fe99ead80b10a67e`, 31 cases, each one file: a header
+The corpus is `conformance/corpus` at sha256 `87ed48c379036c4e`, 31 cases, each one file: a header
 naming the behaviour the case demands, then the source. The two compilers are `bustyc` (which
 answers `rustc 1.99.0 (busty compiler 0.1.0)`) and `rustc 1.96.1 (31fca3adb 2026-06-26)`. Re-derived
 by `./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one

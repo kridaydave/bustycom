@@ -4,7 +4,7 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 31,
-    "sha256": "fe99ead80b10a67efcc00d07c0e62432002c790f48fc1f2f2d08e82da6ce9436"
+    "sha256": "87ed48c379036c4ee382ea6b8096a2e56ed3e95b9b9dedb780ff2be613b8f1eb"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
@@ -13,13 +13,15 @@
     "bustyc_sha256": "8e0a0d98c7b5404f"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-06T12:37:57Z",
-  "run_s": 23.9,
+  "measured_at": "2026-12-06T12:58:19Z",
+  "run_s": 18.0,
   "totals": {
     "cases": 31,
     "passed": 10,
     "refused": 20,
-    "failed": 1
+    "failed": 1,
+    "passed_behaviour": 8,
+    "passed_diagnostic": 2
   },
   "categories": [
     {
@@ -139,8 +141,8 @@
         "stdout": null,
         "exit": null
       },
-      "reason": "corpus-invalid",
-      "detail": "rustc rejected with 'E0277'; the case declares 'E0580'"
+      "reason": "code-divergence",
+      "detail": "busty refuses with 'E0580' and rustc refuses with 'E0277'; both reject the program and neither compiles it, but the codes differ"
     },
     {
       "case": "conformance/corpus/errors/no_main.rs",

@@ -17,54 +17,71 @@ fn main() { println!("hello"); }
 ```
 
 The directory is the category (`slice`, `items`, `macros`, `expr`, `crate`,
-`errors`), the file name is the case name, and the header is the whole contract.
+`errors`), the file name is the case name, and the header is the whole contract. A
+file anywhere else under `corpus/` — at the root, or one directory too deep — is an
+error, not a case that quietly does not run. An unknown key and a key declared twice
+are errors too.
 
 | key | required | what it is |
 |---|---|---|
 | `kind` | yes | `pass`, `refuse`, or `error` |
 | `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
 | `exit` | `pass`, `refuse` | the exit code rustc's binary returns |
-| `code` | `refuse`, `error` | the diagnostic code the case expects (`BUSTY002`, `E0601`, …) |
+| `code` | `refuse`, `error` | the diagnostic code busty must emit (`BUSTY002`, `E0601`, …) |
+| `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
+| `notes` | no | a sentence for the reader; never read by the rig |
 
 ## The three kinds
 
-- **`pass`** — busty must reproduce rustc's observable behaviour. Same stdout, byte
-  for byte; same exit code. Anything else is a `failed`.
+- **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
+  byte for byte, and the same exit code. A *coded* refusal of a `pass` case is a
+  `refused`, not a `failed` — the surface is not implemented yet, which is a result
+  rather than a bug — and the floor's `min_passed` is what notices when a case that
+  used to pass stops passing. Anything else — a different program, a crash, a build
+  that stops with no code — is a `failed`.
 - **`refuse`** — the angle rustc accepts and busty does not implement yet. busty
   must stop with the coded diagnostic in `code` and emit nothing. That is a
   `refused`: a result, not a failure, and never counted as a pass.
-- **`error`** — the program is invalid and rustc rejects it with `code`. busty must
-  reject it with the same code. A refusal that agrees with rustc is a conformance
-  pass.
+- **`error`** — the program is invalid and rustc rejects it with `rustc_code`
+  (`code` when not written). busty must reject it with `code`. A refusal that agrees
+  with rustc is a conformance pass — the one place a refusal can be one, because the
+  case asks for a refusal. A case that has to record two different codes is a
+  `failed` row reading `code-divergence`: both compilers refuse the program, and the
+  diagnostic surface is not conformant yet.
 
 ## The three verdicts
 
 | verdict | meaning |
 |---|---|
-| `passed` | the two compilers agreed, byte for byte |
+| `passed` | the two compilers agreed, byte for byte, or agreed on the invalid program and its code |
 | `refused` | busty stopped with a coded diagnostic and emitted nothing, so nothing was claimed |
 | `failed` | a miscompile, a crash, a wrong output, or a refusal a build system cannot read |
 
-Every `failed` carries a `reason`. `mismatch`, `wrong-code`, `silent-accept` and
-`nocode` are compiler defects. `corpus-invalid` is a defect in the case itself —
-rustc did not do what the header says — and it is checked on every run, so the
-corpus cannot quietly record a wrong expectation.
+Every `failed` carries a `reason`. `mismatch`, `wrong-code`, `silent-accept`,
+`code-divergence` and `nocode` are compiler defects. `corpus-invalid` is a defect in
+the case itself — rustc did not do what the header says — and it is checked on every
+run, so the corpus cannot quietly record a wrong expectation.
 
 ## The floor
 
 `floor.json` is the gate. `min_cases` stops the corpus shrinking: deleting a case
-is not a way to pass. `min_passed` rises on the commit that implements more of the
-language. `failed_exempt` is a named list of known defects, not a count, so a new
-failure always fails the gate and a fixed one makes the gate ask to be tightened.
-
-When a `refuse` case starts passing, the scoreboard marks it `promote`: flip its
-`kind` to `pass` and raise `min_passed` in the same commit.
+is not a way to pass. `min_passed` carries no slack, so it fails on the commit that
+breaks a pass. `failed_exempt` names each known defect by case *and* reason, so a
+different failure of the same file still fails, and an exemption that stops failing
+— or starts failing for another reason — fails the gate until it is retired. A
+`refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
+marks it `promote`, and the gate fails until the case is flipped to `pass` and
+`min_passed` is raised in the same commit.
 
 ## Running it
 
 ```
 ./scripts/conformance.py --write     # run, write conformance/scoreboard.json, render the README
 ./scripts/conformance.py --check     # the page re-derives from the artifact
-./scripts/conformance.py --mutate    # ... and every published number is gated
+./scripts/conformance.py --mutate    # ... and every integer the block publishes is gated
 ./scripts/conformance.py --gate      # run, then enforce floor.json   (CI)
 ```
+
+Exit 0 when the run or the check passes; 2 on any disagreement, an unmet floor, or a
+case file that does not parse; 4 when the committed scoreboard is missing or empty,
+so a caller can tell "regenerate the artifact" from "the gate failed".

@@ -137,6 +137,65 @@ class CorpusTest(unittest.TestCase):
             os.unlink(path)
         self.assertNotEqual(result.returncode, 0, "a scoreboard of nothing passed as a result")
 
+    def test_a_case_one_directory_out_fails_rather_than_not_running(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            with open(os.path.join(corpus, "stray.rs"), "w") as f:
+                f.write("// kind = \"pass\"\n// stdout = \"\"\n// exit = 0\n// ---\nfn main() {}\n")
+            with self.assertRaises(conformance.CaseError):
+                conformance.load_corpus(corpus)
+            os.unlink(os.path.join(corpus, "stray.rs"))
+            os.makedirs(os.path.join(corpus, "slice", "deeper"))
+            with open(os.path.join(corpus, "slice", "deeper", "stray.rs"), "w") as f:
+                f.write("// ---\nfn main() {}\n")
+            with self.assertRaises(conformance.CaseError):
+                conformance.load_corpus(corpus)
+
+    def test_a_header_key_declared_twice_or_unknown_is_an_error(self):
+        for body, why in [
+            ('// kind = "pass"\n// stdout = "hi\\n"\n// exit = 0\n// exit = 3\n// ---\nfn main() {}\n', "twice"),
+            ('// kind = "pass"\n// stdout = "hi\\n"\n// exit = 0\n// stdot = "typo"\n// ---\nfn main() {}\n',
+             "not a case key"),
+        ]:
+            with tempfile.TemporaryDirectory() as corpus:
+                os.makedirs(os.path.join(corpus, "slice"))
+                path = os.path.join(corpus, "slice", "case.rs")
+                with open(path, "w") as f:
+                    f.write(body)
+                with self.assertRaises(conformance.CaseError) as raised:
+                    conformance.load_corpus(corpus)
+                self.assertIn(why, str(raised.exception))
+
+    def test_editing_a_header_changes_the_corpus_digest(self):
+        """The header is the contract, so a moved `code` is a changed corpus."""
+        cases, _ = conformance.load_corpus(CORPUS)
+        with tempfile.TemporaryDirectory() as corpus:
+            for case in cases:
+                relative = case["path"].split("conformance/corpus/")[1]
+                target = os.path.join(corpus, os.path.dirname(relative))
+                os.makedirs(target, exist_ok=True)
+                with open(os.path.join(corpus, relative), "wb") as f:
+                    f.write(open(os.path.join(ROOT, case["path"]), "rb").read())
+            _, before = conformance.load_corpus(corpus)
+            victim = os.path.join(corpus, "items", "struct.rs")
+            text = open(victim).read().replace('// code = "BUSTY002"', '// code = "BUSTY999"')
+            open(victim, "w").write(text)
+            _, after = conformance.load_corpus(corpus)
+        self.assertNotEqual(after, before, "a changed header left the digest alone")
+
+    def test_a_broken_case_file_exits_2_with_json_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "broken.rs"), "w") as f:
+                f.write('// kind = "pass"\nfn main() {}\n')
+            result = run("--run", "--corpus", corpus)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("// ---", json.loads(result.stdout)["problems"][0])
+
+    def test_a_missing_artifact_exits_4(self):
+        result = run("--check", "--artifact", "/tmp/conformance-no-such-artifact.json")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("no such file", json.loads(result.stdout)["problems"][0].lower())
+
     def test_every_case_declares_what_conformance_demands_of_it(self):
         cases, _ = conformance.load_corpus(CORPUS)
         self.assertGreaterEqual(len(cases), 20, "the starter corpus is the floor's subject")
@@ -147,13 +206,60 @@ class CorpusTest(unittest.TestCase):
                 self.assertIsInstance(case["expect_exit"], int, case["path"])
             if case["kind"] in ("refuse", "error"):
                 self.assertRegex(case["expect_code"] or "", conformance.CODED, case["path"])
+            if case["kind"] == "error":
+                self.assertRegex(case["rustc_code"] or "", conformance.CODED, case["path"])
+
+
+class GateTest(unittest.TestCase):
+    """The live run against the committed scoreboard, row by row."""
+
+    def artifact(self, rows):
+        totals = {"cases": len(rows)}
+        for verdict in conformance.VERDICTS:
+            totals[verdict] = sum(1 for row in rows if row["verdict"] == verdict)
+        return {"subject": {"sha256": "abc", "cases": len(rows)}, "totals": totals,
+                "categories": [], "cases": rows}
+
+    def row(self, case, stdout="x\n", verdict="passed"):
+        return {"case": case, "category": "slice", "kind": "pass", "verdict": verdict,
+                "rustc": {"status": "ran", "code": None, "stdout": stdout, "exit": 0},
+                "busty": {"status": "ran", "code": None, "stdout": stdout, "exit": 0}}
+
+    def floor(self):
+        return {"min_cases": 1, "min_passed": 1, "failed_exempt": []}
+
+    def test_a_matching_run_passes(self):
+        live = self.artifact([self.row("a"), self.row("b")])
+        self.assertEqual(conformance.gate(live, live, self.floor()), [])
+
+    def test_a_tampered_row_fails_even_with_the_totals_unmoved(self):
+        live = self.artifact([self.row("a"), self.row("b")])
+        committed = self.artifact([self.row("a", stdout="TAMPERED\n"), self.row("b")])
+        problems = conformance.gate(live, committed, self.floor())
+        self.assertTrue(any("TAMPERED" in problem for problem in problems), problems)
+
+    def test_two_cases_swapping_verdicts_fails_with_the_totals_unmoved(self):
+        live = self.artifact([self.row("a"), self.row("b", verdict="refused")])
+        committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
+        self.assertEqual(live["totals"], committed["totals"])
+        self.assertTrue(conformance.gate(live, committed, self.floor()))
+
+    def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
+        rows = [self.row("a"), {"case": "b", "category": "errors", "kind": "error",
+                                "verdict": "failed", "reason": "corpus-invalid",
+                                "detail": "rustc rejected with 'E0277'",
+                                "rustc": {"status": "refused", "code": "E0277", "stdout": None, "exit": None},
+                                "busty": {"status": "refused", "code": "E0580", "stdout": None, "exit": None}}]
+        live = self.artifact(rows)
+        problems = conformance.gate(live, live, {"min_cases": 1, "min_passed": 1, "failed_exempt": []})
+        self.assertTrue(any("corpus decision" in problem for problem in problems), problems)
 
 
 class VerdictTest(unittest.TestCase):
     """A refusal is a result, and nothing else is a pass."""
 
-    def verdict(self, kind, rustc, busty, code="BUSTY002", stdout="x\n", exit_code=0):
-        return conformance.classify(kind, code, stdout, exit_code, rustc, busty)
+    def verdict(self, kind, rustc, busty, code="BUSTY002", stdout="x\n", exit_code=0, rustc_code=None):
+        return conformance.classify(kind, code, stdout, exit_code, rustc, busty, rustc_code)
 
     def test_a_refusal_is_never_a_pass(self):
         verdict, extra = self.verdict("pass", ran("x\n"), refused("BUSTY002"))
@@ -218,6 +324,15 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict, "failed")
         self.assertEqual(extra["reason"], "wrong-code")
 
+    def test_an_error_case_that_records_two_codes_is_a_divergence_not_a_pass(self):
+        """Both compilers refuse the program; the codes still differ, and that is a finding."""
+        verdict, extra = self.verdict("error", refused("E0277"), refused("E0580"),
+                                      code="E0580", rustc_code="E0277")
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "code-divergence")
+        self.assertIn("E0277", extra["detail"])
+        self.assertIn("E0580", extra["detail"])
+
     def test_an_error_case_that_busty_accepts_fails(self):
         verdict, extra = self.verdict("error", refused("E0601"), ran(""), code="E0601")
         self.assertEqual(verdict, "failed")
@@ -226,29 +341,33 @@ class VerdictTest(unittest.TestCase):
 
 class FloorTest(unittest.TestCase):
     def floor(self, min_cases=31, min_passed=10, exempt=()):
-        return {"min_cases": min_cases, "min_passed": min_passed,
-                "failed_exempt": [{"case": case, "why": "test"} for case in exempt]}
+        entries = [entry if isinstance(entry, dict) else {"case": entry, "why": "test"} for entry in exempt]
+        return {"min_cases": min_cases, "min_passed": min_passed, "failed_exempt": entries}
 
     def totals(self, cases=31, passed=10, refused=20, failed=1):
         return {"cases": cases, "passed": passed, "refused": refused, "failed": failed}
 
+    def failed(self, case, reason="mismatch"):
+        return {"case": case, "verdict": "failed", "reason": reason}
+
     def test_a_shrunk_corpus_fails_the_floor(self):
-        gate = conformance.gate_of(self.floor(), self.totals(cases=30), ["c"])
+        gate = conformance.gate_of(self.floor(), self.totals(cases=30), [self.failed("c")])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("shrank" in reason for reason in gate["reasons"]))
 
     def test_a_regressed_pass_count_fails_the_floor(self):
-        gate = conformance.gate_of(self.floor(), self.totals(passed=9, refused=21), ["c"])
+        gate = conformance.gate_of(self.floor(), self.totals(passed=9, refused=21), [self.failed("c")])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("the floor is 10" in reason for reason in gate["reasons"]))
 
     def test_a_new_failure_fails_the_floor(self):
-        gate = conformance.gate_of(self.floor(exempt=["a"]), self.totals(failed=2), ["a", "b"])
+        gate = conformance.gate_of(self.floor(exempt=["a"]), self.totals(failed=2),
+                                   [self.failed("a"), self.failed("b")])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("b fails" in reason for reason in gate["reasons"]))
 
     def test_an_exempt_failure_is_met(self):
-        gate = conformance.gate_of(self.floor(exempt=["a"]), self.totals(), ["a"])
+        gate = conformance.gate_of(self.floor(exempt=["a"]), self.totals(), [self.failed("a")])
         self.assertTrue(gate["ok"], gate["reasons"])
 
     def test_a_stale_exemption_fails_the_floor(self):
@@ -272,6 +391,20 @@ class FloorTest(unittest.TestCase):
         self.assertFalse(gate["ok"])
         self.assertTrue(any("min_passed" in reason for reason in gate["reasons"]))
 
+    def test_an_exemption_covers_its_reason_and_not_the_case(self):
+        """A miscompile of the exempted file is not what the exemption was written for."""
+        floor = self.floor(exempt=[{"case": "a", "reason": "code-divergence", "why": "test"}])
+        gate = conformance.gate_of(floor, self.totals(), [self.failed("a", "mismatch")])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("covers only" in reason for reason in gate["reasons"]))
+
+    def test_a_promoted_case_fails_the_floor_until_it_is_promoted(self):
+        """A refusal the compiler outgrew has to become a pass and raise the floor."""
+        rows = [{"case": "a", "verdict": "passed", "promote": True}]
+        gate = conformance.gate_of(self.floor(min_passed=0), self.totals(passed=11), rows)
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("promoted" in reason for reason in gate["reasons"]))
+
     def test_the_committed_floor_exempts_only_what_it_names(self):
         with open(os.path.join(ROOT, "conformance", "floor.json")) as f:
             floor = json.load(f)
@@ -279,8 +412,11 @@ class FloorTest(unittest.TestCase):
         with open(ARTIFACT) as f:
             artifact = json.load(f)
         failing = conformance.failing_cases(artifact)
-        self.assertEqual(sorted(named), sorted(failing),
+        self.assertEqual(sorted(named), sorted(row["case"] for row in failing),
                          "the floor and the scoreboard disagree about which cases fail")
+        for row, entry in zip(failing, floor["failed_exempt"]):
+            self.assertEqual(row.get("reason"), entry.get("reason"),
+                             "the floor exempts a different reason than the row fails for")
 
 
 if __name__ == "__main__":
