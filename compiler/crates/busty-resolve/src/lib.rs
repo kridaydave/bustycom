@@ -149,6 +149,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                     }
                     res.sigs.push((def, sig));
                 }
+                // A unit struct is compiled, so it is a named item a body can
+                // resolve against; a second one with the same name is rustc's
+                // E0428 rather than a silent acceptance.
+                (ItemData::Struct(structure), def_kind::STRUCT) => {
+                    register_name(store, &mut res, def, &structure.name, Span::new(row.file, row.span_lo, 0), diags)
+                }
                 _ => register_name(store, &mut res, def, &String::new(), Span::DUMMY, diags),
             }
             def += 1;

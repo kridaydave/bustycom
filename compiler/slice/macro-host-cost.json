@@ -1,0 +1,219 @@
+{
+  "subject": {
+    "what": "one `#[derive(Greeting)]` expansion of a rustc-built proc-macro dylib",
+    "fixture": "compiler/slice/derive/src/lib.rs",
+    "fixture_sha256": "449efdede302ddd9d01fc89ae210e4b7660f5bf936ad7c0d1dee30e1c705f5da",
+    "dylib_bytes": 5389856
+  },
+  "host": {
+    "hostname": "poopmachine",
+    "rustc": "1.96.1",
+    "kernel": "7.2.15-4-omarchy",
+    "units": "kB; VmHWM and VmRSS from /proc/self/status"
+  },
+  "noise": {
+    "level": "busy",
+    "claimable": false
+  },
+  "reps": 7,
+  "stages": [
+    {
+      "stage": "empty",
+      "vm_hwm_kb": [
+        3000,
+        3056,
+        3056,
+        2952,
+        3012,
+        3008,
+        3008
+      ],
+      "vm_rss_kb": [
+        3000,
+        3056,
+        3056,
+        2952,
+        3012,
+        3008,
+        3008
+      ],
+      "wall_ms": [
+        0.205038,
+        0.210497,
+        0.177778,
+        7.769637,
+        4.211998,
+        7.210676,
+        5.084718
+      ]
+    },
+    {
+      "stage": "load",
+      "vm_hwm_kb": [
+        8400,
+        8516,
+        8492,
+        8404,
+        8276,
+        8516,
+        8372
+      ],
+      "vm_rss_kb": [
+        3080,
+        3196,
+        3172,
+        3084,
+        3084,
+        3196,
+        3116
+      ],
+      "wall_ms": [
+        24.12517,
+        16.618997,
+        27.752069,
+        12.773391,
+        15.416788,
+        36.542157,
+        18.63746
+      ]
+    },
+    {
+      "stage": "expand",
+      "vm_hwm_kb": [
+        8420,
+        8448,
+        8416,
+        8404,
+        8424,
+        8412,
+        8420
+      ],
+      "vm_rss_kb": [
+        3592,
+        3608,
+        3548,
+        3540,
+        3568,
+        3604,
+        3584
+      ],
+      "wall_ms": [
+        14.870018,
+        23.247528,
+        17.580416,
+        22.359206,
+        12.433684,
+        21.552412,
+        13.501209
+      ]
+    },
+    {
+      "stage": "expand5",
+      "vm_hwm_kb": [
+        8436,
+        8352,
+        8372,
+        8516,
+        8392,
+        8500,
+        8420
+      ],
+      "vm_rss_kb": [
+        3572,
+        3560,
+        3572,
+        3640,
+        3564,
+        3572,
+        3560
+      ],
+      "wall_ms": [
+        12.972066,
+        5.35718,
+        4.333121,
+        15.310743,
+        22.554461,
+        17.761169,
+        12.71793
+      ]
+    },
+    {
+      "stage": "process",
+      "vm_hwm_kb": [
+        8552,
+        8544,
+        8572,
+        8516,
+        8552,
+        8548,
+        8544
+      ],
+      "vm_rss_kb": [
+        3576,
+        3604,
+        3592,
+        3600,
+        3592,
+        3568,
+        3564
+      ],
+      "wall_ms": [
+        25.226424000720726,
+        16.621511998891947,
+        27.188752001165994,
+        15.269039000486373,
+        10.396151001259568,
+        10.214061001533992,
+        49.16033500012418
+      ]
+    }
+  ],
+  "spread_kb": 240,
+  "derived": [
+    {
+      "name": "the dylib in the compiler's own peak",
+      "value": 5396,
+      "unit": "kB",
+      "from": "`load` \u2212 `empty`",
+      "label": "measured",
+      "within_spread": false
+    },
+    {
+      "name": "one expansion above the loaded dylib",
+      "value": 240,
+      "unit": "kB",
+      "from": "`expand` \u2212 `load`",
+      "label": "measured",
+      "within_spread": true
+    },
+    {
+      "name": "five expansions above one",
+      "value": 240,
+      "unit": "kB",
+      "from": "`expand5` \u2212 `expand`",
+      "label": "measured",
+      "within_spread": true
+    },
+    {
+      "name": "one `dlopen`, wall",
+      "value": 18,
+      "unit": "ms",
+      "from": "`load`, median wall (not claimable)",
+      "label": "measured, not claimable",
+      "within_spread": false
+    },
+    {
+      "name": "one expansion, wall",
+      "value": 17,
+      "unit": "ms",
+      "from": "`expand`, median wall (not claimable)",
+      "label": "measured, not claimable",
+      "within_spread": false
+    }
+  ],
+  "recommendation": {
+    "transport": "process",
+    "host_peak_kb": 8548,
+    "compiler_peak_delta_kb": 5396
+  }
+}

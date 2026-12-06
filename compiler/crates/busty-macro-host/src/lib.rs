@@ -1,0 +1,424 @@
+//! The proc-macro host: a proc-macro crate is a dylib, and this is the side of the
+//! `proc_macro` bridge that answers it.
+//!
+//! rustc does not invent the proc-macro ABI and neither does this crate. A
+//! `--crate-type proc-macro` compilation links the sysroot's `proc_macro` crate,
+//! which speaks a versioned client/server protocol: the dylib exports one
+//! `#[used] static __rustc_proc_macro_decls_<hash>__: &[ProcMacro]` holding its
+//! macros' names, kinds and `Client<I, O>` function pointers, and the compiler
+//! supplies the *server* side — token streams, symbols and spans — through the
+//! `proc_macro::bridge` module. This crate is that server. It loads the dylib and
+//! registers its declarations exactly as rustc's own loader does, and it answers
+//! one expansion through the real client, so the contract is the one rustc
+//! implements rather than a mock of it.
+//!
+//! What that buys and what it costs, said plainly:
+//!
+//! - The bridge is `#[unstable]` (`proc_macro_internals`), so this crate is
+//!   compiled with `RUSTC_BOOTSTRAP=busty_macro_host` from `compiler/.cargo/config.toml`
+//!   — scoped to this crate, and every other crate in the workspace stays on the
+//!   stable channel. The bridge's ABI is version-locked to the sysroot that built
+//!   the dylib and this host; a toolchain bump is the one event that can break it,
+//!   which is why `rustc_release()` is published in every measurement.
+//! - Spans are opaque ids. The host has no source map, so a token that a macro
+//!   returns carries no position; the compiler that consumes the tokens attaches
+//!   them to the invocation it expanded. `span_byte_range`, `span_file`,
+//!   `span_line` and friends need that source text and are **refused by name**,
+//!   never approximated.
+//! - Only the derive entry point is wired. `ProcMacro::Attr` and `ProcMacro::Bang`
+//!   are recognised and refused by kind, because the compiler has no surface for
+//!   them yet.
+//! - The `proc_macro` API surface is implemented only where the derive path needs
+//!   it. Every other method panics with a message naming itself, the dispatcher
+//!   turns that into a `PanicMessage`, and [`expand_derive`] returns it as
+//!   [`ErrorCode::ApiNotImplemented`] — a coded refusal carrying the macro's name,
+//!   not a crash and not a silent default.
+
+#![feature(proc_macro_internals)]
+#![allow(internal_features)]
+
+// `proc_macro` is a sysroot crate, and edition 2024 does not put it in the extern
+// prelude: the host links it deliberately, because the bridge it hosts is that
+// crate's own protocol.
+extern crate proc_macro;
+
+mod bridge;
+pub mod json;
+pub mod process;
+
+use std::path::{Path, PathBuf};
+
+/// The prefix rustc gives the symbol a proc-macro dylib exports its declarations
+/// under; the suffix is a stable crate id this host does not try to derive.
+pub const DECLS_SYMBOL_PREFIX: &str = "__rustc_proc_macro_decls_";
+
+/// The prefix of the metadata symbol rustc embeds, whose middle word is the crate
+/// name. The declarations symbol only carries a hash, so this is where the name
+/// a diagnostic quotes comes from.
+pub const METADATA_SYMBOL_PREFIX: &str = "rust_metadata_";
+
+/// What a proc-macro declaration can be. The derive path is the one the compiler
+/// calls; the other two are recognised so a refusal can say which it met.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MacroKind {
+    Derive,
+    Attribute,
+    FunctionLike,
+}
+
+impl MacroKind {
+    /// With its article, for a sentence: "an attribute macro", "a derive macro".
+    pub fn described(self) -> &'static str {
+        match self {
+            MacroKind::Derive => "a derive",
+            MacroKind::Attribute => "an attribute",
+            MacroKind::FunctionLike => "a function-like",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MacroKind::Derive => "derive",
+            MacroKind::Attribute => "attribute",
+            MacroKind::FunctionLike => "function-like",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<MacroKind> {
+        match text {
+            "derive" => Some(MacroKind::Derive),
+            "attribute" | "attr" => Some(MacroKind::Attribute),
+            "function-like" | "bang" => Some(MacroKind::FunctionLike),
+            _ => None,
+        }
+    }
+}
+
+/// One macro a dylib declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroInfo {
+    pub name: String,
+    pub kind: MacroKind,
+    /// The helper attributes a derive registers (`#[proc_macro_derive(X, attributes(a))]`).
+    pub helper_attributes: Vec<String>,
+}
+
+/// Why an expansion did not happen. Every variant is a coded refusal a caller can
+/// print; none of them is a panic escaping the host.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorCode {
+    /// The dylib could not be opened or a required symbol was missing.
+    Load,
+    /// The file could not be read at all.
+    Io,
+    /// The item tokens handed to the host do not lex. That is the compiler's
+    /// mistake, not the macro's: it is reported as a refusal rather than a panic.
+    BadInput,
+    /// The dylib loads but declares no `__rustc_proc_macro_decls_*` symbol.
+    NotAProcMacroCrate,
+    /// The crate declares macros, but not one by that name.
+    NoSuchMacro,
+    /// Two loaded crates declare a derive by that name and the path is unqualified.
+    Ambiguous,
+    /// The name exists with a different kind (`Attr` where `Derive` was asked for).
+    WrongKind,
+    /// The macro panicked. The message is its payload.
+    Panicked,
+    /// A macro called a `proc_macro` API this host does not implement.
+    ApiNotImplemented,
+    /// The macro emitted an error diagnostic.
+    MacroDiagnostic,
+    /// A process-mode host exited without answering.
+    HostExited,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Load => "host/load",
+            ErrorCode::Io => "host/io",
+            ErrorCode::BadInput => "host/bad-input",
+            ErrorCode::NotAProcMacroCrate => "host/not-a-proc-macro-crate",
+            ErrorCode::NoSuchMacro => "host/no-such-macro",
+            ErrorCode::Ambiguous => "host/ambiguous-macro",
+            ErrorCode::WrongKind => "host/wrong-kind",
+            ErrorCode::Panicked => "host/macro-panicked",
+            ErrorCode::ApiNotImplemented => "host/api-not-implemented",
+            ErrorCode::MacroDiagnostic => "host/macro-diagnostic",
+            ErrorCode::HostExited => "host/host-exited",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<ErrorCode> {
+        Some(match text {
+            "host/load" => ErrorCode::Load,
+            "host/io" => ErrorCode::Io,
+            "host/bad-input" => ErrorCode::BadInput,
+            "host/not-a-proc-macro-crate" => ErrorCode::NotAProcMacroCrate,
+            "host/no-such-macro" => ErrorCode::NoSuchMacro,
+            "host/ambiguous-macro" => ErrorCode::Ambiguous,
+            "host/wrong-kind" => ErrorCode::WrongKind,
+            "host/macro-panicked" => ErrorCode::Panicked,
+            "host/api-not-implemented" => ErrorCode::ApiNotImplemented,
+            "host/macro-diagnostic" => ErrorCode::MacroDiagnostic,
+            "host/host-exited" => ErrorCode::HostExited,
+            _ => return None,
+        })
+    }
+}
+
+/// A refusal, with the crate and macro it is about so a diagnostic can name both
+/// even when the caller only knows one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub krate: Option<String>,
+    pub macro_name: Option<String>,
+}
+
+impl MacroError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> MacroError {
+        MacroError { code, message: message.into(), krate: None, macro_name: None }
+    }
+
+    pub fn in_crate(mut self, krate: impl Into<String>) -> MacroError {
+        self.krate = Some(krate.into());
+        self
+    }
+
+    pub fn for_macro(mut self, name: impl Into<String>) -> MacroError {
+        self.macro_name = Some(name.into());
+        self
+    }
+
+    /// One line a diagnostic can carry verbatim: the code, the macro and crate
+    /// when they are known, and the reason.
+    pub fn sentence(&self) -> String {
+        let mut out = format!("{}: ", self.code.as_str());
+        match (&self.macro_name, &self.krate) {
+            (Some(name), Some(krate)) => out.push_str(&format!("the proc macro `{name}` from crate `{krate}` ")),
+            (Some(name), None) => out.push_str(&format!("the proc macro `{name}` ")),
+            (None, Some(krate)) => out.push_str(&format!("crate `{krate}` ")),
+            (None, None) => {}
+        }
+        out.push_str(&self.message);
+        out
+    }
+}
+
+impl std::fmt::Display for MacroError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.sentence())
+    }
+}
+
+/// One loaded proc-macro crate: the dylib, its declarations, and its name.
+pub struct ProcMacroCrate {
+    name: String,
+    path: PathBuf,
+    /// The library is owned here and never unloaded while `decls` is reachable:
+    /// the declaration slice points into the dylib's static data. Fields drop in
+    /// declaration order, so `lib` is last for the same reason.
+    decls: &'static [proc_macro::bridge::client::ProcMacro],
+    /// Held for its lifetime: dropping it unloads the code `decls` points into.
+    #[allow(dead_code)]
+    lib: libloading::Library,
+}
+
+impl ProcMacroCrate {
+    /// Open a proc-macro dylib and register the macros it declares.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have accepted loading the code in `path` into this
+    /// process. A dylib runs arbitrary code when it is loaded and whenever one of
+    /// its macros is expanded, exactly as linking it would; `path` must come from
+    /// the same trust boundary as the build's other inputs (`--extern`, a build
+    /// script's output), never from data a crate under compilation controls.
+    ///
+    /// The declaration slice this reads is valid only under three conditions,
+    /// each checked or guaranteed here: the symbol exists with rustc's documented
+    /// shape (`*const &'static [ProcMacro]`, written by the `proc-macro` crate's
+    /// own attribute expansion); the dylib was built by a compiler whose
+    /// `proc_macro` version matches this process's, i.e. the same sysroot
+    /// (`rustc_release()` is recorded beside every measurement for that reason);
+    /// and the library outlives the slice, which this type enforces by owning the
+    /// `Library` and never unloading it.
+    pub unsafe fn load(path: &Path) -> Result<ProcMacroCrate, MacroError> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            MacroError::new(ErrorCode::Io, format!("could not read {}: {e}", path.display()))
+        })?;
+        let name = crate_name(&bytes, path);
+        let symbol = find_prefixed(&bytes, DECLS_SYMBOL_PREFIX).ok_or_else(|| {
+            MacroError::new(
+                ErrorCode::NotAProcMacroCrate,
+                format!(
+                    "{} carries no `{DECLS_SYMBOL_PREFIX}…` symbol, so it is not a `--crate-type proc-macro` artifact",
+                    path.display()
+                ),
+            )
+            .in_crate(name.clone())
+        })?;
+        // SAFETY: the caller accepted that the dylib's code runs in this process.
+        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| {
+            MacroError::new(ErrorCode::Load, format!("could not load {}: {e}", path.display())).in_crate(name.clone())
+        })?;
+        // SAFETY: `symbol` was found in this dylib's own bytes and carries rustc's
+        // declaration prefix, so the slot is a `&'static [ProcMacro]` written by
+        // the `proc-macro` crate for exactly this purpose; the dylib's msg matches
+        // this process's `proc_macro` because both come from one sysroot.
+        let decls: &'static [proc_macro::bridge::client::ProcMacro] = unsafe {
+            let slot = lib.get::<*const &'static [proc_macro::bridge::client::ProcMacro]>(symbol.as_bytes()).map_err(|e| {
+                MacroError::new(ErrorCode::Load, format!("`{symbol}` in {} is not a declaration slot: {e}", path.display()))
+                    .in_crate(name.clone())
+            })?;
+            let slot: *const &'static [proc_macro::bridge::client::ProcMacro] = *slot;
+            if slot.is_null() {
+                return Err(MacroError::new(
+                    ErrorCode::NotAProcMacroCrate,
+                    format!("`{symbol}` in {} is a null declaration slot", path.display()),
+                )
+                .in_crate(name));
+            }
+            *slot
+        };
+        Ok(ProcMacroCrate { name, path: path.to_owned(), decls, lib })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Every macro the crate declares, in declaration order.
+    pub fn macros(&self) -> Vec<MacroInfo> {
+        self.decls
+            .iter()
+            .map(|decl| MacroInfo {
+                name: decl.name().to_owned(),
+                kind: kind_of(decl),
+                helper_attributes: match decl {
+                    proc_macro::bridge::client::ProcMacro::CustomDerive { attributes, .. } => {
+                        attributes.iter().map(|a| (*a).to_owned()).collect()
+                    }
+                    _ => Vec::new(),
+                },
+            })
+            .collect()
+    }
+
+    /// Expand one derive over one item's tokens.
+    ///
+    /// The input is the item as source token text (rustc passes the item without
+    /// its `#[derive]` attribute); the output is the token text the macro returned.
+    /// It is not parsed here: the compiler that owns the syntax parses it, and a
+    /// stream that does not parse is that compiler's coded refusal to make.
+    pub fn expand_derive(&self, name: &str, input: &str) -> Result<String, MacroError> {
+        let input = input.parse::<proc_macro2::TokenStream>().map_err(|e| {
+            MacroError::new(ErrorCode::BadInput, format!("the item tokens do not lex: {e}"))
+                .in_crate(self.name.clone())
+                .for_macro(name)
+        })?;
+        let Some(decl) = self.decls.iter().find(|decl| decl.name() == name) else {
+            return Err(MacroError::new(
+                ErrorCode::NoSuchMacro,
+                format!("declares no macro named `{name}`"),
+            )
+            .in_crate(self.name.clone())
+            .for_macro(name));
+        };
+        match decl {
+            proc_macro::bridge::client::ProcMacro::CustomDerive { client, .. } => {
+                match bridge::expand_derive(*client, input) {
+                    Ok(tokens) => Ok(tokens),
+                    Err(error) => Err(MacroError {
+                        code: error.code,
+                        message: error.message,
+                        krate: Some(self.name.clone()),
+                        macro_name: Some(name.to_owned()),
+                    }),
+                }
+            }
+            other => Err(MacroError::new(
+                ErrorCode::WrongKind,
+                format!("declares `{name}` as {} macro, not a derive", kind_of(other).described()),
+            )
+            .in_crate(self.name.clone())
+            .for_macro(name)),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcMacroCrate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcMacroCrate")
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("declarations", &self.decls.len())
+            .finish()
+    }
+}
+
+fn kind_of(decl: &proc_macro::bridge::client::ProcMacro) -> MacroKind {
+    match decl {
+        proc_macro::bridge::client::ProcMacro::CustomDerive { .. } => MacroKind::Derive,
+        proc_macro::bridge::client::ProcMacro::Attr { .. } => MacroKind::Attribute,
+        proc_macro::bridge::client::ProcMacro::Bang { .. } => MacroKind::FunctionLike,
+    }
+}
+
+/// The first NUL-terminated string in `bytes` that starts with `prefix`.
+///
+/// rustc names the declarations symbol with a stable crate id this host cannot
+/// compute, so the name is read out of the dylib's own dynamic string table
+/// rather than guessed. `libloading` resolves by name, so the bytes have to be
+/// scanned once; the file is a few megabytes and this runs once per crate.
+pub fn find_prefixed(bytes: &[u8], prefix: &str) -> Option<String> {
+    let needle = prefix.as_bytes();
+    let mut at = 0;
+    while at + needle.len() <= bytes.len() {
+        let Some(i) = bytes[at..].windows(needle.len()).position(|w| w == needle) else { break };
+        let start = at + i;
+        let end = bytes[start..].iter().position(|b| *b == 0)? + start;
+        if let Ok(name) = std::str::from_utf8(&bytes[start..end]) {
+            if name.len() > prefix.len() && name.bytes().all(|b| b.is_ascii_graphic()) {
+                return Some(name.to_owned());
+            }
+        }
+        at = end.max(start + 1);
+    }
+    None
+}
+
+/// The crate's name, read from the metadata symbol rustc embeds
+/// (`rust_metadata_<crate>_<16 hex>`), or from the file name when that symbol is
+/// absent (a `strip`ped dylib). The name is only used in diagnostics.
+pub fn crate_name(bytes: &[u8], path: &Path) -> String {
+    if let Some(symbol) = find_prefixed(bytes, METADATA_SYMBOL_PREFIX) {
+        let rest = &symbol[METADATA_SYMBOL_PREFIX.len()..];
+        // `<crate>_<16 hex>`: the hash is fixed width, the crate name is not.
+        if let Some((name, hash)) = rest.rsplit_once('_') {
+            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return name.to_owned();
+            }
+        }
+        return rest.to_owned();
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = stem.strip_prefix("lib").unwrap_or(&stem);
+    match stem.rsplit_once('-') {
+        Some((name, hash)) if hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+        _ => stem.to_owned(),
+    }
+}
+
+/// The `rustc` release this host was compiled by, for the measurement artifacts:
+/// the bridge's ABI is locked to it, so a reading without it is a reading of an
+/// unknown protocol.
+pub fn rustc_release() -> &'static str {
+    option_env!("BUSTY_RUSTC_RELEASE").unwrap_or("unknown")
+}

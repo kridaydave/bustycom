@@ -115,6 +115,20 @@ pub struct Extern {
     pub path: PathBuf,
 }
 
+impl Extern {
+    /// A proc-macro crate is passed as its dylib, not as metadata: rustc loads it
+    /// and calls it, and does not read a `.rmeta` for it. This build does the same
+    /// (`busty-macro-host` opens the file), so a `.so`/`.dylib`/`.dll` is the one
+    /// `--extern` shape it can honour — every other shape needs the metadata reader
+    /// this compiler does not have.
+    pub fn is_proc_macro(&self) -> bool {
+        matches!(
+            self.path.extension().and_then(|extension| extension.to_str()),
+            Some("so" | "dylib" | "dll")
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PanicStrategy {
     Unwind,
