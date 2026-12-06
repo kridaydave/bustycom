@@ -173,6 +173,43 @@ class CommittedPage(unittest.TestCase):
         self.assertTrue(any("peaks.tree_pss_kb" in p for p in payload["problems"]),
                         payload["problems"])
 
+    def test_a_cached_field_that_drifted_fails(self):
+        """`derived` and `fits` are recomputed, not trusted.
+
+        They are cached in the artifact so the renderer cannot invent a figure,
+        but a cache is what a hand edit would touch: the gate recomputes both
+        from `rungs[]` and `hosts[]` and fails when the copies disagree.
+        """
+        artifact = measure.read_json(ARTIFACT)
+        artifact["rungs"][0]["fits"]["headroom_kb"] = 1
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False)
+        try:
+            tmp.write(measure.assemble(artifact))  # the page follows the mutation
+            tmp.close()
+            code, payload = problems_for(artifact, tmp.name)
+        finally:
+            os.unlink(tmp.name)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("fits" in p and "headroom_kb" in p for p in payload["problems"]),
+                        payload["problems"])
+
+    def test_zero_measured_crates_fails(self):
+        artifact = measure.read_json(ARTIFACT)
+        for rec in artifact["rungs"]:
+            rec["rustc"]["crates"] = []
+            rec["rustc"]["crate_peak_sum_kb"] = 0
+        code, payload = problems_for(artifact)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("zero crates" in p for p in payload["problems"]), payload["problems"])
+
+    def test_a_rung_below_its_output_floor_fails(self):
+        artifact = measure.read_json(ARTIFACT)
+        rec = artifact["rungs"][0]
+        rec["bytes"]["total"] = 9216  # a stub compiler that wrote nine kilobytes
+        code, payload = problems_for(artifact)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("floor" in p for p in payload["problems"]), payload["problems"])
+
     def test_empty_artifact_fails(self):
         artifact = measure.read_json(ARTIFACT)
         artifact["rungs"] = []
@@ -200,6 +237,42 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         payload = json.loads(out.stdout)
         self.assertTrue(any("cargo_lock_sha256" in p for p in payload["problems"]), payload)
+
+    def test_a_failed_rung_is_not_a_reproduction(self):
+        artifact = measure.read_json(ARTIFACT)
+        failed = json.loads(json.dumps(artifact))
+        failed["rungs"][0]["exit"] = 101
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        try:
+            json.dump(failed, tmp)
+            tmp.close()
+            out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "measure.py"), "compare",
+                                  "--artifact", ARTIFACT, "--new", tmp.name],
+                                 capture_output=True, text=True, cwd=ROOT)
+        finally:
+            os.unlink(tmp.name)
+        self.assertEqual(out.returncode, 2)
+        self.assertTrue(any("exited 101" in p for p in json.loads(out.stdout)["problems"]))
+
+    def test_bad_input_is_one_json_object_and_exit_2(self):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        try:
+            json.dump({"name": "empty", "rungs": []}, tmp)
+            tmp.close()
+            out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "measure.py"), "run",
+                                  "--plan", tmp.name, "--out", os.path.join(os.path.dirname(tmp.name),
+                                                                            "never.json")],
+                                 capture_output=True, text=True, cwd=ROOT)
+        finally:
+            os.unlink(tmp.name)
+        self.assertEqual(out.returncode, 2, out.stderr[:300])
+        self.assertIn("error", json.loads(out.stdout))
+
+    def test_partial_run_refuses_to_overwrite_the_committed_artifact(self):
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "measure.py"), "run",
+                              "--rungs", "tier-10k"], capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("partial selection", json.loads(out.stdout)["error"])
 
     def test_swap_point_is_data(self):
         plan = measure.plan_load(PLAN)

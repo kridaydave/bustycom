@@ -27,9 +27,9 @@ so a wall clock here is an observation, not a measurement.
 
 ## The swap point
 
-The compiler is whatever `RUSTC` names. Rungs are data in `plan.json`; no code
-in this directory mentions rustc, so the same plan measures another compiler
-with one variable changed:
+The compiler is whatever `RUSTC` names. Rungs are data in `plan.json`; no script
+here names a compiler, only the flags rustc's CLI defines, so the same plan
+measures any compiler that accepts that CLI with one variable changed:
 
 ```
 RUSTC=/path/to/busty ./scripts/measure.py run --rungs all --out /tmp/busty.json
@@ -50,7 +50,7 @@ that `rustc -V` on a row is the compiler that actually ran.
 | compiler (`RUSTC`) | `rustc 1.97.1 (8bab26f4f 2026-07-14)` |
 | toolchain pin | `1.97.1` |
 | edition | 2024 |
-| host `device` | Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz · 4 threads · 7725.3 MiB total · kernel 7.2.15-4-omarchy · noise busy · `rustc 1.97.1 (8bab26f4f 2026-07-14)` · `cargo 1.97.1 (c980f4866 2026-06-30)` |
+| host `device` | Intel(R) Core(TM) i3-1005G1 CPU @ 1.20GHz · 4 threads · 7725.3 MiB total, 3435.2 MiB available at the start · kernel 7.2.15-4-omarchy · noise busy · `rustc 1.97.1 (8bab26f4f 2026-07-14)` · `cargo 1.97.1 (c980f4866 2026-06-30)` |
 <!-- /denominator:pin -->
 
 `blueline` is pinned at a commit, and its `Cargo.lock` is pinned by sha256:
@@ -65,7 +65,8 @@ One generated crate per rung, compiled by the same `rustc` with the same flags
 `500k` and `1m` are this repository's named tiers; `50k` and `250k` are
 intermediate sizes of the same generator, added here so the curve is read at
 more than four points. Which of them a given artifact holds depends on the box:
-`500k` and `1m` do not fit this device and appear only in the CI rows.
+`500k` and `1m` were not run on this device, which had a few gigabytes free while
+the ladder ran, and arrive with the first merged CI artifact.
 
 <!-- denominator:ladder (rendered from results/denominator.json by scripts/measure.py; re-derived by --check) -->
 | rung | host | lines | sum of `VmHWM` (MiB) | tree PSS 10 ms (MiB) | PSS KiB/line | fitted residual | own peaks, sum over crates (MiB) | wall (s, unclaimable) | bytes |
@@ -160,9 +161,15 @@ it, and it does.
 Each crate's own peak is that crate's rustc `ru_maxrss`, including any child the
 kernel folded into it — which is why `blueline`'s own row carries the fat-LTO
 link. The share divides it by the arm's tree-PSS build peak, and both operands
-are on the row. **The column does not sum to the build peak**: the sum is a
-large multiple of it, because cargo never has more than a handful of these alive
-at once, which is exactly why a per-crate peak is not a build peak. What the column is for is naming the crates a compiler
+are on the row. Rows are ordered by the largest peak in any column, so a single
+column is not itself sorted. **The column does not sum to the build peak**: the
+sum is a large multiple of it, because cargo never has more than a handful of
+these alive at once, which is exactly why a per-crate peak is not a build peak.
+
+A crate row comes from the wrapper's log of each rustc invocation, which is a
+scratch file and not committed; the artifact holds the rows it produced and the
+per-unit argv hashes. What is re-derivable from the repository is every row of
+this page against the artifact, and every peak against its curve. What the column is for is naming the crates a compiler
 would have to hold one at a time, and how much of the build's peak each one
 is.
 

@@ -16,13 +16,65 @@
   },
   "jobs": 4,
   "rungs": [
-    {"id": "tier-10k", "kind": "fixture", "tier": "10k", "lines": 10000, "timeout_s": 600},
-    {"id": "tier-50k", "kind": "fixture", "lines": 50000, "timeout_s": 900},
-    {"id": "tier-100k", "kind": "fixture", "tier": "100k", "lines": 100000, "timeout_s": 1800},
-    {"id": "tier-250k", "kind": "fixture", "lines": 250000, "timeout_s": 2400},
-    {"id": "tier-500k", "kind": "fixture", "tier": "500k", "lines": 500000, "timeout_s": 3600},
-    {"id": "tier-1m", "kind": "fixture", "tier": "1m", "lines": 1000000, "timeout_s": 5400},
-    {"id": "blueline-dev", "kind": "cargo", "arm": "dev", "timeout_s": 3600},
-    {"id": "blueline-release", "kind": "cargo", "arm": "release", "timeout_s": 3600}
+    {
+      "id": "tier-10k",
+      "kind": "fixture",
+      "tier": "10k",
+      "lines": 10000,
+      "timeout_s": 600,
+      "min_bytes": 4000000
+    },
+    {
+      "id": "tier-50k",
+      "kind": "fixture",
+      "lines": 50000,
+      "timeout_s": 900,
+      "min_bytes": 20000000
+    },
+    {
+      "id": "tier-100k",
+      "kind": "fixture",
+      "tier": "100k",
+      "lines": 100000,
+      "timeout_s": 1800,
+      "min_bytes": 40000000
+    },
+    {
+      "id": "tier-250k",
+      "kind": "fixture",
+      "lines": 250000,
+      "timeout_s": 2400,
+      "min_bytes": 100000000
+    },
+    {
+      "id": "tier-500k",
+      "kind": "fixture",
+      "tier": "500k",
+      "lines": 500000,
+      "timeout_s": 3600,
+      "min_bytes": 200000000
+    },
+    {
+      "id": "tier-1m",
+      "kind": "fixture",
+      "tier": "1m",
+      "lines": 1000000,
+      "timeout_s": 5400,
+      "min_bytes": 400000000
+    },
+    {
+      "id": "blueline-dev",
+      "kind": "cargo",
+      "arm": "dev",
+      "timeout_s": 3600,
+      "min_bytes": 150000000
+    },
+    {
+      "id": "blueline-release",
+      "kind": "cargo",
+      "arm": "release",
+      "timeout_s": 3600,
+      "min_bytes": 120000000
+    }
   ]
 }

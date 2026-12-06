@@ -507,8 +507,13 @@ def identity_of(rec):
     was compiled, by which compiler, from which bytes. The dictionary is kept
     beside its hash so a mismatch can name the field instead of the hash.
     """
+    command = rec.get("command")
+    if rec.get("kind") == "fixture" and command:
+        # argv[0] is whatever `RUSTC` was set to; the compiler is identified by
+        # its version, so the same compiler at another path is the same rung.
+        command = [os.path.basename(command[0])] + list(command[1:])
     keep = {"id": rec.get("id"), "kind": rec.get("kind"), "lines": rec.get("lines"),
-            "command": rec.get("command"), "arm": rec.get("arm"),
+            "command": command, "arm": rec.get("arm"),
             "compiler": (rec.get("compiler") or {}).get("rustc")}
     if rec.get("kind") == "fixture":
         keep["source_sha256"] = (rec.get("source") or {}).get("sha256")
@@ -522,7 +527,7 @@ def fingerprint_of(identity):
     return sha256_bytes(json.dumps(identity, sort_keys=True).encode())
 
 
-def rung_fixture(rung, plan, work, env, timeout_s):
+def rung_fixture(rung, plan, work, env, timeout_s, curves):
     tier = rung.get("tier")
     lines = int(rung["lines"])
     dest = os.path.join(work, "fixture", f"{rung['id']}")
@@ -536,7 +541,7 @@ def rung_fixture(rung, plan, work, env, timeout_s):
     cname = "fixture_" + str(rung["id"]).replace("-", "_")
     argv = [env["RUSTC"], "--edition", "2024", "--crate-name", cname,
             "--crate-type", "lib", src, "-o", artifact]
-    rec = measure_process(argv, ROOT, env, os.path.join(HERE, "curves", f"{rung['id']}.csv"),
+    rec = measure_process(argv, ROOT, env, os.path.join(curves, f"{rung['id']}.csv"),
                           timeout_s)
     rec.update({"id": rung["id"], "kind": "fixture", "lines": lines,
                 "source": {"sha256": gen["sha256"], "files": gen.get("files"),
@@ -558,7 +563,7 @@ def rung_fixture(rung, plan, work, env, timeout_s):
     return rec
 
 
-def rung_cargo(rung, plan, work, env, timeout_s, checkout):
+def rung_cargo(rung, plan, work, env, timeout_s, checkout, curves):
     arm = rung["arm"]
     target = os.path.join(work, "target", f"{rung['id']}")
     if os.path.isdir(target):
@@ -579,7 +584,7 @@ def rung_cargo(rung, plan, work, env, timeout_s, checkout):
     argv = ["cargo", "build", "--locked"]
     if arm == "release":
         argv.append("--release")
-    rec = measure_process(argv, checkout, penv, os.path.join(HERE, "curves", f"{rung['id']}.csv"),
+    rec = measure_process(argv, checkout, penv, os.path.join(curves, f"{rung['id']}.csv"),
                           timeout_s)
     rows, counts = crate_rows(log, arm)
     meta = cargo_metadata(checkout, env, arm, plan)
@@ -649,21 +654,31 @@ def cmd_run(args):
         if got != want:
             raise SystemExit(f"denominator: Cargo.lock sha256 is {got}, plan pins {want}")
 
+    out_path = os.path.abspath(args.out or ARTIFACT)
+    # The committed artifact is the page's data. A partial run must not replace
+    # it in place: that is a silent loss of every rung the selection skipped.
+    if out_path == os.path.abspath(ARTIFACT) and not args.merge and len(rungs) != len(plan["rungs"]):
+        raise SystemExit("refusing to overwrite the committed artifact with a partial selection; "
+                         "pass --merge to keep the other rungs, or --out for a scratch artifact")
+    curves = os.path.join(os.path.dirname(os.path.dirname(out_path)), "curves")
+    os.makedirs(curves, exist_ok=True)
     artifact = read_json(args.out) if (args.merge and os.path.exists(args.out)) else None
     rows = [r for r in (artifact or {}).get("rungs", []) if r.get("host") != host["label"]]
     deadline = time.time() + args.budget_s if args.budget_s else None
-    errors = []
+    errors, budget_out = [], False
     for rung in rungs:
         if deadline and time.time() > deadline:
+            budget_out = True
             errors.append(f"{rung['id']}: budget exhausted before it started")
             continue
         if args.progress:
             print(f"=== {rung['id']} ===", file=sys.stderr, flush=True)
         try:
             if rung["kind"] == "fixture":
-                rec = rung_fixture(rung, plan, work, env, rung.get("timeout_s") or 3600)
+                rec = rung_fixture(rung, plan, work, env, rung.get("timeout_s") or 3600, curves)
             else:
-                rec = rung_cargo(rung, plan, work, env, rung.get("timeout_s") or 3600, checkout)
+                rec = rung_cargo(rung, plan, work, env, rung.get("timeout_s") or 3600,
+                                 checkout, curves)
         except SystemExit as exc:
             errors.append(str(exc))
             continue
@@ -697,8 +712,11 @@ def cmd_run(args):
     render_artifact(artifact)
     write_json(args.out or ARTIFACT, artifact)
     payload = {"ok": not errors, "rungs": len(rows), "host": host["label"],
+               "budget_exhausted": budget_out,
                "artifact": os.path.relpath(args.out or ARTIFACT, ROOT), "errors": errors}
     emit(payload, args)
+    if budget_out:
+        return 3
     return 0 if not errors else 2
 
 
@@ -827,8 +845,10 @@ def render_block(name, artifact):
             lines.append(f"| edition | {edition} |")
         for label, h in hosts.items():
             comp = h.get("compiler") or {}
+            avail = h.get("mem_available_kb_at_start")
             lines.append(f"| host `{label}` | {h['cpu']} · {h['threads']} threads · "
-                         f"{_num(mib(h['mem_total_kb']), 1)} MiB total · "
+                         f"{_num(mib(h['mem_total_kb']), 1)} MiB total, "
+                         f"{_num(mib(avail), 1)} MiB available at the start · "
                          f"kernel {h['kernel']} · noise {h['noise']['level']} · "
                          f"`{comp.get('rustc') or '—'}` · `{comp.get('cargo') or '—'}` |")
         return "\n".join(lines)
@@ -1018,10 +1038,32 @@ def cmd_merge(args):
 
 
 def cmd_check(args):
+    """Re-derive the page and every derived field from the measurement.
+
+    The artifact caches `derived` and `fits` so the renderer cannot invent a
+    figure, but a cached field is exactly what a hand edit would touch: this
+    recomputes both from `rungs[]` and `hosts[]`, fails when the artifact's
+    copies disagree, and renders the page from the recomputed copy. It also
+    refuses an artifact that measured no rung, no crate, or an output too small
+    to be a compile — a stub `RUSTC` that writes 9 KB and exits 0 is not a
+    measurement, and a job that reads it as one is a red result wearing green.
+    """
     artifact = read_json(args.artifact or ARTIFACT)
+    plan = plan_load(args.plan)
+    floors = {r["id"]: int(r.get("min_bytes") or 0) for r in plan["rungs"]}
     problems = []
     if not artifact.get("rungs"):
         problems.append("the artifact has no rungs")
+    fresh = json.loads(json.dumps(artifact))
+    if fresh.get("rungs"):
+        render_artifact(fresh)
+        for old, new in zip(artifact["rungs"], fresh["rungs"]):
+            for key in ("derived", "fits", "crosscheck"):
+                if old.get(key) != new.get(key):
+                    bad = sorted(k for k in set(old.get(key) or {}) | set(new.get(key) or {})
+                                 if (old.get(key) or {}).get(k) != (new.get(key) or {}).get(k))
+                    problems.append(f"{old.get('id')}: artifact's `{key}` disagrees with the "
+                                    f"measurement on {', '.join(bad) or 'its contents'}")
     for rec in artifact.get("rungs") or []:
         curve_path = os.path.join(HERE, (rec.get("curve") or {}).get("path") or "")
         if not os.path.exists(curve_path):
@@ -1043,12 +1085,27 @@ def cmd_check(args):
                                 f"{peaks.get(column)}")
         if not rec["peaks"]["tree_pss_kb"] or not rec["peaks"]["sum_vmhwm_kb"]:
             problems.append(f"{rec.get('id')}: a peak basis is zero")
+        if rec.get("exit") != 0:
+            problems.append(f"{rec.get('id')}: exited {rec.get('exit')}")
+        crates = (rec.get("rustc") or {}).get("crates") or []
+        if not crates:
+            problems.append(f"{rec.get('id')}: measured zero crates")
+        if int((rec.get("rustc") or {}).get("crate_peak_sum_kb") or 0) <= 0:
+            problems.append(f"{rec.get('id')}: every crate peak is zero")
+        size = (rec.get("bytes") or {}).get("target_total") or (rec.get("bytes") or {}).get("total")
+        floor = floors.get(rec.get("id")) or 0
+        if floor and (size or 0) < floor:
+            problems.append(f"{rec.get('id')}: wrote {size} bytes, below the {floor}-byte floor "
+                            f"for this rung; the compiler produced no real output")
+        if not ((rec.get("compiler") or {}).get("rustc") or "").startswith("rustc"):
+            problems.append(f"{rec.get('id')}: compiler version "
+                            f"{(rec.get('compiler') or {}).get('rustc')!r} is not a rustc build")
     if args.no_readme:
         emit({"ok": not problems, "problems": problems,
               "rungs": len(artifact.get("rungs") or [])}, args)
         return 0 if not problems else 2
     try:
-        rendered = assemble(artifact)
+        rendered = assemble(fresh)
     except SystemExit as exc:
         problems.append(str(exc))
         rendered = None
@@ -1064,8 +1121,6 @@ def cmd_check(args):
                     problems.append(f"README block `{name}` does not match the artifact")
     emit({"ok": not problems, "problems": problems, "rungs": len(artifact.get("rungs") or [])}, args)
     return 0 if not problems else 2
-
-
 
 def cmd_compare(args):
     """Two artifacts: do they describe the same tree, rung by rung?
@@ -1083,6 +1138,9 @@ def cmd_compare(args):
         if other is None:
             problems.append(f"{rec['id']}: the new artifact never measured this rung")
             continue
+        if other.get("exit") != 0:
+            problems.append(f"{rec['id']}: the new run exited {other.get('exit')} — that rung did "
+                            f"not build, so its peaks are not a reproduction of anything")
         if (other.get("identity") or {}) != (rec.get("identity") or {}):
             for key in sorted(set(rec.get("identity") or {}) | set(other.get("identity") or {})):
                 if (rec.get("identity") or {}).get(key) != (other.get("identity") or {}).get(key):
@@ -1166,6 +1224,7 @@ def main(argv=None):
     p = add("check", cmd_check, "re-derive every README block and every peak; exit 2 on drift")
     p.add_argument("--artifact", default=ARTIFACT)
     p.add_argument("--readme", default=README)
+    p.add_argument("--plan", default=PLAN_PATH)
     p.add_argument("--no-readme", action="store_true",
                    help="gate the artifact and its curves only; for a CI run the committed "
                         "page was not rendered from")
@@ -1185,7 +1244,18 @@ def main(argv=None):
     p.add_argument("--plan", default=PLAN_PATH)
 
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except SystemExit as exc:
+        # The house contract: one JSON object, exit 2 on bad input. A bare
+        # `SystemExit("message")` exits 1 with the message on stderr and no
+        # object at all, which is the one shape a caller cannot parse.
+        if isinstance(exc.code, int) and exc.code in (0, None):
+            raise
+        message = str(exc.code) if not isinstance(exc.code, int) else "failed"
+        payload = {"ok": False, "error": message}
+        emit(payload, args)
+        return 2
 
 
 if __name__ == "__main__":

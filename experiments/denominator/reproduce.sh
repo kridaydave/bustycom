@@ -56,7 +56,12 @@ fi
 
 echo
 echo "=== build: $RUNGS ==="
-python3 "$MEASURE" run --rungs "$RUNGS" --out "$NEW" --work "$WORK" --progress || true
+python3 "$MEASURE" run --rungs "$RUNGS" --out "$NEW" --work "$WORK" --progress
+run_status=$?
+if [ $run_status -ne 0 ] && [ $run_status -ne 3 ]; then
+  echo "the run failed (exit $run_status): a rung did not build, so there is nothing to compare" >&2
+  exit 2
+fi
 if [ ! -s "$NEW" ]; then
   echo "the run wrote no artifact at $NEW" >&2
   exit 2
@@ -71,9 +76,10 @@ echo "=== committed vs now ==="
 python3 "$MEASURE" compare --artifact "$ARTIFACT" --new "$NEW"
 status=$?
 echo
-if [ $status -eq 0 ]; then
-  echo "fingerprints match; peaks above are this host's, not the artifact's"
-else
-  echo "fingerprint mismatch: the committed peaks no longer belong to this tree" >&2
+if [ $status -ne 0 ]; then
+  echo "mismatch: the committed peaks no longer belong to this tree" >&2
+  exit 2
 fi
-exit $status
+echo "fingerprints match; peaks above are this host's, not the artifact's"
+[ $run_status -eq 3 ] && echo "note: the budget ran out, so a rung was skipped (exit 3)" >&2
+exit 0
