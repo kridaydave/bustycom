@@ -546,16 +546,20 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             drop(mir);
             continue;
         }
+        // The one symbol outside this crate is the entry point. Everything else is
+        // emitted `internal` under a name derived from its def id, never from its
+        // Rust name: `fn puts()` redefined libc's, `fn café()` is not an LLVM
+        // identifier, and a Rust identifier's meaning is not a linker's business.
         let symbol = match resolution.main == Some(mir.owner) {
             true => "main".to_owned(),
-            false => s.store.def_name(mir.owner).unwrap_or("item").to_owned(),
+            false => format!("busty_fn_{}", mir.owner),
         };
         let codegen_item = CodegenItem { def: mir.owner, symbol: &symbol, mir: &mir, instances: &item_instances };
         let owner = mir.owner;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
                 s.objects += 1;
-                objects.push(write_object(inv, &object, &mut s.diags));
+                objects.push(write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags));
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
@@ -726,8 +730,15 @@ fn item_hir_kind(kind: busty_syntax::ItemKind) -> u8 {
     }
 }
 
-fn write_object(inv: &Invocation, object: &Object, diags: &mut Diags) -> Object {
-    let path = Path::new(&inv.out_dir).join(&object.name);
+/// One item's object, written under a name that carries the crate's artifact stem.
+///
+/// The backend names it after the item's symbol, which is `main` for every binary
+/// crate: two bins built into one `--out-dir` (cargo builds a workspace's bins
+/// there, in parallel) would then write the same file, and a build could link one
+/// crate's entry point into another. `-C extra-filename` makes the stem unique per
+/// crate, which is why rustc's own objects carry it.
+fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags: &mut Diags) -> Object {
+    let path = Path::new(&inv.out_dir).join(format!("{stem}.{def}.o"));
     if let Err(e) = std::fs::write(&path, &object.bytes) {
         diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
     }
@@ -924,6 +935,9 @@ mod tests {
         let counts = s.store.counts();
         assert_eq!((counts.defs, counts.bodies, counts.hir), (1, 1, 2), "a def, a body and its item row + statement");
         assert_eq!(s.store.get_str(s.store.body_nodes(0).unwrap()[0].def), Some("hello"));
+        // The object is named for the crate's artifact stem, not for `main`: two
+        // bins in one `--out-dir` share the symbol and must not share the file.
+        assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
     }
 
     /// A construct the slice does not support stops at type checking with a coded
@@ -950,6 +964,17 @@ mod tests {
             assert!(first.message.contains(named), "{body}: {}", first.message);
             assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
         }
+    }
+
+    /// A bad argument is a diagnostic the driver can render, not a bare string:
+    /// cargo classifies on `code.code`, so a refusal with no code is one a build
+    /// system cannot read. `rustc_contract.rs` checks the emitted line and its JSON.
+    #[test]
+    fn a_bad_argument_parses_into_a_coded_diagnostic() {
+        let err = parse_args(vec![OsString::from("-Zunpretty=hir")]).expect_err("-Z is refused");
+        let first = &err.diags.items()[0];
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("-Z"));
     }
 
     /// An attribute or a signature qualifier is carried from the source and

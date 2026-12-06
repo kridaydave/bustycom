@@ -86,14 +86,14 @@ fn line_field(rest: &str, key: &str) -> u64 {
 }
 
 /// Every file named `name` under `root`, depth first.
-fn objects_named(root: &Path, name: &str) -> Vec<PathBuf> {
+fn objects_named(root: &Path, matches: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else { return found };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            found.extend(objects_named(&path, name));
-        } else if path.file_name().map(|n| n == name).unwrap_or(false) {
+            found.extend(objects_named(&path, matches));
+        } else if path.file_name().map(|n| matches(&n.to_string_lossy())).unwrap_or(false) {
             found.push(path);
         }
     }
@@ -128,7 +128,9 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustyc_and_runs() {
     // named after its symbol. Where cargo puts it depends on its version and
     // profile (`deps/` here, `build/<pkg>/<hash>/out/` on a runner with
     // CARGO_INCREMENTAL=0), so the search is for the object rather than a path.
-    let objects = objects_named(&dir.join("target"), "main.o");
+    // Named for the crate's artifact stem, not for the symbol: every bin crate's
+    // entry point is `main`, and two bins in one `--out-dir` would collide.
+    let objects = objects_named(&dir.join("target"), &|name: &str| name.starts_with("hello") && name.ends_with(".0.o"));
     assert_eq!(objects.len(), 1, "one object per item, under cargo's target: {objects:?}");
 
     // The stamps: every phase once, in the documented order, each a reading.
@@ -160,6 +162,31 @@ fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     );
     assert!(!dir.join("target/debug/refusal").exists(), "a refused crate produces no executable");
     assert!(!stderr.contains("panicked"), "a refusal is a diagnostic, never a panic:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bad argument is a coded refusal in the requested format, on stderr, with
+/// rustc's exit status — not a bare line a build system cannot classify.
+#[test]
+fn a_bad_argument_is_a_coded_refusal() {
+    let dir = scratch("badflag");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("a source file");
+
+    for format in ["human", "json"] {
+        let out = Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--error-format", format, "-Zunpretty=hir", "main.rs"])
+            .output()
+            .expect("bustyc runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "rustc's status for a refused argument\n{stderr}");
+        assert!(stderr.contains("BUSTY002"), "the refusal carries its code in {format}: {stderr}");
+        assert!(stderr.contains("-Z"), "and names the flag: {stderr}");
+        if format == "json" {
+            assert!(stderr.contains("\"code\":{\"code\":\"BUSTY002\""), "a JSON refusal is a JSON object: {stderr}");
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

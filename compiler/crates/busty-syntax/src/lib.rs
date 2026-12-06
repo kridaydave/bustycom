@@ -464,9 +464,11 @@ fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
         StmtForm::Other(what) => return unsupported((*what).to_owned()),
     };
     let dotted = call.dotted();
-    let last = call.path.last().map(String::as_str).unwrap_or("");
-    if last != "println" {
-        return unsupported(format!("the macro `{dotted}!`"));
+    // The whole path, not its last segment: `nosuchmodule::println!` compiled and
+    // printed when only the tail was checked, which is acceptance of a path this
+    // compiler cannot resolve (rustc's E0433).
+    if call.path.as_slice() != ["println"] {
+        return unsupported(format!("the macro path `{dotted}!`"));
     }
     if call.args.trim().is_empty() {
         return ExpandedStmt::PrintlnStr { text: String::new(), span: stmt.span };
@@ -556,6 +558,10 @@ mod tests {
             ("fn main() { println!(\"{} x\", 1); }", "format placeholder"),
             ("fn main() { println!(\"a {}\"); }", "format placeholder"),
             ("fn main() { print!(\"hello\"); }", "`print!`"),
+            // The path is checked whole, not by its last segment: a qualified
+            // `println!` is a path this compiler cannot resolve.
+            ("fn main() { nosuchmodule::println!(\"hello\"); }", "nosuchmodule::println!"),
+            ("fn main() { core::println!(\"hello\"); }", "core::println!"),
             ("fn main() { let x = 1; }", "`let` binding"),
         ] {
             let (stmts, _) = expand(src);

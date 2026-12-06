@@ -83,23 +83,24 @@ boundary, read from `/proc/self/status` by the driver when the build is asked fo
 `BUSTY_PHASE_STAMPS`: the instrument, on the phase order the design document fixes, from the first
 commit that runs a program. At five lines these readings are the process floor of a debug build and
 are not a budget claim; `VmHWM` is a peak the kernel may lower under reclaim, so the series is
-printed beside the run's maximum rather than assumed monotone.
+printed beside the run's maximum rather than assumed monotone. The five per-item phases are stamped
+at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 4468 | 4468 | 0 | 0 | 0 |
-| expand | 4468 | 4468 | 0 | 0 | 0 |
-| lower | 4468 | 4468 | 1 | 2 | 1 |
-| resolve | 4468 | 4468 | 1 | 2 | 1 |
-| coherence | 4468 | 4468 | 1 | 2 | 1 |
-| typeck | 4468 | 4468 | 1 | 2 | 1 |
-| mir | 4468 | 4468 | 1 | 2 | 1 |
-| borrowck | 4468 | 4468 | 1 | 2 | 1 |
-| mono | 4468 | 4468 | 1 | 2 | 1 |
-| codegen | 4600 | 4600 | 1 | 2 | 1 |
-| link | 4600 | 4600 | 1 | 2 | 1 |
+| parse | 4484 | 4484 | 0 | 0 | 0 |
+| expand | 4484 | 4484 | 0 | 0 | 0 |
+| lower | 4484 | 4484 | 1 | 2 | 1 |
+| resolve | 4484 | 4484 | 1 | 2 | 1 |
+| coherence | 4484 | 4484 | 1 | 2 | 1 |
+| typeck | 4484 | 4484 | 1 | 2 | 1 |
+| mir | 4484 | 4484 | 1 | 2 | 1 |
+| borrowck | 4484 | 4484 | 1 | 2 | 1 |
+| mono | 4484 | 4484 | 1 | 2 | 1 |
+| codegen | 4616 | 4616 | 1 | 2 | 1 |
+| link | 4616 | 4616 | 1 | 2 | 1 |
 
-Peak over the run: **4600 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **4616 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from

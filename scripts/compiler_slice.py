@@ -96,7 +96,8 @@ def render(artifact):
         "fixes, from the first commit that runs a program. At five lines these readings are the "
         "process floor of a debug build and are not a budget claim; `VmHWM` is a peak the kernel may "
         "lower under reclaim, so the series is printed beside the run's maximum rather than assumed "
-        "monotone."
+        "monotone. The five per-item phases are stamped at the first item's boundary, because the "
+        "pass fuses them per item."
         % (program["stdout"].rstrip("\n"), program["exit"]), width=100))
     lines.append("")
     lines.append("| phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |")
@@ -130,6 +131,24 @@ def page_with(page, block):
 
 def check(page_text, artifact):
     problems = []
+    # The artifact names its subject; the fixture on disk is the subject. A digest
+    # nothing re-derives is a published number tied to nothing, so a fake one would
+    # pass every other rule in this file.
+    subject = artifact["subject"]
+    fixture = os.path.join(ROOT, "compiler", "slice", "hello", "src", "main.rs")
+    try:
+        with open(fixture, "rb") as f:
+            bytes_on_disk = f.read()
+    except OSError as e:
+        raise NoSubject("compiler/slice/hello/src/main.rs: %s" % e)
+    digest = hashlib.sha256(bytes_on_disk).hexdigest()
+    if subject.get("sha256") != digest:
+        problems.append("the artifact's subject sha256 is %r and the fixture on disk is %s"
+                        % (subject.get("sha256"), digest))
+    if subject.get("source") != bytes_on_disk.decode("utf-8", "replace"):
+        problems.append("the artifact's subject source is not the fixture's bytes")
+    if not (artifact["program"].get("stdout") or "").strip():
+        problems.append("the artifact records no program output")
     order = [stamp["phase"] for stamp in artifact["stamps"]]
     if order != PHASES:
         problems.append("the artifact's phases are not the driver's documented order: %s" % order)
@@ -197,6 +216,9 @@ def measure():
     if not os.path.exists(binary):
         raise NoSubject("cargo reported success and wrote no binary at %s" % binary)
     ran = subprocess.run([binary], capture_output=True, text=True)
+    if ran.returncode != 0 or ran.stdout != "hello\n":
+        raise NoSubject("the fixture's binary printed %r and exited %d; the slice is 'hello' and 0"
+                        % (ran.stdout, ran.returncode))
 
     try:
         with open(stamps_path) as f:
@@ -269,8 +291,10 @@ def measure():
         "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "build_s": round(elapsed, 3),
         "notes": "VmHWM and VmRSS are kB readings from /proc/self/status at each phase boundary; "
-                 "VmHWM is a peak the kernel may lower under reclaim. A debug build of the driver "
-                 "compiling five lines: these are process-floor readings, not a budget claim.",
+                 "VmHWM is a peak the kernel may lower under reclaim. The five per-item phases "
+                 "(typeck, mir, borrowck, mono, codegen) are stamped at the first item's boundary, "
+                 "because the pass fuses them per item. A debug build of the driver compiling five "
+                 "lines: these are process-floor readings, not a budget claim.",
         "stamps": stamps.get("stamps", []),
     }
     shutil.rmtree(work, ignore_errors=True)

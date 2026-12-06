@@ -51,10 +51,22 @@ impl Status {
 pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     use std::io::Write;
 
-    let inv = match cli::parse_args(args) {
+    let argv: Vec<std::ffi::OsString> = args.into_iter().collect();
+    // The format has to be read before the parse can fail, or a bad argument would
+    // answer a JSON build with a human line — and cargo classifies on `code.code`,
+    // so a refusal that carries no code is a refusal a build system cannot read.
+    let json = wants_json(&argv);
+    let inv = match cli::parse_args(argv) {
         Ok(inv) => inv,
         Err(err) => {
-            eprintln!("error: {}", err.message);
+            for diagnostic in err.diags.items() {
+                let rendered = busty_diag::render_human(diagnostic, None);
+                if json {
+                    let _ = busty_diag::write_json(&mut std::io::stderr(), diagnostic, Some(&rendered));
+                } else {
+                    let _ = std::io::stderr().write_all(rendered.as_bytes());
+                }
+            }
             return Status::Failure;
         }
     };
@@ -122,6 +134,17 @@ pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     session.emit(std::io::stderr()).unwrap_or(());
     let _ = std::io::stderr().flush();
     status
+}
+
+/// Whether the invocation asked for machine-readable diagnostics, read from the
+/// raw argv so it survives a parse that failed.
+fn wants_json(argv: &[std::ffi::OsString]) -> bool {
+    argv.iter().any(|arg| {
+        let text = arg.to_string_lossy();
+        text == "--error-format=json"
+            || text == "--error-format"
+            || text.starts_with("--json=") && text.contains("diagnostic")
+    })
 }
 
 /// The directory `bustyc` runs from, for the one `--print=sysroot` line.
