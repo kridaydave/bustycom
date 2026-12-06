@@ -48,6 +48,7 @@ can compile.
 | proc-macro crates | 9 |
 | crates with a `build.rs` | 20 |
 | rustc invocations a build script made itself | 5 |
+| what the root crate itself needs | `closures`, `derive-macros`, `dyn-trait-objects`, `impl-trait`, `let-chains`, `let-else` |
 <!-- /compat:tree -->
 
 The lockfile resolves more packages than a build of this platform compiles; only the compiled set is
@@ -88,6 +89,11 @@ occurrences: a cluster is listed because that many crates contain at least one c
 No cluster is needed by every one of the 138 crates. Needed by none of them: `async`, `nightly`, `specialization`, `unsafe-attrs-2024`.
 <!-- /compat:universal -->
 
+The base — item and type definitions, `impl` blocks, generics, bounds, pattern matching on
+enums — is not a row in that table, because it is not optional: every crate has it. What the table
+lists is the surface on top of that base, which is why no single cluster is universal and why the
+absence of one is still fatal to the crates that need it.
+
 Read the first row and the last row together. Closures are in 114<!--compat:features.closures.count--> crates —
 almost every crate in the tree, because iterator chains and `sort_by` are written with them. The
 rarest cluster in the table is still a hard gate on whatever crate needs it: 6<!--compat:features.unions.count-->
@@ -118,10 +124,11 @@ crates contain a `union`, and a compiler that refuses unions does not compile th
 The long tail is not a language feature. It is three specific pieces of machinery, and the counts
 say so:
 
-**Proc-macro derives.** 6,185<!--compat:totals.attrs_derive_entries--> `#[derive(...)]` entries, applied in
-16<!--compat:features.derive-macros.count--> of the 138<!--compat:tree.crates--> crates. The derives and the proc-macro crate
-that defines each are in the table in §4.1. There is no subset of the tree that avoids them:
-`serde_derive`, `clap_derive` and `thiserror-impl` are unconditionally in blueline's own manifest.
+**Proc-macro derives.** 6,185<!--compat:totals.attrs_derive_entries--> `#[derive(...)]` entries in the tree, and
+16<!--compat:features.derive-macros.count--> of the 138<!--compat:tree.crates--> crates name at least one derive that a
+proc-macro crate defines. The derives and the proc-macro crate that defines each are in the table in
+§4.1. There is no subset of the tree that avoids them: `serde_derive`, `clap_derive` and
+`thiserror-impl` are unconditionally in blueline's own manifest.
 
 **Build scripts.** 20<!--compat:tree.build_scripts--> crates run one, printing
 43<!--compat:build_scripts_detail.directives.rustc-cfg--> `cargo:rustc-cfg` and
@@ -148,29 +155,29 @@ jq -r '.crates[] | "\(.name)\t\(.needs|join(","))"' experiments/compat-inventory
 <!-- compat:derives (rendered from results/inventory.json by scripts/check_compat_claims.py; re-derived and compared here) -->
 | derive | uses | defined by |
 |---|---:|---|
-| `Debug` | 1,514 | _built in_ |
-| `Clone` | 1,428 | _built in_ |
-| `Copy` | 818 | _built in_ |
-| `PartialEq` | 725 | _built in_ |
-| `Eq` | 637 | _built in_ |
-| `Hash` | 204 | _built in_ |
-| `Default` | 201 | _built in_ |
-| `PartialOrd` | 141 | _built in_ |
-| `Ord` | 140 | _built in_ |
+| `Debug` | 1,514 | _the language_ |
+| `Clone` | 1,428 | _the language_ |
+| `Copy` | 818 | _the language_ |
+| `PartialEq` | 725 | _the language_ |
+| `Eq` | 637 | _the language_ |
+| `Hash` | 204 | _the language_ |
+| `Default` | 201 | _the language_ |
+| `PartialOrd` | 141 | _the language_ |
+| `Ord` | 140 | _the language_ |
 | `Deserialize` | 134 | `serde_derive` |
 | `Serialize` | 105 | `serde_derive` |
-| `Bake` | 32 | _built in_ |
+| `Bake` | 32 | _no defining crate in this tree_ |
 | `Yokeable` | 27 | `yoke-derive` |
 | `ZeroFrom` | 22 | `zerofrom-derive` |
 | `Error` | 16 | `thiserror-impl` |
-| `TypeInfo` | 12 | _built in_ |
+| `TypeInfo` | 12 | _no defining crate in this tree_ |
 | `Display` | 9 | `displaydoc` |
 | `ValueEnum` | 6 | `clap_derive` |
-| `Arbitrary` | 4 | _built in_ |
+| `Arbitrary` | 4 | _no defining crate in this tree_ |
 | `Subcommand` | 4 | `clap_derive` |
-| `EnumIter` | 2 | _built in_ |
+| `EnumIter` | 2 | _no defining crate in this tree_ |
 | `Parser` | 2 | `clap_derive` |
-| `EnumCountMacro` | 1 | _built in_ |
+| `EnumCountMacro` | 1 | _no defining crate in this tree_ |
 | `ULE` | 1 | `zerovec-derive` |
 
 Proc-macro crates that define a derive in this table: `clap_derive`, `displaydoc`, `serde_derive`, `thiserror-impl`, `yoke-derive`, `zerofrom-derive`, `zerovec-derive`.
@@ -185,9 +192,12 @@ type-checks. The tree also expects the compiler to be callable as a subroutine:
 behaviour, which is the same bridge used backwards.
 
 The count that makes this decisive rather than annoying: 16<!--compat:features.derive-macros.count--> crates use
-a derive a proc-macro crate defines, and the top of that table is `Debug`, `Clone`, `Copy` — the three
-the language provides — followed by the serialisation, CLI and error derives, every one of which is a
-proc-macro crate's code. A v1 that expands only built-in derives compiles almost nothing.
+a derive a proc-macro crate defines. In the table above the nine derives the language provides come
+first, and behind them sit the proc-macro ones — `Deserialize` (134<!--compat:maps.derives.Deserialize-->),
+`Serialize` (105<!--compat:maps.derives.Serialize-->), `Error` (16<!--compat:maps.derives.Error-->), `Display`
+(9<!--compat:maps.derives.Display-->), and the `clap` family (`ValueEnum` 6<!--compat:maps.derives.ValueEnum-->,
+`Subcommand` 4<!--compat:maps.derives.Subcommand-->, `Parser` 2<!--compat:maps.derives.Parser-->). A v1 that expands only
+built-in derives does not compile blueline's own manifest, let alone the tree.
 
 ### 4.2 Build scripts and FFI
 
@@ -230,9 +240,9 @@ true for the crate being compiled, 7<!--compat:build_scripts_detail.directives.r
 invoke a C compiler whose objects are then linked into a Rust crate.
 
 The crates that drive a C toolchain are not interchangeable bookkeeping. `libsqlite3-sys` compiles
-SQLite from C source, and its Rust is 6<!--compat:features.ffi-extern.count--> crates' worth of `extern "C"` —
-including 30<!--compat:totals.variadic_fns--> variadic functions, a language feature the surface therefore needs
-(`c-variadic` in 2<!--compat:features.c-variadic.count--> crates). `ring` compiles assembly and C for TLS. Neither
+SQLite from C source and declares the C functions it calls — 30<!--compat:totals.variadic_fns--> variadic
+declarations among them, a language feature the surface therefore needs (`c-variadic` in
+2<!--compat:features.c-variadic.count--> crates). `ring` compiles assembly and C for TLS. Neither
 disappears under any configuration blueline supports on this platform: `rusqlite` is declared with the
 `bundled` feature, and `ureq`'s default TLS backend is `rustls`, which is `ring`.
 
@@ -281,7 +291,7 @@ This is the section where a "minimum viable type system" story dies. 15,957<!--c
 mean trait solving is on the critical path for essentially every crate; 17,062<!--compat:totals.generic_params-->
 generic parameters mean most functions and types are polymorphic; 1,663<!--compat:totals.bounds_relaxed--> relaxed
 bounds and 169<!--compat:totals.hrtb--> higher-ranked bounds mean the solver cannot be a first-order lookup table;
-875<!--compat:totals.impl_trait--> `impl Trait` occurrences 221<!--compat:totals.impl_trait_ret--> of them in return position)
+875<!--compat:totals.impl_trait--> `impl Trait` occurrences (221<!--compat:totals.impl_trait_ret--> of them in return position)
 and 798<!--compat:totals.dyn_types--> `dyn` objects mean both monomorphisation and dictionary dispatch have to
 exist, because the tree uses both in the same crates.
 
@@ -409,16 +419,16 @@ every file the build read and found nothing.
   machinery in particular — is unmeasured here.
 - **Other platforms.** Every file count is this host triple's build. A Windows or macOS build of the
   same lockfile opens a partly different set of files, and those are not counted.
-- **Expanded code.** Macros are counted where they are written 651<!--compat:totals.item_macro_rules-->
+- **Expanded code.** Macros are counted where they are written (651<!--compat:totals.item_macro_rules-->
   `macro_rules!` definitions) and their invocation volume is recorded as 157,442<!--compat:totals.macro_tokens-->
   tokens, but the items they *produce* are in no count here: `syn` does not enter a macro's token
   stream. A compiler must expand them, and expansion can produce surface no source file contains.
 
 What it does exercise that a shorter list would miss: `no_std` in 49<!--compat:features.no-std.count--> crates
-(the tree has to build without `std` for those), `impl Trait` 875<!--compat:totals.impl_trait-->), `let`-chains
-43<!--compat:totals.let_chains-->), `let`-else 161<!--compat:totals.let_else-->), unions 6<!--compat:features.unions.count--> crates),
-generic associated types 4<!--compat:features.gat.count--> crates), C-variadic declarations
-2<!--compat:features.c-variadic.count--> crates) and 3,108<!--compat:totals.raw_ptr_types--> raw pointer types.
+(the tree has to build without `std` for those), `impl Trait` (875<!--compat:totals.impl_trait-->), `let`-chains
+(43<!--compat:totals.let_chains-->), `let`-else (161<!--compat:totals.let_else-->), unions (6<!--compat:features.unions.count--> crates),
+generic associated types (4<!--compat:features.gat.count--> crates), C-variadic declarations
+(2<!--compat:features.c-variadic.count--> crates) and 3,108<!--compat:totals.raw_ptr_types--> raw pointer types.
 
 ## 6. Reproduce
 

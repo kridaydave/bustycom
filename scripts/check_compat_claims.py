@@ -132,6 +132,8 @@ def block_tree(m):
     t = m["tree"]
     editions = ", ".join(f"`{k}` ×{v}" for k, v in sorted(t["editions"].items(),
                                                           key=lambda kv: -kv[1]))
+    root = t["root_crate"].split(" ")[0]
+    root_needs = next((c["needs"] for c in m["crates"] if c["name"] == root), [])
     rows = [
         ("crates compiled", t["crates"]),
         ("cargo units (rustc invocations by cargo)", t["units"]),
@@ -141,6 +143,8 @@ def block_tree(m):
         ("proc-macro crates", t["proc_macro_crates"]),
         ("crates with a `build.rs`", t["build_scripts"]),
         ("rustc invocations a build script made itself", t["foreign_units"]),
+        ("what the root crate itself needs",
+         ", ".join(f"`{n}`" for n in root_needs)),
     ]
     out = ["| the tree | count |", "|---|---:|"]
     for name, val in rows:
@@ -172,13 +176,25 @@ def block_universal(m):
     return " ".join(parts)
 
 
+BUILTIN_DERIVES = ["Clone", "Copy", "Debug", "Default", "Hash", "PartialEq", "Eq",
+                   "PartialOrd", "Ord"]
+
+
 def block_derives(m):
     uses = m["maps"]["derives"]
     owner = m["proc_macro_derives"]
     rows = sorted(uses.items(), key=lambda kv: (-kv[1], kv[0]))
     out = ["| derive | uses | defined by |", "|---|---:|---|"]
     for name, n in rows:
-        who = ", ".join(f"`{c}`" for c in owner.get(name, []) if c) or "_built in_"
+        if owner.get(name):
+            who = ", ".join(f"`{c}`" for c in owner[name])
+        elif name in BUILTIN_DERIVES:
+            who = "_the language_"
+        else:
+            # A derive written inside a `cfg_attr` whose predicate is false still
+            # appears in the source and still counts as written; it is not defined
+            # by any proc-macro crate this build compiles.
+            who = "_no defining crate in this tree_"
         out.append(f"| `{name}` | {f_num(n)} | {who} |")
     definers = sorted({c for crates in owner.values() for c in crates})
     out.append("")
