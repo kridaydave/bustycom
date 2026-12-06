@@ -666,7 +666,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
                 let mut sig = 0;
                 for (set, bit) in [
                     (f.params > 0, def_sig::PARAMS),
-                    (f.generics > 0, def_sig::GENERICS),
+                    (f.generics > 0 || f.where_clause, def_sig::GENERICS),
                     (f.has_ret, def_sig::RET),
                     (f.attrs > 0, def_sig::ATTRS),
                     (f.unsafety, def_sig::UNSAFE),
@@ -964,6 +964,12 @@ mod tests {
             ("async fn main() { println!(\"x\"); }", "an `async fn`"),
             ("#![no_std]\nfn main() { println!(\"x\"); }", "crate-level inner attribute"),
             ("fn main() { #[cfg(any())] println!(\"x\"); }", "a statement attribute"),
+            // A `where` clause constrains an item exactly as a parameter does, and
+            // it was the one fact the front end still dropped: this exact program
+            // built and printed while rustc rejects it with E0277.
+            ("fn main() where Vec<u8>: Copy { println!(\"x\"); }", "`where` clause"),
+            ("fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }", "`where` clause"),
+            ("fn main<T>() { println!(\"x\"); }", "generic parameter"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");

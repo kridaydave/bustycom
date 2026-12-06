@@ -95,6 +95,10 @@ pub struct FnTree {
     pub params: usize,
     /// Generic parameters, lifetimes included. The slice accepts zero.
     pub generics: usize,
+    /// A `where` clause. It is not a parameter, and it constrains the item just as
+    /// hard — the review found `fn main() where Vec<u8>: Copy` compiling and
+    /// printing, which rustc rejects with E0277 — so it is carried too.
+    pub where_clause: bool,
     /// Whether a return type is written. `fn main()` has none.
     pub has_ret: bool,
     /// Attributes on the item, counted. `#[cfg]` decides whether an item exists at
@@ -282,6 +286,7 @@ fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
         name: f.sig.ident.to_string(),
         params: f.sig.inputs.len(),
         generics: f.sig.generics.params.len(),
+        where_clause: f.sig.generics.where_clause.is_some(),
         has_ret: !matches!(f.sig.output, syn::ReturnType::Default),
         attrs: f.attrs.len(),
         unsafety: f.sig.unsafety.is_some(),

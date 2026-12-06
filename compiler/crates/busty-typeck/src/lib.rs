@@ -136,7 +136,9 @@ pub fn check_body(
         }
     }
     if def.sig & def_sig::GENERICS != 0 {
-        refusal(diags, item_span, "a generic parameter");
+        // One bit, two spellings: a generic parameter list and a `where` clause
+        // constrain an item the same way, and the sig byte has no ninth bit.
+        refusal(diags, item_span, "a generic parameter or a `where` clause");
         return None;
     }
     if def.sig & def_sig::RET != 0 {

@@ -87,19 +87,19 @@ printed beside the run's maximum rather than assumed monotone.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 4476 | 4476 | 0 | 0 | 0 |
-| expand | 4476 | 4476 | 0 | 0 | 0 |
-| lower | 4476 | 4476 | 1 | 2 | 1 |
-| resolve | 4476 | 4476 | 1 | 2 | 1 |
-| coherence | 4476 | 4476 | 1 | 2 | 1 |
-| typeck | 4476 | 4476 | 1 | 2 | 1 |
-| mir | 4476 | 4476 | 1 | 2 | 1 |
-| borrowck | 4476 | 4476 | 1 | 2 | 1 |
-| mono | 4476 | 4476 | 1 | 2 | 1 |
-| codegen | 4608 | 4608 | 1 | 2 | 1 |
-| link | 4608 | 4608 | 1 | 2 | 1 |
+| parse | 4376 | 4376 | 0 | 0 | 0 |
+| expand | 4376 | 4376 | 0 | 0 | 0 |
+| lower | 4376 | 4376 | 1 | 2 | 1 |
+| resolve | 4376 | 4376 | 1 | 2 | 1 |
+| coherence | 4376 | 4376 | 1 | 2 | 1 |
+| typeck | 4376 | 4376 | 1 | 2 | 1 |
+| mir | 4376 | 4376 | 1 | 2 | 1 |
+| borrowck | 4376 | 4376 | 1 | 2 | 1 |
+| mono | 4376 | 4376 | 1 | 2 | 1 |
+| codegen | 4508 | 4508 | 1 | 2 | 1 |
+| link | 4508 | 4508 | 1 | 2 | 1 |
 
-Peak over the run: **4608 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **4508 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -149,7 +149,8 @@ own duplication is **53.1%** of the one-worker IR increment — 1,955.8 MB of 3,
   pass of check, MIR, borrowck, instantiate and codegen), which phases may hold crate-wide state and
   which may not, the rustc CLI contract a drop-in `RUSTC` has to honour, and the resident bytes each
   phase is allowed at one million lines. The workspace compiles and runs the phase order end to end;
-  its phases are empty of semantics by design.
+  the one path with semantics behind it is the slice above, and every other construct is refused with a
+  code rather than passed.
 - **An equivalence gate** ([experiments/equiv](experiments/equiv)): `scripts/equiv.py` compares a
   candidate compiler against a reference on object output and diagnostics, and refuses a difference
   that `known-differences.json` does not name. Today it has only ever compared `rustc` to `rustc` or

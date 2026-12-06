@@ -71,6 +71,9 @@ def load_artifact(path=ARTIFACT):
         raise NoSubject("compiler/slice/phase-stamps.json carries no phase stamp: a run that stamped nothing measured nothing")
     if "subject" not in artifact or "program" not in artifact or "compiler" not in artifact:
         raise NoSubject("compiler/slice/phase-stamps.json is missing its subject, program or compiler block")
+    for field in ("assembler", "cc"):
+        if not artifact["compiler"].get(field):
+            raise NoSubject("compiler/slice/phase-stamps.json does not say which %s assembled or linked the run" % field)
     return artifact
 
 
@@ -221,10 +224,16 @@ def measure():
         lines = (out.stdout or out.stderr).strip().splitlines()
         return lines[0].strip() if lines else "absent"
 
-    # The driver's own preference order: `llc` where it exists, else `clang -x ir`.
-    assembler = version("llc", "--version")
-    if assembler == "absent":
-        assembler = version("clang", "--version")
+    # The driver's own rule: `BUSTY_LLC` if it names one, else `llc` where it
+    # exists, else `clang -x ir`. Mirrored rather than re-probed from PATH, so a
+    # run that overrode the assembler publishes the one it used.
+    forced = os.environ.get("BUSTY_LLC")
+    if forced:
+        assembler = version(forced, "--version")
+    else:
+        assembler = version("llc", "--version")
+        if assembler == "absent":
+            assembler = version("clang", "--version")
 
     probe = subprocess.run([BUSTYC, "-vV"], capture_output=True, text=True).stdout.splitlines()
     llvm = next((line for line in probe if line.startswith("LLVM version:")), "LLVM version: absent")
