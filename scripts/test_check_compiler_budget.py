@@ -43,7 +43,8 @@ class BudgetCheck(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="bustyc-budget-")
         self.doc = os.path.join(self.tmp, "page.md")
         shutil.copy(DOC, self.doc)
-        self.text = open(self.doc).read()
+        with open(self.doc) as f:
+            self.text = f.read()
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -93,12 +94,15 @@ class BudgetCheck(unittest.TestCase):
         self.assertIn("error", json.loads(result.stdout))
 
     def test_the_gate_runs_in_the_job_every_merge_waits_on(self):
-        workflow = open(WORKFLOW).read()
-        self.assertIn("check_compiler_budget.py --mutate", workflow)
-        self.assertIn("test_check_compiler_budget.py", workflow)
+        with open(WORKFLOW) as f:
+            workflow = f.read()
+        # The exact command line, not a substring: the first version of this test
+        # matched `--mutate` and passed a job whose `--json` the checker rejected.
+        self.assertIn("./scripts/check_compiler_budget.py --mutate --json", workflow)
+        self.assertIn("python3 scripts/test_check_compiler_budget.py -v", workflow)
         # Under `selftest`, the job the crew's merge bar names, not a job of its own.
         selftest = workflow.split("selftest:", 1)[1]
-        self.assertIn("check_compiler_budget.py", selftest.split("memory:", 1)[0])
+        self.assertIn("check_compiler_budget.py --mutate --json", selftest.split("memory:", 1)[0])
 
 
 if __name__ == "__main__":
