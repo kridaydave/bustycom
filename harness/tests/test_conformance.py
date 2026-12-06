@@ -116,7 +116,8 @@ class CorpusTest(unittest.TestCase):
                 artifact = json.load(f)
             with open(PAGE) as f:
                 page = f.read()
-            problems = conformance.check(page, artifact, corpus=corpus)
+            problems = conformance.check(page, artifact, corpus=corpus,
+                                         floor={"min_cases": 0, "min_passed": 0, "failed_exempt": []})
         self.assertTrue(any("without `--write`" in problem for problem in problems), problems)
 
     def test_an_empty_corpus_fails_the_gate_rather_than_passing(self):
@@ -149,6 +150,23 @@ class CorpusTest(unittest.TestCase):
             os.makedirs(os.path.join(corpus, "slice", "deeper"))
             with open(os.path.join(corpus, "slice", "deeper", "stray.rs"), "w") as f:
                 f.write("// ---\nfn main() {}\n")
+            with self.assertRaises(conformance.CaseError):
+                conformance.load_corpus(corpus)
+
+    def test_a_header_value_that_is_not_json_exits_2_with_a_message(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "case.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = "unterminated\n// exit = 0\n// ---\nfn main() {}\n')
+            result = run("--run", "--corpus", corpus)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("not a JSON string", json.loads(result.stdout)["problems"][0])
+
+    def test_a_file_in_the_corpus_that_is_not_a_case_is_an_error(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "notes.md"), "w") as f:
+                f.write("scratch\n")
             with self.assertRaises(conformance.CaseError):
                 conformance.load_corpus(corpus)
 
@@ -227,8 +245,11 @@ class CorpusTest(unittest.TestCase):
             as_json = run("--run", "--corpus", corpus)
             as_text = subprocess.run([sys.executable, SCRIPT, "--run", "--corpus", corpus, "--text"],
                                      capture_output=True, text=True)
+        # The property is that the flag does not change the status; that the status
+        # is 0 needs a compiler, and this suite runs in CI before one is built.
         self.assertEqual(as_json.returncode, as_text.returncode, as_text.stdout + as_text.stderr)
-        self.assertEqual(as_json.returncode, 0, as_text.stdout)
+        if os.path.exists(os.path.join(ROOT, "compiler", "target", "debug", "bustyc")):
+            self.assertEqual(as_json.returncode, 0, as_text.stdout)
 
     def test_a_missing_artifact_exits_4(self):
         result = run("--check", "--artifact", "/tmp/conformance-no-such-artifact.json")
@@ -394,7 +415,8 @@ class VerdictTest(unittest.TestCase):
 
 class FloorTest(unittest.TestCase):
     def floor(self, min_cases=31, min_passed=10, exempt=()):
-        entries = [entry if isinstance(entry, dict) else {"case": entry, "why": "test"} for entry in exempt]
+        entries = [entry if isinstance(entry, dict)
+                   else {"case": entry, "reason": "mismatch", "why": "test"} for entry in exempt]
         return {"min_cases": min_cases, "min_passed": min_passed, "failed_exempt": entries}
 
     def totals(self, cases=31, passed=10, refused=20, failed=1):
@@ -428,6 +450,24 @@ class FloorTest(unittest.TestCase):
         gate = conformance.gate_of(self.floor(exempt=["a"]), self.totals(passed=11, refused=20, failed=0), [])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("stale" in reason for reason in gate["reasons"]))
+
+    def test_an_exemption_with_no_reason_is_refused(self):
+        """Without a reason an exemption covers every failure of the file, a miscompile included."""
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"min_cases": 31, "min_passed": 10,
+                       "failed_exempt": [{"case": "a", "why": "test"}]}, f)
+            path = f.name
+        try:
+            with self.assertRaises(conformance.NoSubject):
+                conformance.load_floor(path)
+        finally:
+            os.unlink(path)
+
+    def test_an_exemption_that_states_no_reason_in_gate_of_fails(self):
+        floor = {"min_cases": 1, "min_passed": 0,
+                 "failed_exempt": [{"case": "a", "why": "test"}]}
+        gate = conformance.gate_of(floor, self.totals(passed=0, refused=31, failed=31), [self.failed("a")])
+        self.assertFalse(gate["ok"])
 
     def test_a_floor_without_a_rung_is_not_a_floor(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:

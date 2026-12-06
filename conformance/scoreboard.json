@@ -13,15 +13,16 @@
     "bustyc_sha256": "8e0a0d98c7b5404f"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-06T13:07:58Z",
-  "run_s": 15.8,
+  "measured_at": "2026-12-06T13:18:20Z",
+  "run_s": 26.9,
   "totals": {
     "cases": 31,
     "passed": 10,
     "refused": 20,
     "failed": 1,
     "passed_behaviour": 8,
-    "passed_diagnostic": 2
+    "passed_diagnostic": 2,
+    "passed_promoted": 0
   },
   "categories": [
     {

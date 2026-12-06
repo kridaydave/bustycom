@@ -17,10 +17,14 @@ fn main() { println!("hello"); }
 ```
 
 The directory is the category (`slice`, `items`, `macros`, `expr`, `crate`,
-`errors`), the file name is the case name, and the header is the whole contract. A
-file anywhere else under `corpus/` — at the root, or one directory too deep — is an
-error, not a case that quietly does not run. An unknown key and a key declared twice
-are errors too.
+`errors`), the file name is the case name, and the header is the whole contract.
+
+Nothing under `corpus/` is invisible. A `.rs` file anywhere but
+`corpus/<category>/<name>.rs` — at the root, or one directory too deep — is an error,
+and so is any other file in the tree that is not a `README.md`: a case saved as
+`case.rs.bak` or a stray note is a corpus whose contents are only partly counted.
+An unknown key, a key declared twice, a key the `kind` cannot use, and a quoted
+value that is not a JSON string are errors too.
 
 | key | required | what it is |
 |---|---|---|
@@ -65,8 +69,10 @@ run, so the corpus cannot quietly record a wrong expectation.
 ## The floor
 
 `floor.json` is the gate. `min_cases` stops the corpus shrinking: deleting a case
-is not a way to pass. `min_passed` carries no slack, so it fails on the commit that
-breaks a pass. `failed_exempt` names each known defect by case *and* reason, so a
+is not a way to pass. `min_passed` is exact in both directions, so it fails on the
+commit that breaks a pass and on the case that starts passing: a rung below the
+count is slack the next regression eats, so the floor is raised in the same commit
+as the improvement. `failed_exempt` names each known defect by case *and* reason, so a
 different failure of the same file still fails, and an exemption that stops failing
 — or starts failing for another reason — fails the gate until it is retired. A
 `refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
