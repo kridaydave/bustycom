@@ -1,0 +1,10 @@
+[package]
+name = "busty-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "diagnostics: rustc-shaped codes, rendered text, and the JSON stream cargo parses"
+
+[dependencies]
+busty-span.workspace = true

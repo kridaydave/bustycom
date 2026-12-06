@@ -96,6 +96,12 @@ own duplication is **53.1%** of the one-worker IR increment — 1,955.8 MB of 3,
   [docs/typeck-per-item.md](docs/typeck-per-item.md) works out what a checker that finishes one item
   at a time must still keep crate-wide; [docs/mono-per-item.md](docs/mono-per-item.md) does the same
   for the instance set.
+- **An architecture and a workspace** ([docs/busty-compiler-architecture.md](docs/busty-compiler-architecture.md),
+  [compiler/](compiler)): the phase order (parse, expand, lower, register, coherence, then a per-item
+  pass of check, MIR, borrowck, instantiate and codegen), which phases may hold crate-wide state and
+  which may not, the rustc CLI contract a drop-in `RUSTC` has to honour, and the resident bytes each
+  phase is allowed at one million lines. The workspace compiles and runs the phase order end to end;
+  its phases are empty of semantics by design.
 - **An equivalence gate** ([experiments/equiv](experiments/equiv)): `scripts/equiv.py` compares a
   candidate compiler against a reference on object output and diagnostics, and refuses a difference
   that `known-differences.json` does not name. Today it has only ever compared `rustc` to `rustc` or
@@ -216,6 +222,7 @@ harness/           CLI and core: exec, stats, store, plan, runner, report
 bench/             rustc inputs: hello, mid, app, and the generated memory tiers (gitignored)
 fixtures/tiers.json    memory tiers: line counts, seed, fanout, ceiling
 experiments/       the rebuild's measurements, one directory per question
+compiler/          the compiler's workspace: crates, empty phases, phase interfaces
 docs/              claim ledger, per-item design notes, the plan's repo-side notes
 scripts/           measurement drivers, the fixture generator, and the block checkers
 results/           the original study: raw CSV, summaries, report.md and report.html

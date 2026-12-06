@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 PLAN = "plans/" + "rustc-memory-speed-plan.md"
 M5 = "reports/" + "m5-flat-bundle.md"
 
+import json                                 # noqa: E402
 import check_citations                      # noqa: E402
 
 
@@ -62,6 +63,30 @@ class CitationTest(unittest.TestCase):
                 "Filler.\n" * 1 + f"Filler `{PLAN}`.\n")
         problems, _ = self.scan_text(text)
         self.assertEqual([p["path"] for p in problems], [PLAN])
+
+    def test_the_scan_and_the_script_agree_on_the_same_tree(self):
+        """The script under-reported nine citations once, and the reason was files.
+
+        `check_citations.py` read `git ls-files` alone, so a page with a ghost
+        citation scanned clean until it was committed while the gate, which walks
+        the tree, failed on it. Both now read tracked and untracked-not-ignored
+        files; this test holds them to the same count on the same tree, and holds
+        the script to finding a citation in a file no commit has seen yet.
+        """
+        tmp = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", tmp], check=True)
+        with open(os.path.join(tmp, "NOTES.md"), "w") as f:
+            f.write(f"This is U5 of `{PLAN}`.\n")            # untracked, bare
+        with open(os.path.join(tmp, "NAMED.md"), "w") as f:
+            f.write(f"This is U5 of `{PLAN}` in the Busting Bro drive.\n")
+        problems, cited = check_citations.scan(tmp)
+        self.assertEqual(len(problems), 1, "one bare citation, in an untracked file")
+        result = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "check_citations.py"),
+                                 "--root", tmp], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, "the script must fail on the same tree: %s" % result.stdout[:300])
+        report = json.loads(result.stdout)
+        self.assertEqual(report["citations"], cited, "the script and the scan counted different files")
+        self.assertEqual(len(report["problems"]), len(problems))
 
     def test_a_tree_with_no_citation_at_all_fails(self):
         tmp = tempfile.mkdtemp()

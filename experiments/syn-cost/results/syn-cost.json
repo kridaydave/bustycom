@@ -1,0 +1,194 @@
+{
+ "experiment": "syn-cost",
+ "syn": "2.0.119",
+ "proc_macro2": "1.0.107",
+ "target_mb": 150.0,
+ "instrument": {
+  "occupied": "a counting global allocator: bytes returned by alloc minus bytes returned to dealloc, sampled after each file and peaked over the run; a lower bound (no allocator headers, no size-class rounding)",
+  "peak": "VmHWM from /proc/self/status at exit, KiB, MiB = KiB / 1024",
+  "host": "poopmachine"
+ },
+ "fixtures": {
+  "100k": {
+   "lines": 100000,
+   "files": 858,
+   "source_bytes": 2521971,
+   "sha256": "1fcab5ee666e5f592b2b035721bdb5069c9dc9fc9499ddd050374805d51126b3"
+  },
+  "500k": {
+   "lines": 500000,
+   "files": 4287,
+   "source_bytes": 12720336,
+   "sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
+  }
+ },
+ "rows": [
+  {
+   "kind": "parse",
+   "mode": "stream",
+   "files": 858,
+   "files_ok": 858,
+   "items": 11696,
+   "source_bytes": 2521971,
+   "peak_live_bytes": 594542,
+   "max_file_live_bytes": 102976,
+   "max_file_growth_bytes": 401088,
+   "held": 0,
+   "vmhwm_kb": 4452,
+   "arm": "stream",
+   "tier": "100k",
+   "lines": 100000
+  },
+  {
+   "kind": "parse",
+   "mode": "hold",
+   "files": 858,
+   "files_ok": 858,
+   "items": 11696,
+   "source_bytes": 2521971,
+   "peak_live_bytes": 141205902,
+   "max_file_live_bytes": 141064133,
+   "max_file_growth_bytes": 496257,
+   "held": 858,
+   "vmhwm_kb": 156192,
+   "arm": "hold",
+   "tier": "100k",
+   "lines": 100000
+  },
+  {
+   "kind": "parse",
+   "mode": "stream",
+   "files": 4287,
+   "files_ok": 4287,
+   "items": 58554,
+   "source_bytes": 12720336,
+   "peak_live_bytes": 1074502,
+   "max_file_live_bytes": 646644,
+   "max_file_growth_bytes": 401140,
+   "held": 0,
+   "vmhwm_kb": 5284,
+   "arm": "stream",
+   "tier": "500k",
+   "lines": 500000
+  },
+  {
+   "kind": "parse",
+   "mode": "hold",
+   "files": 4287,
+   "files_ok": 4287,
+   "items": 58554,
+   "source_bytes": 12720336,
+   "peak_live_bytes": 706957596,
+   "max_file_live_bytes": 706867427,
+   "max_file_growth_bytes": 944747,
+   "held": 4287,
+   "vmhwm_kb": 767480,
+   "arm": "hold",
+   "tier": "500k",
+   "lines": 500000
+  }
+ ],
+ "sizes": [
+  {
+   "kind": "size",
+   "type": "syn::File",
+   "bytes": 72
+  },
+  {
+   "kind": "size",
+   "type": "syn::Item",
+   "bytes": 352
+  },
+  {
+   "kind": "size",
+   "type": "syn::Expr",
+   "bytes": 176
+  },
+  {
+   "kind": "size",
+   "type": "syn::Stmt",
+   "bytes": 352
+  },
+  {
+   "kind": "size",
+   "type": "syn::Type",
+   "bytes": 224
+  },
+  {
+   "kind": "size",
+   "type": "syn::Pat",
+   "bytes": 184
+  },
+  {
+   "kind": "size",
+   "type": "syn::Attribute",
+   "bytes": 256
+  },
+  {
+   "kind": "size",
+   "type": "syn::ItemFn",
+   "bytes": 352
+  },
+  {
+   "kind": "size",
+   "type": "syn::Signature",
+   "bytes": 288
+  },
+  {
+   "kind": "size",
+   "type": "syn::Block",
+   "bytes": 40
+  },
+  {
+   "kind": "size",
+   "type": "proc_macro2::TokenStream",
+   "bytes": 32
+  },
+  {
+   "kind": "size",
+   "type": "proc_macro2::TokenTree",
+   "bytes": 32
+  },
+  {
+   "kind": "size",
+   "type": "syn::Lit",
+   "bytes": 24
+  },
+  {
+   "kind": "size",
+   "type": "syn::Path",
+   "bytes": 48
+  }
+ ],
+ "real": {
+  "crate": "regex-automata-0.4.19",
+  "files": 100,
+  "source_bytes": 2706051,
+  "items": 1275,
+  "peak_live_bytes": 6871144,
+  "worst": [
+   {
+    "kind": "worst",
+    "ast_bytes": 4262401,
+    "source_bytes": 221142,
+    "path": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-automata-0.4.19/src/dfa/dense.rs"
+   },
+   {
+    "kind": "worst",
+    "ast_bytes": 3095397,
+    "source_bytes": 190452,
+    "path": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-automata-0.4.19/src/hybrid/dfa.rs"
+   },
+   {
+    "kind": "worst",
+    "ast_bytes": 2667989,
+    "source_bytes": 149037,
+    "path": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-automata-0.4.19/src/meta/regex.rs"
+   }
+  ]
+ },
+ "verdict": {
+  "ok": true,
+  "problems": []
+ }
+}

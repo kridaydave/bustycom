@@ -1,0 +1,10 @@
+[package]
+name = "busty-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "the flat store: arenas for HIR, bodies, defs, types, strings and files, with truncation marks and byte counters"
+
+[dependencies]
+busty-span.workspace = true

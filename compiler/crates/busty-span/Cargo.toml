@@ -1,0 +1,10 @@
+[package]
+name = "busty-span"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "spans, source files, and the byte-accounting vocabulary every phase reports its budget in"
+
+[dependencies]
+

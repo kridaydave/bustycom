@@ -1,0 +1,14 @@
+[package]
+name = "syn-cost"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "What a syn front end costs the parse phase: its struct sizes, and the crate held versus one file at a time"
+
+[[bin]]
+name = "syn-cost"
+path = "src/main.rs"
+
+[dependencies]
+syn = { version = "=2.0.119", features = ["full", "parsing", "extra-traits"] }
+proc-macro2 = "=1.0.107"

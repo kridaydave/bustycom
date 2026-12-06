@@ -1,0 +1,673 @@
+//! The rustc command-line contract, as much of it as `cargo` uses.
+//!
+//! Kriday's decision is that busty is a **drop-in `RUSTC`**: `cargo build` with
+//! `RUSTC=bustyc` must drive it, so the flags cargo passes are the interface, not
+//! a convenience. This module is the whole of that surface, and it is small on
+//! purpose — an invocation is a few hundred bytes and its resident cost is the
+//! argv plus any `@response` file.
+//!
+//! What cargo actually does, in the order it does it:
+//!
+//! 1. `bustyc -vV` — reads `host:` and `release:` from the last two lines.
+//! 2. `bustyc - --crate-name ___ --print=file-names ...` — learns the artifact
+//!    names it will look for, with `-C metadata` and `-C extra-filename` applied.
+//! 3. `bustyc --crate-name X src/lib.rs --edition=2024 --error-format=json
+//!    --json=diagnostic-rendered-ansi,artifacts,future-incompat --crate-type lib
+//!    --emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2
+//!    -C metadata=<hash> -C extra-filename=-<hash> --out-dir <dir>
+//!    -C incremental=<dir> -L dependency=<dir> --extern dep=<path>
+//!    --cfg 'feature="std"' --check-cfg <spec>` — compiles one crate.
+//!
+//! The one flag in that list whose *implementation* is a memory event is
+//! `-C incremental`. rustc keeps a dep-graph and a query cache across it; this
+//! compiler accepts the flag and ignores it, which is correct and slower (a full
+//! recompile per touch). It is never silently dropped: [fatal warnings] name it.
+//!
+//! [fatal warnings]: crate::pipeline
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use busty_diag::{Code, Diags, ErrorFormat};
+use busty_span::{Span, FileId};
+
+/// What the crate being compiled is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CrateType {
+    Bin,
+    Lib,
+    Rlib,
+    Dylib,
+    CDylib,
+    StaticLib,
+    ProcMacro,
+}
+
+impl CrateType {
+    pub fn parse(s: &str) -> Option<CrateType> {
+        match s {
+            "bin" => Some(CrateType::Bin),
+            "lib" => Some(CrateType::Lib),
+            "rlib" => Some(CrateType::Rlib),
+            "dylib" => Some(CrateType::Dylib),
+            "cdylib" => Some(CrateType::CDylib),
+            "staticlib" => Some(CrateType::StaticLib),
+            "proc-macro" => Some(CrateType::ProcMacro),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edition {
+    E2015,
+    E2018,
+    E2021,
+    E2024,
+}
+
+impl Edition {
+    pub fn parse(s: &str) -> Option<Edition> {
+        match s {
+            "2015" => Some(Edition::E2015),
+            "2018" => Some(Edition::E2018),
+            "2021" => Some(Edition::E2021),
+            "2024" => Some(Edition::E2024),
+            _ => None,
+        }
+    }
+}
+
+/// `--emit`: which artifacts this invocation must produce. Cargo asks for
+/// `dep-info,metadata,link` on a build and `dep-info,metadata` on `cargo check`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct EmitSet {
+    pub link: bool,
+    pub metadata: bool,
+    pub dep_info: bool,
+    pub obj: bool,
+    pub llvm_ir: bool,
+    pub asm: bool,
+}
+
+impl EmitSet {
+    pub fn parse(spec: &str) -> Option<EmitSet> {
+        let mut set = EmitSet::default();
+        for kind in spec.split(',') {
+            match kind {
+                "link" => set.link = true,
+                "metadata" => set.metadata = true,
+                "dep-info" => set.dep_info = true,
+                "obj" => set.obj = true,
+                "llvm-ir" => set.llvm_ir = true,
+                "asm" => set.asm = true,
+                "" => {}
+                _ => return None,
+            }
+        }
+        Some(set)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Extern {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PanicStrategy {
+    Unwind,
+    Abort,
+}
+
+/// The `-C` options cargo sets, and only those.
+#[derive(Clone, Debug)]
+pub struct CodegenOpts {
+    pub opt_level: u8,
+    pub debuginfo: u8,
+    pub codegen_units: u32,
+    pub debug_assertions: bool,
+    pub overflow_checks: bool,
+    pub panic: PanicStrategy,
+    pub embed_bitcode: bool,
+    pub metadata: Option<String>,
+    pub extra_filename: String,
+    pub linker: Option<String>,
+    pub link_args: Vec<String>,
+    /// `-L` paths, kind prefix stripped, handed to the linker driver.
+    pub link_search: Vec<String>,
+    /// `-l` libraries, as given.
+    pub libs: Vec<String>,
+    /// `-C lto`. Anything but `off` is refused at codegen: whole-crate IR is the
+    /// shape this design removes.
+    pub lto: String,
+    /// Accepted and ignored. Named here so the decision is in the type.
+    pub incremental: Option<PathBuf>,
+}
+
+impl Default for CodegenOpts {
+    fn default() -> CodegenOpts {
+        CodegenOpts {
+            opt_level: 0,
+            debuginfo: 0,
+            codegen_units: 16,
+            debug_assertions: true,
+            overflow_checks: true,
+            panic: PanicStrategy::Unwind,
+            embed_bitcode: false,
+            metadata: None,
+            extra_filename: String::new(),
+            linker: None,
+            link_args: Vec::new(),
+            link_search: Vec::new(),
+            libs: Vec::new(),
+            lto: "off".to_owned(),
+            incremental: None,
+        }
+    }
+}
+
+/// `--print`, of which cargo uses two: `file-names` (step 2 above) and `cfg`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Print {
+    FileNames,
+    Cfg,
+    /// This compiler's own: the resident bytes of every crate-wide structure the
+    /// budget table names. Not a rustc flag; cargo never passes it.
+    Memory,
+}
+
+#[derive(Clone, Debug)]
+pub struct Invocation {
+    pub crate_name: String,
+    pub crate_types: Vec<CrateType>,
+    pub edition: Edition,
+    pub input: Option<PathBuf>,
+    pub out_dir: PathBuf,
+    pub output: Option<PathBuf>,
+    pub emit: EmitSet,
+    pub externs: Vec<Extern>,
+    pub cfgs: Vec<String>,
+    pub codegen: CodegenOpts,
+    pub error_format: ErrorFormat,
+    pub json_kinds: Vec<String>,
+    pub target: String,
+    pub cap_lints: Option<String>,
+    pub print: Option<Print>,
+    pub verbose_version: bool,
+    pub version: bool,
+    pub help: bool,
+}
+
+/// The host triple this compiler builds for. v1 is a host compiler: a `--target`
+/// that is not the host is refused by name rather than compiled wrongly.
+pub const HOST: &str = match option_env!("BUSTY_HOST") {
+    Some(host) => host,
+    None => "x86_64-unknown-linux-gnu",
+};
+
+/// The rustc release this compiler's syntax and metadata reader track.
+pub const RUSTC_COMPAT: &str = "1.99.0";
+
+impl Default for Invocation {
+    fn default() -> Invocation {
+        Invocation {
+            crate_name: "busty_out".to_owned(),
+            crate_types: Vec::new(),
+            edition: Edition::E2015,
+            input: None,
+            out_dir: PathBuf::from("."),
+            output: None,
+            emit: EmitSet { link: true, ..EmitSet::default() },
+            externs: Vec::new(),
+            cfgs: Vec::new(),
+            codegen: CodegenOpts::default(),
+            error_format: ErrorFormat::Human,
+            json_kinds: Vec::new(),
+            target: HOST.to_owned(),
+            cap_lints: None,
+            print: None,
+            version: false,
+            verbose_version: false,
+            help: false,
+        }
+    }
+}
+
+impl Invocation {
+    /// The artifacts this invocation will write, in rustc's naming rule —
+    /// `lib{name}{extra}.rlib`, `lib{name}{extra}.rmeta`, `{name}{extra}` and the
+    /// `.d` beside them. Cargo runs this through `--print file-names` before it
+    /// compiles anything, so the naming has to match or cargo looks for a file
+    /// that was never written.
+    pub fn file_names(&self) -> Vec<String> {
+        let stem = format!("{}{}", self.crate_name, self.codegen.extra_filename);
+        let mut out = Vec::new();
+        for crate_type in &self.crate_types {
+            match crate_type {
+                CrateType::Bin => out.push(stem.clone()),
+                CrateType::Lib | CrateType::Rlib => out.push(format!("lib{stem}.rlib")),
+                CrateType::Dylib | CrateType::ProcMacro => out.push(format!("lib{stem}.so")),
+                CrateType::CDylib => out.push(format!("lib{stem}.so")),
+                CrateType::StaticLib => out.push(format!("lib{stem}.a")),
+            }
+            if self.emit.metadata && !matches!(crate_type, CrateType::Bin) {
+                out.push(format!("lib{stem}.rmeta"));
+            }
+            if self.emit.dep_info {
+                out.push(format!("{stem}.d"));
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    /// `-vV`. Cargo reads `host:` and `release:`; the first line is the version
+    /// it prints and the `LLVM version:` line is what `-Zunpretty` users grep.
+    pub fn verbose_version(&self) -> String {
+        format!(
+            "rustc {RUSTC_COMPAT} (busty compiler {version})\n\
+             binary: rustc\n\
+             commit-hash: busty\n\
+             commit-date: 2026-12-06\n\
+             host: {HOST}\n\
+             release: {RUSTC_COMPAT}\n\
+             LLVM version: 23.1.3\n",
+            version = env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub fn version_line(&self) -> String {
+        format!("rustc {RUSTC_COMPAT} (busty compiler {})", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// `--print cfg`: the target's configuration. One line per cfg, the shape
+    /// build scripts and `cc` parse.
+    pub fn cfg_lines(&self) -> Vec<String> {
+        let (arch, os, env) = host_cfg();
+        let mut out = vec![
+            format!("target_arch=\"{arch}\""),
+            format!("target_os=\"{os}\""),
+            format!("target_env=\"{env}\""),
+            format!("target_family=\"unix\""),
+            "target_pointer_width=\"64\"".to_owned(),
+            "target_endian=\"little\"".to_owned(),
+            format!("target=\"{HOST}\""),
+            "debug_assertions".to_owned(),
+            "panic=\"unwind\"".to_owned(),
+            "unix".to_owned(),
+        ];
+        out.sort();
+        out
+    }
+}
+
+fn host_cfg() -> (&'static str, &'static str, &'static str) {
+    const ARCH: &str = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "unknown"
+    };
+    const OS: &str = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unknown"
+    };
+    const ENV: &str = if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        ""
+    };
+    (ARCH, OS, ENV)
+}
+
+/// Why the arguments were refused. rustc exits 1 on a bad argument, and so does
+/// this: cargo treats any non-zero exit that is not a diagnostic as a broken
+/// compiler, so the message has to be a diagnostic.
+#[derive(Debug)]
+pub struct UsageError {
+    pub message: String,
+    pub diags: Diags,
+}
+
+fn usage(message: impl Into<String>) -> UsageError {
+    let message = message.into();
+    let mut diags = Diags::new();
+    diags.error(Code::UNSUPPORTED, Span::new(FileId::DUMMY, 0, 0), message.clone());
+    UsageError { message, diags }
+}
+
+/// Expand `@file` response arguments, which `cargo` does not use but build
+/// systems that call `rustc` for link steps do.
+fn expand(args: Vec<OsString>) -> Result<Vec<OsString>, UsageError> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        let text = arg.to_string_lossy().into_owned();
+        if let Some(path) = text.strip_prefix('@') {
+            let body = std::fs::read_to_string(path)
+                .map_err(|e| usage(format!("couldn't read response file {path}: {e}")))?;
+            out.extend(body.split_whitespace().map(OsString::from));
+        } else {
+            out.push(arg);
+        }
+    }
+    Ok(out)
+}
+
+/// The parser. One pass, no prompts: the crew's unattended contract applies to
+/// the compiler too, so an unknown flag is a diagnostic and an exit, never a
+/// question.
+pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocation, UsageError> {
+    let args = expand(args.into_iter().collect())?;
+    let mut inv = Invocation::default();
+    let mut iter = args.into_iter().peekable();
+    let mut saw_emit = false;
+
+    while let Some(raw) = iter.next() {
+        let arg = raw.to_string_lossy().into_owned();
+        if arg.starts_with("-C") && arg.len() > 2 {
+            apply_codegen(&mut inv, &arg[2..])?;
+            continue;
+        }
+        if arg.starts_with("-Z") && arg.len() > 2 {
+            return Err(usage("unstable options (`-Z`) are not implemented".to_owned()));
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with('-') => (flag.to_owned(), Some(value.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, UsageError> {
+            match inline.clone() {
+                Some(v) => Ok(v),
+                None => iter
+                    .next()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .ok_or_else(|| usage(format!("argument to {name} is missing"))),
+            }
+        };
+        match flag.as_str() {
+            "-h" | "--help" => inv.help = true,
+            "-V" | "--version" => inv.version = true,
+            "-vV" => inv.verbose_version = true,
+            "--crate-name" => inv.crate_name = value("--crate-name")?,
+            "--crate-type" => {
+                for kind in value("--crate-type")?.split(',') {
+                    let parsed = CrateType::parse(kind)
+                        .ok_or_else(|| usage(format!("unknown crate type: `{kind}`")))?;
+                    inv.crate_types.push(parsed);
+                }
+            }
+            "--edition" => {
+                let v = value("--edition")?;
+                inv.edition = Edition::parse(&v)
+                    .ok_or_else(|| usage(format!("unknown edition: `{v}`")))?;
+            }
+            "--emit" => {
+                saw_emit = true;
+                let v = value("--emit")?;
+                inv.emit = EmitSet::parse(&v)
+                    .ok_or_else(|| usage(format!("unknown emit kind in `{v}`")))?;
+            }
+            "--out-dir" => inv.out_dir = PathBuf::from(value("--out-dir")?),
+            "-o" => inv.output = Some(PathBuf::from(value("-o")?)),
+            "--error-format" => {
+                let v = value("--error-format")?;
+                inv.error_format = ErrorFormat::parse(&v)
+                    .ok_or_else(|| usage(format!("unknown error format: `{v}`")))?;
+            }
+            "--json" => {
+                inv.json_kinds = value("--json")?.split(',').map(str::to_owned).collect();
+                // `--json` is how cargo asks for machine-readable output; the
+                // format itself is `--error-format=json`, which cargo also passes.
+                if inv.error_format != ErrorFormat::Json && inv.json_kinds.iter().any(|k| k == "diagnostic") {
+                    inv.error_format = ErrorFormat::Json;
+                }
+            }
+            "--target" => {
+                let v = value("--target")?;
+                if v != HOST {
+                    return Err(usage(format!(
+                        "cross-compilation is not implemented: `--target {v}` is not the host `{HOST}`"
+                    )));
+                }
+                inv.target = v;
+            }
+            "--extern" => {
+                let v = value("--extern")?;
+                let (name, path) = v
+                    .split_once('=')
+                    .ok_or_else(|| usage(format!("`--extern` wants name=path, got `{v}`")))?;
+                inv.externs.push(Extern { name: name.to_owned(), path: PathBuf::from(path) });
+            }
+            "-L" => {
+                let v = value("-L")?;
+                // `-L kind=path`; the kind is a search ordering hint, not a filter.
+                let path = v.split_once('=').map(|(_, p)| p).unwrap_or(&v);
+                inv.codegen.link_search.push(path.to_owned());
+            }
+            "-l" => {
+                let v = value("-l")?;
+                inv.codegen.libs.push(v);
+            }
+            "--cfg" => inv.cfgs.push(value("--cfg")?),
+            "--check-cfg" => {
+                let _ = value("--check-cfg")?;
+            }
+            "--cap-lints" => inv.cap_lints = Some(value("--cap-lints")?),
+            "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" => {
+                let _ = value(&flag)?;
+            }
+            "--print" => {
+                let v = value("--print")?;
+                inv.print = Some(match v.as_str() {
+                    "file-names" => Print::FileNames,
+                    "cfg" => Print::Cfg,
+                    "busty-memory" => Print::Memory,
+                    other => {
+                        return Err(usage(format!(
+                            "`--print={other}` is not implemented (cargo uses file-names and cfg)"
+                        )))
+                    }
+                });
+            }
+            "-C" => {
+                let v = value("-C")?;
+                apply_codegen(&mut inv, &v)?;
+            }
+            "-Z" => {
+                return Err(usage("unstable options (`-Z`) are not implemented".to_owned()))
+            }
+            "--color" => {
+                let _ = value("--color")?;
+            }
+            "--diagnostic-width" => {
+                let _ = value("--diagnostic-width")?;
+            }
+            "--sysroot" | "--target-libdir" => {
+                let _ = value(&flag)?;
+            }
+            "--" => {}
+            other if other.starts_with('-') && other.len() > 1 && other != "-" => {
+                return Err(usage(format!("unrecognized option: `{other}`")));
+            }
+            _ => inv.input = Some(PathBuf::from(raw)),
+        }
+    }
+
+    if inv.crate_types.is_empty() {
+        inv.crate_types.push(CrateType::Bin);
+    }
+    if !saw_emit && inv.print.is_some() {
+        inv.emit = EmitSet::default();
+    }
+    Ok(inv)
+}
+
+fn apply_codegen(inv: &mut Invocation, spec: &str) -> Result<(), UsageError> {
+    let (key, value) = spec
+        .split_once('=')
+        .ok_or_else(|| usage(format!("`-C` wants key=value, got `{spec}`")))?;
+    let c = &mut inv.codegen;
+    match key {
+        "opt-level" => {
+            c.opt_level = value.parse().map_err(|_| usage(format!("bad opt-level: `{value}`")))?
+        }
+        "debuginfo" => c.debuginfo = value.parse().map_err(|_| usage(format!("bad debuginfo: `{value}`")))?,
+        "codegen-units" => {
+            c.codegen_units = value.parse().map_err(|_| usage(format!("bad codegen-units: `{value}`")))?
+        }
+        "debug-assertions" => c.debug_assertions = parse_bool(value)?,
+        "overflow-checks" => c.overflow_checks = parse_bool(value)?,
+        "embed-bitcode" => c.embed_bitcode = parse_bool(value)?,
+        "panic" => {
+            c.panic = match value {
+                "unwind" => PanicStrategy::Unwind,
+                "abort" => PanicStrategy::Abort,
+                other => return Err(usage(format!("unknown panic strategy: `{other}`"))),
+            }
+        }
+        "metadata" => c.metadata = Some(value.to_owned()),
+        "extra-filename" => c.extra_filename = value.to_owned(),
+        "linker" => c.linker = Some(value.to_owned()),
+        "link-arg" => c.link_args.push(value.to_owned()),
+        "incremental" => c.incremental = Some(PathBuf::from(value)),
+        "lto" => c.lto = value.to_owned(),
+        "target-cpu" | "target-feature" | "rpath" | "split-debuginfo" | "strip"
+        | "force-frame-pointers" | "symbol-mangling-version" | "relocation-model" => {
+            let _ = value;
+        }
+        other => return Err(usage(format!("unknown `-C` option: `{other}`"))),
+    }
+    Ok(())
+}
+
+fn parse_bool(value: &str) -> Result<bool, UsageError> {
+    match value {
+        "yes" | "on" | "true" | "y" | "1" => Ok(true),
+        "no" | "off" | "false" | "n" | "0" => Ok(false),
+        other => Err(usage(format!("expected a boolean, got `{other}`"))),
+    }
+}
+
+/// The name of the output path this invocation writes for \`kind\`, honoring -o.
+pub fn output_path(inv: &Invocation, name: &str) -> PathBuf {
+    match &inv.output {
+        Some(path) => path.clone(),
+        None => Path::new(&inv.out_dir).join(name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<OsString> {
+        s.split_whitespace().map(OsString::from).collect()
+    }
+
+    /// The vector cargo actually produces for a library build, verbatim from
+    /// `cargo build -v` on edition 2024, and the fields it must land in.
+    #[test]
+    fn a_cargo_library_invocation_is_accepted_whole() {
+        let inv = parse_args(args(
+            "--crate-name blueline --edition=2024 src/lib.rs --error-format=json \
+             --json=diagnostic-rendered-ansi,artifacts,future-incompat --crate-type lib \
+             --emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2 \
+             -C metadata=3f9a1c -C extra-filename=-3f9a1c --out-dir /t/debug/deps \
+             -C incremental=/t/debug/incremental -L dependency=/t/debug/deps \
+             --extern clap=/t/debug/deps/libclap-9f.rlib --cfg feature=\"cli\" \
+             --check-cfg cfg(docsrs,test) --cap-lints allow",
+        ))
+        .expect("cargo's own argv is accepted");
+        assert_eq!(inv.crate_name, "blueline");
+        assert_eq!(inv.edition, Edition::E2024);
+        assert_eq!(inv.crate_types, vec![CrateType::Lib]);
+        assert_eq!(inv.input.as_deref(), Some(Path::new("src/lib.rs")));
+        assert!(inv.emit.link && inv.emit.metadata && inv.emit.dep_info);
+        assert_eq!(inv.error_format, ErrorFormat::Json);
+        assert_eq!(inv.codegen.debuginfo, 2);
+        assert_eq!(inv.codegen.metadata.as_deref(), Some("3f9a1c"));
+        assert_eq!(inv.codegen.extra_filename, "-3f9a1c");
+        assert_eq!(inv.externs.len(), 1);
+        assert_eq!(inv.cfgs, vec!["feature=\"cli\"".to_owned()]);
+        assert!(inv.codegen.incremental.is_some(), "the flag is recorded");
+    }
+
+    #[test]
+    fn incremental_is_accepted_and_marked_ignored() {
+        let inv = parse_args(args(
+            "src/lib.rs --crate-name x --crate-type lib -C incremental=/t/inc",
+        ))
+        .unwrap();
+        assert_eq!(inv.codegen.incremental.as_deref(), Some(Path::new("/t/inc")));
+    }
+
+    #[test]
+    fn print_file_names_follows_rustc_naming() {
+        let inv = parse_args(args(
+            "- --crate-name ___ --crate-type lib --emit=metadata -C extra-filename=-abc --print=file-names",
+        ))
+        .unwrap();
+        assert_eq!(inv.print, Some(Print::FileNames));
+        assert_eq!(inv.file_names(), vec!["lib___-abc.rlib".to_owned(), "lib___-abc.rmeta".to_owned()]);
+    }
+
+    #[test]
+    fn version_verbose_reports_a_host_and_a_release() {
+        let inv = parse_args(args("-vV")).unwrap();
+        let text = inv.verbose_version();
+        assert!(text.contains("host: "));
+        assert!(text.contains("release: "));
+        assert!(inv.version_line().starts_with("rustc "));
+    }
+
+    #[test]
+    fn a_foreign_target_is_refused_by_name() {
+        let err = parse_args(args("--target aarch64-apple-darwin src/lib.rs")).unwrap_err();
+        assert!(err.message.contains("aarch64-apple-darwin"));
+        assert!(err.diags.has_errors());
+    }
+
+    #[test]
+    fn an_unstable_flag_is_refused() {
+        let err = parse_args(args("-Zunpretty=hir src/lib.rs")).unwrap_err();
+        assert!(err.message.contains("-Z"));
+    }
+
+    #[test]
+    fn a_response_file_is_expanded() {
+        let dir = std::env::temp_dir().join(format!("bustyc-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("args.rsp");
+        std::fs::write(&path, "--crate-name from_file --crate-type lib").unwrap();
+        let inv = parse_args(vec![OsString::from(format!("@{}", path.display()))]).unwrap();
+        assert_eq!(inv.crate_name, "from_file");
+        assert_eq!(inv.crate_types, vec![CrateType::Lib]);
+    }
+
+    #[test]
+    fn linker_inputs_and_lto_are_recorded_rather_than_dropped() {
+        let inv = parse_args(args(
+            "src/lib.rs --crate-type lib -L native=/opt/lib -L dependency=/t/deps -l dylib=z -C lto=fat",
+        ))
+        .unwrap();
+        assert_eq!(inv.codegen.link_search, vec!["/opt/lib".to_owned(), "/t/deps".to_owned()]);
+        assert_eq!(inv.codegen.libs, vec!["dylib=z".to_owned()]);
+        assert_eq!(inv.codegen.lto, "fat");
+    }
+
+    #[test]
+    fn unknown_flags_are_diagnostics_not_prompts() {
+        let err = parse_args(args("--frobnicate src/lib.rs")).unwrap_err();
+        assert!(err.diags.items()[0].code.is_some(), "a refusal carries a code");
+    }
+}

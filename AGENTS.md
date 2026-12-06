@@ -25,6 +25,9 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 
 ## Layout
 
+- `compiler/` — the new compiler's workspace: crates, empty phases, and the interfaces between
+  them; `docs/busty-compiler-architecture.md` is its design and its per-phase memory budget.
+  `cargo test --manifest-path compiler/Cargo.toml` runs in the `selftest` job.
 - `harness/` — the CLI and its core (exec, stats, store, plan, runner, report).
 - `bench/` — rustc inputs: hello, mid, app, workload.
 - `runs/` — run history (gitignored), `baselines/` — saved references (gitignored).

@@ -1,0 +1,12 @@
+[package]
+name = "busty-mono"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "monomorphisation: the instance index and one item's instantiation at a time"
+
+[dependencies]
+busty-mir.workspace = true
+busty-span.workspace = true
+busty-store.workspace = true

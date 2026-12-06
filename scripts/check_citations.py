@@ -47,13 +47,23 @@ CITATION = re.compile(r"(?<![\w./~-])(plans|reports)/[\w./-]*\.(?:md|json)")
 
 
 def tracked(root):
-    """Every tracked text file under `root`, relative to it."""
+    """Every text file under `root` that a commit would carry.
+
+    Tracked files **and** untracked-but-not-ignored ones. The first version read
+    `git ls-files` alone, so a file with a ghost citation scanned clean until it
+    was committed — which is exactly when it is too late to be useful, and it made
+    this script report zero problems on a tree the `test_citations` gate had just
+    found nine in. A new file is a candidate before it is tracked.
+    """
     try:
-        out = subprocess.run(["git", "-C", root, "ls-files", "-z"],
-                             capture_output=True, text=True, check=True).stdout
-        names = [n for n in out.split("\0") if n]
+        tracked = subprocess.run(["git", "-C", root, "ls-files", "-z"],
+                                 capture_output=True, text=True, check=True).stdout
+        untracked = subprocess.run(
+            ["git", "-C", root, "ls-files", "-o", "--exclude-standard", "-z"],
+            capture_output=True, text=True, check=True).stdout
+        names = [n for n in (tracked + untracked).split("\0") if n]
         if names:
-            return names
+            return sorted(set(names))
     except (OSError, subprocess.CalledProcessError):
         pass
     names = []
