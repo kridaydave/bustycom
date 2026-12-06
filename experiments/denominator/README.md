@@ -74,8 +74,8 @@ more than four points. Which of them a given artifact holds depends on the box:
 | `tier-50k` | device | 50,000 | **642.6** | 635.4 | 13.01 | +6.0% | 642.6 | 8.7 | 33.7 MiB |
 | `tier-100k` | device | 100,000 | **1062.7** | 1049.8 | 10.75 | +3.4% | 1062.7 | 19.6 | 68.1 MiB |
 | `tier-250k` | device | 250,000 | **2253.4** | 2246.3 | 9.20 | -0.9% | 2253.4 | 44.2 | 178.1 MiB |
-| **fit, tree PSS** | | | | | 8.34 MiB/kLOC · b=179.9 MiB · max residual 25.9% over 4 measured rows | | | |
-| **fit, sum VmHWM** | | | | | 8.36 MiB/kLOC · b=186.1 MiB · max residual 27.3% over 4 measured rows | | | |
+| **fit tree PSS, `device`** | device | | | | 8.34 MiB/kLOC · b=179.9 MiB · max residual 25.9% over 4 rows | | | | |
+| **fit sum VmHWM, `device`** | device | | | | 8.36 MiB/kLOC · b=186.1 MiB · max residual 27.3% over 4 rows | | | | |
 <!-- /denominator:ladder -->
 
 The fit is a least-squares line over the **measured** rows only, printed with
@@ -137,23 +137,23 @@ it, and it does.
 ## Per-crate peaks
 
 <!-- denominator:crates (rendered from results/denominator.json by scripts/measure.py; re-derived by --check) -->
-| crate | dev own peak (MiB) | release own peak (MiB) | share of that arm's build peak |
+| crate | `device` dev own peak (MiB) | `device` release own peak (MiB) | share of that arm's build peak |
 |---|---:|---:|---:|
-| `blueline` | 685.9 | 712.5 | dev 71.6%, release 64.9% |
-| `rustls` | 382.6 | 393.9 | dev 40.0%, release 35.9% |
-| `syn` | 292.6 | 288.2 | dev 30.6%, release 26.2% |
-| `rustix` | 279.7 | 280.5 | dev 29.2%, release 25.6% |
-| `clap_builder` | 279.0 | 279.5 | dev 29.1%, release 25.5% |
-| `toml_edit` | 267.9 | 274.1 | dev 28.0%, release 25.0% |
-| `serde_core` | 263.2 | 270.6 | dev 27.5%, release 24.6% |
-| `serde_derive` | 266.2 | 253.2 | dev 27.8%, release 23.1% |
-| `winnow` | 249.1 | 255.3 | dev 26.0%, release 23.3% |
-| `zip` | 236.9 | 249.2 | dev 24.7%, release 22.7% |
-| `ring` | 226.2 | 227.4 | dev 23.6%, release 20.7% |
-| `ureq` | 219.2 | 224.2 | dev 22.9%, release 20.4% |
-| `rusqlite` | 212.3 | 223.2 | dev 22.2%, release 20.3% |
-| `cc` | 221.9 | 198.3 | dev 23.2%, release 18.1% |
-| `clap_derive` | 218.4 | 205.8 | dev 22.8%, release 18.7% |
+| `blueline` | 685.9 | 712.5 | `device` dev 71.6%, `device` release 64.9% |
+| `rustls` | 382.6 | 393.9 | `device` dev 40.0%, `device` release 35.9% |
+| `syn` | 292.6 | 288.2 | `device` dev 30.6%, `device` release 26.2% |
+| `rustix` | 279.7 | 280.5 | `device` dev 29.2%, `device` release 25.6% |
+| `clap_builder` | 279.0 | 279.5 | `device` dev 29.1%, `device` release 25.5% |
+| `toml_edit` | 267.9 | 274.1 | `device` dev 28.0%, `device` release 25.0% |
+| `serde_core` | 263.2 | 270.6 | `device` dev 27.5%, `device` release 24.6% |
+| `serde_derive` | 266.2 | 253.2 | `device` dev 27.8%, `device` release 23.1% |
+| `winnow` | 249.1 | 255.3 | `device` dev 26.0%, `device` release 23.3% |
+| `zip` | 236.9 | 249.2 | `device` dev 24.7%, `device` release 22.7% |
+| `ring` | 226.2 | 227.4 | `device` dev 23.6%, `device` release 20.7% |
+| `ureq` | 219.2 | 224.2 | `device` dev 22.9%, `device` release 20.4% |
+| `rusqlite` | 212.3 | 223.2 | `device` dev 22.2%, `device` release 20.3% |
+| `cc` | 221.9 | 198.3 | `device` dev 23.2%, `device` release 18.1% |
+| `clap_derive` | 218.4 | 205.8 | `device` dev 22.8%, `device` release 18.7% |
 | _other crates_ | 19393.4 | 19316.8 | — |
 <!-- /denominator:crates -->
 

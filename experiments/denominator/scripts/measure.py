@@ -840,21 +840,32 @@ def render_block(name, artifact):
                "PSS KiB/line | fitted residual | own peaks, sum over crates (MiB) | "
                "wall (s, unclaimable) | bytes |",
                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
-        fit_pss = slope(rows, "tree_pss_kb")
-        resid = (fit_pss or {}).get("residual_pct") or []
-        for i, r in enumerate(rows):
+        # A fit is a property of one series on one host: two hosts on one line
+        # would be a slope across machines, so each host gets its own fit and
+        # each row its own host's residual.
+        fits = {h: slope([r for r in rows if r["host"] == h], "tree_pss_kb")
+                for h in {r["host"] for r in rows}}
+        resid_of = {}
+        for h, fit in fits.items():
+            host_rows = [r for r in rows if r["host"] == h]
+            for r, res in zip(host_rows, (fit or {}).get("residual_pct") or []):
+                resid_of[r["id"]] = res
+        for r in rows:
             d = r["derived"]
-            res = f"{resid[i]:+.1f}%" if i < len(resid) else "—"
+            res = f"{resid_of[r['id']]:+.1f}%" if r["id"] in resid_of else "—"
             out.append(f"| `{r['id']}` | {r['host']} | {r['lines']:,} | **{_num(d['sum_vmhwm_mib'])}** | "
                        f"{_num(d['tree_pss_mib'])} | {_num(d['kib_per_line_tree_pss'], 2)} | {res} | "
                        f"{_num(d['crate_peak_sum_mib'])} | {_num(r['wall_s'], 1)} | "
                        f"{_num((r['bytes'].get('total') or 0) / 2**20)} MiB |")
         for key, label in (("tree_pss_kb", "tree PSS"), ("sum_vmhwm_kb", "sum VmHWM")):
-            fit = slope(rows, key)
-            if fit:
-                out.append(f"| **fit, {label}** | | | | | {_num(fit['slope_mib_per_kloc'], 2)} MiB/kLOC "
-                           f"· b={_num(fit['intercept_mib'])} MiB · max residual "
-                           f"{_num(fit['max_abs_residual_pct'], 1)}% over {fit['points']} measured rows | | | |")
+            for h, hrows in sorted({r["host"]: [x for x in rows if x["host"] == r["host"]]
+                                    for r in rows}.items()):
+                fit = slope(hrows, key)
+                if fit:
+                    out.append(f"| **fit {label}, `{h}`** | {h} | | | | "
+                               f"{_num(fit['slope_mib_per_kloc'], 2)} MiB/kLOC · b="
+                               f"{_num(fit['intercept_mib'])} MiB · max residual "
+                               f"{_num(fit['max_abs_residual_pct'], 1)}% over {fit['points']} rows | | | | |")
         return "\n".join(out)
     if name == "blueline":
         rows = _group(rungs, "cargo")
@@ -900,23 +911,25 @@ def render_block(name, artifact):
         rows = _group(rungs, "cargo")
         if not rows:
             return "| crate |\n|---|\n| (none measured) |"
-        arms = sorted({r["arm"] for r in rows})
+        # A column is one host's arm: two boxes' crate peaks are two series.
+        arms = sorted({(r["host"], r["arm"]) for r in rows})
         by = {}
         for r in rows:
             for c in (r.get("rustc") or {}).get("crates") or []:
-                by.setdefault(c["crate"], {})[r["arm"]] = c
+                by.setdefault(c["crate"], {})[(r["host"], r["arm"])] = c
         ranked = sorted(by.items(), key=lambda kv: -max((v.get("peak_kb") or 0) for v in kv[1].values()))
-        head = "| crate | " + " | ".join(f"{a} own peak (MiB)" for a in arms) + " | share of that arm's build peak |"
+        head = ("| crate | " + " | ".join(f"`{h}` {a} own peak (MiB)" for h, a in arms)
+                + " | share of that arm's build peak |")
         sep = "|---|" + "---:|" * len(arms) + "---:|"
         out = [head, sep]
-        total = {r["arm"]: r["peaks"]["tree_pss_kb"] for r in rows}
+        total = {(r["host"], r["arm"]): r["peaks"]["tree_pss_kb"] for r in rows}
         for crate, per in ranked[:15]:
             cells, shares = [], []
-            for a in arms:
-                kb = (per.get(a) or {}).get("peak_kb")
+            for h, a in arms:
+                kb = (per.get((h, a)) or {}).get("peak_kb")
                 cells.append(_num(mib(kb)))
-                if kb and total.get(a):
-                    shares.append(f"{a} {100.0 * kb / total[a]:.1f}%")
+                if kb and total.get((h, a)):
+                    shares.append(f"`{h}` {a} {100.0 * kb / total[(h, a)]:.1f}%")
             out.append(f"| `{crate}` | " + " | ".join(cells) + " | " + ", ".join(shares) + " |")
         head15 = {name for name, _ in ranked[:15]}
         out.append("| _other crates_ | " + " | ".join(
