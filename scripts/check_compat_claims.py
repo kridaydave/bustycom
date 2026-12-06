@@ -180,6 +180,10 @@ def block_derives(m):
     for name, n in rows:
         who = ", ".join(f"`{c}`" for c in owner.get(name, []) if c) or "_built in_"
         out.append(f"| `{name}` | {f_num(n)} | {who} |")
+    definers = sorted({c for crates in owner.values() for c in crates})
+    out.append("")
+    out.append("Proc-macro crates that define a derive in this table: "
+               + ", ".join(f"`{c}`" for c in definers) + ".")
     return "\n".join(out)
 
 
@@ -187,7 +191,8 @@ def block_tail(m):
     out = ["| crate | lines | surface it needs |", "|---|---:|---|"]
     for r in m["tail"]:
         needs = ", ".join(f"`{n}`" for n in r["needs"])
-        out.append(f'| `{r["name"]}` | {f_num(r["lines"])} | {needs} |')
+        out.append(f'| `{r["name"]}` {{ver}} | {f_num(r["lines"])} | {needs} |'
+                   .replace("{ver}", r["version"]))
     return "\n".join(out)
 
 
@@ -211,6 +216,8 @@ def block_buildscripts(m):
     out.append("|---|---:|")
     for k, v in commands:
         out.append(f"| `{k}` | {f_num(v)} |")
+    out.append("")
+    out.append("The crates: " + ", ".join(f"`{c}`" for c in d["crates"]) + ".")
     return "\n".join(out)
 
 

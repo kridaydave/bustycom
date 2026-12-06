@@ -98,21 +98,21 @@ crates contain a `union`, and a compiler that refuses unions does not compile th
 <!-- compat:tail (rendered from results/inventory.json by scripts/check_compat_claims.py; re-derived and compared here) -->
 | crate | lines | surface it needs |
 |---|---:|---|
-| `ring` | 24,940 | `build-script`, `c-toolchain`, `closures`, `const-generics`, `dyn-trait-objects`, `ffi-extern`, `hrtb`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unions`, `unsafe` |
-| `icu_provider` | 4,435 | `closures`, `const-generics`, `derive-macros`, `dyn-trait-objects`, `gat`, `hrtb`, `let-else`, `macro-rules`, `raw-pointers`, `unsafe` |
-| `rustls` | 42,060 | `build-script`, `closures`, `const-generics`, `dyn-trait-objects`, `hrtb`, `impl-trait`, `let-else`, `macro-rules`, `no-std`, `raw-pointers` |
-| `zerovec` | 8,667 | `closures`, `const-generics`, `derive-macros`, `hrtb`, `impl-trait`, `let-else`, `macro-rules`, `raw-pointers`, `unions`, `unsafe` |
-| `anyhow` | 4,055 | `build-script`, `closures`, `dyn-trait-objects`, `impl-trait`, `let-else`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
-| `libsqlite3-sys` | 4,810 | `build-script`, `c-toolchain`, `c-variadic`, `closures`, `ffi-extern`, `let-chains`, `macro-rules`, `raw-pointers`, `unsafe` |
-| `proc-macro2` | 5,494 | `build-script`, `closures`, `dyn-trait-objects`, `impl-trait`, `let-else`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
-| `rusqlite` | 11,849 | `closures`, `const-generics`, `dyn-trait-objects`, `ffi-extern`, `impl-trait`, `let-else`, `macro-rules`, `raw-pointers`, `unsafe` |
-| `syn` | 41,163 | `closures`, `const-generics`, `dyn-trait-objects`, `hrtb`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
-| `syn` | 30,693 | `closures`, `const-generics`, `dyn-trait-objects`, `hrtb`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
-| `hashbrown` | 18,888 | `closures`, `const-generics`, `dyn-trait-objects`, `impl-trait`, `let-else`, `macro-rules`, `raw-pointers`, `unsafe` |
-| `icu_locale_core` | 9,981 | `closures`, `const-generics`, `derive-macros`, `hrtb`, `impl-trait`, `let-else`, `macro-rules`, `unsafe` |
-| `icu_properties` | 9,186 | `attr-macros`, `closures`, `derive-macros`, `gat`, `hrtb`, `impl-trait`, `let-else`, `macro-rules` |
-| `indexmap` | 9,287 | `closures`, `const-generics`, `dyn-trait-objects`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
-| `libc` | 17,795 | `build-script`, `c-variadic`, `closures`, `const-generics`, `ffi-extern`, `macro-rules`, `raw-pointers`, `unsafe` |
+| `ring` 0.17.14 | 24,940 | `build-script`, `c-toolchain`, `closures`, `const-generics`, `dyn-trait-objects`, `ffi-extern`, `hrtb`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unions`, `unsafe` |
+| `icu_provider` 2.2.0 | 4,435 | `closures`, `const-generics`, `derive-macros`, `dyn-trait-objects`, `gat`, `hrtb`, `let-else`, `macro-rules`, `raw-pointers`, `unsafe` |
+| `rustls` 0.23.46 | 42,060 | `build-script`, `closures`, `const-generics`, `dyn-trait-objects`, `hrtb`, `impl-trait`, `let-else`, `macro-rules`, `no-std`, `raw-pointers` |
+| `zerovec` 0.11.6 | 8,667 | `closures`, `const-generics`, `derive-macros`, `hrtb`, `impl-trait`, `let-else`, `macro-rules`, `raw-pointers`, `unions`, `unsafe` |
+| `anyhow` 1.0.104 | 4,055 | `build-script`, `closures`, `dyn-trait-objects`, `impl-trait`, `let-else`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
+| `libsqlite3-sys` 0.39.1 | 4,810 | `build-script`, `c-toolchain`, `c-variadic`, `closures`, `ffi-extern`, `let-chains`, `macro-rules`, `raw-pointers`, `unsafe` |
+| `proc-macro2` 1.0.107 | 5,494 | `build-script`, `closures`, `dyn-trait-objects`, `impl-trait`, `let-else`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
+| `rusqlite` 0.41.1 | 11,849 | `closures`, `const-generics`, `dyn-trait-objects`, `ffi-extern`, `impl-trait`, `let-else`, `macro-rules`, `raw-pointers`, `unsafe` |
+| `syn` 2.0.119 | 41,163 | `closures`, `const-generics`, `dyn-trait-objects`, `hrtb`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
+| `syn` 3.0.3 | 30,693 | `closures`, `const-generics`, `dyn-trait-objects`, `hrtb`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
+| `hashbrown` 0.17.1 | 18,888 | `closures`, `const-generics`, `dyn-trait-objects`, `impl-trait`, `let-else`, `macro-rules`, `raw-pointers`, `unsafe` |
+| `icu_locale_core` 2.2.0 | 9,981 | `closures`, `const-generics`, `derive-macros`, `hrtb`, `impl-trait`, `let-else`, `macro-rules`, `unsafe` |
+| `icu_properties` 2.2.0 | 9,186 | `attr-macros`, `closures`, `derive-macros`, `gat`, `hrtb`, `impl-trait`, `let-else`, `macro-rules` |
+| `indexmap` 2.14.0 | 9,287 | `closures`, `const-generics`, `dyn-trait-objects`, `impl-trait`, `macro-rules`, `no-std`, `raw-pointers`, `unsafe` |
+| `libc` 0.2.189 | 17,795 | `build-script`, `c-variadic`, `closures`, `const-generics`, `ffi-extern`, `macro-rules`, `raw-pointers`, `unsafe` |
 <!-- /compat:tail -->
 
 The long tail is not a language feature. It is three specific pieces of machinery, and the counts
@@ -131,6 +131,15 @@ and 2<!--compat:features.c-toolchain.count--> of them drive a C toolchain — `r
 
 **FFI.** 1,095<!--compat:totals.foreign_fns--> foreign function declarations across 6<!--compat:features.ffi-extern.count-->
 crates. Most are `libc`'s, which is where `rusqlite`'s C boundary and `ring`'s entropy calls end up.
+
+The artifact carries both directions of the mapping: `features.<cluster>.crates` names every crate
+that needs a cluster, and `crates[].needs` lists every cluster a crate needs. The table below is the
+top of that ranking, not the whole of it — the per-crate blocker list for all of them is one query
+away:
+
+```sh
+jq -r '.crates[] | "\(.name)\t\(.needs|join(","))"' experiments/compat-inventory/results/inventory.json
+```
 
 ## 4. The problems that decide whether this is achievable
 
@@ -163,6 +172,8 @@ crates. Most are `libc`'s, which is where `rusqlite`'s C boundary and `ring`'s e
 | `Parser` | 2 | `clap_derive` |
 | `EnumCountMacro` | 1 | _built in_ |
 | `ULE` | 1 | `zerovec-derive` |
+
+Proc-macro crates that define a derive in this table: `clap_derive`, `displaydoc`, `serde_derive`, `thiserror-impl`, `yoke-derive`, `zerofrom-derive`, `zerovec-derive`.
 <!-- /compat:derives -->
 
 9<!--compat:tree.proc_macro_crates--> crates in the tree are `--crate-type proc-macro`, and the derive table is
@@ -207,6 +218,8 @@ proc-macro crate's code. A v1 that expands only built-in derives compiles almost
 |---|---:|
 | `./target/tools/windows/nasm/nasm` | 1 |
 | `freebsd-version` | 1 |
+
+The crates: `anyhow`, `crc32fast`, `generic-array`, `getrandom`, `icu_normalizer_data`, `icu_properties_data`, `libc`, `libsqlite3-sys`, `parking_lot_core`, `proc-macro2`, `quote`, `ring`, `rusqlite_migration`, `rustix`, `rustls`, `serde`, `serde_core`, `serde_json`, `thiserror`, `zmij`.
 <!-- /compat:buildscripts -->
 
 A build script is a program the compiler's build system must compile *and run*, with the crate's
