@@ -1,13 +1,14 @@
 # Claim ledger
 
 Every number this repository states in prose, mapped to the artifact behind it. Built by walking
-`results/`, `runs/` and CI artifacts — not by re-reading the prose. It covers `README.md`,
-`results/report.md`, the flat-store, flat-bundle and equiv experiment READMEs (§2–§6), the seven
-experiments added on 2026-12-05 — the four 1M ones, the two front-end windows, the composed shape and
-the monomorphisation window — plus the 1M baseline (§7), then the programme figures quoted outside them
-(§8). Every experiment directory in the repository has its own rows.
+`results/`, `runs/` and CI artifacts — not by re-reading the prose. It covers `results/report.md`,
+which since #52 also carries the 27 numbers the old `README.md` published (§2), the flat-store,
+flat-bundle and equiv experiment READMEs (§3–§5), the seven experiments added on 2026-12-05 — the four
+1M ones, the two front-end windows, the composed shape and the monomorphisation window — plus the 1M
+baseline (§6), then the programme figures quoted outside them (§7). Every experiment directory in the
+repository has its own rows.
 
-**Master at audit time:** `f1c1495f` (2026-12-06, with #50's committed, gated `docs/e1-dictionary-cost.md` and #51's blanket-impl ladder on top of #48, #47, #46, #45, #44, #43, #41, #39, #38–#30, #29, #27 and #28). **Host:** the device `poopmachine`
+**Master at audit time:** `1b726a9d` (#53, 2026-12-06, with #52's README rewrite — the README is now the rustc-rebuild project's own text, not a results page — on top of #50's committed, gated `docs/e1-dictionary-cost.md` and #51's blanket-impl ladder, and of #48, #47, #46, #45, #44, #43, #41, #39, #38–#30, #29, #27 and #28). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -41,11 +42,15 @@ the monomorphisation window — plus the 1M baseline (§7), then the programme f
 `./busty help --json` reports exit codes `0` (plan finished), `2` (bad input), `3` (budget
 exhausted) — the README's unattended-contract claim.
 
-## 2. README.md
+## 2. results/report.md
 
-Headline numbers are medians from `results/summary.csv` (354 rows in `results/raw.csv`, the same run).
-All 12 were re-read; the full 63-row tables of `results/report.md` were checked cell by cell against
-`summary.csv` (§3).
+### The numbers the old README published — RD rows, now report-only
+
+These 27 rows were the old `README.md`'s headline numbers. #52 rewrote the README as the project's own
+text — the rebuild's case, not a results page — so every number below now lives only in
+`results/report.md`, and they are cited to the `results/` artifact rather than to a README that no
+longer carries them. All 27 were re-read against `results/` at `1b726a9d`; the full 63-row tables of
+`results/report.md` were checked cell by cell against `summary.csv` (RP-1…RP-12 below).
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
@@ -75,13 +80,14 @@ All 12 were re-read; the full 63-row tables of `results/report.md` were checked 
 | RD-24 | floor is "17% of mid's" | 30.367 / 181.262 = 16.8% | measured | arithmetic on RD-5, RD-22 |
 | RD-25 | "10 x the floor is 304 MB" | 303.67 MB | measured | arithmetic |
 | RD-26 | "`cargo build --timings` at 308.4 MB, just past 10 x floor" | `cargo_build_timings/debug`, `rss_med_mb` 308.355, n=1 | measured (n=1) | `... x['stage']=='cargo_build_timings' ...` |
-| RD-27 | Built-in plans `quick, generated, compile, runtime, cargo, tools, numbers, costs, bench, full` | `./busty plans` (13 listed; 3 more: `codegen`, `costs-10x`, `meta`, documented further down) | measured | `./busty plans --json` |
+| RD-27 | Built-in plans `quick, generated, compile, runtime, cargo, tools, numbers, costs, bench, full` | `./busty plans` at `1b726a9d`: **14** plans — those ten plus `codegen`, `codegen-split`, `costs-10x`, `meta` (`codegen-split` arrived with #26, after the audit that wrote this row as 13) | measured | `./busty plans` |
 
 `results/` artifacts are one run (`run-meta.json`: 2026-11-30, 359.9 s, 354 rows, load at end
 12.68/9.75/8.40). The host was busy, so medians are quotable and single deltas under ~10% are not —
-which is what the README and report already say.
+which is what `results/report.md` already says.
 
-## 3. results/report.md
+
+### `results/report.md`'s own tables
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
@@ -94,14 +100,14 @@ which is what the README and report already say.
 | RP-7 | "778 type layouts were emitted (220.90 KB)" | see RD-17 | measured | see RD-17 |
 | RP-8 | Pass table, **15 rows** (LLVM_passes 149.2 ms/136.7 MB … late_resolve_crate 7.5 ms/73.1 MB) | `phases.json` `passes[]` (`seconds`, `rss_end_mb`) | measured — all 15 rows re-checked | §9 |
 | RP-9 | Cargo/clippy/rustdoc/rustfmt table, **19 rows × 6 columns** | `summary.csv` | measured — every cell re-checked | §9 |
-| RP-10 | Generated-code runtime table, 4 rows | `summary.csv` `workload_runtime` | measured | §8 |
+| RP-10 | Generated-code runtime table, 4 rows | `summary.csv` `workload_runtime` | measured | §9 |
 | RP-11 | "20-package tree" (context for the cold builds) | `results/cargo-timings.json@e57ad07` `package_count_from_tree` 20 | measured | `python3 -c "import json;print(json.load(open('results/cargo-timings.json'))['package_count_from_tree'])"` |
 | RP-12 | Caveat "Host load average at start: 5.41" | `inventory.json` `load["1min"]` 5.409 | measured | `python3 -c "import json;print(json.load(open('results/inventory.json'))['load'])"` |
 
 `report.html` is generated from the same data by `scripts/report.py`; no number in it was
 independently claimed and no hand edit was found.
 
-## 4. experiments/flat-store/README.md
+## 3. experiments/flat-store/README.md
 
 The claims block is machine-rendered from two artifacts — the real-crate ingest and the tier ingest —
 and re-derived by `scripts/check_claims.py`. That check was run at `dbbf70f` against run
@@ -163,7 +169,7 @@ That paragraph is prose, not rendered, so `check_claims.py` cannot catch it — 
 |---|---|---|---|---|
 | FS-21 | "`ok_tier` … enforced by a step inside that same job" (was "the separate `memory-tier` job … red while that shape is over"; D-10 fixed in this change) | `.github/workflows/busty.yml` has jobs `selftest, memory, codegen, coverage, benchmark` — no `memory-tier` — and its tier step regrades the artifact in `memory`; the artifact's `ok_tier` is `true` | measured | `grep -n "memory-tier" .github/workflows/busty.yml`; `gh api repos/kridaydave/bustycom/actions/runs/47497980635/jobs --jq '.jobs[].name'` |
 
-## 5. experiments/flat-bundle/README.md
+## 4. experiments/flat-bundle/README.md
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
@@ -176,7 +182,7 @@ That paragraph is prose, not rendered, so `check_claims.py` cannot catch it — 
 | FB-7 | "`n* ≈ 10 < 16`" / "`n* ≈ 21 > 16`" | arithmetic from M2's 17–21 MB and 39 MB per worker | extrapolated (external inputs) | same |
 | FB-8 | "each carries its own `noise` block …, the fork floor measured in the same session (12,704 kB)" | `results/sweep-raw.json` `noise` (`busy`, `claimable: false`, `load1` 7.02, `normalized` 1.76) and `floor` | measured | same as FB-6 |
 
-## 6. experiments/equiv/README.md (new at `dbbf70f`, #18)
+## 5. experiments/equiv/README.md (new at `dbbf70f`, #18)
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
@@ -187,9 +193,9 @@ That paragraph is prose, not rendered, so `check_claims.py` cannot catch it — 
 | EQ-4b | "and **5 of 12** UI files" | not reproduced: `--suite ui` fetches rustc's `tests/ui/typeck` at the reference tag and needs network access this audit did not use | **unverified** — needs a recorded `equiv.json` from a `--suite ui` run | `./scripts/equiv.py … --suite ui --ui-count 12 --json` |
 | EQ-5 | "A difference passes only when `known-differences.json` names its cause" | `experiments/equiv/known-differences.json` `differences: {}`; the nightly run's object differences read `unexplained: 8` and the gate goes `ok: false` | measured | `cat experiments/equiv/known-differences.json` |
 
-## 7. The experiments added on 2026-12-05, and the 1M baseline
+## 6. The experiments added on 2026-12-05, and the 1M baseline
 
-`experiments/store-peak`, `frontend-1m`, `mir-split` and `codegen-1m` (§7, rows SP/FR/MS/CG), then the
+`experiments/store-peak`, `frontend-1m`, `mir-split` and `codegen-1m` (rows SP/FR/MS/CG below), then the
 two front-end windows: `experiments/ast-window` (#28) and `experiments/typeck-window` (#27), then the
 composed shape, `experiments/target-shape` (#33), then the monomorphisation window,
 `experiments/mono-window` (#35), each in its own table below — eight experiments from that day. All
@@ -201,7 +207,7 @@ first codegen measurement in the section that is not a 1M one: it has two rungs 
 eleventh, `experiments/typeck-blanket` (#51), prices the case `docs/typeck-per-item.md` §2 named and
 could not price — the crate whose trait has a blanket impl, so that every concrete impl of it is a
 candidate pair. The 1M baseline (`experiments/1m-baseline`, #19) closes the
-section: §8's PG-1 and PG-3 quote two of its numbers, and its own page carries more.
+section: §7's PG-1 and PG-3 quote two of its numbers, and its own page carries more.
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
@@ -325,7 +331,7 @@ wall time quoted anywhere.
 | MW-8 | the rung table's host and claimability: `085ca4e9b572`, `busy`, `can_claim_differences: false`, widest rep spread **1,972 / 2,100 / 2,540 kB** | `split.json` `tiers.*.host`, `noise`, `claimable`, `rep_spread_kb` (250k generic 1,972; 500k generic 2,100; 1M tiny 2,540 — the 1M generic arm has no spread because it is carried, and the artifact says `null` rather than inventing one) | measured | `python3 -c "import json;d=json.load(open('experiments/mono-window/split.json'))['tiers'];[print(r,d[r].get('host_name') or d[r].get('host'),d[r]['noise'],d[r]['claimable'],d[r]['rep_spread_kb']) for r in sorted(d)]"` |
 | MW-9 | the page and `split.json` re-derive | `scripts/split.py --check` — ran here: `{"check": "ok", "tiers": ["1000000", "250000", "500000"], "cells": 21}`, which re-renders the page from the committed cells; `harness/tests/test_mono_window.py` **13 tests OK**, including that the three arms are the same crate (same lines, leaves, items) and that the 250k/1M renders are the trees `frontend-1m` measured | measured | `python3 experiments/mono-window/scripts/split.py --out experiments/mono-window --check && python3 -m unittest harness.tests.test_mono_window` |
 | MW-10 | the scope: "No wall time is quoted anywhere"; "Not here: codegen … the store's own process peak … what a per-item feed would cost to build, and any feasibility claim beyond the measured split" | README §"Where each rung was measured" and §"Not here"; the split carries `wall_ms` per cell but no row of the page quotes one | measured (the labelling) | — |
-| MW-11 | "the plan … priced that index at **~194 MB** and a later measurement at **15–29 MB** (`docs/claim-ledger.md`, FS-17)" | this ledger's §4 FS-17, which is **unverified in the repo** — the numbers come from BUST-11, outside it ("distinct monomorphised types run ~22 per 1,000 lines"; 176,855 lines, six crates). The citation is correct; the status travels with it | **unverified** (external to the repository) | the FS-17 row |
+| MW-11 | "the plan … priced that index at **~194 MB** and a later measurement at **15–29 MB** (`docs/claim-ledger.md`, FS-17)" | this ledger's §3 FS-17, which is **unverified in the repo** — the numbers come from BUST-11, outside it ("distinct monomorphised types run ~22 per 1,000 lines"; 176,855 lines, six crates). The citation is correct; the status travels with it | **unverified** (external to the repository) | the FS-17 row |
 | MW-12 | the no-instance window is **created inside** the window and kept: the same crate's process reads **3,474.75 MB** at `misc_checking_3`'s end, **3,925.84 MB** at the graph walk's end and **3,946.43 MB** at the end of `partition_and_assert_distinct_symbols` | `cells-tier-1000000.json` `arms.nongen.reps[*].ledger` `open_kb` / `close_kb` / `partition_end_kb`, meaned over the arm's two reps and divided by 1024; `docs/mono-per-item.md` renders these from the artifact | measured (the two arms are the same crate; both reps exit 0) | `python3 -c "import json;a=json.load(open('experiments/mono-window/cells-tier-1000000.json'))['arms']['nongen']['reps'];[print(r['ledger']['open_kb']/1024,r['ledger']['close_kb']/1024,r['ledger']['partition_end_kb']/1024) for r in a]"` |
 | MW-13 | **11.39 kB per mono item** at 1M: the 451.09 MB no-instance window over the arm's own census of **40,563** mono items | `experiments/mono-window/cells-tier-1000000.json` `arms.nongen.reps[*].ledger.window_kb` (461,460 and 462,372 kB) and the census from `arms.nongen.count.mono_items_total` 40,563; the rate is a per-item *net live growth*, not a per-item allocation | measured (rate is arithmetic on two measured fields) | `python3 -c "import json;a=json.load(open('experiments/mono-window/cells-tier-1000000.json'))['arms']['nongen'];w=sum(r['ledger']['window_kb'] for r in a['reps'])/2;print(round(w/a['count']['mono_items_total'],3))"` |
 | MW-14 | the floor's two axes at 12,000 roots: windows **54.12 / 60.68 / 47.34 / 40.19 MB** at 1/2/8/32 statements and **53.99 / 64.54 MB** with `-Zmir-opt-level=0` at 2 and 32; per mono item **2.31 / 2.59 / 2.02 / 1.71 kB**; process peaks **484.7 / 511.0 / 789.9 / 2,011.0 MiB**; the optimizer's passes are **6.69 MB of 60.68 MB (11.0%)** at 2 statements and **negative** at 32 (−24,942 kB, clearing an 8,072 kB spread) | `cells-body.json` `derived.arms[*]` (`window_kb`, `per_item_kb`, `peak_mib`) and `derived.mir0`; the direction is `derived.statement_pairs` — s2→s32 is −20,984 kB against an 8,072 kB spread (`clears: true`) | measured, device, `noise.level` busy, `can_claim_differences` false: RSS only, no wall | `python3 -c "import json;d=json.load(open('experiments/mono-window/cells-body.json'))['derived'];[print(k,round(v['window_kb']/1024,2),round(v['per_item_kb'],2),round(v['peak_mib'],1)) for k,v in d['arms'].items()]"` |
@@ -359,7 +365,7 @@ runs. **Every row below names a cell of that page and the artifact that renders 
 
 ### The 1M baseline — `experiments/1m-baseline` (#19, `dbbf70f`)
 
-Not from the 2026-12-05 batch: it is the measurement that goes past the 500k CI ceiling, and §8's PG-1
+Not from the 2026-12-05 batch: it is the measurement that goes past the 500k CI ceiling, and §7's PG-1
 and PG-3 quote two of its numbers. Its own page carries three more arm rows per tier, so it is here in
 full rather than only through those two rows. Every figure is a `RESULT` line in a committed log; no
 number on that page was measured more than once.
@@ -433,7 +439,7 @@ pair on a no-trim allocator — four rounds per device rung, one per Colab rung.
 | TB-6 | the three arms at a rung are one crate but for `src/prelude.rs`: the prelude-free digest is the same bytes in all three | `cells[].code_sha256` (identical), `prelude_sha256` and `tree_digest` (distinct) | measured (digests recorded at generation) | same test, `test_the_arms_at_a_rung_are_one_crate_but_the_prelude` |
 
 
-## 8. Programme numbers quoted outside the repo
+## 7. Programme numbers quoted outside the repo
 
 These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appears in a README; the rest are programme figures outside the docs this ledger covers.
 
@@ -453,10 +459,10 @@ These are the numbers Kriday is shown. Only PG-4 (as 87.05 / 114.82 MB) now appe
 
 **No storage result on master is a compiler result.** Every store figure here is arenas only — no
 type-checking, no MIR, no codegen. The equivalence gate (#18) now exists and passes its own null test
-(§6), but it has only ever compared rustc to rustc or to nightly; it has not been run against the
+(§5), but it has only ever compared rustc to rustc or to nightly; it has not been run against the
 store, which is not a compiler.
 
-## 9. Defects found
+## 8. Defects found
 
 | # | Where | What | Disposition |
 |---|---|---|---|
@@ -465,13 +471,13 @@ store, which is not a compiler.
 | D-3 | same | "`memory-tier` … **stays red** until that shape is fixed" — the artifact said `ok_tier: true`; `#16` moved the tier gate into the required `memory` job | was **fixed at `8ef61c4`**, **came back at `dbbf70f`** in the paragraph above the markers — see D-10 |
 | D-4 | `experiments/flat-bundle/README.md` | "39 MB … against a `~9 MB` MIR share is `K ≈ 4.3`": 39/9 is `1+K`, not `K` | **fixed at `dbbf70f`**: now "39 MB per module over the 7.4 MB MIR share is `1 + K = 39 / 7.4 ≈ 5.3`, so `K ≈ 4.3`" |
 | D-5 | `experiments/flat-bundle/README.md` | "this stand-in measures `K ≈ 0.4`" — no artifact in the repo, and the m5 report read `0.88×` / "`K ≈ 0`" for the same code | **fixed at `dbbf70f`**: the README now says `K ≈ 0` and cites `results/sweep-raw.json`, which is committed and reproduces `[1.0, 0.998, 0.998, 1.0, 1.0, 1.0]` |
-| D-6 | `README.md` | "a tenth of every hello and mid peak we have measured (67.7-206.6 MB)" — the artifact minimum is **51.7 MB** (`hello_compile/emit_dep_info`); 67.7 is `hello/emit_metadata`, the smallest *default-flag* peak | **corrected in this change** to 51.7-206.6 MB (the floor argument is unaffected: a tenth of 51.7 MB is still under the 30.4 MB floor) |
+| D-6 | `README.md` | "a tenth of every hello and mid peak we have measured (67.7-206.6 MB)" — the artifact minimum is **51.7 MB** (`hello_compile/emit_dep_info`); 67.7 is `hello/emit_metadata`, the smallest *default-flag* peak | **corrected at #20** to 51.7-206.6 MB (the floor argument is unaffected: a tenth of 51.7 MB is still under the 30.4 MB floor). The sentence itself left with #52's README rewrite; the artifact reading stands (RD-21) |
 | D-7 | PR #19 `experiments/1m-baseline/README.md` | "8,713,836 kB ÷ 1024 is **8,510.6 MB**" — it is **8,509.6 MB** | **fixed before merge**: `dbbf70f` prints 8,509.6 MB, and the bar reads 831.9–851.0 MB |
 | D-8 | §7 PG-5 | the 45–55× ratio had no artifact and is withdrawn by #16 (`8ef61c4`); do not quote it | record only; PG-6 carries the replacement |
 | D-9 | `experiments/flat-store/README.md` | every fit was graded against the 150 MB target without saying that the target is ~5.5× stricter than the 831.9–851.0 MB bar a 10× goal sets | **fixed at `dbbf70f`**: a new section states the target, the bar and the 5.5–5.7× relation |
 | D-10 | `experiments/flat-store/README.md` | the paragraph above the claims block said `ok_tier` is "enforced by the separate `memory-tier` job … and it is red while that shape is over". No `memory-tier` job exists (jobs: selftest, memory, codegen, coverage, benchmark) and `ok_tier` is `true`; the block's gate table says "the tier step in the `memory` job … ok" | **fixed in this change**: the paragraph now reads "a step inside that same job that regrades the artifact it has just written, not by a job of its own", with the free-plan reason; `check_claims.py` still exits 0 |
 | D-11 | `experiments/flat-store/README.md` | "cargo test — **73 tests**, ~2 s"; the suite runs **84 passed, 1 ignored** at `dbbf70f` (#18 added the roundtrip suites) | **fixed in this change**: "84 tests" |
-| D-12 | §8 PG-6 | the published ratios divided the store's **arena bytes** by rustc's **process peak** — different scopes, so the number was not like-for-like | **fixed at `2066872`**: #22 measured the store's own process peak (168.565 / 220.76 MiB), PG-6 is now peak-against-peak, and PG-6b keeps the arena numbers labelled as arena bytes |
+| D-12 | §7 PG-6 | the published ratios divided the store's **arena bytes** by rustc's **process peak** — different scopes, so the number was not like-for-like | **fixed at `2066872`**: #22 measured the store's own process peak (168.565 / 220.76 MiB), PG-6 is now peak-against-peak, and PG-6b keeps the arena numbers labelled as arena bytes |
 | D-13 | `experiments/frontend-1m/capture-cut-500k.json` and `scripts/capture_cut.py` | the field `whole.codegen_rows` read **2**, while `map.json`'s `codegen_rows_in_table` is **4** at every rung and the README says 4. Both were right: `capture_cut.py` counted only `codegen_crate` and `codegen_to_LLVM_IR`, while the map counts those plus `LLVM_passes` and `finish_ongoing_codegen` | **fixed in this change** — one name per pattern set. `codegen_rows_in_table` is now the map's set under the map's own name, and `codegen_boundary_rows` is the two-row set the window reads; the artifact also carries the `patterns` lists, and `capture_cut.py` exits 2 on a table that parses to no rows. Re-derived by re-running the script on the run's own table (CI 47497980635, downloaded, `sha256 8089fd1c…` matches): whole = 228,548 rows, **4** in-table and **2** boundary; captured = 44,947 rows, 0 of each. `test_frontend_map` pins that the two counts diverge on a table with `LLVM_passes` in it and that the capture's `codegen_rows_in_table` equals the map's 500k rung (4 at every rung in `map.json`, 4 in the capture's whole table, 2 boundary). **Re-derived here, independently of the change's own note:** the run's table was downloaded (CI 47497980635, `stderr_full_rep1.txt`, 20,334,402 B, `sha256 8089fd1c…`), `capture_cut.py` was re-run on it, and its output is **equal to the committed `capture-cut-500k.json`** — whole 228,548 rows / 4 / 2, capture 44,947 / 0 / 0, `defect_visible: true`. The script exits 2 on a table that parses to no rows (checked with a one-line input) |
 | D-14 | `experiments/codegen-1m/README.md` and `scripts/codegen_split.py`'s `render_claims` | "the 16-way split's duplication is **53.1%** of the increment (**1,955.8 MB of 3,574.6 MB**)": the 53.1% is 1,955.8 ÷ 3,685.5 MB, the CGU-16 **one-worker** IR increment; 1,955.8 ÷ 3,574.6 (the four-worker increment in the parenthetical) is **54.7%** | **fixed in this change** — the column is now "CGU-split share of the 1-worker increment" and every cell prints numerator and denominator (`1955.8 MB of 3685.5 MB (53.1%)`), rendered by `render_claims` from `duplication.split_cost_mb` and `duplication.cgu16_ir_increment_kb`; the prose names 3,685.5 MB as the share's denominator and 3,574.6 MB as the four-worker arm's, and the 54.7% is **dropped** because it pairs one arm's cost with another arm's increment. The same pairing was wrong at 500k (55.6% is of 1,899.5 MB, not of the 1,881.0 MB column) and 250k (58.1% of 1,023.0 MB, not 801.8 MB), so the fix is column-wide; those numbers re-check from the evidence here (500k: 1,945,056 kB = 1,899.5 MB and 1,926,112 kB = 1,881.0 MB, 1,055.7 ÷ 1,899.5 = 55.6%; 250k: 1,047,556 kB = 1,023.0 MB and 821,000 kB = 801.8 MB, 594.5 ÷ 1,023.0 = 58.1%). `check_codegen_claims.py` exits 0; a new test asserts the rendered denominator is `cgu16_ir_increment_kb` and not `ir_build_increment_kb`; and the prose sentence is now gated too — `prose_problems` reads its two denominators back out and compares them to the artifact, so moving 3,685.5 to 3,574.6 fails the check (`PublishedProseTest`), which is the layer D-14 actually lived in |
 | D-15 | `experiments/frontend-1m/README.md` (rendered from `scripts/map.py`) | the class row and the window boundary are both named "**expanded AST: nodes, slice backing, idents, spans**". #28 measured what that label is made of: node structs **26.8%**, container and allocator backing **53.1–63.4%**, attribute token streams **7.5–17.8%**, source text **1.8%**, interned names **0.5%**. The label names the majority correctly but calls half a percent of the window "idents" and omits the attributes (up to 17.8%) and the node row (26.8%) it is contrasted with, so a reader takes "slice backing, idents, spans" as the whole remainder | **closed at `e1974ed`** (PR #30, head `bb08b0a`), and closed the right way: the label is no longer typed. `map.py`'s `expand_composition` reads `experiments/ast-window/split.json`'s `window_1m.rows` and `expand_rest_class` renders the row's name from those shares, so `map.json`'s class reads "expanded AST -- the rest of the window: container and allocator backing 53.1-63.4%, source text 1.8%, interned identifier and attribute text 0.5%, attribute token streams 7.5-17.8% (1M composition, `experiments/ast-window/`)…" and the README's three tables (lines 107, 124, 162) print it. The build **refuses** a split whose own rows do not reconcile to its window and, at the 1M rung, a map whose expand rows miss that window by more than 0.1% (`test_a_split_of_another_window_fails_the_build`); `test_a_moved_ast_window_share_renames_the_residual_row` fails if a share moves in `ast-window` without moving the label. `map.py --check` → `{"ok": true, "rungs": [250000, 500000, 1000000]}` and `test_frontend_map` 10 tests OK here |
@@ -490,7 +496,7 @@ store, which is not a compiler.
 | D-28 | same page, §5 | shape B's absolute peak RSS does not reproduce: the record has 9.94 and 20.52 MB, a fresh build on the same source measures **8.52–8.58 MB** for `B/mix` and **18.99–19.05 MB** for `B/thin`; shape A moves by up to **0.9%** cell by cell, not "to the page" | **marked in this change**: §5 says the shape-B rows are a recorded reading, F8 sets the fresh run beside the record, and the claim the table is used for — the arms are equal — reproduces in both runs |
 | D-29 | `docs/e1-dictionary-cost.md` (until this change `reports/e1-dictionary-cost.md` in the Busting Bro captain drive) | the page the D-23…D-28 rows correct lived only in the captain drive, so this ledger could verify the corrections through `experiments/generics-cost/results/` but not through the page's own cells, and those rows stayed marked "drive-only, not re-read" | **fixed in this change**: the page is committed at `docs/e1-dictionary-cost.md`, every cell of it is rendered from `experiments/generics-cost/results/` by that directory's `report.py`, and `report.py --check --mutate` fails on a page cell edited alone or an artifact cell edited alone — both directions asserted by `harness/tests/test_generics_cost.py` |
 
-## 10. Reusable reproduction commands
+## 9. Reusable reproduction commands
 
 `results/report.md` — regenerate it from the committed CSVs:
 
@@ -556,25 +562,24 @@ CI artifacts referenced here, all downloadable with `gh run download`:
 
 | Section | measured | extrapolated | unverified | withdrawn |
 |---|---:|---:|---:|---:|
-| README.md (27 rows) | 27 (one number corrected in #20, D-6) | 0 | 0 | 0 |
-| results/report.md (12 rows, covering 100 table rows) | 12 | 0 | 0 | 0 |
+| results/report.md (39 rows: the 27 former README rows — one number corrected in #20, D-6 — plus 12 report rows covering 100 table rows) | 39 | 0 | 0 | 0 |
 | flat-store README (22 rows) | 16 | 4 (FS-6b, FS-12, FS-13, FS-14) | 2 (FS-16, FS-17) | 0 |
 | flat-bundle README (8 rows) | 5 | 3 (FB-3, FB-4, FB-7) | 0 | 0 |
 | equiv README (6 rows) | 5 | 0 | 1 (EQ-4b) | 0 |
-| 1M experiments (§7, 26 rows) | 26 | 0 | 0 | 0 |
-| AST window (§7, 12 rows) | 8 (AW-1, 2, 3, 7, 9, 10, 11, 12) | 4 (AW-4, 5, 6, 8) | 0 | 0 |
-| typeck window (§7, 13 rows) | 11 (TW-1…9, 11, 13) | 2 (TW-10, 12) | 0 | 0 |
-| composed shape (§7, 15 rows) | 14 (TS-1…10, 12…15) | 1 (TS-11) | 0 | 0 |
-| mono window (§7, 16 rows) | 14 (MW-1…10, 12, 13, 14, 16) | 0 | 2 (MW-11, 15) | 0 |
-| runtime dialect cost (§7, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
-| per-item typechecking note (§7, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
-| codegen feed (§7, 6 rows) | 5 (CF-1, 3, 4, 5, 6) | 1 (CF-2) | 0 | 0 |
-| blanket case (§7, 6 rows) | 5 (TB-1, 2, 3, 5, 6) | 1 (TB-4, judgement, layout) | 0 | 0 |
-| 1M baseline (§7, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
+| 1M experiments (§6, 26 rows) | 26 | 0 | 0 | 0 |
+| AST window (§6, 12 rows) | 8 (AW-1, 2, 3, 7, 9, 10, 11, 12) | 4 (AW-4, 5, 6, 8) | 0 | 0 |
+| typeck window (§6, 13 rows) | 11 (TW-1…9, 11, 13) | 2 (TW-10, 12) | 0 | 0 |
+| composed shape (§6, 15 rows) | 14 (TS-1…10, 12…15) | 1 (TS-11) | 0 | 0 |
+| mono window (§6, 16 rows) | 14 (MW-1…10, 12, 13, 14, 16) | 0 | 2 (MW-11, 15) | 0 |
+| runtime dialect cost (§6, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
+| per-item typechecking note (§6, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
+| codegen feed (§6, 6 rows) | 5 (CF-1, 3, 4, 5, 6) | 1 (CF-2) | 0 | 0 |
+| blanket case (§6, 6 rows) | 5 (TB-1, 2, 3, 5, 6) | 1 (TB-4, judgement, layout) | 0 | 0 |
+| 1M baseline (§6, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
 | programme numbers (11 rows) | 8 (PG-1, 3, 6, 6a, 6b, 7, 8, 9) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
 | **total (209 rows)** | **179** | **21** | **6** | **3** |
 
-**What the §7 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
+**What the §6 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and
 the README block from the three arms plus the 100k repeat (0 problems), and
 `harness/tests/test_typeck_window.py` re-derives the typeck split from the committed cells and
@@ -605,7 +610,7 @@ the 100,000-line rung**, prints both 1M `TypeckResults` readings — 113.3 MB wi
 `map.py --check` → `{"ok": true, "rungs": [250000, 500000, 1000000]}`, `test_frontend_map` 10 tests OK,
 `test_typeck_window` 10 tests OK, and `ast-window/scripts/split.py --check` still 0 problems.
 
-**The composed shape (#33) is the strongest-instrumented page in §7 and the weakest-scoped, and both are
+**The composed shape (#33) is the strongest-instrumented page in §6 and the weakest-scoped, and both are
 stated.** `check_render.py --mutate` re-renders its block character for character, refuses any number
 outside the block that is not inside it, and caught **106 of 106** flipped tokens. Its three equivalence
 checks are in the artifact as digests, not as prose: `stream == audited` store sha at every tier
@@ -672,7 +677,7 @@ case `docs/typeck-per-item.md` could not. Verified here:
 - **GC-12 stands as unverified, and the committed page now says so itself**: §7 records that the early 1.5× session at load 1.85 kept no log and is "a warning about the host, not a measurement". That is the disclosure the row wanted; what would close it is a session log, not a re-render.
 
 **One arithmetic row labelled, not edited:** the plan's floor "~122 MB one codegen unit's IR" is
-1,955.8 ÷ 16 (CG-2), recorded in §7 as arithmetic on a measured split cost.
+1,955.8 ÷ 16 (CG-2), recorded in §6 as arithmetic on a measured split cost.
 
 **D-20 and D-21 are closed in #41 (three README commits, prose only) and their figures are rendered
 from the logs since #43.** D-20: no artifact carried the 1.84% 500k CI spread, so #41 removed it and
