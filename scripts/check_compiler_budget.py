@@ -549,7 +549,8 @@ def main(argv=None):
     ap.add_argument("--doc", default=DOC)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--mutate", action="store_true")
-    ap.add_argument("--text", action="store_true")
+    ap.add_argument("--text", action="store_true", help="pretty-print the JSON result")
+    ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
     args = ap.parse_args(argv)
 
     try:
