@@ -135,6 +135,13 @@ pub struct CodegenOpts {
     pub extra_filename: String,
     pub linker: Option<String>,
     pub link_args: Vec<String>,
+    /// `-L` paths, kind prefix stripped, handed to the linker driver.
+    pub link_search: Vec<String>,
+    /// `-l` libraries, as given.
+    pub libs: Vec<String>,
+    /// `-C lto`. Anything but `off` is refused at codegen: whole-crate IR is the
+    /// shape this design removes.
+    pub lto: String,
     /// Accepted and ignored. Named here so the decision is in the type.
     pub incremental: Option<PathBuf>,
 }
@@ -153,6 +160,9 @@ impl Default for CodegenOpts {
             extra_filename: String::new(),
             linker: None,
             link_args: Vec::new(),
+            link_search: Vec::new(),
+            libs: Vec::new(),
+            lto: "off".to_owned(),
             incremental: None,
         }
     }
@@ -440,11 +450,13 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             }
             "-L" => {
                 let v = value("-L")?;
-                let _ = v;
+                // `-L kind=path`; the kind is a search ordering hint, not a filter.
+                let path = v.split_once('=').map(|(_, p)| p).unwrap_or(&v);
+                inv.codegen.link_search.push(path.to_owned());
             }
             "-l" => {
                 let v = value("-l")?;
-                let _ = v;
+                inv.codegen.libs.push(v);
             }
             "--cfg" => inv.cfgs.push(value("--cfg")?),
             "--check-cfg" => {
@@ -528,7 +540,8 @@ fn apply_codegen(inv: &mut Invocation, spec: &str) -> Result<(), UsageError> {
         "linker" => c.linker = Some(value.to_owned()),
         "link-arg" => c.link_args.push(value.to_owned()),
         "incremental" => c.incremental = Some(PathBuf::from(value)),
-        "lto" | "target-cpu" | "target-feature" | "rpath" | "split-debuginfo" | "strip"
+        "lto" => c.lto = value.to_owned(),
+        "target-cpu" | "target-feature" | "rpath" | "split-debuginfo" | "strip"
         | "force-frame-pointers" | "symbol-mangling-version" | "relocation-model" => {
             let _ = value;
         }
@@ -639,6 +652,17 @@ mod tests {
         let inv = parse_args(vec![OsString::from(format!("@{}", path.display()))]).unwrap();
         assert_eq!(inv.crate_name, "from_file");
         assert_eq!(inv.crate_types, vec![CrateType::Lib]);
+    }
+
+    #[test]
+    fn linker_inputs_and_lto_are_recorded_rather_than_dropped() {
+        let inv = parse_args(args(
+            "src/lib.rs --crate-type lib -L native=/opt/lib -L dependency=/t/deps -l dylib=z -C lto=fat",
+        ))
+        .unwrap();
+        assert_eq!(inv.codegen.link_search, vec!["/opt/lib".to_owned(), "/t/deps".to_owned()]);
+        assert_eq!(inv.codegen.libs, vec!["dylib=z".to_owned()]);
+        assert_eq!(inv.codegen.lto, "fat");
     }
 
     #[test]

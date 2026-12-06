@@ -61,14 +61,14 @@ requires the block to move.
 
 | arm | rung | lines | files | source bytes | items | occupied peak (MiB) | one file (MiB) | VmHWM (MiB) | B/line | B/item |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| stream | 100k | 100000 | 858 | 2521971 | 11696 | 0.567 | 0.098 | 4.348 | 5.9 | 50 |
-| stream | 500k | 500000 | 4287 | 12720336 | 58554 | 1.025 | 0.617 | 5.188 | 2.1 | 18 |
-| hold | 100k | 100000 | 858 | 2521971 | 11696 | 134.664 | 134.529 | 152.594 | 1412.1 | 12073 |
-| hold | 500k | 500000 | 4287 | 12720336 | 58554 | 674.207 | 674.121 | 749.492 | 1413.9 | 12073 |
+| stream | 100k | 100000 | 858 | 2521971 | 11696 | 0.567 | 0.383 | 4.348 | 5.9 | 50 |
+| stream | 500k | 500000 | 4287 | 12720336 | 58554 | 1.025 | 0.383 | 5.160 | 2.1 | 18 |
+| hold | 100k | 100000 | 858 | 2521971 | 11696 | 134.664 | 0.473 | 152.531 | 1412.1 | 12073 |
+| hold | 500k | 500000 | 4287 | 12720336 | 58554 | 674.207 | 0.901 | 749.492 | 1413.9 | 12073 |
 
 Holding a parsed crate costs **1413.8 B per source line** and **12.1 kB per top-level item** (least squares through the origin over 2 rungs; the per-line readings differ by 0.13%, so the rungs are the same shape and the number is not a fit's accident). Carried to 1,000,000 lines that is **1413.84 MB, 943% of the 150 MB target and 9.4x over it**; that 1M cell is **extrapolated**, not measured.
 
-One file at a time instead: the largest source file in `regex-automata-0.4.19` is **221142 B** of source and the crate's whole streaming arm peaks at **6.553 MiB** of live allocation across 4287 files and 12.72 MB of source, with its largest single file at **0.617 MiB**.
+One file at a time instead, and each figure with its own subject: over `regex-automata-0.4.19`'s 100 files and 2.71 MB of source the streaming arm peaks at **6.553 MiB** of live allocation, its largest single file being 221142 B of source; over the 500k tier's 4287 files and 12.72 MB it peaks at **1.025 MiB**, and the worst single file there adds **0.383 MiB** above the run's previous high-water mark.
 <!-- /syn-cost:claims -->
 
 ## What this does not establish

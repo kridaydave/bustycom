@@ -40,8 +40,8 @@ Two of the boundaries are not rustc's, and both are load-bearing:
 | 6 | type check | one body | no | 0.196 MiB | measured, `mir-split` |
 | 7 | MIR | one body | no | same row | measured, `mir-split` |
 | 8 | borrowck | one body | no | same row | measured, `mir-split` |
-| 9 | monomorphise | one item | the instance index | 6.907 MiB | measured rate, `target-shape` |
-| 10 | codegen | one item | no | 32.000 MiB + 0.0330 MiB per 1,000 items | measured, `pipeline` + `feed` |
+| 9 | monomorphise | one item | the instance set | 6.907 MiB | judgement at a measured 40.0 B per item, ±2x |
+| 10 | codegen | one item | the feed's per-item index | 32.000 MiB + 6.907 + 0.0330 MiB per 1,000 items | measured, `pipeline` + `feed` |
 | 11 | link | out of process | no | 0 in our RSS | judgement: `cc` is a child |
 
 The numbering is `busty_driver::PHASE_ORDER`'s, and a test asserts a session's trace
@@ -182,10 +182,15 @@ window: not a flag, a residency rule.
 
 Monomorphisation is the one place where a prototype measured the wrong thing and
 the design changed because of it. rustc's collection window is 994.40 MB, but the
-part that survives a per-item pipeline is the *bookkeeping*, and the prototype's
-own instance index is 40.0 B per item — 7,242,760 B over 181,069 items, which is
-the 6.907 MiB row above. The collector's walk does not disappear; it becomes one
-item's instantiation at a time.
+part that survives a per-item pipeline is the *bookkeeping*. The only per-item
+index any artifact in this repository prices is the codegen feed's own bundle
+index, **40.0 B per item** — 7,242,760 B over 181,069 items, the 6.907 MiB row in
+the block — and it is the *feed's*, not a monomorphisation index: what it maps is
+an item to its bytes on disk. The instance set a real monomorphiser keeps has no
+artifact behind it, so the block prices it at the same 40.0 B per item and labels
+it judgement with a ±2x band; at the ceiling the peak is 178.589 MiB. The
+collector's walk does not disappear; it becomes one item's instantiation at a
+time.
 
 ## 6. Codegen: LLVM, one item at a time
 
@@ -288,9 +293,12 @@ because there is no incremental state. The cost of adding it later is the
 dep-graph itself, which is judgement in the tens of megabytes and is not in this
 budget.
 
-What is *out* of scope, named: `-Z` (unstable flags are refused), a target other
-than the host (refused by name), and `--emit=llvm-ir|asm` (accepted by the parser,
-refused at codegen until the backend can produce them).
+What is *out* of scope, and refused rather than ignored: `-Z` (unstable flags), a
+target other than the host, `--emit=llvm-ir|asm`, and `-C lto` other than `off`.
+The last two are parsed and then refused with `BUSTY002` before any phase runs,
+because a build that asked for an artifact and got none is worse than one that
+stopped. `-L` and `-l` are recorded and handed to the linker driver, so a project
+that already pins a native library keeps it.
 
 ## 9. The link step
 
@@ -321,10 +329,10 @@ single character of drift; the rows that are judgement say so where they print.
 | expand (AST / tokens) | 1,424.20 | 6.553 | measured, same, one file at a time |
 | lower into the store | 355.50 | 80.197 | measured, `experiments/flat-store` arenas |
 | resolve | 347.90 | 2.0 | judgement: module tree + def map, ≤ 2 MiB |
-| type check | 659.40 | 96.660 | derived: store + coherence index + one body |
+| type check | 659.40 | 164.775 | derived: store + coherence index + one body |
 | MIR + borrowck | 2,018.70 | 0.196 | measured, `experiments/mir-split` (one body) |
 | monomorphisation | 994.40 | 6.907 | measured rate, `experiments/target-shape` index |
-| resident when codegen starts | 6,093.50 | 152.204 | derived: the stage peaks below |
+| resident when codegen starts | 6,093.50 | 171.682 | derived: the stage peaks below |
 
 | row the budget is written in | MiB at 1,000,000 lines | basis |
 |---|---:|---|
@@ -340,7 +348,9 @@ single character of drift; the rows that are judgement say so where they print.
 | a dependency image's decoded index | 14.305 | judgement: the plan's index model; anchors are +7.1 MB and +8.5 MB per touched image |
 | the coherence index (R1-R3, 104 B per impl) | 3.172 | judgement on 31,986 counted impls |
 | one body: typeck state + MIR + borrow state | 0.196 | measured, `split.json`, largest of 201.1 kB |
-| the instance index, 40.0 B per item | 6.907 | measured rate, 7,242,760 B over 181,069 items |
+| the codegen feed's per-item index, 40.0 B per item | 6.907 | measured, the prototype's own bundle index: 7,242,760 B over 181,069 items |
+| the monomorphisation instance set | 6.907 | judgement at the same 40.0 B per item; no artifact prices an instance set, so ±2x and the ceiling is 13.814 MiB |
+| the module tree and def map | 2.0 | judgement, and no measurement of one exists |
 | one item's IR, one module, one fresh context | 32.000 | derived: composed fresh minus the front half's own peak |
 | one module over an empty context | 24.629 | measured, `feed.json`: 52.62 against 28.00 |
 | the CLI and driver | 4.0 | judgement: argv, one response file |
@@ -390,30 +400,34 @@ the checker holds it as a constant so a reader can see it is not a re-derivation
 |---|---:|---|
 | rustc's measured 1M peak (two reps) | 8,318.6-8,509.6 MB | `experiments/1m-baseline`, quoted by the plan |
 | the front end's share of it | 6,093.50 MB | `frontend-1m` |
-| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata.md`, Busting Bro drive |
+| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata-split.md`, Busting Bro drive |
 | serde_json's image, and what touching it costs | 1.42 MB / +7.1 MB | same |
 | the sysroot's `.rmeta` in total | 105.8 MB | same |
 | coherence's share of the type-check window | 42.0% | `docs/typeck-per-item.md` |
 | the HIR row's pack, 20 B to 16 B | 22.71 MB saved at 1M | `reports/m7-c1.md`, Busting Bro drive |
 | a resolved type vs an interned one | 3.11 kB / 54.5 B | `docs/typeck-per-item.md` |
-| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata.md`, Busting Bro drive |
+| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata-split.md`, Busting Bro drive |
 | the file-id ceiling | 65,535 files | `experiments/flat-store` |
 
 Stages, because phases compose rather than add:
 
 | stage | MiB at 1,000,000 lines | what is resident |
 |---|---:|---|
-| ingest (parse, expand, lower, resolve) | 113.230 | store + front half + one file + metadata allowance |
-| type check and MIR | 96.660 | store + front half + coherence index + one body |
-| codegen | 152.204 | store + front half + instance index + one item's IR |
-| **peak** | **152.204 MiB = 159.60 MB** | the codegen stage |
+| ingest (parse, expand, lower, resolve) | 129.535 | the measured front half + the module tree + the dependency index |
+| type check and MIR | 164.775 | the composed arm + the module tree + the impl index + the dependency index |
+| codegen | 171.682 | the same, plus the feed's item index and the instance set |
+| **peak** | **171.682 MiB = 180.02 MB** | the codegen stage |
 
 Against the two numbers that are not measurements of the design:
 
 | against | value | reading |
 |---|---:|---|
-| the internal target, 150 MB | 143.051 MiB | over by 6.4% |
-| the 10x bar, a tenth of rustc's measured 1M peak | 831.9-851.0 MiB | under by 5.47x |
+| the internal target, 150 MB | 143.051 MiB | over by 20.0% |
+| the 10x bar, a tenth of rustc's measured 1M peak | 831.9-851.0 MiB | under by 4.85x |
+| with both levers: no instance set, no decoded image after resolve | 150.469 MiB | over by 5.2% |
+| what the design adds to the composed arm | 26.385 MiB | four rows: module tree, impl index, dependency index, instance set |
+| the instance set at its ±2x ceiling | 178.589 MiB | over by 24.8% |
+| the bar, with the instance set at its ±2x ceiling | 831.9-851.0 MiB | under by 4.66x |
 
 Carried rows, read from the prototypes in this repository at the rung named:
 
@@ -423,7 +437,7 @@ Carried rows, read from the prototypes in this repository at the rung named:
 | `pipeline.json` | 1M | composed, a fresh context per item | 145.297 MiB |
 | `pipeline.json` | 1M | composed, every item's block held | 242.133 MiB |
 | `pipeline.json` | 1M | what a fresh context saves | 26.094 MiB |
-| `pipeline.json` | 1M | the front half's own peak | 113.230 MiB |
+| `pipeline.json` | 1M | the front half's own peak, the arm the feed is subtracted from | 113.297 MiB |
 | `feed.json` | 100k | feed slope, one context | 0.2092 MiB per 1,000 items |
 | `feed.json` | 100k | feed slope, fresh context | 0.0330 MiB per 1,000 items |
 | `feed.json` | 100k | batch slope | 6.0210 MiB per 1,000 items |
@@ -436,22 +450,26 @@ Carried rows, read from the prototypes in this repository at the rung named:
 <!-- /budget:compiler -->
 
 What the table says, in one paragraph: **the design's peak is the codegen stage,
-152.204 MiB, and it is 6.4% over the 150 MB internal target and 5.47x under the
-10x bar.** It is not over the target because of the front end — the store plus
-everything else in the ingest stage is 113.230 MiB, comfortably inside — but
-because the composed prototype already spent 145.297 MiB there, and the instance
-index adds 6.907 MiB on top. The honest reading is the one `docs/typeck-per-item.md`
-already published: the internal target does not survive the store plus a per-item
-feed, and it is the tight target that was always going to go first. Two levers
-would close it, and neither is measured as a saving yet:
+171.682 MiB = 180.02 MB, which is 20.0% over the 150 MB internal target and 4.85x
+under the 10x bar.** The overage is not the front end's: the composed prototype
+is 145.297 MiB and everything the design adds on top of it — the module tree, the
+impl index, a decoded dependency image and the instance set — is 26.385 MiB,
+which is where the target goes. The honest reading is the one
+`docs/typeck-per-item.md` already published: **the internal target does not
+survive the store plus a per-item feed**, and the design's additions make it
+worse rather than better. Three levers would close it, and none is measured as a
+saving yet:
 
-- **stream the item pass in store order** and drop the instance index (−6.907 MiB
-  → 145.297 MiB, inside the target), at the cost of two passes over the store;
-- **chunk the arenas** so a rung's reserve is not a doubling — the slack ceiling
-  that made this an architecture row rather than a reservation is measured at 0.00%
-  at 1M, so this lever is empty at the top rung and real below it.
+- **stream the item pass in store order** and drop the instance set (−6.907 MiB),
+  at the cost of two passes over the store;
+- **intern eagerly and drop the decoded images after resolve** (−14.305 MiB),
+  which trades a re-decode per late item for resident pages;
+- with both, **150.469 MiB, still 5.2% over** — so the target would need a cut the
+  store itself has to make, and the measured reserve slack at 1M is 0.00%, which
+  is why that lever is named as open rather than as a plan.
 
-Against the bar the design is comfortable: 5.47x under 831.9 MiB.
+Against the bar the design is comfortable: 4.85x under 831.9 MiB, and 4.66x under
+it with the instance set at its ±2x ceiling.
 
 ## 11. The crate layout
 
@@ -469,7 +487,7 @@ cites, and moving them is out of scope.
 | `busty-resolve` | module tree, def map, the registration pass | pass 1 of the three-pass order |
 | `busty-typeck` | per-body inference, the coherence index, trait selection | the one crate-wide pass that is not the store |
 | `busty-mir` | MIR construction, NLL borrow checking | per body, and dropped per body |
-| `busty-mono` | the instance index, one item's instantiation | the collector's replacement |
+| `busty-mono` | the instance set, one item's instantiation | the collector's replacement |
 | `busty-codegen` | the `Backend` trait, `ContextPool`, the LLVM backend behind `feature = "llvm"` | a build without LLVM still compiles the compiler |
 | `busty-macro-host` | the proc-macro host binary | a separate process, by decision |
 | `busty-driver` | the CLI, the phase order, the link; bin `bustyc` | the only crate that knows the order |
@@ -594,8 +612,9 @@ not there yet.
 - **The real IR's cost is unmeasured.** 32.000 MiB of feed is measured with a
   stand-in IR built from bundle rows. Real MIR may make LLVM's per-module floor
   larger, and the first crate with a function in it is where that shows.
-- **The 150 MB internal target is missed by 6.4%** and the two levers that would
-  close it are named and unpriced. The bar that was actually decided — 10x, a
-  tenth of rustc's measured 1M peak — is met with 5.47x of headroom.
+- **The 150 MB internal target is missed by 20.0%** and the levers that would
+  narrow it are named and unpriced; with both, 5.2% still stands between the
+  design and the target. The bar that was actually decided — 10x, a tenth of
+  rustc's measured 1M peak — is met with 4.85x of headroom.
 - **No language-coverage claim.** Everything in §4 is a plan with a refusal for
   each gap, not evidence that blueline compiles.

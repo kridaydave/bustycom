@@ -85,6 +85,19 @@ impl Linker for CcLinker {
         for object in objects {
             cmd.arg(&object.name);
         }
+        for path in &inv.codegen.link_search {
+            cmd.arg("-L").arg(path);
+        }
+        for lib in &inv.codegen.libs {
+            match lib.split_once('=') {
+                Some((_kind, name)) => {
+                    cmd.arg(format!("-l{name}"));
+                }
+                None => {
+                    cmd.arg(format!("-l{lib}"));
+                }
+            }
+        }
         for arg in &inv.codegen.link_args {
             cmd.arg(arg);
         }
@@ -165,6 +178,26 @@ impl Session {
 /// Compile one invocation. Returns rustc's status for it.
 pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.error_format_hint = inv.error_format;
+
+    // Flags that were accepted by the parser and cannot be honoured here are
+    // refused before any phase runs: an artifact a build asked for and did not
+    // get is worse than a build that stops.
+    if inv.emit.llvm_ir || inv.emit.asm {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY,
+                      "--emit=llvm-ir|asm is not implemented in this build");
+        return Status::Failure;
+    }
+    if inv.codegen.lto != "off" {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY,
+                      format!("-C lto={} is not implemented: whole-crate IR is the shape this compiler removes",
+                              inv.codegen.lto));
+        return Status::Failure;
+    }
+    if inv.codegen.incremental.is_some() {
+        s.diags.push(busty_diag::Diagnostic::warning(
+            None, Span::DUMMY,
+            "incremental compilation is accepted and ignored: this build recompiles the crate"));
+    }
 
     // 1. The input. v1 takes the crate root and reads it; `mod` file loading is a
     //    parse-phase detail (each file is parsed and lowered before the next is
@@ -422,9 +455,35 @@ mod tests {
         let mut s = session_with(&inv);
         let _ = compile(&inv, &mut s);
         let rows = s.memory_rows();
-        assert!(rows.iter().any(|(name, _)| *name == "store"));
-        assert!(rows.iter().all(|(_, bytes)| *bytes > 0 || true));
+        assert!(rows.iter().any(|(name, bytes)| *name == "store" && *bytes > 0));
         assert_eq!(s.store.counts().defs, 2);
+    }
+
+    /// A flag that asks for an artifact this build cannot write is refused, not
+    /// ignored: a build that silently drops `--emit=llvm-ir` produced no file.
+    #[test]
+    fn an_unhonourable_emit_or_lto_is_refused_before_any_phase() {
+        let path = write_crate("");
+        for extra in ["--emit=llvm-ir", "--emit=asm", "-C lto=fat"] {
+            let inv = inv_for(&path, extra);
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
+            assert!(s.trace.is_empty(), "{extra} must be refused before a phase runs");
+            assert_eq!(s.diags.items()[0].code, Some(Code::UNSUPPORTED), "{extra}");
+        }
+    }
+
+    /// `-C incremental` is honoured as far as this build can honour it: accepted,
+    /// said out loud, and no incremental state.
+    #[test]
+    fn incremental_is_accepted_and_warned_about() {
+        let path = write_crate("");
+        let inv = inv_for(&path, "--emit=metadata -C incremental=/t/inc");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success);
+        let warning = s.diags.items().iter().find(|d| d.level == busty_diag::Level::Warning);
+        assert!(warning.is_some(), "an ignored flag must be said out loud");
+        assert!(warning.unwrap().message.contains("incremental"));
     }
 
     /// Cargo classifies on `code.code`; a refusal has to carry one.

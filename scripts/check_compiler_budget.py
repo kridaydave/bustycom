@@ -25,6 +25,14 @@ bar (a tenth of rustc's measured 1M peak, quoted by the plan and by
 `experiments/1m-baseline`). The coherence index is layout arithmetic at 104 B per
 impl over a measured impl count, and it is labelled judgement where it prints.
 
+A limit of the prose rule, stated rather than hidden: a figure in the prose must
+match a figure the block holds, which cannot tell *which* row the sentence is
+about. A swap between two values the block already prints — 6.553 for 80.197 in
+the parse sentence — passes. The block is the table a reader checks row by row,
+the basis word on each row is part of it, and the mutation test covers every
+number in it; what the prose rule buys is that no prose figure can be a value the
+artifacts never produced.
+
   ./scripts/check_compiler_budget.py                 # check the committed page
   ./scripts/check_compiler_budget.py --write          # rewrite the block
   ./scripts/check_compiler_budget.py --mutate         # plus every figure flipped
@@ -161,10 +169,21 @@ def facts():
     metadata_mib = METADATA_ALLOWANCE_MB * MB / MIB
     target_mib = TARGET_MB * MB / MIB
 
-    codegen_stage = composed_fresh + mono_mib
-    typeck_stage = store_mib + front_mib + coherence_mib + body_mib
-    ingest_stage = max(ingest_mib, store_mib + front_mib + metadata_mib)
+    # The stages add only what the prototype does not already hold: the measured
+    # composed arm carries the store, the front half and one item's IR, and the
+    # design adds the crate-wide structures on top of it. Every add-on is a row
+    # above, and none of them is truncated by the item pass: the impl index is
+    # crate-wide by construction, the module tree is keyed by def, and a decoded
+    # dependency image stays live for the next item that needs it.
+    resolve_mib = 2.0
+    ingest_stage = ingest_mib + resolve_mib + metadata_mib
+    typeck_stage = composed_fresh + resolve_mib + coherence_mib + metadata_mib
+    codegen_stage = composed_fresh + resolve_mib + coherence_mib + metadata_mib + mono_mib
     peak = max(codegen_stage, typeck_stage, ingest_stage)
+    # The two levers that would close the gap, priced as subtractions from the peak.
+    lever_stream = mono_mib
+    lever_metadata = metadata_mib
+    peak_with_levers = peak - lever_stream - lever_metadata
 
     return {
         "store_mib": store_mib,
@@ -197,6 +216,7 @@ def facts():
         "batch_100k": feed_rows[("batch", "100k")]["peak_mib"],
         "sizes": [(x["type"], x["bytes"]) for x in syn["sizes"]],
         "ingest_mib": ingest_mib,
+        "ingest_fresh_mib": ingest_fresh_mib,
         "composed_reuse": composed_reuse,
         "composed_fresh": composed_fresh,
         "composed_batch": composed_batch,
@@ -226,7 +246,12 @@ def facts():
         "parse_tier_files": stream_top["files"],
         "parse_crate": syn["real"]["crate"],
         "parse_lines_1m": 1000000,
+        "resolve_mib": resolve_mib,
         "codegen_stage": codegen_stage,
+        "peak_with_levers": peak_with_levers,
+        "over_pct_levers": (peak_with_levers / target_mib - 1.0) * 100.0,
+        "lever_stream": lever_stream,
+        "lever_metadata": lever_metadata,
         "typeck_stage": typeck_stage,
         "ingest_stage": ingest_stage,
         "peak": peak,
@@ -237,6 +262,10 @@ def facts():
         "bar_lo": BAR_MIB[0],
         "bar_hi": BAR_MIB[1],
         "under_bar": BAR_MIB[0] / peak,
+        "mono_ceiling": mono_mib * 2.0,
+        "peak_at_mono_ceiling": peak + mono_mib,
+        "addons_mib": resolve_mib + coherence_mib + metadata_mib + mono_mib,
+        "under_bar_ceiling": BAR_MIB[0] / (peak + mono_mib),
     }
 
 
@@ -286,8 +315,14 @@ def block(f):
                  % (fmt(f["coherence_mib"], 3), fmt(f["impls"], 0)))
     lines.append("| one body: typeck state + MIR + borrow state | %s | measured, `split.json`, largest of %s kB |"
                  % (fmt(f["body_mib"], 3), fmt(f["body_kb"], 1)))
-    lines.append("| the instance index, 40.0 B per item | %s | measured rate, %s B over %s items |"
+    lines.append("| the codegen feed's per-item index, 40.0 B per item | %s | measured, the prototype's own "
+                 "bundle index: %s B over %s items |"
                  % (fmt(f["mono_mib"], 3), fmt(f["mono_bytes"], 0), fmt(f["items"], 0)))
+    lines.append("| the monomorphisation instance set | %s | judgement at the same 40.0 B per item; "
+                 "no artifact prices an instance set, so ±2x and the ceiling is %s MiB |"
+                 % (fmt(f["mono_mib"], 3), fmt(f["mono_ceiling"], 3)))
+    lines.append("| the module tree and def map | %s | judgement, and no measurement of one exists |"
+                 % fmt(f["resolve_mib"], 1))
     lines.append("| one item's IR, one module, one fresh context | %s | derived: composed fresh minus the front half's own peak |"
                  % fmt(f["feed_mib"], 3))
     lines.append("| one module over an empty context | %s | measured, `feed.json`: %s against %s |"
@@ -339,24 +374,24 @@ def block(f):
     lines.append("|---|---:|---|")
     lines.append("| rustc's measured 1M peak (two reps) | 8,318.6-8,509.6 MB | `experiments/1m-baseline`, quoted by the plan |")
     lines.append("| the front end's share of it | 6,093.50 MB | `frontend-1m` |")
-    lines.append("| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata.md`, Busting Bro drive |")
+    lines.append("| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata-split.md`, Busting Bro drive |")
     lines.append("| serde_json's image, and what touching it costs | 1.42 MB / +7.1 MB | same |")
     lines.append("| the sysroot's `.rmeta` in total | 105.8 MB | same |")
     lines.append("| coherence's share of the type-check window | 42.0% | `docs/typeck-per-item.md` |")
     lines.append("| the HIR row's pack, 20 B to 16 B | 22.71 MB saved at 1M | `reports/m7-c1.md`, Busting Bro drive |")
     lines.append("| a resolved type vs an interned one | 3.11 kB / 54.5 B | `docs/typeck-per-item.md` |")
-    lines.append("| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata.md`, Busting Bro drive |")
+    lines.append("| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata-split.md`, Busting Bro drive |")
     lines.append("| the file-id ceiling | 65,535 files | `experiments/flat-store` |")
     lines.append("")
     lines.append("Stages, because phases compose rather than add:")
     lines.append("")
     lines.append("| stage | MiB at 1,000,000 lines | what is resident |")
     lines.append("|---|---:|---|")
-    lines.append("| ingest (parse, expand, lower, resolve) | %s | store + front half + one file + metadata allowance |"
-                 % fmt(f["ingest_stage"], 3))
-    lines.append("| type check and MIR | %s | store + front half + coherence index + one body |"
-                 % fmt(f["typeck_stage"], 3))
-    lines.append("| codegen | %s | store + front half + instance index + one item's IR |"
+    lines.append("| ingest (parse, expand, lower, resolve) | %s | the measured front half + the module tree "
+                 "+ the dependency index |" % fmt(f["ingest_stage"], 3))
+    lines.append("| type check and MIR | %s | the composed arm + the module tree + the impl index + the "
+                 "dependency index |" % fmt(f["typeck_stage"], 3))
+    lines.append("| codegen | %s | the same, plus the feed's item index and the instance set |"
                  % fmt(f["codegen_stage"], 3))
     lines.append("| **peak** | **%s MiB = %s MB** | the codegen stage |"
                  % (fmt(f["peak"], 3), fmt(f["peak_mb"], 2)))
@@ -369,6 +404,15 @@ def block(f):
                  % (fmt(f["target_mb"], 0), fmt(f["target_mib"], 3), fmt(f["over_pct"], 1)))
     lines.append("| the 10x bar, a tenth of rustc's measured 1M peak | %s-%s MiB | under by %sx |"
                  % (fmt(f["bar_lo"], 1), fmt(f["bar_hi"], 1), fmt(f["under_bar"], 2)))
+    lines.append("| with both levers: no instance set, no decoded image after resolve | %s MiB | over by %s%% |"
+                 % (fmt(f["peak_with_levers"], 3), fmt(f["over_pct_levers"], 1)))
+    lines.append("| what the design adds to the composed arm | %s MiB | four rows: module tree, impl index, "
+                 "dependency index, instance set |" % fmt(f["addons_mib"], 3))
+    lines.append("| the instance set at its ±2x ceiling | %s MiB | over by %s%% |"
+                 % (fmt(f["peak_at_mono_ceiling"], 3),
+                    fmt((f["peak_at_mono_ceiling"] / f["target_mib"] - 1.0) * 100.0, 1)))
+    lines.append("| the bar, with the instance set at its ±2x ceiling | %s-%s MiB | under by %sx |"
+                 % (fmt(f["bar_lo"], 1), fmt(f["bar_hi"], 1), fmt(f["under_bar_ceiling"], 2)))
     lines.append("")
     lines.append("Carried rows, read from the prototypes in this repository at the rung named:")
     lines.append("")
@@ -378,7 +422,8 @@ def block(f):
     lines.append("| `pipeline.json` | 1M | composed, a fresh context per item | %s MiB |" % fmt(f["composed_fresh"], 3))
     lines.append("| `pipeline.json` | 1M | composed, every item's block held | %s MiB |" % fmt(f["composed_batch"], 3))
     lines.append("| `pipeline.json` | 1M | what a fresh context saves | %s MiB |" % fmt(f["context_saving"], 3))
-    lines.append("| `pipeline.json` | 1M | the front half's own peak | %s MiB |" % fmt(f["ingest_mib"], 3))
+    lines.append("| `pipeline.json` | 1M | the front half's own peak, the arm the feed is subtracted from | %s MiB |"
+                 % fmt(f["ingest_fresh_mib"], 3))
     lines.append("| `feed.json` | 100k | feed slope, one context | %s MiB per 1,000 items |" % fmt(f["feed_slope"], 4))
     lines.append("| `feed.json` | 100k | feed slope, fresh context | %s MiB per 1,000 items |" % fmt(f["fresh_slope"], 4))
     lines.append("| `feed.json` | 100k | batch slope | %s MiB per 1,000 items |" % fmt(f["batch_slope"], 4))
@@ -527,23 +572,6 @@ def write(text, f):
     return text[:start] + block(f) + text[end:]
 
 
-def self_test(f):
-    """A check that cannot fail is not a check: an empty artifact must fail."""
-    problems = []
-    empty = dict(f)
-    empty["peak"] = 0.0
-    if not check(open(DOC).read().replace(BEGIN, BEGIN), f):
-        pass
-    try:
-        blank = {k: (0.0 if isinstance(v, float) else v) for k, v in f.items()}
-        blank["store_mib"] = 0.0
-        if not check(open(DOC).read(), blank):
-            problems.append("a zeroed store row passes the check, so the block is not re-derived")
-    except NoSubject:
-        pass
-    return problems
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--doc", default=DOC)
@@ -561,7 +589,11 @@ def main(argv=None):
 
     text = open(args.doc).read()
     if args.write:
-        open(args.doc, "w").write(write(text, f))
+        # Render first, then open: an exception mid-render must not leave the page
+        # truncated, which is how a render bug ate this file once.
+        rendered = write(text, f)
+        with open(args.doc, "w") as out:
+            out.write(rendered)
         print(json.dumps({"ok": True, "wrote": args.doc}))
         return 0
 

@@ -87,10 +87,16 @@ fn main() {
             let base_live = LIVE.load(Ordering::Relaxed);
             PEAK.store(base_live, Ordering::Relaxed);
             let mut max_file_live = 0u64;
+            let mut max_file_growth = 0u64;
             let mut worst: Vec<(u64, u64, String)> = Vec::new();
             for f in &fs {
                 let text = std::fs::read_to_string(f).unwrap();
                 src_bytes += text.len() as u64;
+                // The high-water mark before this file: what the file adds above
+                // the run's previous maximum is the file's own incremental cost,
+                // which is a lower bound (a file smaller than the tallest so far
+                // adds nothing measurable).
+                let before = PEAK.load(Ordering::Relaxed);
                 match syn::parse_file(&text) {
                     Ok(ast) => {
                         files_ok += 1;
@@ -107,17 +113,20 @@ fn main() {
                 }
                 let live = LIVE.load(Ordering::Relaxed);
                 if live > max_file_live { max_file_live = live; }
+                let growth = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+                if growth > max_file_growth { max_file_growth = growth; }
             }
             worst.sort_by(|a, b| b.0.cmp(&a.0));
             for (ab, sb, path) in worst.iter().take(3) {
                 println!("{{\"kind\":\"worst\",\"ast_bytes\":{ab},\"source_bytes\":{sb},\"path\":\"{path}\"}}");
             }
             println!(
-                "{{\"kind\":\"parse\",\"root\":\"{root}\",\"mode\":\"{}\",\"files\":{},\"files_ok\":{},\"items\":{},\"source_bytes\":{},\"peak_live_bytes\":{},\"max_file_live_bytes\":{},\"held\":{},\"vmhwm_kb\":{}}}",
+                "{{\"kind\":\"parse\",\"root\":\"{root}\",\"mode\":\"{}\",\"files\":{},\"files_ok\":{},\"items\":{},\"source_bytes\":{},\"peak_live_bytes\":{},\"max_file_live_bytes\":{},\"max_file_growth_bytes\":{},\"held\":{},\"vmhwm_kb\":{}}}",
                 if hold { "hold" } else { "stream" },
                 fs.len(), files_ok, items, src_bytes,
                 PEAK.load(Ordering::Relaxed).saturating_sub(base_live),
                 max_file_live.saturating_sub(base_live),
+                max_file_growth,
                 held.len(), hwm_kb()
             );
             std::hint::black_box(&held);

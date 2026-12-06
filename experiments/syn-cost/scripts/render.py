@@ -51,7 +51,7 @@ def block(a):
     for r in stream + hold:
         lines.append("| %s | %s | %d | %d | %d | %d | %s | %s | %s | %.1f | %d |" % (
             r["arm"], r["tier"], r["lines"], r["files"], r["source_bytes"], r["items"],
-            mib(r["peak_live_bytes"]), mib(r["max_file_live_bytes"]),
+            mib(r["peak_live_bytes"]), mib(r["max_file_growth_bytes"]),
             mib(r["vmhwm_kb"] * 1024),
             r["peak_live_bytes"] / r["lines"], r["peak_live_bytes"] / r["items"]))
     lines.append("")
@@ -64,13 +64,15 @@ def block(a):
                     at_1m / target * 100.0, at_1m / target))
     lines.append("")
     worst = a["real"]["worst"][0]
-    lines.append("One file at a time instead: the largest source file in `%s` is **%d B** of "
-                 "source and the crate's whole streaming arm peaks at **%s MiB** of live "
-                 "allocation across %d files and %s MB of source, with its largest single file "
-                 "at **%s MiB**."
-                 % (a["real"]["crate"], worst["source_bytes"],
-                    mib(a["real"]["peak_live_bytes"]), stream[-1]["files"],
-                    mb(stream[-1]["source_bytes"]), mib(stream[-1]["max_file_live_bytes"])))
+    lines.append("One file at a time instead, and each figure with its own subject: over "
+                 "`%s`'s %d files and %s MB of source the streaming arm peaks at **%s MiB** of "
+                 "live allocation, its largest single file being %d B of source; over the %s "
+                 "tier's %d files and %s MB it peaks at **%s MiB**, and the worst single file "
+                 "there adds **%s MiB** above the run's previous high-water mark."
+                 % (a["real"]["crate"], a["real"]["files"], mb(a["real"]["source_bytes"]),
+                    mib(a["real"]["peak_live_bytes"]), worst["source_bytes"],
+                    stream[-1]["tier"], stream[-1]["files"], mb(stream[-1]["source_bytes"]),
+                    mib(stream[-1]["peak_live_bytes"]), mib(stream[-1]["max_file_growth_bytes"])))
     return "\n".join(lines) + "\n"
 
 
