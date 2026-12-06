@@ -63,6 +63,8 @@ PIPE_CRATE = os.path.join(ROOT, "experiments", "pipeline")
 PIPE_BIN = os.path.join(PIPE_CRATE, "target", "release", "pipeline")
 FEED_CRATE = os.path.join(ROOT, "experiments", "codegen-feed")
 FEED_BIN = os.path.join(FEED_CRATE, "target", "release", "codegen-feed")
+SHAPE_CRATE = os.path.join(ROOT, "experiments", "target-shape")
+SHAPE_BIN = os.path.join(SHAPE_CRATE, "target", "release", "target-shape")
 SHAPE_ARTIFACT = os.path.join(ROOT, "experiments", "target-shape", "results", "peak.json")
 FEED_ARTIFACT = os.path.join(ROOT, "experiments", "codegen-feed", "results", "feed.json")
 MIB = float(2 ** 20)
@@ -79,6 +81,10 @@ ARM_FLAGS = {
 BLOCK_BEGIN = ("<!-- pipeline:claims (rendered from results/pipeline.json by "
                "scripts/measure.py; re-derived by scripts/check_render.py) -->")
 BLOCK_END = "<!-- /pipeline:claims -->"
+# The internal target the programme carries, in decimal MB. Every row that
+# converts to it says so and prints both operands.
+TARGET_MB = 150.0
+MB_PER_MIB = 1.048576
 
 
 def trim():
@@ -128,7 +134,7 @@ def build():
     env = dict(os.environ)
     if not any(k.startswith("LLVM_SYS_") and k.endswith("_PREFIX") for k in env):
         env["LLVM_SYS_231_PREFIX"] = "/usr"
-    for crate in (PIPE_CRATE, FEED_CRATE):
+    for crate in (PIPE_CRATE, FEED_CRATE, SHAPE_CRATE):
         rec = ex.run(["cargo", "build", "--release", "--offline"], cwd=crate,
                      env=env, timeout=1800, capture_head=1 << 20)
         if rec.get("exit") != 0:
@@ -138,7 +144,7 @@ def build():
                 raise SystemExit("cargo build failed in %s:\n%s\n%s" % (
                     crate, (rec.get("stderr_head") or "")[-2000:],
                     (online.get("stderr_head") or "")[-3000:]))
-    for binary in (PIPE_BIN, FEED_BIN):
+    for binary in (PIPE_BIN, FEED_BIN, SHAPE_BIN):
         if not os.path.exists(binary):
             raise SystemExit("no binary at %s" % binary)
 
@@ -231,6 +237,30 @@ def prepare(name, work_dir):
             "dir": gen["dir"]}
 
 
+def shape_live(tier, work):
+    """`target-shape`'s own binary on the same tier, when its committed artifact
+    has no row for this rung: the published front end, built from the same tree.
+
+    A rung `target-shape` never measured (`100k` among them) has no committed
+    digest to compare against, and comparing against nothing is how a gate turns
+    green on an empty plan. So the other experiment's binary is run instead, and
+    the row says which of the two it was read from.
+    """
+    bundle = os.path.join(work, "shape.bundle")
+    store = os.path.join(work, "shape.store")
+    rec, payload = run_binary([SHAPE_BIN, "front", "--root", tier["dir"],
+                               "--bundle-out", bundle, "--mode", "stream",
+                               "--shape", "folded", "--store-out", store, "--compact"])
+    rec2, audited = run_binary([SHAPE_BIN, "digest", "--root", tier["dir"],
+                                "--shape", "folded", "--audited", "--compact"])
+    if rec.get("exit") != 0 or not payload:
+        raise RuntimeError("%s: target-shape front failed: %s" % (
+            tier["tier"], (payload or {}).get("error") or rec.get("stderr_head")))
+    return {"store_stream": payload.get("store_sha256"),
+            "store_audited": (audited or {}).get("store_sha256"),
+            "bundle": file_sha256(bundle)}
+
+
 def equivalence(tier, work, host):
     """The gates, in the same session as the measurement: store digest, bundle
     digest, row-for-row verify, and the object digests against codegen-feed."""
@@ -247,6 +277,10 @@ def equivalence(tier, work, host):
         raise RuntimeError("%s: the equivalence join failed: %s" % (
             tier["tier"], (payload or {}).get("error") or rec.get("stderr_head")))
     committed = shape_rows(SHAPE_ARTIFACT, tier["tier"])
+    source = "committed artifact"
+    if not committed.get("store_stream"):
+        committed = shape_live(tier, work)
+        source = "target-shape binary, this session"
     store_digest = payload.get("store_sha256")
     bundle_digest = file_sha256(bundle)
     digest_rec, audited = run_binary([PIPE_BIN, "digest", "--root", tier["dir"],
@@ -265,6 +299,7 @@ def equivalence(tier, work, host):
         "items": payload.get("items"),
         "store_sha256": store_digest,
         "store_sha256_target_shape": committed.get("store_stream"),
+        "target_shape_source": source,
         "store_digest_equal": bool(store_digest) and store_digest == committed.get("store_stream"),
         "store_audited_sha256": (audited or {}).get("store_sha256"),
         "store_audited_equal": bool((audited or {}).get("store_sha256"))
@@ -291,6 +326,11 @@ def equivalence(tier, work, host):
     row["same_objects"] = (row["feed"].get("objects_emitted") == row["join"].get("objects_emitted")
                            and row["feed"].get("object_bytes") == row["join"].get("object_bytes")
                            and row["objects_equal"])
+    # Computed after every gate is assigned: a flag read before its input is a
+    # false failure, not a passing one.
+    row["gates_ok"] = all(row.get(k) is True for k in (
+        "store_digest_equal", "store_audited_equal", "bundle_digest_equal",
+        "verify_ok", "same_functions", "same_rows", "same_objects"))
     return row
 
 
@@ -496,11 +536,16 @@ def carried_rows():
     feed = json.load(open(FEED_ARTIFACT))
     front = next(r for r in shape["summary"]["per_rung"] if r["tier"] == "1m")
     rung = next(r for r in feed["summary"]["per_rung"] if r["tier"] == "250k")
+    slopes = feed["summary"].get("slopes") or {}
     return {
         "target-shape": {"tier": "1m", "front_stream_mib": front["stages_mib"]["front-stream"],
                          "host": front["host"]},
         "codegen-feed": {"tier": "250k", "feed_mib": rung["feed_peak_mib"],
-                         "batch_mib": rung["batch_peak_mib"], "llvm": rung["llvm"]},
+                         "batch_mib": rung["batch_peak_mib"], "llvm": rung["llvm"],
+                         "feed_slope": (slopes.get("feed") or {}).get("mib_per_kitem"),
+                         "fresh_slope": (slopes.get("feedfresh") or {}).get("mib_per_kitem"),
+                         "batch_slope": (slopes.get("batch") or {}).get("mib_per_kitem"),
+                         "slope_rungs": (slopes.get("feed") or {}).get("rungs")},
     }
 
 
@@ -520,7 +565,8 @@ def render_block(data, carried=None):
         def cell(arm, key):
             return fmt((arms.get(arm) or {}).get(key))
         lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            rung["tier"], rung["host"], rung["llvm"], rung["lines"], rung["items"],
+            rung["tier"], rung["host"], rung["llvm"], rung["lines"],
+            "{:,}".format(rung["items"]) if rung["items"] else "—",
             cell("join", "ingest_mib"), cell("join", "feed_mib"),
             cell("join", "composed_mib"), cell("join", "tree_pss_peak_mib"),
             cell("join-batch", "composed_mib"),
@@ -528,16 +574,42 @@ def render_block(data, carried=None):
     lines.append("")
     lines.append("Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):")
     lines.append("")
-    lines.append("| arm | host | rungs | MiB / 1,000 items | max residual |")
-    lines.append("|---|---|---|---:|---:|")
+    lines.append("| arm | host | rungs | MiB / 1,000 items | over the store | max residual |")
+    lines.append("|---|---|---|---:|---:|---:|")
     for host, arms in summary["slopes"].items():
+        store = (arms.get("store") or {}).get("mib_per_kitem")
         for arm in list(ARMS) + ["store"]:
             got = arms.get(arm)
             if not got:
                 continue
-            lines.append("| %s | %s | %s | %s | %s |" % (
+            over = "—" if arm == "store" or store is None else fmt(
+                got["mib_per_kitem"] - store, 4)
+            lines.append("| %s | %s | %s | %s | %s | %s |" % (
                 arm, host, ", ".join(got["rungs"]), fmt(got["mib_per_kitem"], 4),
-                fmt(got["max_abs_residual_mib"])))
+                over, fmt(got["max_abs_residual_mib"])))
+    lines.append("")
+    lines.append("Against the 150 MB internal target, at the 1m rung (decimal MB, MiB x 1.048576):")
+    lines.append("")
+    lines.append("| reading | MiB | MB | 150 - MB |")
+    lines.append("|---|---:|---:|---:|")
+    big = next((r for r in summary["per_rung"] if r["lines"] == 1000000), None)
+    if big:
+        rows = []
+        join = (big["arms"].get("join") or {})
+        fresh = (big["arms"].get("join-fresh") or {})
+        if join.get("composed_mib") is not None:
+            rows.append(("join, one reused context", join["composed_mib"]))
+        if fresh.get("composed_mib") is not None:
+            rows.append(("join, a fresh context per item", fresh["composed_mib"]))
+        if join.get("ingest_mib") is not None:
+            rows.append(("ingest+lower alone", join["ingest_mib"]))
+        store = join.get("store_reserved_mib")
+        if store is not None:
+            rows.append(("the store's reserved arenas", store))
+        for label, mib in rows:
+            mb = mib * MB_PER_MIB
+            lines.append("| %s | %s | %s | %s |" % (
+                label, fmt(mib), fmt(mb, 2), fmt(TARGET_MB - mb, 2)))
     lines.append("")
     lines.append("Equivalence, in the same session as the rows above:")
     lines.append("")
@@ -556,16 +628,22 @@ def render_block(data, carried=None):
     lines.append("")
     lines.append("Carried rows, read from the two experiments' committed artifacts in this run:")
     lines.append("")
-    lines.append("| source | rung | row | MiB |")
+    lines.append("| source | rung | row | value |")
     lines.append("|---|---|---|---:|")
     shape = carried["target-shape"]
     feed = carried["codegen-feed"]
-    lines.append("| target-shape | %s | front half, read pass a stand-in | %s |"
+    lines.append("| target-shape | %s | front half, read pass a stand-in, MiB | %s |"
                  % (shape["tier"], fmt(shape["front_stream_mib"])))
-    lines.append("| codegen-feed | %s | feed, one reused context | %s |"
+    lines.append("| codegen-feed | %s | feed, one reused context, MiB | %s |"
                  % (feed["tier"], fmt(feed["feed_mib"])))
-    lines.append("| codegen-feed | %s | batch, one module | %s |"
+    lines.append("| codegen-feed | %s | batch, one module, MiB | %s |"
                  % (feed["tier"], fmt(feed["batch_mib"])))
+    lines.append("| codegen-feed | %s | feed slope, one reused context, MiB per 1,000 items | %s |"
+                 % ("–".join(feed.get("slope_rungs") or []), fmt(feed.get("feed_slope"), 4)))
+    lines.append("| codegen-feed | %s | feed slope, fresh context, MiB per 1,000 items | %s |"
+                 % ("–".join(feed.get("slope_rungs") or []), fmt(feed.get("fresh_slope"), 4)))
+    lines.append("| codegen-feed | %s | batch slope, MiB per 1,000 items | %s |"
+                 % ("–".join(feed.get("slope_rungs") or []), fmt(feed.get("batch_slope"), 4)))
     return "\n".join(lines) + "\n"
 
 
@@ -612,10 +690,11 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
               file=sys.stderr, flush=True)
     build()
     deadline = time.time() + budget_s if budget_s else None
+    budget_hit = False
     for name in tiers:
         if deadline and time.time() > deadline:
-            return {"error": "budget exhausted", "rows": rows,
-                    "fixtures": fixtures, "checks": checks}, 3
+            budget_hit = True
+            break
         tick = time.time()
         try:
             tier = prepare(name, os.path.join(work_root, name))
@@ -628,10 +707,15 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
             time.time() - tick), file=sys.stderr, flush=True)
         work = os.path.join(work_root, name)
         os.makedirs(work, exist_ok=True)
-        if any(c.get("tier") == name and c.get("host") == host for c in checks):
+        if any(c.get("tier") == name and c.get("host") == host and c.get("gates_ok")
+               for c in checks):
             print("equivalence %s: already in the state file" % name,
                   file=sys.stderr, flush=True)
         else:
+            # A re-run replaces its rung's check row: two rows for one rung is how
+            # a stale failure outlives the fix that cleared it.
+            checks[:] = [c for c in checks
+                         if not (c.get("tier") == name and c.get("host") == host)]
             checks.append(equivalence(tier, work, host))
             _save_state(state_path, fixtures, rows, checks)
             print("equivalence %s: %s" % (name, json.dumps({
@@ -641,8 +725,8 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
         for rep in range(1, reps + 1):
             for arm in arms:
                 if deadline and time.time() > deadline:
-                    return {"error": "budget exhausted", "rows": rows,
-                            "fixtures": fixtures, "checks": checks}, 3
+                    budget_hit = True
+                    break
                 done = any(r.get("tier") == name and r.get("arm") == arm
                            and r.get("rep") == rep and r.get("host") == host
                            and not r.get("error") for r in rows)
@@ -659,6 +743,8 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
                     name, arm, rep, row.get("peak_mib"), time.time() - tick,
                     ("  ERROR " + str(row.get("error"))) if row.get("error") else ""),
                     file=sys.stderr, flush=True)
+            if budget_hit:
+                break
     artifact = {
         "experiment": "pipeline",
         "instrument": {
@@ -678,6 +764,8 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
         "rows": rows,
         "checks": checks,
     }
+    if budget_hit:
+        artifact["budget_exhausted"] = True
     summary, verdict, problems = analyze(artifact)
     artifact["summary"] = summary
     artifact["verdict"] = verdict
@@ -686,7 +774,10 @@ def run(tiers, reps, out_dir, budget_s, host, arms, resume=False):
         json.dump(artifact, f, indent=1)
         f.write("\n")
     print(json.dumps({"artifact": path, "ok": verdict["ok"], "problems": problems,
-                      "rungs": len(summary["per_rung"]), "rows": len(rows)}))
+                      "rungs": len(summary["per_rung"]), "rows": len(rows),
+                      "budget_exhausted": budget_hit}))
+    if budget_hit:
+        return artifact, 3
     return artifact, 0 if verdict["ok"] else 2
 
 

@@ -56,8 +56,13 @@ def figures(text):
     return sorted(set(FIGURE.findall(text)))
 
 
+def read_text(path):
+    with open(path) as handle:
+        return handle.read()
+
+
 def compare(readme, data, carried_rows):
-    text = open(readme).read()
+    text = read_text(readme)
     published = measure.block_body(text)
     if published is None:
         return ["%s: no pipeline:claims block, so its numbers are typed by hand" % readme]
@@ -76,7 +81,7 @@ def compare(readme, data, carried_rows):
 
 def mutate(readme, data, carried_rows):
     """Edit one published figure at a time; every edit must break the comparison."""
-    text = open(readme).read()
+    text = read_text(readme)
     body = measure.block_body(text)
     problems = []
     for figure in figures(body or ""):
@@ -104,9 +109,17 @@ def mutate_artifact(data, carried_rows):
     problems = []
     base = measure.render_block(data, carried_rows)
     trial = json.loads(json.dumps(data))
+    # Only the values the block actually publishes: the join arm's three stage
+    # peaks and PSS, every other arm's composed peak, and the join's store.
     for rung in trial["summary"]["per_rung"]:
-        for arm in rung["arms"].values():
-            for key in ("ingest_mib", "feed_mib", "composed_mib"):
+        for name, arm in rung["arms"].items():
+            keys = ("ingest_mib", "feed_mib", "composed_mib", "tree_pss_peak_mib")
+            if name != "join":
+                keys = ("composed_mib",)
+            # The store is rendered in the target table, which is the 1m rung.
+            if name == "join" and rung["lines"] == 1000000:
+                keys = keys + ("store_reserved_mib",)
+            for key in keys:
                 if arm.get(key) is None:
                     continue
                 before = arm[key]
@@ -114,7 +127,8 @@ def mutate_artifact(data, carried_rows):
                 moved = measure.render_block(trial, carried_rows) != base
                 arm[key] = before
                 if not moved:
-                    problems.append("mutate-artifact: %s/%s does not move the block" % (rung["tier"], key))
+                    problems.append("mutate-artifact: %s/%s/%s does not move the block"
+                                    % (rung["tier"], name, key))
     for host, arms in trial["summary"]["slopes"].items():
         for arm, got in arms.items():
             if not got:
@@ -143,7 +157,7 @@ def mutate_artifact(data, carried_rows):
 
 def outside_figures(readme, data, carried_rows):
     """Every figure the prose carries must be one the block publishes."""
-    text = open(readme).read()
+    text = read_text(readme)
     block = measure.block_body(text) or ""
     published = set(figures(block))
     rest = text.replace(block, "")

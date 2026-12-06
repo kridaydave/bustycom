@@ -181,8 +181,10 @@ def main():
         print(out.strip() or err.strip())
         return code
     if args.fetch:
-        program = ("OUT = %r\nimport base64\n" % args.out
-                   + "print('ARTIFACT ' + base64.b64encode(open(OUT + '/pipeline.json','rb').read()).decode())")
+        program = ("OUT = %r\nimport base64, os\n" % args.out
+                   + "p = OUT + '/pipeline.json'\n"
+                   + "p = p if os.path.exists(p) else OUT + '/pipeline.partial.json'\n"
+                   + "print('ARTIFACT ' + base64.b64encode(open(p,'rb').read()).decode())")
         code, out, err = remote(args.session, program, "fetch")
         line = [l for l in out.splitlines() if l.startswith("ARTIFACT ")]
         if not line:

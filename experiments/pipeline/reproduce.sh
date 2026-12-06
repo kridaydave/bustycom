@@ -12,16 +12,17 @@
 # Process peaks move with the host and are printed beside the committed ones,
 # never compared. They are the one thing this script cannot re-derive for you.
 #
-# The 1M rung is measured on the free Colab CPU runtime, not here:
+# Every committed rung was measured on the device, the 1m rung included; its
+# artifact and the 100k/250k one were merged into results/pipeline.json:
 #
-#   TIERS=100k,250k ./reproduce.sh                    # the device rungs
-#   python3 scripts/remote_run.py --session pl1 --tiers 250k,1m --detach
-#   python3 scripts/remote_run.py --session pl1 --poll
-#   python3 scripts/remote_run.py --session pl1 --fetch   # results/pipeline-1m.json
+#   TIERS=100k,250k ./reproduce.sh          # the two short rungs, ~25 min
+#   TIERS=1m ./reproduce.sh                 # the 1m rung, ~35 min
 #   python3 scripts/measure.py merge \
-#       --artifacts results/pipeline.json,results/pipeline-1m.json
+#       --artifacts results-device/pipeline.json,results-1m-device/pipeline.json
 #
-# and then this script again to check the merged artifact against the README.
+# scripts/remote_run.py exists for a host whose LLVM differs (the free Colab CPU
+# runtime ships LLVM 20); three attempts on that runtime lost their session before
+# an arm finished, so the committed artifact carries no Colab row.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)

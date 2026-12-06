@@ -167,25 +167,28 @@ codegen still wait behind it; 98% needs the check fused to the item's MIR build 
 `TypeckResults`, the inference state and the body's region data can go when the item's MIR exists.
 The fused order is the structural requirement, and the retained index is its price.
 
-**Against the 150 MB internal target, with the measured store and feed:**
+**Against the 150 MB internal target, with the composed front half measured at 1M:**
 
 | term | MB | source |
 |---|---:|---|
-| flat store, all counted arenas | 84.10 | measured, `experiments/flat-store/README.md` 1M tier rows (0.07 + 9.13 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31) |
-| per-item codegen feed at 250k | 65.24 | measured, 62.219 MiB in `experiments/codegen-feed/results/feed.json` (`summary.per_rung[1].feed_peak_mib`; no 1M row is claimed) |
-| **total** | **149.34** | derived, mixed bases: 84.10 decimal MB + 65.24 MB converted from 62.219 MiB |
-| **left of 150** | **0.66** | derived |
+| streaming front half, composed at 1M (the flat store resident, one file at a time) | 97.82 | measured, 93.291 MiB in `experiments/target-shape/results/peak.json` (`summary.per_rung`, tier `1m`, `stages_mib.front-stream`), converted at 1.048576 MB/MiB |
+| *of which* the flat store's counted arenas | 84.10 | measured, `experiments/flat-store/README.md` 1M tier rows (0.07 + 9.13 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31); inside the row above and not added to it |
+| **left of 150, before any per-item feed or crate-wide index** | **52.18** | derived, 150.00 − 97.82 |
 | the crate-wide typeck index, **only** the rows the store does not already hold | 3.3-9.1 (6.6-18.2 at the ±2× ceiling) | §2, R1-R5 |
 
-**The per-item premise survives coherence; the 150 MB target does not survive the store plus the
-feed.** Coherence's retained set is 3.3-9.1 MB — 2-6% of the target, 4-12% at the ±2× ceiling — and it
-arrives at a budget with 0.66 MB left, so the index is 2.6-8.4 MB over, 5.9-17.5 MB at the ceiling,
-unless the store or the feed gives up that much. The 3.41 MB type surface is **not** part of that
-addition: it is the store's own `types` row, already inside the 84.10 MB above, and counting it twice
-is the one double-count this arithmetic can make. That
-is arithmetic showing which term has to give, and it is the store or the feed, not the type checker.
-The 250k feed is also the wrong rung for the comparison — the plan carries no 1M feed row — so the
-feed term is a floor, not a projection.
+**The per-item premise survives coherence; the 150 MB target does not survive the store plus a
+per-item feed, and this note now says so from a measured composed pipeline instead of a subtraction
+across rungs.** Coherence's retained set is 3.3-9.1 MB — 2-6% of the target, 4-12% at the ±2× ceiling
+— and it arrives at a budget with 52.18 MB left after the composed front half, so the index fits only
+if the feed takes less than that. It takes more: the composed pipeline in `experiments/pipeline`
+peaks at **179.72 MB at 1M** with one reused LLVM context (171.391 MiB) and **152.35 MB** with a fresh
+context per item (145.297 MiB) — 29.72 and 2.35 MB over the 150 MB target. The term that decides this
+is the store: 84.10 MB of the 150 MB is the flat store's own arenas and the front half alone is
+97.82 MB, so the feed's per-item floor is what tips a nearly-full budget over. An earlier version of
+this section subtracted the 250k feed peak (62.219 MiB) from the 1M budget and published 0.66 MB of
+headroom; that was a subtraction across rungs and across bases, and it is withdrawn. The 3.41 MB type
+surface is **not** part of the index addition: it is the store's own `types` row, already inside both
+84.10 MB and 97.82 MB, and counting it twice is the one double-count this arithmetic can make.
 
 ## 4. What a per-item checker cannot do
 

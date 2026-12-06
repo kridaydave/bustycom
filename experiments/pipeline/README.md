@@ -54,16 +54,104 @@ order. The equivalence gate is what keeps that copy honest.
 
 ## Where each rung ran, and on which LLVM
 
-The device runs the `100k` and `250k` rungs on its own LLVM; the free Colab CPU
-runtime runs `250k` and `1m` on its own, and the artifact names the version on
-every row. Slopes are computed **per host and per LLVM name** and never across
-one. The `1m` composed peak is measured, not extrapolated: the row is present
-because an arm ran at that rung, and an arm that did not finish leaves no row.
+Every rung in the block was measured **on the device**, one rep per arm, and the
+artifact names the LLVM version on every row; slopes are computed **per host and
+per LLVM name** and never across one. The free Colab CPU runtime was tried for
+the `1m` rung three times and lost its session each time before an arm finished,
+so no Colab row exists — the `1m` row is a device reading, and the block's `host`
+column says so. The `1m` composed peak is measured, not extrapolated: the row is
+present because an arm ran at that rung. The one arm that did not run at `1m` is
+`join-module-batch` — one module holding every item's functions is the control
+`codegen-feed` already prices, it ran only at the two device rungs, and it is not
+part of what the `1m` row settles. Its cell is an em dash, not a projection.
 
 <!-- pipeline:claims (rendered from results/pipeline.json by scripts/measure.py; re-derived by scripts/check_render.py) -->
+| rung | host | LLVM | lines | items | ingest+lower | read+feed | composed | PSS 10 ms | batch front | fresh ctx | module batch |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100k | device | 23.1.3 | 100000 | 18,086 | 33.414 | 65.527 | 65.527 | 62.484 | 71.270 | 63.707 | 170.762 |
+| 250k | device | 23.1.3 | 250000 | 45,258 | 47.219 | 83.941 | 83.941 | 79.668 | 99.934 | 77.660 | 308.586 |
+| 1m | device | 23.1.3 | 1000000 | 181,069 | 113.230 | 171.391 | 171.391 | 150.427 | 242.133 | 145.297 | — |
+
+Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):
+
+| arm | host | rungs | MiB / 1,000 items | over the store | max residual |
+|---|---|---|---:|---:|---:|
+| join | device | 100k, 250k, 1m | 0.6477 | 0.2048 | 0.444 |
+| join-fresh | device | 100k, 250k, 1m | 0.4998 | 0.0569 | 0.204 |
+| join-batch | device | 100k, 250k, 1m | 1.0479 | 0.6050 | 0.104 |
+| join-module-batch | device | 100k, 250k | 5.0723 | 4.6294 | 0.000 |
+| store | device | 100k, 250k, 1m | 0.4429 | — | 0.002 |
+
+Against the 150 MB internal target, at the 1m rung (decimal MB, MiB x 1.048576):
+
+| reading | MiB | MB | 150 - MB |
+|---|---:|---:|---:|
+| join, one reused context | 171.391 | 179.72 | -29.72 |
+| join, a fresh context per item | 145.297 | 152.35 | -2.35 |
+| ingest+lower alone | 113.230 | 118.73 | 31.27 |
+| the store's reserved arenas | 80.197 | 84.09 | 65.91 |
+
+Equivalence, in the same session as the rows above:
+
+| rung | store digest = target-shape | bundle digest = target-shape | verify rows | objects = codegen-feed | functions | row fold |
+|---|---|---|---|---|---|---|
+| 100k | identical | identical | 0 mismatches | identical | identical | identical |
+| 250k | identical | identical | 0 mismatches | identical | identical | identical |
+| 1m | identical | identical | 0 mismatches | identical | identical | identical |
+
+Carried rows, read from the two experiments' committed artifacts in this run:
+
+| source | rung | row | value |
+|---|---|---|---:|
+| target-shape | 1m | front half, read pass a stand-in, MiB | 93.291 |
+| codegen-feed | 250k | feed, one reused context, MiB | 62.219 |
+| codegen-feed | 250k | batch, one module, MiB | 325.758 |
+| codegen-feed | 100k–250k | feed slope, one reused context, MiB per 1,000 items | 0.2092 |
+| codegen-feed | 100k–250k | feed slope, fresh context, MiB per 1,000 items | 0.0330 |
+| codegen-feed | 100k–250k | batch slope, MiB per 1,000 items | 6.0210 |
 <!-- /pipeline:claims -->
 
-## What the join costs, per stage
+## The answer: the store, plus a bounded per-item constant
+
+Read off the slope table, per 1,000 items over three rungs: the store's reserved
+arenas grow at **0.4429 MiB**, and the composed peak grows at **0.6477** with one
+reused LLVMContext and **0.4998** with a fresh one. So the join adds **0.2048**
+MiB per 1,000 items over the store with one context and **0.0569** with a fresh
+one — that is the per-item constant, and it is the same mechanism
+`codegen-feed` measured alone (0.2092 and 0.0330 for the feed without a store
+under it). The growing term in the composed peak is the store. The only growing
+term the join adds is LLVM's context retention, and the difference between the
+two join rows is what a fresh context per item removes.
+
+The batch controls do grow, and by how much: the front half holding every block
+adds **0.6050** MiB per 1,000 items over the store, and one module for every item
+adds **4.6294** (two rungs only, `100k` and `250k`). That is the composition the
+two isolated experiments claimed, priced inside one process instead of two.
+
+## The reading the ceiling question asks for: it does not meet the target
+
+At the `1m` rung the composed pipeline reads **171.391 MiB with one reused
+context (179.72 MB) — 29.72 MB over the 150 MB internal target** — and
+**145.297 MiB with a fresh context per item (152.35 MB), 2.35 MB over**. Neither
+arm lands inside the target, so the honest statement is that the per-item join
+prices at almost exactly the target's own size and the last few megabytes are
+lost on LLVM's per-item working set, not on anything the join accumulates.
+
+What decides that is not the join's constant: **ingest+lower alone is 113.230 MiB
+(118.73 MB), and the store's reserved arenas are 84.09 MB of the 150 MB.** The
+front half already spends most of the budget before codegen starts, and the feed's
+own floor — LLVM's context, one module, one object — spends the rest. A design
+that meets 150 MB at `1m` has to move the store or the feed's floor; a design
+that only reorders the join cannot, because the join is not where the bytes are.
+
+Three things a reader of that fit should know. A least-squares line through three
+rungs has one residual degree of freedom and the table prints it: the join's is
+0.444 MiB, the store's 0.002, so the join's line is a trend and not a law. The
+`1m` composed peak is a reading, not a fit. And the `PSS` column reads below
+`VmHWM` at this host because libLLVM's code pages are shared by the runs above
+it — `VmHWM` is the basis for every MB row here and the curve is beside it.
+
+## What the join costs, per stage## What the join costs, per stage
 
 The table's `ingest+lower` and `read+feed` columns are the process's own
 `VmHWM` at the two stage boundaries, and `composed` is the same high-water at

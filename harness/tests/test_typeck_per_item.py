@@ -28,6 +28,8 @@ MAP = os.path.join(ROOT, "experiments", "frontend-1m", "map.json")
 REAL = os.path.join(ROOT, "harness", "tests", "fixtures", "claims", "real-source.json")
 FEED = os.path.join(ROOT, "experiments", "codegen-feed", "results", "feed.json")
 BLANKET = os.path.join(ROOT, "experiments", "typeck-blanket", "artifact.json")
+SHAPE = os.path.join(ROOT, "experiments", "target-shape", "results", "peak.json")
+PIPELINE = os.path.join(ROOT, "experiments", "pipeline", "results", "pipeline.json")
 
 MIB = 1024.0
 IMPLS_1M = 31920  # the tier's 3,192 items at 100k, ten times; the store's real 1M ingest counts 31,986
@@ -134,6 +136,19 @@ def blanket():
     }
 
 
+def front_half_mib():
+    """The composed front half's 1M peak, MiB: the term the note's target table starts from."""
+    rung = [r for r in load(SHAPE)["summary"]["per_rung"] if r["tier"] == "1m"][0]
+    return rung["stages_mib"]["front-stream"]
+
+
+def composed_1m():
+    """The composed pipeline's 1M peak, MiB, for the reused and fresh context arms."""
+    rung = [r for r in load(PIPELINE)["summary"]["per_rung"] if r["lines"] == 1000000][0]
+    return (rung["arms"]["join"]["composed_mib"],
+            rung["arms"]["join-fresh"]["composed_mib"])
+
+
 def feed_mib():
     """The per-item feed's 250k peak, MiB, from the artifact's own per-rung summary."""
     summary = load(FEED)["summary"]["per_rung"]
@@ -177,9 +192,14 @@ def check_figures(doc):
     rows, point = store_rows()
     total = round(sum(rows), 2)
     feed = feed_mib()
-    feed_mb = round(feed * 1.048576, 2)
-    both = round(total + feed_mb, 2)
-    left = round(150.0 - both, 2)
+    front = front_half_mib()
+    front_mb = round(front * 1.048576, 2)
+    left = round(150.0 - front_mb, 2)
+    join_mib, fresh_mib = composed_1m()
+    join_mb = round(join_mib * 1.048576, 2)
+    fresh_mb = round(fresh_mib * 1.048576, 2)
+    join_over = round(join_mb - 150.0, 2)
+    fresh_over = round(fresh_mb - 150.0, 2)
     stub = load(os.path.join(CELLS, "100k-stub-nt.json"))
 
     # the derived figures, re-read from their artifacts
@@ -217,8 +237,11 @@ def check_figures(doc):
                     "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"])):
         if " ".join(printed.split()) not in " ".join(doc.split()):
             raise AssertionError("the note does not print %r" % printed)
-    if (total, feed_mb, both, left) != (84.10, 65.24, 149.34, 0.66):
-        raise AssertionError("the headroom arithmetic moved: %r" % ((total, feed_mb, both, left),))
+    if (total, front_mb, left) != (84.10, 97.82, 52.18):
+        raise AssertionError("the headroom arithmetic moved: %r" % ((total, front_mb, left),))
+    if (join_mb, fresh_mb, join_over, fresh_over) != (179.72, 152.35, 29.72, 2.35):
+        raise AssertionError("the composed 1M readings moved: %r"
+                             % ((join_mb, fresh_mb, join_over, fresh_over),))
     if point["counts"]["items"] != 181069 or point["counts"]["impls"] != 31986:
         raise AssertionError("the store's 1M counts moved")
     if point["store"]["types"] != 63982:
@@ -283,8 +306,10 @@ def check_figures(doc):
     values = [window, share, carried, pts[0]["coherence_mib"], pts[1]["coherence_mib"],
               pts[2]["coherence_mib"], per_impl[0], per_impl[1], per_impl[2], slope * 1024.0,
               slope * IMPLS_1M + intercept, intercept, rescaled, ratio * 100.0, ratio,
-              ladder[250000]["map_mb"], ladder[250000]["window_mb"], total, feed, feed_mb, both,
-              left, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41, 18.03, 56.2, 3.49,
+              ladder[250000]["map_mb"], ladder[250000]["window_mb"], total, feed,
+              front, front_mb, left, join_mib, fresh_mib, join_mb, fresh_mb, join_over,
+              fresh_over, 1.048576, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41,
+              18.03, 56.2, 3.49,
               194.3, 97.0, 276.9, 1.03, 1.9, 0.3, 0.4, 0.8, 1.9, 2.7, 3.8, 5.31, 9.13, 52.18,
               14.00, 0.07, 7.2, 9.1, 6.7, 12.5, 16, 201.1, 3.11, 54.5, 4, 53, 0.66,
               8.4, 6.6, 18.2, 21.6, 96.7, 98.0, 99.0, 17.5, 2.6, 5.9,
@@ -312,6 +337,9 @@ def check_figures(doc):
         for rendered in ("%.1f" % v, "%.2f" % v, "%.3f" % v, "%.4g" % v, "%d" % round(v),
                          "{:,}".format(int(round(v)))):
             bare.add(rendered)
+    # The conversion constant the note states in full, which no percentage render
+    # reaches: 1 MiB = 1.048576 MB exactly.
+    allowed.add("1.048576 MB")
     extra = [t for t in figures(doc) if t not in allowed and t not in bare]
     if extra:
         raise AssertionError("figures with no artifact behind them: %r" % extra)
@@ -337,7 +365,8 @@ def check_figures(doc):
              "3,192 ADTs and 3,192 impls",
              "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"]),
              "from %.2f to %.2f kB/pair" % (bl["high_kb_per_pair"], bl["low_kb_per_pair"]),
-             "so the index is 2.6-8.4 MB over, 5.9-17.5 MB at the ceiling",
+             "so the index fits only if the feed takes less than that",
+             "84.10 MB of the 150 MB is the flat store's own arenas",
              "removable as a window, and 98.1-99.0% at the centre",
              "at least %.1f%%" % (100.0 - 100.0 * (2 * worst_shapes + 3.41) / window),
              "%.1f-%.1f%%" % (100.0 - 100.0 * (worst_shapes + 3.41) / window,
@@ -398,19 +427,24 @@ class TypeckPerItemTest(unittest.TestCase):
         rows, point = store_rows()
         total = round(sum(rows), 2)
         feed = feed_mib()
-        feed_mb = round(feed * 1.048576, 2)
-        both = round(total + feed_mb, 2)
-        left = round(150.0 - both, 2)
+        front = front_half_mib()
+        front_mb = round(front * 1.048576, 2)
+        left = round(150.0 - front_mb, 2)
+        join_mib, fresh_mib = composed_1m()
+        join_mb = round(join_mib * 1.048576, 2)
+        fresh_mb = round(fresh_mib * 1.048576, 2)
         self.assertEqual(rows, [0.07, 9.13, 52.18, 3.41, 0.0, 14.0, 5.31])
         self.assertEqual(total, 84.10)
         self.assertEqual(round(feed, 3), 62.219)
-        self.assertEqual(feed_mb, 65.24)
-        self.assertEqual(both, 149.34)
-        self.assertEqual(left, 0.66)
+        self.assertEqual(front_mb, 97.82)
+        self.assertEqual(left, 52.18)
+        self.assertEqual(join_mb, 179.72)
+        self.assertEqual(fresh_mb, 152.35)
         self.assertEqual(point["counts"]["items"], 181069)
         self.assertEqual(point["counts"]["impls"], 31986)
         self.assertEqual(point["store"]["types"], 63982)
-        for printed in ("84.10", "62.219 MiB", "65.24", "**149.34**", "**0.66**",
+        for printed in ("84.10", "62.219 MiB", "| 97.82 |", "**52.18**",
+                        "**179.72 MB at 1M**", "**152.35 MB**", "29.72 and 2.35 MB over",
                         "181,069", "31,986", "63,982"):
             self.assertIn(printed.strip("*").strip(), doc, printed)
 
@@ -436,9 +470,7 @@ class TypeckPerItemTest(unittest.TestCase):
         check_figures(doc)  # the unedited note passes
         for good, bad in (("84.10", "84.11"),
                           ("**18.4 / 15.9 / 15.6 kB**", "**18.0 / 15.9 / 15.6 kB**"),
-                          ("**149.34**", "**149.35**"),
                           ("471.2", "480.1"),
-                          ("**0.66**", "**0.67**"),
                           ("**42.0%**", "**42.1%**"),
                           ("**28.64 / 49.65 / 121.56 MiB**", "**28.64 / 49.65 / 121.60 MiB**"),
                           ("23,392 lines", "23,300 lines"),
@@ -458,7 +490,11 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("the prelude's single", "the prelude's two"),
                           ("the **measured** 3.41 MB type surface", "the **measured** 3.40 MB type surface"),
                           ("3,192 ADTs and 3,192 impls", "3,193 ADTs and 3,192 impls"),
-                          ("so the index is 2.6-8.4 MB over", "so the index is 2.7-8.4 MB over"),
+                          ("| 97.82 |", "| 97.83 |"),
+                          ("**52.18**", "**52.19**"),
+                          ("**179.72 MB at 1M**", "**179.73 MB at 1M**"),
+                          ("**152.35 MB**", "**152.36 MB**"),
+                          ("29.72 and 2.35 MB over", "29.72 and 2.36 MB over"),
                           ("98.1-99.0% at the centre", "98.0-99.0% at the centre"),
                           ("**+6.5 MiB and +14.5 MiB**", "**+6.5 MiB and +15.5 MiB**"),
                           ("**+6.5 MiB and +14.5 MiB**", "**+5.5 MiB and +14.5 MiB**"),
