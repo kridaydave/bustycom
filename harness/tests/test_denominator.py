@@ -268,11 +268,11 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stderr[:300])
         self.assertIn("error", json.loads(out.stdout))
 
-    def test_partial_run_refuses_to_overwrite_the_committed_artifact(self):
+    def test_partial_run_refuses_to_drop_committed_rungs(self):
         out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "measure.py"), "run",
                               "--rungs", "tier-10k"], capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(out.returncode, 2)
-        self.assertIn("partial selection", json.loads(out.stdout)["error"])
+        self.assertIn("refusing to drop committed rungs", json.loads(out.stdout)["error"])
 
     def test_swap_point_is_data(self):
         plan = measure.plan_load(PLAN)

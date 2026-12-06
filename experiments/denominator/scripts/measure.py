@@ -655,11 +655,17 @@ def cmd_run(args):
             raise SystemExit(f"denominator: Cargo.lock sha256 is {got}, plan pins {want}")
 
     out_path = os.path.abspath(args.out or ARTIFACT)
-    # The committed artifact is the page's data. A partial run must not replace
-    # it in place: that is a silent loss of every rung the selection skipped.
-    if out_path == os.path.abspath(ARTIFACT) and not args.merge and len(rungs) != len(plan["rungs"]):
-        raise SystemExit("refusing to overwrite the committed artifact with a partial selection; "
-                         "pass --merge to keep the other rungs, or --out for a scratch artifact")
+    # The committed artifact is the page's data. A run must not silently drop
+    # the rungs this host already holds: a plan's full selection is fine even
+    # when it is a subset of the plan (this device cannot hold 500k), but a
+    # narrower one has to say --merge.
+    if out_path == os.path.abspath(ARTIFACT) and not args.merge and os.path.exists(out_path):
+        existing = {r["id"] for r in (read_json(out_path).get("rungs") or [])
+                    if r.get("host") == host["label"]}
+        dropped = sorted(existing - {r["id"] for r in rungs})
+        if dropped:
+            raise SystemExit("refusing to drop committed rungs from the artifact: "
+                             f"{', '.join(dropped)}; pass --merge to keep them")
     curves = os.path.join(os.path.dirname(os.path.dirname(out_path)), "curves")
     os.makedirs(curves, exist_ok=True)
     artifact = read_json(args.out) if (args.merge and os.path.exists(args.out)) else None
