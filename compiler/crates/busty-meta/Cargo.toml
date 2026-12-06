@@ -1,0 +1,10 @@
+[package]
+name = "busty-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "dependency metadata: the rustc-format reader for the sysroot, and this compiler's own format"
+
+[dependencies]
+busty-span.workspace = true

@@ -594,6 +594,25 @@ python3 scripts/compat_inventory.py --out /tmp/compat
 python3 scripts/compat_inventory.py --compare /tmp/compat/inventory.json
 python3 scripts/check_compat_claims.py --mutate
 ```
+## 11. docs/busty-compiler-architecture.md and experiments/syn-cost
+
+The architecture page states the per-phase budget the compiler is written against. Every figure
+in its block is rendered from a committed artifact by `scripts/check_compiler_budget.py`, which
+fails on a character of drift and on any prose figure the block does not hold; its own tests are
+`scripts/test_check_compiler_budget.py`, and both run in the `selftest` job.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| AB-1 | the design's peak is **152.204 MiB = 159.60 MB at 1,000,000 lines**, the codegen stage | `experiments/pipeline/results/pipeline.json` (`1m` `join-fresh` peak 145.297 MiB) **+** `experiments/target-shape/results/peak.json` (`index_held_bytes` 7,242,760) | **derived** (one measured composed arm plus one measured index rate) | `./scripts/check_compiler_budget.py --mutate --json` |
+| AB-2 | the flat store's reserved arenas are **80.197 MiB / 84.09 MB** | `harness/tests/fixtures/claims/real-source.json` (1m point: files 68,560 + body 9,129,628 + HIR scaled 52,182,160 + types 3,408,180 + preds 216 + def index 13,995,248 + strings 5,308,416) and `pipeline.json`'s `store_reserved_bytes`, which agree | **measured**, both artifacts | same |
+| AB-3 | the coherence index is **3.172 MiB** (104 B per impl over 31,986 impls) | impl count from the 1m point above; the 104 B is layout arithmetic (`docs/typeck-per-item.md`, R1-R3) | **derived**, and **judgement** on the per-impl bytes | same |
+| AB-4 | the instance index is **6.907 MiB**, 40.0 B per item over 181,069 items | `experiments/target-shape/results/peak.json` `index_held_bytes` ÷ `items` | **measured** rate, applied to the count | same |
+| AB-5 | one item's IR (fresh context) adds **32.000 MiB** to the front half, and one module costs **24.629 MiB** over an empty context | `pipeline.json` (145.297 − 113.297) and `experiments/codegen-feed/results/feed.json` (`floor1` 52.625 − `floor0` 27.996) | **measured** (the second is at the 100k rung and is labelled so) | same |
+| AB-6 | the 150 MB internal target is **missed by 6.4%**, and the 10x bar is **met with 5.47x of headroom** | arithmetic on AB-1 against 150 MB (decimal) and against 831.9 MiB (PG-2) | **derived** | same |
+| AB-7 | the parse phase holds **one file**: 6.553 MiB measured over `regex-automata-0.4.19`, 0.617 MiB on the 500k tier's largest file | `experiments/syn-cost/results/syn-cost.json` | **measured** | `./experiments/syn-cost/scripts/check_render.py --mutate` |
+| SC-1 | holding a parsed crate costs **1,413.8 B per source line** (12.1 kB per top-level item); 1,413.84 MB at 1M lines | `experiments/syn-cost/results/syn-cost.json` rows `hold` at 100k/500k (per-line readings 0.13% apart) | **measured** at two rungs; the 1M cell is **extrapolated** through the origin | `./experiments/syn-cost/scripts/measure.py --tiers 100k,500k` |
+| SC-2 | one file at a time costs the file and not the crate: streaming peak 0.567 MiB at 100k and 1.025 MiB at 500k of live allocation | same artifact, `stream` rows | **measured** | same |
+| SC-3 | the front end's own structures: `syn::Item` 352 B, `syn::Expr` 176 B, `syn::Stmt` 352 B, `syn::Type` 224 B, `proc_macro2::TokenTree` 32 B | same artifact, `sizes` rows (`size_of` on syn 2.0.119) | **measured** | `./experiments/syn-cost/target/release/syn-cost sizes` |
 
 ## Counts
 
@@ -608,6 +627,8 @@ python3 scripts/check_compat_claims.py --mutate
 | typeck window (§6, 13 rows) | 11 (TW-1…9, 11, 13) | 2 (TW-10, 12) | 0 | 0 |
 | composed shape (§6, 15 rows) | 14 (TS-1…10, 12…15) | 1 (TS-11) | 0 | 0 |
 | mono window (§6, 16 rows) | 14 (MW-1…10, 12, 13, 14, 16) | 0 | 2 (MW-11, 15) | 0 |
+| compiler architecture (§10, 7 rows) | 4 (AB-2, 4, 5, 7) | 3 (AB-1, 3, 6 — derived, with AB-3's per-impl bytes judgement) | 0 | 0 |
+| syn-cost (§10, 3 rows) | 3 (SC-1…3) | 0 | 0 | 0 |
 | runtime dialect cost (§6, 12 rows) | 11 (GC-1…11) | 0 | 1 (GC-12) | 0 |
 | per-item typechecking note (§6, 10 rows) | 6 (PI-1, 2, 3, 4, 8, 9) | 4 (PI-5, 6, 7, 10) | 0 | 0 |
 | compatibility inventory (§10, 12 rows) | 11 (CI-0…6, 8, 8a, 9, 10) | 1 (CI-7, the order of attack) | 0 | 0 |

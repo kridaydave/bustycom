@@ -1,0 +1,23 @@
+[package]
+name = "busty-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "the rustc-compatible driver cargo calls: argv, phase order, and the cc link"
+
+[dependencies]
+busty-codegen.workspace = true
+busty-diag.workspace = true
+busty-meta.workspace = true
+busty-mir.workspace = true
+busty-mono.workspace = true
+busty-resolve.workspace = true
+busty-span.workspace = true
+busty-store.workspace = true
+busty-syntax.workspace = true
+busty-typeck.workspace = true
+
+[[bin]]
+name = "bustyc"
+path = "src/main.rs"

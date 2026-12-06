@@ -1,0 +1,230 @@
+//! Diagnostics: rustc-shaped codes and levels, rendered text, and the JSON
+//! stream `cargo` parses.
+//!
+//! Two rules from the crew apply to this crate directly. A diagnostic carries a
+//! machine-readable `code.code` (the `E0119` a build system classifies on), never
+//! a phrase a classifier has to sniff out of prose. And a check this compiler
+//! does not implement yet is published as an **error with a code**, never as a
+//! silent acceptance: a missing check that compiles is a miscompile, not a gap.
+
+use std::fmt::Write as _;
+use std::io::{self, Write};
+
+use busty_span::{Footprint, Span};
+
+/// How loud a diagnostic is. The order is rustc's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Error,
+    Warning,
+    Note,
+    Help,
+    FailureNote,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Error => "error",
+            Level::Warning => "warning",
+            Level::Note => "note",
+            Level::Help => "help",
+            Level::FailureNote => "failure-note",
+        }
+    }
+}
+
+/// An error code: `E0119` for a check rustc owns, `BUSTY0xx` for a check this
+/// compiler defers. Both are errors; the prefix is how a reader tells which.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Code(pub &'static str);
+
+impl Code {
+    pub const CONFLICTING_IMPL: Code = Code("E0119");
+    pub const TYPE_MISMATCH: Code = Code("E0308");
+    pub const NOT_BUILT: Code = Code("BUSTY001");
+    pub const UNSUPPORTED: Code = Code("BUSTY002");
+}
+
+/// One annotated region of source.
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub span: Span,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub level: Level,
+    pub code: Option<Code>,
+    pub message: String,
+    pub labels: Vec<Label>,
+}
+
+impl Diagnostic {
+    pub fn error(code: Code, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic { level: Level::Error, code: Some(code), message: message.into(), labels: vec![Label { span, message: String::new() }] }
+    }
+
+    pub fn warning(code: Option<Code>, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic { level: Level::Warning, code, message: message.into(), labels: vec![Label { span, message: String::new() }] }
+    }
+}
+
+/// The session's sink. Inters each diagnostic so the driver can count errors,
+/// emit them in the requested format, and exit with rustc's status.
+#[derive(Default, Debug)]
+pub struct Diags {
+    items: Vec<Diagnostic>,
+    errors: u32,
+    warnings: u32,
+}
+
+impl Diags {
+    pub fn new() -> Diags {
+        Diags::default()
+    }
+
+    pub fn push(&mut self, d: Diagnostic) {
+        match d.level {
+            Level::Error => self.errors += 1,
+            Level::Warning => self.warnings += 1,
+            _ => {}
+        }
+        self.items.push(d);
+    }
+
+    pub fn error(&mut self, code: Code, span: Span, message: impl Into<String>) {
+        self.push(Diagnostic::error(code, span, message));
+    }
+
+    pub fn not_built(&mut self, span: Span, what: &str) {
+        self.error(Code::NOT_BUILT, span, format!("{what} is not implemented in this build"));
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.errors > 0
+    }
+
+    pub fn errors(&self) -> u32 {
+        self.errors
+    }
+
+    pub fn warnings(&self) -> u32 {
+        self.warnings
+    }
+
+    pub fn items(&self) -> &[Diagnostic] {
+        &self.items
+    }
+}
+
+impl Footprint for Diags {
+    fn resident_bytes(&self) -> u64 {
+        self.items.iter().map(|d| (d.message.len() + 64) as u64).sum()
+    }
+}
+
+/// Which rendering the driver asked for (`--error-format`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorFormat {
+    Human,
+    Short,
+    Json,
+}
+
+impl ErrorFormat {
+    pub fn parse(s: &str) -> Option<ErrorFormat> {
+        match s {
+            "human" => Some(ErrorFormat::Human),
+            "short" => Some(ErrorFormat::Short),
+            "json" => Some(ErrorFormat::Json),
+            _ => None,
+        }
+    }
+}
+
+/// The JSON object rustc emits per diagnostic, and cargo reads.
+///
+/// The fields cargo classifies on are `level`, `code.code` and `spans`; the
+/// rest is for humans and for tools that read `rendered`.
+pub fn write_json(out: &mut impl Write, d: &Diagnostic, rendered: Option<&str>) -> io::Result<()> {
+    let mut json = String::new();
+    json.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
+    push_str(&mut json, &d.message);
+    json.push_str(",\"code\":");
+    match d.code {
+        Some(Code(c)) => {
+            json.push_str("{\"code\":");
+            push_str(&mut json, c);
+            json.push_str(",\"explanation\":null}");
+        }
+        None => json.push_str("null"),
+    }
+    json.push_str(",\"level\":");
+    push_str(&mut json, d.level.as_str());
+    json.push_str(",\"spans\":[");
+    for (i, label) in d.labels.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        let _ = write!(
+            json,
+            "{{\"file_name\":\"{}\",\"byte_start\":{},\"byte_end\":{},\"line_start\":0,\"line_end\":0,\"column_start\":0,\"column_end\":0,\"is_primary\":{},\"text\":[],\"label\":{},\"suggested_replacement\":null,\"suggestion_applicability\":null,\"expansion\":null}}",
+            label.span.file.0,
+            label.span.lo,
+            label.span.hi(),
+            i == 0,
+            opt_str(&label.message)
+        );
+    }
+    json.push_str("],\"children\":[],\"rendered\":");
+    match rendered {
+        Some(text) => push_str(&mut json, text),
+        None => json.push_str("null"),
+    }
+    json.push_str("}\n");
+    out.write_all(json.as_bytes())
+}
+
+fn opt_str(s: &str) -> String {
+    if s.is_empty() {
+        "null".to_string()
+    } else {
+        let mut out = String::new();
+        push_str(&mut out, s);
+        out
+    }
+}
+
+fn push_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// The human form, one line per diagnostic in `short` and a block in `human`.
+pub fn render_human(d: &Diagnostic, file_text: Option<&str>) -> String {
+    let mut s = String::new();
+    let _ = write!(s, "{}", d.level.as_str());
+    if let Some(Code(c)) = d.code {
+        let _ = write!(s, "[{c}]");
+    }
+    let _ = writeln!(s, ": {}", d.message);
+    if let (Some(label), Some(_text)) = (d.labels.first(), file_text) {
+        let _ = writeln!(s, "  --> file {} bytes {}..{}", label.span.file.0, label.span.lo, label.span.hi());
+    }
+    s
+}

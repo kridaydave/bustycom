@@ -1,0 +1,601 @@
+# The busty compiler: phases, crates, and the per-phase memory budget
+
+This is the design the four phase threads write into. It fixes the shape — the
+phases, which of them may hold crate-wide state and which may not, the interfaces
+between them, and the resident bytes each one is allowed at 1,000,000 lines — and
+it ships a workspace skeleton in `compiler/` whose phases are empty and whose
+boundaries are real.
+
+What it is not: a speed claim, a compiler, or a measurement of itself. The numbers
+below are the prototypes' numbers; the compiler does not exist yet, and every row
+that is judgement says so on its own line.
+
+The premise is the plan's, and it is measured rather than assumed: rustc's
+1,000,000-line peak is 8,318.6-8,509.6 MB and 6,093.50 MB of it is resident before
+codegen starts; of that front end, the three biggest windows are MIR build
+(2,018.70 MB), the expanded AST (1,424.20 MB) and monomorphisation (994.40 MB),
+while the two rows the flat store already models — HIR and types — are the two
+smallest. So the rewrite is a front-end rewrite, and its shape is
+residency, not cleverness.
+
+## 1. The shape
+
+Eleven phases, seven of them per item and one of them not a Rust pass at all.
+Two of the boundaries are not rustc's, and both are load-bearing:
+
+- **expansion sits between parse and lowering**, because a macro produces items
+  and the store only ever holds items;
+- **coherence is a pass of its own**, after registration and before any body,
+  because a per-item check cannot resolve a call against an impl it has not yet
+  seen (`docs/typeck-per-item.md` §4).
+
+| # | phase | unit | may hold crate-wide | resident at 1M | basis |
+|---|---|---|---:|---|---|
+| — | cli / driver | invocation | no | 4.0 MiB | judgement: argv and one response file |
+| 1 | parse | one file | no | 6.553 MiB | measured, `experiments/syn-cost` |
+| 2 | expand | one file | no | same row, plus the host process | measured / judgement |
+| 3 | lower | one item | writes the store | inside the store row | — |
+| 4 | resolve | pass 1 crate-wide, pass 2 per item | module tree + def map, and the dependency index | 2.0 MiB + 14.305 MiB | judgement, anchored on two measurements |
+| 5 | coherence | crate-wide, once | the impl index (R1-R3) | 3.172 MiB | judgement on a measured impl count |
+| 6 | type check | one body | no | 0.196 MiB | measured, `mir-split` |
+| 7 | MIR | one body | no | same row | measured, `mir-split` |
+| 8 | borrowck | one body | no | same row | measured, `mir-split` |
+| 9 | monomorphise | one item | the instance index | 6.907 MiB | measured rate, `target-shape` |
+| 10 | codegen | one item | no | 32.000 MiB + 0.0330 MiB per 1,000 items | measured, `pipeline` + `feed` |
+| 11 | link | out of process | no | 0 in our RSS | judgement: `cc` is a child |
+
+The numbering is `busty_driver::PHASE_ORDER`'s, and a test asserts a session's trace
+is that sequence. Two rows are not passes: the driver is a service that reads
+argv, and the dependency metadata reader lives inside resolve's pass 1.
+
+Two structures are genuinely crate-wide: **the store**, which is the budget, and
+**the impl index**, which is the only crate-wide *type-level* structure a per-item
+checker cannot drop (`docs/typeck-per-item.md`). Everything else crate-wide is
+single-digit megabytes, and everything else large is per item and freed. That is
+the design's whole bet.
+
+### Where the store's arenas sit
+
+One `Store`, six arenas, all of them `Vec`-backed rows addressed by `u32` ids:
+
+| arena | row | measured at 1M | why it is that size |
+|---|---|---:|---|
+| `hir` | 16 B per node | 52.18 MB | the pack from 20 B is worth 22.71 MB at 1M lines and is a `size_of` assertion in the skeleton |
+| `body` | 87.3 B per body | 9.13 MB | one span and a statement count per body; the body's *nodes* are HIR rows |
+| `def_index` | per def | 14.00 MB | the path index name resolution is keyed in |
+| `strings` | 69.3 B per string | 5.31 MB | 76,559 distinct strings at 1M lines |
+| `types` | 53.3 B per type | 3.41 MB | 63,982 types; `TyData` itself is 24 B and the rest is the interner's table, and this is also the surface coherence is keyed in |
+| `files` | 8.0 B per file | 0.07 MB | `u16` file ids: 65,535 files, refused by name above that |
+
+`HirNode` is `{kind: u8, span: {file: u16, lo: u32, width: u16}, def: u32}` — 13
+bytes, 16 by alignment, and `compiler/crates/busty-store` asserts exactly that at
+compile time. A `Span` is 8 bytes and a `FileId` is 2, so a diagnostic's location
+costs nothing to carry.
+
+Truncation is a `Mark` and a `truncate`: an item's body and its nodes go when its
+object exists, the def, the type surface and the impl rows never go. That is the
+one mechanism the whole residency argument rests on, and it is in the skeleton
+with a test that a body is dropped and its def is not.
+
+## 2. Parsing: `syn` in v1, behind a boundary
+
+**The choice is `syn` 2 for v1**, and the memory argument does not decide it —
+the diagnostics argument does.
+
+What it costs, measured (`experiments/syn-cost`, both arms over the same trees):
+
+- **holding the parsed crate** costs 1,413.8 B per source line, which is
+  1,413.84 MB at 1M lines — nine times the target, and the same order as rustc's
+  own expanded-AST row. Any design that parses a crate and then lowers it is dead
+  on that number alone.
+- **one file at a time** costs 6.553 MiB at its peak over a real crate of
+  2,706,051 source bytes, with the largest single file at 0.617 MiB on the
+  500k tier. The per-file cost is the file, and this is the only reason a `syn`
+  front end is affordable.
+- the structures themselves: `syn::Item` is 352 B, `syn::Expr` 176 B, `syn::Stmt`
+  352 B, `syn::Type` 224 B, `syn::Attribute` 256 B, `syn::Signature` 288 B, and
+  `proc_macro2::TokenTree` is 32 B. Those are `size_of` readings, not estimates.
+
+So the parse phase's contract is: **never hold more than one file's AST**, and the
+front end is a trait (`busty_syntax::Frontend`) so the v2 parser replaces it
+without touching a downstream phase. The store is the boundary: after lowering,
+nothing downstream sees a `syn` type.
+
+What `syn` costs in diagnostics, named rather than waved at:
+
+- it is one grammar, not an edition-parameterised one, so an edition-2024-only
+  parse error is reported with the 2021 edition's reading;
+- it reports one error per file and stops, so a crate with ten syntax errors takes
+  ten runs to see them;
+- its messages are its own, so a parse diagnostic carries `BUSTY002` and `syn`'s
+  text, not the `E0xxx` and the wording a reader of rustc expects.
+
+That is a real v1 gap and it is the first candidate for the v2 front end. What it
+is *not* is a coverage gap: `syn` parses the stable language, including the
+macro invocations the expansion phase needs as token trees (a `TokenTree` is 32 B,
+so one file's token buffer is bounded by the file's token count).
+
+## 3. Expansion, and the proc-macro host
+
+A crate's macros are expanded one file at a time, on the parse phase's budget. Two
+engines:
+
+- **`macro_rules!`** is ours, in-process, operating on token trees. Nothing about
+  it is a memory risk at file granularity.
+- **proc macros** are not. A proc-macro crate is a dylib linked against the
+  sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.
+  Kriday's ruling allows a **rustc host process**, which is the route
+  rust-analyzer's `proc-macro-srv` and rustdoc already take: `busty-macro-host` is
+  a separate binary the driver spawns, and the expansion request crosses a pipe.
+
+The memory consequence is stated where it lands rather than where it is
+convenient: **the host is a second process with its own floor**, so a tree peak
+that includes an expansion is this compiler's peak plus the host's. The budget
+below is a single-process budget and says so. Anything that claims a peak for a
+crate with derives in it has to say which process it means.
+
+## 4. Type checking and borrow checking: the minimum, and what is deferred
+
+The measured case for the per-item shape is in `docs/typeck-per-item.md`: the
+`type_check_crate` window is 659.40 MB at 1M lines and 42.0% of it is
+coherence, but the part a per-item checker may not drop is the impl index — 104 B
+per impl over 31,986 counted impls, which is what the 3.172 MiB row above is.
+
+**The minimum that makes a real crate type-check** (blueline plus its tree):
+
+- inference over a body with integer/float literal variables, arrays, tuples,
+  references, and `?` desugaring through `From`;
+- traits with generic parameters, supertraits, default methods, associated types
+  and associated consts, and method resolution with autoderef;
+- blanket impls, `dyn Trait` with object safety, `impl Trait` in both positions,
+  and where-clauses on items and methods;
+- lifetimes as regions in signatures: named parameters, elision, variance and
+  outlives relations — resolution only needs the *names*; inference happens per
+  body;
+- const generics for array lengths, and const evaluation over a literal/arithmetic
+  subset;
+- coercions: deref, unsize, never-to-any, and function-pointer subtyping.
+
+**Deferred, each with a diagnostic that fails the build** rather than a silent
+acceptance:
+
+| deferred | what degrades | the diagnostic |
+|---|---|---|
+| specialization (`default fn`) | cannot be checked at all | `BUSTY002` on the item: `specialization is not implemented` |
+| const evaluation beyond the literal subset | a const cannot be computed | `BUSTY002` naming the const, so an array length never silently becomes zero |
+| borrow-check cases only Polonius resolves | a valid program is rejected | `E0499`/`E0502` as rustc emits them — **the checker is weaker, so it rejects** |
+| cross-item inlining and MIR optimisation | codegen sees unoptimized MIR | `-Zmir-opt-level` is refused; no silent no-op |
+| `-C lto` other than `off` | whole-crate IR is exactly the shape this design removes | `BUSTY002`: `-C lto=thin|fat is not implemented` |
+| let-chains, `gen` blocks and other edition-2024 surface not yet lowered | an item is not lowered | `BUSTY002` on the item |
+| lints (`-A/-W/-D/-F`) and `--cap-lints` | no lint is emitted, and `--cap-lints allow` is honoured trivially | accepted and ignored; a lint this compiler lacks cannot fire |
+
+The rule behind that table is one line: **where the compiler is weaker than rustc
+it must refuse, because a false rejection breaks a build and a false acceptance
+corrupts one.** Every row above is a refusal; none is a silent pass.
+
+## 5. MIR, borrow checking, and monomorphisation
+
+MIR is built one body at a time and dropped when its object exists. The measured
+per-body cost in the sweep runs up to 201.1 kB, which is the row the budget uses
+(0.196 MiB). That is the entire replacement for rustc's 2,018.70 MB
+window: not a flag, a residency rule.
+
+Monomorphisation is the one place where a prototype measured the wrong thing and
+the design changed because of it. rustc's collection window is 994.40 MB, but the
+part that survives a per-item pipeline is the *bookkeeping*, and the prototype's
+own instance index is 40.0 B per item — 7,242,760 B over 181,069 items, which is
+the 6.907 MiB row above. The collector's walk does not disappear; it becomes one
+item's instantiation at a time.
+
+## 6. Codegen: LLVM, one item at a time
+
+The measured shape, and the one the budget is written on:
+
+| arm | 100k | per 1,000 items | reading |
+|---|---:|---:|---|
+| feed, one reused context | 56.535 MiB | 0.2092 MiB | the crate's IR is never resident |
+| feed, a fresh context per item | 55.145 MiB | 0.0330 MiB | and LLVM's own retention goes too |
+| batch, one module | 162.156 MiB | 6.0210 MiB | rustc's one-CGU shape |
+
+Composed with the front half in one process at 1M lines: 145.297 MiB with a fresh
+context per item, 171.391 with one reused, and 242.133 with every item's block
+held. A fresh context per item is worth 26.094 MiB at that size, which is why
+`busty-codegen` owns a `ContextPool` whose whole job is to refuse a second live
+context.
+
+One module costs 24.629 MiB over an empty context (52.62 against 28.00 at 100k),
+which is why a codegen unit is an item and never a CGU: a 16-way CGU split is
+what rustc spends over half its codegen footprint on.
+
+**What the compiler must do differently from the prototype**, and this is the part
+the measurements do not cover: the prototype built its IR from bundle rows and
+says so in its own README — a stand-in, not Rust semantics. The real backend
+consumes `MirBody`: real types, real terminators, real calls, real aggregates.
+Nothing about the feeding shape changes; the provenance of the IR does, and
+LLVM's per-module cost with real (rather than stand-in) IR is the one number in
+this document that no prototype can price. It is also why the codegen row is
+labelled measured *for the feeding shape* and not for the IR.
+
+## 7. Metadata, the sysroot, and why a rmeta reader exists
+
+Crates this compiler builds carry its own metadata. The sysroot does not: `core`,
+`alloc` and `std` are rustc's, and using them means reading rustc's `.rmeta`,
+which is unstable and version-locked. That lock is contained in one crate
+(`busty-meta`, with `RUSTC_META_VERSION` naming the toolchain it speaks), because
+it is the only place where a rustc upgrade is a code change.
+
+The memory rule is measured, not modelled. A decoded image is not a fixed share
+of its file: `libcore.rmeta` is 63.2 MB and costs +8.5 MB resident when touched,
+while serde_json's 1.42 MB image costs +7.1 MB — a resident fraction of 0.13x to
+5.0x, so the row is charged per touched image and never as a fraction of the
+sysroot's 105.8 MB of `.rmeta`. The 14.305 MiB row is the plan's index model at 1M lines (judgement),
+with those two readings as its only anchors.
+
+## 8. The driver: a drop-in `RUSTC`
+
+Kriday's decision is a compiler that stands in rustc's place — `cargo build` with
+`RUSTC=bustyc`. That makes the CLI contract a phase with a budget rather than an
+afterthought, and the surface is exactly what cargo does, in order:
+
+| cargo's step | invocation | what bustyc must do |
+|---|---|---|
+| probe the compiler | `bustyc -vV` | print `host:` and `release:`, plus the `LLVM version:` line |
+| learn the artifact names | `bustyc - --crate-name ___ --print=file-names ... -C metadata -C extra-filename` | apply rustc's naming rule, one name per line |
+| compile one crate | the full flag set below | compile, emit, exit 0 / 1 / 101 |
+
+The compile line, verbatim from a `cargo build -v` on edition 2024, is the
+acceptance test in `compiler/crates/busty-driver/src/cli.rs`:
+
+```
+--crate-name blueline --edition=2024 src/lib.rs --error-format=json
+--json=diagnostic-rendered-ansi,artifacts,future-incompat --crate-type lib
+--emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2
+-C metadata=3f9a1c -C extra-filename=-3f9a1c --out-dir /t/debug/deps
+-C incremental=/t/debug/incremental -L dependency=/t/debug/deps
+--extern clap=/t/debug/deps/libclap-9f.rlib --cfg feature="cli"
+--check-cfg cfg(docsrs,test) --cap-lints allow
+```
+
+What that requires, minimally:
+
+- **`--emit`**: `metadata` (an `.rmeta` for dependents), `dep-info` (the `.d`
+  cargo fingerprints on), `link` (objects, then `cc`), and `obj`;
+- **naming**: `lib{name}{extra}.rlib`, `lib{name}{extra}.rmeta`, the bare binary,
+  and the `.d` beside them — with `-C extra-filename` applied, or cargo looks for a
+  file nobody wrote;
+- **`--extern name=path`**: decoded lazily, per touched image;
+- **diagnostics**: `--error-format=json` with `code.code`, `level`, `spans` and
+  `rendered`, because cargo classifies on the code and never on prose;
+- **`--cfg` and `--check-cfg`**: `--cfg` feeds `cfg!` and `#[cfg]` evaluation;
+  `--check-cfg` is accepted (we emit no unexpected-cfg lint);
+- **`-C`**: `opt-level`, `debuginfo`, `codegen-units`, `debug-assertions`,
+  `overflow-checks`, `panic`, `metadata`, `extra-filename`, `linker`,
+  `link-arg`, `target-feature`/`target-cpu` (recorded, applied by LLVM);
+- **`-L`, `-l`**: dependency paths and native libraries, from build scripts;
+- **`--print`**: `file-names` and `cfg`;
+- **build scripts**: cargo compiles them with the same `RUSTC` and runs the
+  binary, so a `bin` crate that links `std` has to work before any crate with a
+  `build.rs` builds. `cc`'s own probing (`rustc --print cfg`) is covered by the
+  same path.
+
+One flag deserves its own paragraph, because it is where a compiler like this
+usually blows the budget: **`-C incremental`**. Cargo passes it by default for dev
+profiles, and rustc answers with a dep-graph and a query cache that stay resident
+across the build. v1 **accepts the flag and ignores it**: correct, and a full
+recompile per touch. It is never silently dropped — the driver records it in the
+invocation, `bustyc` warns once, and the budget table has no incremental row
+because there is no incremental state. The cost of adding it later is the
+dep-graph itself, which is judgement in the tens of megabytes and is not in this
+budget.
+
+What is *out* of scope, named: `-Z` (unstable flags are refused), a target other
+than the host (refused by name), and `--emit=llvm-ir|asm` (accepted by the parser,
+refused at codegen until the backend can produce them).
+
+## 9. The link step
+
+Objects, then the system `cc`. `bustyc` produces one object per item, writes it
+under `--out-dir`, and hands the set to the linker driver; for an `rlib` the
+objects are archived beside this compiler's metadata. Native libraries from
+`-L native=` and `-l` reach `cc` untouched. `-C linker=` is honoured and
+`-C link-arg=` is passed through, so a project that already pins `CC` keeps it.
+
+Linking `std` means the sysroot's objects and its unwinding runtime, so the link
+line carries `-L` into the rustlib directory and the `panic_unwind` library;
+`-C panic=abort` drops the latter. The link step holds nothing in our process: it
+is a child, and its own RSS is not in the number.
+
+## 10. The per-phase memory budget
+
+Every figure is read out of a committed artifact by
+`scripts/check_compiler_budget.py`, which re-renders this block and fails on a
+single character of drift; the rows that are judgement say so where they print.
+
+<!-- budget:compiler (rendered from the artifacts below by scripts/check_compiler_budget.py) -->
+
+**What rustc holds at 1,000,000 lines, and what this design may hold instead.** The rustc column is `experiments/frontend-1m/map.json`'s own windows; the design column is the artifact named on each row.
+
+| window | rustc at 1M (MB) | this design at 1M (MiB) | row's basis |
+|---|---:|---:|---|
+| lex + parse | 1.70 | 6.553 | measured, `experiments/syn-cost` (one file at a time) |
+| expand (AST / tokens) | 1,424.20 | 6.553 | measured, same, one file at a time |
+| lower into the store | 355.50 | 80.197 | measured, `experiments/flat-store` arenas |
+| resolve | 347.90 | 2.0 | judgement: module tree + def map, ≤ 2 MiB |
+| type check | 659.40 | 96.660 | derived: store + coherence index + one body |
+| MIR + borrowck | 2,018.70 | 0.196 | measured, `experiments/mir-split` (one body) |
+| monomorphisation | 994.40 | 6.907 | measured rate, `experiments/target-shape` index |
+| resident when codegen starts | 6,093.50 | 152.204 | derived: the stage peaks below |
+
+| row the budget is written in | MiB at 1,000,000 lines | basis |
+|---|---:|---|
+| one file's parse, token buffer included | 6.553 | measured, `regex-automata-0.4.19`, largest real file |
+| the flat store, every arena reserved | 80.197 | measured: 84.09 MB of arenas, both artifacts agreeing |
+| *of which* HIR, at 16 B per node | 52.18 MB | measured, `real-source.json` 1M row |
+| *of which* bodies | 9.13 MB | measured, same |
+| *of which* def index | 14.00 MB | measured, same |
+| *of which* strings | 5.31 MB | measured, same |
+| *of which* types | 3.41 MB | measured, same |
+| *of which* file table | 0.07 MB | measured, same |
+| the front half's non-store term | 13.094 | measured, `peak.json` at 1M |
+| a dependency image's decoded index | 14.305 | judgement: the plan's index model; anchors are +7.1 MB and +8.5 MB per touched image |
+| the coherence index (R1-R3, 104 B per impl) | 3.172 | judgement on 31,986 counted impls |
+| one body: typeck state + MIR + borrow state | 0.196 | measured, `split.json`, largest of 201.1 kB |
+| the instance index, 40.0 B per item | 6.907 | measured rate, 7,242,760 B over 181,069 items |
+| one item's IR, one module, one fresh context | 32.000 | derived: composed fresh minus the front half's own peak |
+| one module over an empty context | 24.629 | measured, `feed.json`: 52.62 against 28.00 |
+| the CLI and driver | 4.0 | judgement: argv, one response file |
+
+The store's own shapes, at 1,000,000 lines (arena bytes are decimal MB, the basis the flat store's counters use):
+
+| arena | count | arena bytes (MB) | bytes per row | source |
+|---|---:|---:|---:|---|
+| HIR, the folded shape | 3,261,385 | 52.18 | 16.0 | measured, `real-source.json` |
+| bodies | 104,526 | 9.13 | 87.3 | measured, same |
+| strings | 76,559 | 5.31 | 69.3 | measured, same |
+| types | 63,982 | 3.41 | 53.3 | measured, same |
+| files | 8,570 | 0.07 | 8.0 | measured, same |
+| HIR reserve slack at 1M | against a 10% ceiling | — | 0.00% | measured, same |
+
+The codegen arms, at the 100k rung, one module against one item:
+
+| arm | peak (MiB) | per 1,000 items (MiB) |
+|---|---:|---:|
+| feed, one reused context | 56.535 | 0.2092 |
+| feed, a fresh context per item | 55.145 | 0.0330 |
+| batch, one module | 162.156 | 6.0210 |
+
+What the front end's own structures cost, `size_of` on `syn` 2.0.119:
+
+| type | bytes |
+|---|---:|
+| `syn::File` | 72 |
+| `syn::Item` | 352 |
+| `syn::Expr` | 176 |
+| `syn::Stmt` | 352 |
+| `syn::Type` | 224 |
+| `syn::Pat` | 184 |
+| `syn::Attribute` | 256 |
+| `syn::ItemFn` | 352 |
+| `syn::Signature` | 288 |
+| `syn::Block` | 40 |
+| `proc_macro2::TokenStream` | 32 |
+| `proc_macro2::TokenTree` | 32 |
+| `syn::Lit` | 24 |
+| `syn::Path` | 48 |
+
+Declared, not read from an artifact in this repository — each row names its source, and
+the checker holds it as a constant so a reader can see it is not a re-derivation:
+
+| figure | value | source |
+|---|---:|---|
+| rustc's measured 1M peak (two reps) | 8,318.6-8,509.6 MB | `experiments/1m-baseline`, quoted by the plan |
+| the front end's share of it | 6,093.50 MB | `frontend-1m` |
+| `libcore.rmeta`, and what touching it costs | 63.2 MB / +8.5 MB | `reports/m1-metadata.md` |
+| serde_json's image, and what touching it costs | 1.42 MB / +7.1 MB | same |
+| the sysroot's `.rmeta` in total | 105.8 MB | same |
+| coherence's share of the type-check window | 42.0% | `docs/typeck-per-item.md` |
+| the HIR row's pack, 20 B to 16 B | 22.71 MB saved at 1M | `reports/m7-c1.md` |
+| a resolved type vs an interned one | 3.11 kB / 54.5 B | `docs/typeck-per-item.md` |
+| a decoded image, resident as a share of its file | 0.13x to 5.0x | `reports/m1-metadata.md` |
+| the file-id ceiling | 65,535 files | `experiments/flat-store` |
+
+Stages, because phases compose rather than add:
+
+| stage | MiB at 1,000,000 lines | what is resident |
+|---|---:|---|
+| ingest (parse, expand, lower, resolve) | 113.230 | store + front half + one file + metadata allowance |
+| type check and MIR | 96.660 | store + front half + coherence index + one body |
+| codegen | 152.204 | store + front half + instance index + one item's IR |
+| **peak** | **152.204 MiB = 159.60 MB** | the codegen stage |
+
+Against the two numbers that are not measurements of the design:
+
+| against | value | reading |
+|---|---:|---|
+| the internal target, 150 MB | 143.051 MiB | over by 6.4% |
+| the 10x bar, a tenth of rustc's measured 1M peak | 831.9-851.0 MiB | under by 5.47x |
+
+Carried rows, read from the prototypes in this repository at the rung named:
+
+| source | rung | row | value |
+|---|---|---|---:|
+| `pipeline.json` | 1M | composed, one reused context | 171.391 MiB |
+| `pipeline.json` | 1M | composed, a fresh context per item | 145.297 MiB |
+| `pipeline.json` | 1M | composed, every item's block held | 242.133 MiB |
+| `pipeline.json` | 1M | what a fresh context saves | 26.094 MiB |
+| `pipeline.json` | 1M | the front half's own peak | 113.230 MiB |
+| `feed.json` | 100k | feed slope, one context | 0.2092 MiB per 1,000 items |
+| `feed.json` | 100k | feed slope, fresh context | 0.0330 MiB per 1,000 items |
+| `feed.json` | 100k | batch slope | 6.0210 MiB per 1,000 items |
+| `syn-cost.json` | 100k, 500k | holding a parsed crate | 1,413.8 B per source line |
+| `syn-cost.json` | 1M | holding a parsed crate, carried | 1,413.84 MB |
+| `syn-cost.json` | 500k | one file at a time, largest file | 0.617 MiB |
+| `syn-cost.json` | 500k | the 500k tier's source | 12,720,336 bytes over 4,287 files |
+| `syn-cost.json` | real crate | `regex-automata-0.4.19`: source bytes / largest file | 2,706,051 / 221,142 |
+
+<!-- /budget:compiler -->
+
+What the table says, in one paragraph: **the design's peak is the codegen stage,
+152.204 MiB, and it is 6.4% over the 150 MB internal target and 5.47x under the
+10x bar.** It is not over the target because of the front end — the store plus
+everything else in the ingest stage is 113.230 MiB, comfortably inside — but
+because the composed prototype already spent 145.297 MiB there, and the instance
+index adds 6.907 MiB on top. The honest reading is the one `docs/typeck-per-item.md`
+already published: the internal target does not survive the store plus a per-item
+feed, and it is the tight target that was always going to go first. Two levers
+would close it, and neither is measured as a saving yet:
+
+- **stream the item pass in store order** and drop the instance index (−6.907 MiB
+  → 145.297 MiB, inside the target), at the cost of two passes over the store;
+- **chunk the arenas** so a rung's reserve is not a doubling — the slack ceiling
+  that made this an architecture row rather than a reservation is measured at 0.00%
+  at 1M, so this lever is empty at the top rung and real below it.
+
+Against the bar the design is comfortable: 5.47x under 831.9 MiB.
+
+## 11. The crate layout
+
+`compiler/` is its own workspace, beside the evidence: `experiments/` are
+standalone prototypes with their own manifests, they are what every row above
+cites, and moving them is out of scope.
+
+| crate | owns | why it is separate |
+|---|---|---|
+| `busty-span` | `FileId`, `Span`, `SourceMap`, the `Footprint` trait | every phase reports bytes in one vocabulary; spans are 8 bytes and that is budgeted |
+| `busty-diag` | levels, codes, the JSON emitter, rendered text | rustc's JSON shape is a contract cargo reads; one place to get it right |
+| `busty-syntax` | the `Frontend` trait, `ItemTree`, `syn` behind a feature | the parse decision is swappable without a downstream change |
+| `busty-store` | the six arenas, ids, truncation marks, byte counters | the budget lives here |
+| `busty-meta` | rustc's `.rmeta` reader, this compiler's own format | the only version-locked crate in the tree |
+| `busty-resolve` | module tree, def map, the registration pass | pass 1 of the three-pass order |
+| `busty-typeck` | per-body inference, the coherence index, trait selection | the one crate-wide pass that is not the store |
+| `busty-mir` | MIR construction, NLL borrow checking | per body, and dropped per body |
+| `busty-mono` | the instance index, one item's instantiation | the collector's replacement |
+| `busty-codegen` | the `Backend` trait, `ContextPool`, the LLVM backend behind `feature = "llvm"` | a build without LLVM still compiles the compiler |
+| `busty-macro-host` | the proc-macro host binary | a separate process, by decision |
+| `busty-driver` | the CLI, the phase order, the link; bin `bustyc` | the only crate that knows the order |
+
+The LLVM binding is a feature, not a dependency: `cargo test` is green on a
+machine with no `llvm-sys`, and the driver refuses at codegen with `BUSTY001`
+rather than failing to build. That is what makes the skeleton testable today.
+
+### The interfaces between phases
+
+```rust
+// busty-syntax: the parse boundary. One file in, items out; no crate-wide state.
+pub trait Frontend {
+    fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile>;
+}
+pub trait Expand {
+    fn expand_file(&mut self, parsed: &ParsedFile, diags: &mut Diags) -> Vec<ItemTree>;
+}
+
+// busty-store: the only crate-wide structure, and the only one that grows.
+impl Store {
+    pub fn mark(&self) -> Mark;
+    pub fn truncate(&mut self, mark: Mark);
+    pub fn add_def(&mut self, row: DefRow) -> DefId;
+    pub fn push_hir(&mut self, node: HirNode) -> HirId;   // 16 B, asserted
+    pub fn add_body(&mut self, body: BodyData) -> BodyId;
+    pub fn intern_ty(&mut self, ty: TyData) -> TyId;
+}
+
+// busty-resolve: pass 1 registers every signature and impl header.
+pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags)
+    -> Resolution;
+
+// busty-typeck: one crate-wide pass, then one body at a time.
+pub fn build_coherence(store: &Store, res: &Resolution, diags: &mut Diags) -> CoherenceIndex;
+pub fn check_body(store: &mut Store, res: &Resolution, coherence: &CoherenceIndex,
+                  body: BodyId, diags: &mut Diags) -> Option<CheckedBody>;
+
+// busty-mir: one body in, one body out, borrow-checked in place.
+pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Diags) -> Option<MirBody>;
+pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool;
+
+// busty-mono: the index is crate-wide, the instantiation is not.
+pub fn instantiate(mir: &MirBody, index: &mut InstanceIndex, span: Span) -> Vec<Instance>;
+
+// busty-codegen: one item, one module, one context, one object — then dispose.
+pub trait Backend {
+    fn codegen_item(&mut self, item: CodegenItem<'_>) -> Result<Object, ()>;
+    fn name(&self) -> &'static str;
+}
+```
+
+Three properties of that set are the design, not style:
+
+1. **No phase but `resolve`, `typeck` and `mono` is passed anything crate-wide.**
+   Parse, expand and codegen see one file or one item and cannot accidentally
+   accumulate.
+2. **`Footprint` is on every crate-wide structure**, so the budget's rows can be
+   asked of a running compiler (`bustyc --print=busty-memory`) rather than only
+   read out of a document.
+3. **Every refusal is a `Diags` diagnostic with a code**, so the phase threads
+   cannot express "not implemented" as a silent pass.
+
+## 12. The first vertical slice
+
+The smallest thing that runs: a crate that links and exits with a code the shell
+can read.
+
+```rust
+#![no_std]
+#![no_main]
+
+#[no_mangle]
+pub extern "C" fn main() -> i32 { 7 }
+```
+
+Built through the interface cargo uses —
+
+```
+bustyc --crate-name hello --edition=2024 --crate-type bin \
+       --emit=link -C extra-filename=-1 -o hello src/main.rs
+./hello; echo $?   # 7
+```
+
+— the slice exercises, end to end: the rustc argv, the front end, lowering, a def
+and a body in the store, MIR for a constant return, one object from one module in
+one context, and `cc` linking it. It deliberately touches **no sysroot metadata**,
+which is what keeps it small: `#![no_std]` means the first slice does not need
+`busty-meta`'s reader to work.
+
+The second slice is the one that matters, and its exit criterion is
+`println!("hello")` on stdout, which forces expansion (the `println!` macro), the
+sysroot metadata reader (`core::fmt`, `Display`), trait selection, allocation, and
+a `std` link line. Everything between those two slices is the work this document
+is a skeleton for.
+
+The workspace as shipped compiles an **empty** crate through all eleven phases and
+links zero objects, and it refuses a crate with a function in it at type checking
+with `BUSTY001`. That is the honest state: the order is real, the semantics are
+not there yet.
+
+## 13. Risks, each with its earliest signal
+
+| risk | why it is real | earliest signal |
+|---|---|---|
+| rustc's `.rmeta` format moves | the sysroot is not ours and the format is unstable | `busty-meta`'s version check failing on a toolchain bump — one crate, one constant |
+| the proc-macro bridge ABI | it is unstable and we are not rustc | the first crate with a `derive` (blueline's clap and serde) |
+| trait coverage against a real tree | 30 direct dependencies exercise corners a fixture does not | the first blueline item that fails to check; the instrument is items-checked over items-total |
+| borrow-check weakness | a false accept is a miscompile, a false reject is a broken build | the design's rule is reject, so the signal is a rejected-but-valid crate in the conformance set |
+| the codegen row with real IR | no prototype prices LLVM with real MIR | `bustyc --print=busty-memory` on the first crate with a function in it |
+| `std` linkage | objects, unwinding and the sysroot's `.rlib`s all have to agree | the first binary that does not use `#![no_std]` |
+| incremental absence | dev builds recompile everything | `cargo build` time on the fixture, from the first crate that builds |
+
+## 14. What this document does not establish
+
+- **No speed claim**, in either direction. The host is busy and wall time is not a
+  claimable measurement in this repository.
+- **The budget is a composition of prototypes, not a measurement of the compiler.**
+  The store, the front half, the feed and the parse cost are measured; the module
+  tree, the metadata allowance and the coherence index are judgement; the peak is
+  arithmetic on one measured composed arm plus one measured index rate.
+- **The real IR's cost is unmeasured.** 32.000 MiB of feed is measured with a
+  stand-in IR built from bundle rows. Real MIR may make LLVM's per-module floor
+  larger, and the first crate with a function in it is where that shows.
+- **The 150 MB internal target is missed by 6.4%** and the two levers that would
+  close it are named and unpriced. The bar that was actually decided — 10x, a
+  tenth of rustc's measured 1M peak — is met with 5.47x of headroom.
+- **No language-coverage claim.** Everything in §4 is a plan with a refusal for
+  each gap, not evidence that blueline compiles.

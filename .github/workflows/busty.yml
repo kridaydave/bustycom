@@ -37,6 +37,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
       - run: ./busty selftest --json
 
       - name: Gate the compatibility inventory page against its artifact
@@ -50,6 +51,30 @@ jobs:
         run: |
           python3 scripts/check_compat_claims.py --mutate --text
           python3 scripts/test_check_compat_claims.py -v
+
+      - name: Gate the compiler architecture page against its artifacts
+        # `docs/busty-compiler-architecture.md` states a per-phase memory budget,
+        # and every figure in it is rendered from one of seven committed
+        # artifacts. `--mutate` edits one published number at a time and requires
+        # the check to fail on each, so the block is re-derived rather than typed.
+        # The page also carries figures outside the block, and the check fails on
+        # any of those the block does not hold — the prose is where the last
+        # round's numbers escaped. A step inside `selftest`, not a job of its own:
+        # a check nothing waits on is decoration (this repo has no required-check
+        # list to hang one on).
+        run: |
+          ./scripts/check_compiler_budget.py --mutate --json
+          python3 scripts/test_check_compiler_budget.py -v
+
+      - name: Test the compiler workspace skeleton
+        # The skeleton is empty of semantics by design, so what this proves is
+        # the interface: every phase's types compile, the documented phase order
+        # runs, rustc's own cargo argv parses, the exit statuses are rustc's, and
+        # the store's HIR row is 16 B. No LLVM is installed: the backend is a
+        # feature and the default build refuses at codegen with a code.
+        run: |
+          cargo test --manifest-path compiler/Cargo.toml
+          ./experiments/syn-cost/scripts/check_render.py --mutate
 
       - name: Gate the 1M baseline page against its own logs
         # The page publishes both rlib tiers' rep spreads and the -Z time-passes

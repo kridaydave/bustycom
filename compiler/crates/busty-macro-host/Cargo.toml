@@ -1,0 +1,14 @@
+[package]
+name = "busty-macro-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "the proc-macro host process: loads a proc-macro dylib and answers expansion requests over a pipe"
+
+[dependencies]
+busty-span.workspace = true
+
+[[bin]]
+name = "busty-macro-host"
+path = "src/main.rs"

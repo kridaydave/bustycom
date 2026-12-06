@@ -1,0 +1,18 @@
+[package]
+name = "busty-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "the parse boundary: item token trees with spans, behind a front-end trait (syn in v1)"
+
+[dependencies]
+busty-diag.workspace = true
+busty-span.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[features]
+default = ["syn-frontend"]
+syn-frontend = []

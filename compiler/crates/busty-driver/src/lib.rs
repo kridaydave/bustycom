@@ -1,0 +1,111 @@
+//! The driver: phase order, the seams between phases, and the `cc` link.
+//!
+//! The order below is the design's central claim, and it is the one thing this
+//! skeleton fixes for the four threads that write the phases. Two of these
+//! boundaries are not rustc's:
+//!
+//! - **Expansion sits between parse and lower**, because a macro produces items
+//!   and the store only ever sees items. A crate's tokens are expanded one file at
+//!   a time, on the parse phase's budget, not the crate's.
+//! - **Coherence is a pass of its own, after registration and before any body.**
+//!   A per-item check cannot run inside the body pass: a call in an early body
+//!   resolves through an impl declared later in the crate, so every impl header
+//!   is registered first, then coherence runs once, then the body pass fuses
+//!   check → MIR → borrowck → mono → codegen → drop for one item at a time
+//!   (`docs/typeck-per-item.md` §4). That is one more phase boundary than rustc
+//!   has, and it is where the per-item premise is argued rather than assumed.
+//!
+//! Every phase reports its own resident bytes through [`busty_span::Footprint`],
+//! and `bustyc --print=busty-memory` dumps the rows the budget table is written
+//! in. A phase's budget is therefore something the compiler can be asked for, not
+//! only something the document claims.
+
+pub mod cli;
+pub mod pipeline;
+
+pub use cli::{CrateType, Edition, EmitSet, Invocation, Print};
+pub use pipeline::{Phase, Session, PHASE_ORDER};
+
+/// The exit status rustc's callers expect: 0 for a build that finished, 1 for a
+/// compilation error (including a refusal to compile something), 101 for an
+/// internal error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Success,
+    Failure,
+    Ice,
+}
+
+impl Status {
+    pub fn code(self) -> i32 {
+        match self {
+            Status::Success => 0,
+            Status::Failure => 1,
+            Status::Ice => 101,
+        }
+    }
+}
+
+/// Run one invocation. This is the whole of `bustyc`'s behaviour: parse, print or
+/// compile, emit diagnostics in the requested format, return rustc's status.
+pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
+    use std::io::Write;
+
+    let inv = match cli::parse_args(args) {
+        Ok(inv) => inv,
+        Err(err) => {
+            eprintln!("error: {}", err.message);
+            return Status::Failure;
+        }
+    };
+
+    if inv.help {
+        print!("{}", HELP);
+        return Status::Success;
+    }
+    if inv.version {
+        println!("{}", inv.version_line());
+        return Status::Success;
+    }
+    if inv.verbose_version {
+        print!("{}", inv.verbose_version());
+        return Status::Success;
+    }
+    if inv.print == Some(Print::Cfg) {
+        for line in inv.cfg_lines() {
+            println!("{line}");
+        }
+        return Status::Success;
+    }
+    if inv.print == Some(Print::FileNames) {
+        for name in inv.file_names() {
+            println!("{name}");
+        }
+        return Status::Success;
+    }
+
+    let mut session = Session::new(&inv);
+    let status = pipeline::compile(&inv, &mut session);
+    if Session::is_print_memory(&inv) {
+        session.print_memory();
+    }
+    session.emit(std::io::stderr()).unwrap_or(());
+    let _ = std::io::stderr().flush();
+    status
+}
+
+pub const HELP: &str = "\
+busty compiler — a drop-in RUSTC
+
+  bustyc [OPTIONS] INPUT
+
+  --crate-name NAME          --crate-type bin|lib|rlib|dylib|cdylib|staticlib|proc-macro
+  --edition 2015|2018|2021|2024   --emit link,metadata,dep-info,obj
+  -o PATH  --out-dir DIR  -L KIND=PATH  -l KIND=NAME  --extern NAME=PATH
+  --cfg SPEC  --check-cfg SPEC  --cap-lints LEVEL  -A/-W/-D/-F LINT
+  -C opt-level=N  -C debuginfo=N  -C codegen-units=N  -C metadata=HASH
+  -C extra-filename=SUFFIX  -C linker=CC  -C link-arg=ARG  -C incremental=DIR (accepted, ignored)
+  --print file-names|cfg   -vV  --version  --help
+
+Exit status: 0 finished, 1 compilation error, 101 internal error.
+";
