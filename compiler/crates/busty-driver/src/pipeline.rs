@@ -609,27 +609,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
 
-    // A variadic parameter list is carried from the source and refused here,
-    // before resolution: the def row's signature byte is full, so the one flag
-    // that cannot be stored is the one that must not be dropped — `fn main(...)`
-    // built and printed while it was.
-    let variadic: Vec<Span> = parsed
-        .items
-        .iter()
-        .filter(|item| matches!(&item.data, ItemData::Fn(f) if f.variadic))
-        .map(|item| item.span)
-        .collect();
-    if !variadic.is_empty() {
-        for span in variadic {
-            s.diags.error(
-                Code::UNSUPPORTED,
-                span,
-                "a variadic parameter list (`...`) is not implemented in this build",
-            );
-        }
-        return finish(s, inv, input_path.as_deref());
-    }
-
     // 6. Coherence: crate-wide, once. The language core has no impls, so the index
     //    is empty and no body consults it — but the pass runs, on the order the
     //    design document fixes, and it is what refuses a conflicting pair the day
@@ -1189,6 +1168,20 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
         assert_eq!(s.items_checked, 1);
+    }
+
+    /// A variadic parameter list is a fact the def row's signature byte has no
+    /// room for, and it changes what a call means: dropped, `fn main(...)` built
+    /// and printed. It is refused by name instead.
+    #[test]
+    fn a_variadic_function_is_refused_by_name() {
+        let path = write_crate("fn main(...) { println!(\"x\"); }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("`...`"), "{}", first.message);
     }
 
     /// An item-level macro is refused naming the macro, not "a macro".

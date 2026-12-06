@@ -22,6 +22,9 @@ fn main() {
     let x = { 1 };
     let y = { let z = 2; z * 3 };
     println!("{} {}", x, y);
+    // A literal whose bytes are not ASCII: the constant's length is in bytes and
+    // its body is escaped, so this is a check of the escaping, not of the text.
+    println!("caf\u{e9} \u{263A} {}", 7);
     let inner = 1;
     let shadowed = {
         println!("{}", inner);

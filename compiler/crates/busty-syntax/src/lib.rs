@@ -1218,6 +1218,27 @@ mod tests {
         }
     }
 
+    /// Every decision on a format string is taken on the **value**, not on the
+    /// token text: a smiley written as an escape is a smiley, and a brace written
+    /// as an escape is a brace. (Round 5 of the slice's review found both halves
+    /// of this: `\u{263A}` refused for a brace that was not in the value, and
+    /// `\x7d` printed a brace rustc refuses.)
+    #[test]
+    fn a_format_string_is_read_by_value_not_by_token_text() {
+        let (body, diags) = expand("fn main() { println!(\"\\u{263A}\", 1); }");
+        assert!(diags.has_errors(), "a placeholder before the argument count is checked is still a placeholder");
+        let (body, _) = expand("fn main() { println!(\"\\u{263A}\"); }");
+        let body = body.expect("a smiley is not a placeholder");
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
+        match &expr.kind {
+            ExprKind::Print { format, args } => {
+                assert_eq!(format, "\u{263A}");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected a print, got {other:?}"),
+        }
+    }
+
     #[test]
     fn an_expression_this_compiler_lacks_is_carried_by_name() {
         for (src, named) in [
