@@ -280,7 +280,8 @@ def block(f):
     lines.append("|---|---:|---:|---|")
     lines.append("| lex + parse | %s | %s | measured, `experiments/syn-cost` (one file at a time) |"
                  % (fmt(f["windows"].get("parse"), 2), fmt(f["parse_stream_mib"], 3)))
-    lines.append("| expand (AST / tokens) | %s | %s | measured, same, one file at a time |"
+    lines.append("| expand (AST / tokens) | %s | %s | measured, the same run as the parse row: one "
+                 "file's tokens are the parse phase's peak, and expansion is the same unit |"
                  % (fmt(f["windows"].get("expand"), 2), fmt(f["parse_stream_mib"], 3)))
     lines.append("| lower into the store | %s | %s | measured, `experiments/flat-store` arenas |"
                  % (fmt(f["windows"].get("lower"), 2), fmt(f["store_mib"], 3)))
@@ -298,7 +299,7 @@ def block(f):
     lines.append("| row the budget is written in | MiB at 1,000,000 lines | basis |")
     lines.append("|---|---:|---|")
     lines.append("| one file's parse, token buffer included | %s | measured, `%s`: the whole crate's "
-                 "stream peak, which is its largest file |"
+                 "stream peak, whose largest single file dominates it |"
                  % (fmt(f["parse_stream_mib"], 3), f["parse_crate"]))
     lines.append("| the flat store, every arena reserved | %s | measured: %s MB of arenas, both artifacts agreeing |"
                  % (fmt(f["store_mib"], 3), fmt(f["arenas_mb"], 2)))
@@ -392,8 +393,8 @@ def block(f):
                  "+ the module tree + the dependency index |" % fmt(f["ingest_stage"], 3))
     lines.append("| type check and MIR | %s | the ingest stage + the impl index + one body |"
                  % fmt(f["typeck_stage"], 3))
-    lines.append("| codegen | %s | the same, plus one item's IR and one per-item index "
-                 "(the instance set) |" % fmt(f["codegen_stage"], 3))
+    lines.append("| codegen | %s | the ingest stage + the impl index + one item's IR + one per-item "
+                 "index (the instance set) |" % fmt(f["codegen_stage"], 3))
     lines.append("| **peak** | **%s MiB = %s MB** | the codegen stage |"
                  % (fmt(f["peak"], 3), fmt(f["peak_mb"], 2)))
     lines.append("")

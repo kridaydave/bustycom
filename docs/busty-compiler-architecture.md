@@ -326,7 +326,7 @@ single character of drift; the rows that are judgement say so where they print.
 | window | rustc at 1M (MB) | this design at 1M (MiB) | row's basis |
 |---|---:|---:|---|
 | lex + parse | 1.70 | 6.553 | measured, `experiments/syn-cost` (one file at a time) |
-| expand (AST / tokens) | 1,424.20 | 6.553 | measured, same, one file at a time |
+| expand (AST / tokens) | 1,424.20 | 6.553 | measured, the same run as the parse row: one file's tokens are the parse phase's peak, and expansion is the same unit |
 | lower into the store | 355.50 | 80.197 | measured, `experiments/flat-store` arenas |
 | resolve | 347.90 | 2.0 | judgement: module tree + def map, ≤ 2 MiB |
 | type check | 659.40 | 132.971 | derived: the ingest stage + the impl index + one body |
@@ -336,7 +336,7 @@ single character of drift; the rows that are judgement say so where they print.
 
 | row the budget is written in | MiB at 1,000,000 lines | basis |
 |---|---:|---|
-| one file's parse, token buffer included | 6.553 | measured, `regex-automata-0.4.19`: the whole crate's stream peak, which is its largest file |
+| one file's parse, token buffer included | 6.553 | measured, `regex-automata-0.4.19`: the whole crate's stream peak, whose largest single file dominates it |
 | the flat store, every arena reserved | 80.197 | measured: 84.09 MB of arenas, both artifacts agreeing |
 | *of which* HIR, at 16 B per node | 52.18 MB | measured, `real-source.json` 1M row |
 | *of which* bodies | 9.13 MB | measured, same |
@@ -415,7 +415,7 @@ Stages, because phases compose rather than add:
 |---|---:|---|
 | ingest (parse, expand, lower, resolve) | 129.602 | the measured front half (fresh-context arm) + the module tree + the dependency index |
 | type check and MIR | 132.971 | the ingest stage + the impl index + one body |
-| codegen | 171.682 | the same, plus one item's IR and one per-item index (the instance set) |
+| codegen | 171.682 | the ingest stage + the impl index + one item's IR + one per-item index (the instance set) |
 | **peak** | **171.682 MiB = 180.02 MB** | the codegen stage |
 
 Against the two numbers that are not measurements of the design:
