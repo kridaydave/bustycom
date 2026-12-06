@@ -33,8 +33,9 @@ pub(crate) struct Failure {
 }
 
 thread_local! {
-    /// The identifier strings this expansion has handed out, by the id the client
-    /// sees. Ident equality is by id, so the table never reuses an id.
+    /// The identifier strings this host process has handed out, by the id the
+    /// client sees. One table for the host's lifetime, not one per expansion:
+    /// ident equality is by id, so an id is never reused and nothing is freed.
     static SYMBOLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Set by [`refuse`] so a panic that came from *this* host can be told apart
     /// from one that came from the macro, which is the difference between a coded

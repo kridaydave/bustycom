@@ -231,20 +231,27 @@ impl ProcMacroCrate {
     ///
     /// # Safety
     ///
-    /// The caller must have accepted loading the code in `path` into this
-    /// process. A dylib runs arbitrary code when it is loaded and whenever one of
-    /// its macros is expanded, exactly as linking it would; `path` must come from
-    /// the same trust boundary as the build's other inputs (`--extern`, a build
-    /// script's output), never from data a crate under compilation controls.
+    /// The caller must own both preconditions; neither is checked here, and a
+    /// violation can crash this process or corrupt it silently:
     ///
-    /// The declaration slice this reads is valid only under three conditions,
-    /// each checked or guaranteed here: the symbol exists with rustc's documented
-    /// shape (`*const &'static [ProcMacro]`, written by the `proc-macro` crate's
-    /// own attribute expansion); the dylib was built by a compiler whose
-    /// `proc_macro` version matches this process's, i.e. the same sysroot
-    /// (`rustc_release()` is recorded beside every measurement for that reason);
-    /// and the library outlives the slice, which this type enforces by owning the
-    /// `Library` and never unloading it.
+    /// - **The code in `path` may run in this process.** A dylib runs arbitrary
+    ///   code at load and again on every expansion, exactly as linking it would.
+    ///   `path` must come from the same trust boundary as the build's other
+    ///   inputs (`--extern`, a build script's output), never from data a crate
+    ///   under compilation controls.
+    /// - **The dylib was built by the same rustc generation as this host.** The
+    ///   declaration slice is read through the `proc_macro` crate's ABI, which is
+    ///   version-locked: a dylib built by a different release can abort the host
+    ///   on expansion, or expand and misbehave with no diagnostic at all. Nothing on
+    ///   this path verifies the dylib's release — the symbol shape is checked and
+    ///   the release is recorded in the measurement, but the compiler cannot read
+    ///   a release out of the dylib's protocol, so the caller carries the pin.
+    ///   `docs/proc-macro-hosting.md` states this as a limit.
+    ///
+    /// What is checked here: the declarations symbol exists with rustc's
+    /// documented shape (`*const &'static [ProcMacro]`), it is not null, and the
+    /// library outlives the slice — this type owns the `Library` and never unloads
+    /// it while `decls` is reachable.
     pub unsafe fn load(path: &Path) -> Result<ProcMacroCrate, MacroError> {
         let bytes = std::fs::read(path).map_err(|e| {
             MacroError::new(ErrorCode::Io, format!("could not read {}: {e}", path.display()))
@@ -266,8 +273,9 @@ impl ProcMacroCrate {
         })?;
         // SAFETY: `symbol` was found in this dylib's own bytes and carries rustc's
         // declaration prefix, so the slot is a `&'static [ProcMacro]` written by
-        // the `proc-macro` crate for exactly this purpose; the dylib's msg matches
-        // this process's `proc_macro` because both come from one sysroot.
+        // the `proc-macro` crate for exactly this purpose. That the slot's
+        // `ProcMacro` layout matches this process's `proc_macro` is the caller's
+        // precondition (same rustc generation), not something checked here.
         let decls: &'static [proc_macro::bridge::client::ProcMacro] = unsafe {
             let slot = lib.get::<*const &'static [proc_macro::bridge::client::ProcMacro]>(symbol.as_bytes()).map_err(|e| {
                 MacroError::new(ErrorCode::Load, format!("`{symbol}` in {} is not a declaration slot: {e}", path.display()))

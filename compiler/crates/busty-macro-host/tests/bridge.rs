@@ -152,3 +152,21 @@ fn the_process_transport_reports_a_panic_as_a_coded_refusal() {
     let tokens = host.expand_derive(common::fixture(), "Greeting", "struct Greeter;").expect("the host is alive");
     assert!(tokens.contains("hello from Greeter"), "{tokens}");
 }
+
+/// `measure` gates the artifact on its exit status, so a stage that could not do
+/// its work must not exit 0. A dylib that will not load is the repro: the reading
+/// is still printed (so a failure is diagnosable), `expansions` is 0, an `error`
+/// names the load, and the status is non-zero.
+#[test]
+fn a_measure_stage_that_expanded_nothing_exits_non_zero() {
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_busty-macro-host"));
+    let output = std::process::Command::new(&binary)
+        .args(["measure", "--stage", "expand", "--dylib", "/nonexistent/libnope.so"])
+        .output()
+        .expect("the host runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reading = busty_macro_host::json::parse_object(stdout.trim()).expect("the reading is still printed");
+    assert_eq!(busty_macro_host::json::field(&reading, "expansions"), Some("0"));
+    assert!(busty_macro_host::json::field(&reading, "error").is_some(), "{stdout}");
+    assert!(!output.status.success(), "a zero-expansion stage exited 0: {stdout}");
+}

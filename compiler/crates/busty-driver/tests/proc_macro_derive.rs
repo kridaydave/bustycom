@@ -263,3 +263,75 @@ fn a_missing_host_binary_is_a_coded_refusal_not_a_silent_fallback() {
     assert!(stderr.contains("BUSTY004"), "{stderr}");
     assert!(stderr.contains("/nonexistent/busty-macro-host"), "{stderr}");
 }
+
+#[test]
+fn a_derive_that_returns_a_deriving_struct_is_expanded_to_a_fixpoint() {
+    let dylib = common::fixture();
+    let build = Invocation::new("chain", "#[derive(Chain)]\nstruct Outer;\n")
+        .with_extern("hello_derive", dylib)
+        .with(&["--emit=link"])
+        .run();
+    let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
+    // Without the fixpoint the nested `#[derive(Greeting)]` never expands, so
+    // nothing defines `main` and the binary crate is refused (E0601). The build
+    // succeeding is half the evidence; the printed name is the other half.
+    assert!(build.status.success(), "the build failed:\n{stderr}");
+    let binary = std::env::temp_dir()
+        .join(format!("bustyc-derive-{}-chain", std::process::id()))
+        .join("out/derive_case-x");
+    let run = Command::new(&binary).output().expect("the built program runs");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Inner\n");
+}
+
+#[test]
+fn a_derive_that_never_stops_producing_derives_is_refused_at_the_bound() {
+    let dylib = common::fixture();
+    let invocation = Invocation::new(
+        "looping",
+        "#[derive(Loop)]\nstruct Outer;\nfn main() { println!(\"unreachable\"); }\n",
+    )
+    .with_extern("hello_derive", dylib)
+    .with(&["--emit=metadata"]);
+    let output = invocation.run();
+    assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
+    let stderr = invocation.stderr(&output);
+    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("`Loop`"), "{stderr}");
+    assert!(stderr.contains("`hello_derive`"), "{stderr}");
+    assert!(stderr.contains("without a bound"), "{stderr}");
+}
+
+#[test]
+fn a_derive_that_prints_to_stdout_still_expands() {
+    let dylib = common::fixture();
+    let build = Invocation::new("chatty", "#[derive(Chatty)]\nstruct Greeter;\n")
+        .with_extern("hello_derive", dylib)
+        .with(&["--emit=link"])
+        .run();
+    let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
+    // The macro writes "chatty says hi" lines onto the host's stdout, the same
+    // pipe the answers arrive on; a client that reads the next line as its
+    // answer reports the host as gone while it is alive.
+    assert!(build.status.success(), "the build failed:\n{stderr}");
+    assert!(!stderr.contains("host"), "the macro's output was read as the host's answer:\n{stderr}");
+    let binary = std::env::temp_dir()
+        .join(format!("bustyc-derive-{}-chatty", std::process::id()))
+        .join("out/derive_case-x");
+    let run = Command::new(&binary).output().expect("the built program runs");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Chatty\n");
+}
+
+#[test]
+fn a_derive_that_writes_a_lot_to_stderr_does_not_hang_the_host() {
+    let dylib = common::fixture();
+    let build = Invocation::new("noisy", "#[derive(Noisy)]\nstruct Greeter;\n")
+        .with_extern("hello_derive", dylib)
+        .with(&["--emit=link"])
+        .run();
+    assert!(build.status.success(), "the build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+    let binary = std::env::temp_dir()
+        .join(format!("bustyc-derive-{}-noisy", std::process::id()))
+        .join("out/derive_case-x");
+    let run = Command::new(&binary).output().expect("the built program runs");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Noisy\n");
+}

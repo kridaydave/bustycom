@@ -18,7 +18,9 @@ expansion of a dylib the real rustc built:
   ./scripts/macro_host_cost.py --write            # measure, write the artifact, render the page
   ./scripts/macro_host_cost.py                    # check the committed page against the artifact
   ./scripts/macro_host_cost.py --check
-  ./scripts/macro_host_cost.py --mutate           # ... and require every number in it to be gated
+  ./scripts/macro_host_cost.py --mutate           # ... and require every number in it to be gated:
+                                                  #     each rendered number, and each artifact
+                                                  #     value the block is rendered from
   ./scripts/macro_host_cost.py --text
 
 Exit 0 when the page re-derives and no mutation passes, 2 on any disagreement, 4
@@ -56,6 +58,13 @@ BEGIN = "<!-- macro-host-cost (rendered from compiler/slice/macro-host-cost.json
 END = "<!-- /macro-host-cost -->"
 
 STAGES = ["empty", "load", "expand", "expand5", "process"]
+# The stages that run inside one process and are compared with each other. The
+# child-process stage is a different population, so it cannot bound their deltas.
+IN_PROCESS = ["empty", "load", "expand", "expand5"]
+SPREAD_BASIS = "the in-process stages (empty, load, expand, expand5); the child-process stage is one population away and does not bound their deltas"
+# What each stage's name claims it did. A row that expanded fewer times is a
+# stage that did not do its work, and the artifact must not carry it.
+EXPECTED_EXPANSIONS = {"empty": 0, "load": 0, "expand": 1, "expand5": 5, "process": 1}
 REPS = 7
 
 
@@ -86,8 +95,20 @@ def require_readings(artifact):
     if not stages:
         raise NoSubject("the artifact records no stage: a measurement of nothing is not a measurement")
     for stage in stages:
+        name = stage.get("stage")
+        if name not in EXPECTED_EXPANSIONS:
+            raise NoSubject("stage %r is not a hosting stage" % name)
         if not stage.get("vm_hwm_kb"):
-            raise NoSubject("stage %r carries no reading" % stage.get("stage"))
+            raise NoSubject("stage %r carries no reading" % name)
+        # A stage that exits 0 without doing its work is a green result wearing a
+        # reading: an `expand` row with zero expansions is a measurement of nothing.
+        expected = EXPECTED_EXPANSIONS[name]
+        if stage.get("expansions") != expected:
+            raise NoSubject(
+                "stage %r expanded %r time(s), not %d: the stage did not do the work it names"
+                % (name, stage.get("expansions"), expected))
+        if stage.get("error"):
+            raise NoSubject("stage %r recorded an error: %r" % (name, stage["error"]))
     if not artifact.get("derived"):
         raise NoSubject("the artifact carries no derived row: nothing to render")
     for row in artifact["derived"]:
@@ -134,13 +155,18 @@ def derived_row(artifact, name):
 
 
 def spread(artifact):
-    """The widest between-run spread of one stage's peak, in kB.
+    """The widest between-run spread of one *in-process* stage's peak, in kB.
 
     `VmHWM` is a peak the kernel may lower under reclaim and this host is busy, so a
     difference between two stages smaller than this is not a measurement: the block
-    prints it as `≤ spread` rather than as a number it cannot defend.
+    prints it as `≤ spread` rather than as a number it cannot defend. The spread is
+    taken from the stages the deltas are between — `empty`, `load`, `expand`,
+    `expand5`, all one process each — and never from the child-process stage, which
+    is a different population and would bound nothing about them.
     """
-    return max(max(row["vm_hwm_kb"]) - min(row["vm_hwm_kb"]) for row in artifact["stages"])
+    return max(
+        max(row["vm_hwm_kb"]) - min(row["vm_hwm_kb"])
+        for row in artifact["stages"] if row["stage"] in IN_PROCESS)
 
 
 def reading(row):
@@ -163,7 +189,7 @@ def render(artifact):
     expand5 = median("vm_hwm_kb", "expand5", artifact)
     process = median("vm_hwm_kb", "process", artifact)
     resident = median("vm_rss_kb", "expand", artifact)
-    load_delta = derived_row(artifact, "the dylib in the compiler's own peak")["value"]
+    load_delta = derived_row(artifact, "loading the dylib into a compiler-shaped process")["value"]
 
     lines = []
     lines.append("### Hosting cost, measured on `%s`" % host["hostname"])
@@ -189,7 +215,9 @@ def render(artifact):
         lines.append("| %s | %d | %d |" % (
             label, median("vm_hwm_kb", stage, artifact), median("vm_rss_kb", stage, artifact)))
     lines.append("")
-    spread_kb = spread(artifact)
+    # The artifact records the spread and each row records whether it is inside
+    # it, so the block cannot widen or narrow its own bound.
+    spread_kb = artifact["spread_kb"]
     lines.append("| reading | value | unit | from |")
     lines.append("|---|---:|---|---|")
     for row in artifact["derived"]:
@@ -198,18 +226,21 @@ def render(artifact):
     lines.append("| a child host's peak, one expansion | %d | kB | `process` |" % process)
     lines.append("")
     lines.extend(textwrap.wrap(
-        "A delta at or below the between-run spread prints as the spread with `≤` (the widest single "
-        "stage's spread here is %d kB): the host reports `noise.level: %s`, and a difference smaller "
-        "than the instrument's own spread is not a measurement. That is why the expansion rows read "
-        "as a bound and the dylib row does not." % (spread_kb, noise["level"]),
+        "A delta at or below the between-run spread prints as the spread with `≤` (the spread here is "
+        "%d kB, taken from the four in-process stages — `empty`, `load`, `expand`, `expand5` — because "
+        "they are the population those deltas are between; the child-process row is one population "
+        "away and bounds nothing about them): the host reports `noise.level: %s`, and a difference "
+        "smaller than the instrument's own spread is not a measurement. That is why the expansion rows "
+        "read as a bound and the loading row does not." % (spread_kb, noise["level"]),
         width=100))
     lines.append("")
     lines.extend(textwrap.wrap(
-        "The choice follows the two numbers it is a choice between: **in-process**, the dylib adds "
-        "%d kB to a peak the memory budget is written in, and a macro that aborts takes the compiler "
-        "with it; **process**, the compiler's rows are untouched and a child peaks at %d kB, with a "
-        "compiler that reads a coded refusal off the pipe when the child dies. That is the trade this "
-        "build takes." % (load_delta, process),
+        "The choice follows the two numbers it is a choice between: **in-process**, loading the dylib "
+        "into a compiler-shaped process adds %d kB — the *delta* is what transfers to the compiler's "
+        "peak, not this binary's absolute floor — and a macro that aborts takes the compiler with it; "
+        "**process**, the compiler's rows are untouched and a child peaks at %d kB, with a compiler "
+        "that reads a coded refusal off the pipe when the child dies. That is the trade this build "
+        "takes." % (load_delta, process),
         width=100))
     lines.append("")
     return "\n".join(lines)
@@ -233,26 +264,83 @@ def check_page(page, artifact):
     return None
 
 
+def artifact_mutations(artifact):
+    """The artifact with one published value changed, one mutation at a time.
+
+    The block is rendered from the artifact, so a renderer that ignores a field
+    (or a page that stopped re-deriving) passes every text mutation. These change
+    the artifact itself — each stage's readings, each derived value and its
+    within-spread flag, the recorded spread, and the two noise strings — and the
+    page must fail the check against every one of them.
+    """
+    for index, stage in enumerate(artifact["stages"]):
+        for key in ("vm_hwm_kb", "vm_rss_kb"):
+            copy = json.loads(json.dumps(artifact))
+            copy["stages"][index][key] = [value + 1000 for value in copy["stages"][index][key]]
+            yield "stage %s %s +1000" % (stage["stage"], key), copy
+    for index, row in enumerate(artifact["derived"]):
+        copy = json.loads(json.dumps(artifact))
+        copy["derived"][index]["value"] = row["value"] + 1
+        yield "derived %r +1" % row["name"], copy
+        copy = json.loads(json.dumps(artifact))
+        copy["derived"][index]["within_spread"] = not row["within_spread"]
+        yield "derived %r within_spread flipped" % row["name"], copy
+    copy = json.loads(json.dumps(artifact))
+    copy["spread_kb"] = artifact["spread_kb"] + 1
+    yield "spread_kb +1", copy
+    copy = json.loads(json.dumps(artifact))
+    copy["noise"]["level"] = "quiet"
+    yield "noise.level quiet", copy
+    copy = json.loads(json.dumps(artifact))
+    copy["noise"]["claimable"] = not artifact["noise"]["claimable"]
+    yield "noise.claimable flipped", copy
+
+
 def mutate(artifact):
-    """Edit one published number at a time and require the check to catch it."""
+    """Edit one published thing at a time and require the check to catch it.
+
+    Two populations: a number in the rendered block (something the renderer
+    wrote), and a value in the artifact the block is rendered from (something the
+    renderer read). The second is what a renderer that ignores a field fails.
+    """
     page = read_page()
     rendered = render(artifact)
-    numbers = list(re.finditer(r"(?<![\w.])\d+(?![\w.])", rendered))
-    tried = 0
-    caught = 0
+    text_tried = 0
+    text_caught = 0
     problems = []
-    for match in numbers:
+    begin = page.find(BEGIN)
+    end = page.find(END)
+    for match in re.finditer(r"(?<![\w.])\d+(?![\w.])", rendered):
         value = int(match.group(0))
         edited_rendered = rendered[:match.start()] + str(value + 1) + rendered[match.end():]
-        begin = page.find(BEGIN)
-        end = page.find(END)
         edited_page = page[:begin + len(BEGIN)] + "\n" + edited_rendered + "\n" + page[end:]
-        tried += 1
+        text_tried += 1
         if check_page(edited_page, artifact) is not None:
-            caught += 1
+            text_caught += 1
         else:
             problems.append("a mutation of %r passed" % match.group(0))
-    return tried, caught, problems
+    artifact_tried = 0
+    artifact_caught = 0
+    for label, mutated in artifact_mutations(artifact):
+        try:
+            require_readings(mutated)
+        except NoSubject as e:
+            problems.append("the %s mutation is not a valid artifact: %s" % (label, e))
+            continue
+        artifact_tried += 1
+        if check_page(page, mutated) is not None:
+            artifact_caught += 1
+        else:
+            problems.append("a mutation of the artifact (%s) left the page passing" % label)
+    return {
+        "tried": text_tried + artifact_tried,
+        "caught": text_caught + artifact_caught,
+        "text_tried": text_tried,
+        "text_caught": text_caught,
+        "artifact_tried": artifact_tried,
+        "artifact_caught": artifact_caught,
+        "problems": problems,
+    }
 
 
 def run(command, **kwargs):
@@ -314,11 +402,18 @@ def stage_reading(stage, dylib, reps):
         row = json.loads(done.stdout)
         if row["vm_hwm_kb"] <= 0:
             raise SystemExit("stage %s reported no peak resident set" % stage)
+        # `measure` exits non-zero for a stage that did not do its work, so a
+        # reading here that expanded fewer times than its name claims is a defect
+        # in the host rather than in the measurement; refuse it either way.
+        if row.get("expansions") != EXPECTED_EXPANSIONS[stage] or row.get("error"):
+            raise SystemExit(
+                "stage %s expanded %r time(s) and reported %r: not the work it names"
+                % (stage, row.get("expansions"), row.get("error")))
         readings.append(row["vm_hwm_kb"])
         rss.append(row["vm_rss_kb"])
         wall.append(row["wall_ns"] / 1e6)
     return {"stage": stage, "vm_hwm_kb": readings, "vm_rss_kb": rss, "wall_ms": wall,
-            "rustc": row.get("rustc")}
+            "expansions": EXPECTED_EXPANSIONS[stage], "error": None, "rustc": row.get("rustc")}
 
 
 def process_reading(dylib, reps):
@@ -333,15 +428,20 @@ def process_reading(dylib, reps):
             [HOST, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True,
         )
-        request = {"op": "derive", "dylib": dylib, "kind": "derive", "name": "Greeting", "input": "struct Greeter;"}
+        request = {"seq": 0, "op": "derive", "dylib": dylib, "kind": "derive", "name": "Greeting",
+                   "input": "struct Greeter;"}
         answer, _ = child.communicate(json.dumps(request) + "\n")
         wall.append((time.monotonic() - started) * 1e3)
-        row = json.loads(answer.strip().splitlines()[0])
-        if not row.get("ok") or not row.get("peak_vm_hwm_kb"):
-            raise SystemExit("the host refused the process measurement: %r" % row)
+        # The answer is the line carrying this request's id, whatever else the
+        # expansion printed on the same pipe.
+        row = next((json.loads(line) for line in answer.splitlines()
+                    if line.startswith("{") and '"seq":0' in line), None)
+        if not row or not row.get("ok") or not row.get("peak_vm_hwm_kb"):
+            raise SystemExit("the host refused the process measurement: %r" % (row or answer))
         readings.append(row["peak_vm_hwm_kb"])
         rss.append(row.get("vm_rss_kb") or row["peak_vm_hwm_kb"])
-    return {"stage": "process", "vm_hwm_kb": readings, "vm_rss_kb": rss, "wall_ms": wall}
+    return {"stage": "process", "vm_hwm_kb": readings, "vm_rss_kb": rss, "wall_ms": wall,
+            "expansions": EXPECTED_EXPANSIONS["process"], "error": None}
 
 
 def doctor():
@@ -378,9 +478,15 @@ def measure(reps=REPS):
     expand = int(statistics.median(stages[2]["vm_hwm_kb"]))
     expand5 = int(statistics.median(stages[3]["vm_hwm_kb"]))
     process = int(statistics.median(stages[4]["vm_hwm_kb"]))
-    wall_load = int(statistics.median(stages[1]["wall_ms"]))
-    wall_expand = int(statistics.median(stages[2]["wall_ms"]))
-    spread_kb = max(max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"]) for stage in stages)
+    # Rounded, not truncated: a 4.6 ms median printed as 4 ms is a number the
+    # measurement did not produce.
+    wall_load = int(round(statistics.median(stages[1]["wall_ms"])))
+    wall_expand = int(round(statistics.median(stages[2]["wall_ms"])))
+    # The spread bounds deltas between the in-process stages, so it is taken from
+    # those and never from the child-process stage, one population away.
+    spread_kb = max(
+        max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
+        for stage in stages if stage["stage"] in IN_PROCESS)
     within = lambda delta: abs(delta) <= spread_kb
     expansion_delta = expand - load
     five_delta = expand5 - expand
@@ -407,8 +513,9 @@ def measure(reps=REPS):
         "reps": reps,
         "stages": stages,
         "spread_kb": spread_kb,
+        "spread_basis": SPREAD_BASIS,
         "derived": [
-            {"name": "the dylib in the compiler's own peak", "value": load - empty, "unit": "kB",
+            {"name": "loading the dylib into a compiler-shaped process", "value": load - empty, "unit": "kB",
              "from": "`load` − `empty`", "label": "measured", "within_spread": within(load - empty)},
             {"name": "one expansion above the loaded dylib",
              "value": spread_kb if within(expansion_delta) else expansion_delta, "unit": "kB",
@@ -489,12 +596,22 @@ def main(argv=None):
             emit({"ok": False, "reason": reason}, lambda d: "FAIL: %s" % d["reason"])
             return 2
         if args.mutate:
-            tried, caught, problems = mutate(artifact)
-            ok = not problems and tried >= 10
-            emit({"ok": ok, "mutations_tried": tried, "mutations_caught": caught, "problems": problems},
-                 lambda d: "%d/%d mutations caught%s" % (
-                     d["mutations_caught"], d["mutations_tried"],
-                     "" if d["ok"] else "\n" + "\n".join(d["problems"] or ["too few numbers to gate"])))
+            summary = mutate(artifact)
+            ok = not summary["problems"] and summary["text_tried"] >= 10 and summary["artifact_tried"] >= 10
+            emit({
+                "ok": ok,
+                "mutations_tried": summary["tried"],
+                "mutations_caught": summary["caught"],
+                "text_mutations_tried": summary["text_tried"],
+                "text_mutations_caught": summary["text_caught"],
+                "artifact_mutations_tried": summary["artifact_tried"],
+                "artifact_mutations_caught": summary["artifact_caught"],
+                "problems": summary["problems"],
+            }, lambda d: "%d/%d mutations caught (%d/%d rendered text, %d/%d artifact values)%s" % (
+                d["mutations_caught"], d["mutations_tried"],
+                d["text_mutations_caught"], d["text_mutations_tried"],
+                d["artifact_mutations_caught"], d["artifact_mutations_tried"],
+                "" if d["ok"] else "\n" + "\n".join(d["problems"] or ["too few mutations to gate"])))
             return 0 if ok else 2
         emit({"ok": True}, lambda d: "ok: the block re-derives from the artifact")
         return 0

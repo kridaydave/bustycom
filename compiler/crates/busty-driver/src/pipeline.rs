@@ -570,7 +570,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
 
     // A variadic signature is a fact the def row has no bit for, so it is refused
-    // here rather than dropped: `fn main(...)` built and printed before this.
+    // here rather than dropped: `fn main(...)` built and printed before this. The
+    // scan reads the list lowering just consumed, the items a derive produced
+    // included: one a derive made is as variadic as one written in the file.
     let variadic: Vec<Span> = parsed
         .items
         .iter()
@@ -834,27 +836,37 @@ fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
     })
 }
 
+/// How many derive expansions one compilation may run before the fixpoint is
+/// treated as non-terminating. A derive that emits a struct carrying the same
+/// derive is legal and expands to a fixpoint; one that does it forever is refused
+/// here rather than expanded without a bound.
+const DERIVE_EXPANSION_BOUND: usize = 64;
+
 /// Expand every `#[derive(…)]` in the item list, appending the items the derives
-/// produce. A failing derive is a diagnostic, never a dropped item: the run stops
-/// at the first phase that refused, so nothing is compiled around a macro that
-/// did not answer.
+/// produce — and expanding those too, because a derive may return an item that
+/// itself carries a derive. Each produced item that carries derives joins the
+/// worklist, so the pass runs to a fixpoint rather than reading the source once;
+/// `DERIVE_EXPANSION_BOUND` caps it, and a run that reaches the cap is refused
+/// (`BUSTY003`, naming the macro and its crate) instead of expanding unrolled.
+/// A failing derive is a diagnostic, never a dropped item: the run stops at the
+/// first phase that refused, so nothing is compiled around a macro that did not
+/// answer.
 fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) {
-    let requests: Vec<(Vec<Derive>, String)> = items
-        .iter()
-        .filter_map(|item| match &item.data {
-            ItemData::Struct(structure) if !structure.derives.is_empty() => {
-                Some((structure.derives.clone(), structure.input.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    if requests.is_empty() {
+    let carried = |item: &ItemTree| match &item.data {
+        ItemData::Struct(structure) if !structure.derives.is_empty() => {
+            Some((structure.derives.clone(), structure.input.clone()))
+        }
+        _ => None,
+    };
+    let mut worklist: std::collections::VecDeque<(Vec<Derive>, String)> =
+        items.iter().filter_map(carried).collect();
+    if worklist.is_empty() {
         return;
     }
     // A derive with no proc-macro crate linked is a missing dependency, not a
     // macro that answered nothing: refused by name rather than dropped.
     if !inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) {
-        for (derives, _) in &requests {
+        for (derives, _) in &worklist {
             for derive in derives {
                 diags.error(
                     Code::UNSUPPORTED,
@@ -869,15 +881,38 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
         return;
     }
     let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return };
-    let mut produced: Vec<ItemTree> = Vec::new();
-    for (derives, input) in requests {
+    let mut expanded = 0usize;
+    while let Some((derives, input)) = worklist.pop_front() {
         for derive in derives {
-            if let Some(mut made) = expand_one(&mut macros, &derive, &input, diags) {
-                produced.append(&mut made);
+            if expanded == DERIVE_EXPANSION_BOUND {
+                diags.error(
+                    Code::MACRO_FAILED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` from crate `{}` was still producing items that carry derives after {DERIVE_EXPANSION_BOUND} expansions: refusing rather than expanding without a bound",
+                        derive.path,
+                        deriver_crate(&mut macros, &derive)
+                    ),
+                );
+                return;
+            }
+            expanded += 1;
+            if let Some(made) = expand_one(&mut macros, &derive, &input, diags) {
+                for item in &made {
+                    if let Some(again) = carried(item) {
+                        worklist.push_back(again);
+                    }
+                }
+                items.extend(made);
             }
         }
     }
-    items.extend(produced);
+}
+
+/// The crate that declares `derive`, for a diagnostic that must name it even
+/// though no expansion happened.
+fn deriver_crate(macros: &mut crate::macros::ProcMacros, derive: &Derive) -> String {
+    macros.resolve(derive).map(|resolved| resolved.krate).unwrap_or_else(|_| "unknown".to_owned())
 }
 
 /// One derive: resolve it to its crate, ask the host, parse the tokens.
@@ -1357,6 +1392,25 @@ mod tests {
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file.
         assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
+    }
+
+    /// A variadic parameter is refused by name. The gate used to read the item
+    /// list *after* it had been moved out, so it saw nothing and `fn f(...)` built
+    /// the variadic signature rustc rejects; this test is why that cannot return.
+    #[test]
+    fn a_variadic_parameter_is_refused_by_name() {
+        for source in [
+            "fn f(...) {}\nfn main() { println!(\"x\"); }",
+            "fn main(...) { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = &s.diags.items()[0];
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains("variadic"), "{source}: {}", first.message);
+        }
     }
 
     /// A construct the slice does not support stops at type checking with a coded

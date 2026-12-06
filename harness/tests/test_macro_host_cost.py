@@ -30,6 +30,22 @@ FIXTURE = os.path.join(ROOT, "compiler", "slice", "derive", "src", "lib.rs")
 PAGE = os.path.join(ROOT, "docs", "proc-macro-hosting.md")
 
 STAGES = ["empty", "load", "expand", "expand5", "process"]
+IN_PROCESS = ["empty", "load", "expand", "expand5"]
+# What each stage's name claims: a row that expanded fewer times is a stage that
+# did not do its work, and it must not be accepted as a reading.
+EXPECTED_EXPANSIONS = {"empty": 0, "load": 0, "expand": 1, "expand5": 5, "process": 1}
+# A bare number with a unit is a measurement wherever it sits on the page.
+NUMBER_WITH_UNIT = re.compile(r"(?<![\w§.])(\d+(?:\.\d+)?)\s?(kB|MB|GB|ms|\u00b5s|us|ns|%)")
+
+
+def measured_numbers(text):
+    """Every reading-shaped number in `text`: `724 kB`, `5.4 MB`, `13 ms`, `3%`.
+
+    Codes (`BUSTY002`), section numbers (`§3`) and identifiers (`proc_macro2`)
+    are not readings: a digit inside a word, after a section sign or after a dot is
+    part of a name, not a measurement of its own.
+    """
+    return [match.group(0) for match in NUMBER_WITH_UNIT.finditer(text)]
 
 
 def run(*args):
@@ -78,8 +94,35 @@ class HostingBlockTest(unittest.TestCase):
         result = run("--mutate")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         summary = json.loads(result.stdout)
-        self.assertEqual(summary["mutations_caught"], summary["mutations_tried"], "a mutation of the block passed the check")
-        self.assertGreater(summary["mutations_tried"], 10, "the block publishes too few numbers for the gate to mean anything")
+        self.assertEqual(summary["mutations_caught"], summary["mutations_tried"], "a mutation passed the check")
+        self.assertGreater(summary["text_mutations_tried"], 10, "the block publishes too few numbers for the gate to mean anything")
+        self.assertEqual(summary["text_mutations_caught"], summary["text_mutations_tried"])
+        # ... and the artifact itself, not just the text a renderer wrote from it:
+        # a renderer that ignores a field passes every text mutation. Mutating
+        # every `load` reading by +1000 is the one that used to pass.
+        self.assertGreater(summary["artifact_mutations_tried"], 10, "the artifact carries too few values for the gate to mean anything")
+        self.assertEqual(summary["artifact_mutations_caught"], summary["artifact_mutations_tried"],
+                         "a mutation of the artifact left the page passing: %r" % (summary["problems"],))
+
+    def test_a_stage_that_expanded_nothing_is_refused(self):
+        # The repro from review: `measure --stage expand --dylib /nonexistent`
+        # printed `expansions: 0` with an `error` and exited 0, and the gate
+        # accepted the row. Written into a copy of the real artifact so the rest
+        # of it is valid and only the expansions are wrong.
+        data = artifact()
+        for stage in data["stages"]:
+            if stage["stage"] == "expand":
+                stage["expansions"] = 0
+                stage["error"] = "host/io: could not read /nonexistent/libnope.so"
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(data, f)
+            broken = f.name
+        try:
+            result = run("--check", "--out", broken)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("did not do the work", result.stdout)
+        finally:
+            os.unlink(broken)
 
     def test_an_empty_artifact_fails_the_check(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
@@ -124,20 +167,27 @@ class ArtifactIntentTest(unittest.TestCase):
             self.assertEqual(len(stage["vm_rss_kb"]), data["reps"], stage["stage"])
             for reading in stage["vm_hwm_kb"]:
                 self.assertGreater(reading, 0, "a zero peak is a stage that never ran")
+            # The row records what the stage did, not only what it weighed.
+            self.assertEqual(stage["expansions"], EXPECTED_EXPANSIONS[stage["stage"]], stage["stage"])
+            self.assertIsNone(stage["error"], stage["stage"])
         self.assertEqual(seen, STAGES, "every hosting option was measured, in the documented order")
         self.assertGreater(data["subject"]["dylib_bytes"], 100_000, "the measured dylib is a real debug dylib")
 
     def test_each_derived_row_is_arithmetic_on_the_stages(self):
         data = artifact()
         medians = {stage["stage"]: int(statistics.median(stage["vm_hwm_kb"])) for stage in data["stages"]}
-        spread = max(max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"]) for stage in data["stages"])
+        # The bound is the in-process population's, not the child-process stage's:
+        # that stage is one population away from the deltas it would bound.
+        spread = max(max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
+                     for stage in data["stages"] if stage["stage"] in IN_PROCESS)
         self.assertEqual(data["spread_kb"], spread)
+        self.assertIn("in-process stages", data["spread_basis"])
         rows = {row["name"]: row for row in data["derived"]}
 
         def expected(delta):
             return spread if abs(delta) <= spread else delta
 
-        dylib = rows["the dylib in the compiler's own peak"]
+        dylib = rows["loading the dylib into a compiler-shaped process"]
         self.assertEqual(dylib["value"], expected(medians["load"] - medians["empty"]))
         one = rows["one expansion above the loaded dylib"]
         self.assertEqual(one["value"], expected(medians["expand"] - medians["load"]))
@@ -162,11 +212,18 @@ class ArtifactIntentTest(unittest.TestCase):
             page = f.read()
         begin = page.index("<!-- macro-host-cost")
         end = page.index("<!-- /macro-host-cost -->")
-        outside = (page[:begin] + page[end:]).split()
+        outside = page[:begin] + page[end:]
         # Outside the block the page names codes, section numbers and crate names;
-        # it states no measurement there, so no reading escapes the gate.
-        measured = [word for word in outside if word.replace(",", "").isdigit()]
-        self.assertEqual(measured, [], "a number outside the block is a claim nothing re-derives: %r" % measured)
+        # it states no measurement there, so no reading escapes the gate. The four
+        # needles are present so the empty result below is a pass over them, not a
+        # page that happened to avoid them.
+        for preserved in ("§3", "BUSTY002", "E0554", "proc_macro2"):
+            self.assertIn(preserved, outside, "the page no longer carries %r: the exemption is untested" % preserved)
+        measured = measured_numbers(outside)
+        self.assertEqual(measured, [], "a reading outside the block is a claim nothing re-derives: %r" % measured)
+        # ... and the detector is real: a bare reading put outside the block fails.
+        for needle in ("5.4 MB", "724 kB", "13 ms", "3%"):
+            self.assertTrue(measured_numbers(outside + "\n" + needle), "the check cannot see %r" % needle)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,10 @@
 //! the proof that the item crossed the bridge), and the other exports are the
 //! named failure modes requirement 4 lists — a panic, an unimplemented API, output
 //! that does not parse, and output the compiler cannot compile. None of them is a
-//! mock: each is a real `#[proc_macro_derive]` dylib built by rustc.
+//! mock: each is a real `#[proc_macro_derive]` dylib built by rustc. `Chain`,
+//! `Loop`, `Chatty` and `Noisy` are the expansion-phase ones: a derive that emits
+//! a derive (a fixpoint, and one with none), and a macro that writes to stdout or
+//! to a lot of stderr while it runs.
 
 use proc_macro::{Ident, Span, TokenStream, TokenTree};
 
@@ -60,6 +63,40 @@ pub fn garbage(_input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Fields)]
 pub fn fields(_input: TokenStream) -> TokenStream {
     "struct Inner { x: u8 }".parse().expect("a struct is tokens")
+}
+
+/// Returns a struct that carries a derive itself, so the compiler has to expand
+/// the nested one to a fixpoint: `Chain` on a struct yields `Inner` deriving
+/// `Greeting`, whose `main` prints the nested name.
+#[proc_macro_derive(Chain)]
+pub fn chain(_input: TokenStream) -> TokenStream {
+    "#[derive(Greeting)] struct Inner;".parse().expect("an item with a derive is tokens")
+}
+
+/// Returns a struct carrying *itself*: expansion has no fixpoint, and the
+/// compiler must refuse at its bound rather than expand without one.
+#[proc_macro_derive(Loop)]
+pub fn looping(_input: TokenStream) -> TokenStream {
+    "#[derive(Loop)] struct Inner;".parse().expect("an item with a derive is tokens")
+}
+
+/// Prints to stdout while expanding. The host answers on the same pipe, so a
+/// client that reads a line as its answer is reading the macro's own output.
+#[proc_macro_derive(Chatty)]
+pub fn chatty(_input: TokenStream) -> TokenStream {
+    println!("chatty says hi");
+    println!("chatty says hi again");
+    "fn main() { println!(\"hello from Chatty\"); }".parse().expect("the derive's own output parses")
+}
+
+/// Writes far more to stderr than a pipe buffer holds: a client that pipes
+/// stderr and never drains it hangs the macro here.
+#[proc_macro_derive(Noisy)]
+pub fn noisy(_input: TokenStream) -> TokenStream {
+    for i in 0..20_000 {
+        eprintln!("noisy line {i} of a derive that will not stop talking");
+    }
+    "fn main() { println!(\"hello from Noisy\"); }".parse().expect("the derive's own output parses")
 }
 
 /// An attribute macro, to prove a wrong kind is refused by kind.

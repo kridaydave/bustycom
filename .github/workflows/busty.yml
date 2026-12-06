@@ -38,6 +38,13 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install the rustc release `compiler/rust-toolchain.toml` pins
+        # The proc-macro bridge is version-locked, and both `./busty selftest`
+        # (whose Python tests measure the host) and `(cd compiler && cargo test)`
+        # build against that release. Installed here, once, at the top of the job,
+        # so neither relies on rustup downloading it mid-run; the version is read
+        # from the pin rather than named here.
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)" --profile minimal
       - run: ./busty selftest --json
 
       - name: Gate the compatibility inventory page against its artifact
@@ -83,12 +90,12 @@ jobs:
         # unstable `proc_macro` bridge, and cargo only reads the config beside the
         # directory it runs in. Every other crate in the workspace stays stable.
         # `compiler/rust-toolchain.toml` pins the rustc release whose bridge the host
-        # speaks; the install line reads that pin instead of naming the version here.
+        # speaks; the selftest job installs that pin before anything runs, so both
+        # this step and `./busty selftest` use it.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
           clang --version | head -1
-          rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)" --profile minimal
           (cd compiler && cargo test)
           ./experiments/syn-cost/scripts/check_render.py --mutate
 

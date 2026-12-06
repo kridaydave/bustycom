@@ -78,7 +78,23 @@ struct ServeHost {
 }
 
 impl ServeHost {
+    /// Answer one request line, with the request's own `seq` echoed back.
+    ///
+    /// The macro under expansion writes to this process's stdout, so a line on
+    /// the pipe is not necessarily an answer: the id is how the client tells its
+    /// answer from whatever the macro printed.
     fn handle(&mut self, line: &str) -> String {
+        let seq = json::parse_object(line)
+            .and_then(|fields| json::field(&fields, "seq").and_then(|value| value.parse::<u64>().ok()))
+            .unwrap_or(0);
+        let mut answer = self.dispatch(line);
+        if answer.starts_with('{') {
+            answer.insert_str(1, &format!("\"seq\":{seq},"));
+        }
+        answer
+    }
+
+    fn dispatch(&mut self, line: &str) -> String {
         let Some(fields) = json::parse_object(line) else {
             return failure(&MacroError::new(ErrorCode::Io, "the request is not a JSON object"));
         };
@@ -247,8 +263,20 @@ impl Options {
 }
 
 /// One stage of the hosting measurement, in its own process.
+///
+/// The reading is printed either way, so a failed stage still says what it did;
+/// the exit status is what `scripts/macro_host_cost.py` gates on. A stage that
+/// could not load the dylib, or expanded fewer times than its name claims, exits
+/// non-zero: a zero-expansion `expand` row is a stage that did nothing, and a
+/// measurement of nothing is not a measurement.
 fn measure(options: Options) {
     let started = std::time::Instant::now();
+    let expected = match options.stage.as_str() {
+        "empty" | "load" => 0,
+        "expand" => 1,
+        "expand5" => 5,
+        _ => unreachable!("stage was checked"),
+    };
     let dylib_bytes = options
         .dylib
         .as_ref()
@@ -266,12 +294,7 @@ fn measure(options: Options) {
         match loaded {
             Err(why) => error = Some(why),
             Ok(krate) => {
-                let count = match options.stage.as_str() {
-                    "load" => 0,
-                    "expand" => 1,
-                    "expand5" => 5,
-                    _ => unreachable!("stage was checked"),
-                };
+                let count = expected;
                 for _ in 0..count {
                     match krate.expand_derive(&options.macro_name, &options.input) {
                         Ok(tokens) => {
@@ -309,6 +332,17 @@ fn measure(options: Options) {
     }
     out.push('}');
     println!("{out}");
+    let failed = match &error {
+        Some(why) => Some(why.sentence()),
+        None if expansions != expected => Some(format!(
+            "the stage asks for {expected} expansion(s) and produced {expansions}"
+        )),
+        None => None,
+    };
+    if let Some(reason) = failed {
+        eprintln!("busty-macro-host: measure --stage {} failed: {reason}", options.stage);
+        std::process::exit(1);
+    }
 }
 
 fn hostname() -> String {

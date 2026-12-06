@@ -7,6 +7,17 @@
 //! cannot open, ends the *child*, and the compiler reports a coded refusal naming
 //! the macro and crate. In-process loading is cheaper and can kill the compiler,
 //! so it is available for measurement and never the default.
+//!
+//! The pipe is not private to this protocol. A macro under expansion shares the
+//! child's stdout and may print; on stderr it may print a great deal, and a pipe
+//! nobody drains fills and hangs the macro mid-write. So every request carries a
+//! `seq` the host echoes on its answer, and the client skips lines that are not
+//! that answer (bounded, so a macro that never stops printing is still a refusal
+//! rather than a hang); the child's stderr goes to `/dev/null`, because a panic
+//! reaches the compiler through the protocol, not through the macro's stderr.
+//!
+//! There is no per-expansion timeout, matching rustc: a macro that loops forever
+//! hangs the compiler that invoked it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -47,8 +58,9 @@ impl Request {
         }
     }
 
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"op\":");
+    /// The request as one line, tagged with the id the answer must echo.
+    pub fn to_json(&self, seq: u64) -> String {
+        let mut out = format!("{{\"seq\":{seq},\"op\":");
         out.push_str(&json::quote(match self.op {
             Op::List => "list",
             Op::Derive => "derive",
@@ -88,7 +100,22 @@ pub struct Response {
     pub error: Option<MacroError>,
 }
 
+/// How many lines the client reads past before calling the host lost in its own
+/// output. A macro that prints thousands of lines is tolerated; one that prints
+/// without end is a refusal naming the host, not a compiler that hangs.
+const MAX_SKIPPED_LINES: usize = 4096;
+
 impl Response {
+    /// The answer to request `seq`, or `None` when the line is not one: a macro's
+    /// own `println!` is on the same pipe, and it is not a protocol message.
+    pub fn parse_for(line: &str, seq: u64) -> Option<Response> {
+        let fields = json::parse_object(line)?;
+        match json::field(&fields, "seq").and_then(|value| value.parse::<u64>().ok()) {
+            Some(found) if found == seq => Response::parse(line),
+            _ => None,
+        }
+    }
+
     pub fn parse(line: &str) -> Option<Response> {
         let fields = json::parse_object(line)?;
         let ok = json::field(&fields, "ok") == Some("true");
@@ -133,6 +160,8 @@ pub struct HostProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// The id the next request carries; answers echo it.
+    seq: u64,
 }
 
 impl HostProcess {
@@ -144,7 +173,9 @@ impl HostProcess {
             .arg("serve")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // Drained by nobody, a piped stderr fills and the macro blocks on its
+            // next `eprintln!`; a macro's panic is carried by the protocol instead.
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
                 MacroError::new(
@@ -154,7 +185,7 @@ impl HostProcess {
             })?;
         let stdin = child.stdin.take().expect("a piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("a piped stdout"));
-        Ok(HostProcess { path: binary.to_owned(), child, stdin, stdout })
+        Ok(HostProcess { path: binary.to_owned(), child, stdin, stdout, seq: 0 })
     }
 
     pub fn path(&self) -> &Path {
@@ -162,20 +193,36 @@ impl HostProcess {
     }
 
     pub fn request(&mut self, request: &Request) -> Result<Response, MacroError> {
-        let line = request.to_json();
+        self.seq += 1;
+        let seq = self.seq;
+        let line = request.to_json(seq);
         if let Err(e) = writeln!(self.stdin, "{line}").and_then(|_| self.stdin.flush()) {
             return Err(self.died(format!("could not write to the host: {e}")));
         }
+        let mut skipped = 0usize;
         let mut answer = String::new();
-        match self.stdout.read_line(&mut answer) {
-            Ok(0) => Err(self.died("the host exited without answering".to_owned())),
-            Ok(_) => Response::parse(answer.trim_end()).ok_or_else(|| {
-                MacroError::new(
-                    ErrorCode::HostExited,
-                    format!("the host answered something that is not a response object: {:?}", answer.trim_end()),
-                )
-            }),
-            Err(e) => Err(self.died(format!("could not read from the host: {e}"))),
+        loop {
+            answer.clear();
+            match self.stdout.read_line(&mut answer) {
+                Ok(0) => return Err(self.died("the host exited without answering".to_owned())),
+                Ok(_) => {
+                    if let Some(response) = Response::parse_for(answer.trim_end(), seq) {
+                        return Ok(response);
+                    }
+                    skipped += 1;
+                    if skipped > MAX_SKIPPED_LINES {
+                        return Err(MacroError::new(
+                            ErrorCode::HostExited,
+                            format!(
+                                "the proc-macro host `{}` printed more than {MAX_SKIPPED_LINES} lines without answering request {seq}: \
+                                 a macro on the pipe wrote over the protocol",
+                                self.path.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => return Err(self.died(format!("could not read from the host: {e}"))),
+            }
         }
     }
 
@@ -229,12 +276,22 @@ mod tests {
     #[test]
     fn a_request_round_trips_through_the_line_protocol() {
         let request = Request::derive("/tmp/libhello_derive.so", "Greeting", "struct Greeter;");
-        let fields = json::parse_object(&request.to_json()).expect("a flat object");
+        let fields = json::parse_object(&request.to_json(7)).expect("a flat object");
+        assert_eq!(json::field(&fields, "seq"), Some("7"));
         assert_eq!(json::field(&fields, "op"), Some("derive"));
         assert_eq!(json::field(&fields, "dylib"), Some("/tmp/libhello_derive.so"));
         assert_eq!(json::field(&fields, "kind"), Some("derive"));
         assert_eq!(json::field(&fields, "name"), Some("Greeting"));
         assert_eq!(json::field(&fields, "input"), Some("struct Greeter;"));
+    }
+
+    #[test]
+    fn a_line_without_the_requests_seq_is_not_its_answer() {
+        let answer = "{\"seq\":12,\"ok\":true,\"tokens\":\"fn main () { }\"}";
+        assert!(Response::parse_for(answer, 12).is_some(), "the answer to request 12 was not recognised");
+        assert!(Response::parse_for(answer, 11).is_none(), "an answer to another request was accepted");
+        assert!(Response::parse_for("chatty says hi", 12).is_none(), "a macro's own println! was read as an answer");
+        assert!(Response::parse_for("{\"ok\":true}", 12).is_none(), "an untagged object was read as an answer");
     }
 
     #[test]
