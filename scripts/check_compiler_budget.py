@@ -177,7 +177,7 @@ def facts():
     # dependency image stays live for the next item that needs it.
     resolve_mib = 2.0
     ingest_stage = ingest_mib + resolve_mib + metadata_mib
-    typeck_stage = composed_fresh + resolve_mib + coherence_mib + metadata_mib
+    typeck_stage = ingest_stage + coherence_mib + body_mib
     codegen_stage = composed_fresh + resolve_mib + coherence_mib + metadata_mib + mono_mib
     peak = max(codegen_stage, typeck_stage, ingest_stage)
     # The two levers that would close the gap, priced as subtractions from the peak.
@@ -242,7 +242,7 @@ def facts():
         "bpl": bpl,
         "hold_1m_mb": bpl * 1000000.0 / MB,
         "parse_stream_mib": syn["real"]["peak_live_bytes"] / MIB,
-        "parse_file_mib": stream_top["max_file_live_bytes"] / MIB,
+        "parse_file_mib": stream_top["max_file_growth_bytes"] / MIB,
         "parse_tier_files": stream_top["files"],
         "parse_crate": syn["real"]["crate"],
         "parse_lines_1m": 1000000,
@@ -297,7 +297,8 @@ def block(f):
     lines.append("")
     lines.append("| row the budget is written in | MiB at 1,000,000 lines | basis |")
     lines.append("|---|---:|---|")
-    lines.append("| one file's parse, token buffer included | %s | measured, `%s`, largest real file |"
+    lines.append("| one file's parse, token buffer included | %s | measured, `%s`: the whole crate's "
+                 "stream peak, which is its largest file |"
                  % (fmt(f["parse_stream_mib"], 3), f["parse_crate"]))
     lines.append("| the flat store, every arena reserved | %s | measured: %s MB of arenas, both artifacts agreeing |"
                  % (fmt(f["store_mib"], 3), fmt(f["arenas_mb"], 2)))
@@ -389,9 +390,9 @@ def block(f):
     lines.append("|---|---:|---|")
     lines.append("| ingest (parse, expand, lower, resolve) | %s | the measured front half + the module tree "
                  "+ the dependency index |" % fmt(f["ingest_stage"], 3))
-    lines.append("| type check and MIR | %s | the composed arm + the module tree + the impl index + the "
-                 "dependency index |" % fmt(f["typeck_stage"], 3))
-    lines.append("| codegen | %s | the same, plus the feed's item index and the instance set |"
+    lines.append("| type check and MIR | %s | the ingest stage + the impl index + one body |"
+                 % fmt(f["typeck_stage"], 3))
+    lines.append("| codegen | %s | the same, plus one per-item index (the instance set) |"
                  % fmt(f["codegen_stage"], 3))
     lines.append("| **peak** | **%s MiB = %s MB** | the codegen stage |"
                  % (fmt(f["peak"], 3), fmt(f["peak_mb"], 2)))
@@ -429,7 +430,8 @@ def block(f):
     lines.append("| `feed.json` | 100k | batch slope | %s MiB per 1,000 items |" % fmt(f["batch_slope"], 4))
     lines.append("| `syn-cost.json` | 100k, 500k | holding a parsed crate | %s B per source line |" % fmt(f["bpl"], 1))
     lines.append("| `syn-cost.json` | 1M | holding a parsed crate, carried | %s MB |" % fmt(f["hold_1m_mb"], 2))
-    lines.append("| `syn-cost.json` | 500k | one file at a time, largest file | %s MiB |" % fmt(f["parse_file_mib"], 3))
+    lines.append("| `syn-cost.json` | 500k | the worst single file's growth above the run's high-water mark | %s MiB |"
+                 % fmt(f["parse_file_mib"], 3))
     lines.append("| `syn-cost.json` | 500k | the 500k tier's source | %s bytes over 4,287 files |" % fmt(
         [r for r in json.load(open(os.path.join(ROOT, "experiments/syn-cost/results/syn-cost.json")))["rows"] if r["arm"] == "stream"][-1]["source_bytes"], 0))
     lines.append("| `syn-cost.json` | real crate | `%s`: source bytes / largest file | %s / %s |"

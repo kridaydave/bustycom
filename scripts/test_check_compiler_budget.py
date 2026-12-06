@@ -96,13 +96,26 @@ class BudgetCheck(unittest.TestCase):
     def test_the_gate_runs_in_the_job_every_merge_waits_on(self):
         with open(WORKFLOW) as f:
             workflow = f.read()
-        # The exact command line, not a substring: the first version of this test
-        # matched `--mutate` and passed a job whose `--json` the checker rejected.
-        self.assertIn("./scripts/check_compiler_budget.py --mutate --json", workflow)
-        self.assertIn("python3 scripts/test_check_compiler_budget.py -v", workflow)
-        # Under `selftest`, the job the crew's merge bar names, not a job of its own.
-        selftest = workflow.split("selftest:", 1)[1]
-        self.assertIn("check_compiler_budget.py --mutate --json", selftest.split("memory:", 1)[0])
+        # The step's own `run:` lines, whole, rather than a substring of them: the
+        # first version of this test matched `--mutate` and passed a job whose
+        # `--json` the checker rejected, and appending ` --write` to the line
+        # passed the second version while the gate rewrote the page instead of
+        # checking it.
+        self.assertIn("check_compiler_budget.py", workflow)
+        block = workflow.split("check_compiler_budget.py", 1)[0]
+        start = block.rindex("\n      - name:") + 1
+        step = workflow[start:]
+        step = step[:step.index("\n      - name:", 1)]
+        run_at = step.index("run: |")
+        body = step[run_at + len("run: |"):]
+        commands = [line.strip() for line in body.splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(
+            commands,
+            ["./scripts/check_compiler_budget.py --mutate --json",
+             "python3 scripts/test_check_compiler_budget.py -v"],
+            "the gate step must be exactly the checked commands, nothing appended")
+        # And under `selftest`, the job the crew's merge bar names.
+        self.assertIn("check_compiler_budget.py", workflow.split("selftest:", 1)[1].split("memory:", 1)[0])
 
 
 if __name__ == "__main__":

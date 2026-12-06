@@ -89,8 +89,8 @@ What it costs, measured (`experiments/syn-cost`, both arms over the same trees):
   own expanded-AST row. Any design that parses a crate and then lowers it is dead
   on that number alone.
 - **one file at a time** costs 6.553 MiB at its peak over a real crate of
-  2,706,051 source bytes, with the largest single file at 0.617 MiB on the
-  500k tier. The per-file cost is the file, and this is the only reason a `syn`
+  2,706,051 source bytes, and the worst single file on the 500k tier adds
+  0.383 MiB above the run's previous high-water mark. The per-file cost is the file, and this is the only reason a `syn`
   front end is affordable.
 - the structures themselves: `syn::Item` is 352 B, `syn::Expr` 176 B, `syn::Stmt`
   352 B, `syn::Type` 224 B, `syn::Attribute` 256 B, `syn::Signature` 288 B, and
@@ -329,14 +329,14 @@ single character of drift; the rows that are judgement say so where they print.
 | expand (AST / tokens) | 1,424.20 | 6.553 | measured, same, one file at a time |
 | lower into the store | 355.50 | 80.197 | measured, `experiments/flat-store` arenas |
 | resolve | 347.90 | 2.0 | judgement: module tree + def map, ≤ 2 MiB |
-| type check | 659.40 | 164.775 | derived: store + coherence index + one body |
+| type check | 659.40 | 132.904 | derived: store + coherence index + one body |
 | MIR + borrowck | 2,018.70 | 0.196 | measured, `experiments/mir-split` (one body) |
 | monomorphisation | 994.40 | 6.907 | measured rate, `experiments/target-shape` index |
 | resident when codegen starts | 6,093.50 | 171.682 | derived: the stage peaks below |
 
 | row the budget is written in | MiB at 1,000,000 lines | basis |
 |---|---:|---|
-| one file's parse, token buffer included | 6.553 | measured, `regex-automata-0.4.19`, largest real file |
+| one file's parse, token buffer included | 6.553 | measured, `regex-automata-0.4.19`: the whole crate's stream peak, which is its largest file |
 | the flat store, every arena reserved | 80.197 | measured: 84.09 MB of arenas, both artifacts agreeing |
 | *of which* HIR, at 16 B per node | 52.18 MB | measured, `real-source.json` 1M row |
 | *of which* bodies | 9.13 MB | measured, same |
@@ -414,8 +414,8 @@ Stages, because phases compose rather than add:
 | stage | MiB at 1,000,000 lines | what is resident |
 |---|---:|---|
 | ingest (parse, expand, lower, resolve) | 129.535 | the measured front half + the module tree + the dependency index |
-| type check and MIR | 164.775 | the composed arm + the module tree + the impl index + the dependency index |
-| codegen | 171.682 | the same, plus the feed's item index and the instance set |
+| type check and MIR | 132.904 | the ingest stage + the impl index + one body |
+| codegen | 171.682 | the same, plus one per-item index (the instance set) |
 | **peak** | **171.682 MiB = 180.02 MB** | the codegen stage |
 
 Against the two numbers that are not measurements of the design:
@@ -443,7 +443,7 @@ Carried rows, read from the prototypes in this repository at the rung named:
 | `feed.json` | 100k | batch slope | 6.0210 MiB per 1,000 items |
 | `syn-cost.json` | 100k, 500k | holding a parsed crate | 1,413.8 B per source line |
 | `syn-cost.json` | 1M | holding a parsed crate, carried | 1,413.84 MB |
-| `syn-cost.json` | 500k | one file at a time, largest file | 0.617 MiB |
+| `syn-cost.json` | 500k | the worst single file's growth above the run's high-water mark | 0.383 MiB |
 | `syn-cost.json` | 500k | the 500k tier's source | 12,720,336 bytes over 4,287 files |
 | `syn-cost.json` | real crate | `regex-automata-0.4.19`: source bytes / largest file | 2,706,051 / 221,142 |
 
@@ -584,9 +584,9 @@ sysroot metadata reader (`core::fmt`, `Display`), trait selection, allocation, a
 a `std` link line. Everything between those two slices is the work this document
 is a skeleton for.
 
-The workspace as shipped compiles an **empty** crate through all eleven phases and
-links zero objects, and it refuses a crate with a function in it at type checking
-with `BUSTY001`. That is the honest state: the order is real, the semantics are
+The workspace as shipped compiles an **empty library** crate through all eleven
+phases — the link step runs with nothing to link, which is what an empty library
+is — and it refuses a crate with a function in it at type checking with `BUSTY001`. That is the honest state: the order is real, the semantics are
 not there yet.
 
 ## 13. Risks, each with its earliest signal

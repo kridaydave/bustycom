@@ -279,7 +279,16 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if inv.emit.metadata {
         let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: 0 };
         let bytes = busty_meta::write_meta(&index);
-        let path = crate::cli::output_path(inv, &inv.file_names()[0]);
+        // The `.rmeta`'s own name, not the first name `--print file-names` prints:
+        // cargo looks up the artifact it asked for, and that is not the rlib.
+        let names = inv.file_names();
+        let name = names
+            .iter()
+            .find(|n| n.ends_with(".rmeta"))
+            .or_else(|| names.first())
+            .cloned()
+            .unwrap_or_else(|| format!("lib{}.rmeta", inv.crate_name));
+        let path = crate::cli::output_path(inv, &name);
         if let Err(e) = std::fs::write(&path, bytes) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
             return finish(s, &objects);
@@ -295,6 +304,19 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
     if inv.emit.link {
         s.trace.push(Phase::Link);
+        if objects.is_empty() {
+            // Nothing was emitted, so there is nothing for the linker to do. A
+            // library is that: metadata and no objects. A binary is not — `cc`
+            // would fail with "no input files" and nobody would learn why.
+            if inv.crate_types.contains(&crate::cli::CrateType::Bin) {
+                s.diags.error(
+                    Code::NOT_BUILT,
+                    Span::DUMMY,
+                    "a binary crate needs a main function, and no object was emitted for one",
+                );
+            }
+            return finish(s, &objects);
+        }
         let out = inv
             .output
             .clone()
@@ -407,12 +429,13 @@ mod tests {
         let mut argv: Vec<OsString> = vec![
             "--crate-name".into(),
             "hello".into(),
-            "--crate-type".into(),
-            "bin".into(),
             "--edition=2024".into(),
             "--out-dir".into(),
             std::env::temp_dir().to_string_lossy().into_owned().into(),
         ];
+        if !extra.contains("--crate-type") {
+            argv.extend([OsString::from("--crate-type"), OsString::from("bin")]);
+        }
         argv.extend(extra.split_whitespace().map(OsString::from));
         argv.push(path.as_os_str().to_owned());
         parse_args(argv).expect("the invocation parses")
@@ -423,11 +446,46 @@ mod tests {
     #[test]
     fn an_empty_crate_runs_the_documented_order() {
         let path = write_crate("");
-        let inv = inv_for(&path, "--emit=metadata,link");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata,link");
         let mut s = session_with(&inv);
         let status = compile(&inv, &mut s);
         assert_eq!(status, Status::Success);
         assert_eq!(s.trace, PHASE_ORDER.to_vec(), "the phases ran in the documented order");
+    }
+
+    /// An empty *binary* is not a success: there is no main to link, and `cc`
+    /// saying "no input files" is not a diagnostic anyone can act on.
+    #[test]
+    fn an_empty_binary_refuses_at_the_link_step() {
+        let path = write_crate("");
+        let inv = inv_for(&path, "--crate-type bin --emit=link");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(s.trace.last(), Some(&Phase::Link));
+        assert!(s.diags.items()[0].message.contains("main"));
+    }
+
+    /// `--emit=metadata` writes the file cargo will look for, which is the
+    /// `.rmeta`, not the first name `--print file-names` lists.
+    #[test]
+    fn metadata_is_written_under_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("bustyc-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_crate("");
+        let inv = parse_args(vec![
+            "--crate-name".into(),
+            "w".into(),
+            "--crate-type".into(),
+            "lib".into(),
+            "--emit=metadata".into(),
+            "--out-dir".into(),
+            dir.to_string_lossy().into_owned().into(),
+            path.as_os_str().to_owned(),
+        ])
+        .unwrap();
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success);
+        assert!(dir.join("libw.rmeta").exists(), "expected libw.rmeta in {}", dir.display());
     }
 
     /// A crate with one function reaches type checking and stops there with a
