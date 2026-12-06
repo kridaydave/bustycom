@@ -455,10 +455,19 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // before any body runs. Half a crate compiled is worse than none: a `struct`
     // this compiler cannot lay out would make every function that touches it
     // wrong, and the build would say nothing.
+    // Item-level macros are left to expansion, which has already refused them by
+    // name; every other non-function item is refused here, once.
     let unsupported: Vec<(Span, &'static str)> = parsed
         .items
         .iter()
-        .filter(|item| item.kind != busty_syntax::ItemKind::Fn)
+        .filter(|item| {
+            !matches!(
+                item.kind,
+                busty_syntax::ItemKind::Fn
+                    | busty_syntax::ItemKind::MacroDef
+                    | busty_syntax::ItemKind::MacroCall
+            )
+        })
         .map(|item| (item.span, item.kind.describe()))
         .collect();
     if !unsupported.is_empty() {

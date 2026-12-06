@@ -397,14 +397,12 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
         if arg.starts_with("-Z") && arg.len() > 2 {
             return Err(usage("unstable options (`-Z`) are not implemented".to_owned()));
         }
-        // A lint level, either glued (`-Wwarnings`, which cargo's probe passes) or
-        // separate (`-W warnings`). No lint of this compiler's can fire yet, and
-        // `--cap-lints allow` is honoured trivially, so the level is recorded by
-        // being accepted and has nothing to apply to.
-        if arg.len() > 2 && ["-A", "-W", "-D", "-F"].iter().any(|flag| arg.starts_with(flag)) {
-            if arg.as_bytes()[1].is_ascii_uppercase() {
-                continue;
-            }
+        // A lint level glued to its value (`-Wwarnings`, which cargo's probe
+        // passes); the separate form is handled with the other flags below. No
+        // lint of this compiler's can fire yet and `--cap-lints allow` is honoured
+        // trivially, so the level is accepted and has nothing to apply to.
+        if arg.len() > 2 && matches!(arg.as_bytes()[1], b'A' | b'W' | b'D' | b'F') {
+            continue;
         }
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with('-') => (flag.to_owned(), Some(value.to_owned())),
