@@ -170,19 +170,19 @@ pub fn run(root: &Path, shape: Shape, bundle_path: &Path) -> Result<VerifyOutcom
         // definition on those rows, and the count is reported below.
         let mut group: Vec<(u8, u32, u32, u32, u32)> = Vec::new();
         while let Some((_, node)) = nodes.peek() {
-            if !group.is_empty() && node.kind == flat_store::HirKind::Item {
+            if !group.is_empty() && node.kind() == flat_store::HirKind::Item {
                 break;
             }
             let (_, node) = nodes.next().expect("peeked");
-            if node.def.raw() != index as u32 {
+            if node.def().raw() != index as u32 {
                 out.store_misgrouped_nodes += 1;
             }
             group.push((
-                node.kind as u8,
+                node.kind() as u8,
                 node.span.lo,
                 node.span.width as u32,
                 node.span.file as u32,
-                node.def.raw(),
+                node.def().raw(),
             ));
         }
         let seen = group.len();

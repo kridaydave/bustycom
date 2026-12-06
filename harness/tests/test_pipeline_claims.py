@@ -50,9 +50,12 @@ def root_budget_problems(text, data):
     join_mb = round(join["composed_mib"] * measure.MB_PER_MIB, 2)
     fresh_mb = round(fresh["composed_mib"] * measure.MB_PER_MIB, 2)
     ingest_mb = round(join["ingest_mib"] * measure.MB_PER_MIB, 2)
+    # A row that lands under the target is printed as under, not as a negative over:
+    # the sign is the claim, and "-10.40 MB over" reads as the opposite of what it is.
+    over = join_mb - measure.TARGET_MB
+    under = measure.TARGET_MB - fresh_mb
     want = ["**%.2f MB**" % join_mb, "**%.2f MB**" % fresh_mb,
-            "**%.2f and %.2f MB over**" % (join_mb - measure.TARGET_MB,
-                                           fresh_mb - measure.TARGET_MB),
+            "**%.2f MB over and %.2f MB under**" % (over, under),
             "ingest+lower alone is %.2f MB" % ingest_mb]
     return [w for w in want if w not in text]
 
@@ -80,13 +83,13 @@ class PipelineClaims(unittest.TestCase):
         self.assertTrue(check_render.figures(body), "the block publishes no figures")
         start = text.index(measure.BLOCK_BEGIN)
         start = text.index(chr(10), start) + 1
-        edited = text[:start] + body.replace("65.527", "65.528", 1) + text[start + len(body):]
+        edited = text[:start] + body.replace("64.555", "64.556", 1) + text[start + len(body):]
         path = os.path.join("/tmp", "pipeline-hand-mutated-%s.md" % os.getpid())
         with open(path, "w") as f:
             f.write(edited)
         try:
             self.assertTrue(check_render.compare(path, self.data, self.carried),
-                            "an edited 65.527 passed the check")
+                            "an edited 64.555 passed the check")
         finally:
             os.unlink(path)
 
@@ -96,7 +99,7 @@ class PipelineClaims(unittest.TestCase):
     def test_the_root_readme_budget_bullets_rederive(self):
         text = check_render.read_text(ROOT_README)
         self.assertEqual(root_budget_problems(text, self.data), [])
-        edited = text.replace("**179.72 MB**", "**179.73 MB**", 1)
+        edited = text.replace("**166.97 MB**", "**167.97 MB**", 1)
         self.assertNotEqual(edited, text, "the README no longer prints the composed reading")
         self.assertTrue(root_budget_problems(edited, self.data),
                         "an edited 1m budget figure passed")

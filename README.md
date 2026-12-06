@@ -126,10 +126,13 @@ wall time, paired, on a busy host where the ratios are the only claimable form �
   item, and every object's sha256 equal to `codegen-feed`'s on the same bundle. What is still missing
   is a standalone arm — `codegen-feed`'s own largest rung is 250k, 62.2 MiB against a batch peak of
   325.8 MiB (CF-1, CF-5), and its two-point slope is a fit, not a prediction (CF-2).
-- **The 1M budget is measured, and it does not close.** Composed in one process at 1M the pipeline
-  reads **179.72 MB** with one reused LLVM context and **152.35 MB** with a fresh context per item,
-  against the 150 MB internal target — **29.72 and 2.35 MB over** — and the store is the term that
-  decides it: ingest+lower alone is 118.73 MB (PI-8, `experiments/pipeline/results/pipeline.json`).
+- **The 1M budget is measured, and it closes on the arm the design specifies.** Composed in one
+  process at 1M the pipeline reads **166.97 MB** with one reused LLVM context and **139.60 MB** with a
+  fresh context per item, against the 150 MB internal target — **16.97 MB over and 10.40 MB under**.
+  The reused-context arm is not the design, since it holds LLVM's per-module context table. On the
+  fresh-context arm the target is met, and the store is the term that decided it: **ingest+lower alone is 106.06 MB**
+  and the store's own arenas are 71.06 MB of the 150, with the HIR node packed from 16 B to 12 B
+  worth 13.05 MB (PI-8 to PI-10, `experiments/pipeline/results/pipeline.json`).
 - **The monomorphisation floor is not removed by a per-item feed.** A per-item pipeline removes
   543.34 MB of the 994.43 MB window (54.6%); the other **451.09 MB (45.4%)** is still created and kept,
   and is only paid one item's body at a time rather than every item's at once (MW-5, MW-12 to MW-15).

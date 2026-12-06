@@ -8,7 +8,7 @@ flat-bundle and equiv experiment READMEs (§3–§5), the seven experiments adde
 baseline (§6), then the programme figures quoted outside them (§7). Every experiment directory in the
 repository has its own rows.
 
-**Master at audit time:** `1b726a9d` (#53, 2026-12-06, with #52's README rewrite — the README is now the rustc-rebuild project's own text, not a results page — on top of #50's committed, gated `docs/e1-dictionary-cost.md` and #51's blanket-impl ladder, and of #48, #47, #46, #45, #44, #43, #41, #39, #38–#30, #29, #27 and #28). **Host:** the device `poopmachine`
+**Master at audit time:** `1b726a9d` (#53, 2026-12-06, and `2e326a6c` (#54, which re-homed the README's 27 numbers under `results/report.md`) — §12 was audited at the head of `capy/shrink-the-store`, rebased onto `8c52e567` after #55, #56 and #57 landed; with #52's README rewrite — the README is now the rustc-rebuild project's own text, not a results page — on top of #50's committed, gated `docs/e1-dictionary-cost.md` and #51's blanket-impl ladder, and of #48, #47, #46, #45, #44, #43, #41, #39, #38–#30, #29, #27 and #28). **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -615,6 +615,48 @@ fails on a character of drift and on any prose figure the block does not hold; i
 | SC-2 | one file at a time costs the file and not the crate: streaming peak 0.567 MiB at 100k and 1.025 MiB at 500k of live allocation | same artifact, `stream` rows | **measured** | same |
 | SC-3 | the front end's own structures: `syn::Item` 352 B, `syn::Expr` 176 B, `syn::Stmt` 352 B, `syn::Type` 224 B, `proc_macro2::TokenTree` 32 B | same artifact, `sizes` rows (`size_of` on syn 2.0.119) | **measured** | `./experiments/syn-cost/target/release/syn-cost sizes` |
 
+## 12. The packed HIR node, and every published row it moved (`capy/shrink-the-store`)
+
+The store's largest row was a 16-byte node: `kind: u8`, three bytes of alignment padding, a
+`Span` (8), a `DefId` (4). The kind now rides in the definition word's low three bits, so the
+node is 12 B and the padding is gone. Nothing else in the store changed: the store digest is
+byte-identical to the committed one at all three rungs (`8a7b9b98…` at 1m), and every row below
+`hir` is the same bytes as before, row for row.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| C2-1 | the store's seven rows at 1m, folded: **0.07 / 9.13 / 39.14 / 3.41 / 0.00 / 14.00 / 5.31 = 71.06 MB** reserved (67.17 held), where the same rows read **0.07 / 9.13 / 52.18 / 3.41 / 0.00 / 14.00 / 5.31 = 84.10** at 16 B a node | `experiments/pipeline/results/pipeline.json` → `summary.per_rung[tier=1m].arms.join.store_rows`, and `harness/tests/fixtures/claims/real-source.json` → `points[label=1m].reserved_by_row` | measured at 1,000,000 lines (3,261,385 HIR nodes) | `python3 -c "import json;d=json.load(open('experiments/pipeline/results/pipeline.json'));r=[x for x in d['summary']['per_rung'] if x['lines']==1000000][0]['arms']['join'];[print(k,v['reserved']/1e6) for k,v in r['store_rows'].items()]"` |
+| C2-2 | the HIR row is **39.14 MB over 3,261,385 nodes at 12 B**, of which **26.09** is the span and **13.05** the packed kind/definition word; the same nodes at 16 B were **52.18 MB**, so the pack is **13.05 MB** | same artifact: `store_arenas.hir.entries`, `store_hir_node_bytes`, `store_rows.hir` | measured | same command, `store_arenas['hir']` |
+| C2-3 | path-row reserved **91,574,620 B**, HIR **59,664,372 B** (4,972,031 x 12), was 111,462,744 / 79,552,496 | `experiments/store-peak/peak.json` `fingerprint`; `experiments/frontend-1m/store-1m.json` `point` | measured | `python3 -c "import json;print(json.load(open('experiments/store-peak/peak.json'))['fingerprint'])"` |
+| C2-4 | the tier fit's four rows: **74.01 / 74.40 / 94.54 / 94.93 MB** (was 87.05 / 87.45 / 114.43 / 114.82) | `harness/tests/fixtures/claims/real-source.json` `verdict.fits.tier` | measured at 1,000,000 lines, `tier_gate: measured` | `python3 -c "import json;d=json.load(open('harness/tests/fixtures/claims/real-source.json'));[print(s['total_mb']) for s in d['verdict']['fits']['tier']['scaled']]"` |
+| C2-5 | the real-crate fit's four rows: **37.15 / 37.54 / 45.14 / 45.54 MB** (was 44.25 / 44.64 / 54.91 / 55.30) | same artifact, `verdict.fits.real` | extrapolated 15.1x from `regex-automata-0.4.19` (66,034 lines), backtest **+21.05%** | same command, `fits['real']` |
+| C2-6 | the store's own process at 1m: **201.8 MiB path-row / 156.0 MiB folded** (was 220.8 / 168.6); arenas **91.58 / 71.05 MB**, ratio **92.7-94.8x** and **118.6-121.3x** (were 76.5-78.3x and 100.7-103.0x) | `experiments/store-peak/peak.json` `summary.ratios.rows` | measured, two reps | `python3 ./scripts/store_peak.py verify --artifact experiments/store-peak/peak.json --tiers 250k,500k,1m --reps 1` |
+| C2-7 | the composed pipeline at 1m: **159.234 MiB reused / 133.133 MiB fresh** (was 171.391 / 145.297) = **166.97 / 139.60 MB**, i.e. **16.97 MB over and 10.40 MB under** the 150 MB target (was 29.72 and 2.35 over); ingest+lower **101.145 MiB = 106.06 MB** (was 113.230 / 118.73) | `experiments/pipeline/results/pipeline.json` `summary.per_rung[tier=1m]` | measured, one arm per rung, equivalence green | `python3 experiments/pipeline/scripts/check_render.py --artifact experiments/pipeline/results/pipeline.json` |
+| C2-8 | the slopes: store **0.3742** MiB/1,000 items (was 0.4429), join **0.5792** (0.6477), fresh **0.4325** (0.4998), batch **0.9813** (1.0479), module-batch **6.3985** (5.0723); the join's residual over store+feed alone **-0.0042 / +0.0253** (was -0.0044 / +0.0239) | same artifact, `summary.slopes` | measured, least squares over three rungs, residual beside it | same command |
+| C2-9 | `docs/typeck-per-item.md`'s headroom arithmetic: store **71.06**, ingest+lower **106.06**, left of 150 **43.94**, composed **166.97 / 139.60** | the two artifacts above, re-derived by `harness/tests/test_typeck_per_item.py:check_figures` | measured, re-derived | `python3 -m unittest harness.tests.test_typeck_per_item` |
+| C2-10 | `experiments/frontend-1m`: store totals **91.57 / 79.76 / 71.05 MB** (was 111.46 / 99.65 / 84.09), HIR row **59.66 MB / 18.3 B per counted node** (was 79.55 / 24.4), rustc-over-store **6.0x** (was 4.5x) | `experiments/frontend-1m/store-1m.json` `point`, rendered into `map.json` and the README by `experiments/frontend-1m/scripts/map.py` | measured | `python3 -m unittest harness.tests.test_frontend_map` |
+
+**What still carries the pre-pack store, and why — this PR (#60, `capy/shrink-the-store`).**
+`experiments/target-shape/results/peak.json` was measured with its 1m rung on the free Colab CPU
+runtime, which this crew cannot re-reach from this host, so it is the one page that still prices the
+16-byte store. Its numbers, and what the same host would read after this change (arithmetic on two
+measured rows, **not a measurement**, and no page publishes it as one):
+
+| `target-shape/results/peak.json` field | as committed (16-B store) | after C2 (12-B store) |
+|---|---:|---:|
+| `store_reserved_mb` at 1m | 84.092 MB | **71.047 MB** |
+| `max_over_stages_mib` (composed, front half + read pass) | 93.291 MiB | **80.850 MiB** |
+| `batch_peak_mib` | 177.228 MiB | **164.787 MiB** |
+| `holding_cost_mib` (batch minus composed) | 83.937 MiB | 83.937 MiB — the store is in both arms |
+| `stages_mib['read']` | 2.4 MiB | 2.4 MiB — the read pass holds one block, not the store |
+
+The pipeline page's carried row (`front half, read pass a stand-in, MiB 93.291`) is that same
+artifact's reading, so the two pages agree with each other and differ from the live store by exactly
+the 12.44 MiB (13.05 MB) the pack removed. Everything else that printed the store's rows has been
+re-rendered from its own generator: flat-store README, store-peak README and `peak.json`, pipeline
+README and `results/pipeline.json`, frontend-1m, mono-window's `split.json`,
+`docs/typeck-per-item.md`, and the root README's budget bullet.
+
 ## Counts
 
 | Section | measured | extrapolated | unverified | withdrawn |
@@ -637,7 +679,8 @@ fails on a character of drift and on any prose figure the block does not hold; i
 | blanket case (§6, 6 rows) | 5 (TB-1, 2, 3, 5, 6) | 1 (TB-4, judgement, layout) | 0 | 0 |
 | 1M baseline (§6, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
 | programme numbers (11 rows) | 8 (PG-1, 3, 6, 6a, 6b, 7, 8, 9) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
-| **total (209 rows)** | **179** | **21** | **6** | **3** |
+| the packed HIR node (§12, 10 rows) | 9 (C2-1…4, 6, 7, 8, 9, 10) | 1 (C2-5) | 0 | 0 |
+| **total (242 rows)** | **206** | **27** | **6** | **3** |
 
 **What the §6 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and

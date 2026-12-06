@@ -366,7 +366,9 @@ def run_arm(arm, tier, work, rep, host):
                 "items", "bundle_bytes", "index_bytes", "block_bytes",
                 "max_block_bytes", "held_block_bytes", "store_reserved_bytes",
                 "store_payload_bytes", "store_defs", "store_hir", "store_bodies",
-                "store_stmts", "bundle_hir", "bundle_bodies", "bundle_stmts",
+                "store_stmts", "store_scopes", "store_locals", "store_strings",
+                "store_hir_node_bytes", "store_rows", "store_arenas", "store_interners",
+                "bundle_hir", "bundle_bodies", "bundle_stmts",
                 "fed_items", "fed_bodies", "fed_stmts", "functions",
                 "objects_emitted", "object_bytes", "function_hash", "row_fold",
                 "object_fold", "stage_peak_mib", "samples", "elapsed_s", "ok"):
@@ -426,6 +428,9 @@ def analyze(artifact):
                                       if r.get("tree_pss_peak_kb"))), 3)
                 if any(r.get("tree_pss_peak_kb") for r in got) else None,
                 "store_reserved_mib": round((got[0].get("store_reserved_bytes") or 0) / MIB, 3),
+                "hir_node_b": got[0].get("store_hir_node_bytes"),
+                "store_rows": got[0].get("store_rows"),
+                "store_arenas": got[0].get("store_arenas"),
                 "items": got[0].get("items"),
                 "objects": got[0].get("objects_emitted"),
                 "llvm": got[0].get("llvm"),
@@ -567,6 +572,91 @@ def fmt(value, digits=3):
     return "—" if value is None else ("%.*f" % (digits, value))
 
 
+
+# The HIR row's node before the pack: `kind: u8` + three bytes of alignment
+# padding + `span` (8) + `def` (4). The artifact carries the row's size today and
+# the node count; this constant is what the row would cost at the old layout, and
+# it is the only figure on the page that is not a field of the artifact.
+HIR_NODE_BEFORE_PACK = 16
+
+
+def render_store(big):
+    """The store's rows at the 1m rung, from the join row's own counters.
+
+    The seven rows partition `store_reserved_bytes` and the fourteen arenas
+    partition the rows, so every cell here is a field the binary printed at the
+    ingest boundary of the composed run. `MB` is 10^6 B, the basis the store's
+    budget rows are published in; a MiB figure is 1.048576 x that.
+    """
+    lines = []
+    own = ((big or {}).get("arms") or {}).get("join") or {}
+    rows = own.get("store_rows") or {}
+    arenas = own.get("store_arenas") or {}
+    node_b = own.get("hir_node_b")
+    if not rows or not arenas or node_b is None:
+        return lines
+    total_res = sum(r["reserved"] for r in rows.values())
+    total_len = sum(r["len"] for r in rows.values())
+    lines.append("The store row by row, at the 1m rung of the composed run "
+                 "(`reserved` / `len` from `Store::bytes()` at the ingest boundary; "
+                 "MB is 10^6 B, the basis the budget rows are published in):")
+    lines.append("")
+    lines.append("| row | arenas | reserved (MB) | held (MB) | slack (MB) | "
+                 "share of reserved |")
+    lines.append("|---|---|---:|---:|---:|---:|")
+    parts = {
+        "files": ["files"],
+        "body": ["bodies", "stmts", "locals", "scopes"],
+        "hir": ["hir"],
+        "types": ["types", "arg_slices", "arg_elems"],
+        "preds": ["preds"],
+        "def_index": ["defs", "sigs", "impls"],
+        "strings": ["strings"],
+    }
+    for name in ("files", "body", "hir", "types", "preds", "def_index", "strings"):
+        got = rows.get(name)
+        if not got:
+            continue
+        lines.append("| %s | %s | %s | %s | %s | %.1f%% |" % (
+            name, ", ".join(parts[name]), fmt(got["reserved"] / 1e6, 2),
+            fmt(got["len"] / 1e6, 2), fmt((got["reserved"] - got["len"]) / 1e6, 2),
+            100.0 * got["reserved"] / total_res if total_res else 0.0))
+    lines.append("| **total** | 14 arenas | **%s** | **%s** | **%s** | 100.0%% |" % (
+        fmt(total_res / 1e6, 2), fmt(total_len / 1e6, 2),
+        fmt((total_res - total_len) / 1e6, 2)))
+    lines.append("")
+    hir = rows.get("hir") or {}
+    nodes = (arenas.get("hir") or {}).get("entries") or 0
+    if hir and nodes:
+        span_b = 8
+        packed_b = node_b - span_b
+        lines.append("The HIR row is the largest and is one fixed-size node, "
+                     "%d B of it span and %d B a kind/definition word packed "
+                     "together:" % (span_b, packed_b))
+        lines.append("")
+        lines.append("| field | B per node | nodes | MB | share of the store's reserved |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for label, per_b in (("span: `lo: u32`, `file: u16`, `width: u16`", span_b),
+                             ("kind (3 bits) + definition (29 bits)", packed_b)):
+            mb = nodes * per_b / 1e6
+            lines.append("| %s | %d | %s | %s | %.1f%% |" % (
+                label, per_b, "{:,}".format(nodes), fmt(mb, 2),
+                100.0 * nodes * per_b / total_res if total_res else 0.0))
+        lines.append("| **node** | **%d** | %s | **%s** | **%.1f%%** |" % (
+            node_b, "{:,}".format(nodes), fmt(hir["reserved"] / 1e6, 2),
+            100.0 * hir["reserved"] / total_res if total_res else 0.0))
+        old_mb = nodes * HIR_NODE_BEFORE_PACK / 1e6
+        lines.append("| the same node at %d B (the layout before the pack) | %d | %s | %s | %.1f%% |" % (
+            HIR_NODE_BEFORE_PACK, HIR_NODE_BEFORE_PACK, "{:,}".format(nodes), fmt(old_mb, 2),
+            100.0 * nodes * HIR_NODE_BEFORE_PACK / total_res if total_res else 0.0))
+        lines.append("")
+        lines.append("The pack is the difference between those two rows: **%s MB** "
+                     "of the store, in three bytes of alignment padding and the kind "
+                     "byte the word absorbs, with no row dropped -- the store digest "
+                     "is unchanged at every rung." % fmt(old_mb - hir["reserved"] / 1e6, 2))
+    return lines
+
+
 def render_block(data, carried=None):
     """The published table, character for character, from the artifact."""
     carried = carried or carried_rows()
@@ -635,6 +725,8 @@ def render_block(data, carried=None):
             mb = mib * MB_PER_MIB
             lines.append("| %s | %s | %s | %s |" % (
                 label, fmt(mib), fmt(mb, 2), fmt(TARGET_MB - mb, 2)))
+    lines.append("")
+    lines.extend(render_store(big))
     lines.append("")
     lines.append("Equivalence, in the same session as the rows above:")
     lines.append("")

@@ -204,9 +204,9 @@ it and the AST residual far above that.
 
 ## What the flat store already covers
 
-The store's own arenas for the same 1,000,000-line ingest are 111.46 MB reserved / 99.65 MB payload
-on its path-per-node HIR basis and 84.09 MB reserved on its scaled one (`store-1m.json`, from the
-`memory` job's tier point in CI run 47497980635); this table uses the first because it is the upper
+The store's own arenas for the same 1,000,000-line ingest are 91.57 MB reserved / 79.76 MB payload
+on its path-per-node HIR basis and 71.05 MB reserved on its scaled one (`store-1m.json`, re-measured
+at this head from the `memory` job's tier point); this table uses the first because it is the upper
 bound, and it is rendered from that artifact and the rows above rather than typed in:
 
 | front-end class | rustc at 1M (MB) | store row | store (MB) | rustc / store | what a rewrite must newly design |
@@ -215,7 +215,7 @@ bound, and it is rendered from that artifact and the rows above rather than type
 | source text, token streams, the source map's line tables | 1.7 | `files_bytes`, `strings_bytes` | 5.38 | 0.3x | `files` holds the file table and `strings` the text; token streams are not held at all |
 | expanded AST | 1424.2 | none | -- | -- | the expanded AST is a rustc front-end object; a flat store keeps no AST, so the rewrite must either stream the parse or give the AST its own row |
 | name resolution | 347.9 | `def_index_bytes` | 14.0 | 24.8x | `def_index` holds defs, signatures and impl headers, with spans resolved through it |
-| HIR lowering, net | 355.5 | `hir_arena_bytes` | 79.55 | 4.5x | HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc |
+| HIR lowering, net | 355.5 | `hir_arena_bytes` | 59.66 | 6.0x | HIR is the store's own row (`hir_arena_bytes`), but the lowering pass and its transient AST-drop envelope exist only in rustc |
 | type checking | 659.4 | `type_arena_bytes`, `preds_bytes` | 3.41 | 193.4x | `types` + `predicates` cover the interned types and bounds; inference tables and `TypeckResults` are absent and must be designed as a per-body row |
 | MIR build and borrow checking | 2018.7 | `body_arena_bytes` | 9.13 | 221.1x | `body_arena_bytes` covers MIR bodies as statements, locals and scopes; borrow sets and dataflow state are not stored |
 | lints, privacy, and the leftover analysis passes | 101.2 | none | -- | -- | lint and privacy state is rustc's, and has no store row |
@@ -223,7 +223,7 @@ bound, and it is rendered from that artifact and the rows above rather than type
 | symbol table and CGU partition | 158.1 | none | -- | -- | CGU and symbol tables belong to the codegen phase a rewrite moves out of process |
 | rmeta encode | -305.9 | none | -- | -- | decoded metadata has a store row; the encode buffers here are rustc's own and are freed before codegen starts |
 
-Store totals for the same 1,000,000-line ingest: **111.46 MB reserved / 99.65 MB payload** on the path-per-node HIR basis this table uses, and **84.09 MB reserved** on the scaled (folded-path) basis; HIR row 79.55 MB over its own 3,261,385 counted nodes (24.4 B per node), bodies 9.13 MB over 104,526 bodies (87.0 B per body).
+Store totals for the same 1,000,000-line ingest: **91.57 MB reserved / 79.76 MB payload** on the path-per-node HIR basis this table uses, and **71.05 MB reserved** on the scaled (folded-path) basis; HIR row 59.66 MB over its own 3,261,385 counted nodes (18.3 B per node), bodies 9.13 MB over 104,526 bodies (87.0 B per body).
 
 Read the ratio column as "how many times the store's row is thinner than rustc's residency for that
 class", not as a per-object comparison: the store counts a folded path root per expression

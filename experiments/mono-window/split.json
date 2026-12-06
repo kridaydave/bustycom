@@ -745,6 +745,6 @@
   "preds_bytes": 216,
   "bodies": 104526,
   "hir_nodes_without_paths": 3261385,
-  "hir_arena_bytes_scaled": 52182160
+  "hir_arena_bytes_scaled": 39136620
  }
 }

@@ -86,7 +86,7 @@ class ClaimsCheckTest(unittest.TestCase):
     def test_a_moved_published_number_fails(self):
         with open(self.readme) as f:
             text = f.read()
-        moved = text.replace("| 87.05 |", "| 87.15 |", 1)
+        moved = text.replace("| 74.01 |", "| 74.11 |", 1)
         self.assertNotEqual(moved, text, "the fixture no longer prints the tier total this "
                                          "test moves")
         with open(self.readme, "w") as f:

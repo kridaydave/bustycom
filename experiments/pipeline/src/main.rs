@@ -383,6 +383,10 @@ fn join(args: &[String]) -> ExitCode {
     // size is the composed pipeline's growing term, and a store dropped early
     // would measure the feed alone.
     let counts = store.counts();
+    // Every arena behind the store's reserved total, so the row a lever shrinks
+    // is read rather than reconstructed: the seven budget rows partition the
+    // reserved bytes, and the fourteen arenas partition the rows.
+    let store_bytes = store.bytes();
     drop(store);
 
     let peak_kb = vm_hwm_kb();
@@ -426,6 +430,45 @@ fn join(args: &[String]) -> ExitCode {
     out.num("store_locals", counts.locals);
     out.num("store_scopes", counts.scopes);
     out.num("store_strings", counts.strings);
+    out.num("store_hir_node_bytes", std::mem::size_of::<flat_store::HirData>());
+    {
+        let mut rows = String::from("{");
+        for (i, (name, row)) in store_bytes.rows().iter().enumerate() {
+            if i > 0 {
+                rows.push(',');
+            }
+            rows.push_str(&format!(
+                "\"{name}\":{{\"len\":{},\"reserved\":{}}}",
+                row.len_bytes, row.reserved_bytes
+            ));
+        }
+        rows.push('}');
+        out.raw("store_rows", &rows);
+        let mut arenas = String::from("{");
+        for (i, (name, arena)) in store_bytes.arenas().iter().enumerate() {
+            if i > 0 {
+                arenas.push(',');
+            }
+            arenas.push_str(&format!(
+                "\"{name}\":{{\"entries\":{},\"len\":{},\"capacity\":{}}}",
+                arena.entries, arena.len_bytes, arena.capacity_bytes
+            ));
+        }
+        arenas.push('}');
+        out.raw("store_arenas", &arenas);
+        let mut tables = String::from("{");
+        for (i, (name, table)) in store_bytes.interners.parts().iter().enumerate() {
+            if i > 0 {
+                tables.push(',');
+            }
+            tables.push_str(&format!(
+                "\"{name}\":{{\"entries\":{},\"capacity\":{},\"held\":{},\"reserved\":{}}}",
+                table.entries, table.capacity, table.held_bytes, table.estimate_bytes
+            ));
+        }
+        tables.push('}');
+        out.raw("store_interners", &tables);
+    }
     out.num("bundle_hir", totals.hir);
     out.num("bundle_bodies", totals.bodies);
     out.num("bundle_stmts", totals.stmts);

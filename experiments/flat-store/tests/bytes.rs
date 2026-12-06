@@ -155,12 +155,20 @@ fn entry_sizes_are_the_prototypes_byte_costs() {
     );
     // C1's pack, pinned exactly rather than bounded: kind + span + def is 13
     // bytes of fields and 16 once the row is aligned, so the 3 bytes of tail
-    // padding are part of what every ladder point is priced on. A change that
-    // moves this number moves the tier's HIR row, and that is a decision.
+    // padding were part of what every ladder point was priced on. C2 moved the
+    // kind into the definition word's low three bits, which removes the padding
+    // and the kind byte together: 12 bytes, and the tier's HIR row falls by
+    // 4 B per node with the store digest unchanged. A change that moves this
+    // number moves the tier's HIR row, and that is a decision.
     assert_eq!(
         size_of::<HirData>(),
-        16,
-        "HIR row: 13 B of fields, 16 aligned (20 before C1)"
+        12,
+        "HIR row: span 8 + packed kind/def 4, 12 aligned (16 before C2)"
+    );
+    assert_eq!(
+        HirData::MAX_DEFS,
+        1 << 29,
+        "the packed definition keeps 29 of the word's 32 bits"
     );
 }
 
@@ -377,4 +385,29 @@ fn scale_arenas_at_one_million_lines() {
     assert_eq!(bytes.bodies.entries, BODIES as usize);
     assert_eq!(bytes.stmts.entries, BODIES as usize * 8);
     assert!(body_arenas > bytes.hir.capacity_bytes);
+}
+
+#[test]
+fn the_packed_node_round_trips_its_kind_and_definition() {
+    // The node is a span plus one word: 3 bits of kind and 29 bits of
+    // definition. Every kind and the largest definition the word addresses have
+    // to come back out, because the store's digest is written from them.
+    let file = flat_store::FileId::from_raw(7);
+    let span = Span::new(file, 40, 12);
+    for kind in [
+        HirKind::Item,
+        HirKind::Expr,
+        HirKind::Stmt,
+        HirKind::Pat,
+        HirKind::Ty,
+        HirKind::Path,
+    ] {
+        for def in [0, 1, 181_069, HirData::MAX_DEFS - 1] {
+            let node = HirData::new(kind, span, flat_store::DefId::from_raw(def));
+            assert_eq!(node.kind(), kind, "kind round trip at def {def}");
+            assert_eq!(node.def().raw(), def, "def round trip at {def}");
+            assert_eq!(node.span, span, "span is carried unchanged");
+        }
+    }
+    assert_eq!(size_of::<HirData>(), 12, "the row is two words and a span");
 }

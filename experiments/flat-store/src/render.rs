@@ -131,11 +131,11 @@ pub fn store_canonical(store: &Store, texts: Texts) -> String {
             out,
             "hir {} kind={} file={} lo={} width={} def={} text={}{}",
             id.raw(),
-            hir_kind_str(node.kind),
+            hir_kind_str(node.kind()),
             node.span.file,
             node.span.lo,
             node.span.width,
-            node.def.raw(),
+            node.def().raw(),
             text,
             if ok { "" } else { " text_error=not_a_char_boundary" }
         );
@@ -234,11 +234,11 @@ pub fn store_projection(store: &Store, texts: Texts) -> String {
             out,
             "hir {} kind={} file={} lo={} width={} def={} text={}{}",
             id.raw(),
-            hir_kind_str(node.kind),
+            hir_kind_str(node.kind()),
             node.span.file,
             node.span.lo,
             node.span.width,
-            node.def.raw(),
+            node.def().raw(),
             text,
             if ok { "" } else { " text_error=not_a_char_boundary" }
         );

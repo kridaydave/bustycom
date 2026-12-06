@@ -171,26 +171,31 @@ The fused order is the structural requirement, and the retained index is its pri
 
 | term | MB | source |
 |---|---:|---|
-| ingest+lower, composed at 1M (the flat store resident, one file at a time) | 118.73 | measured, 113.230 MiB in `experiments/pipeline/results/pipeline.json` (`summary.per_rung`, tier `1m`, `arms.join.ingest_mib`), converted at 1.048576 MB/MiB |
-| *of which* the flat store's counted arenas | 84.10 | measured, `experiments/flat-store/README.md` 1M tier rows (0.07 + 9.13 + 52.18 + 3.41 + 0.00 + 14.00 + 5.31); inside the row above and not added to it |
-| **left of 150, before any per-item feed or crate-wide index** | **31.27** | derived, 150.00 − 118.73 |
+| ingest+lower, composed at 1M (the flat store resident, one file at a time) | 106.06 | measured, 101.145 MiB in `experiments/pipeline/results/pipeline.json` (`summary.per_rung`, tier `1m`, `arms.join.ingest_mib`), converted at 1.048576 MB/MiB |
+| *of which* the flat store's counted arenas | 71.06 | measured, `experiments/flat-store/README.md` 1M tier rows (0.07 + 9.13 + 39.14 + 3.41 + 0.00 + 14.00 + 5.31); inside the row above and not added to it |
+| **left of 150, before any per-item feed or crate-wide index** | **43.94** | derived, 150.00 − 106.06 |
 | the crate-wide typeck index, **only** the rows the store does not already hold | 3.3-9.1 (6.6-18.2 at the ±2× ceiling) | §2, R1-R5 |
 
-**The per-item premise survives coherence; the 150 MB target does not survive the store plus a
-per-item feed, and this note now says so from a measured composed pipeline instead of a subtraction
-across rungs.** Coherence's retained set is 3.3-9.1 MB — 2-6% of the target, 4-12% at the ±2× ceiling
-— and it arrives at a budget with 31.27 MB left after the composed front half, so the index fits only
-if the feed takes less than that. It takes more: the composed pipeline in `experiments/pipeline` peaks
-at **179.72 MB at 1M** with one reused LLVM context (171.391 MiB) and **152.35 MB** with a fresh
-context per item (145.297 MiB) — 29.72 and 2.35 MB over the 150 MB target, one basis throughout
-(MiB x 1.048576). The term that decides this is the store: 84.10 MB of the 150 MB is the flat store's
-own arenas, and the front half that holds them is 118.73 MB before any codegen. The front half
+**The per-item premise survives coherence, and the 150 MB target survives the store plus a per-item
+feed on the arm the design specifies — a fresh context per item — from a measured composed pipeline
+rather than a subtraction across rungs.** Coherence's retained set is 3.3-9.1 MB — 2-6% of the target,
+4-12% at the ±2× ceiling — and it arrives at a budget with 43.94 MB left after the composed front half.
+The composed pipeline in `experiments/pipeline` peaks at **166.97 MB at 1M** with one reused LLVM
+context (159.234 MiB) and **139.60 MB** with a fresh context per item (133.133 MiB) — 16.97 MB over
+and **10.40 MB under** the 150 MB target, one basis throughout (MiB x 1.048576). The reused-context
+arm is not the design: it holds LLVM's per-module context table, which a pipeline that gives every
+item its own `LLVMContext` does not have. The term that decides the margin is the store: 71.06 MB of
+the 150 MB is the flat store's own arenas, and the front half that holds them is 106.06 MB before any
+codegen. The store's largest row is the HIR node, and it is 12 B where it was 16 — a span plus one
+packed kind/definition word instead of a byte of kind and three bytes of alignment padding — which is
+**13.05 MB** of the store — the first lever in the programme that closes a target rather than
+describing one. The front half
 measured on its own in `experiments/target-shape` reads 93.291 MiB at 1M, but that process has no
 LLVM behind it and its row is the Colab CPU runtime's, so it is carried here as a different process
 and not used as the composed term. An earlier version of this section subtracted the 250k feed peak
 (62.219 MiB) from the 1M budget and published 0.66 MB of headroom; that was a subtraction across
 rungs and across bases, and it is withdrawn. The 3.41 MB type surface is **not** part of the index
-addition: it is the store's own `types` row, already inside both 84.10 MB and 118.73 MB, and counting
+addition: it is the store's own `types` row, already inside both 71.06 MB and 106.06 MB, and counting
 it twice is the one double-count this arithmetic can make.
 
 ## 4. What a per-item checker cannot do

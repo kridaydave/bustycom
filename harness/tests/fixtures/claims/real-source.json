@@ -1,6 +1,8 @@
 {
+ "ok": true,
  "points": [
   {
+   "shape": "path-row",
    "files": 86,
    "span_width_clamped": 0,
    "lines": 10000,
@@ -44,6 +46,130 @@
     "files": 86,
     "strings": 772
    },
+   "arenas": {
+    "types": {
+     "entries": 638,
+     "len_bytes": 15312,
+     "capacity_bytes": 24576,
+     "ever_allocated_bytes": 24576
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len_bytes": 56,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len_bytes": 44,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len_bytes": 216,
+     "capacity_bytes": 216,
+     "ever_allocated_bytes": 216
+    },
+    "impls": {
+     "entries": 314,
+     "len_bytes": 10048,
+     "capacity_bytes": 10048,
+     "ever_allocated_bytes": 10048
+    },
+    "defs": {
+     "entries": 1782,
+     "len_bytes": 57024,
+     "capacity_bytes": 57024,
+     "ever_allocated_bytes": 57024
+    },
+    "sigs": {
+     "entries": 1029,
+     "len_bytes": 16464,
+     "capacity_bytes": 16464,
+     "ever_allocated_bytes": 16464
+    },
+    "hir": {
+     "entries": 48724,
+     "len_bytes": 584688,
+     "capacity_bytes": 584688,
+     "ever_allocated_bytes": 584688
+    },
+    "bodies": {
+     "entries": 1026,
+     "len_bytes": 36936,
+     "capacity_bytes": 36936,
+     "ever_allocated_bytes": 36936
+    },
+    "stmts": {
+     "entries": 2047,
+     "len_bytes": 24564,
+     "capacity_bytes": 24564,
+     "ever_allocated_bytes": 24564
+    },
+    "locals": {
+     "entries": 1648,
+     "len_bytes": 19776,
+     "capacity_bytes": 19776,
+     "ever_allocated_bytes": 19776
+    },
+    "scopes": {
+     "entries": 1028,
+     "len_bytes": 8224,
+     "capacity_bytes": 8224,
+     "ever_allocated_bytes": 8224
+    },
+    "files": {
+     "entries": 86,
+     "len_bytes": 688,
+     "capacity_bytes": 688,
+     "ever_allocated_bytes": 688
+    },
+    "strings": {
+     "entries": 6722,
+     "len_bytes": 6722,
+     "capacity_bytes": 10240,
+     "ever_allocated_bytes": 10240
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 638,
+     "capacity": 896,
+     "held_bytes": 10208,
+     "estimate_bytes": 14336
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held_bytes": 168,
+     "estimate_bytes": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 1782,
+     "capacity": 1792,
+     "held_bytes": 35640,
+     "estimate_bytes": 35840
+    },
+    "sigs": {
+     "entries": 1029,
+     "capacity": 1792,
+     "held_bytes": 8232,
+     "estimate_bytes": 14336
+    },
+    "strings": {
+     "entries": 772,
+     "capacity": 896,
+     "held_bytes": 24704,
+     "estimate_bytes": 31232
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 688,
@@ -54,8 +180,8 @@
      "reserved_bytes": 89500
     },
     "hir": {
-     "len_bytes": 779584,
-     "reserved_bytes": 779584
+     "len_bytes": 584688,
+     "reserved_bytes": 584688
     },
     "types": {
      "len_bytes": 25788,
@@ -74,10 +200,12 @@
      "reserved_bytes": 41472
     }
    },
-   "reserved_bytes": 1084392,
-   "payload_bytes": 975658,
+   "reserved_bytes": 889496,
+   "payload_bytes": 780762,
+   "hir_bytes": 584688,
+   "hir_bytes_scaled": 383604,
    "body_arena_bytes": 89500,
-   "hir_arena_bytes": 779584,
+   "hir_arena_bytes": 584688,
    "type_arena_bytes": 39220,
    "arg_bytes": 308,
    "preds_bytes": 216,
@@ -86,20 +214,20 @@
    "strings_bytes": 41472,
    "bodies": 1026,
    "body_bytes_per_line": 8.95,
-   "hir_bytes_per_line": 77.9584,
+   "hir_bytes_per_line": 58.4688,
    "type_bytes_per_line": 3.922,
-   "reserved_bytes_per_line": 108.4392,
+   "reserved_bytes_per_line": 88.9496,
    "arg_bytes_per_line": 0.0308,
    "preds_bytes_per_line": 0.0216,
    "def_index_bytes_per_line": 13.3712,
    "files_bytes_per_line": 0.0688,
    "strings_bytes_per_line": 4.1472,
    "body_arena_bytes_per_body": 87.232,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 31967,
-   "hir_arena_bytes_scaled": 511472,
-   "hir_bytes_per_line_scaled": 51.1472,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 383604,
+   "hir_bytes_per_line_scaled": 38.3604,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 0,
    "attr_tokens": 4247,
    "hidden_fns": 0,
@@ -122,16 +250,25 @@
    "stmts_per_body": 1.9951,
    "locals_per_body": 1.6062,
    "scopes_per_body": 1.0019,
-   "peak_rss_kb": 4564,
-   "wall_ms": 15,
-   "hir_len_bytes": 779584,
-   "hir_capacity_bytes": 779584,
+   "peak_rss_kb": 4664,
+   "wall_ms": 23,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 584688,
+   "hir_capacity_bytes": 584688,
    "hir_slack_pct": 0.0,
    "kind": "tier",
    "label": "10k",
-   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/10k"
+   "dir": "/home/kriday/.capy/worktrees/jam_01M958XAMBT0JSGT5GFMCSSP24/bustycom/bench/fixture/10k"
   },
   {
+   "shape": "path-row",
    "files": 858,
    "span_width_clamped": 0,
    "lines": 100000,
@@ -175,6 +312,130 @@
     "files": 858,
     "strings": 7664
    },
+   "arenas": {
+    "types": {
+     "entries": 6398,
+     "len_bytes": 153552,
+     "capacity_bytes": 196608,
+     "ever_allocated_bytes": 196608
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len_bytes": 56,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len_bytes": 44,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len_bytes": 216,
+     "capacity_bytes": 216,
+     "ever_allocated_bytes": 216
+    },
+    "impls": {
+     "entries": 3194,
+     "len_bytes": 102208,
+     "capacity_bytes": 102208,
+     "ever_allocated_bytes": 102208
+    },
+    "defs": {
+     "entries": 18086,
+     "len_bytes": 578752,
+     "capacity_bytes": 578752,
+     "ever_allocated_bytes": 578752
+    },
+    "sigs": {
+     "entries": 10441,
+     "len_bytes": 167056,
+     "capacity_bytes": 167056,
+     "ever_allocated_bytes": 167056
+    },
+    "hir": {
+     "entries": 496420,
+     "len_bytes": 5957040,
+     "capacity_bytes": 5957040,
+     "ever_allocated_bytes": 5957040
+    },
+    "bodies": {
+     "entries": 10438,
+     "len_bytes": 375768,
+     "capacity_bytes": 375768,
+     "ever_allocated_bytes": 375768
+    },
+    "stmts": {
+     "entries": 20871,
+     "len_bytes": 250452,
+     "capacity_bytes": 250452,
+     "ever_allocated_bytes": 250452
+    },
+    "locals": {
+     "entries": 16820,
+     "len_bytes": 201840,
+     "capacity_bytes": 201840,
+     "ever_allocated_bytes": 201840
+    },
+    "scopes": {
+     "entries": 10440,
+     "len_bytes": 83520,
+     "capacity_bytes": 83520,
+     "ever_allocated_bytes": 83520
+    },
+    "files": {
+     "entries": 858,
+     "len_bytes": 6864,
+     "capacity_bytes": 6864,
+     "ever_allocated_bytes": 6864
+    },
+    "strings": {
+     "entries": 77464,
+     "len_bytes": 77464,
+     "capacity_bytes": 81920,
+     "ever_allocated_bytes": 81920
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 6398,
+     "capacity": 7168,
+     "held_bytes": 102368,
+     "estimate_bytes": 114688
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held_bytes": 168,
+     "estimate_bytes": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 18086,
+     "capacity": 28672,
+     "held_bytes": 361720,
+     "estimate_bytes": 573440
+    },
+    "sigs": {
+     "entries": 10441,
+     "capacity": 14336,
+     "held_bytes": 83528,
+     "estimate_bytes": 114688
+    },
+    "strings": {
+     "entries": 7664,
+     "capacity": 14336,
+     "held_bytes": 245248,
+     "estimate_bytes": 335872
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 6864,
@@ -185,8 +446,8 @@
      "reserved_bytes": 911580
     },
     "hir": {
-     "len_bytes": 7942720,
-     "reserved_bytes": 7942720
+     "len_bytes": 5957040,
+     "reserved_bytes": 5957040
     },
     "types": {
      "len_bytes": 256188,
@@ -205,10 +466,12 @@
      "reserved_bytes": 417792
     }
    },
-   "reserved_bytes": 11126920,
-   "payload_bytes": 9940512,
+   "reserved_bytes": 9141240,
+   "payload_bytes": 7954832,
+   "hir_bytes": 5957040,
+   "hir_bytes_scaled": 3907572,
    "body_arena_bytes": 911580,
-   "hir_arena_bytes": 7942720,
+   "hir_arena_bytes": 5957040,
    "type_arena_bytes": 311604,
    "arg_bytes": 308,
    "preds_bytes": 216,
@@ -217,20 +480,20 @@
    "strings_bytes": 417792,
    "bodies": 10438,
    "body_bytes_per_line": 9.1158,
-   "hir_bytes_per_line": 79.4272,
+   "hir_bytes_per_line": 59.5704,
    "type_bytes_per_line": 3.116,
-   "reserved_bytes_per_line": 111.2692,
+   "reserved_bytes_per_line": 91.4124,
    "arg_bytes_per_line": 0.0031,
    "preds_bytes_per_line": 0.0022,
    "def_index_bytes_per_line": 15.3614,
    "files_bytes_per_line": 0.0686,
    "strings_bytes_per_line": 4.1779,
    "body_arena_bytes_per_body": 87.3328,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 325631,
-   "hir_arena_bytes_scaled": 5210096,
-   "hir_bytes_per_line_scaled": 52.101,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 3907572,
+   "hir_bytes_per_line_scaled": 39.0757,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 0,
    "attr_tokens": 43231,
    "hidden_fns": 0,
@@ -253,16 +516,25 @@
    "stmts_per_body": 1.9995,
    "locals_per_body": 1.6114,
    "scopes_per_body": 1.0002,
-   "peak_rss_kb": 24856,
-   "wall_ms": 142,
-   "hir_len_bytes": 7942720,
-   "hir_capacity_bytes": 7942720,
+   "peak_rss_kb": 23236,
+   "wall_ms": 199,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 5957040,
+   "hir_capacity_bytes": 5957040,
    "hir_slack_pct": 0.0,
    "kind": "tier",
    "label": "100k",
-   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/100k"
+   "dir": "/home/kriday/.capy/worktrees/jam_01M958XAMBT0JSGT5GFMCSSP24/bustycom/bench/fixture/100k"
   },
   {
+   "shape": "path-row",
    "files": 4287,
    "span_width_clamped": 0,
    "lines": 500000,
@@ -306,6 +578,130 @@
     "files": 4287,
     "strings": 38293
    },
+   "arenas": {
+    "types": {
+     "entries": 31998,
+     "len_bytes": 767952,
+     "capacity_bytes": 786432,
+     "ever_allocated_bytes": 786432
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len_bytes": 56,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len_bytes": 44,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len_bytes": 216,
+     "capacity_bytes": 216,
+     "ever_allocated_bytes": 216
+    },
+    "impls": {
+     "entries": 15994,
+     "len_bytes": 511808,
+     "capacity_bytes": 511808,
+     "ever_allocated_bytes": 511808
+    },
+    "defs": {
+     "entries": 90544,
+     "len_bytes": 2897408,
+     "capacity_bytes": 2897408,
+     "ever_allocated_bytes": 2897408
+    },
+    "sigs": {
+     "entries": 52270,
+     "len_bytes": 836320,
+     "capacity_bytes": 836320,
+     "ever_allocated_bytes": 836320
+    },
+    "hir": {
+     "entries": 2486142,
+     "len_bytes": 29833704,
+     "capacity_bytes": 29833704,
+     "ever_allocated_bytes": 29833704
+    },
+    "bodies": {
+     "entries": 52267,
+     "len_bytes": 1881612,
+     "capacity_bytes": 1881612,
+     "ever_allocated_bytes": 1881612
+    },
+    "stmts": {
+     "entries": 104529,
+     "len_bytes": 1254348,
+     "capacity_bytes": 1254348,
+     "ever_allocated_bytes": 1254348
+    },
+    "locals": {
+     "entries": 84249,
+     "len_bytes": 1010988,
+     "capacity_bytes": 1010988,
+     "ever_allocated_bytes": 1010988
+    },
+    "scopes": {
+     "entries": 52269,
+     "len_bytes": 418152,
+     "capacity_bytes": 418152,
+     "ever_allocated_bytes": 418152
+    },
+    "files": {
+     "entries": 4287,
+     "len_bytes": 34296,
+     "capacity_bytes": 34296,
+     "ever_allocated_bytes": 34296
+    },
+    "strings": {
+     "entries": 424208,
+     "len_bytes": 424208,
+     "capacity_bytes": 655360,
+     "ever_allocated_bytes": 655360
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 31998,
+     "capacity": 57344,
+     "held_bytes": 511968,
+     "estimate_bytes": 917504
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held_bytes": 168,
+     "estimate_bytes": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 90544,
+     "capacity": 114688,
+     "held_bytes": 1810880,
+     "estimate_bytes": 2293760
+    },
+    "sigs": {
+     "entries": 52270,
+     "capacity": 57344,
+     "held_bytes": 418160,
+     "estimate_bytes": 458752
+    },
+    "strings": {
+     "entries": 38293,
+     "capacity": 57344,
+     "held_bytes": 1225376,
+     "estimate_bytes": 1998848
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 34296,
@@ -316,8 +712,8 @@
      "reserved_bytes": 4565100
     },
     "hir": {
-     "len_bytes": 39778272,
-     "reserved_bytes": 39778272
+     "len_bytes": 29833704,
+     "reserved_bytes": 29833704
     },
     "types": {
      "len_bytes": 1280188,
@@ -336,10 +732,12 @@
      "reserved_bytes": 2654208
     }
    },
-   "reserved_bytes": 55734384,
-   "payload_bytes": 49815680,
+   "reserved_bytes": 45789816,
+   "payload_bytes": 39871112,
+   "hir_bytes": 29833704,
+   "hir_bytes_scaled": 19569348,
    "body_arena_bytes": 4565100,
-   "hir_arena_bytes": 39778272,
+   "hir_arena_bytes": 29833704,
    "type_arena_bytes": 1704244,
    "arg_bytes": 308,
    "preds_bytes": 216,
@@ -348,20 +746,20 @@
    "strings_bytes": 2654208,
    "bodies": 52267,
    "body_bytes_per_line": 9.1302,
-   "hir_bytes_per_line": 79.5565,
+   "hir_bytes_per_line": 59.6674,
    "type_bytes_per_line": 3.4085,
-   "reserved_bytes_per_line": 111.4688,
+   "reserved_bytes_per_line": 91.5796,
    "arg_bytes_per_line": 0.0006,
    "preds_bytes_per_line": 0.0004,
    "def_index_bytes_per_line": 13.9961,
    "files_bytes_per_line": 0.0686,
    "strings_bytes_per_line": 5.3084,
    "body_arena_bytes_per_body": 87.3419,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 1630779,
-   "hir_arena_bytes_scaled": 26092464,
-   "hir_bytes_per_line_scaled": 52.1849,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 19569348,
+   "hir_bytes_per_line_scaled": 39.1387,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 0,
    "attr_tokens": 216489,
    "hidden_fns": 0,
@@ -384,16 +782,25 @@
    "stmts_per_body": 1.9999,
    "locals_per_body": 1.6119,
    "scopes_per_body": 1.0,
-   "peak_rss_kb": 113968,
-   "wall_ms": 724,
-   "hir_len_bytes": 39778272,
-   "hir_capacity_bytes": 39778272,
+   "peak_rss_kb": 104780,
+   "wall_ms": 971,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 29833704,
+   "hir_capacity_bytes": 29833704,
    "hir_slack_pct": 0.0,
    "kind": "tier",
    "label": "500k",
-   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/500k"
+   "dir": "/home/kriday/.capy/worktrees/jam_01M958XAMBT0JSGT5GFMCSSP24/bustycom/bench/fixture/500k"
   },
   {
+   "shape": "path-row",
    "files": 8570,
    "span_width_clamped": 0,
    "lines": 1000000,
@@ -437,6 +844,130 @@
     "files": 8570,
     "strings": 76559
    },
+   "arenas": {
+    "types": {
+     "entries": 63982,
+     "len_bytes": 1535568,
+     "capacity_bytes": 1572864,
+     "ever_allocated_bytes": 1572864
+    },
+    "arg_slices": {
+     "entries": 7,
+     "len_bytes": 56,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "arg_elems": {
+     "entries": 11,
+     "len_bytes": 44,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "preds": {
+     "entries": 9,
+     "len_bytes": 216,
+     "capacity_bytes": 216,
+     "ever_allocated_bytes": 216
+    },
+    "impls": {
+     "entries": 31986,
+     "len_bytes": 1023552,
+     "capacity_bytes": 1023552,
+     "ever_allocated_bytes": 1023552
+    },
+    "defs": {
+     "entries": 181069,
+     "len_bytes": 5794208,
+     "capacity_bytes": 5794208,
+     "ever_allocated_bytes": 5794208
+    },
+    "sigs": {
+     "entries": 104529,
+     "len_bytes": 1672464,
+     "capacity_bytes": 1672464,
+     "ever_allocated_bytes": 1672464
+    },
+    "hir": {
+     "entries": 4972031,
+     "len_bytes": 59664372,
+     "capacity_bytes": 59664372,
+     "ever_allocated_bytes": 59664372
+    },
+    "bodies": {
+     "entries": 104526,
+     "len_bytes": 3762936,
+     "capacity_bytes": 3762936,
+     "ever_allocated_bytes": 3762936
+    },
+    "stmts": {
+     "entries": 209047,
+     "len_bytes": 2508564,
+     "capacity_bytes": 2508564,
+     "ever_allocated_bytes": 2508564
+    },
+    "locals": {
+     "entries": 168492,
+     "len_bytes": 2021904,
+     "capacity_bytes": 2021904,
+     "ever_allocated_bytes": 2021904
+    },
+    "scopes": {
+     "entries": 104528,
+     "len_bytes": 836224,
+     "capacity_bytes": 836224,
+     "ever_allocated_bytes": 836224
+    },
+    "files": {
+     "entries": 8570,
+     "len_bytes": 68560,
+     "capacity_bytes": 68560,
+     "ever_allocated_bytes": 68560
+    },
+    "strings": {
+     "entries": 872710,
+     "len_bytes": 872710,
+     "capacity_bytes": 1310720,
+     "ever_allocated_bytes": 1310720
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 63982,
+     "capacity": 114688,
+     "held_bytes": 1023712,
+     "estimate_bytes": 1835008
+    },
+    "args": {
+     "entries": 7,
+     "capacity": 7,
+     "held_bytes": 168,
+     "estimate_bytes": 180
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 181069,
+     "capacity": 229376,
+     "held_bytes": 3621380,
+     "estimate_bytes": 4587520
+    },
+    "sigs": {
+     "entries": 104529,
+     "capacity": 114688,
+     "held_bytes": 836232,
+     "estimate_bytes": 917504
+    },
+    "strings": {
+     "entries": 76559,
+     "capacity": 114688,
+     "held_bytes": 2449888,
+     "estimate_bytes": 3997696
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 68560,
@@ -447,8 +978,8 @@
      "reserved_bytes": 9129628
     },
     "hir": {
-     "len_bytes": 79552496,
-     "reserved_bytes": 79552496
+     "len_bytes": 59664372,
+     "reserved_bytes": 59664372
     },
     "types": {
      "len_bytes": 2559548,
@@ -467,10 +998,12 @@
      "reserved_bytes": 5308416
     }
    },
-   "reserved_bytes": 111462744,
-   "payload_bytes": 99649502,
+   "reserved_bytes": 91574620,
+   "payload_bytes": 79761378,
+   "hir_bytes": 59664372,
+   "hir_bytes_scaled": 39136620,
    "body_arena_bytes": 9129628,
-   "hir_arena_bytes": 79552496,
+   "hir_arena_bytes": 59664372,
    "type_arena_bytes": 3408180,
    "arg_bytes": 308,
    "preds_bytes": 216,
@@ -479,20 +1012,20 @@
    "strings_bytes": 5308416,
    "bodies": 104526,
    "body_bytes_per_line": 9.1296,
-   "hir_bytes_per_line": 79.5525,
+   "hir_bytes_per_line": 59.6644,
    "type_bytes_per_line": 3.4082,
-   "reserved_bytes_per_line": 111.4627,
+   "reserved_bytes_per_line": 91.5746,
    "arg_bytes_per_line": 0.0003,
    "preds_bytes_per_line": 0.0002,
    "def_index_bytes_per_line": 13.9952,
    "files_bytes_per_line": 0.0686,
    "strings_bytes_per_line": 5.3084,
    "body_arena_bytes_per_body": 87.3431,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 3261385,
-   "hir_arena_bytes_scaled": 52182160,
-   "hir_bytes_per_line_scaled": 52.1822,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 39136620,
+   "hir_bytes_per_line_scaled": 39.1366,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 0,
    "attr_tokens": 432951,
    "hidden_fns": 0,
@@ -515,16 +1048,25 @@
    "stmts_per_body": 2.0,
    "locals_per_body": 1.612,
    "scopes_per_body": 1.0,
-   "peak_rss_kb": 225524,
-   "wall_ms": 1453,
-   "hir_len_bytes": 79552496,
-   "hir_capacity_bytes": 79552496,
+   "peak_rss_kb": 206908,
+   "wall_ms": 1955,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 59664372,
+   "hir_capacity_bytes": 59664372,
    "hir_slack_pct": 0.0,
    "kind": "tier",
    "label": "1m",
-   "dir": "/home/runner/work/bustycom/bustycom/bench/fixture/1m"
+   "dir": "/home/kriday/.capy/worktrees/jam_01M958XAMBT0JSGT5GFMCSSP24/bustycom/bench/fixture/1m"
   },
   {
+   "shape": "path-row",
    "files": 3,
    "span_width_clamped": 0,
    "lines": 478,
@@ -568,6 +1110,130 @@
     "files": 3,
     "strings": 39
    },
+   "arenas": {
+    "types": {
+     "entries": 21,
+     "len_bytes": 504,
+     "capacity_bytes": 768,
+     "ever_allocated_bytes": 768
+    },
+    "arg_slices": {
+     "entries": 10,
+     "len_bytes": 80,
+     "capacity_bytes": 128,
+     "ever_allocated_bytes": 128
+    },
+    "arg_elems": {
+     "entries": 17,
+     "len_bytes": 68,
+     "capacity_bytes": 128,
+     "ever_allocated_bytes": 128
+    },
+    "preds": {
+     "entries": 4,
+     "len_bytes": 96,
+     "capacity_bytes": 96,
+     "ever_allocated_bytes": 96
+    },
+    "impls": {
+     "entries": 8,
+     "len_bytes": 256,
+     "capacity_bytes": 256,
+     "ever_allocated_bytes": 256
+    },
+    "defs": {
+     "entries": 52,
+     "len_bytes": 1664,
+     "capacity_bytes": 1664,
+     "ever_allocated_bytes": 1664
+    },
+    "sigs": {
+     "entries": 28,
+     "len_bytes": 448,
+     "capacity_bytes": 448,
+     "ever_allocated_bytes": 448
+    },
+    "hir": {
+     "entries": 1559,
+     "len_bytes": 18708,
+     "capacity_bytes": 18708,
+     "ever_allocated_bytes": 18708
+    },
+    "bodies": {
+     "entries": 25,
+     "len_bytes": 900,
+     "capacity_bytes": 900,
+     "ever_allocated_bytes": 900
+    },
+    "stmts": {
+     "entries": 92,
+     "len_bytes": 1104,
+     "capacity_bytes": 1104,
+     "ever_allocated_bytes": 1104
+    },
+    "locals": {
+     "entries": 29,
+     "len_bytes": 348,
+     "capacity_bytes": 348,
+     "ever_allocated_bytes": 348
+    },
+    "scopes": {
+     "entries": 49,
+     "len_bytes": 392,
+     "capacity_bytes": 392,
+     "ever_allocated_bytes": 392
+    },
+    "files": {
+     "entries": 3,
+     "len_bytes": 24,
+     "capacity_bytes": 24,
+     "ever_allocated_bytes": 24
+    },
+    "strings": {
+     "entries": 261,
+     "len_bytes": 261,
+     "capacity_bytes": 512,
+     "ever_allocated_bytes": 512
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 21,
+     "capacity": 28,
+     "held_bytes": 336,
+     "estimate_bytes": 448
+    },
+    "args": {
+     "entries": 10,
+     "capacity": 14,
+     "held_bytes": 240,
+     "estimate_bytes": 360
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 52,
+     "capacity": 56,
+     "held_bytes": 1040,
+     "estimate_bytes": 1120
+    },
+    "sigs": {
+     "entries": 28,
+     "capacity": 28,
+     "held_bytes": 224,
+     "estimate_bytes": 224
+    },
+    "strings": {
+     "entries": 39,
+     "capacity": 56,
+     "held_bytes": 1248,
+     "estimate_bytes": 1952
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 24,
@@ -578,8 +1244,8 @@
      "reserved_bytes": 2744
     },
     "hir": {
-     "len_bytes": 24944,
-     "reserved_bytes": 24944
+     "len_bytes": 18708,
+     "reserved_bytes": 18708
     },
     "types": {
      "len_bytes": 1228,
@@ -598,10 +1264,12 @@
      "reserved_bytes": 2464
     }
    },
-   "reserved_bytes": 35816,
-   "payload_bytes": 31089,
+   "reserved_bytes": 29580,
+   "payload_bytes": 24853,
+   "hir_bytes": 18708,
+   "hir_bytes_scaled": 11772,
    "body_arena_bytes": 2744,
-   "hir_arena_bytes": 24944,
+   "hir_arena_bytes": 18708,
    "type_arena_bytes": 1832,
    "arg_bytes": 616,
    "preds_bytes": 96,
@@ -610,20 +1278,20 @@
    "strings_bytes": 2464,
    "bodies": 25,
    "body_bytes_per_line": 5.7406,
-   "hir_bytes_per_line": 52.1841,
+   "hir_bytes_per_line": 39.1381,
    "type_bytes_per_line": 3.8326,
-   "reserved_bytes_per_line": 74.9289,
+   "reserved_bytes_per_line": 61.8828,
    "arg_bytes_per_line": 1.2887,
    "preds_bytes_per_line": 0.2008,
    "def_index_bytes_per_line": 7.7657,
    "files_bytes_per_line": 0.0502,
    "strings_bytes_per_line": 5.1548,
    "body_arena_bytes_per_body": 109.76,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 981,
-   "hir_arena_bytes_scaled": 15696,
-   "hir_bytes_per_line_scaled": 32.8368,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 11772,
+   "hir_bytes_per_line_scaled": 24.6276,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 1135,
    "attr_tokens": 50,
    "hidden_fns": 9,
@@ -646,16 +1314,25 @@
    "stmts_per_body": 3.68,
    "locals_per_body": 1.16,
    "scopes_per_body": 1.96,
-   "peak_rss_kb": 2408,
-   "wall_ms": 2,
-   "hir_len_bytes": 24944,
-   "hir_capacity_bytes": 24944,
+   "peak_rss_kb": 2672,
+   "wall_ms": 3,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 18708,
+   "hir_capacity_bytes": 18708,
    "hir_slack_pct": 0.0,
    "kind": "bench",
    "label": "mid",
-   "dir": "/home/runner/work/bustycom/bustycom/bench/mid/src"
+   "dir": "/home/kriday/.capy/worktrees/jam_01M958XAMBT0JSGT5GFMCSSP24/bustycom/bench/mid/src"
   },
   {
+   "shape": "path-row",
    "files": 2,
    "span_width_clamped": 0,
    "lines": 165,
@@ -699,6 +1376,130 @@
     "files": 2,
     "strings": 20
    },
+   "arenas": {
+    "types": {
+     "entries": 13,
+     "len_bytes": 312,
+     "capacity_bytes": 384,
+     "ever_allocated_bytes": 384
+    },
+    "arg_slices": {
+     "entries": 11,
+     "len_bytes": 88,
+     "capacity_bytes": 128,
+     "ever_allocated_bytes": 128
+    },
+    "arg_elems": {
+     "entries": 14,
+     "len_bytes": 56,
+     "capacity_bytes": 64,
+     "ever_allocated_bytes": 64
+    },
+    "preds": {
+     "entries": 1,
+     "len_bytes": 24,
+     "capacity_bytes": 24,
+     "ever_allocated_bytes": 24
+    },
+    "impls": {
+     "entries": 1,
+     "len_bytes": 32,
+     "capacity_bytes": 32,
+     "ever_allocated_bytes": 32
+    },
+    "defs": {
+     "entries": 24,
+     "len_bytes": 768,
+     "capacity_bytes": 768,
+     "ever_allocated_bytes": 768
+    },
+    "sigs": {
+     "entries": 14,
+     "len_bytes": 224,
+     "capacity_bytes": 224,
+     "ever_allocated_bytes": 224
+    },
+    "hir": {
+     "entries": 566,
+     "len_bytes": 6792,
+     "capacity_bytes": 6792,
+     "ever_allocated_bytes": 6792
+    },
+    "bodies": {
+     "entries": 14,
+     "len_bytes": 504,
+     "capacity_bytes": 504,
+     "ever_allocated_bytes": 504
+    },
+    "stmts": {
+     "entries": 29,
+     "len_bytes": 348,
+     "capacity_bytes": 348,
+     "ever_allocated_bytes": 348
+    },
+    "locals": {
+     "entries": 15,
+     "len_bytes": 180,
+     "capacity_bytes": 180,
+     "ever_allocated_bytes": 180
+    },
+    "scopes": {
+     "entries": 24,
+     "len_bytes": 192,
+     "capacity_bytes": 192,
+     "ever_allocated_bytes": 192
+    },
+    "files": {
+     "entries": 2,
+     "len_bytes": 16,
+     "capacity_bytes": 16,
+     "ever_allocated_bytes": 16
+    },
+    "strings": {
+     "entries": 170,
+     "len_bytes": 170,
+     "capacity_bytes": 256,
+     "ever_allocated_bytes": 256
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 13,
+     "capacity": 14,
+     "held_bytes": 208,
+     "estimate_bytes": 224
+    },
+    "args": {
+     "entries": 11,
+     "capacity": 14,
+     "held_bytes": 264,
+     "estimate_bytes": 360
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 24,
+     "capacity": 28,
+     "held_bytes": 480,
+     "estimate_bytes": 560
+    },
+    "sigs": {
+     "entries": 14,
+     "capacity": 14,
+     "held_bytes": 112,
+     "estimate_bytes": 112
+    },
+    "strings": {
+     "entries": 20,
+     "capacity": 28,
+     "held_bytes": 640,
+     "estimate_bytes": 976
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 16,
@@ -709,8 +1510,8 @@
      "reserved_bytes": 1224
     },
     "hir": {
-     "len_bytes": 9056,
-     "reserved_bytes": 9056
+     "len_bytes": 6792,
+     "reserved_bytes": 6792
     },
     "types": {
      "len_bytes": 928,
@@ -729,10 +1530,12 @@
      "reserved_bytes": 1232
     }
    },
-   "reserved_bytes": 14408,
-   "payload_bytes": 11970,
+   "reserved_bytes": 12144,
+   "payload_bytes": 9706,
+   "hir_bytes": 6792,
+   "hir_bytes_scaled": 4392,
    "body_arena_bytes": 1224,
-   "hir_arena_bytes": 9056,
+   "hir_arena_bytes": 6792,
    "type_arena_bytes": 1160,
    "arg_bytes": 552,
    "preds_bytes": 24,
@@ -741,20 +1544,20 @@
    "strings_bytes": 1232,
    "bodies": 14,
    "body_bytes_per_line": 7.4182,
-   "hir_bytes_per_line": 54.8848,
+   "hir_bytes_per_line": 41.1636,
    "type_bytes_per_line": 7.0303,
-   "reserved_bytes_per_line": 87.3212,
+   "reserved_bytes_per_line": 73.6,
    "arg_bytes_per_line": 3.3455,
    "preds_bytes_per_line": 0.1455,
    "def_index_bytes_per_line": 10.2788,
    "files_bytes_per_line": 0.097,
    "strings_bytes_per_line": 7.4667,
    "body_arena_bytes_per_body": 87.4286,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 366,
-   "hir_arena_bytes_scaled": 5856,
-   "hir_bytes_per_line_scaled": 35.4909,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 4392,
+   "hir_bytes_per_line_scaled": 26.6182,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 135,
    "attr_tokens": 24,
    "hidden_fns": 0,
@@ -777,16 +1580,25 @@
    "stmts_per_body": 2.0714,
    "locals_per_body": 1.0714,
    "scopes_per_body": 1.7143,
-   "peak_rss_kb": 2380,
-   "wall_ms": 1,
-   "hir_len_bytes": 9056,
-   "hir_capacity_bytes": 9056,
+   "peak_rss_kb": 2632,
+   "wall_ms": 2,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 6792,
+   "hir_capacity_bytes": 6792,
    "hir_slack_pct": 0.0,
    "kind": "bench",
    "label": "app",
-   "dir": "/home/runner/work/bustycom/bustycom/bench/app/src"
+   "dir": "/home/kriday/.capy/worktrees/jam_01M958XAMBT0JSGT5GFMCSSP24/bustycom/bench/app/src"
   },
   {
+   "shape": "path-row",
    "files": 12,
    "span_width_clamped": 0,
    "lines": 3928,
@@ -830,6 +1642,130 @@
     "files": 12,
     "strings": 157
    },
+   "arenas": {
+    "types": {
+     "entries": 257,
+     "len_bytes": 6168,
+     "capacity_bytes": 12288,
+     "ever_allocated_bytes": 12288
+    },
+    "arg_slices": {
+     "entries": 100,
+     "len_bytes": 800,
+     "capacity_bytes": 1024,
+     "ever_allocated_bytes": 1024
+    },
+    "arg_elems": {
+     "entries": 118,
+     "len_bytes": 472,
+     "capacity_bytes": 512,
+     "ever_allocated_bytes": 512
+    },
+    "preds": {
+     "entries": 213,
+     "len_bytes": 5112,
+     "capacity_bytes": 5112,
+     "ever_allocated_bytes": 5112
+    },
+    "impls": {
+     "entries": 75,
+     "len_bytes": 2400,
+     "capacity_bytes": 2400,
+     "ever_allocated_bytes": 2400
+    },
+    "defs": {
+     "entries": 364,
+     "len_bytes": 11648,
+     "capacity_bytes": 11648,
+     "ever_allocated_bytes": 11648
+    },
+    "sigs": {
+     "entries": 143,
+     "len_bytes": 2288,
+     "capacity_bytes": 2288,
+     "ever_allocated_bytes": 2288
+    },
+    "hir": {
+     "entries": 4975,
+     "len_bytes": 59700,
+     "capacity_bytes": 59700,
+     "ever_allocated_bytes": 59700
+    },
+    "bodies": {
+     "entries": 137,
+     "len_bytes": 4932,
+     "capacity_bytes": 4932,
+     "ever_allocated_bytes": 4932
+    },
+    "stmts": {
+     "entries": 172,
+     "len_bytes": 2064,
+     "capacity_bytes": 2076,
+     "ever_allocated_bytes": 2076
+    },
+    "locals": {
+     "entries": 91,
+     "len_bytes": 1092,
+     "capacity_bytes": 1092,
+     "ever_allocated_bytes": 1092
+    },
+    "scopes": {
+     "entries": 251,
+     "len_bytes": 2008,
+     "capacity_bytes": 2016,
+     "ever_allocated_bytes": 2016
+    },
+    "files": {
+     "entries": 12,
+     "len_bytes": 96,
+     "capacity_bytes": 96,
+     "ever_allocated_bytes": 96
+    },
+    "strings": {
+     "entries": 1411,
+     "len_bytes": 1411,
+     "capacity_bytes": 1536,
+     "ever_allocated_bytes": 1536
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 257,
+     "capacity": 448,
+     "held_bytes": 4112,
+     "estimate_bytes": 7168
+    },
+    "args": {
+     "entries": 100,
+     "capacity": 112,
+     "held_bytes": 2400,
+     "estimate_bytes": 2880
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 364,
+     "capacity": 448,
+     "held_bytes": 7280,
+     "estimate_bytes": 8960
+    },
+    "sigs": {
+     "entries": 143,
+     "capacity": 224,
+     "held_bytes": 1144,
+     "estimate_bytes": 1792
+    },
+    "strings": {
+     "entries": 157,
+     "capacity": 224,
+     "held_bytes": 5024,
+     "estimate_bytes": 7808
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 96,
@@ -840,8 +1776,8 @@
      "reserved_bytes": 10116
     },
     "hir": {
-     "len_bytes": 79600,
-     "reserved_bytes": 79600
+     "len_bytes": 59700,
+     "reserved_bytes": 59700
     },
     "types": {
      "len_bytes": 13952,
@@ -860,10 +1796,12 @@
      "reserved_bytes": 9344
     }
    },
-   "reserved_bytes": 155228,
-   "payload_bytes": 120091,
+   "reserved_bytes": 135328,
+   "payload_bytes": 100191,
+   "hir_bytes": 59700,
+   "hir_bytes_scaled": 39324,
    "body_arena_bytes": 10116,
-   "hir_arena_bytes": 79600,
+   "hir_arena_bytes": 59700,
    "type_arena_bytes": 23872,
    "arg_bytes": 4416,
    "preds_bytes": 5112,
@@ -872,20 +1810,20 @@
    "strings_bytes": 9344,
    "bodies": 137,
    "body_bytes_per_line": 2.5754,
-   "hir_bytes_per_line": 20.2648,
+   "hir_bytes_per_line": 15.1986,
    "type_bytes_per_line": 6.0774,
-   "reserved_bytes_per_line": 39.5183,
+   "reserved_bytes_per_line": 34.4521,
    "arg_bytes_per_line": 1.1242,
    "preds_bytes_per_line": 1.3014,
    "def_index_bytes_per_line": 6.8961,
    "files_bytes_per_line": 0.0244,
    "strings_bytes_per_line": 2.3788,
    "body_arena_bytes_per_body": 73.8394,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 3277,
-   "hir_arena_bytes_scaled": 52432,
-   "hir_bytes_per_line_scaled": 13.3483,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 39324,
+   "hir_bytes_per_line_scaled": 10.0112,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 24173,
    "attr_tokens": 1780,
    "hidden_fns": 9,
@@ -908,16 +1846,25 @@
    "stmts_per_body": 1.2628,
    "locals_per_body": 0.6642,
    "scopes_per_body": 1.8394,
-   "peak_rss_kb": 2708,
-   "wall_ms": 8,
-   "hir_len_bytes": 79600,
-   "hir_capacity_bytes": 79600,
+   "peak_rss_kb": 2956,
+   "wall_ms": 115,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 59700,
+   "hir_capacity_bytes": 59700,
    "hir_slack_pct": 0.0,
    "kind": "registry",
    "label": "anyhow-1.0.105",
-   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anyhow-1.0.105/src"
+   "dir": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anyhow-1.0.105/src"
   },
   {
+   "shape": "path-row",
    "files": 24,
    "span_width_clamped": 0,
    "lines": 17237,
@@ -961,6 +1908,130 @@
     "files": 24,
     "strings": 348
    },
+   "arenas": {
+    "types": {
+     "entries": 2126,
+     "len_bytes": 51024,
+     "capacity_bytes": 98304,
+     "ever_allocated_bytes": 98304
+    },
+    "arg_slices": {
+     "entries": 855,
+     "len_bytes": 6840,
+     "capacity_bytes": 8192,
+     "ever_allocated_bytes": 8192
+    },
+    "arg_elems": {
+     "entries": 1114,
+     "len_bytes": 4456,
+     "capacity_bytes": 8192,
+     "ever_allocated_bytes": 8192
+    },
+    "preds": {
+     "entries": 928,
+     "len_bytes": 22272,
+     "capacity_bytes": 22272,
+     "ever_allocated_bytes": 22272
+    },
+    "impls": {
+     "entries": 330,
+     "len_bytes": 10560,
+     "capacity_bytes": 10560,
+     "ever_allocated_bytes": 10560
+    },
+    "defs": {
+     "entries": 1843,
+     "len_bytes": 58976,
+     "capacity_bytes": 58976,
+     "ever_allocated_bytes": 58976
+    },
+    "sigs": {
+     "entries": 909,
+     "len_bytes": 14544,
+     "capacity_bytes": 14544,
+     "ever_allocated_bytes": 14544
+    },
+    "hir": {
+     "entries": 27851,
+     "len_bytes": 334212,
+     "capacity_bytes": 334212,
+     "ever_allocated_bytes": 334212
+    },
+    "bodies": {
+     "entries": 820,
+     "len_bytes": 29520,
+     "capacity_bytes": 29520,
+     "ever_allocated_bytes": 29520
+    },
+    "stmts": {
+     "entries": 917,
+     "len_bytes": 11004,
+     "capacity_bytes": 11004,
+     "ever_allocated_bytes": 11004
+    },
+    "locals": {
+     "entries": 236,
+     "len_bytes": 2832,
+     "capacity_bytes": 2832,
+     "ever_allocated_bytes": 2832
+    },
+    "scopes": {
+     "entries": 1194,
+     "len_bytes": 9552,
+     "capacity_bytes": 9552,
+     "ever_allocated_bytes": 9552
+    },
+    "files": {
+     "entries": 24,
+     "len_bytes": 192,
+     "capacity_bytes": 192,
+     "ever_allocated_bytes": 192
+    },
+    "strings": {
+     "entries": 4854,
+     "len_bytes": 4854,
+     "capacity_bytes": 9216,
+     "ever_allocated_bytes": 9216
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 2126,
+     "capacity": 3584,
+     "held_bytes": 34016,
+     "estimate_bytes": 57344
+    },
+    "args": {
+     "entries": 855,
+     "capacity": 896,
+     "held_bytes": 20520,
+     "estimate_bytes": 23040
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 1843,
+     "capacity": 3584,
+     "held_bytes": 36860,
+     "estimate_bytes": 71680
+    },
+    "sigs": {
+     "entries": 909,
+     "capacity": 1792,
+     "held_bytes": 7272,
+     "estimate_bytes": 14336
+    },
+    "strings": {
+     "entries": 348,
+     "capacity": 448,
+     "held_bytes": 11136,
+     "estimate_bytes": 15616
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 192,
@@ -971,8 +2042,8 @@
      "reserved_bytes": 52908
     },
     "hir": {
-     "len_bytes": 445616,
-     "reserved_bytes": 445616
+     "len_bytes": 334212,
+     "reserved_bytes": 334212
     },
     "types": {
      "len_bytes": 116856,
@@ -991,10 +2062,12 @@
      "reserved_bytes": 24832
     }
    },
-   "reserved_bytes": 910988,
-   "payload_bytes": 672242,
+   "reserved_bytes": 799584,
+   "payload_bytes": 560838,
+   "hir_bytes": 334212,
+   "hir_bytes_scaled": 231612,
    "body_arena_bytes": 52908,
-   "hir_arena_bytes": 445616,
+   "hir_arena_bytes": 334212,
    "type_arena_bytes": 195072,
    "arg_bytes": 39424,
    "preds_bytes": 22272,
@@ -1003,20 +2076,20 @@
    "strings_bytes": 24832,
    "bodies": 820,
    "body_bytes_per_line": 3.0694,
-   "hir_bytes_per_line": 25.8523,
+   "hir_bytes_per_line": 19.3892,
    "type_bytes_per_line": 11.3171,
-   "reserved_bytes_per_line": 52.8507,
+   "reserved_bytes_per_line": 46.3877,
    "arg_bytes_per_line": 2.2872,
    "preds_bytes_per_line": 1.2921,
    "def_index_bytes_per_line": 9.8681,
    "files_bytes_per_line": 0.0111,
    "strings_bytes_per_line": 1.4406,
    "body_arena_bytes_per_body": 64.522,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 19301,
-   "hir_arena_bytes_scaled": 308816,
-   "hir_bytes_per_line_scaled": 17.9159,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 231612,
+   "hir_bytes_per_line_scaled": 13.4369,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 19101,
    "attr_tokens": 5354,
    "hidden_fns": 86,
@@ -1039,16 +2112,25 @@
    "stmts_per_body": 1.1183,
    "locals_per_body": 0.2878,
    "scopes_per_body": 1.4561,
-   "peak_rss_kb": 4292,
-   "wall_ms": 21,
-   "hir_len_bytes": 445616,
-   "hir_capacity_bytes": 445616,
+   "peak_rss_kb": 4488,
+   "wall_ms": 501,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 334212,
+   "hir_capacity_bytes": 334212,
    "hir_slack_pct": 0.0,
    "kind": "registry",
    "label": "serde-1.0.229",
-   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src"
+   "dir": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src"
   },
   {
+   "shape": "path-row",
    "files": 37,
    "span_width_clamped": 0,
    "lines": 18387,
@@ -1092,6 +2174,130 @@
     "files": 37,
     "strings": 735
    },
+   "arenas": {
+    "types": {
+     "entries": 1480,
+     "len_bytes": 35520,
+     "capacity_bytes": 49152,
+     "ever_allocated_bytes": 49152
+    },
+    "arg_slices": {
+     "entries": 712,
+     "len_bytes": 5696,
+     "capacity_bytes": 8192,
+     "ever_allocated_bytes": 8192
+    },
+    "arg_elems": {
+     "entries": 807,
+     "len_bytes": 3228,
+     "capacity_bytes": 4096,
+     "ever_allocated_bytes": 4096
+    },
+    "preds": {
+     "entries": 637,
+     "len_bytes": 15288,
+     "capacity_bytes": 15288,
+     "ever_allocated_bytes": 15288
+    },
+    "impls": {
+     "entries": 231,
+     "len_bytes": 7392,
+     "capacity_bytes": 7392,
+     "ever_allocated_bytes": 7392
+    },
+    "defs": {
+     "entries": 2030,
+     "len_bytes": 64960,
+     "capacity_bytes": 64960,
+     "ever_allocated_bytes": 64960
+    },
+    "sigs": {
+     "entries": 1092,
+     "len_bytes": 17472,
+     "capacity_bytes": 17472,
+     "ever_allocated_bytes": 17472
+    },
+    "hir": {
+     "entries": 42731,
+     "len_bytes": 512772,
+     "capacity_bytes": 512772,
+     "ever_allocated_bytes": 512772
+    },
+    "bodies": {
+     "entries": 1052,
+     "len_bytes": 37872,
+     "capacity_bytes": 37872,
+     "ever_allocated_bytes": 37872
+    },
+    "stmts": {
+     "entries": 1897,
+     "len_bytes": 22764,
+     "capacity_bytes": 22764,
+     "ever_allocated_bytes": 22764
+    },
+    "locals": {
+     "entries": 481,
+     "len_bytes": 5772,
+     "capacity_bytes": 5772,
+     "ever_allocated_bytes": 5772
+    },
+    "scopes": {
+     "entries": 1945,
+     "len_bytes": 15560,
+     "capacity_bytes": 15560,
+     "ever_allocated_bytes": 15560
+    },
+    "files": {
+     "entries": 37,
+     "len_bytes": 296,
+     "capacity_bytes": 296,
+     "ever_allocated_bytes": 296
+    },
+    "strings": {
+     "entries": 8108,
+     "len_bytes": 8108,
+     "capacity_bytes": 10240,
+     "ever_allocated_bytes": 10240
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 1480,
+     "capacity": 1792,
+     "held_bytes": 23680,
+     "estimate_bytes": 28672
+    },
+    "args": {
+     "entries": 712,
+     "capacity": 896,
+     "held_bytes": 17088,
+     "estimate_bytes": 23040
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 2030,
+     "capacity": 3584,
+     "held_bytes": 40600,
+     "estimate_bytes": 71680
+    },
+    "sigs": {
+     "entries": 1092,
+     "capacity": 1792,
+     "held_bytes": 8736,
+     "estimate_bytes": 14336
+    },
+    "strings": {
+     "entries": 735,
+     "capacity": 896,
+     "held_bytes": 23520,
+     "estimate_bytes": 31232
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 296,
@@ -1102,8 +2308,8 @@
      "reserved_bytes": 81968
     },
     "hir": {
-     "len_bytes": 683696,
-     "reserved_bytes": 683696
+     "len_bytes": 512772,
+     "reserved_bytes": 512772
     },
     "types": {
      "len_bytes": 85212,
@@ -1122,10 +2328,12 @@
      "reserved_bytes": 41472
     }
    },
-   "reserved_bytes": 1111712,
-   "payload_bytes": 923624,
+   "reserved_bytes": 940788,
+   "payload_bytes": 752700,
+   "hir_bytes": 512772,
+   "hir_bytes_scaled": 353184,
    "body_arena_bytes": 81968,
-   "hir_arena_bytes": 683696,
+   "hir_arena_bytes": 512772,
    "type_arena_bytes": 113152,
    "arg_bytes": 35328,
    "preds_bytes": 15288,
@@ -1134,20 +2342,20 @@
    "strings_bytes": 41472,
    "bodies": 1052,
    "body_bytes_per_line": 4.4579,
-   "hir_bytes_per_line": 37.1837,
+   "hir_bytes_per_line": 27.8877,
    "type_bytes_per_line": 6.1539,
-   "reserved_bytes_per_line": 60.4618,
+   "reserved_bytes_per_line": 51.1659,
    "arg_bytes_per_line": 1.9214,
    "preds_bytes_per_line": 0.8315,
    "def_index_bytes_per_line": 9.5633,
    "files_bytes_per_line": 0.0161,
    "strings_bytes_per_line": 2.2555,
    "body_arena_bytes_per_body": 77.9163,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 29432,
-   "hir_arena_bytes_scaled": 470912,
-   "hir_bytes_per_line_scaled": 25.6111,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 353184,
+   "hir_bytes_per_line_scaled": 19.2084,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 8554,
    "attr_tokens": 4206,
    "hidden_fns": 30,
@@ -1170,16 +2378,25 @@
    "stmts_per_body": 1.8032,
    "locals_per_body": 0.4572,
    "scopes_per_body": 1.8489,
-   "peak_rss_kb": 4660,
-   "wall_ms": 22,
-   "hir_len_bytes": 683696,
-   "hir_capacity_bytes": 683696,
+   "peak_rss_kb": 4756,
+   "wall_ms": 35,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 512772,
+   "hir_capacity_bytes": 512772,
    "hir_slack_pct": 0.0,
    "kind": "registry",
    "label": "serde_json-1.0.154",
-   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src"
+   "dir": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.154/src"
   },
   {
+   "shape": "path-row",
    "files": 33,
    "span_width_clamped": 0,
    "lines": 58506,
@@ -1223,6 +2440,130 @@
     "files": 33,
     "strings": 1099
    },
+   "arenas": {
+    "types": {
+     "entries": 714,
+     "len_bytes": 17136,
+     "capacity_bytes": 24576,
+     "ever_allocated_bytes": 24576
+    },
+    "arg_slices": {
+     "entries": 309,
+     "len_bytes": 2472,
+     "capacity_bytes": 4096,
+     "ever_allocated_bytes": 4096
+    },
+    "arg_elems": {
+     "entries": 428,
+     "len_bytes": 1712,
+     "capacity_bytes": 2048,
+     "ever_allocated_bytes": 2048
+    },
+    "preds": {
+     "entries": 47,
+     "len_bytes": 1128,
+     "capacity_bytes": 1128,
+     "ever_allocated_bytes": 1128
+    },
+    "impls": {
+     "entries": 144,
+     "len_bytes": 4608,
+     "capacity_bytes": 4608,
+     "ever_allocated_bytes": 4608
+    },
+    "defs": {
+     "entries": 1950,
+     "len_bytes": 62400,
+     "capacity_bytes": 62400,
+     "ever_allocated_bytes": 62400
+    },
+    "sigs": {
+     "entries": 943,
+     "len_bytes": 15088,
+     "capacity_bytes": 15088,
+     "ever_allocated_bytes": 15088
+    },
+    "hir": {
+     "entries": 163231,
+     "len_bytes": 1958772,
+     "capacity_bytes": 1958772,
+     "ever_allocated_bytes": 1958772
+    },
+    "bodies": {
+     "entries": 931,
+     "len_bytes": 33516,
+     "capacity_bytes": 33516,
+     "ever_allocated_bytes": 33516
+    },
+    "stmts": {
+     "entries": 4403,
+     "len_bytes": 52836,
+     "capacity_bytes": 52836,
+     "ever_allocated_bytes": 52836
+    },
+    "locals": {
+     "entries": 998,
+     "len_bytes": 11976,
+     "capacity_bytes": 11976,
+     "ever_allocated_bytes": 11976
+    },
+    "scopes": {
+     "entries": 2126,
+     "len_bytes": 17008,
+     "capacity_bytes": 17008,
+     "ever_allocated_bytes": 17008
+    },
+    "files": {
+     "entries": 33,
+     "len_bytes": 264,
+     "capacity_bytes": 264,
+     "ever_allocated_bytes": 264
+    },
+    "strings": {
+     "entries": 13167,
+     "len_bytes": 13167,
+     "capacity_bytes": 20480,
+     "ever_allocated_bytes": 20480
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 714,
+     "capacity": 896,
+     "held_bytes": 11424,
+     "estimate_bytes": 14336
+    },
+    "args": {
+     "entries": 309,
+     "capacity": 448,
+     "held_bytes": 7416,
+     "estimate_bytes": 11520
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 1950,
+     "capacity": 3584,
+     "held_bytes": 39000,
+     "estimate_bytes": 71680
+    },
+    "sigs": {
+     "entries": 943,
+     "capacity": 1792,
+     "held_bytes": 7544,
+     "estimate_bytes": 14336
+    },
+    "strings": {
+     "entries": 1099,
+     "capacity": 1792,
+     "held_bytes": 35168,
+     "estimate_bytes": 62464
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 264,
@@ -1233,8 +2574,8 @@
      "reserved_bytes": 115336
     },
     "hir": {
-     "len_bytes": 2611696,
-     "reserved_bytes": 2611696
+     "len_bytes": 1958772,
+     "reserved_bytes": 1958772
     },
     "types": {
      "len_bytes": 40160,
@@ -1253,10 +2594,12 @@
      "reserved_bytes": 82944
     }
    },
-   "reserved_bytes": 3036056,
-   "payload_bytes": 2845007,
+   "reserved_bytes": 2383132,
+   "payload_bytes": 2192083,
+   "hir_bytes": 1958772,
+   "hir_bytes_scaled": 1719756,
    "body_arena_bytes": 115336,
-   "hir_arena_bytes": 2611696,
+   "hir_arena_bytes": 1958772,
    "type_arena_bytes": 56576,
    "arg_bytes": 17664,
    "preds_bytes": 1128,
@@ -1265,20 +2608,20 @@
    "strings_bytes": 82944,
    "bodies": 931,
    "body_bytes_per_line": 1.9714,
-   "hir_bytes_per_line": 44.6398,
+   "hir_bytes_per_line": 33.4798,
    "type_bytes_per_line": 0.967,
-   "reserved_bytes_per_line": 51.8931,
+   "reserved_bytes_per_line": 40.7331,
    "arg_bytes_per_line": 0.3019,
    "preds_bytes_per_line": 0.0193,
    "def_index_bytes_per_line": 2.8734,
    "files_bytes_per_line": 0.0045,
    "strings_bytes_per_line": 1.4177,
    "body_arena_bytes_per_body": 123.884,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 143313,
-   "hir_arena_bytes_scaled": 2293008,
-   "hir_bytes_per_line_scaled": 39.1927,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 1719756,
+   "hir_bytes_per_line_scaled": 29.3945,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 37275,
    "attr_tokens": 4034,
    "hidden_fns": 0,
@@ -1301,16 +2644,25 @@
    "stmts_per_body": 4.7293,
    "locals_per_body": 1.072,
    "scopes_per_body": 2.2836,
-   "peak_rss_kb": 8592,
-   "wall_ms": 60,
-   "hir_len_bytes": 2611696,
-   "hir_capacity_bytes": 2611696,
+   "peak_rss_kb": 8224,
+   "wall_ms": 67,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 1958772,
+   "hir_capacity_bytes": 1958772,
    "hir_slack_pct": 0.0,
    "kind": "registry",
    "label": "regex-syntax-0.8.12",
-   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-syntax-0.8.12/src"
+   "dir": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-syntax-0.8.12/src"
   },
   {
+   "shape": "path-row",
    "files": 72,
    "span_width_clamped": 0,
    "lines": 66034,
@@ -1354,6 +2706,130 @@
     "files": 72,
     "strings": 1451
    },
+   "arenas": {
+    "types": {
+     "entries": 2307,
+     "len_bytes": 55368,
+     "capacity_bytes": 98304,
+     "ever_allocated_bytes": 98304
+    },
+    "arg_slices": {
+     "entries": 1023,
+     "len_bytes": 8184,
+     "capacity_bytes": 8192,
+     "ever_allocated_bytes": 8192
+    },
+    "arg_elems": {
+     "entries": 1458,
+     "len_bytes": 5832,
+     "capacity_bytes": 8192,
+     "ever_allocated_bytes": 8192
+    },
+    "preds": {
+     "entries": 285,
+     "len_bytes": 6840,
+     "capacity_bytes": 6840,
+     "ever_allocated_bytes": 6840
+    },
+    "impls": {
+     "entries": 476,
+     "len_bytes": 15232,
+     "capacity_bytes": 15232,
+     "ever_allocated_bytes": 15232
+    },
+    "defs": {
+     "entries": 3586,
+     "len_bytes": 114752,
+     "capacity_bytes": 114752,
+     "ever_allocated_bytes": 114752
+    },
+    "sigs": {
+     "entries": 2341,
+     "len_bytes": 37456,
+     "capacity_bytes": 37456,
+     "ever_allocated_bytes": 37456
+    },
+    "hir": {
+     "entries": 115147,
+     "len_bytes": 1381764,
+     "capacity_bytes": 1381764,
+     "ever_allocated_bytes": 1381764
+    },
+    "bodies": {
+     "entries": 2281,
+     "len_bytes": 82116,
+     "capacity_bytes": 82116,
+     "ever_allocated_bytes": 82116
+    },
+    "stmts": {
+     "entries": 6399,
+     "len_bytes": 76788,
+     "capacity_bytes": 76788,
+     "ever_allocated_bytes": 76788
+    },
+    "locals": {
+     "entries": 1964,
+     "len_bytes": 23568,
+     "capacity_bytes": 23568,
+     "ever_allocated_bytes": 23568
+    },
+    "scopes": {
+     "entries": 4730,
+     "len_bytes": 37840,
+     "capacity_bytes": 37840,
+     "ever_allocated_bytes": 37840
+    },
+    "files": {
+     "entries": 72,
+     "len_bytes": 576,
+     "capacity_bytes": 576,
+     "ever_allocated_bytes": 576
+    },
+    "strings": {
+     "entries": 20622,
+     "len_bytes": 20622,
+     "capacity_bytes": 24576,
+     "ever_allocated_bytes": 24576
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 2307,
+     "capacity": 3584,
+     "held_bytes": 36912,
+     "estimate_bytes": 57344
+    },
+    "args": {
+     "entries": 1023,
+     "capacity": 1792,
+     "held_bytes": 24552,
+     "estimate_bytes": 33792
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 3586,
+     "capacity": 7168,
+     "held_bytes": 71720,
+     "estimate_bytes": 143360
+    },
+    "sigs": {
+     "entries": 2341,
+     "capacity": 3584,
+     "held_bytes": 18728,
+     "estimate_bytes": 28672
+    },
+    "strings": {
+     "entries": 1451,
+     "capacity": 1792,
+     "held_bytes": 46432,
+     "estimate_bytes": 62464
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 576,
@@ -1364,8 +2840,8 @@
      "reserved_bytes": 220312
     },
     "hir": {
-     "len_bytes": 1842352,
-     "reserved_bytes": 1842352
+     "len_bytes": 1381764,
+     "reserved_bytes": 1381764
     },
     "types": {
      "len_bytes": 130848,
@@ -1384,10 +2860,12 @@
      "reserved_bytes": 87040
     }
    },
-   "reserved_bytes": 2702416,
-   "payload_bytes": 2327526,
+   "reserved_bytes": 2241828,
+   "payload_bytes": 1866938,
+   "hir_bytes": 1381764,
+   "hir_bytes_scaled": 890544,
    "body_arena_bytes": 220312,
-   "hir_arena_bytes": 1842352,
+   "hir_arena_bytes": 1381764,
    "type_arena_bytes": 205824,
    "arg_bytes": 50176,
    "preds_bytes": 6840,
@@ -1396,20 +2874,20 @@
    "strings_bytes": 87040,
    "bodies": 2281,
    "body_bytes_per_line": 3.3363,
-   "hir_bytes_per_line": 27.9001,
+   "hir_bytes_per_line": 20.925,
    "type_bytes_per_line": 3.1169,
-   "reserved_bytes_per_line": 40.9246,
+   "reserved_bytes_per_line": 33.9496,
    "arg_bytes_per_line": 0.7599,
    "preds_bytes_per_line": 0.1036,
    "def_index_bytes_per_line": 5.1409,
    "files_bytes_per_line": 0.0087,
    "strings_bytes_per_line": 1.3181,
    "body_arena_bytes_per_body": 96.5857,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 74212,
-   "hir_arena_bytes_scaled": 1187392,
-   "hir_bytes_per_line_scaled": 17.9815,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 890544,
+   "hir_bytes_per_line_scaled": 13.4861,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 17715,
    "attr_tokens": 9756,
    "hidden_fns": 37,
@@ -1432,16 +2910,25 @@
    "stmts_per_body": 2.8053,
    "locals_per_body": 0.861,
    "scopes_per_body": 2.0737,
-   "peak_rss_kb": 8028,
-   "wall_ms": 66,
-   "hir_len_bytes": 1842352,
-   "hir_capacity_bytes": 1842352,
+   "peak_rss_kb": 7848,
+   "wall_ms": 101,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 1381764,
+   "hir_capacity_bytes": 1381764,
    "hir_slack_pct": 0.0,
    "kind": "registry",
    "label": "regex-automata-0.4.19",
-   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-automata-0.4.19/src"
+   "dir": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/regex-automata-0.4.19/src"
   },
   {
+   "shape": "path-row",
    "files": 55,
    "span_width_clamped": 0,
    "lines": 51803,
@@ -1485,6 +2972,130 @@
     "files": 55,
     "strings": 1264
    },
+   "arenas": {
+    "types": {
+     "entries": 4149,
+     "len_bytes": 99576,
+     "capacity_bytes": 196608,
+     "ever_allocated_bytes": 196608
+    },
+    "arg_slices": {
+     "entries": 1273,
+     "len_bytes": 10184,
+     "capacity_bytes": 16384,
+     "ever_allocated_bytes": 16384
+    },
+    "arg_elems": {
+     "entries": 1581,
+     "len_bytes": 6324,
+     "capacity_bytes": 8192,
+     "ever_allocated_bytes": 8192
+    },
+    "preds": {
+     "entries": 1476,
+     "len_bytes": 35424,
+     "capacity_bytes": 35424,
+     "ever_allocated_bytes": 35424
+    },
+    "impls": {
+     "entries": 1707,
+     "len_bytes": 54624,
+     "capacity_bytes": 54624,
+     "ever_allocated_bytes": 54624
+    },
+    "defs": {
+     "entries": 5815,
+     "len_bytes": 186080,
+     "capacity_bytes": 186080,
+     "ever_allocated_bytes": 186080
+    },
+    "sigs": {
+     "entries": 3038,
+     "len_bytes": 48608,
+     "capacity_bytes": 48608,
+     "ever_allocated_bytes": 48608
+    },
+    "hir": {
+     "entries": 162833,
+     "len_bytes": 1953996,
+     "capacity_bytes": 1953996,
+     "ever_allocated_bytes": 1953996
+    },
+    "bodies": {
+     "entries": 3020,
+     "len_bytes": 108720,
+     "capacity_bytes": 108720,
+     "ever_allocated_bytes": 108720
+    },
+    "stmts": {
+     "entries": 9434,
+     "len_bytes": 113208,
+     "capacity_bytes": 113208,
+     "ever_allocated_bytes": 113208
+    },
+    "locals": {
+     "entries": 1920,
+     "len_bytes": 23040,
+     "capacity_bytes": 23040,
+     "ever_allocated_bytes": 23040
+    },
+    "scopes": {
+     "entries": 6237,
+     "len_bytes": 49896,
+     "capacity_bytes": 49896,
+     "ever_allocated_bytes": 49896
+    },
+    "files": {
+     "entries": 55,
+     "len_bytes": 440,
+     "capacity_bytes": 440,
+     "ever_allocated_bytes": 440
+    },
+    "strings": {
+     "entries": 17676,
+     "len_bytes": 17676,
+     "capacity_bytes": 32768,
+     "ever_allocated_bytes": 32768
+    }
+   },
+   "interners": {
+    "types": {
+     "entries": 4149,
+     "capacity": 7168,
+     "held_bytes": 66384,
+     "estimate_bytes": 114688
+    },
+    "args": {
+     "entries": 1273,
+     "capacity": 1792,
+     "held_bytes": 30552,
+     "estimate_bytes": 46080
+    },
+    "preds": {
+     "entries": 0,
+     "capacity": 0,
+     "held_bytes": 0,
+     "estimate_bytes": 0
+    },
+    "defs": {
+     "entries": 5815,
+     "capacity": 7168,
+     "held_bytes": 116300,
+     "estimate_bytes": 143360
+    },
+    "sigs": {
+     "entries": 3038,
+     "capacity": 3584,
+     "held_bytes": 24304,
+     "estimate_bytes": 28672
+    },
+    "strings": {
+     "entries": 1264,
+     "capacity": 1792,
+     "held_bytes": 40448,
+     "estimate_bytes": 62464
+    }
+   },
    "reserved_by_row": {
     "files": {
      "len_bytes": 440,
@@ -1495,8 +3106,8 @@
      "reserved_bytes": 294864
     },
     "hir": {
-     "len_bytes": 2605328,
-     "reserved_bytes": 2605328
+     "len_bytes": 1953996,
+     "reserved_bytes": 1953996
     },
     "types": {
      "len_bytes": 213020,
@@ -1515,10 +3126,12 @@
      "reserved_bytes": 95232
     }
    },
-   "reserved_bytes": 3874584,
-   "payload_bytes": 3359128,
+   "reserved_bytes": 3223252,
+   "payload_bytes": 2707796,
+   "hir_bytes": 1953996,
+   "hir_bytes_scaled": 1206864,
    "body_arena_bytes": 294864,
-   "hir_arena_bytes": 2605328,
+   "hir_arena_bytes": 1953996,
    "type_arena_bytes": 381952,
    "arg_bytes": 70656,
    "preds_bytes": 35424,
@@ -1527,20 +3140,20 @@
    "strings_bytes": 95232,
    "bodies": 3020,
    "body_bytes_per_line": 5.692,
-   "hir_bytes_per_line": 50.293,
+   "hir_bytes_per_line": 37.7197,
    "type_bytes_per_line": 7.3732,
-   "reserved_bytes_per_line": 74.7946,
+   "reserved_bytes_per_line": 62.2213,
    "arg_bytes_per_line": 1.3639,
    "preds_bytes_per_line": 0.6838,
    "def_index_bytes_per_line": 8.9057,
    "files_bytes_per_line": 0.0085,
    "strings_bytes_per_line": 1.8383,
    "body_arena_bytes_per_body": 97.6371,
-   "hir_bytes_per_node": 16.0,
+   "hir_bytes_per_node": 12.0,
    "hir_nodes_without_paths": 100572,
-   "hir_arena_bytes_scaled": 1609152,
-   "hir_bytes_per_line_scaled": 31.0629,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_arena_bytes_scaled": 1206864,
+   "hir_bytes_per_line_scaled": 23.2972,
+   "hir_bytes_per_node_scaled": 12.0,
    "macro_tokens": 26905,
    "attr_tokens": 68159,
    "hidden_fns": 95,
@@ -1563,16 +3176,38 @@
    "stmts_per_body": 3.1238,
    "locals_per_body": 0.6358,
    "scopes_per_body": 2.0652,
-   "peak_rss_kb": 9936,
-   "wall_ms": 67,
-   "hir_len_bytes": 2605328,
-   "hir_capacity_bytes": 2605328,
+   "peak_rss_kb": 9568,
+   "wall_ms": 71,
+   "unseen": [
+    "macro bodies and macro invocations: balanced and skipped, one expression site per invocation",
+    "cfg: both written arms are counted, cfg-off code included",
+    "generics: parameters counted per item, nothing instantiated",
+    "type inference: no expression is typed, so no monomorphised type set",
+    "trait selection and coherence: impl headers counted, no selection performed",
+    "codegen: no MIR lowering, no CGU split"
+   ],
+   "hir_len_bytes": 1953996,
+   "hir_capacity_bytes": 1953996,
    "hir_slack_pct": 0.0,
    "kind": "registry",
    "label": "syn-3.0.10",
-   "dir": "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/syn-3.0.10/src"
+   "dir": "/home/kriday/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/syn-3.0.10/src"
   }
  ],
+ "failed": [],
+ "missing": [],
+ "ceiling_mb": 150.0,
+ "slope": {
+  "body_arena_bytes": 9.25067162486915,
+  "hir_arena_bytes": 60.34964568287062,
+  "hir_arena_bytes_scaled": 39.55013971059791,
+  "type_arena_bytes": 3.376395864435459,
+  "preds_bytes": -0.00993163426908439,
+  "def_index_bytes": 14.153245735291636,
+  "files_bytes": 0.06986676860412326,
+  "strings_bytes": 5.39683242333648,
+  "reserved_bytes": 92.58672646513838
+ },
  "metadata": {
   "libcore_rmeta_mb": 63.2,
   "lazy_index_row_bytes": 48,
@@ -1678,9 +3313,8 @@
    0.0531,
    0.0531
   ],
-  "note": "a per-item lazy decode keeps an index row resident, not the decoded item body; the model basis is 48 B over a 1-3 KB item and the measured basis is the on-disk per-item size, present only where a target dir holds .rmeta"
+  "note": "a per-item lazy decode keeps an index row resident, not the decoded item body; the model basis is 48 B over a 1-3 KB item and the measured basis is the on-disk per-item size, present only where a target dir holds .rmeta Carried verbatim from the CI decode of run 47497980635: the store's node layout changed at this head (a packed kind/definition word, 12 B a node where it was 16), and the rmeta per-item size is a property of rustc's metadata, not of the store, so it is not re-measured here."
  },
- "ceiling_mb": 150.0,
  "verdict": {
   "budget_mb": 150.0,
   "at_line": 1000000,
@@ -1701,7 +3335,7 @@
       "per_arena_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes_scaled": 28.39,
+       "hir_arena_bytes_scaled": 21.29,
        "type_arena_bytes": 2.99,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.94,
@@ -1710,19 +3344,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes_scaled": 28.39,
+       "hir_arena_bytes_scaled": 21.29,
        "type_arena_bytes": 1.78,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.1,
        "strings_bytes": 0.94
       },
-      "hir_committed_mb": 28.39,
-      "hir_live_mb": 28.39,
+      "hir_committed_mb": 21.29,
+      "hir_live_mb": 21.29,
       "metadata_index_mb": 2.96,
-      "total_mb": 44.25,
-      "total_live_mb": 41.72,
+      "total_mb": 37.15,
+      "total_live_mb": 34.63,
       "drives": "hir_arena_bytes_scaled",
-      "drives_share": 0.6417,
+      "drives_share": 0.5732,
       "row_bytes": null,
       "measured_at": {
        "largest_rung": {
@@ -1746,35 +3380,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 6.31,
-         "measured_mb": 5.01,
-         "error_pct": 25.99
+         "predicted_mb": 5.71,
+         "measured_mb": 4.71,
+         "error_pct": 21.05
         },
         "hir_committed_mb": {
-         "predicted_mb": 2.43,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.82,
+         "measured_mb": 0.89,
          "error_pct": 104.44
         },
         "hir_live_mb": {
-         "predicted_mb": 2.43,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.82,
+         "measured_mb": 0.89,
          "error_pct": 104.44
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 6.28,
-         "measured_mb": 5.01,
-         "error_pct": 25.42
+         "predicted_mb": 5.7,
+         "measured_mb": 4.71,
+         "error_pct": 21.03
         },
         "hir_committed_mb": {
-         "predicted_mb": 2.32,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.74,
+         "measured_mb": 0.89,
          "error_pct": 95.1
         },
         "hir_live_mb": {
-         "predicted_mb": 2.32,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.74,
+         "measured_mb": 0.89,
          "error_pct": 95.1
         }
        }
@@ -1789,7 +3423,7 @@
       "per_arena_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes_scaled": 28.39,
+       "hir_arena_bytes_scaled": 21.29,
        "type_arena_bytes": 2.99,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.94,
@@ -1798,19 +3432,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes_scaled": 28.39,
+       "hir_arena_bytes_scaled": 21.29,
        "type_arena_bytes": 1.78,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.1,
        "strings_bytes": 0.94
       },
-      "hir_committed_mb": 28.39,
-      "hir_live_mb": 28.39,
+      "hir_committed_mb": 21.29,
+      "hir_live_mb": 21.29,
       "metadata_index_mb": 3.36,
-      "total_mb": 44.64,
-      "total_live_mb": 42.12,
+      "total_mb": 37.54,
+      "total_live_mb": 35.02,
       "drives": "hir_arena_bytes_scaled",
-      "drives_share": 0.636,
+      "drives_share": 0.5672,
       "row_bytes": null,
       "measured_at": {
        "largest_rung": {
@@ -1834,35 +3468,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 6.71,
-         "measured_mb": 5.4,
-         "error_pct": 24.1
+         "predicted_mb": 6.1,
+         "measured_mb": 5.11,
+         "error_pct": 19.43
         },
         "hir_committed_mb": {
-         "predicted_mb": 2.43,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.82,
+         "measured_mb": 0.89,
          "error_pct": 104.44
         },
         "hir_live_mb": {
-         "predicted_mb": 2.43,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.82,
+         "measured_mb": 0.89,
          "error_pct": 104.44
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 6.68,
-         "measured_mb": 5.4,
-         "error_pct": 23.57
+         "predicted_mb": 6.1,
+         "measured_mb": 5.11,
+         "error_pct": 19.41
         },
         "hir_committed_mb": {
-         "predicted_mb": 2.32,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.74,
+         "measured_mb": 0.89,
          "error_pct": 95.1
         },
         "hir_live_mb": {
-         "predicted_mb": 2.32,
-         "measured_mb": 1.19,
+         "predicted_mb": 1.74,
+         "measured_mb": 0.89,
          "error_pct": 95.1
         }
        }
@@ -1879,7 +3513,7 @@
       "per_arena_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes": 39.05,
+       "hir_arena_bytes": 29.29,
        "type_arena_bytes": 2.99,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.94,
@@ -1888,19 +3522,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes": 39.05,
+       "hir_arena_bytes": 29.29,
        "type_arena_bytes": 1.78,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.1,
        "strings_bytes": 0.94
       },
-      "hir_committed_mb": 39.05,
-      "hir_live_mb": 39.05,
+      "hir_committed_mb": 29.29,
+      "hir_live_mb": 29.29,
       "metadata_index_mb": 2.96,
-      "total_mb": 54.91,
-      "total_live_mb": 52.38,
+      "total_mb": 45.14,
+      "total_live_mb": 42.62,
       "drives": "hir_arena_bytes",
-      "drives_share": 0.7112,
+      "drives_share": 0.6488,
       "row_bytes": null,
       "measured_at": {
        "largest_rung": {
@@ -1924,35 +3558,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 7.06,
-         "measured_mb": 5.66,
-         "error_pct": 24.66
+         "predicted_mb": 6.27,
+         "measured_mb": 5.2,
+         "error_pct": 20.43
         },
         "hir_committed_mb": {
-         "predicted_mb": 3.18,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.38,
+         "measured_mb": 1.38,
          "error_pct": 72.47
         },
         "hir_live_mb": {
-         "predicted_mb": 3.18,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.38,
+         "measured_mb": 1.38,
          "error_pct": 72.47
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 7.03,
-         "measured_mb": 5.66,
-         "error_pct": 24.15
+         "predicted_mb": 6.27,
+         "measured_mb": 5.2,
+         "error_pct": 20.41
         },
         "hir_committed_mb": {
-         "predicted_mb": 3.07,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.3,
+         "measured_mb": 1.38,
          "error_pct": 66.4
         },
         "hir_live_mb": {
-         "predicted_mb": 3.07,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.3,
+         "measured_mb": 1.38,
          "error_pct": 66.4
         }
        }
@@ -1967,7 +3601,7 @@
       "per_arena_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes": 39.05,
+       "hir_arena_bytes": 29.29,
        "type_arena_bytes": 2.99,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.94,
@@ -1976,19 +3610,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.01,
        "body_arena_bytes": 3.41,
-       "hir_arena_bytes": 39.05,
+       "hir_arena_bytes": 29.29,
        "type_arena_bytes": 1.78,
        "preds_bytes": 0.13,
        "def_index_bytes": 4.1,
        "strings_bytes": 0.94
       },
-      "hir_committed_mb": 39.05,
-      "hir_live_mb": 39.05,
+      "hir_committed_mb": 29.29,
+      "hir_live_mb": 29.29,
       "metadata_index_mb": 3.36,
-      "total_mb": 55.3,
-      "total_live_mb": 52.78,
+      "total_mb": 45.54,
+      "total_live_mb": 43.01,
       "drives": "hir_arena_bytes",
-      "drives_share": 0.7062,
+      "drives_share": 0.6432,
       "row_bytes": null,
       "measured_at": {
        "largest_rung": {
@@ -2012,35 +3646,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 7.46,
-         "measured_mb": 6.06,
-         "error_pct": 23.06
+         "predicted_mb": 6.66,
+         "measured_mb": 5.6,
+         "error_pct": 19.0
         },
         "hir_committed_mb": {
-         "predicted_mb": 3.18,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.38,
+         "measured_mb": 1.38,
          "error_pct": 72.47
         },
         "hir_live_mb": {
-         "predicted_mb": 3.18,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.38,
+         "measured_mb": 1.38,
          "error_pct": 72.47
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 7.43,
-         "measured_mb": 6.06,
-         "error_pct": 22.58
+         "predicted_mb": 6.66,
+         "measured_mb": 5.6,
+         "error_pct": 18.97
         },
         "hir_committed_mb": {
-         "predicted_mb": 3.07,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.3,
+         "measured_mb": 1.38,
          "error_pct": 66.4
         },
         "hir_live_mb": {
-         "predicted_mb": 3.07,
-         "measured_mb": 1.84,
+         "predicted_mb": 2.3,
+         "measured_mb": 1.38,
          "error_pct": 66.4
         }
        }
@@ -2059,7 +3693,7 @@
       "per_arena_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes_scaled": 52.18,
+       "hir_arena_bytes_scaled": 39.14,
        "type_arena_bytes": 3.41,
        "preds_bytes": 0.0,
        "def_index_bytes": 14.0,
@@ -2068,19 +3702,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes_scaled": 52.18,
+       "hir_arena_bytes_scaled": 39.14,
        "type_arena_bytes": 2.56,
        "preds_bytes": 0.0,
        "def_index_bytes": 12.95,
        "strings_bytes": 3.32
       },
-      "hir_committed_mb": 52.18,
-      "hir_live_mb": 52.18,
+      "hir_committed_mb": 39.14,
+      "hir_live_mb": 39.14,
       "metadata_index_mb": 2.96,
-      "total_mb": 87.05,
-      "total_live_mb": 83.17,
+      "total_mb": 74.01,
+      "total_live_mb": 70.13,
       "drives": "hir_arena_bytes_scaled",
-      "drives_share": 0.5994,
+      "drives_share": 0.5288,
       "row_bytes": {
        "files_bytes": {
         "live_bytes": 68560,
@@ -2091,8 +3725,8 @@
         "reserved_bytes": 9129628
        },
        "hir_arena_bytes_scaled": {
-        "live_bytes": 52182160,
-        "reserved_bytes": 52182160
+        "live_bytes": 39136620,
+        "reserved_bytes": 39136620
        },
        "type_arena_bytes": {
         "live_bytes": 2559548,
@@ -2130,35 +3764,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 87.11,
-         "measured_mb": 87.05,
+         "predicted_mb": 74.05,
+         "measured_mb": 74.01,
          "error_pct": 0.06
         },
         "hir_committed_mb": {
-         "predicted_mb": 52.21,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.05
         },
         "hir_live_mb": {
-         "predicted_mb": 52.21,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.05
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 87.08,
-         "measured_mb": 87.05,
+         "predicted_mb": 74.03,
+         "measured_mb": 74.01,
          "error_pct": 0.03
         },
         "hir_committed_mb": {
-         "predicted_mb": 52.2,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.03
         },
         "hir_live_mb": {
-         "predicted_mb": 52.2,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.03
         }
        }
@@ -2173,7 +3807,7 @@
       "per_arena_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes_scaled": 52.18,
+       "hir_arena_bytes_scaled": 39.14,
        "type_arena_bytes": 3.41,
        "preds_bytes": 0.0,
        "def_index_bytes": 14.0,
@@ -2182,19 +3816,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes_scaled": 52.18,
+       "hir_arena_bytes_scaled": 39.14,
        "type_arena_bytes": 2.56,
        "preds_bytes": 0.0,
        "def_index_bytes": 12.95,
        "strings_bytes": 3.32
       },
-      "hir_committed_mb": 52.18,
-      "hir_live_mb": 52.18,
+      "hir_committed_mb": 39.14,
+      "hir_live_mb": 39.14,
       "metadata_index_mb": 3.36,
-      "total_mb": 87.45,
-      "total_live_mb": 83.57,
+      "total_mb": 74.4,
+      "total_live_mb": 70.52,
       "drives": "hir_arena_bytes_scaled",
-      "drives_share": 0.5967,
+      "drives_share": 0.526,
       "row_bytes": {
        "files_bytes": {
         "live_bytes": 68560,
@@ -2205,8 +3839,8 @@
         "reserved_bytes": 9129628
        },
        "hir_arena_bytes_scaled": {
-        "live_bytes": 52182160,
-        "reserved_bytes": 52182160
+        "live_bytes": 39136620,
+        "reserved_bytes": 39136620
        },
        "type_arena_bytes": {
         "live_bytes": 2559548,
@@ -2244,35 +3878,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 87.5,
-         "measured_mb": 87.45,
+         "predicted_mb": 74.45,
+         "measured_mb": 74.4,
          "error_pct": 0.06
         },
         "hir_committed_mb": {
-         "predicted_mb": 52.21,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.05
         },
         "hir_live_mb": {
-         "predicted_mb": 52.21,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.05
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 87.48,
-         "measured_mb": 87.45,
+         "predicted_mb": 74.43,
+         "measured_mb": 74.4,
          "error_pct": 0.03
         },
         "hir_committed_mb": {
-         "predicted_mb": 52.2,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.03
         },
         "hir_live_mb": {
-         "predicted_mb": 52.2,
-         "measured_mb": 52.18,
+         "predicted_mb": 39.15,
+         "measured_mb": 39.14,
          "error_pct": 0.03
         }
        }
@@ -2289,7 +3923,7 @@
       "per_arena_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes": 79.55,
+       "hir_arena_bytes": 59.66,
        "type_arena_bytes": 3.41,
        "preds_bytes": 0.0,
        "def_index_bytes": 14.0,
@@ -2298,19 +3932,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes": 79.55,
+       "hir_arena_bytes": 59.66,
        "type_arena_bytes": 2.56,
        "preds_bytes": 0.0,
        "def_index_bytes": 12.95,
        "strings_bytes": 3.32
       },
-      "hir_committed_mb": 79.55,
-      "hir_live_mb": 79.55,
+      "hir_committed_mb": 59.66,
+      "hir_live_mb": 59.66,
       "metadata_index_mb": 2.96,
-      "total_mb": 114.43,
-      "total_live_mb": 110.54,
+      "total_mb": 94.54,
+      "total_live_mb": 90.66,
       "drives": "hir_arena_bytes",
-      "drives_share": 0.6952,
+      "drives_share": 0.6311,
       "row_bytes": {
        "files_bytes": {
         "live_bytes": 68560,
@@ -2321,8 +3955,8 @@
         "reserved_bytes": 9129628
        },
        "hir_arena_bytes": {
-        "live_bytes": 79552496,
-        "reserved_bytes": 79552496
+        "live_bytes": 59664372,
+        "reserved_bytes": 59664372
        },
        "type_arena_bytes": {
         "live_bytes": 2559548,
@@ -2360,35 +3994,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 114.49,
-         "measured_mb": 114.43,
+         "predicted_mb": 94.59,
+         "measured_mb": 94.54,
          "error_pct": 0.06
         },
         "hir_committed_mb": {
-         "predicted_mb": 79.59,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.69,
+         "measured_mb": 59.66,
          "error_pct": 0.05
         },
         "hir_live_mb": {
-         "predicted_mb": 79.59,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.69,
+         "measured_mb": 59.66,
          "error_pct": 0.05
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 114.46,
-         "measured_mb": 114.43,
+         "predicted_mb": 94.57,
+         "measured_mb": 94.54,
          "error_pct": 0.03
         },
         "hir_committed_mb": {
-         "predicted_mb": 79.57,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.68,
+         "measured_mb": 59.66,
          "error_pct": 0.03
         },
         "hir_live_mb": {
-         "predicted_mb": 79.57,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.68,
+         "measured_mb": 59.66,
          "error_pct": 0.03
         }
        }
@@ -2403,7 +4037,7 @@
       "per_arena_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes": 79.55,
+       "hir_arena_bytes": 59.66,
        "type_arena_bytes": 3.41,
        "preds_bytes": 0.0,
        "def_index_bytes": 14.0,
@@ -2412,19 +4046,19 @@
       "per_arena_live_mb": {
        "files_bytes": 0.07,
        "body_arena_bytes": 9.13,
-       "hir_arena_bytes": 79.55,
+       "hir_arena_bytes": 59.66,
        "type_arena_bytes": 2.56,
        "preds_bytes": 0.0,
        "def_index_bytes": 12.95,
        "strings_bytes": 3.32
       },
-      "hir_committed_mb": 79.55,
-      "hir_live_mb": 79.55,
+      "hir_committed_mb": 59.66,
+      "hir_live_mb": 59.66,
       "metadata_index_mb": 3.36,
-      "total_mb": 114.82,
-      "total_live_mb": 110.94,
+      "total_mb": 94.93,
+      "total_live_mb": 91.05,
       "drives": "hir_arena_bytes",
-      "drives_share": 0.6929,
+      "drives_share": 0.6285,
       "row_bytes": {
        "files_bytes": {
         "live_bytes": 68560,
@@ -2435,8 +4069,8 @@
         "reserved_bytes": 9129628
        },
        "hir_arena_bytes": {
-        "live_bytes": 79552496,
-        "reserved_bytes": 79552496
+        "live_bytes": 59664372,
+        "reserved_bytes": 59664372
        },
        "type_arena_bytes": {
         "live_bytes": 2559548,
@@ -2474,35 +4108,35 @@
        },
        "through_origin": {
         "total_mb": {
-         "predicted_mb": 114.88,
-         "measured_mb": 114.82,
+         "predicted_mb": 94.99,
+         "measured_mb": 94.93,
          "error_pct": 0.06
         },
         "hir_committed_mb": {
-         "predicted_mb": 79.59,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.69,
+         "measured_mb": 59.66,
          "error_pct": 0.05
         },
         "hir_live_mb": {
-         "predicted_mb": 79.59,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.69,
+         "measured_mb": 59.66,
          "error_pct": 0.05
         }
        },
        "with_intercept": {
         "total_mb": {
-         "predicted_mb": 114.85,
-         "measured_mb": 114.82,
+         "predicted_mb": 94.96,
+         "measured_mb": 94.93,
          "error_pct": 0.03
         },
         "hir_committed_mb": {
-         "predicted_mb": 79.57,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.68,
+         "measured_mb": 59.66,
          "error_pct": 0.03
         },
         "hir_live_mb": {
-         "predicted_mb": 79.57,
-         "measured_mb": 79.55,
+         "predicted_mb": 59.68,
+         "measured_mb": 59.66,
          "error_pct": 0.03
         }
        }
@@ -2517,8 +4151,8 @@
    "bodies_per_mloc": 57756.0591,
    "body_arena_bytes_per_body_pooled": 87.30432037461787,
    "body_arena_bytes_per_body": 87.3425,
-   "hir_bytes_per_node": 16.0,
-   "hir_bytes_per_node_scaled": 16.0,
+   "hir_bytes_per_node": 12.0,
+   "hir_bytes_per_node_scaled": 12.0,
    "stmts_per_body": 1.9999500000000001,
    "locals_per_body": 1.0716999999999999,
    "scopes_per_body": 1.77685,
@@ -2528,7 +4162,7 @@
   },
   "reasons": [
    "the HIR row's slack is 0.0% at 10k, 0.0% at 100k, 0.0% at 500k, 0.0% at 1m against a 10% ceiling: met at every ladder point",
-   "the tier ladder at 1M lines is 87.05 MB scaled and 114.82 MB with a path per row on the measured basis: under the budget by 35.18, so the real-source margin does not carry to the denser shape",
+   "the tier ladder at 1M lines is 74.01 MB scaled and 94.93 MB with a path per row on the measured basis: under the budget by 55.07, so the real-source margin does not carry to the denser shape",
    "body arenas reach the budget floor at 1718128 bodies at the pooled 87.3 B/body: a design has to beat that",
    "structural counts from real source, not the HIR rustc would build: macro bodies, cfg and type inference are invisible here",
    "the tier's 1,000,000-line rung is measured (the point 1m at 1,000,000 lines), so the tier total is a byte count and the fit's backtest residual rides beside it",
@@ -2540,32 +4174,32 @@
     {
      "label": "10k",
      "lines": 10000,
-     "hir_len_bytes": 779584,
-     "hir_capacity_bytes": 779584,
+     "hir_len_bytes": 584688,
+     "hir_capacity_bytes": 584688,
      "hir_slack_pct": 0.0,
      "ok": true
     },
     {
      "label": "100k",
      "lines": 100000,
-     "hir_len_bytes": 7942720,
-     "hir_capacity_bytes": 7942720,
+     "hir_len_bytes": 5957040,
+     "hir_capacity_bytes": 5957040,
      "hir_slack_pct": 0.0,
      "ok": true
     },
     {
      "label": "500k",
      "lines": 500000,
-     "hir_len_bytes": 39778272,
-     "hir_capacity_bytes": 39778272,
+     "hir_len_bytes": 29833704,
+     "hir_capacity_bytes": 29833704,
      "hir_slack_pct": 0.0,
      "ok": true
     },
     {
      "label": "1m",
      "lines": 1000000,
-     "hir_len_bytes": 79552496,
-     "hir_capacity_bytes": 79552496,
+     "hir_len_bytes": 59664372,
+     "hir_capacity_bytes": 59664372,
      "hir_slack_pct": 0.0,
      "ok": true
     }
@@ -2580,25 +4214,25 @@
      {
       "label": "10k",
       "nodes": 48724,
-      "hir_bytes_per_node_live": 16.0,
+      "hir_bytes_per_node_live": 12.0,
       "ok": true
      },
      {
       "label": "100k",
       "nodes": 496420,
-      "hir_bytes_per_node_live": 16.0,
+      "hir_bytes_per_node_live": 12.0,
       "ok": true
      },
      {
       "label": "500k",
       "nodes": 2486142,
-      "hir_bytes_per_node_live": 16.0,
+      "hir_bytes_per_node_live": 12.0,
       "ok": true
      },
      {
       "label": "1m",
       "nodes": 4972031,
-      "hir_bytes_per_node_live": 16.0,
+      "hir_bytes_per_node_live": 12.0,
       "ok": true
      }
     ],
@@ -2606,29 +4240,29 @@
    },
    "arena_mb": {
     "ceiling": 92.0,
-    "measured": 52.18,
+    "measured": 39.14,
     "ok": true
    }
   },
-  "total_mb": 44.25,
+  "total_mb": 37.15,
   "basis": "model",
   "drives": "hir_arena_bytes_scaled",
-  "drives_share": 0.6417,
+  "drives_share": 0.5732,
   "per_arena_mb": {
    "files_bytes": 0.01,
    "body_arena_bytes": 3.41,
-   "hir_arena_bytes_scaled": 28.39,
+   "hir_arena_bytes_scaled": 21.29,
    "type_arena_bytes": 2.99,
    "preds_bytes": 0.13,
    "def_index_bytes": 4.94,
    "strings_bytes": 1.41
   },
   "metadata_index_mb": 2.96,
-  "unscaled_mb": 54.91,
+  "unscaled_mb": 45.14,
   "unscaled_per_arena_mb": {
    "files_bytes": 0.01,
    "body_arena_bytes": 3.41,
-   "hir_arena_bytes": 39.05,
+   "hir_arena_bytes": 29.29,
    "type_arena_bytes": 2.99,
    "preds_bytes": 0.13,
    "def_index_bytes": 4.94,
@@ -2665,18 +4299,18 @@
     },
     "hir_bytes_per_node": {
      "range": [
-      16.0,
-      16.0
+      12.0,
+      12.0
      ],
-     "median": 16.0,
+     "median": 12.0,
      "points": 8
     },
     "hir_bytes_per_node_scaled": {
      "range": [
-      16.0,
-      16.0
+      12.0,
+      12.0
      ],
-     "median": 16.0,
+     "median": 12.0,
      "points": 8
     },
     "nodes_per_line": {
@@ -2744,18 +4378,18 @@
     },
     "hir_bytes_per_node": {
      "range": [
-      16.0,
-      16.0
+      12.0,
+      12.0
      ],
-     "median": 16.0,
+     "median": 12.0,
      "points": 4
     },
     "hir_bytes_per_node_scaled": {
      "range": [
-      16.0,
-      16.0
+      12.0,
+      12.0
      ],
-     "median": 16.0,
+     "median": 12.0,
      "points": 4
     },
     "nodes_per_line": {
@@ -2815,10 +4449,12 @@
   "ok_real": true,
   "ok_tier": true,
   "labels": {
-   "real": "UNDER budget on the real fit at 1,000,000 lines on every HIR shape and metadata basis: 44.25 MB (scaled, model), 44.64 MB (scaled, measured), 54.91 MB (unscaled, model), 55.30 MB (unscaled, measured) against 150 MB, under by 94.70 on the unscaled shape and measured basis; the figure is unmeasured: the largest measured rung is regex-automata-0.4.19 at 66,034 lines, and the row carries its model and backtest residual",
-   "tier": "UNDER budget on the tier fit at 1,000,000 lines on every HIR shape and metadata basis: 87.05 MB (scaled, model), 87.45 MB (scaled, measured), 114.43 MB (unscaled, model), 114.82 MB (unscaled, measured) against 150 MB, under by 35.18 on the unscaled shape and measured basis; the HIR slack ceiling of 10% is met at every ladder point"
+   "real": "UNDER budget on the real fit at 1,000,000 lines on every HIR shape and metadata basis: 37.15 MB (scaled, model), 37.54 MB (scaled, measured), 45.14 MB (unscaled, model), 45.54 MB (unscaled, measured) against 150 MB, under by 104.46 on the unscaled shape and measured basis; the figure is unmeasured: the largest measured rung is regex-automata-0.4.19 at 66,034 lines, and the row carries its model and backtest residual",
+   "tier": "UNDER budget on the tier fit at 1,000,000 lines on every HIR shape and metadata basis: 74.01 MB (scaled, model), 74.40 MB (scaled, measured), 94.54 MB (unscaled, model), 94.93 MB (unscaled, measured) against 150 MB, under by 55.07 on the unscaled shape and measured basis; the HIR slack ceiling of 10% is met at every ladder point"
   },
-  "gate": "real",
-  "label": "UNDER budget on the real fit at 1,000,000 lines on every HIR shape and metadata basis: 44.25 MB (scaled, model), 44.64 MB (scaled, measured), 54.91 MB (unscaled, model), 55.30 MB (unscaled, measured) against 150 MB, under by 94.70 on the unscaled shape and measured basis; the figure is unmeasured: the largest measured rung is regex-automata-0.4.19 at 66,034 lines, and the row carries its model and backtest residual"
- }
+  "gate": "tier",
+  "label": "UNDER budget on the tier fit at 1,000,000 lines on every HIR shape and metadata basis: 74.01 MB (scaled, model), 74.40 MB (scaled, measured), 94.54 MB (unscaled, model), 94.93 MB (unscaled, measured) against 150 MB, under by 55.07 on the unscaled shape and measured basis; the HIR slack ceiling of 10% is met at every ladder point"
+ },
+ "bodies_per_mloc": 57756.0591,
+ "regraded": "memory/real-local/spliced.json"
 }

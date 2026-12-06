@@ -1,14 +1,14 @@
 {
- "source": "CI run 47497980635 (master dbbf70f), memory/real/real-source.json, tier point '1m'",
+ "source": "re-measured on the device at this head from the flat store's 1m tier ingest (harness/tests/fixtures/claims/real-source.json, point '1m'); the store's HIR node is now 12 B, a span plus one packed kind/definition word, where it was 16 B",
  "note": "the flat store's own arenas for the same 1,000,000-line ingest; bytes are 10^6. Two HIR bases: `hir_arena_bytes` is a path row per node (the upper bound, and the basis the readme's coverage table uses), `hir_arena_bytes_scaled` folds a path root into its expression (the model). `reserved_bytes_scaled` is the reservation on the second basis.",
  "point": {
   "label": "1m",
   "lines": 1000000,
   "files": 8570,
   "source_bytes": 25541619,
-  "reserved_bytes": 111462744,
-  "payload_bytes": 99649502,
-  "hir_arena_bytes": 79552496,
+  "reserved_bytes": 91574620,
+  "payload_bytes": 79761378,
+  "hir_arena_bytes": 59664372,
   "body_arena_bytes": 9129628,
   "type_arena_bytes": 3408180,
   "def_index_bytes": 13995248,
@@ -18,8 +18,8 @@
   "preds_bytes": 216,
   "bodies": 104526,
   "hir_nodes_without_paths": 3261385,
-  "hir_arena_bytes_scaled": 52182160,
-  "reserved_bytes_scaled": 84092408
+  "hir_arena_bytes_scaled": 39136620,
+  "reserved_bytes_scaled": 71046868
  },
  "reserved_by_row": {
   "files": {
@@ -31,8 +31,8 @@
    "reserved_bytes": 9129628
   },
   "hir": {
-   "len_bytes": 79552496,
-   "reserved_bytes": 79552496
+   "len_bytes": 59664372,
+   "reserved_bytes": 59664372
   },
   "types": {
    "len_bytes": 2559548,

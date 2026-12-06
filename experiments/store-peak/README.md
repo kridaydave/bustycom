@@ -16,28 +16,28 @@ Every figure below is a field of `experiments/store-peak/peak.json`; the ratio c
 
 | basis | 1M, path row per node | 1M, path folded |
 |---|---:|---:|
-| **store process peak** (`ru_maxrss` from wait4, kB ÷ 1024) | **220.8 MiB** | 168.6 MiB |
-| tree PSS peak (10 ms sampler) | 219.0 MiB | 166.8 MiB |
-| **peak ÷ rustc's 1M peak** | **37.7–38.5×** (8,318.6 MiB ÷ 220.8 MiB) | 49.3–50.5× (8,318.6 MiB ÷ 168.6 MiB) |
-| store arenas, `reserved`, decimal MB | 111.46 MB | 84.09 MB |
-| + the 2.52 MB metadata index term the published rows add | 113.98 MB | 86.61 MB |
-| **arena row ÷ rustc's 1M peak** (MiB both sides, after ÷ 1.048576) | 76.5–78.3× (113.98 MB = 108.70 MiB ÷ 8,318.6 MiB) | 100.7–103.0× (86.61 MB = 82.60 MiB ÷ 8,318.6 MiB) |
-| **overhead** = peak − arenas (MiB − MiB) | **114.5 MiB** (220.8 MiB − 106.30 MiB) | 88.4 MiB (168.6 MiB − 80.20 MiB) |
-| peak ÷ the 831.9–851.0 MiB bar (MiB ÷ MiB) | 3.77–3.85× under (831.9 MiB ÷ 220.8 MiB) | 4.94–5.05× under (831.9 MiB ÷ 168.6 MiB) |
+| **store process peak** (`ru_maxrss` from wait4, kB ÷ 1024) | **201.8 MiB** | 156.0 MiB |
+| tree PSS peak (10 ms sampler) | 200.0 MiB | 154.3 MiB |
+| **peak ÷ rustc's 1M peak** | **41.2–42.2×** (8,318.6 MiB ÷ 201.8 MiB) | 53.3–54.6× (8,318.6 MiB ÷ 156.0 MiB) |
+| store arenas, `reserved`, decimal MB | 91.58 MB | 71.05 MB |
+| + the 2.52 MB metadata index term the published rows add | 94.09 MB | 73.57 MB |
+| **arena row ÷ rustc's 1M peak** (MiB both sides, after ÷ 1.048576) | 92.7–94.8× (94.09 MB = 89.74 MiB ÷ 8,318.6 MiB) | 118.6–121.3× (73.57 MB = 70.16 MiB ÷ 8,318.6 MiB) |
+| **overhead** = peak − arenas (MiB − MiB) | **114.4 MiB** (201.8 MiB − 87.33 MiB) | 88.2 MiB (156.0 MiB − 67.76 MiB) |
+| peak ÷ the 831.9–851.0 MiB bar (MiB ÷ MiB) | 4.12–4.22× under (831.9 MiB ÷ 201.8 MiB) | 5.33–5.46× under (831.9 MiB ÷ 156.0 MiB) |
 
 | lines | shape | process peak (MiB) | tree PSS (MiB) | arenas (MB) | overhead (MiB, peak − arenas) | peak ÷ rustc's 1M peak | arena row ÷ rustc's 1M peak |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 250,000 | path-row | 57.0 | 55.3 | 27.86 | 30.5 (57.0 MiB − 26.57 MiB) | 145.9–149.2× (8,318.6 MiB ÷ 57.0 MiB) | — (no published row) |
-| 250,000 | folded | 44.0 | 41.9 | 21.02 | 24.0 (44.0 MiB − 20.04 MiB) | 188.9–193.2× (8,318.6 MiB ÷ 44.0 MiB) | — (no published row) |
-| 500,000 | path-row | 111.7 | 109.7 | 55.73 | 58.6 (111.7 MiB − 53.15 MiB) | 74.5–76.2× (8,318.6 MiB ÷ 111.7 MiB) | — (no published row) |
-| 500,000 | folded | 85.4 | 83.8 | 42.05 | 45.3 (85.4 MiB − 40.10 MiB) | 97.4–99.6× (8,318.6 MiB ÷ 85.4 MiB) | — (no published row) |
-| 1,000,000 | path-row | 220.8 | 219.0 | 111.46 | 114.5 (220.8 MiB − 106.30 MiB) | 37.7–38.5× (8,318.6 MiB ÷ 220.8 MiB) | 76.5–78.3× (113.98 MB = 108.70 MiB ÷ 8,318.6 MiB) |
-| 1,000,000 | folded | 168.6 | 166.8 | 84.09 | 88.4 (168.6 MiB − 80.20 MiB) | 49.3–50.5× (8,318.6 MiB ÷ 168.6 MiB) | 100.7–103.0× (86.61 MB = 82.60 MiB ÷ 8,318.6 MiB) |
+| 250,000 | path-row | 52.3 | 50.1 | 22.89 | 30.5 (52.3 MiB − 21.83 MiB) | 159.0–162.6× (8,318.6 MiB ÷ 52.3 MiB) | — (no published row) |
+| 250,000 | folded | 41.0 | 38.5 | 17.76 | 24.0 (41.0 MiB − 16.94 MiB) | 203.1–207.7× (8,318.6 MiB ÷ 41.0 MiB) | — (no published row) |
+| 500,000 | path-row | 102.1 | 99.8 | 45.79 | 58.4 (102.1 MiB − 43.67 MiB) | 81.5–83.4× (8,318.6 MiB ÷ 102.1 MiB) | — (no published row) |
+| 500,000 | folded | 79.2 | 77.3 | 35.52 | 45.3 (79.2 MiB − 33.88 MiB) | 105.1–107.5× (8,318.6 MiB ÷ 79.2 MiB) | — (no published row) |
+| 1,000,000 | path-row | 201.8 | 200.0 | 91.58 | 114.4 (201.8 MiB − 87.33 MiB) | 41.2–42.2× (8,318.6 MiB ÷ 201.8 MiB) | 92.7–94.8× (94.09 MB = 89.74 MiB ÷ 8,318.6 MiB) |
+| 1,000,000 | folded | 156.0 | 154.3 | 71.05 | 88.2 (156.0 MiB − 67.76 MiB) | 53.3–54.6× (8,318.6 MiB ÷ 156.0 MiB) | 118.6–121.3× (73.57 MB = 70.16 MiB ÷ 8,318.6 MiB) |
 
 | shape | peak per MLOC | intercept | held out 1M: measured / fit | residual |
 |---|---:|---:|---:|---:|
-| path-row | 218.3 MiB | 2.5 MiB | 220.76 MiB / 221.11 MiB | +0.16% (221.11 MiB ÷ 220.76 MiB − 1) |
-| folded | 166.1 MiB | 2.5 MiB | 168.56 MiB / 168.23 MiB | -0.20% (168.23 MiB ÷ 168.56 MiB − 1) |
+| path-row | 199.3 MiB | 2.5 MiB | 201.77 MiB / 201.64 MiB | -0.06% (201.64 MiB ÷ 201.77 MiB − 1) |
+| folded | 153.4 MiB | 2.6 MiB | 155.99 MiB / 155.62 MiB | -0.24% (155.62 MiB ÷ 155.99 MiB − 1) |
 
 A ratio is MiB over MiB or MB over MB and never one over the other; the arena row is decimal MB converted by 1.048576 to MiB before it is divided, and the converted operand is printed in the cell.
 <!-- /store-peak:claims -->
@@ -60,8 +60,8 @@ and nothing that is not one of them.
   cells are how many times that 1M peak fits in a smaller rung's peak — a
   reference point, not a comparison rustc took at those rungs. Every artifact row
   carries `peak_basis_denominator` saying so.
-- **Reps:** two per (rung, shape). 1M path row reads 220.72 and 220.81 MiB; 1M
-  folded 168.56 and 168.57 MiB. A peak here is a rep range, never one draw.
+- **Reps:** two per (rung, shape). 1M path row reads 201.87 and 201.68 MiB; 1M
+  folded 156.11 and 155.88 MiB. A peak here is a rep range, never one draw.
 - **Shape:** `path row` is one HIR arena row per counted node, path roots
   included (`flat_ingest --shape path-row`); `folded` folds a path root into the
   expression that holds it, so the arena reserves and holds `nodes - paths` rows
@@ -124,7 +124,7 @@ store reads. Process peaks move with the host, so they are shown beside the
 committed ones rather than compared; a moved fingerprint means the committed
 peaks no longer describe the tree, and the run exits **2** naming the field
 (`tier 1m.sha256`, `1m/path-row.reserved_bytes`, …). The 1M fingerprint here is
-reserved 111,462,744 B and HIR 79,552,496 B (4,972,031 nodes × 16 B), which is
+reserved 91,574,620 B and HIR 59,664,372 B (4,972,031 nodes × 12 B), which is
 exactly the arena reading in `harness/tests/fixtures/claims/real-source.json` — so
 the instrument reproduces the published artifact, not a lookalike.
 

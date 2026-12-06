@@ -119,10 +119,10 @@ fn folded_store_holds_no_path_row_and_the_rest_is_byte_identical() {
     let (folded_store, folded_report) = measure_with_store_shape(&root, Shape::Folded).unwrap();
 
     let path_kinds: Vec<flat_store::HirKind> =
-        path_store.hir_nodes().map(|(_, node)| node.kind).collect();
+        path_store.hir_nodes().map(|(_, node)| node.kind()).collect();
     let folded_kinds: Vec<flat_store::HirKind> = folded_store
         .hir_nodes()
-        .map(|(_, node)| node.kind)
+        .map(|(_, node)| node.kind())
         .collect();
     assert_eq!(
         path_kinds.len(),
@@ -145,12 +145,12 @@ fn folded_store_holds_no_path_row_and_the_rest_is_byte_identical() {
     // the same order with the same spans.
     let path_without: Vec<_> = path_store
         .hir_nodes()
-        .filter(|(_, node)| node.kind != flat_store::HirKind::Path)
-        .map(|(_, node)| (node.kind, node.span))
+        .filter(|(_, node)| node.kind() != flat_store::HirKind::Path)
+        .map(|(_, node)| (node.kind(), node.span))
         .collect();
     let folded_rows: Vec<_> = folded_store
         .hir_nodes()
-        .map(|(_, node)| (node.kind, node.span))
+        .map(|(_, node)| (node.kind(), node.span))
         .collect();
     assert_eq!(folded_rows, path_without);
     assert_eq!(path_store.counts().defs, folded_store.counts().defs);

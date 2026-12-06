@@ -207,6 +207,10 @@ def check_figures(doc):
     fresh_mb = round(fresh_mib * 1.048576, 2)
     join_over = round(join_mb - 150.0, 2)
     fresh_over = round(fresh_mb - 150.0, 2)
+    # What the HIR row's packed node saved at 1M: four bytes a node over the
+    # nodes the store holds, from the artifact's own arena count.
+    hir_saved = round(load(PIPELINE)["summary"]["per_rung"]
+                      [-1]["arms"]["join"]["store_arenas"]["hir"]["entries"] * 4 / 1e6, 2)
     stub = load(os.path.join(CELLS, "100k-stub-nt.json"))
 
     # the derived figures, re-read from their artifacts
@@ -226,7 +230,7 @@ def check_figures(doc):
         raise AssertionError("a route to 1M moved: %r %r %r" % (predicted, rescaled, ratio))
     if round(held, 1) != -7.3:
         raise AssertionError("the held-out residual moved: %r" % held)
-    if rows != [0.07, 9.13, 52.18, 3.41, 0.0, 14.0, 5.31]:
+    if rows != [0.07, 9.13, 39.14, 3.41, 0.0, 14.0, 5.31]:
         raise AssertionError("the store's 1M rows moved: %r" % rows)
     if round(feed, 3) != 62.219:
         raise AssertionError("the feed's 250k peak moved: %r" % feed)
@@ -244,9 +248,9 @@ def check_figures(doc):
                     "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"])):
         if " ".join(printed.split()) not in " ".join(doc.split()):
             raise AssertionError("the note does not print %r" % printed)
-    if (total, front_mb, left) != (84.10, 118.73, 31.27):
+    if (total, front_mb, left) != (71.06, 106.06, 43.94):
         raise AssertionError("the headroom arithmetic moved: %r" % ((total, front_mb, left),))
-    if (join_mb, fresh_mb, join_over, fresh_over) != (179.72, 152.35, 29.72, 2.35):
+    if (join_mb, fresh_mb, join_over, fresh_over) != (166.97, 139.60, 16.97, -10.40):
         raise AssertionError("the composed 1M readings moved: %r"
                              % ((join_mb, fresh_mb, join_over, fresh_over),))
     if point["counts"]["items"] != 181069 or point["counts"]["impls"] != 31986:
@@ -315,9 +319,10 @@ def check_figures(doc):
               slope * IMPLS_1M + intercept, intercept, rescaled, ratio * 100.0, ratio,
               ladder[250000]["map_mb"], ladder[250000]["window_mb"], total, feed,
               shape_front, front, front_mb, left, join_mib, fresh_mib, join_mb, fresh_mb,
-              join_over, fresh_over, 1.048576, 150, 181069, 31986, 63982, 23392, 7309, 12.21, 3.41,
+              join_over, fresh_over, abs(fresh_over), hir_saved, 1.048576, 150, 181069, 31986,
+              63982, 23392, 7309, 12.21, 3.41,
               18.03, 56.2, 3.49,
-              194.3, 97.0, 276.9, 1.03, 1.9, 0.3, 0.4, 0.8, 1.9, 2.7, 3.8, 5.31, 9.13, 52.18,
+              194.3, 97.0, 276.9, 1.03, 1.9, 0.3, 0.4, 0.8, 1.9, 2.7, 3.8, 5.31, 9.13, 39.14,
               14.00, 0.07, 7.2, 9.1, 6.7, 12.5, 16, 201.1, 3.11, 54.5, 4, 53, 0.66,
               8.4, 6.6, 18.2, 21.6, 96.7, 98.0, 99.0, 17.5, 2.6, 5.9,
               # the retained rows' bytes per impl (R1-R5) and the two sums they close to
@@ -372,9 +377,9 @@ def check_figures(doc):
              "3,192 ADTs and 3,192 impls",
              "**+%.1f MiB and +%.1f MiB**" % (bl["low_mib"], bl["high_mib"]),
              "from %.2f to %.2f kB/pair" % (bl["high_kb_per_pair"], bl["low_kb_per_pair"]),
-             "so the index fits only if the feed takes less than that",
-             "84.10 MB of the 150 MB is the flat store's own arenas",
-             "the front half that holds them is 118.73 MB before any codegen",
+             "43.94 MB left after the composed front half",
+             "71.06 MB of the 150 MB is the flat store's own arenas",
+             "the front half that holds them is 106.06 MB before any codegen",
              "removable as a window, and 98.1-99.0% at the centre",
              "at least %.1f%%" % (100.0 - 100.0 * (2 * worst_shapes + 3.41) / window),
              "%.1f-%.1f%%" % (100.0 - 100.0 * (worst_shapes + 3.41) / window,
@@ -442,19 +447,20 @@ class TypeckPerItemTest(unittest.TestCase):
         join_mib, fresh_mib = composed_1m()
         join_mb = round(join_mib * 1.048576, 2)
         fresh_mb = round(fresh_mib * 1.048576, 2)
-        self.assertEqual(rows, [0.07, 9.13, 52.18, 3.41, 0.0, 14.0, 5.31])
-        self.assertEqual(total, 84.10)
+        self.assertEqual(rows, [0.07, 9.13, 39.14, 3.41, 0.0, 14.0, 5.31])
+        self.assertEqual(total, 71.06)
         self.assertEqual(round(feed, 3), 62.219)
         self.assertEqual(round(shape_front, 3), 93.291)
-        self.assertEqual(front_mb, 118.73)
-        self.assertEqual(left, 31.27)
-        self.assertEqual(join_mb, 179.72)
-        self.assertEqual(fresh_mb, 152.35)
+        self.assertEqual(front_mb, 106.06)
+        self.assertEqual(left, 43.94)
+        self.assertEqual(join_mb, 166.97)
+        self.assertEqual(fresh_mb, 139.60)
         self.assertEqual(point["counts"]["items"], 181069)
         self.assertEqual(point["counts"]["impls"], 31986)
         self.assertEqual(point["store"]["types"], 63982)
-        for printed in ("84.10", "62.219 MiB", "| 118.73 |", "**31.27**",
-                        "**179.72 MB at 1M**", "**152.35 MB**", "29.72 and 2.35 MB over",
+        for printed in ("71.06", "62.219 MiB", "| 106.06 |", "**43.94**",
+                        "**166.97 MB at 1M**", "**139.60 MB**", "16.97 MB over",
+                        "10.40 MB under", "13.05 MB",
                         "181,069", "31,986", "63,982"):
             self.assertIn(printed.strip("*").strip(), doc, printed)
 
@@ -478,7 +484,7 @@ class TypeckPerItemTest(unittest.TestCase):
         """Every published figure is load-bearing: edit one and the whole check must fail."""
         doc = text()
         check_figures(doc)  # the unedited note passes
-        for good, bad in (("84.10", "84.11"),
+        for good, bad in (("71.06", "71.07"),
                           ("**18.4 / 15.9 / 15.6 kB**", "**18.0 / 15.9 / 15.6 kB**"),
                           ("471.2", "480.1"),
                           ("**42.0%**", "**42.1%**"),
@@ -486,7 +492,7 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("23,392 lines", "23,300 lines"),
                           ("7.2-9.1 MB", "5-9 MB"),
                           ("1.0-1.9%", "1.1-1.4%"),
-                          ("| 84.10 |", "| 84.11 |"),
+                          ("| 71.06 |", "| 71.07 |"),
                           ("**3.41 MB**", "**3.40 MB**"),
                           ("26 lines of text", "36 lines of text"),
                           ("3-line", "5-line"),
@@ -500,11 +506,11 @@ class TypeckPerItemTest(unittest.TestCase):
                           ("the prelude's single", "the prelude's two"),
                           ("the **measured** 3.41 MB type surface", "the **measured** 3.40 MB type surface"),
                           ("3,192 ADTs and 3,192 impls", "3,193 ADTs and 3,192 impls"),
-                          ("| 118.73 |", "| 118.74 |"),
-                          ("**31.27**", "**31.28**"),
-                          ("**179.72 MB at 1M**", "**179.73 MB at 1M**"),
-                          ("**152.35 MB**", "**152.36 MB**"),
-                          ("29.72 and 2.35 MB over", "29.72 and 2.36 MB over"),
+                          ("| 106.06 |", "| 118.74 |"),
+                          ("**43.94**", "**43.95**"),
+                          ("**166.97 MB at 1M**", "**167.97 MB at 1M**"),
+                          ("**139.60 MB**", "**140.60 MB**"),
+                          ("16.97 MB over", "17.97 MB over"),
                           ("98.1-99.0% at the centre", "98.0-99.0% at the centre"),
                           ("**+6.5 MiB and +14.5 MiB**", "**+6.5 MiB and +15.5 MiB**"),
                           ("**+6.5 MiB and +14.5 MiB**", "**+5.5 MiB and +14.5 MiB**"),

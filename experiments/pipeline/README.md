@@ -16,8 +16,8 @@ property of "the rewrite", and neither wall time nor a rewrite's speed is claime
 
 The claim: **the composed peak is the resident store plus the per-item feed's own
 growth, within a small printed residual** — the term that grows with the crate is
-the store, and the join adds at most **0.0239** MiB per 1,000 items beyond what
-the store and the feed measured alone account for, a twentieth of the store's own
+the store, and the join adds at most **0.0253** MiB per 1,000 items beyond what
+the store and the feed measured alone account for, a fifteenth of the store's own
 slope. "Bounded per item" is meant literally: the feed holds one block, one module
 and one context at a time.
 
@@ -26,8 +26,8 @@ Falsifiers, all published below:
 - a join residual that is not small against the store's slope — a fifth of it, or
   a residual that moves between rungs — which would be a join adding a term
   neither half has. The table prints that difference per arm: the reused arm sits
-  **-0.0044** below the sum and the fresh arm **+0.0239** above it, a few MiB at
-  `1m` and a twentieth of the store's own slope, stated rather than rounded away.
+  **-0.0042** below the sum and the fresh arm **+0.0253** above it, a few MiB at
+  `1m` and a fifteenth of the store's own slope, stated rather than rounded away.
   (The feed's two-rung fit has no residual degrees of freedom, so its own spread
   is zero by construction and is not the allowance this row uses.)
 - a fresh-context arm whose slope is not smaller than the reused-context one,
@@ -82,28 +82,52 @@ part of what the `1m` row settles. Its cell is an em dash, not a projection.
 <!-- pipeline:claims (rendered from results/pipeline.json by scripts/measure.py; re-derived by scripts/check_render.py) -->
 | rung | host | LLVM | lines | items | ingest+lower | read+feed | composed | PSS 10 ms | batch front | fresh ctx | module batch |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100k | device | 23.1.3 | 100000 | 18,086 | 33.414 | 65.527 | 65.527 | 62.484 | 71.270 | 63.707 | 170.762 |
-| 250k | device | 23.1.3 | 250000 | 45,258 | 47.219 | 83.941 | 83.941 | 79.668 | 99.934 | 77.660 | 308.586 |
-| 1m | device | 23.1.3 | 1000000 | 181,069 | 113.230 | 171.391 | 171.391 | 150.427 | 242.133 | 145.297 | — |
+| 100k | poopmachine | 23.1.3 | 100000 | 18,086 | 32.379 | 64.555 | 64.555 | 47.429 | 70.590 | 62.742 | 169.926 |
+| 250k | poopmachine | 23.1.3 | 250000 | 45,258 | 44.051 | 81.055 | 81.055 | 62.936 | 98.410 | 74.215 | 343.785 |
+| 1m | poopmachine | 23.1.3 | 1000000 | 181,069 | 101.145 | 159.234 | 159.234 | 137.889 | 230.949 | 133.133 | — |
 
 Slopes, MiB per 1,000 items on each host's own LLVM (composed peak at VmHWM):
 
 | arm | host · LLVM | rungs | MiB / 1,000 items | over the store | vs store + feed alone | max residual |
 |---|---|---|---:|---:|---:|---:|
-| join | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.6477 | 0.2048 | -0.0044 | 0.444 |
-| join-fresh | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4998 | 0.0569 | 0.0239 | 0.204 |
-| join-batch | device · LLVM 23.1.3 | 100k, 250k, 1m | 1.0479 | 0.6050 | — | 0.104 |
-| join-module-batch | device · LLVM 23.1.3 | 100k, 250k | 5.0723 | 4.6294 | — | 0.000 |
-| store | device · LLVM 23.1.3 | 100k, 250k, 1m | 0.4429 | — | — | 0.002 |
+| join | poopmachine · LLVM 23.1.3 | 100k, 250k, 1m | 0.5792 | 0.2050 | -0.0042 | 0.415 |
+| join-fresh | poopmachine · LLVM 23.1.3 | 100k, 250k, 1m | 0.4325 | 0.0583 | 0.0253 | 0.152 |
+| join-batch | poopmachine · LLVM 23.1.3 | 100k, 250k, 1m | 0.9813 | 0.6071 | — | 0.630 |
+| join-module-batch | poopmachine · LLVM 23.1.3 | 100k, 250k | 6.3985 | 6.0243 | — | 0.000 |
+| store | poopmachine · LLVM 23.1.3 | 100k, 250k, 1m | 0.3742 | — | — | 0.002 |
 
 Against the 150 MB internal target, at the 1m rung (decimal MB, MiB x 1.048576):
 
 | reading | MiB | MB | 150 - MB |
 |---|---:|---:|---:|
-| join, one reused context | 171.391 | 179.72 | -29.72 |
-| join, a fresh context per item | 145.297 | 152.35 | -2.35 |
-| ingest+lower alone | 113.230 | 118.73 | 31.27 |
-| the store's reserved arenas | 80.197 | 84.09 | 65.91 |
+| join, one reused context | 159.234 | 166.97 | -16.97 |
+| join, a fresh context per item | 133.133 | 139.60 | 10.40 |
+| ingest+lower alone | 101.145 | 106.06 | 43.94 |
+| the store's reserved arenas | 67.756 | 71.05 | 78.95 |
+
+The store row by row, at the 1m rung of the composed run (`reserved` / `len` from `Store::bytes()` at the ingest boundary; MB is 10^6 B, the basis the budget rows are published in):
+
+| row | arenas | reserved (MB) | held (MB) | slack (MB) | share of reserved |
+|---|---|---:|---:|---:|---:|
+| files | files | 0.07 | 0.07 | 0.00 | 0.1% |
+| body | bodies, stmts, locals, scopes | 9.13 | 9.13 | 0.00 | 12.9% |
+| hir | hir | 39.14 | 39.14 | 0.00 | 55.1% |
+| types | types, arg_slices, arg_elems | 3.41 | 2.56 | 0.85 | 4.8% |
+| preds | preds | 0.00 | 0.00 | 0.00 | 0.0% |
+| def_index | defs, sigs, impls | 14.00 | 12.95 | 1.05 | 19.7% |
+| strings | strings | 5.31 | 3.32 | 1.99 | 7.5% |
+| **total** | 14 arenas | **71.05** | **67.17** | **3.88** | 100.0% |
+
+The HIR row is the largest and is one fixed-size node, 8 B of it span and 4 B a kind/definition word packed together:
+
+| field | B per node | nodes | MB | share of the store's reserved |
+|---|---:|---:|---:|---:|
+| span: `lo: u32`, `file: u16`, `width: u16` | 8 | 3,261,385 | 26.09 | 36.7% |
+| kind (3 bits) + definition (29 bits) | 4 | 3,261,385 | 13.05 | 18.4% |
+| **node** | **12** | 3,261,385 | **39.14** | **55.1%** |
+| the same node at 16 B (the layout before the pack) | 16 | 3,261,385 | 52.18 | 73.4% |
+
+The pack is the difference between those two rows: **13.05 MB** of the store, in three bytes of alignment padding and the kind byte the word absorbs, with no row dropped -- the store digest is unchanged at every rung.
 
 Equivalence, in the same session as the rows above:
 
@@ -128,43 +152,49 @@ Carried rows, read from the two experiments' committed artifacts in this run:
 ## The answer: the store, plus a bounded per-item constant
 
 Read off the slope table, per 1,000 items over three rungs: the store's reserved
-arenas grow at **0.4429 MiB**, and the composed peak grows at **0.6477** with one
-reused LLVMContext and **0.4998** with a fresh one. So the join adds **0.2048**
-MiB per 1,000 items over the store with one context and **0.0569** with a fresh
+arenas grow at **0.3742 MiB**, and the composed peak grows at **0.5792** with one
+reused LLVMContext and **0.4325** with a fresh one. So the join adds **0.2050**
+MiB per 1,000 items over the store with one context and **0.0583** with a fresh
 one — the per-item constant. The composition test is the last column: the reused
-arm's composed slope is **-0.0044** against the store's slope plus the feed-alone
-slope `codegen-feed` measured (0.2092), and the fresh arm's is **+0.0239** against
+arm's composed slope is **-0.0042** against the store's slope plus the feed-alone
+slope `codegen-feed` measured (0.2092), and the fresh arm's is **+0.0253** against
 the fresh feed-alone slope (0.0330). So the join reproduces the feed's own growth
-to within that residual — a few MiB at `1m`, and no more than a twentieth of the
+to within that residual — a few MiB at `1m`, and no more than a fifteenth of the
 store's slope — and adds nothing beyond it; the residual is printed, not rounded
 to zero. What a fresh context per item removes is the
 difference between the two join rows, which is LLVM's per-module context
 retention, not the join.
 
 The batch controls do grow, and by how much: the front half holding every block
-adds **0.6050** MiB per 1,000 items over the store, and one module for every item
-adds **4.6294** (two rungs only, `100k` and `250k`). That is the composition the
+adds **0.6071** MiB per 1,000 items over the store, and one module for every item
+adds **6.0243** (two rungs only, `100k` and `250k`). That is the composition the
 two isolated experiments claimed, priced inside one process instead of two.
 
-## The reading the ceiling question asks for: it does not meet the target
+## The reading the ceiling question asks for: the store closes it
 
-At the `1m` rung the composed pipeline reads **171.391 MiB with one reused
-context (179.72 MB) — 29.72 MB over the 150 MB internal target** — and
-**145.297 MiB with a fresh context per item (152.35 MB), 2.35 MB over**. Neither
-arm lands inside the target, so the honest statement is that the per-item join
-prices at almost exactly the target's own size and the last few megabytes are
-lost on LLVM's per-item working set, not on anything the join accumulates.
+At the `1m` rung the composed pipeline reads **133.133 MiB with a fresh context
+per item (139.60 MB) — 10.40 MB under the 150 MB internal target** — and
+**159.234 MiB with one reused context (166.97 MB), 16.97 MB over**. The reused
+arm is out of scope by design, not by accident: the pipeline gives every item its
+own `LLVMContext`, and what the reused arm additionally holds is LLVM's
+per-module context retention. On the fresh-context arm the target is met, and the
+margin is the store's own: the row table below prices it at **13.05 MB**.
 
-What decides that is not the join's constant: **ingest+lower alone is 113.230 MiB
-(118.73 MB), and the store's reserved arenas are 84.09 MB of the 150 MB.** The
-front half already spends most of the budget before codegen starts, and the feed's
-own floor — LLVM's context, one module, one object — spends the rest. A design
-that meets 150 MB at `1m` has to move the store or the feed's floor; a design
-that only reorders the join cannot, because the join is not where the bytes are.
+What decides that is not the join's constant: **ingest+lower alone is 101.145 MiB
+(106.06 MB), and the store's reserved arenas are 71.05 MB of the 150 MB.** The
+front half already spends nearly half the budget before codegen starts, and the
+feed's own floor — LLVM's context, one module, one object — spends the rest. A
+design that meets 150 MB at `1m` has to move the store or the feed's floor; a
+design that only reorders the join cannot, because the join is not where the bytes
+are. This page's store row is the one that moved: the HIR node is a span plus one
+packed kind/definition word instead of a byte of kind followed by three bytes of
+alignment padding, so the store's largest row falls from the node at 16 B to the
+node at 12 B and **nothing else in the store changed** — every other row is the
+same bytes, and the store digest is identical at all three rungs.
 
 Three things a reader of that fit should know. A least-squares line through three
 rungs has one residual degree of freedom and the table prints it: the join's is
-0.444 MiB, the store's 0.002, so the join's line is a trend and not a law. The
+0.415 MiB, the store's 0.002, so the join's line is a trend and not a law. The
 `1m` composed peak is a reading, not a fit. And the `PSS` column reads below
 `VmHWM` at this host because libLLVM's code pages are shared by the runs above
 it — `VmHWM` is the basis for every MB row here and the curve is beside it.
