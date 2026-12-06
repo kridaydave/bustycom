@@ -323,7 +323,9 @@ impl Session {
     /// A span as a file name and a 1-based line and column pair.
     pub fn locate(&self, span: Span) -> busty_diag::Located {
         let Some(file) = self.sources.get(span.file) else {
-            return busty_diag::Located { file_name: span.file.0.to_string(), ..Default::default() };
+            // A refusal that is about the invocation, not a place in the file: an
+            // empty name and no position, which is what rustc emits for one.
+            return busty_diag::Located::default();
         };
         let (line, column) = line_column(&file.src, span.lo as usize);
         let (line_end, column_end) = line_column(&file.src, span.hi() as usize);
@@ -509,6 +511,27 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
 
+    // A variadic signature is a fact the def row has no bit for, so it is refused
+    // here rather than dropped: `fn main(...)` built and printed before this.
+    let variadic: Vec<Span> = parsed
+        .items
+        .iter()
+        .filter_map(|item| match &item.data {
+            ItemData::Fn(f) if f.variadic => Some(item.span),
+            _ => None,
+        })
+        .collect();
+    if !variadic.is_empty() {
+        for span in variadic {
+            s.diags.error(
+                Code::UNSUPPORTED,
+                span,
+                "a variadic function (`...` in the parameter list) is not implemented in this build",
+            );
+        }
+        return finish(s, inv, input_path.as_deref());
+    }
+
     // Items whose kind this build does not implement are refused here, by name,
     // before any body runs. Half a crate compiled is worse than none: a `struct`
     // this compiler cannot lay out would make every function that touches it
@@ -618,6 +641,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
 
+    // An out-dir the caller named but did not create is created: rustc does, and a
+    // build system that hands the compiler a fresh directory expects its artifacts.
+    if let Err(e) = std::fs::create_dir_all(&inv.out_dir) {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not create {}: {e}", inv.out_dir.display()));
+        return finish(s, inv, input_path.as_deref());
+    }
+
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: s.items_checked as usize };
@@ -628,14 +658,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // own name. (The review caught this: two bins checked with rustc leave
         // `liba-<hash>.rmeta`; ours left `a-<hash>`.)
         let name = format!("lib{}{}.rmeta", inv.crate_name, inv.codegen.extra_filename);
-        // `-o` names the *primary* artifact. When the link also runs, the primary
-        // is the binary and the metadata is still the `lib{stem}.rmeta` cargo (or any
-        // other caller) looks for: honouring `-o` here and then linking over the
-        // same path lost the rmeta with exit 0 — the one failure this block exists
-        // to prevent.
-        let path = match inv.emit.link {
-            true => Path::new(&inv.out_dir).join(&name),
-            false => crate::cli::output_path(inv, &name),
+        // `-o` names the *primary* artifact, and rustc puts everything else beside
+        // it rather than in `--out-dir`. Honouring `-o` here and then linking over
+        // the same path lost the rmeta with exit 0 — the one failure this block
+        // exists to prevent.
+        let path = match (inv.emit.link, &inv.output) {
+            (true, Some(output)) => output.parent().unwrap_or(Path::new(".")).join(&name),
+            (true, None) => Path::new(&inv.out_dir).join(&name),
+            (false, _) => crate::cli::output_path(inv, &name),
         };
         if let Err(e) = std::fs::write(&path, bytes) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));

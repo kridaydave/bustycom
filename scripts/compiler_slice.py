@@ -160,6 +160,19 @@ def check(page_text, artifact):
     empty = [stamp["phase"] for stamp in artifact["stamps"] if not stamp.get("vm_hwm_kb")]
     if empty:
         problems.append("these phases stamped no peak resident set: %s" % empty)
+    # The store's own shape across the run: lowering is where it fills, and nothing
+    # after it adds a HIR row in this slice. A row that moves is a row someone
+    # wrote by hand.
+    lowered = artifact["stamps"][PHASES.index("lower")]
+    if not (lowered.get("defs", 0) >= 1 and lowered.get("hir", 0) >= 1 and lowered.get("bodies", 0) >= 1):
+        problems.append("the lower boundary lowered nothing: %r" % lowered)
+    for stamp in artifact["stamps"][PHASES.index("lower"):]:
+        if stamp.get("hir") != lowered.get("hir"):
+            problems.append("%s holds %s HIR rows and lowering left %r"
+                            % (stamp["phase"], stamp.get("hir"), lowered.get("hir")))
+    for stamp in artifact["stamps"][:PHASES.index("lower")]:
+        if stamp.get("defs", 0) or stamp.get("hir", 0):
+            problems.append("%s already holds store rows, so the boundary is not a boundary" % stamp["phase"])
     block = render(artifact)
     expected = page_with(page_text, block)
     if expected is None:

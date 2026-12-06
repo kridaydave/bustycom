@@ -553,8 +553,14 @@ Three properties of that set are the design, not style:
 
 ## 12. The first vertical slice
 
-The smallest thing that runs: a crate that links and exits with a code the shell
-can read.
+The shape this section was written for is a crate that links and exits with a code
+the shell can read. That sketch is kept below because it is what the phase list
+was argued against — and it is **not** what the workspace compiles: the build
+refuses a crate-level attribute, an `unsafe fn` and an `extern` function by name,
+so this exact program stops at the first of them. What exists instead is the
+second slice's exit criterion, `fn main() { println!("hello"); }`, which reaches
+an executable without any sysroot metadata; the last paragraph of this section
+says what that path covers.
 
 ```rust
 #![no_std]
@@ -579,10 +585,14 @@ which is what keeps it small: `#![no_std]` means the first slice does not need
 `busty-meta`'s reader to work.
 
 The second slice is the one that matters, and its exit criterion is
-`println!("hello")` on stdout, which forces expansion (the `println!` macro), the
-sysroot metadata reader (`core::fmt`, `Display`), trait selection, allocation, and
-a `std` link line. Everything between those two slices is the work this document
-is a skeleton for.
+`println!("hello")` on stdout. As built, it reaches stdout without the rest of
+that list: `println!` with one literal expands to a single call to the C library's
+`puts`, so there is no `core::fmt`, no `Display`, no allocation and no sysroot
+reader yet, and a literal that would need any of them — a format placeholder, a
+second argument, a NUL byte, a brace — is refused by name rather than printed
+short. Reaching the real formatting path is what would force
+`busty-meta`'s reader, trait selection and a `std` link line, and that is the work
+this document is a skeleton for.
 
 The workspace as shipped runs all eleven phases on an **empty library** crate —
 the link step runs with nothing to link, which is what an empty library is — and

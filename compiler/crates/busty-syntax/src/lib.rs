@@ -116,6 +116,8 @@ pub struct FnTree {
     pub constness: bool,
     /// `async fn`.
     pub asyncness: bool,
+    /// `...` in the parameter list.
+    pub variadic: bool,
     pub body: Vec<StmtTree>,
 }
 
@@ -139,6 +141,9 @@ pub enum StmtForm {
 pub struct MacroCall {
     /// The path's segments, e.g. `["std", "println"]`.
     pub path: Vec<String>,
+    /// Whether the path is written absolute (`::println!`). It is a different path
+    /// from `println!`, and keeping only the segments made the two one.
+    pub leading_colon: bool,
     /// The invocation's arguments as token text. Expansion re-parses them, which
     /// is what a macro engine does with a token stream.
     pub args: String,
@@ -318,6 +323,7 @@ fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
         abi: f.sig.abi.is_some(),
         constness: f.sig.constness.is_some(),
         asyncness: f.sig.asyncness.is_some(),
+        variadic: f.sig.variadic.is_some(),
         body: f.block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect(),
     }
 }
@@ -345,6 +351,7 @@ fn stmt_tree(s: &syn::Stmt, lines: &LineIndex<'_>, file: FileId) -> StmtTree {
                     .iter()
                     .map(|seg| seg.ident.to_string())
                     .collect(),
+                leading_colon: m.mac.path.leading_colon.is_some(),
                 args: m.mac.tokens.to_token_stream().to_string(),
             }),
         ),
@@ -499,8 +506,14 @@ fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
-    if call.path.as_slice() != ["println"] {
-        return unsupported(format!("the macro path `{dotted}!`"));
+    if call.leading_colon || call.path.as_slice() != ["println"] {
+        // `::println!` is a different path from `println!`, and it says so in the
+        // refusal rather than looking like the written path.
+        let written = match call.leading_colon {
+            true => format!("::{dotted}"),
+            false => dotted,
+        };
+        return unsupported(format!("the macro path `{written}!`"));
     }
     if call.args.trim().is_empty() {
         return ExpandedStmt::PrintlnStr { text: String::new(), span: stmt.span };

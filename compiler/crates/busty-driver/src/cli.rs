@@ -315,7 +315,6 @@ impl Invocation {
             "target_family=\"unix\"".to_owned(),
             "target_pointer_width=\"64\"".to_owned(),
             "target_endian=\"little\"".to_owned(),
-            format!("target=\"{HOST}\""),
             "debug_assertions".to_owned(),
             "panic=\"unwind\"".to_owned(),
             "proc_macro".to_owned(),

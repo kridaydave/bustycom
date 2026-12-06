@@ -22,6 +22,9 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "scripts", "compiler_slice.py")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import compiler_slice                                  # noqa: E402
+
 ARTIFACT = os.path.join(ROOT, "compiler", "slice", "phase-stamps.json")
 FIXTURE = os.path.join(ROOT, "compiler", "slice", "hello", "src", "main.rs")
 PAGE = os.path.join(ROOT, "README.md")
@@ -106,8 +109,76 @@ class SliceBlockTest(unittest.TestCase):
             self.assertGreater(stamp["vm_hwm_kb"], 0, "%s stamped no peak resident set" % stamp["phase"])
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
         self.assertEqual(artifact["stamps"][0]["defs"], 0, "nothing is lowered at the parse boundary")
+        self.assertEqual(artifact["stamps"][0]["hir"], 0, "and no HIR row either")
         lowered = artifact["stamps"][PHASES.index("lower")]
         self.assertEqual((lowered["defs"], lowered["bodies"]), (1, 1), "the slice is one def and one body")
+        # The item row plus its statement row: two HIR nodes, which is what the
+        # intent test must see or it cannot see the store grow at all.
+        self.assertEqual(lowered["hir"], 2, "the item and its statement are two HIR rows")
+        for stamp in artifact["stamps"][PHASES.index("lower"):]:
+            self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
+
+    def test_each_gated_rule_has_an_artifact_mutation_that_fails_it(self):
+        """Every rule `check()` states must have a test that turns only it red.
+
+        A mutation that also changes the rendered block proves nothing: the text
+        diff catches it. So each case renders the page *from the mutated artifact*
+        first, which makes the diff pass and leaves the rule under test as the only
+        thing that can fail. The round-6 review deleted three rules and the suite
+        stayed green; this is the shape that catches that.
+        """
+        with open(ARTIFACT) as f:
+            good = json.load(f)
+
+        def page_for(artifact):
+            with open(PAGE) as f:
+                return compiler_slice.page_with(f.read(), compiler_slice.render(artifact))
+
+        def mutated(change):
+            artifact = json.loads(json.dumps(good))
+            change(artifact)
+            return artifact
+
+        def swap(stamps):
+            stamps[0], stamps[1] = stamps[1], stamps[0]
+
+        def fake_digest(artifact):
+            artifact["subject"]["sha256"] = "0" * 64
+
+        def zero_reading(artifact):
+            artifact["stamps"][3]["vm_hwm_kb"] = 0
+
+        def no_stamps(artifact):
+            artifact["stamps"] = []
+
+        def moved_hir(artifact):
+            artifact["stamps"][-1]["hir"] = 99
+
+        cases = [
+            ("a wrong subject digest", fake_digest),
+            ("a swapped phase order", lambda a: swap(a["stamps"])),
+            ("a zero reading", zero_reading),
+            ("no stamps at all", no_stamps),
+            ("a HIR row that moved", moved_hir),
+        ]
+        for what, change in cases:
+            artifact = mutated(change)
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(artifact, f)
+                artifact_path = f.name
+            with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+                try:
+                    f.write(compiler_slice.page_with(open(PAGE).read(), compiler_slice.render(artifact)))
+                except Exception:
+                    f.write(open(PAGE).read())
+                page_path = f.name
+            try:
+                result = run("--check", "--artifact", artifact_path, "--page", page_path)
+            finally:
+                os.unlink(artifact_path)
+                os.unlink(page_path)
+            self.assertNotEqual(result.returncode, 0, "%s passed the check with its page re-rendered" % what)
+
 
 
 if __name__ == "__main__":
