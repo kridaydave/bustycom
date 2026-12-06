@@ -329,7 +329,12 @@ impl Invocation {
                 ["16", "32", "64", "8", "ptr"].map(|w| format!("target_has_atomic=\"{w}\"")),
             );
         }
+        // `--cfg` adds to what this crate is built with, and rustc echoes it here:
+        // a build script that asks the compiler what it was told would otherwise see
+        // only the target's own configuration.
+        out.extend(self.cfgs.iter().cloned());
         out.sort();
+        out.dedup();
         out
     }
 }

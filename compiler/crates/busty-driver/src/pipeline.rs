@@ -256,7 +256,13 @@ impl Linker for CcLinker {
         cmd.arg("-o").arg(out);
         match cmd.output() {
             Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                match stderr.is_empty() {
+                    true => Err(format!("`{cc}` exited with {} and said nothing", output.status)),
+                    false => Err(stderr),
+                }
+            }
             Err(e) => Err(format!("could not run `{cc}`: {e}")),
         }
     }
@@ -265,7 +271,11 @@ impl Linker for CcLinker {
 /// The one state object the whole compilation shares, plus the two seams.
 pub struct Session {
     pub diags: Diags,
-    /// The phases that ran, in order.
+    /// The phases the pipeline **entered**, in order — the design's sequence, never a
+    /// measurement. A phase that found nothing to do (the link of a crate with no
+    /// objects) is still entered, so this list is not the same claim as `stamps`,
+    /// which records a reading at each boundary and has no row for a phase that did
+    /// not run. Read the stamps to learn what happened; read this to learn the order.
     pub trace: Vec<Phase>,
     pub store: Store,
     pub sources: SourceMap,
@@ -310,15 +320,33 @@ impl Session {
         ]
     }
 
+    /// A span as a file name and a 1-based line and column pair.
+    pub fn locate(&self, span: Span) -> busty_diag::Located {
+        let Some(file) = self.sources.get(span.file) else {
+            return busty_diag::Located { file_name: span.file.0.to_string(), ..Default::default() };
+        };
+        let (line, column) = line_column(&file.src, span.lo as usize);
+        let (line_end, column_end) = line_column(&file.src, span.hi() as usize);
+        busty_diag::Located {
+            file_name: file.name.clone(),
+            line_start: line,
+            column_start: column,
+            line_end,
+            column_end,
+        }
+    }
+
     pub fn emit(&self, mut out: impl Write) -> io::Result<()> {
         let items = self.diags.items();
         match self.error_format_hint {
             ErrorFormat::Json => {
                 for d in items {
                     // Cargo prints `rendered` when it is there; the same text a
-                    // human gets is what it should show.
+                    // human gets is what it should show. Each span is resolved to a
+                    // file, a line and a column, because a byte offset into a file id
+                    // is a location nothing can open.
                     let rendered = busty_diag::render_human(d, None);
-                    busty_diag::write_json(&mut out, d, Some(&rendered))?;
+                    busty_diag::write_json_located(&mut out, d, Some(&rendered), &|span| self.locate(span))?;
                 }
                 if self.diags.has_errors() {
                     let summary = format!("aborting due to {} previous error(s)", self.diags.errors());
@@ -337,6 +365,15 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// The 1-based line and the 1-based character column of a byte offset.
+fn line_column(text: &str, offset: usize) -> (u32, u32) {
+    let upto = text.get(..offset.min(text.len())).unwrap_or("");
+    let line = upto.matches('\n').count() as u32 + 1;
+    let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let column = upto[line_start..].chars().count() as u32 + 1;
+    (line, column)
 }
 
 /// One item's expanded body, indexed in step with the parsed file's items.
@@ -591,7 +628,15 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // own name. (The review caught this: two bins checked with rustc leave
         // `liba-<hash>.rmeta`; ours left `a-<hash>`.)
         let name = format!("lib{}{}.rmeta", inv.crate_name, inv.codegen.extra_filename);
-        let path = crate::cli::output_path(inv, &name);
+        // `-o` names the *primary* artifact. When the link also runs, the primary
+        // is the binary and the metadata is still the `lib{stem}.rmeta` cargo (or any
+        // other caller) looks for: honouring `-o` here and then linking over the
+        // same path lost the rmeta with exit 0 — the one failure this block exists
+        // to prevent.
+        let path = match inv.emit.link {
+            true => Path::new(&inv.out_dir).join(&name),
+            false => crate::cli::output_path(inv, &name),
+        };
         if let Err(e) = std::fs::write(&path, bytes) {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not write {}: {e}", path.display()));
             return finish(s, inv, input_path.as_deref());
@@ -990,6 +1035,10 @@ mod tests {
             // `puts` stops at a NUL: the literal would print a prefix and the rest
             // would vanish, which is a wrong program and not a refused one.
             ("fn main() { println!(\"a\\0b\"); }", "NUL byte"),
+            // An escape can hide a brace from a token scan, and can put one in the
+            // token text that is not in the value: both are decided on the value.
+            ("fn main() { println!(\"\\x7d\"); }", "brace"),
+            ("fn main() { println!(\"\\x7b\\x7d\"); }", "brace"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
@@ -1147,6 +1196,9 @@ mod tests {
         assert!(text.contains("\"code\":{\"code\":\"BUSTY002\""), "got: {text}");
         assert!(text.contains("\"level\":\"error\""));
         assert!(text.contains("\"rendered\":"), "cargo prints `rendered` when the compiler sends it");
+        // A span is a place a reader can open, not a file id and three zeros.
+        assert!(text.contains("\"file_name\":\"") && text.contains("lib.rs"), "got: {text}");
+        assert!(text.contains("\"line_start\":1,\"line_end\":1"), "got: {text}");
     }
 
     /// The stamps a run is asked for: one per phase, in the documented order, and

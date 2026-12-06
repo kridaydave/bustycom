@@ -505,20 +505,34 @@ fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
     if call.args.trim().is_empty() {
         return ExpandedStmt::PrintlnStr { text: String::new(), span: stmt.span };
     }
-    let has_braces = call.args.contains('{') || call.args.contains('}');
-    // `puts` stops at a NUL, so a literal carrying one would print a prefix and
-    // drop the rest: the object holds the bytes and the program is still wrong.
-    // Refused, like a placeholder, rather than printed short.
-    if let Ok(literal) = syn::parse_str::<syn::LitStr>(&call.args) {
-        if literal.value().contains('\0') {
-            return unsupported("`println!` of a literal containing a NUL byte".to_owned());
+    // Every decision below is taken on the literal's **value**, never on the token
+    // text: the review found `println!("\x7d")` printing `}` where rustc refuses
+    // (the escape hides a brace from a token scan) and `println!("\u{263A}")`
+    // refused as a placeholder for a brace that is not in the value.
+    match syn::parse_str::<syn::LitStr>(&call.args) {
+        Ok(literal) => {
+            let text = literal.value();
+            if text.contains('\0') {
+                // `puts` stops at a NUL: the object would hold the whole literal and
+                // the program would print a prefix, which is a wrong program rather
+                // than a smaller one.
+                return unsupported("`println!` of a literal containing a NUL byte".to_owned());
+            }
+            if text.contains('{') || text.contains('}') {
+                return unsupported("`println!` of a literal containing a brace: this build prints no format string".to_owned());
+            }
+            ExpandedStmt::PrintlnStr { text, span: stmt.span }
         }
-    }
-    match syn::parse_str::<syn::LitStr>(&call.args).map(|lit| lit.value()) {
-        Ok(_) if has_braces => unsupported("`println!` with a format placeholder".to_owned()),
-        Ok(text) => ExpandedStmt::PrintlnStr { text, span: stmt.span },
-        Err(_) if has_braces => unsupported("`println!` with a format placeholder and arguments".to_owned()),
-        Err(_) => unsupported(format!("`println!` with arguments other than one string literal (`{}`)", call.args)),
+        Err(_) => {
+            let braces = call.args.contains('{') || call.args.contains('}');
+            match braces {
+                true => unsupported("`println!` with a format placeholder and arguments".to_owned()),
+                false => unsupported(format!(
+                    "`println!` with arguments other than one string literal (`{}`)",
+                    call.args
+                )),
+            }
+        }
     }
 }
 
@@ -588,7 +602,7 @@ mod tests {
     fn a_placeholder_or_a_second_argument_is_refused_by_name() {
         for (src, names) in [
             ("fn main() { println!(\"{} x\", 1); }", "format placeholder"),
-            ("fn main() { println!(\"a {}\"); }", "format placeholder"),
+            ("fn main() { println!(\"a {}\"); }", "brace"),
             ("fn main() { print!(\"hello\"); }", "`print!`"),
             // The path is checked whole, not by its last segment: a qualified
             // `println!` is a path this compiler cannot resolve.

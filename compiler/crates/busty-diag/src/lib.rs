@@ -154,7 +154,29 @@ impl ErrorFormat {
 ///
 /// The fields cargo classifies on are `level`, `code.code` and `spans`; the
 /// rest is for humans and for tools that read `rendered`.
+/// One span resolved to the place a reader would look it up: the file's name and the
+/// 1-based line and column of both ends. rustc's JSON carries these and cargo shows
+/// them; a byte offset on its own is a span nothing can open.
+#[derive(Clone, Debug, Default)]
+pub struct Located {
+    pub file_name: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub column_start: u32,
+    pub column_end: u32,
+}
+
 pub fn write_json(out: &mut impl Write, d: &Diagnostic, rendered: Option<&str>) -> io::Result<()> {
+    write_json_located(out, d, rendered, &|_| Located::default())
+}
+
+/// The same object, with each span resolved through `locate`.
+pub fn write_json_located(
+    out: &mut impl Write,
+    d: &Diagnostic,
+    rendered: Option<&str>,
+    locate: &dyn Fn(Span) -> Located,
+) -> io::Result<()> {
     let mut json = String::new();
     json.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
     push_str(&mut json, &d.message);
@@ -174,12 +196,18 @@ pub fn write_json(out: &mut impl Write, d: &Diagnostic, rendered: Option<&str>) 
         if i > 0 {
             json.push(',');
         }
+        let at = locate(label.span);
+        json.push_str("{\"file_name\":");
+        push_str(&mut json, &at.file_name);
         let _ = write!(
             json,
-            "{{\"file_name\":\"{}\",\"byte_start\":{},\"byte_end\":{},\"line_start\":0,\"line_end\":0,\"column_start\":0,\"column_end\":0,\"is_primary\":{},\"text\":[],\"label\":{},\"suggested_replacement\":null,\"suggestion_applicability\":null,\"expansion\":null}}",
-            label.span.file.0,
+            ",\"byte_start\":{},\"byte_end\":{},\"line_start\":{},\"line_end\":{},\"column_start\":{},\"column_end\":{},\"is_primary\":{},\"text\":[],\"label\":{},\"suggested_replacement\":null,\"suggestion_applicability\":null,\"expansion\":null}}",
             label.span.lo,
             label.span.hi(),
+            at.line_start,
+            at.line_end,
+            at.column_start,
+            at.column_end,
             i == 0,
             opt_str(&label.message)
         );
