@@ -985,7 +985,7 @@ fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, li
     let values = vec![None; body.locals.len()];
     let bools = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
-    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints };
+    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints, divergences: 0 };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
@@ -1007,6 +1007,11 @@ struct Finalize<'a> {
     mutable: Vec<bool>,
     /// How loudly each lint this folder stands in for is reported.
     lints: busty_diag::Lints,
+    /// How many `return`/`break`/`continue` statements have been walked. A block
+    /// that contains one diverges, and its type does not say so: `{ return; }` is
+    /// typed `()` by unification with the arm it fills, so the count is what tells
+    /// the reachability model which branch never returns.
+    divergences: u32,
     /// Whether the code being walked can run. rustc's `arithmetic_overflow` and
     /// `unconditional_panic` are lints on reachable MIR, so a division behind a
     /// guard that folds away is not an error; a block whose guard folds to a
@@ -1183,7 +1188,8 @@ impl Finalize<'_> {
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
-            TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Break | TExprKind::Continue => {}
+            TExprKind::Break | TExprKind::Continue => self.divergences += 1,
+            TExprKind::Bool(_) | TExprKind::Local(_) => {}
             TExprKind::Unary(UnOp::Neg, inner) => {
                 if let TExprKind::Int(value) = &inner.kind {
                     let negated = -(*value);
@@ -1298,23 +1304,32 @@ impl Finalize<'_> {
                 // reachability. Reachability is restored before each branch, or a
                 // guard that excluded the `then` arm would silence the `else` too.
                 self.reachable = outer && guard != Some(false);
+                let before_then = self.divergences;
                 self.block(then);
-                let then_diverges = matches!(self.representative(then.ty), Ty::Never);
-                match otherwise {
-                    Some(branch) => {
-                        self.reachable = outer && guard != Some(true);
-                        self.expr(branch, false);
-                        self.reachable = outer && guard != Some(true);
-                    }
-                    None => {
-                        // `if true { return; }` on its own: the code after it cannot
-                        // run, which is the idiom `let a = 1; if a > 0 { return; } a + a`.
-                        self.reachable = match guard {
-                            Some(true) if then_diverges => false,
-                            _ => outer,
-                        };
-                    }
+                let then_diverges =
+                    matches!(self.representative(then.ty), Ty::Never) || self.divergences > before_then;
+                let has_else = otherwise.is_some();
+                let mut else_diverges = false;
+                if let Some(branch) = otherwise {
+                    self.reachable = outer && guard != Some(true);
+                    let before_else = self.divergences;
+                    self.expr(branch, false);
+                    else_diverges =
+                        matches!(self.representative(branch.ty), Ty::Never) || self.divergences > before_else;
                 }
+                // What can run after the `if` is decided by the branch that runs,
+                // never by the guard alone: a constant-true guard whose `then` arm
+                // finishes leaves the code after it reachable (`if true { … } else
+                // { unreachable }`), and a constant-false one leaves it to the
+                // `else`. A guard that is not a constant leaves both branches, so
+                // the code after runs unless both of them diverge.
+                self.reachable = match (guard, has_else) {
+                    (Some(true), _) => outer && !then_diverges,
+                    (Some(false), true) => outer && !else_diverges,
+                    (Some(false), false) => outer,
+                    (None, true) => outer && !(then_diverges && else_diverges),
+                    (None, false) => outer,
+                };
             }
             TExprKind::While { cond, body } => {
                 self.expr(cond, false);
@@ -1328,6 +1343,7 @@ impl Finalize<'_> {
             TExprKind::Loop { body } => self.block(body),
             TExprKind::Block(block) => self.block(block),
             TExprKind::Return(value) => {
+                self.divergences += 1;
                 if let Some(value) = value {
                     self.expr(value, false);
                 }

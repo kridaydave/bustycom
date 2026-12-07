@@ -60,7 +60,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   do not fit (`i8::MIN / -1`, `i8::MIN % -1`). All are `BUSTY003`, and `p19` holds
   the other side of the rule: a branch behind a guard that folds away, and a
   statement after a `return`, are not analysed — rustc's lints follow
-  reachability and so does this. What the folder does not follow is a value a
+  reachability and so does this. What can run after an `if` is decided by the branch that runs, never by the guard alone: a constant-true guard whose `then` arm finishes leaves the code after it reachable (`refusals/overflow_after_if.rs` is that program), and a constant-false guard leaves it to the `else`. What the folder does not follow is a value a
   `mut` binding or a parameter carries: `let mut a: i8 = 100; a + 100` compiles
   here and wraps, which is rustc's release behaviour as well, and a divisor this
   build cannot fold traps at run time instead of panicking. The three are also

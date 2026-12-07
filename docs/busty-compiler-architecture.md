@@ -641,8 +641,8 @@ as the level inside them, and rustc builds trees this build's stack and its
 measured cost do not (the driver runs its work on a worker thread whose stack it
 sizes for this recursion, which is the margin behind the expression bound). The corpus avoids the first
 two, `p19_unreachable` pins the reachability rule the overflow and division lints
-follow (a branch behind a guard that folds away, and a statement after a `return`,
-are not analysed), and `refusals/deep_expression.rs` is the fourth. The constant
+follow (a branch behind a guard that folds away, a statement after a `return`, and
+the code after an `if`, which follows the branch that runs rather than the guard), and `refusals/deep_expression.rs` is the fourth. The constant
 folder refuses what rustc's own lints refuse — literals, and immutable bindings
 initialised with them, a negated minimum, `MIN / -1` and `MIN % -1` — and leaves a
 `mut` binding or a parameter to run time, where this build wraps or traps. Those

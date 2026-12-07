@@ -17,9 +17,24 @@ fn after_return() -> i64 {
     println!("{}", sum);
 }
 
+fn after_a_false_guard() -> i64 {
+    if false {
+        let a: i8 = 100;
+        let b: i8 = 100;
+        println!("{}", a + b);
+    } else {
+        return 5;
+    }
+    let a: i8 = 100;
+    let b: i8 = 100;
+    println!("{}", a + b);
+    0
+}
+
 fn main() {
     println!("{}", guarded());
     println!("{}", after_return());
+    println!("{}", after_a_false_guard());
     if false {
         let a: i8 = 100;
         let b: i8 = 100;
