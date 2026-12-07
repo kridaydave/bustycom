@@ -2212,9 +2212,6 @@ fn field_base_is_index(expr: &syn::Expr) -> bool {
 /// An assignable place, read from the left side of an `=`: a local, then a chain
 /// of fields. Anything else (`*p`, `a[i]`) is not a place this layer writes, and
 /// the caller refuses it by name rather than lowering half of it.
-/// An assignable place, read from the left side of an `=`: a local, then a chain
-/// of fields. Anything else (`*p`, `a[i]`) is not a place this layer writes, and
-/// the caller refuses it by name rather than lowering half of it.
 #[cfg(feature = "syn-frontend")]
 fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Option<PlaceTree> {
     use syn::spanned::Spanned;

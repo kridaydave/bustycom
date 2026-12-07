@@ -133,7 +133,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   differs for a program that only reads through the slice. An array's element is
   a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
   `refusals/array_of_array.rs`), an array of references, an array of a generic
-  parameter and an array of a *zero-sized* struct are refused by name, because
+  parameter *in a signature* (a local's element has been substituted by then, so
+  `let a: [T; 1] = [v]` inside the body is accepted) and an array of a
+  *zero-sized* struct are refused by name, because
   `Ty` carries an element without indirection and a `[N x void]` is not a type
   anything lays out. An array's length must be an integer literal: `[T; LEN]`
   naming a constant is refused rather than folded. A `&[T]` is a field or a
