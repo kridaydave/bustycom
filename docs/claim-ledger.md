@@ -5,10 +5,16 @@ Every number this repository states in prose, mapped to the artifact behind it. 
 which since #52 also carries the 27 numbers the old `README.md` published (§2), the flat-store,
 flat-bundle and equiv experiment READMEs (§3–§5), the seven experiments added on 2026-12-05 — the four
 1M ones, the two front-end windows, the composed shape and the monomorphisation window — plus the 1M
-baseline (§6), then the programme figures quoted outside them (§7). Every experiment directory in the
-repository has its own rows.
+baseline (§6), the programme figures quoted outside them (§7), the defects the audit found (§8), the
+reusable commands (§9), then the pages and directories added after that batch: the compatibility inventory
+(§10), the compiler architecture and `syn-cost` (§11), the packed HIR node and every row it moved (§12),
+and the compiler's first working slice (§13). Every experiment directory in the repository has its own
+rows.
 
-**Master at audit time:** `1b726a9d` (#53, 2026-12-06, and `2e326a6c` (#54, which re-homed the README's 27 numbers under `results/report.md`) — §12 was audited at the head of `capy/shrink-the-store`, rebased onto `8c52e567` after #55, #56 and #57 landed; with #52's README rewrite — the README is now the rustc-rebuild project's own text, not a results page — on top of #50's committed, gated `docs/e1-dictionary-cost.md` and #51's blanket-impl ladder, and of #48, #47, #46, #45, #44, #43, #41, #39, #38–#30, #29, #27 and #28). **Host:** the device `poopmachine`
+**Master at audit time:** `23a4bf1b` (#69, 2026-12-07, the README rewritten in the unslop voice on top of
+#59's hello slice, #60's 12-byte HIR node, #58's denominator, #57's architecture page, #56's compatibility
+inventory, #55's composed pipeline and #54's re-home) — §10–§12 were audited at the heads their own pages
+landed on and re-read here against the committed artifacts; §13 is #59's slice. **Host:** the device `poopmachine`
 (`/home/kriday/.capy/worktrees/jam_01M910BAS0WQMEHMGN5JE7X18X/bustycom`).
 
 ## How to read this
@@ -31,13 +37,13 @@ repository has its own rows.
 
 ## 1. Harness self-checks
 
-| Check | Command | Result (2026-12-05, `19964bb`) |
+| Check | Command | Result (2026-12-07, `23a4bf1b` unless the row says otherwise) |
 |---|---|---|
-| `busty` self-test | `./busty selftest --json` | **312 ran, 0 failures, 0 errors, `ok: true`** |
-| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **312 tests, OK (8.4 s)**. The ten stderr-capture failures recorded at `d37e0be` were the host: their scratch file is hardcoded `/tmp/busty-<pid>-<ns>.{out,err}` and `/tmp` was a full shared tmpfs; with it freed the same suite is green, and CI never went red |
+| `busty` self-test | `./busty selftest --json` | **420 ran, 0 failures, 0 errors, `ok: true`** — read from CI, not run here: run 47862710240 / job `selftest` 146780762136 at `23a4bf1b`, 2026-12-07 16:08–16:10Z (312 at `19964bb`, 2026-12-05). The local run at this head exits 2 on a temp-path bug, which is D-30 |
+| Harness unit tests | `python3 -m unittest discover -s harness/tests` | **312 tests, OK (8.4 s)** at `19964bb` (2026-12-05); the suite is inside the 420 checks above at `23a4bf1b` and its own subtotal was not separately re-read this pass. The ten stderr-capture failures recorded at `d37e0be` were the host: their scratch file is hardcoded `/tmp/busty-<pid>-<ns>.{out,err}` and `/tmp` was a full shared tmpfs; with it freed the same suite is green, and CI never went red |
 | flat-store tests | `cd experiments/flat-store && cargo test --offline` | **87 passed, 0 failed, 1 ignored**. Needs `TMPDIR` off a full tmpfs: with `/tmp` at 80% the ingest tests die `QuotaExceeded`, which is the host, not the code |
 | flat-store 1M synthetic | `cd experiments/flat-store && cargo test --offline --test bytes -- --ignored --nocapture` | `47.0 MB / 246 B per body`, `16.0 MB / 16.8 B per node`, `52.0 MB / 54.5 B per type` |
-| Citation paths | `./scripts/check_citations.py --text` | **17 citations, 0 unresolved** (at `fc866746`, #45) — every `plans/` or `reports/` path a tracked file cites either exists here or has the drive named within two lines; before #45 nine citations resolved to nothing |
+| Citation paths | `./scripts/check_citations.py --text` | **31 citations, 0 unresolved** (ran here, 2026-12-07, `23a4bf1b`) — every `plans/` or `reports/` path a tracked file cites either exists here or has the drive named within two lines; before #45 nine citations resolved to nothing (17 at `fc866746`) |
 
 `./busty help --json` reports exit codes `0` (plan finished), `2` (bad input), `3` (budget
 exhausted) — the README's unattended-contract claim.
@@ -517,6 +523,7 @@ store, which is not a compiler.
 | D-27 | same page, §7 | "the clock read 3.4 GHz (= max) before and after every session" — the artifact behind it, `experiments/generics-cost/results/generics-cost.json`'s `host.freq_mhz_after`, is **630 MHz**, the `powersave` governor dropping to idle at the end of the run; the per-stage rows record no frequency | **fixed in this change**: the caveat now claims the clock at each session's start only |
 | D-28 | same page, §5 | shape B's absolute peak RSS does not reproduce: the record has 9.94 and 20.52 MB, a fresh build on the same source measures **8.52–8.58 MB** for `B/mix` and **18.99–19.05 MB** for `B/thin`; shape A moves by up to **0.9%** cell by cell, not "to the page" | **marked in this change**: §5 says the shape-B rows are a recorded reading, F8 sets the fresh run beside the record, and the claim the table is used for — the arms are equal — reproduces in both runs |
 | D-29 | `docs/e1-dictionary-cost.md` (until this change `reports/e1-dictionary-cost.md` in the Busting Bro captain drive) | the page the D-23…D-28 rows correct lived only in the captain drive, so this ledger could verify the corrections through `experiments/generics-cost/results/` but not through the page's own cells, and those rows stayed marked "drive-only, not re-read" | **fixed in this change**: the page is committed at `docs/e1-dictionary-cost.md`, every cell of it is rendered from `experiments/generics-cost/results/` by that directory's `report.py`, and `report.py --check --mutate` fails on a page cell edited alone or an artifact cell edited alone — both directions asserted by `harness/tests/test_generics_cost.py` |
+| D-30 | `./busty selftest` on the device (`poopmachine`), at `23a4bf1b` | the run exits **2** with `{"error": "cannot read ../../../../../../tmp/tmp63h4c5rr/cells-tier-1000000.json: [Errno 2] No such file or directory"}` — a `mono-window` tier artifact looked up under a `root`-relative path that resolves into a temp directory the same run has already removed. Twice, at 2026-12-07 21:39Z and 21:43Z, with `TMPDIR` on `/tmp` and on `~/.capy/work/tmpfs`; `harness/tests/test_mono_window.py` (13 tests) and `harness/tests/test_mono_per_item.py` (10) each pass when run alone, so the failure is order- or `TMPDIR`-dependent rather than in either file | **open, and not chased here**: the device was at load 23–31 on 2 cores (Kriday's 2026-12-07 stop on heavy local runs), so the count above is CI's. What closes it: a green local run at load under 4, or the name of the test that stages the missing file |
 
 ## 9. Reusable reproduction commands
 
@@ -679,6 +686,33 @@ re-rendered from its own generator: flat-store README, store-peak README and `pe
 README and `results/pipeline.json`, frontend-1m, mono-window's `split.json`,
 `docs/typeck-per-item.md`, and the root README's budget bullet.
 
+## 13. The compiler's first slice — `compiler/slice/hello` (#59, `0dbf3689`)
+
+`docs/busty-compiler-architecture.md` is the design; this is the first commit that runs a program. The
+README's block ("The first slice: `fn main() { println!("hello"); }`, through `RUSTC=`") is rendered from
+`compiler/slice/phase-stamps.json` by `scripts/compiler_slice.py` and gated three ways: `--check`
+re-renders the block from the artifact and fails on one character of drift, `--mutate` requires every
+number in it to be caught by that comparison, and `harness/tests/test_compiler_slice.py` runs in
+`./busty selftest`. The `selftest` job also builds the same fixture on the runner and uploads what it
+stamps (`compiler_slice.py --measure --out slice-stamps.json`, kept 90 days); it is not compared to this
+host's artifact, because two hosts do not share one process floor.
+
+| # | Claim as worded | Artifact | Status | Reproduce |
+|---|---|---|---|---|
+| HS-1 | the phase table, **11 rows × 5 columns** (parse → link): `VmHWM`/`VmRSS` 4404 kB through `mono`, 4536 kB at `codegen` and `link`; `defs`/`hir`/`bodies` 0/0/0 for the first two rows, then 1/2/1 | `compiler/slice/phase-stamps.json@0dbf3689` `stamps[]`; `--check --mutate` re-derives all 55 cells | measured — every cell re-read here | `python3 scripts/compiler_slice.py --check --mutate` (prints `peak_kb 4536`) |
+| HS-2 | "Peak over the run: **4536 kB**" | same artifact, `max(stamps[].vm_hwm_kb)` = 4536 at two rows | measured | `python3 -c "import json;d=json.load(open('compiler/slice/phase-stamps.json'));print(max(s['vm_hwm_kb'] for s in d['stamps']))"` |
+| HS-3 | "**11** phases stamped once each, in the driver's order" | same artifact: 11 `stamps[]`, phase names unique, order = `pipeline.rs`'s phase list | measured | `python3 -c "import json;d=json.load(open('compiler/slice/phase-stamps.json'));print(len(d['stamps']),[s['phase'] for s in d['stamps']])"` |
+| HS-4 | "the module was assembled by **`llc 23.1.3`** and the object linked by **`cc`**" | same artifact, `compiler.llc` `llc 23.1.3`, `compiler.cc_version` `cc (GCC) 16.2.1 20260810` | measured | same artifact, `compiler` block |
+| HS-5 | "The subject is `compiler/slice/hello/src/main.rs` at sha256 **`0955a8767e80cb2d`**" | same artifact, `subject.sha256`; the file re-hashed here reads `0955a8767e80cb2d29f2ce12ed50ac1ebf37612fc8d93ffd734029da7ba23be1` | measured | `sha256sum compiler/slice/hello/src/main.rs` |
+| HS-6 | "compiles this crate, and the executable cargo hard-links prints `hello` and exits 0" | same artifact, `program.stdout` `"hello\n"`, `program.exit` 0; `tests/rustc_contract.rs` asserts the drop-in contract in CI | measured | same artifact, `program` block; `cd compiler/slice/hello && RUSTC=<bustyc> cargo build` |
+| HS-7 | the scope: "a debug build … these are process-floor readings, **not a budget claim**", "`VmHWM` is a peak the kernel may lower under reclaim", "Measured on the device `poopmachine`, not in CI" | same artifact, `notes` (verbatim source of the caveat), `host` `poopmachine`, `measured_at` `2026-12-06T12:43:22Z`, `build_s` 0.304 | measured (labels read from the artifact) | same artifact, `notes`/`host`/`measured_at` |
+
+Two readers' notes the rows carry: the series is **not monotone by construction** — the driver's comment
+and the artifact's `notes` both say the kernel may lower `VmHWM` under reclaim, which is why the block
+prints the run's maximum beside the per-phase readings; and at one line every row is the debug build's
+process floor, so none of it is a number the 150 MB budget is argued from. The budget rows that are
+live are in §11 (the design's per-phase allotment) and §12 (the 12-byte store).
+
 ## Counts
 
 | Section | measured | extrapolated | unverified | withdrawn |
@@ -702,7 +736,9 @@ README and `results/pipeline.json`, frontend-1m, mono-window's `split.json`,
 | 1M baseline (§6, 7 rows) | 6 (BS-1, 2, 3, 5, 6, 7) | 0 | 0 | 1 (BS-4) |
 | programme numbers (11 rows) | 8 (PG-1, 3, 6, 6a, 6b, 7, 8, 9) | 1 (PG-2) | 0 | 2 (PG-4, PG-5) |
 | the packed HIR node (§12, 10 rows) | 9 (C2-1…4, 6, 7, 8, 9, 10) | 1 (C2-5) | 0 | 0 |
-| **total (242 rows)** | **206** | **27** | **6** | **3** |
+| denominator (§6, 11 rows) | 11 (DN-1…11) | 0 | 0 | 0 |
+| the compiler's first slice (§13, 7 rows) | 7 (HS-1…7) | 0 | 0 | 0 |
+| **total (260 rows)** | **224** | **27** | **6** | **3** |
 
 **What the §6 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and
