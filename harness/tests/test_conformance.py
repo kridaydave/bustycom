@@ -195,6 +195,27 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(cases[0]["kind"], "pass")
         self.assertEqual(cases[0]["expect_stdout"], "hi\n")
 
+    def test_a_row_whose_kind_moved_is_a_check_failure(self):
+        """The case file decides the kind: a re-render that flips a row is a claim about a program."""
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        with open(PAGE) as f:
+            page = f.read()
+        refused = next(row for row in artifact["cases"] if row["kind"] == "refuse")
+        refused["kind"] = "pass"
+        rendered = conformance.page_with(page, conformance.render(artifact))
+        problems = conformance.check(rendered, artifact,
+                                     floor={"min_cases": 0, "min_passed": 0, "failed_exempt": []})
+        self.assertTrue(any("and its case file declares `refuse`" in problem for problem in problems), problems)
+
+    def test_the_corpus_root_message_says_where_the_case_is(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            with open(os.path.join(corpus, "stray.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n')
+            with self.assertRaises(conformance.CaseError) as raised:
+                conformance.load_corpus(corpus)
+        self.assertIn("at the corpus root", str(raised.exception))
+
     def test_a_page_with_no_block_names_the_page_it_was_given(self):
         with tempfile.TemporaryDirectory() as scratch:
             page = os.path.join(scratch, "other.md")
@@ -488,6 +509,56 @@ class GateTest(unittest.TestCase):
         self.assertIn("recorded rustc 1.96.1", printed)
         self.assertIn("live rustc 1.100.1", printed)
         self.assertIn("a different rustc", printed)
+
+    def test_gate_text_names_the_reference_through_main(self):
+        """`report()` printing it is not the same as `main()` passing it."""
+        with open(ARTIFACT) as f:
+            recorded = json.load(f)
+        real_measure = conformance.measure
+        conformance.measure = lambda *a, **k: json.loads(json.dumps(recorded))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = conformance.main(["--gate", "--text"])
+        finally:
+            conformance.measure = real_measure
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("reference: recorded", out.getvalue())
+
+    def test_run_text_counts_the_promoted_pass(self):
+        """11 byte-for-byte + 3 diagnostic + 1 promoted is 15 passed, and the line says so."""
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        artifact["totals"]["passed"] = 15
+        artifact["totals"]["passed_promoted"] = 1
+        real_measure = conformance.measure
+        conformance.measure = lambda *a, **k: json.loads(json.dumps(artifact))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = conformance.main(["--run", "--text"])
+        finally:
+            conformance.measure = real_measure
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("11 byte-for-byte, 3 diagnostic, 1 promoted", out.getvalue())
+
+    def test_a_second_block_names_the_page_under_check(self):
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        with open(PAGE) as f:
+            page = f.read()
+        doubled = page + "\n" + page[page.find(conformance.BEGIN):page.find(conformance.END) + len(conformance.END)]
+        problems = conformance.check(doubled, artifact, floor={"min_cases": 0, "min_passed": 0, "failed_exempt": []},
+                                     page_path="docs/other.md")
+        self.assertTrue(any(problem.startswith("docs/other.md carries") for problem in problems), problems)
+
+    def test_text_mode_prints_a_problem_once(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            conformance.report(False, ["first problem", "second problem"], text=True)
+        printed = out.getvalue()
+        self.assertEqual(printed.count("first problem"), 1, printed)
+        self.assertEqual(printed.count("second problem"), 1, printed)
 
     def test_a_category_that_moved_fails_the_gate(self):
         live = self.artifact([self.row("a")])

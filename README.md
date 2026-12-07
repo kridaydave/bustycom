@@ -336,6 +336,8 @@ python3 scripts/check_compiler_budget.py --mutate                    # the archi
 python3 scripts/check_compat_claims.py --mutate                      # the compatibility inventory
 python3 scripts/check_1m_baseline.py --mutate --json                 # the 1M baseline page
 python3 experiments/forge/scripts/forge_measure.py check             # the backend-swap comparison
+./scripts/conformance.py --check --text        # the conformance block, from its artifact
+./scripts/conformance.py --mutate --text       # every integer in that block, flipped one at a time
 ```
 
 Each of those exits 0 and reports `ok`. The `--mutate` checks flip published numbers one at a time and
@@ -359,6 +361,12 @@ Each experiment's page names the host and the rung it was measured on.
 [docs/claim-ledger.md](docs/claim-ledger.md) is the manifest. Every number stated anywhere in this
 repository is mapped to the artifact behind it and graded measured, extrapolated or unverified, with
 the command that re-derives it. If a number is not in the ledger, this page does not quote it.
+
+One block is an exception in kind rather than in discipline: the conformance scoreboard is a rendering
+of `conformance/scoreboard.json`, re-derived character for character by `./scripts/conformance.py
+--check` and flipped one integer at a time by `--mutate`. Its rows are the artifact, so the block and the
+file behind it cannot disagree without the check failing — which is a stronger tie than a ledger row, and
+it keeps this page's numbers to one source each.
 
 [results/report.md](results/report.md) and its [HTML version](results/report.html) are the original
 measurement study: `rustc` 1.97.1, cargo, clippy, rustdoc and rustfmt on one laptop, 354 samples, 67

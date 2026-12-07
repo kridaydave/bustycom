@@ -49,10 +49,11 @@ Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreemen
 an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
 tell "regenerate the artifact" from "the gate failed".
 
-No build, no link, no measurement of the host's speed or memory: the observable
-behaviour of a program is deterministic, so a run here is comparable across machines.
-The artifact is a record of one run — `run_s` and `host` say how long the host took
-and on which machine, and neither is compared by the gate.
+It builds and links every case twice, once per compiler: what it never measures is
+speed or memory, because the observable behaviour of a program is deterministic and
+that is what makes a run comparable across machines. The artifact is a record of one
+run — `run_s` and `host` say how long the host took and on which machine, and neither
+is compared by the gate.
 """
 
 import argparse
@@ -1054,10 +1055,20 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE):
     if published.get("cases") != len(cases):
         problems.append("the corpus on disk holds %d cases and the artifact describes %s"
                         % (len(cases), published.get("cases")))
+    # The row's `kind` is the case file's demand, so a re-render that flips it is a
+    # block claiming a program runs when the case asks it to be refused. `--gate`
+    # measures this, and `--check` reads it off the disk: neither trusts the artifact
+    # about what a case is.
+    by_case = {case["path"]: case for case in cases}
+    for row in artifact.get("cases") or []:
+        case = by_case.get(row.get("case"))
+        if case is not None and row.get("kind") != case["kind"]:
+            problems.append("%s reads `%s` and its case file declares `%s`"
+                            % (row.get("case"), row.get("kind"), case["kind"]))
     if page_text.count(BEGIN) != 1 or page_text.count(END) != 1:
-        problems.append("README.md carries %d conformance blocks and %d ends: the block is re-derived once, and a "
+        problems.append("%s carries %d conformance blocks and %d ends: the block is re-derived once, and a "
                         "second copy is a stale copy that nothing checks"
-                        % (page_text.count(BEGIN), page_text.count(END)))
+                        % (_label(page_path, "README.md"), page_text.count(BEGIN), page_text.count(END)))
     block_start, block_end = block_of(page_text, page_path)
     rendered = render(artifact)
     if page_text[block_start:block_end].strip("\n") != rendered:
@@ -1276,7 +1287,9 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
                   % (reference["recorded"], reference["live"],
                      "the same" if reference["same"] else "a different rustc, which the row comparison accounts for"))
         if not ok:
-            for problem in problems[:40]:
+            # The summary names `problems[0]` and printed it; repeating it here read as
+            # two problems where there was one.
+            for problem in problems[1:40]:
                 print(problem)
     else:
         print(json.dumps(out, indent=2))
@@ -1396,9 +1409,10 @@ def main(argv=None):
                 # `--run` is a recording of the corpus, not a verdict: `--text` is a
                 # rendering of the same recording and exits the same way.
                 totals = artifact["totals"]
-                print("%d cases: %d passed (%d byte-for-byte, %d diagnostic), %d refused, %d failed"
+                print("%d cases: %d passed (%d byte-for-byte, %d diagnostic, %d promoted), %d refused, %d failed"
                       % (totals["cases"], totals["passed"], totals["passed_behaviour"],
-                         totals["passed_diagnostic"], totals["refused"], totals["failed"]))
+                         totals["passed_diagnostic"], totals["passed_promoted"],
+                         totals["refused"], totals["failed"]))
                 for row in artifact["cases"]:
                     if row["verdict"] != "passed":
                         print("  %-8s %s %s" % (row["verdict"], row["case"], row.get("reason") or row.get("refusal") or ""))
