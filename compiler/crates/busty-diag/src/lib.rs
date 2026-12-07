@@ -290,6 +290,9 @@ impl Code {
     /// A method called from outside the module that declares it: rustc's "method
     /// `f` is private". A method is not public because its type is.
     pub const PRIVATE_METHOD: Code = Code("E0624");
+    /// A visibility qualifier on an enum variant's field: rustc forbids one
+    /// (`E0449`), because a variant's fields are public by construction.
+    pub const VARIANT_FIELD_VIS: Code = Code("E0449");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

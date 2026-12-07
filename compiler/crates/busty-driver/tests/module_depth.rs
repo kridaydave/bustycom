@@ -82,15 +82,15 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
     let (code, stderr) = compile(&wide.join("main.rs"), &out);
     assert_eq!(code, Some(0), "seventy sibling modules are one level each and must build:\n{stderr}");
 
-    // And an inline `mod` is a level too: forty files wrapped in one inline module
-    // apiece is eighty levels and is refused, while the same forty unwrapped build.
+    // And an inline `mod` is a level too: a chain wrapped in one inline module per
+    // file reaches the bound at 34 files, where 33 build.
     let wrapped = std::env::temp_dir().join(format!("bustyc-module-depth-{}-wrapped", std::process::id()));
     let _ = std::fs::remove_dir_all(&wrapped);
     std::fs::create_dir_all(&wrapped).expect("a scratch directory");
     std::fs::write(wrapped.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n").expect("the root file");
     let mut at = wrapped.clone();
-    for level in 1..40 {
-        let last = level + 1 == 40;
+    for level in 1..34 {
+        let last = level + 1 == 34;
         let body = if last {
             "pub fn leaf() {}\n".to_owned()
         } else {
@@ -104,8 +104,33 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
         std::fs::create_dir_all(&at).expect("a module directory");
     }
     let (code, stderr) = compile(&wrapped.join("main.rs"), &out);
-    assert_eq!(code, Some(1), "an inline `mod` is a level, so forty wrapped files must be refused:\n{stderr}");
+    assert_eq!(code, Some(1), "an inline `mod` is a level, so 34 wrapped files must be refused:\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal must be coded:\n{stderr}");
+
+    // The same shape one file shorter builds, which is what makes the count above a
+    // boundary rather than a shape this build never gets through.
+    let under = std::env::temp_dir().join(format!("bustyc-module-depth-{}-under", std::process::id()));
+    let _ = std::fs::remove_dir_all(&under);
+    std::fs::create_dir_all(&under).expect("a scratch directory");
+    std::fs::write(under.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n").expect("the root file");
+    let mut at = under.clone();
+    for level in 1..33 {
+        let last = level + 1 == 33;
+        let body = if last {
+            "pub fn leaf() {}\n".to_owned()
+        } else {
+            format!("mod inner {{\n    mod m{level};\n    pub use self::m{level}::leaf;\n}}\n\npub fn leaf() {{\n    inner::leaf();\n}}\n")
+        };
+        std::fs::write(at.join(format!("m{}.rs", level - 1)), body).expect("a file in the chain");
+        at = at.join(format!("m{}", level - 1));
+        if !last {
+            at = at.join("inner");
+        }
+        std::fs::create_dir_all(&at).expect("a module directory");
+    }
+    let (code, stderr) = compile(&under.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "33 wrapped files are 65 levels and must build:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&under);
 
     let _ = std::fs::remove_dir_all(&wide);
     let _ = std::fs::remove_dir_all(&wrapped);

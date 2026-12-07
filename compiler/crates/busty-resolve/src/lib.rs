@@ -126,6 +126,10 @@ struct Import {
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
     Module(ModuleId),
+    /// A module *and* an item of the same name: `mod x` beside `fn x` is legal, and
+    /// `use a::x;` binds both namespaces — binding only the module would refuse a
+    /// program rustc builds.
+    ModuleAndItem(ModuleId, DefId),
     Item(DefId),
 }
 
@@ -989,21 +993,29 @@ fn resolve_leaf(
             code: Code::UNRESOLVED_IMPORT,
             message: format!("unresolved import `{}`", segments.join("::")),
         })?;
-        // `{self}` imports the module itself, so it answers to the same rules as
-        // `use path::name;` written out: visible from here and from the importing
-        // module's own reach, and not widened past the crate.
-        if !res.visible(&child.vis, parent, from) || !res.visible(&child.vis, parent, scope) {
+        // `{self}` imports the module itself, so it answers to the same rules in the
+        // same order as `use path::name;` written out: privacy at the `use`, then
+        // widening, then the import's own reach. Testing the reach first made
+        // `pub use self::b as bb` and `pub use self::b::{self as bb}` answer with
+        // different codes for one program.
+        if !res.visible(&child.vis, parent, from) {
             return Err(PathError {
                 code: Code::PRIVATE_ITEM,
                 message: format!("module `{module_name}` is private"),
             });
         }
-        if matches!(vis, Vis::Public) && !matches!(child.vis, Vis::Public) {
+        if vis_rank(vis) > vis_rank(&child.vis) {
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!(
                     "`{module_name}` is only public within the crate, and cannot be re-exported outside"
                 ),
+            });
+        }
+        if !res.visible(&child.vis, parent, scope) {
+            return Err(PathError {
+                code: Code::PRIVATE_ITEM,
+                message: format!("module `{module_name}` is private"),
             });
         }
         let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
@@ -1022,7 +1034,10 @@ fn resolve_leaf(
         if !res.visible(&child.vis, module, from) {
             return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
         }
-        if matches!(vis, Vis::Public) && !matches!(child.vis, Vis::Public) {
+        // A re-export may not reach wider than the thing it re-exports: rustc's
+        // `E0365`, for any `use` visibility above the module's own — not only `pub`,
+        // because `pub(crate) use self::hidden as g` widens a private module too.
+        if vis_rank(vis) > vis_rank(&child.vis) {
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
@@ -1030,6 +1045,26 @@ fn resolve_leaf(
         }
         if !res.visible(&child.vis, module, scope) {
             return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
+        }
+        // A module may share its name with a function or a type, and one `use`
+        // binds both: returning only the module would make `x::f()` resolve and
+        // `x()` fail.
+        for ns in [Namespace::Type, Namespace::Value] {
+            if let Some(entry) = res.binding(store, module, last, ns) {
+                if !res.visible(&entry.vis, module, from) {
+                    return Err(PathError {
+                        code: Code::PRIVATE_ITEM,
+                        message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                    });
+                }
+                if vis_rank(vis) > vis_rank(&entry.vis) {
+                    return Err(PathError {
+                        code: Code::RE_EXPORT_ITEM,
+                        message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
+                    });
+                }
+                return Ok((Target::ModuleAndItem(child.module, entry.def), name));
+            }
         }
         return Ok((Target::Module(child.module), name));
     }
@@ -1041,7 +1076,7 @@ fn resolve_leaf(
                     message: format!("{} `{last}` is private", noun_of(store, entry.def)),
                 });
             }
-            if matches!(vis, Vis::Public) && !matches!(entry.vis, Vis::Public) {
+            if vis_rank(vis) > vis_rank(&entry.vis) {
                 return Err(PathError {
                     code: Code::RE_EXPORT_ITEM,
                     message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
@@ -1162,6 +1197,20 @@ fn bind(
     let imported = true;
     let name_id = store.intern_str(name);
     match target {
+        Target::ModuleAndItem(child, def) => {
+            if let Some(existing) = res.child(store, module, name) {
+                let code = collides_existing_child(existing);
+                diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+                return;
+            }
+            res.modules.modules[module as usize].children.push(Child {
+                name: name_id,
+                module: child,
+                vis: vis.clone(),
+                imported,
+            });
+            bind_item(store, res, module, name, name_id, def, vis, span, diags);
+        }
         Target::Module(child) => {
             if let Some(existing) = res.child(store, module, name) {
                 let code = collides_existing_child(existing);
@@ -1183,6 +1232,25 @@ fn bind(
             });
         }
         Target::Item(def) => {
+            bind_item(store, res, module, name, name_id, def, vis, span, diags);
+        }
+    }
+}
+
+/// Bind one item's name in every namespace it lives in, for a `use` that names it.
+fn bind_item(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    name_id: u32,
+    def: DefId,
+    vis: &Vis,
+    span: Span,
+    diags: &mut Diags,
+) {
+    {
+        {
             // The namespaces the item lives in: a struct is a type, a unit struct
             // is a type and a value, and a function is a value. A `use` of it binds
             // every one of them, as rustc does.
@@ -1214,7 +1282,7 @@ fn bind(
                 return;
             }
             for ns in namespaces {
-                let entry = Name { name: name_id, def, vis: vis.clone(), imported };
+                let entry = Name { name: name_id, def, vis: vis.clone(), imported: true };
                 if ns == Namespace::Type {
                     res.modules.modules[module as usize].types.push(entry);
                 } else {
@@ -1222,6 +1290,17 @@ fn bind(
                 }
             }
         }
+    }
+}
+
+/// How wide a visibility reaches, so a re-export can be compared with the thing it
+/// re-exports: private < `pub(super)` < `pub(crate)` < `pub`.
+fn vis_rank(vis: &Vis) -> u8 {
+    match vis {
+        Vis::Private | Vis::SelfOnly => 0,
+        Vis::Super => 1,
+        Vis::Crate | Vis::In(_) => 2,
+        Vis::Public => 3,
     }
 }
 
@@ -1476,7 +1555,11 @@ fn resolve_adt(
                 // A variant's fields are public by construction: rustc forbids
                 // visibility on them (`E0449`), so they are not private-by-default
                 // the way a struct's fields are.
-                for field in &mut fields {
+                for (field, tree) in fields.iter_mut().zip(variant.fields.iter()) {
+                    if !matches!(tree.visibility, Vis::Private) {
+                        diags.error(Code::VARIANT_FIELD_VIS, tree.span, "visibility qualifiers are not permitted here");
+                        return None;
+                    }
                     field.vis = FieldVis::Public;
                 }
                 variants.push(VariantDef {

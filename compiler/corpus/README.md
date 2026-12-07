@@ -148,11 +148,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
   enforced wherever an item is *named* — a path, a field access, a struct literal,
   a method call or a re-export. A private type reached by *inference* is a
-  divergence: `mod a { pub enum E { V } pub fn mk() -> E { E::V } }` with
+  divergence: `mod a { enum E { V } pub fn mk() -> E { E::V } }` with
   `let e = a::mk();` outside `a` is "type `E` is private" in rustc and accepted
   here, because this build checks the paths a source writes and not the type every
   expression carries; rustc's diagnostic carries no code, so the corpus cannot hold
-  it as a row. The *order* of two errors can differ as well: a private field that a
+  it as a row. The enum must be *private* for this: `pub enum E` is a type rustc
+  hands out happily. The *order* of two errors can differ as well: a private field that a
   literal initialises and a later statement reads is `E0451` first here and
   `E0616` first in rustc, so the corpus pins the pure-initialising shape
   (`crate/private_field_init`) where rustc's first code is `E0451`, and a program
@@ -161,7 +162,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
   importing an enum variant (`use E::V`), a name imported from another crate
   (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
-  `#[path]`/`#[cfg]` on a `mod`, and an inner attribute in a module file. A path
+  `#[path]`/`#[cfg]` on a `mod`, an inner attribute in a module file, and a macro
+  path that starts with `::` (`::println!("x")`, which rustc answers with `E0433`
+  because it names an external crate). A path
   *through* a crate — in expression position (`std::process::exit(0)`) or in a type
   (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
   path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a
