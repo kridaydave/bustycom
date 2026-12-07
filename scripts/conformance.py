@@ -642,7 +642,7 @@ def digest_of(path):
         return None
 
 
-def gate_of(floor, totals, rows=()):
+def gate_of(floor, totals, rows=(), floor_path=FLOOR):
     """The floor, applied to one run's totals and to the rows behind them.
 
     `failed_exempt` names a case *and the reason it fails for*, so the exemption
@@ -654,18 +654,19 @@ def gate_of(floor, totals, rows=()):
     and the floor must rise.
     """
     reasons = []
+    what = _label(floor_path, "conformance/floor.json")
     min_cases, min_passed = floor.get("min_cases"), floor.get("min_passed")
     # A floor that does not state its rungs is not a floor: it would pass whatever
     # ran, including nothing.
     if not isinstance(min_cases, int):
-        reasons.append("conformance/floor.json declares no integer `min_cases`, so a shrunken corpus would pass")
+        reasons.append("%s declares no integer `min_cases`, so a shrunken corpus would pass" % what)
     elif totals["cases"] < min_cases:
         reasons.append("the corpus holds %d cases and the floor is %d: it shrank" % (totals["cases"], min_cases))
     elif totals["cases"] > min_cases:
         reasons.append("the corpus holds %d cases and the floor is %d: raise `min_cases` to %d in the same commit, "
                        "or deleting the new case later is silent" % (totals["cases"], min_cases, totals["cases"]))
     if not isinstance(min_passed, int):
-        reasons.append("conformance/floor.json declares no integer `min_passed`, so a regression would pass")
+        reasons.append("%s declares no integer `min_passed`, so a regression would pass" % what)
     elif totals["passed"] < min_passed:
         reasons.append("%d cases pass and the floor is %d" % (totals["passed"], min_passed))
     elif totals["passed"] > min_passed:
@@ -1013,7 +1014,7 @@ def block_of(page_text, page_path=PAGE):
     return start + len(BEGIN), end
 
 
-def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE):
+def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_path=FLOOR):
     """Every property the published block claims, against the artifact and the disk."""
     problems = []
     require_artifact(artifact)
@@ -1078,14 +1079,16 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE):
     # artifact's own copy of it is compared, not trusted, or a page could print a
     # rung the repository does not have.
     published_gate = artifact.get("gate") or {}
-    expected_gate = gate_of(floor, totals, artifact["cases"])
+    expected_gate = gate_of(floor, totals, artifact["cases"], floor_path)
     for field in ("min_cases", "min_passed"):
         if published_gate.get(field) != floor.get(field):
-            problems.append("the artifact publishes `%s` = %r and conformance/floor.json says %r"
-                            % (field, published_gate.get(field), floor.get(field)))
+            problems.append("the artifact publishes `%s` = %r and %s says %r"
+                            % (field, published_gate.get(field), _label(floor_path, "conformance/floor.json"),
+                               floor.get(field)))
     if sorted(published_gate.get("failed_exempt") or []) != expected_gate["failed_exempt"]:
-        problems.append("the artifact publishes the exemptions %r and conformance/floor.json holds %r"
-                        % (sorted(published_gate.get("failed_exempt") or []), expected_gate["failed_exempt"]))
+        problems.append("the artifact publishes the exemptions %r and %s holds %r"
+                        % (sorted(published_gate.get("failed_exempt") or []),
+                           _label(floor_path, "conformance/floor.json"), expected_gate["failed_exempt"]))
     if published_gate.get("ok") != expected_gate["ok"]:
         problems.append("the artifact says the floor is %s and re-deriving it from the rows says %s"
                         % ("met" if published_gate.get("ok") else "unmet",
@@ -1108,7 +1111,7 @@ def mutations(page_text):
 # --- the gate ---------------------------------------------------------------
 
 
-def gate(artifact, committed, floor):
+def gate(artifact, committed, floor, floor_path=FLOOR):
     """The live run against the committed scoreboard and the floor."""
     problems = []
     if artifact["subject"]["sha256"] != committed.get("subject", {}).get("sha256"):
@@ -1196,7 +1199,7 @@ def gate(artifact, committed, floor):
             problems.append("%s: the reference compiler no longer does what this case records (%s) — this is a "
                             "corpus decision, not a `--write`" % (row["case"], row.get("detail", "")))
     problems.extend(host_failures(artifact))
-    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"])["reasons"])
+    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"], floor_path)["reasons"])
     return problems
 
 
@@ -1387,7 +1390,7 @@ def main(argv=None):
                                              args.artifact)
             artifact = measure(args.corpus, args.bustyc)
             floor = load_floor(args.floor)
-            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"])
+            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor)
             if args.write:
                 problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
                 if problems:
@@ -1400,7 +1403,7 @@ def main(argv=None):
                 # rows, the subject digest and the compiler block, not only the verdict.
                 # A reviewer is told to open it before the code, and a verdict with no
                 # rows is a claim nothing in it can be checked against.
-                problems = gate(artifact, committed, floor)
+                problems = gate(artifact, committed, floor, args.floor)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems
                 reference = (committed.get("compilers") or {}).get("rustc")
@@ -1429,13 +1432,13 @@ def main(argv=None):
         artifact = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
                                     args.artifact)
         floor = load_floor(args.floor)
-        artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"]))
+        artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"], args.floor))
         try:
             with open(args.page, encoding="utf-8") as f:
                 page = f.read()
         except OSError as e:
             return report(False, ["%s: %s" % (args.page, e)], text=args.text)
-        problems = check(page, artifact, args.corpus, floor, args.page)
+        problems = check(page, artifact, args.corpus, floor, args.page, args.floor)
         if problems:
             return report(False, problems, artifact, text=args.text)
         if args.mutate:

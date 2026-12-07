@@ -571,6 +571,12 @@ class GateTest(unittest.TestCase):
         self.assertIn("promote it to `pass`", joined, problems)
         self.assertNotIn("re-run `--write`", joined, problems)
 
+    def test_a_floor_at_another_path_is_named_by_its_path(self):
+        why = conformance.gate_of({"min_cases": None, "min_passed": 1, "failed_exempt": []},
+                                  {"cases": 31, "passed": 15, "refused": 16, "failed": 0},
+                                  [], "/scratch/other-floor.json")["reasons"]
+        self.assertTrue(any(reason.startswith("/scratch/other-floor.json declares") for reason in why), why)
+
     def test_an_artifact_at_another_path_is_named_by_its_path(self):
         with open(ARTIFACT) as f:
             artifact = json.load(f)

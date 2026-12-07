@@ -14,11 +14,14 @@ over borrows, no monomorphiser and no macro engine. The 10x claim is not made, a
 until the equivalence gate passes on a real compiler: same diagnostics, same object output.
 
 Every number on this page is a row in [docs/claim-ledger.md](docs/claim-ledger.md), which names the
-artifact, the commit and the command behind it. Each row here carries its scope on the same line. Two
-blocks are exceptions in kind rather than in discipline: the slice's phase-stamp block, rendered from
-`compiler/slice/phase-stamps.json` by `scripts/compiler_slice.py`, and the conformance scoreboard,
-rendered from `conformance/scoreboard.json` by `scripts/conformance.py`. Both are gated in
-`./busty selftest`, and the second also row by row against a live run in its own `--gate` step.
+artifact, the commit and the command behind it. Each row here carries its scope on the same line. Three
+blocks are exceptions in kind rather than in discipline — tables rather than prose, each re-derived from
+its own artifact by its own check, which is a stronger tie than a row about a number. The compiler's
+first-slice phase stamps (`compiler/slice/phase-stamps.json`, also ledger §13 rows HS-1 to HS-7, checked
+by `scripts/compiler_slice.py --check --mutate`), the language-core phase stamps
+(`compiler/slice/phase-stamps-core.json`, same check), and the conformance scoreboard
+(`conformance/scoreboard.json`, `./scripts/conformance.py --check` and `--mutate`, plus row by row
+against a live run in the `--gate` step `./busty selftest` runs in CI).
 
 ## Why memory
 
@@ -364,11 +367,10 @@ Each experiment's page names the host and the rung it was measured on.
 repository is mapped to the artifact behind it and graded measured, extrapolated or unverified, with
 the command that re-derives it. If a number is not in the ledger, this page does not quote it.
 
-One block is an exception in kind rather than in discipline: the conformance scoreboard is a rendering
-of `conformance/scoreboard.json`, re-derived character for character by `./scripts/conformance.py
---check` and flipped one integer at a time by `--mutate`. Its rows are the artifact, so the block and the
-file behind it cannot disagree without the check failing — which is a stronger tie than a ledger row, and
-it keeps this page's numbers to one source each.
+Of those three, the conformance scoreboard is the one that states a result rather than a cost: it is a
+rendering of `conformance/scoreboard.json`, re-derived character for character by `./scripts/conformance.py
+--check` and flipped one integer at a time by `--mutate`, and its rows are the artifact, so the block and
+the file behind it cannot disagree without the check failing.
 
 [results/report.md](results/report.md) and its [HTML version](results/report.html) are the original
 measurement study: `rustc` 1.97.1, cargo, clippy, rustdoc and rustfmt on one laptop, 354 samples, 67
