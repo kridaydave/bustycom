@@ -2518,13 +2518,26 @@ mod tests {
 
     #[test]
     fn a_type_this_compiler_lacks_is_carried_by_name() {
-        let parsed = parsed("fn f(a: &i32) -> [u8; 4] { }\n");
-        let f = fn_of(&parsed);
+        let one = parsed("fn f(a: &i32) -> i32 { }\nstruct Holder { g: [u8; 4] }\n");
+        let f = fn_of(&one);
         // A reference is a shape the parser carries whatever its pointee: whether
         // `&i32` is a type this build has is registration's question, and a
         // pointee it cannot lay out is refused there by name.
         assert_eq!(f.params[0].ty, TySrc::Ref { mutable: false, of: Box::new(TySrc::Int(IntTy::I32)) });
-        assert_eq!(f.ret, TySrc::Unsupported("the type `[u8 ; 4]`".to_owned()));
+        // An array is a type now, and its length is the literal the source wrote.
+        let struct_ty = match &one.items[1].data {
+            ItemData::Struct(item) => item.fields[0].ty.clone(),
+            other => panic!("a struct, got {other:?}"),
+        };
+        assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: 4 });
+        // A length that is not an integer literal is still carried by name.
+        let two = parsed("fn f() -> [u8; LEN] { }\n");
+        let g = fn_of(&two);
+        assert!(
+            matches!(&g.ret, TySrc::Unsupported(text) if text.contains("an array length that is not an integer literal")),
+            "{:?}",
+            g.ret
+        );
     }
 
     #[test]

@@ -26,6 +26,14 @@ fn last_of(s: &mut [i32]) -> i32 {
     s[2]
 }
 
+fn fill(s: &mut [i32], value: i32) {
+    let mut i = 0;
+    while i < s.len() {
+        s[i] = value + 1;
+        i = i + 1;
+    }
+}
+
 fn main() {
     let a = [3, 1, 4, 1, 5];
     println!("{}", a.len());

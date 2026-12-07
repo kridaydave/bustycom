@@ -563,10 +563,11 @@ impl LlvmBackend {
         let mut panics: Vec<&'static str> = Vec::new();
         for block in &item.mir.blocks {
             for statement in &block.statements {
-                let Statement::Assign(_, rvalue) = statement else { continue };
-                match rvalue {
-                    Rvalue::Index { .. } => panics.push("index"),
-                    Rvalue::SliceRange { .. } => {
+                match statement {
+                    Statement::Assign(_, Rvalue::Index { .. }) | Statement::StoreIndex { .. } => {
+                        panics.push("index")
+                    }
+                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                         panics.push("end");
                         panics.push("order");
                     }

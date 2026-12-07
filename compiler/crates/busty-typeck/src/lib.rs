@@ -2353,6 +2353,16 @@ impl<'a> Checker<'a> {
         let mut ty = local.ty;
         let mut writable = local.mutable;
         let mut through_shared = false;
+        // A write through an index is a write through the place's own type: behind
+        // a `&mut [T]` it is allowed, and behind a `&[T]` it is rustc's "cannot
+        // assign to … which is behind a `&` reference".
+        match self.representative(ty) {
+            Ty::Slice { mutable, .. } => {
+                writable = mutable;
+                through_shared = !mutable;
+            }
+            _ => {}
+        }
         for projection in &place.projections {
             if let TProjection::Deref = projection {
                 if let Ty::Ref { def, mutable } = self.representative(ty) {
@@ -2546,10 +2556,15 @@ impl<'a> Checker<'a> {
     }
 
     fn is_copy(&self, local: LocalId) -> bool {
-        matches!(
-            self.representative(self.locals[local as usize].ty),
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::GenRef { .. }
-        )
+        match self.representative(self.locals[local as usize].ty) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::GenRef { .. } => true,
+            // A slice is a pointer and a length: copying it copies the pair.
+            Ty::Slice { .. } => true,
+            // An array of scalars is `Copy`, as rustc's `[i32; N]` is. An array of
+            // a struct moves with the struct, which is this build's rule for one.
+            Ty::Array { elem, .. } => !matches!(elem, ElemTy::Adt(_)),
+            _ => false,
+        }
     }
 
     fn is_scalar(&self, ty: Ty) -> bool {
