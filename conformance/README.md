@@ -80,6 +80,7 @@ Every `failed` carries a `reason`:
 |---|---|
 | `mismatch`, `wrong-code`, `silent-accept`, `code-divergence` | the compiler's |
 | `nocode` | the compiler's — it stopped with no diagnostic a build system can read |
+| `no-code` | the compiler's — its diagnostic is coded but the code is neither `BUSTY###` nor `E####`, so a build system can read the code but not trust it |
 | `corpus-invalid` | the case's: rustc did not do what the header says |
 | `timeout`, `unavailable`, `unrunnable` | neither: the build or the program did not finish, or cargo was not there |
 
@@ -89,7 +90,9 @@ expectation, and the gate refuses to treat a `--write` as the fix for it.
 ## The floor
 
 `floor.json` is the gate. `min_cases` stops the corpus shrinking: deleting a case
-is not a way to pass. `min_passed` is exact in both directions, so it fails on the
+is not a way to pass, and it is exact in both directions, so adding case 32 means
+raising `min_cases` to 32 in the same commit — otherwise the floor is one case
+behind the corpus and deleting that case later is silent. `min_passed` is exact in both directions, so it fails on the
 commit that breaks a pass and on the case that starts passing: a rung below the
 count is slack the next regression eats, so the floor is raised in the same commit
 as the improvement. `failed_exempt` names each known defect by case *and* reason, so a
@@ -108,6 +111,12 @@ marks it `promote`, and the gate fails until the case is flipped to `pass` and
 ./scripts/conformance.py --gate      # run, then enforce floor.json   (CI)
 ```
 
-Exit 0 when the run or the check passes; 2 on any disagreement, an unmet floor, or a
-case file that does not parse; 4 when the committed scoreboard is missing or empty,
-so a caller can tell "regenerate the artifact" from "the gate failed".
+Exit 0 when the check passes and, with `--gate`, the floor is met; 2 on any
+disagreement between the page and the artifact, an unmet floor, or a case file that
+does not parse; 4 when the committed scoreboard is missing or empty, so a caller can
+tell "regenerate the artifact" from "the gate failed".
+
+`--run` and `--write` are recordings of the corpus, not verdicts: they exit 0 whenever
+the run finished, even with a `failed` row in it, and 2 only when a case file does not
+parse or the compiler is missing. A caller that wants a red corpus to be a red exit
+code runs `--gate`.

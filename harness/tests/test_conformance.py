@@ -259,6 +259,15 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertIn("no such file", json.loads(result.stdout)["problems"][0].lower())
 
+    def test_a_blank_line_inside_the_header_names_the_line_it_ended_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "blank.rs")
+            with open(path, "w") as f:
+                f.write('// kind = "pass"\n// stdout = "x"\n\n// ---\nfn main() {}\n')
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.parse_case(path)
+        self.assertIn("a blank line at line 3 ends the header", str(caught.exception))
+
     def test_every_case_declares_what_conformance_demands_of_it(self):
         cases, _ = conformance.load_corpus(CORPUS)
         self.assertGreaterEqual(len(cases), 20, "the starter corpus is the floor's subject")
@@ -455,6 +464,27 @@ class ArtifactTest(unittest.TestCase):
                 os.unlink(path)
             self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
 
+    def test_json_that_is_not_an_object_is_exit_4_not_a_traceback(self):
+        """`[]`, `null` and `"x"` all parse, and every reader here starts with `.get`."""
+        for document in ("[]", "null", '"x"'):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                f.write(document)
+                path = f.name
+            try:
+                result = run("--check", "--artifact", path)
+            finally:
+                os.unlink(path)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("one JSON object", result.stdout, result.stdout + result.stderr)
+
+    def test_an_artifact_that_exempts_floor_shaped_entries_is_not_an_artifact(self):
+        """The floor's shape is a list of objects; the artifact's is a list of names."""
+        artifact = self.artifact()
+        artifact["gate"]["failed_exempt"] = [{"case": "a", "reason": "mismatch"},
+                                             {"case": "b", "reason": "mismatch"}]
+        with self.assertRaises(conformance.NoArtifact):
+            conformance.require_artifact(artifact)
+
     def test_a_gate_block_that_is_not_a_gate_block_is_not_an_artifact(self):
         artifact = self.artifact()
         artifact["gate"].pop("min_cases")
@@ -473,6 +503,30 @@ class ArtifactTest(unittest.TestCase):
         finally:
             os.unlink(path)
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+
+
+class WiringTest(unittest.TestCase):
+    """Which compiler each side is built with is the instrument itself.
+
+    Both sides built with `bustyc` would compare the compiler to itself: every total
+    unchanged, every verdict still reading right, and a green gate on nothing.
+    """
+
+    def test_observe_replaces_rustc_only_for_the_side_it_is_given(self):
+        seen = []
+
+        def build(crate_dir, name, rustc=None):
+            seen.append(rustc)
+            return {"status": "refused", "code": "BUSTY001"}
+
+        original = conformance.build
+        conformance.build = build
+        try:
+            conformance.observe("/crate", "case_x", None)
+            conformance.observe("/crate", "case_x", "/build/bustyc")
+        finally:
+            conformance.build = original
+        self.assertEqual(seen, [None, "/build/bustyc"])
 
 
 class VerdictTest(unittest.TestCase):
@@ -637,6 +691,22 @@ class FloorTest(unittest.TestCase):
         gate = conformance.gate_of(floor, self.totals(), [self.failed("a", "mismatch")])
         self.assertFalse(gate["ok"])
         self.assertTrue(any("covers only" in reason for reason in gate["reasons"]))
+
+    def test_a_floor_json_that_is_not_an_object_is_refused(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('"x"')
+            path = f.name
+        try:
+            with self.assertRaises(conformance.NoSubject):
+                conformance.load_floor(path)
+        finally:
+            os.unlink(path)
+
+    def test_a_corpus_bigger_than_the_rung_fails_until_the_floor_is_raised(self):
+        """min_cases is exact both ways, or case 32 is deleteable in silence."""
+        gate = conformance.gate_of(self.floor(), self.totals(cases=32, passed=11), [self.failed("c")])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("raise `min_cases` to 32" in reason for reason in gate["reasons"]), gate["reasons"])
 
     def test_a_floor_below_the_count_fails_until_it_is_raised(self):
         """Slack is slack: the next regression would eat it in silence."""

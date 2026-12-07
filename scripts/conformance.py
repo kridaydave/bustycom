@@ -140,12 +140,18 @@ def parse_case(path):
     lines = text.splitlines()
     header = {}
     body_start = None
+    blank_ended_header = 0
     for i, line in enumerate(lines):
         stripped = line.strip()
         if stripped == "// ---":
             body_start = i + 1
             break
         if not stripped.startswith("//"):
+            # A blank line ends the header as surely as an uncommented one, and
+            # saying which line it was keeps the author from hunting for a
+            # separator that may be present a few lines further down.
+            if not stripped:
+                blank_ended_header = i + 1
             break
         content = stripped[2:].strip()
         if "=" not in content:
@@ -164,7 +170,9 @@ def parse_case(path):
         except CaseError as e:
             raise CaseError("%s line %d: %s" % (os.path.relpath(path, ROOT), i + 1, e))
     if body_start is None:
-        raise CaseError("%s: no `// ---` line separating the header from the source" % os.path.relpath(path, ROOT))
+        why = " (a blank line at line %d ends the header)" % blank_ended_header if blank_ended_header else ""
+        raise CaseError("%s: no `// ---` line separating the header from the source%s"
+                        % (os.path.relpath(path, ROOT), why))
     source = "\n".join(lines[body_start:]).strip("\n") + "\n"
     if not source.strip():
         raise CaseError("%s: the case has no source" % os.path.relpath(path, ROOT))
@@ -354,9 +362,15 @@ def run_executable(path, cwd, timeout=RUN_TIMEOUT_S):
     return {"status": "ran", "stdout_bytes": proc.stdout, "exit": proc.returncode, "detail": ""}
 
 
-def observe(crate_dir, name, rustc):
-    """Build one side and run what it produced. `rustc=None` means bustyc."""
-    build_obs = build(crate_dir, name, rustc=rustc)
+def observe(crate_dir, name, instead_of_rustc):
+    """Build one side and run what it produced.
+
+    `instead_of_rustc=None` means the system rustc; anything else names the
+    compiler that replaces it through `RUSTC=`. The name is the whole instrument:
+    both sides built with `bustyc` would compare the compiler to itself and every
+    verdict would still read right.
+    """
+    build_obs = build(crate_dir, name, rustc=instead_of_rustc)
     if build_obs["status"] != "built":
         return build_obs
     ran = run_executable(build_obs["executable"], crate_dir)
@@ -540,6 +554,9 @@ def gate_of(floor, totals, rows=()):
         reasons.append("conformance/floor.json declares no integer `min_cases`, so a shrunken corpus would pass")
     elif totals["cases"] < min_cases:
         reasons.append("the corpus holds %d cases and the floor is %d: it shrank" % (totals["cases"], min_cases))
+    elif totals["cases"] > min_cases:
+        reasons.append("the corpus holds %d cases and the floor is %d: raise `min_cases` to %d in the same commit, "
+                       "or deleting the new case later is silent" % (totals["cases"], min_cases, totals["cases"]))
     if not isinstance(min_passed, int):
         reasons.append("conformance/floor.json declares no integer `min_passed`, so a regression would pass")
     elif totals["passed"] < min_passed:
@@ -595,7 +612,8 @@ def require_artifact(artifact):
     gate = artifact.get("gate")
     if not isinstance(gate, dict) or not isinstance(gate.get("min_cases"), int) \
             or not isinstance(gate.get("min_passed"), int) or not isinstance(gate.get("ok"), bool) \
-            or not isinstance(gate.get("failed_exempt"), list):
+            or not isinstance(gate.get("failed_exempt"), list) \
+            or not all(isinstance(case, str) and case for case in gate.get("failed_exempt")):
         raise NoArtifact("conformance/scoreboard.json carries no `gate` block with two integer rungs, an `ok` "
                          "and an exemption list: %r" % (gate,))
     if not isinstance(artifact.get("cases"), list) or not artifact["cases"]:
@@ -962,11 +980,19 @@ def write_artifact(artifact, path):
 
 
 def load_json(path, what, missing=NoArtifact):
+    """Read one JSON object, and refuse anything that is not an object.
+
+    `[]`, `null` and `"x"` all parse, and every reader here starts with `.get`, so
+    the container is validated where it is read rather than at each use.
+    """
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError) as e:
         raise missing("%s: %s" % (what, e))
+    if not isinstance(data, dict):
+        raise missing("%s holds a %s, and this file is one JSON object" % (what, type(data).__name__))
+    return data
 
 
 def load_floor(path=FLOOR):
@@ -976,7 +1002,8 @@ def load_floor(path=FLOOR):
             raise NoSubject("conformance/floor.json declares no integer `%s`: a floor with no rung is not a floor" % key)
     seen = set()
     for entry in floor.get("failed_exempt") or []:
-        if not isinstance(entry, dict) or not entry.get("case") or not entry.get("reason"):
+        if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
+                or not isinstance(entry.get("reason"), str) or not entry["reason"]:
             raise NoSubject("conformance/floor.json exempts %r: every exemption must name its case and its reason"
                             % (entry,))
         if entry["case"] in seen:
