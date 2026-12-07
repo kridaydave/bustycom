@@ -439,6 +439,23 @@ def inc_of(rec):
     return None if start is None or end is None else mib(end) - mib(start)
 
 
+def rustc_commit_of(rec):
+    """The rustc behind one arm reading, from whichever identity that run wrote.
+
+    This run writes `arm_identity.commit`; an older artifact carries the same
+    commit in the parenthesised hash of its `rustc -vV` line, and a prior reading
+    is allowed to be older than the field.
+    """
+    commit = (rec.get("arm_identity") or {}).get("commit")
+    if commit:
+        return str(commit)
+    line = ((rec.get("identity") or {}).get("compiler")
+            or (rec.get("compiler") or {}).get("rustc") or "")
+    import re as _re
+    m = _re.search(r"\(([0-9a-f]{7,})", line)
+    return m.group(1) if m else ""
+
+
 def prior_index(prior):
     """Every arm reading in the prior artifact, by the row it belongs to."""
     return {(r.get("host"), r.get("id"), arm): rec
@@ -782,7 +799,8 @@ def whole_percentages(text):
     the block prints, or says the thing without a figure.
     """
     import re as _re
-    return [m.group(0) for m in _re.finditer(r"(?<![\d.])\d[\d,]*\s?%", text)]
+    return [m.group(0) for m in _re.finditer(
+        r"(?<![\d.])\d[\d,]*\s?(?:%|per[ -]?cent\b|pct\b)", text)]
 
 
 def problems_for(artifact, phases, readme_path, hello=None):
@@ -818,10 +836,13 @@ def problems_for(artifact, phases, readme_path, hello=None):
                     continue
                 if old["peaks"]["tree_pss_kb"] == rec["peaks"]["tree_pss_kb"]:
                     same += 1
-                ident = (old.get("arm_identity") or {}).get("commit")
-                if ident and not str(ident).startswith(pin_short):
+                was_commit = rustc_commit_of(old)
+                if not was_commit.startswith(pin_short):
                     problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: the prior reading "
-                                    "is not the pinned rustc")
+                                    f"was not the pinned rustc ({was_commit or 'no compiler line'})")
+                if (old.get("source") or {}).get("sha256") != (rec.get("source") or {}).get("sha256"):
+                    problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: the prior reading "
+                                    "compiled a different source")
         if same and same == sum(1 for r in rows for arm in ARMS
                                 if (r.get("arms") or {}).get(arm, {}).get("peaks")):
             problems.append("repeats: the prior artifact is this run's own readings, so the "

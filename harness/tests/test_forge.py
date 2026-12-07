@@ -255,6 +255,31 @@ class Gates(unittest.TestCase):
         problems = forge.problems_for(art, phases(), None)
         self.assertTrue(any("carries its own prior" in p for p in problems), problems)
 
+    def test_a_prior_from_another_rustc_fails_even_without_the_new_identity(self):
+        """An older artifact names its rustc in the -vV line, not in arm_identity."""
+        prior = json.loads(json.dumps(forge.read_json(forge.PRIOR)))
+        for r in prior["rungs"]:
+            for rec in r["arms"].values():
+                rec.pop("arm_identity", None)
+                rec["compiler"] = {"rustc": "rustc 1.99.1 (deadbeef0 2026-10-13)"}
+                rec["identity"] = {"compiler": "rustc 1.99.1 (deadbeef0 2026-10-13)"}
+        with mock.patch.object(forge, "read_prior", lambda: prior):
+            problems = forge.problems_for(artifact(), phases(), None)
+        self.assertTrue(any("was not the pinned rustc" in p for p in problems), problems)
+
+    def test_a_percentage_without_a_sign_or_with_digits_fails(self):
+        for phrase in ("30 percent", "100 per cent", "30 pct", "30 %"):
+            text = open(README).read()
+            tmp = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False)
+            try:
+                tmp.write(text.replace("repeats to within 0.5 % of itself",
+                                       "repeats to within " + phrase + " of itself", 1))
+                tmp.close()
+                problems = forge.problems_for(artifact(), phases(), tmp.name)
+            finally:
+                os.unlink(tmp.name)
+            self.assertTrue(any("without a decimal" in p for p in problems), (phrase, problems))
+
     def test_a_missing_prior_reading_fails(self):
         """A repeat row whose prior artifact has no such rung is not a repeat."""
         prior = json.loads(json.dumps(forge.read_json(forge.PRIOR)))
