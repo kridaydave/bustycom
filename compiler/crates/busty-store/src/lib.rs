@@ -232,14 +232,6 @@ impl FloatTy {
     }
 }
 
-/// The types this compiler has, as a value rather than as a row in the `types`
-/// arena: a signature's types and a body's locals are per-item data, and the
-/// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.
-///
-/// `IntVar`/`FloatVar` are inference placeholders for an unsuffixed literal or a
-/// `let` with no annotation, and they never leave the type checker: a body whose
-/// check succeeds has every one of them resolved (rustc's fallback is `i32` and
-/// `f64`, and so is this compiler's).
 /// The element of an array or a slice: a type small enough to sit inside a
 /// [`Ty`] without indirection, which is what keeps `Ty` `Copy` for the whole
 /// pipeline.
@@ -311,6 +303,22 @@ impl ElemTy {
     }
 }
 
+/// The types this compiler has, as a value rather than as a row in the `types`
+/// arena: a signature's types and a body's locals are per-item data, and the
+/// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.
+///
+/// `IntVar`/`FloatVar` are inference placeholders for an unsuffixed literal or a
+/// `let` with no annotation, and they never leave the type checker: a body whose
+/// check succeeds has every one of them resolved (rustc's fallback is `i32` and
+/// `f64`, and so is this compiler's).
+/// The types this compiler has, as a value rather than as a row in the `types`
+/// arena: a signature's types and a body's locals are per-item data, and the
+/// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.
+///
+/// `IntVar`/`FloatVar` are inference placeholders for an unsuffixed literal or a
+/// `let` with no annotation, and they never leave the type checker: a body whose
+/// check succeeds has every one of them resolved (rustc's fallback is `i32` and
+/// `f64`, and so is this compiler's).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Bool,

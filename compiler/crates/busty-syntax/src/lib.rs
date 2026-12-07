@@ -2198,9 +2198,6 @@ fn expr_name(expr: &syn::Expr) -> String {
     }
 }
 
-/// An assignable place, read from the left side of an `=`: a local, then a chain
-/// of fields. Anything else (`*p`, `a[i]`) is not a place this layer writes, and
-/// the caller refuses it by name rather than lowering half of it.
 /// Whether a field access chain bottoms out in an index (`a[i].f`), which is a
 /// write this build does not implement and names as such.
 #[cfg(feature = "syn-frontend")]
@@ -2212,6 +2209,12 @@ fn field_base_is_index(expr: &syn::Expr) -> bool {
     matches!(cursor, syn::Expr::Index(_))
 }
 
+/// An assignable place, read from the left side of an `=`: a local, then a chain
+/// of fields. Anything else (`*p`, `a[i]`) is not a place this layer writes, and
+/// the caller refuses it by name rather than lowering half of it.
+/// An assignable place, read from the left side of an `=`: a local, then a chain
+/// of fields. Anything else (`*p`, `a[i]`) is not a place this layer writes, and
+/// the caller refuses it by name rather than lowering half of it.
 #[cfg(feature = "syn-frontend")]
 fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Option<PlaceTree> {
     use syn::spanned::Spanned;

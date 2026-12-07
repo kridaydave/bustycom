@@ -766,8 +766,10 @@ impl LlvmBackend {
                         let (start_value, _) = value_of(item, start, &mut temps, &mut ir)?;
                         let (end_value, _) = value_of(item, end, &mut temps, &mut ir)?;
                         // An inclusive range reads one past the end it names, so the
-                        // end is stepped once here and every check below is the
-                        // half-open one.
+                        // end it must be *inside* the length is one less than the
+                        // half-open one — and the message names the end the source
+                        // wrote, not the stepped one.
+                        let written_end = end_value.clone();
                         let end_value = match inclusive {
                             true => {
                                 let stepped = temps.next();
@@ -790,7 +792,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{inside} = icmp ule i64 {end_value}, {len}\n"));
                         ir.push_str(&format!("  br i1 %{inside}, label %{inside}.in, label %{inside}.out\n"));
                         ir.push_str(&format!(
-                            "{inside}.out:\n  call void @busty_panic_slice_end(i64 {end_value}, i64 {len})\n  unreachable\n"
+                            "{inside}.out:\n  call void @busty_panic_slice_end(i64 {written_end}, i64 {len})\n  unreachable\n"
                         ));
                         ir.push_str(&format!("{inside}.in:\n"));
                         let ordered = temps.next();
@@ -1302,8 +1304,6 @@ fn first_lines(text: &str, count: usize) -> String {
     text.lines().take(count).collect::<Vec<_>>().join(" | ")
 }
 
-/// One string as an LLVM `c"..."` body: bytes only, so a literal with a quote, a
-/// backslash or a non-ASCII character is escaped instead of ending the constant.
 /// The panic a failed run-time check reports, in rustc's words, written to stderr
 /// and ending the process with rustc's panic status (101). The location rustc
 /// prints before the message (`at src/main.rs:2:13`) is not here: MIR carries no
@@ -1333,6 +1333,8 @@ fn panic_helper(kind: &str) -> String {
     )
 }
 
+/// One string as an LLVM `c"..."` body: bytes only, so a literal with a quote, a
+/// backslash or a non-ASCII character is escaped instead of ending the constant.
 fn escape_c_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     for byte in text.as_bytes() {

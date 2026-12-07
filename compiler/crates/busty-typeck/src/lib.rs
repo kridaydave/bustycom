@@ -141,8 +141,9 @@ pub enum TExprKind {
     Index { base: TPlace, index: Box<TExpr> },
     /// `base[index] = value`: the same bounds check, then the write.
     IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
-    /// `arr.len()` / `slice.len()`: the length as a `usize`.
-    Len(TPlace),
+    /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
+    /// place or of a temporary holding it.
+    Len(Box<TExpr>),
     /// `&arr` / `&mut arr` as a slice: the array's place, its element, and the
     /// length the array's type fixed.
     MakeSlice { place: TPlace, mutable: bool, elem: ElemTy, len: u64 },
@@ -787,8 +788,10 @@ impl<'a> Checker<'a> {
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
-            // moves the wrapper exactly as a plain struct's method does.
-            Ty::Adt(_) | Ty::App(_) => {
+            // moves the wrapper exactly as a plain struct's method does. An array
+            // of a struct moves with it — `[P; N]` is not `Copy`, and rustc's
+            // E0382 for a second use of it is the rule `is_copy` already states.
+            Ty::Adt(_) | Ty::App(_) | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -2150,11 +2153,20 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<TExpr, ()> {
         // `len()` on an array or a slice is built in: the length is the array's
-        // type or the slice's fat pointer, and no trait here declares it.
-        if name == "len" && args.is_empty() && self.is_place(receiver) {
-            let (place, ty) = self.check_place(receiver)?;
-            if matches!(self.representative(ty), Ty::Array { .. } | Ty::Slice { .. }) {
-                return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(place) });
+        // type or the slice's fat pointer, and no trait here declares it. A place
+        // is read without moving it, and anything else — `(&a[1..])` — is a value
+        // the length is taken of, so the method is never "missing" on a type that
+        // has one.
+        if name == "len" && args.is_empty() {
+            let receiver_expr = match self.is_place(receiver) {
+                true => {
+                    let (place, ty) = self.check_place(receiver)?;
+                    TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }
+                }
+                false => self.check_expr(receiver, None)?,
+            };
+            if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. }) {
+                return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(receiver_expr)) });
             }
         }
         // The receiver is read *without* moving it: whether `p.area()` moves `p`
@@ -2559,6 +2571,9 @@ impl<'a> Checker<'a> {
         Ok(TExpr { ty: Ty::Unit, span, kind })
     }
 
+    /// A place, with its projections and its type. `write` says whether the use
+    /// writes (an assignment or a `&mut` borrow), which is what decides the
+    /// mutability of the root binding and of every reference walked through.
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         match &expr.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
@@ -3607,7 +3622,10 @@ impl<'a> Checker<'a> {
                 // when the program runs.
                 if let ExprKind::Index { base, index } = &inner.kind {
                     if matches!(index.kind, ExprKind::Range { .. }) {
-                        return self.check_slice_range(base, index, *mutable, span);
+                        let subslice = self.check_slice_range(base, index, *mutable, span)?;
+                        // As above: a subslice is a coercion site too.
+                        let ty = self.expect(span, subslice.ty, expected)?;
+                        return Ok(TExpr { ty, ..subslice });
                     }
                 }
                 // A borrow needs a place: rustc extends a temporary's life for
@@ -3624,8 +3642,13 @@ impl<'a> Checker<'a> {
                     // `&arr` / `&mut arr` is a slice: the borrow carries the
                     // array's address and the length its type fixed.
                     Ty::Array { elem, len } => {
+                        // The borrow is the one shape here that returns early, and
+                        // it has to meet the expected type on the way: without this
+                        // an argument's `&arr` left a `T` at the call site open, so
+                        // `id(&arr)` typed as `{generic}` at its use.
+                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
                         return Ok(TExpr {
-                            ty: Ty::Slice { elem, mutable: *mutable },
+                            ty,
                             span,
                             kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len },
                         });
@@ -4644,7 +4667,8 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Assign { value, .. } => self.expr(value, false),
-            TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } | TExprKind::Len(_) => {}
+            TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } => {}
+            TExprKind::Len(receiver) => self.expr(receiver, false),
             TExprKind::Array(elements) => {
                 for element in elements.iter_mut() {
                     self.expr(element, false);

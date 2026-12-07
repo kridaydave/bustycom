@@ -424,9 +424,19 @@ impl Builder {
                 self.assign(temp, Rvalue::MakeSlice { place: self.place(place), elem: *elem, len: *len });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::Len(place) => {
+            TExprKind::Len(receiver) => {
+                let place = match &receiver.kind {
+                    TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
+                    TExprKind::Read { place } => self.place(place),
+                    _ => {
+                        let value = self.lower_expr(receiver)?;
+                        let temp = self.temp(receiver.ty);
+                        self.assign(temp, Rvalue::Use(value));
+                        Place { local: temp, projections: Vec::new() }
+                    }
+                };
                 let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::Len(self.place(place)));
+                self.assign(temp, Rvalue::Len(place));
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Array(elements) => {
