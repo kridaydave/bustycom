@@ -517,6 +517,13 @@ class ArtifactTest(unittest.TestCase):
         problems = conformance.check(page + "\n" + page, self.artifact(), floor=self.floor())
         self.assertTrue(any("conformance blocks" in problem for problem in problems), problems)
 
+    def test_an_artifact_whose_notes_moved_fails_the_check(self):
+        """`notes` is published, so it is gated like every other published field."""
+        artifact = self.artifact()
+        artifact["notes"] = "the old sentence"
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("`notes`" in problem for problem in problems), problems)
+
     def test_a_corpus_path_the_artifact_names_is_the_one_checked(self):
         """`--corpus` is public, so the published path has to be the one that was read."""
         artifact = self.artifact()
@@ -619,6 +626,15 @@ class ArtifactTest(unittest.TestCase):
         with self.assertRaises(conformance.NoArtifact):
             conformance.require_artifact(artifact)
 
+    def test_a_row_whose_observation_is_not_an_object_is_not_an_artifact(self):
+        """`_row_fingerprint` reads `rustc`/`busty` as objects; a string there crashed `--gate`."""
+        for mutator in (lambda a: a["cases"][0].__setitem__("busty", "ran"),
+                        lambda a: a["cases"][0].__setitem__("rustc", ["ran"])):
+            artifact = self.artifact()
+            mutator(artifact)
+            with self.assertRaises(conformance.NoArtifact):
+                conformance.require_artifact(artifact)
+
     def test_a_gate_block_that_is_not_a_gate_block_is_not_an_artifact(self):
         artifact = self.artifact()
         artifact["gate"].pop("min_cases")
@@ -712,6 +728,38 @@ class RenderTest(unittest.TestCase):
         artifact["gate"]["ok"] = False
         text = " ".join(conformance.render(artifact).split())
         self.assertIn("The floor exempts 2 named failures, and only while they fail", text)
+
+
+class WriteRefusalTest(unittest.TestCase):
+    """`--write` refuses a run whose reference never produced a result, before it writes."""
+
+    def test_write_refuses_a_run_the_reference_could_not_make(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            artifact_path = os.path.join(tmp, "scoreboard.json")
+            with open(artifact_path, "w") as f:
+                f.write("committed\n")
+            artifact = {"subject": {"corpus": "conformance/corpus", "sha256": "a" * 64, "cases": 31},
+                        "compilers": {"rustc": "r", "bustyc": "b"}, "notes": conformance.NOTES,
+                        "totals": {"cases": 31, "passed": 0, "refused": 0, "failed": 31,
+                                   "passed_behaviour": 0, "passed_diagnostic": 0, "passed_promoted": 0},
+                        "categories": [], "gate": {"min_cases": 31, "min_passed": 0, "failed_exempt": [],
+                                                   "ok": False, "reasons": []},
+                        "cases": [{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed",
+                                   "reason": "nocode", "detail": "…",
+                                   "rustc": {"status": "nocode", "detail": "no linker"},
+                                   "busty": {"status": "refused", "code": "BUSTY002"}}]}
+            real = conformance.measure
+            conformance.measure = lambda corpus, bustyc: artifact
+            try:
+                code = conformance.main(["--write", "--corpus", CORPUS, "--artifact", artifact_path,
+                                         "--page", page, "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertEqual(code, 2)
+            with open(artifact_path) as f:
+                self.assertEqual(f.read(), "committed\n")
 
 
 class WriteTest(unittest.TestCase):

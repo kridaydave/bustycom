@@ -89,8 +89,10 @@ CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
 # other code is a failure of a program that must compile, and counting an internal
 # invariant (`BUSTY001`) as a result would let a compiler bug read as coverage.
 SURFACE_CODE = "BUSTY002"
-BUILD_TIMEOUT_S = 180
-RUN_TIMEOUT_S = 20
+# A case that exceeds these lands in `REFERENCE_FAILURES`, which blocks `--write` — so
+# a slow case has to be able to raise its own limit rather than being unrecordable.
+BUILD_TIMEOUT_S = int(os.environ.get("CONFORMANCE_BUILD_TIMEOUT_S", 180))
+RUN_TIMEOUT_S = int(os.environ.get("CONFORMANCE_RUN_TIMEOUT_S", 20))
 
 
 class NoSubject(Exception):
@@ -710,6 +712,10 @@ def require_artifact(artifact):
             raise NoArtifact("conformance/scoreboard.json carries a row with verdict %r" % (row["verdict"],))
         if row["kind"] not in KINDS:
             raise NoArtifact("conformance/scoreboard.json carries a row with kind %r" % (row["kind"],))
+        for side in ("rustc", "busty"):
+            if not isinstance(row.get(side), dict) or not isinstance((row.get(side) or {}).get("status"), str):
+                raise NoArtifact("conformance/scoreboard.json carries a row whose `%s` is not an observation: %r"
+                                 % (side, row.get(side)))
     return artifact
 
 
@@ -784,14 +790,19 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
         "totals": totals,
         "categories": categories,
         "cases": rows,
-        "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the "
-                 "program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not "
-                 "implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` "
-                 "case a refusal under any other code is `failed`, while an `error` case's whole demand is that "
-                 "the program be refused. `failed` is a bug in one of the two compilers or a stale "
-                 "case — `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in "
-                 "busty.",
+        "notes": NOTES,
     }
+
+
+# The artifact's own sentence about how to read it. A published field, so `check()`
+# compares it to this rather than trusting whatever the file carries.
+NOTES = (
+    "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit "
+    "code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, "
+    "so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, "
+    "while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two "
+    "compilers or a stale case — `reason` says which, and `corpus-invalid` is a defect in this corpus rather "
+    "than in busty.")
 
 
 # --- the page ---------------------------------------------------------------
@@ -991,6 +1002,8 @@ def check(page_text, artifact, corpus=CORPUS, floor=None):
         raise NoSubject(str(e))
     if not cases:
         raise NoSubject("the corpus on disk holds no case")
+    if artifact.get("notes") != NOTES:
+        problems.append("the artifact's `notes` is not the sentence this script publishes: re-run `--write`")
     published = artifact.get("subject") or {}
     if published.get("corpus") != _label(corpus, "conformance/corpus"):
         problems.append("the artifact names its corpus %r and this check read %r"

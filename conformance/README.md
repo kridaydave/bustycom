@@ -118,6 +118,11 @@ marks it `promote`, and the gate fails until the case is flipped to `pass` and
 ./scripts/conformance.py --gate      # run, then enforce floor.json   (CI)
 ```
 
+A case's build gets `CONFORMANCE_BUILD_TIMEOUT_S` seconds (default 180) and its run
+`CONFORMANCE_RUN_TIMEOUT_S` (default 20). A reference that times out is a host failure,
+not a case failure, so `--write` refuses to record it: raise the limit for a case that
+is genuinely slower than the default.
+
 Exit 0 when the check passes and, with `--gate`, the floor is met; 2 on any
 disagreement between the page and the artifact, an unmet floor, or a case file that
 does not parse; 4 when the committed scoreboard is missing or empty, so a caller can
