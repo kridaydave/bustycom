@@ -300,7 +300,13 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                     }
                 }
                 (ItemData::Enum(e), def_kind::ENUM) => {
-                    if structure_is_plain(e.generics, e.where_clause, e.attrs, item.span, diags) {
+                    // A derive is expanded for a struct and not for an enum, so the
+                    // enum's own derive list is refused as the derive it is: calling
+                    // it "an attribute" would send a reader looking for the wrong
+                    // thing.
+                    if e.derives > 0 {
+                        refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
+                    } else if structure_is_plain(e.generics, e.where_clause, e.attrs, item.span, diags) {
                         register_type_name(store, &mut res, def, &e.name, item.span, diags);
                         pending.push((def, PendingAdt::Enum(e)));
                     }

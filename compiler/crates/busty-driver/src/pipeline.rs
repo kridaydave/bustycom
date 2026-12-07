@@ -620,30 +620,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // wrong, and the build would say nothing.
     //
     // Item-level macros are left to expansion, which has already refused them by
-    // name; every other non-function item is refused here, once.
-    let unsupported: Vec<(Span, &'static str)> = parsed
-        .items
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item.kind,
-                busty_syntax::ItemKind::Fn
-                    | busty_syntax::ItemKind::Struct
-                    | busty_syntax::ItemKind::Enum
-                    | busty_syntax::ItemKind::Impl
-                    | busty_syntax::ItemKind::MacroDef
-                    | busty_syntax::ItemKind::MacroCall
-            )
-        })
-        .map(|item| (item.span, item.kind.describe()))
-        .collect();
+    // name; every other item outside the kinds this layer compiles is refused here,
+    // once — and a refusal about an item a macro produced names that macro and its
+    // crate, because the source has no line to look at.
+    let unsupported: Vec<(Span, String)> = parsed.items.iter().filter_map(refuse_item).collect();
     if !unsupported.is_empty() {
-        for (span, what) in unsupported {
-            s.diags.error(
-                Code::UNSUPPORTED,
-                span,
-                format!("{what} is not implemented in this build; a crate here holds functions, structs, enums and inherent impls"),
-            );
+        for (span, refused) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, refused);
         }
         return finish(s, inv, input_path.as_deref());
     }
@@ -1616,6 +1599,31 @@ mod tests {
         let first = err.diags.items().iter().find(|d| d.level == busty_diag::Level::Error).unwrap();
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
         assert!(first.message.contains("-Z"));
+    }
+
+    /// A refusal about an item a macro produced names the macro and its crate. The
+    /// item's span is the invocation's, so the origin is the only record of who
+    /// wrote it — and a program whose refusal says "a `trait` item" and nothing
+    /// else sends its reader looking for a `trait` in a file that has none.
+    #[test]
+    fn a_refused_item_names_the_macro_that_produced_it() {
+        let at = Span::new(busty_span::FileId(0), 0, 1);
+        let produced = ItemTree {
+            span: at,
+            kind: busty_syntax::ItemKind::Trait,
+            tokens: Default::default(),
+            data: ItemData::Other,
+            origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
+        };
+        let (span, message) = refuse_item(&produced).expect("a `trait` item is refused");
+        assert_eq!(span, at);
+        assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
+        assert!(message.contains("a `trait` item"), "{message}");
+
+        let written = ItemTree { origin: None, ..produced };
+        let (_, message) = refuse_item(&written).expect("a `trait` item is refused");
+        assert!(!message.contains("produced"), "{message}");
+        assert!(message.contains("a `trait` item"), "{message}");
     }
 
     /// An attribute or a signature qualifier is carried from the source and
