@@ -571,7 +571,7 @@ class ArtifactTest(unittest.TestCase):
     def test_a_published_exemption_that_moves_fails_the_check(self):
         """The list the page prints is the floor's, not a field of the artifact."""
         artifact = self.artifact()
-        artifact["gate"]["failed_exempt"] = []
+        artifact["gate"]["failed_exempt"] = ["conformance/corpus/slice/hello.rs"]
         problems = conformance.check(self.page(), artifact, floor=self.floor())
         self.assertTrue(any("exemptions" in problem for problem in problems), problems)
 

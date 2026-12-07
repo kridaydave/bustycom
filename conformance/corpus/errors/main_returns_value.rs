@@ -1,10 +1,10 @@
 // kind = "error"
-// code = "E0580"
-// rustc_code = "E0277"
+// code = "E0277"
 //
 // `main` may not return a value: its return type has to implement `Termination`,
-// and `i32` does not. Both compilers reject the program and neither compiles it,
-// which is the conformance that matters; the codes are not yet the same, and the
-// case records both so the scoreboard can say so instead of hiding it.
+// and `i32` does not. Both compilers reject the program with `E0277` and neither
+// compiles it. bustyc emitted `E0580` until the type-check slice landed (#63); the
+// codes agree now, so the floor's exemption for the divergence was retired rather
+// than updated.
 // ---
 fn main() -> i32 { 7 }

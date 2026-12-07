@@ -1,12 +1,6 @@
 {
-  "why": "The gate a growing conformance corpus needs: it rises as busty implements more, and it fails if the corpus shrinks. `min_cases` is the anti-shrink floor — a case deleted is a question answered by deleting it. `min_passed` is the conformance floor and it carries no slack: a case that stops passing fails the gate on the commit that breaks it, and a case that starts passing fails it until the floor is raised. `failed_exempt` is the bug budget, and it is a named list rather than a count, each entry naming the case *and* the reason it may fail for, so a different failure of the same file still fails the gate and a fixed one makes the gate ask to be tightened.",
+  "why": "The gate a growing conformance corpus needs: it rises as busty implements more, and it fails if the corpus shrinks. `min_cases` is the anti-shrink floor \u2014 a case deleted is a question answered by deleting it. `min_passed` is the conformance floor and it carries no slack: a case that stops passing fails the gate on the commit that breaks it, and a case that starts passing fails it until the floor is raised. `failed_exempt` is the bug budget, and it is a named list rather than a count, each entry naming the case *and* the reason it may fail for, so a different failure of the same file still fails the gate and a fixed one makes the gate ask to be tightened.",
   "min_cases": 31,
-  "min_passed": 10,
-  "failed_exempt": [
-    {
-      "case": "conformance/corpus/errors/main_returns_value.rs",
-      "reason": "code-divergence",
-      "why": "bustyc rejects `fn main() -> i32` with E0580 (\"`main` function has a return type\"); both reference rustcs measured here (1.96.1 and 1.100.1) reject the same program with E0277 (\"`main` can only return types that implement `Termination`\"). Both refuse the program and neither compiles it, so this is a diagnostic-code divergence and not a miscompile. The case records both codes (`code` = E0580 that busty must emit, `rustc_code` = E0277 that rustc emits) and fails on `code-divergence`. Filed for the type-check slice to settle; exempted here so the rig can land before the compiler is fixed."
-    }
-  ]
+  "min_passed": 14,
+  "failed_exempt": []
 }
