@@ -660,12 +660,14 @@ it.
 
 Reachability is read from the shape of the code, not from a type: `if` unifies its
 arms, so `if a { return; } else { return; }` is `!` while its statement reads `()`.
-The rule is rustc's — an `if` cannot complete only when both arms cannot, a `while`
-is never treated as unconditional (`while true { }` gets no unreachable warning
-under rustc either), and a `loop` cannot complete unless it holds a `break` of its
-own, one inside a nested loop belonging to that loop and one after a statement that
-cannot complete being unreachable. `refusals/deep_unary_run.rs` and
-`p19_unreachable.rs` pin two ends of it.
+The rule is the reachability rustc's own folding lints follow — an `if` leaves only
+the branch its guard takes when that guard folds to a constant, and only both arms
+when it does not; `while true` completes only through a reachable `break`, and
+`loop` likewise, where a `break` inside a nested loop belongs to that loop and one
+after a statement that cannot complete is unreachable. rustc's `unreachable_code`
+lint reads the syntax instead and prints nothing for `while true { }`; this build
+has no such diagnostic, so what it matches is the folding.
+`p19_unreachable.rs` and `refusals/overflow_after_if.rs` pin two ends of it.
 
 ## 13. Risks, each with its earliest signal
 

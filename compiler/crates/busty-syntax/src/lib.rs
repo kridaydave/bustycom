@@ -367,37 +367,133 @@ const MAX_SOURCE_NESTING: usize = 2048;
 #[cfg(feature = "syn-frontend")]
 const MAX_OPERATOR_RUN: usize = 512;
 
+/// What a source looks like before any parser sees it: the deepest run of `(`,
+/// `[` and `{`, and the longest run of prefix operators. Both bounds have to be
+/// read from the text, because `syn` recurses over the source itself — a file
+/// nested three thousand levels deep overflows the parse (or the drop of its
+/// result) before a later pass runs.
+///
+/// One scanner answers both questions because a scanner that skips literals
+/// wrongly is a scanner that misses the recursion it was added to catch: a `'"'`
+/// character literal ends a naive string skip early and desynchronizes everything
+/// after it. So this understands line and nested block comments, strings with
+/// escapes, raw strings with any number of `#`, character literals (including
+/// escaped and quote ones) and lifetimes.
 #[cfg(feature = "syn-frontend")]
-fn operator_run(src: &str) -> usize {
+fn source_shape(src: &str) -> (usize, usize) {
     let bytes = src.as_bytes();
-    let mut longest = 0usize;
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
     let mut run = 0usize;
+    let mut longest = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'"' => break,
-                        _ => i += 1,
-                    }
-                }
-                run = 0;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+
+    // The text one literal or comment occupies, or `None` if this byte does not
+    // start one.
+    fn skip_literal(bytes: &[u8], at: usize) -> Option<usize> {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                let mut i = at + 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
-                run = 0;
+                Some(i)
             }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let mut i = at + 2;
+                let mut open = 1usize;
+                while i < bytes.len() && open > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        open += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        open -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Some(i)
+            }
+            // A raw string: `r"`, or `r#…#"…"#…#`. The quote is the `"` after the
+            // hashes and the literal ends at the hashes that mirror it.
+            b'r' | b'b' => {
+                let mut i = at + 1;
+                if bytes.get(i) == Some(&b'"') {
+                    return Some(skip_string(bytes, i));
+                }
+                let mut hashes = 0usize;
+                while bytes.get(i) == Some(&b'#') {
+                    hashes += 1;
                     i += 1;
                 }
+                if bytes.get(i) != Some(&b'"') || (hashes == 0 && at + 1 != i) {
+                    return None;
+                }
                 i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut close = 0usize;
+                        let mut j = i + 1;
+                        while close < hashes && bytes.get(j) == Some(&b'#') {
+                            close += 1;
+                            j += 1;
+                        }
+                        if close == hashes {
+                            return Some(j);
+                        }
+                    }
+                    i += 1;
+                }
+                Some(i)
+            }
+            b'"' => Some(skip_string(bytes, at)),
+            b'\'' => {
+                let mut i = at + 1;
+                if bytes.get(i) == Some(&b'\\') {
+                    i += 2;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    }
+                    return Some(i);
+                }
+                // A character literal is `'x'`; a lifetime is `'a` with no closing
+                // quote, and skipping it would swallow the rest of the line.
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    return Some(i + 2);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn skip_string(bytes: &[u8], at: usize) -> usize {
+        let mut i = at + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        i
+    }
+
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(bytes, i) {
+            i = next;
+            run = 0;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+                run = 0;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
                 run = 0;
             }
             b'-' | b'!' | b'&' | b'*' => {
@@ -409,72 +505,15 @@ fn operator_run(src: &str) -> usize {
         }
         i += 1;
     }
-    longest
-}
-
-/// The deepest run of `(`, `[` and `{` in a source file, ignoring the ones inside
-/// strings, characters and comments.
-#[cfg(feature = "syn-frontend")]
-fn source_nesting(src: &str) -> usize {
-    let bytes = src.as_bytes();
-    let mut depth = 0usize;
-    let mut deepest = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'"' => break,
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'\'' => {
-                // A character literal or a lifetime: a lifetime has no closing
-                // quote, so only a `\'x\'` shape is skipped.
-                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
-                    i += 3;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-                    i += 2;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    deepest
+    (deepest, longest)
 }
 
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
         use quote::ToTokens;
         use syn::spanned::Spanned;
-        if source_nesting(src) > MAX_SOURCE_NESTING {
+        let (nesting, run) = source_shape(src);
+        if nesting > MAX_SOURCE_NESTING {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
                 Span::new(file, 0, 0),
@@ -485,7 +524,6 @@ impl Frontend for SynFrontend {
         // A recursion does not need brackets: `- - - … 1` nests one level per
         // operator, and syn's parser and the AST's drop both recurse over it. The
         // guard has to see it before the parser does, or the driver aborts.
-        let run = operator_run(src);
         if run > MAX_OPERATOR_RUN {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
@@ -1326,6 +1364,26 @@ fn kind_name(kind: &ExprKind) -> String {
 #[cfg(all(test, feature = "syn-frontend"))]
 mod tests {
     use super::*;
+
+    /// The pre-parse scanner is what decides whether a source reaches `syn` at
+    /// all, so its reading of literals is what keeps a legal program legal: a
+    /// string of dashes is not a recursion, and a `'"'` literal must not end a
+    /// string skip early and desynchronize everything after it.
+    #[test]
+    fn the_source_scanner_reads_literals_before_it_counts_anything() {
+        let dashes = "-".repeat(600);
+        assert_eq!(source_shape(&format!("fn main() {{ let s = r#\"{dashes}\"#; }}\n")).1, 0);
+        assert_eq!(source_shape(&format!("fn main() {{ let s = \"{dashes}\"; }}\n")).1, 0);
+        assert_eq!(source_shape(&format!("fn main() {{ /* /* {dashes} */ */ }}\n")).1, 0);
+        assert_eq!(source_shape(&format!("fn main() {{ // {dashes}\n}}\n")).1, 0);
+        // A quote character and an escaped quote stay inside their literals.
+        assert_eq!(source_shape("fn main() { let q = '\"'; let d = - - - 1; }\n").1, 3);
+        assert_eq!(source_shape("fn main() { let q = '\\''; let d = --1; }\n").1, 2);
+        assert_eq!(source_shape("fn main() { let s = \"a \\\" b\"; }\n").1, 0);
+        // Bracket depth is still counted, and a binary chain is not a run.
+        assert_eq!(source_shape("fn main() { if a { if b { } } }\n").0, 3);
+        assert_eq!(source_shape("fn f() { let x = a - b - c; }\n").1, 1);
+    }
 
     fn parsed(src: &str) -> ParsedFile {
         let mut diags = Diags::new();

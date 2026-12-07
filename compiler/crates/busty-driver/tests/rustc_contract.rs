@@ -491,22 +491,40 @@ fn reachability_decides_whether_a_folded_overflow_is_refused() {
 }
 
 /// A forced warning is a warning whatever comes after it, which is rustc's rule:
-/// `--force-warn arithmetic_overflow -A arithmetic_overflow` warns in a real rustc
-/// build, and a cap does not lower it either.
+/// a real rustc build warns and exits 0 under `--force-warn arithmetic_overflow`
+/// with `-A`, `-D`, `-F` or `--cap-lints allow` after it, so none of those may
+/// lower or raise it here.
 #[test]
-fn a_forced_warning_survives_a_later_allow() {
+fn a_forced_warning_survives_every_later_level() {
     let dir = scratch("force-warn");
     std::fs::write(dir.join("over.rs"), "fn main() {\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n")
         .expect("a source file");
-    let output = Command::new(bustyc())
+    for later in [
+        ["-A", "arithmetic_overflow"],
+        ["-D", "arithmetic_overflow"],
+        ["-F", "arithmetic_overflow"],
+    ] {
+        let output = Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
+            .args(["--force-warn", "arithmetic_overflow"])
+            .args(later)
+            .arg("over.rs")
+            .output()
+            .expect("bustyc runs");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "after {later:?}:\n{text}");
+        assert!(text.contains("warning[BUSTY003]"), "the forced warning is missing after {later:?}:\n{text}");
+    }
+    let capped = Command::new(bustyc())
         .current_dir(&dir)
         .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
-        .args(["--force-warn", "arithmetic_overflow", "-A", "arithmetic_overflow", "over.rs"])
+        .args(["--force-warn=arithmetic_overflow", "--cap-lints", "allow", "over.rs"])
         .output()
         .expect("bustyc runs");
-    let text = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(text.contains("warning[BUSTY003]"), "the forced warning is missing:\n{text}");
+    let text = String::from_utf8_lossy(&capped.stderr);
+    assert_eq!(capped.status.code(), Some(0), "{text}");
+    assert!(text.contains("warning[BUSTY003]"), "the cap lowered a forced warning:\n{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -517,7 +535,10 @@ fn a_forced_warning_survives_a_later_allow() {
 #[test]
 fn a_bracket_free_recursion_is_refused_rather_than_aborting() {
     let dir = scratch("bracket-free");
-    let mut source = String::from("fn main() {\n    let deep: i64 = ");
+    // A `'"'` character literal is here because it is what defeated the first
+    // version of this guard: a byte scanner that treated the quote as a string
+    // opener desynchronized and let the recursion through to crash the parser.
+    let mut source = String::from("fn main() {\n    let q = '\"';\n    let deep: i64 = ");
     source.push_str(&"- ".repeat(20_000));
     source.push_str("1;\n    println!(\"{}\", deep);\n}\n");
     std::fs::write(dir.join("deep.rs"), source).expect("a source file");

@@ -132,22 +132,26 @@ impl Lints {
     /// with no dependency checking behind it; the divergence is named in
     /// `docs/busty-compiler-architecture.md`.
     pub fn set(&mut self, name: &str, level: LintLevel) -> bool {
-        let slot = match name {
-            "arithmetic_overflow" => &mut self.arithmetic_overflow,
-            "overflowing_literals" => &mut self.overflowing_literals,
-            "unconditional_panic" => &mut self.unconditional_panic,
+        let index = match name {
+            "arithmetic_overflow" => 0,
+            "overflowing_literals" => 1,
+            "unconditional_panic" => 2,
             _ => return false,
         };
-        // `-F` cannot be lowered by a later `-A`/`-W`/`-D`, and `--force-warn`
-        // keeps its warning whatever comes after it, both of which are rustc's
-        // rules: `--force-warn arithmetic_overflow -A arithmetic_overflow` warns.
-        let forced = match name {
-            "arithmetic_overflow" => self.forced[0],
-            "overflowing_literals" => self.forced[1],
-            _ => self.forced[2],
+        // `-F` cannot be lowered by a later `-A`/`-W`/`-D`, which is rustc's rule,
+        // and a `--force-warn` level is not changed by *any* later level or by the
+        // cap: `--force-warn arithmetic_overflow -D arithmetic_overflow` warns and
+        // builds under rustc, as do `-A` and `-F` after it.
+        if self.forced[index] {
+            return true;
+        }
+        let slot = match index {
+            0 => &mut self.arithmetic_overflow,
+            1 => &mut self.overflowing_literals,
+            _ => &mut self.unconditional_panic,
         };
         if *slot != LintLevel::Forbid {
-            *slot = if forced && level == LintLevel::Allow { LintLevel::Warn } else { level };
+            *slot = level;
         }
         true
     }
