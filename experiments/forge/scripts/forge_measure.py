@@ -483,8 +483,11 @@ def render_repeats(artifact, prior):
                 continue
             now = mib(rec["peaks"]["tree_pss_kb"])
             was = mib(old["peaks"]["tree_pss_kb"])
+            spread = 100.0 * (now - was) / was
+            if abs(spread) < 0.05:
+                spread = 0.0
             out.append(f"| `{r['id']}` | {r['host']} | {arm} | {fmt(now)} | {fmt(was)} | "
-                       f"{fmt(100.0 * (now - was) / was)} % |")
+                       f"{fmt(spread)} % |")
     return "\n".join(out)
 
 
@@ -666,7 +669,12 @@ def render_ledger(artifact, phases):
         r = rows.get((host, tid))
         if not r:
             continue
-        u, f = r["arms"]["rustc"], r["arms"]["forge"]
+        u, f = (r.get("arms") or {}).get("rustc"), (r.get("arms") or {}).get("forge")
+        if not (u and f and (u.get("peaks") or {}).get("tree_pss_kb")
+                and (f.get("peaks") or {}).get("tree_pss_kb")):
+            add(f'"{label}: an arm is missing from this rung"',
+                f"`results/forge.json`, `rungs[host={host}, id={tid}]`", "unmeasured")
+            continue
         a, b = mib(u["peaks"]["tree_pss_kb"]), mib(f["peaks"]["tree_pss_kb"])
         cell = f"`results/forge.json`, `rungs[host={host}, id={tid}]`"
         add(f'"{label}: rustc **{a:,.1f} MiB**, forge **{b:,.1f} MiB** (tree PSS)"', cell, "measured")
@@ -791,6 +799,29 @@ def worded_figures(text):
     return [m.group(0) for m in _re.finditer(pat, text, _re.I)]
 
 
+RUNG_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+                "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+                "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+                "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20}
+
+
+def rung_counts(text, artifact):
+    """A count of rungs in the prose is a claim about the artifact's own rows."""
+    import re as _re
+    have = len(artifact.get("rungs") or [])
+    out = []
+    for m in _re.finditer(r"\b(\w+)\s+rungs?\b", text, _re.I):
+        word = m.group(1).lower()
+        want = RUNG_NUMBERS.get(word)
+        if want is None and word.isdigit():
+            want = int(word)
+        if want is None:
+            continue
+        if want != have:
+            out.append(f"{m.group(0)!r} — the artifact carries {have} rungs")
+    return out
+
+
 def whole_percentages(text):
     """A percentage written without a decimal is the same claim and the same escape.
 
@@ -823,7 +854,6 @@ def problems_for(artifact, phases, readme_path, hello=None):
         problems.append("repeats: no prior artifact at results/forge-prior.json")
     else:
         was_by = prior_index(prior)
-        same = 0
         for r in rows:
             for arm in ARMS:
                 rec = (r.get("arms") or {}).get(arm) or {}
@@ -834,8 +864,14 @@ def problems_for(artifact, phases, readme_path, hello=None):
                     problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: no prior reading "
                                     "in results/forge-prior.json")
                     continue
+                # One identical peak is enough: two real readings of the same crate on
+                # the same kernel agree to the kilobyte, never to the byte.
                 if old["peaks"]["tree_pss_kb"] == rec["peaks"]["tree_pss_kb"]:
-                    same += 1
+                    problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: the prior reading is "
+                                    "this run's own reading, so the row was never repeated")
+                if rec.get("measured_in_this_run") is not True:
+                    problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: this reading was not "
+                                    "measured by the run that wrote the artifact")
                 was_commit = rustc_commit_of(old)
                 if not was_commit.startswith(pin_short):
                     problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: the prior reading "
@@ -843,10 +879,6 @@ def problems_for(artifact, phases, readme_path, hello=None):
                 if (old.get("source") or {}).get("sha256") != (rec.get("source") or {}).get("sha256"):
                     problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: the prior reading "
                                     "compiled a different source")
-        if same and same == sum(1 for r in rows for arm in ARMS
-                                if (r.get("arms") or {}).get(arm, {}).get("peaks")):
-            problems.append("repeats: the prior artifact is this run's own readings, so the "
-                            "table would print a spread of zero for every row")
     for r in rows:
         arms = r.get("arms") or {}
         for arm in ARMS:
@@ -979,6 +1011,11 @@ def problems_for(artifact, phases, readme_path, hello=None):
         cb = (b.get("arm_identity") or {}).get("commit")
         if ca and cb and ca != cb:
             problems.append(f"phases: {host}/{tier}: the arms are different rustc builds")
+        for run in (a, b):
+            was = rustc_commit_of(run)
+            if not was.startswith(pin_short):
+                problems.append(f"phases: {host}/{tier}/{run.get('arm')}: the decomposition was "
+                                f"measured on rustc {was or 'unknown'}, not the pin")
         u = (a.get("nocodegen") or {}).get("peaks", {}).get("tree_pss_kb") or 0
         f = (b.get("nocodegen") or {}).get("peaks", {}).get("tree_pss_kb") or 0
         if u and abs(f - u) / u > 0.005:
@@ -1048,6 +1085,12 @@ def problems_for(artifact, phases, readme_path, hello=None):
     for phrase in whole_percentages(outside):
         problems.append(f"README: prose states {phrase!r} without a decimal, which no block "
                         "can be held against; write the decimal the block prints")
+    # A command line is not prose: `--tiers 250k --merge # the decomposition at one
+    # rung` counts rungs in a flag, not in a sentence.
+    import re as _re2
+    prose_only = _re2.sub(r"```.*?```", "", outside, flags=_re2.S)
+    for phrase in rung_counts(prose_only, artifact):
+        problems.append(f"README: prose says {phrase}")
     if os.path.exists(LEDGER):
         with open(LEDGER) as f:
             ledger = f.read()
@@ -1070,6 +1113,8 @@ def problems_for(artifact, phases, readme_path, hello=None):
             for phrase in whole_percentages(prose):
                 problems.append(f"ledger: section 14 prose states {phrase!r} without a "
                                 "decimal, which no rendered row can be held against")
+            for phrase in rung_counts(prose, artifact):
+                problems.append(f"ledger: section 14 prose says {phrase}")
         else:
             problems.append("ledger: no rendered block marker for the forge rows")
     for name, body in blocks.items():

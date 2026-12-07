@@ -255,6 +255,55 @@ class Gates(unittest.TestCase):
         problems = forge.problems_for(art, phases(), None)
         self.assertTrue(any("carries its own prior" in p for p in problems), problems)
 
+    def test_one_row_of_self_prior_fails(self):
+        """A subset re-run repeats only the rungs it re-measured; the rest are not repeats."""
+        prior = json.loads(json.dumps(forge.read_json(forge.PRIOR)))
+        art = json.loads(json.dumps(artifact()))
+        same = art["rungs"][0]["arms"]["forge"]["peaks"]["tree_pss_kb"]
+        for r in prior["rungs"]:
+            for rec in r["arms"].values():
+                if (r["host"], r["id"]) == (art["rungs"][0]["host"], art["rungs"][0]["id"]):
+                    rec["peaks"]["tree_pss_kb"] = same
+        with mock.patch.object(forge, "read_prior", lambda: prior):
+            problems = forge.problems_for(art, phases(), None)
+        self.assertTrue(any("never repeated" in p for p in problems), problems)
+
+    def test_a_row_the_run_did_not_measure_is_not_a_repeat(self):
+        art = json.loads(json.dumps(artifact()))
+        art["rungs"][-1]["arms"]["forge"].pop("measured_in_this_run", None)
+        problems = forge.problems_for(art, phases(), None)
+        self.assertTrue(any("not measured by the run" in p for p in problems), problems)
+
+    def test_a_phase_run_on_another_rustc_fails(self):
+        ph = json.loads(json.dumps(phases()))
+        for run in ph["runs"]:
+            run["arm_identity"]["commit"] = "deadbeef0" * 4
+        problems = forge.problems_for(artifact(), ph, None)
+        self.assertTrue(any("not the pin" in p for p in problems), problems)
+
+    def test_a_wrong_rung_count_in_the_prose_fails(self):
+        text = open(README).read()
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False)
+        try:
+            tmp.write(text.replace("holds all six rungs in one session",
+                                   "holds all seven rungs in one session", 1))
+            tmp.close()
+            problems = forge.problems_for(artifact(), phases(), tmp.name)
+        finally:
+            os.unlink(tmp.name)
+        self.assertTrue(any("seven rungs" in p for p in problems), problems)
+
+    def test_a_missing_arm_at_1m_still_renders_the_ledger(self):
+        """The ledger's own rows are the ones the missing arm would strand."""
+        art = json.loads(json.dumps(artifact()))
+        for r in art["rungs"]:
+            if r["id"].startswith("tier-1m"):
+                r["arms"].pop("forge", None)
+        rows = forge.render_ledger(art, phases())
+        self.assertIn("an arm is missing from this rung", rows)
+        problems = forge.problems_for(art, phases(), None)
+        self.assertTrue(any("no forge row" in p for p in problems), problems)
+
     def test_a_prior_from_another_rustc_fails_even_without_the_new_identity(self):
         """An older artifact names its rustc in the -vV line, not in arm_identity."""
         prior = json.loads(json.dumps(forge.read_json(forge.PRIOR)))

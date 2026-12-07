@@ -54,7 +54,7 @@ Both arms ran the same rustc, so the backend's version lock is not a difference 
 columns are the byte counts the two backends produced for the same source.
 
 Every row here is a clean compile on the CI runner, which holds all six rungs in one session. The
-measurement device cannot: a re-measure of its four rungs was OOM-killed at load 7 while another
+measurement device cannot: a re-measure of the rungs it can hold was OOM-killed at load 7 while
 build ran, so its earlier rows are kept in `results/device-*.json` and are not published here until
 they can be re-taken beside the pin. That is the host's answer, not the competitor's.
 
@@ -109,7 +109,7 @@ reader can check both rows against both files.
 | `tier-50k` | ci | rustc | 625.3 | 610.3 | 2.5 % |
 | `tier-50k` | ci | forge | 589.9 | 591.2 | -0.2 % |
 | `tier-100k` | ci | rustc | 1,026.6 | 1,001.6 | 2.5 % |
-| `tier-100k` | ci | forge | 982.0 | 982.3 | -0.0 % |
+| `tier-100k` | ci | forge | 982.0 | 982.3 | 0.0 % |
 | `tier-250k` | ci | rustc | 2,152.8 | 2,220.4 | -3.0 % |
 | `tier-250k` | ci | forge | 2,139.5 | 2,149.4 | -0.5 % |
 | `tier-500k` | ci | rustc | 4,062.7 | 4,173.2 | -2.6 % |
@@ -203,7 +203,9 @@ python3 scripts/phase.py run --tiers 250k --merge   # the decomposition at one r
 different sources or ran different flags, a peak that is not its own curve's maximum, a curve
 or pass table whose sha256 moved, an install that is not `pin.json`'s, a pass table that does
 not say how many rows it dropped, a prose figure no block holds whether it is written as a
-decimal, a whole percentage or in words, a repeat row with no prior reading in
-`results/forge-prior.json` or a row that carries its own prior, and a block whose text differs
-from the artifact by one character. `harness/tests/test_forge.py` runs it inside
+decimal, a whole percentage or in words, a count of rungs the artifact does not carry, a
+repeat row with no prior reading in `results/forge-prior.json`, a repeat row this run did not
+measure, two readings identical to the kilobyte, or a row that carries its own prior, a phase
+run on a rustc that is not the pin, and a block whose text differs from the artifact by one
+character. `harness/tests/test_forge.py` runs it inside
 `./busty selftest`, and edits one published figure at a time to require that it fails.
