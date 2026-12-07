@@ -394,6 +394,10 @@ def measure_process(cmd, cwd, env, curve_path, timeout_s, label="build"):
         "exit": exit_code,
         "timed_out": timed_out,
         "wall_s": wall_s,
+        # CPU seconds from the same `wait4` that gives `ru_maxrss`. Wall time on
+        # a busy host is an observation, but user+sys time is what the compiler
+        # spent and does not move with the load it shared the box with.
+        "cpu_s": round(ru.ru_utime + ru.ru_stime, 2),
         "samples": got["samples"],
         "ru_maxrss_kb": ru.ru_maxrss,
         "gnu_time_maxrss_kb": tv_maxrss_kb,

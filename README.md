@@ -170,6 +170,15 @@ Each window has its own directory: [ast-window](experiments/ast-window),
 is [frontend-1m](experiments/frontend-1m). Inside the codegen window, the codegen-unit split's own
 duplication is 53.1% of the one-worker IR increment, 1,955.8 MB of 3,685.5 MB (CG-2).
 
+## The half a backend swap cannot reach
+
+A competitor already ships the smaller half of this: [Forge](https://github.com/0xtlt/forge) replaces
+rustc's codegen backend and keeps rustc's front end, which is the half that holds most of the peak.
+We measured it on our own ladder instead of their benchmarks — [experiments/forge](experiments/forge),
+both arms on one rustc, the denominator's instrument unchanged — and two readings of each arm say the
+same thing: a backend makes codegen cheaper and does not move what the front end already holds. That
+front half is what this rebuild exists to remove.
+
 ## What the rebuild is
 
 - **The store** ([experiments/flat-store](experiments/flat-store)). Every tree in typed arenas
@@ -288,6 +297,7 @@ python3 scripts/compiler_slice.py --check                            # the slice
 python3 scripts/check_compiler_budget.py --mutate                    # the architecture budget
 python3 scripts/check_compat_claims.py --mutate                      # the compatibility inventory
 python3 scripts/check_1m_baseline.py --mutate --json                 # the 1M baseline page
+python3 experiments/forge/scripts/forge_measure.py check             # the backend-swap comparison
 ```
 
 Each of those exits 0 and reports `ok`. The `--mutate` checks flip published numbers one at a time and

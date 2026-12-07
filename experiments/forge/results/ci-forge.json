@@ -1,0 +1,999 @@
+{
+  "experiment": "denominator",
+  "compiler": {
+    "env": "RUSTC",
+    "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+    "toolchain": "1.99.1",
+    "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)"
+  },
+  "pin": {
+    "release": "v0.1.6",
+    "release_commit": "e137e6c5d8e50e07982987e643af1f3994797a68",
+    "plugin_sha256": "4d55384fa114ef3662a46f26177e0f0a6eef403cecb9119b014164c93a23623f",
+    "rustc": "1.99.1",
+    "rustc_commit": "58cf8f9c3"
+  },
+  "hosts": [
+    {
+      "label": "ci-forge",
+      "hostname": "runnervmdxvd2",
+      "kernel": "7.0.0-1020-azure",
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "threads": 4,
+      "mem_total_kb": 16367500,
+      "mem_available_kb_at_start": 14814748,
+      "mem_ceiling_kb": 15318924,
+      "noise": {
+        "level": "busy",
+        "claimable": false,
+        "flags": [
+          "load 2.08 on 4 threads (0.52x); other work is running"
+        ],
+        "load": {
+          "load1": 2.08,
+          "load5": 0.91,
+          "load15": 0.35,
+          "threads": 4,
+          "normalized": 0.52
+        }
+      },
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+        "host": "x86_64-unknown-linux-gnu",
+        "llvm": null
+      }
+    }
+  ],
+  "rungs": [
+    {
+      "exit": 0,
+      "timed_out": false,
+      "wall_s": 0.36,
+      "cpu_s": 0.4,
+      "samples": 39,
+      "ru_maxrss_kb": 284044,
+      "gnu_time_maxrss_kb": 284044,
+      "curve": {
+        "path": "../forge/curves/ci-forge-tier-10k.csv",
+        "sha256": "46156c054d01557cc5bf10408dbf467ada55cedfd56fc083643b56714616534e",
+        "interval_ms": 10,
+        "samples": 39,
+        "t_end_ms": 354.4
+      },
+      "peaks": {
+        "sum_vmhwm_kb": 285672,
+        "tree_pss_kb": 280862,
+        "tree_rss_kb": 284656,
+        "at_pss": {
+          "t_ms": 302.0,
+          "rss_kb": 284656,
+          "pss_kb": 280862,
+          "hwm_kb": 284764,
+          "procs": 2,
+          "top_pss_kb": 280697,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_10k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        },
+        "at_vmhwm": {
+          "t_ms": 316.8,
+          "rss_kb": 198760,
+          "pss_kb": 194906,
+          "hwm_kb": 285672,
+          "procs": 2,
+          "top_pss_kb": 194741,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_10k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        }
+      },
+      "single_process": {
+        "pid": 3135,
+        "kb": 280697,
+        "label": {
+          "comm": "rustc",
+          "crate": "fixture_tier_10k",
+          "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+        }
+      },
+      "stderr_tail": "",
+      "stdout_tail": "",
+      "id": "tier-10k",
+      "kind": "fixture",
+      "lines": 10000,
+      "source": {
+        "sha256": "9a465fef09b937bd28c9d7d66e4837628cc5e7026887957b622ee9db052eb8ef",
+        "files": 86,
+        "lines": 10000
+      },
+      "command": [
+        "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "--edition",
+        "2024",
+        "--crate-name",
+        "fixture_tier_10k",
+        "--crate-type",
+        "lib",
+        "/home/runner/work/_temp/forge/forge/fixture/tier-10k/src/lib.rs",
+        "-o",
+        "/home/runner/work/_temp/forge/forge/out/tier-10k/fixture_tier-10k.rlib"
+      ],
+      "cwd": "/home/runner/work/bustycom/bustycom",
+      "jobs": 1,
+      "bytes": {
+        "total": 6545028,
+        "by_ext": {
+          ".rlib": 6545028
+        }
+      },
+      "rustc": {
+        "invocations": 1,
+        "crates": [
+          {
+            "crate": "fixture_tier_10k",
+            "arm": "fixture",
+            "peak_kb": 284044,
+            "wall_ms": 360.0,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "4864b3b67a0d9742",
+            "calls": 1,
+            "exit": 0
+          }
+        ],
+        "crate_peak_sum_kb": 284044,
+        "crate_set_sha256": "60f80e65ecf04c5a7c5869fdade2b7a45cd0c84c917c274fd70ae1300ab44515"
+      },
+      "deps": {
+        "lock_packages": null,
+        "unique_names": null
+      },
+      "host": "ci-forge",
+      "prior": [],
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "toolchain": "1.99.1"
+      },
+      "derived": {
+        "tree_pss_mib": 274.3,
+        "sum_vmhwm_mib": 279.0,
+        "tree_rss_mib": 278.0,
+        "kib_per_line_tree_pss": 28.086,
+        "kib_per_line_sum_vmhwm": 28.567,
+        "crate_peak_sum_mib": 277.4,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 1.2
+      },
+      "identity": {
+        "id": "tier-10k",
+        "kind": "fixture",
+        "lines": 10000,
+        "command": [
+          "forge_rustc.sh",
+          "--edition",
+          "2024",
+          "--crate-name",
+          "fixture_tier_10k",
+          "--crate-type",
+          "lib"
+        ],
+        "arm": null,
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "source_sha256": "9a465fef09b937bd28c9d7d66e4837628cc5e7026887957b622ee9db052eb8ef"
+      },
+      "fingerprint": "4c3b9ae23b78ecc6b2de80dbba2db07ea200d72ab8b60774c4c784112a98d2a6",
+      "crosscheck": {
+        "wait4_ru_maxrss_kb": 284044,
+        "gnu_time_maxrss_kb": 284044,
+        "sampler_largest_process_kb": 280697,
+        "delta_pct": 1.2,
+        "basis": "gnu time -v on the same run"
+      },
+      "fits": {
+        "verdict": "fits",
+        "ceiling_kb": 15318924,
+        "headroom_kb": 15038062,
+        "peak_over_ceiling_pct": 1.8
+      }
+    },
+    {
+      "exit": 0,
+      "timed_out": false,
+      "wall_s": 2.07,
+      "cpu_s": 2.27,
+      "samples": 148,
+      "ru_maxrss_kb": 611700,
+      "gnu_time_maxrss_kb": 611700,
+      "curve": {
+        "path": "../forge/curves/ci-forge-tier-50k.csv",
+        "sha256": "90f868976fff00877de9f649b70d2988976ab937732471db9946d892ba841643",
+        "interval_ms": 10,
+        "samples": 148,
+        "t_end_ms": 2062.1
+      },
+      "peaks": {
+        "sum_vmhwm_kb": 613332,
+        "tree_pss_kb": 604026,
+        "tree_rss_kb": 607824,
+        "at_pss": {
+          "t_ms": 1797.9,
+          "rss_kb": 607824,
+          "pss_kb": 604026,
+          "hwm_kb": 613332,
+          "procs": 2,
+          "top_pss_kb": 603857,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_50k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        },
+        "at_vmhwm": {
+          "t_ms": 1797.9,
+          "rss_kb": 607824,
+          "pss_kb": 604026,
+          "hwm_kb": 613332,
+          "procs": 2,
+          "top_pss_kb": 603857,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_50k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        }
+      },
+      "single_process": {
+        "pid": 3159,
+        "kb": 603857,
+        "label": {
+          "comm": "rustc",
+          "crate": "fixture_tier_50k",
+          "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+        }
+      },
+      "stderr_tail": "",
+      "stdout_tail": "",
+      "id": "tier-50k",
+      "kind": "fixture",
+      "lines": 50000,
+      "source": {
+        "sha256": "cdd160ea1136baa3ad41bbe57b17d450b33b9902a4855823c0241881ec87e7d2",
+        "files": 430,
+        "lines": 50000
+      },
+      "command": [
+        "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "--edition",
+        "2024",
+        "--crate-name",
+        "fixture_tier_50k",
+        "--crate-type",
+        "lib",
+        "/home/runner/work/_temp/forge/forge/fixture/tier-50k/src/lib.rs",
+        "-o",
+        "/home/runner/work/_temp/forge/forge/out/tier-50k/fixture_tier-50k.rlib"
+      ],
+      "cwd": "/home/runner/work/bustycom/bustycom",
+      "jobs": 1,
+      "bytes": {
+        "total": 34222752,
+        "by_ext": {
+          ".rlib": 34222752
+        }
+      },
+      "rustc": {
+        "invocations": 1,
+        "crates": [
+          {
+            "crate": "fixture_tier_50k",
+            "arm": "fixture",
+            "peak_kb": 611700,
+            "wall_ms": 2070.0,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "23c982653602477b",
+            "calls": 1,
+            "exit": 0
+          }
+        ],
+        "crate_peak_sum_kb": 611700,
+        "crate_set_sha256": "c07d33e1a987c7a8aaf908a6f3fa256b5eaa0992f37a6a710d02e3b268e28df0"
+      },
+      "deps": {
+        "lock_packages": null,
+        "unique_names": null
+      },
+      "host": "ci-forge",
+      "prior": [],
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "toolchain": "1.99.1"
+      },
+      "derived": {
+        "tree_pss_mib": 589.9,
+        "sum_vmhwm_mib": 599.0,
+        "tree_rss_mib": 593.6,
+        "kib_per_line_tree_pss": 12.081,
+        "kib_per_line_sum_vmhwm": 12.267,
+        "crate_peak_sum_mib": 597.4,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 1.3
+      },
+      "identity": {
+        "id": "tier-50k",
+        "kind": "fixture",
+        "lines": 50000,
+        "command": [
+          "forge_rustc.sh",
+          "--edition",
+          "2024",
+          "--crate-name",
+          "fixture_tier_50k",
+          "--crate-type",
+          "lib"
+        ],
+        "arm": null,
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "source_sha256": "cdd160ea1136baa3ad41bbe57b17d450b33b9902a4855823c0241881ec87e7d2"
+      },
+      "fingerprint": "348d700e298045c6f4147b434dbc08a43280ab0629c189b6674664a2bf629e02",
+      "crosscheck": {
+        "wait4_ru_maxrss_kb": 611700,
+        "gnu_time_maxrss_kb": 611700,
+        "sampler_largest_process_kb": 603857,
+        "delta_pct": 1.3,
+        "basis": "gnu time -v on the same run"
+      },
+      "fits": {
+        "verdict": "fits",
+        "ceiling_kb": 15318924,
+        "headroom_kb": 14714898,
+        "peak_over_ceiling_pct": 3.9
+      }
+    },
+    {
+      "exit": 0,
+      "timed_out": false,
+      "wall_s": 4.66,
+      "cpu_s": 5.06,
+      "samples": 249,
+      "ru_maxrss_kb": 1014644,
+      "gnu_time_maxrss_kb": 1014644,
+      "curve": {
+        "path": "../forge/curves/ci-forge-tier-100k.csv",
+        "sha256": "8836c40d221d97c65c71bc6f66b5ea61d9ddfd3224ec37cc2e081ec585fad8a4",
+        "interval_ms": 10,
+        "samples": 249,
+        "t_end_ms": 4657.3
+      },
+      "peaks": {
+        "sum_vmhwm_kb": 1016272,
+        "tree_pss_kb": 1005531,
+        "tree_rss_kb": 1009448,
+        "at_pss": {
+          "t_ms": 4093.9,
+          "rss_kb": 1009288,
+          "pss_kb": 1005531,
+          "hwm_kb": 1016272,
+          "procs": 2,
+          "top_pss_kb": 1005366,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_100k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        },
+        "at_vmhwm": {
+          "t_ms": 4093.9,
+          "rss_kb": 1009288,
+          "pss_kb": 1005531,
+          "hwm_kb": 1016272,
+          "procs": 2,
+          "top_pss_kb": 1005366,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_100k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        }
+      },
+      "single_process": {
+        "pid": 3192,
+        "kb": 1005366,
+        "label": {
+          "comm": "rustc",
+          "crate": "fixture_tier_100k",
+          "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+        }
+      },
+      "stderr_tail": "",
+      "stdout_tail": "",
+      "id": "tier-100k",
+      "kind": "fixture",
+      "lines": 100000,
+      "source": {
+        "sha256": "1fcab5ee666e5f592b2b035721bdb5069c9dc9fc9499ddd050374805d51126b3",
+        "files": 858,
+        "lines": 100000
+      },
+      "command": [
+        "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "--edition",
+        "2024",
+        "--crate-name",
+        "fixture_tier_100k",
+        "--crate-type",
+        "lib",
+        "/home/runner/work/_temp/forge/forge/fixture/tier-100k/src/lib.rs",
+        "-o",
+        "/home/runner/work/_temp/forge/forge/out/tier-100k/fixture_tier-100k.rlib"
+      ],
+      "cwd": "/home/runner/work/bustycom/bustycom",
+      "jobs": 1,
+      "bytes": {
+        "total": 68994510,
+        "by_ext": {
+          ".rlib": 68994510
+        }
+      },
+      "rustc": {
+        "invocations": 1,
+        "crates": [
+          {
+            "crate": "fixture_tier_100k",
+            "arm": "fixture",
+            "peak_kb": 1014644,
+            "wall_ms": 4660.0,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "cfe8a1366155ddf0",
+            "calls": 1,
+            "exit": 0
+          }
+        ],
+        "crate_peak_sum_kb": 1014644,
+        "crate_set_sha256": "808e08a2beafd3da5cd39c1ed06d9f6ad788890285929a478c1e7a2692cba4c8"
+      },
+      "deps": {
+        "lock_packages": null,
+        "unique_names": null
+      },
+      "host": "ci-forge",
+      "prior": [],
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "toolchain": "1.99.1"
+      },
+      "derived": {
+        "tree_pss_mib": 982.0,
+        "sum_vmhwm_mib": 992.5,
+        "tree_rss_mib": 985.8,
+        "kib_per_line_tree_pss": 10.055,
+        "kib_per_line_sum_vmhwm": 10.163,
+        "crate_peak_sum_mib": 990.9,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 0.9
+      },
+      "identity": {
+        "id": "tier-100k",
+        "kind": "fixture",
+        "lines": 100000,
+        "command": [
+          "forge_rustc.sh",
+          "--edition",
+          "2024",
+          "--crate-name",
+          "fixture_tier_100k",
+          "--crate-type",
+          "lib"
+        ],
+        "arm": null,
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "source_sha256": "1fcab5ee666e5f592b2b035721bdb5069c9dc9fc9499ddd050374805d51126b3"
+      },
+      "fingerprint": "e09e9f00a9ec48deb19aac077d27d676af9ebca1b1914b339a970155f1f4e9af",
+      "crosscheck": {
+        "wait4_ru_maxrss_kb": 1014644,
+        "gnu_time_maxrss_kb": 1014644,
+        "sampler_largest_process_kb": 1005366,
+        "delta_pct": 0.9,
+        "basis": "gnu time -v on the same run"
+      },
+      "fits": {
+        "verdict": "fits",
+        "ceiling_kb": 15318924,
+        "headroom_kb": 14313393,
+        "peak_over_ceiling_pct": 6.6
+      }
+    },
+    {
+      "exit": 0,
+      "timed_out": false,
+      "wall_s": 11.97,
+      "cpu_s": 12.97,
+      "samples": 422,
+      "ru_maxrss_kb": 2213668,
+      "gnu_time_maxrss_kb": 2213668,
+      "curve": {
+        "path": "../forge/curves/ci-forge-tier-250k.csv",
+        "sha256": "437d3fb31a3ad5a894bac2b81e173fef435e780262b646ff725db693fa6093f7",
+        "interval_ms": 10,
+        "samples": 422,
+        "t_end_ms": 11962.1
+      },
+      "peaks": {
+        "sum_vmhwm_kb": 2215300,
+        "tree_pss_kb": 2190866,
+        "tree_rss_kb": 2194148,
+        "at_pss": {
+          "t_ms": 10338.8,
+          "rss_kb": 2194148,
+          "pss_kb": 2190866,
+          "hwm_kb": 2214316,
+          "procs": 2,
+          "top_pss_kb": 2190697,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_250k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        },
+        "at_vmhwm": {
+          "t_ms": 10437.7,
+          "rss_kb": 2168840,
+          "pss_kb": 2101406,
+          "hwm_kb": 2215300,
+          "procs": 2,
+          "top_pss_kb": 2101237,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_250k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        }
+      },
+      "single_process": {
+        "pid": 3226,
+        "kb": 2190697,
+        "label": {
+          "comm": "rustc",
+          "crate": "fixture_tier_250k",
+          "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+        }
+      },
+      "stderr_tail": "",
+      "stdout_tail": "",
+      "id": "tier-250k",
+      "kind": "fixture",
+      "lines": 250000,
+      "source": {
+        "sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7",
+        "files": 2144,
+        "lines": 250000
+      },
+      "command": [
+        "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "--edition",
+        "2024",
+        "--crate-name",
+        "fixture_tier_250k",
+        "--crate-type",
+        "lib",
+        "/home/runner/work/_temp/forge/forge/fixture/tier-250k/src/lib.rs",
+        "-o",
+        "/home/runner/work/_temp/forge/forge/out/tier-250k/fixture_tier-250k.rlib"
+      ],
+      "cwd": "/home/runner/work/bustycom/bustycom",
+      "jobs": 1,
+      "bytes": {
+        "total": 179883448,
+        "by_ext": {
+          ".rlib": 179883448
+        }
+      },
+      "rustc": {
+        "invocations": 1,
+        "crates": [
+          {
+            "crate": "fixture_tier_250k",
+            "arm": "fixture",
+            "peak_kb": 2213668,
+            "wall_ms": 11970.0,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "d2c4d9ec3ee2fcae",
+            "calls": 1,
+            "exit": 0
+          }
+        ],
+        "crate_peak_sum_kb": 2213668,
+        "crate_set_sha256": "cdd8a0d92acb287567788b6e1b545579c7345273a2a76013f579557d9a8e12bc"
+      },
+      "deps": {
+        "lock_packages": null,
+        "unique_names": null
+      },
+      "host": "ci-forge",
+      "prior": [],
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "toolchain": "1.99.1"
+      },
+      "derived": {
+        "tree_pss_mib": 2139.5,
+        "sum_vmhwm_mib": 2163.4,
+        "tree_rss_mib": 2142.7,
+        "kib_per_line_tree_pss": 8.763,
+        "kib_per_line_sum_vmhwm": 8.861,
+        "crate_peak_sum_mib": 2161.8,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 1.0
+      },
+      "identity": {
+        "id": "tier-250k",
+        "kind": "fixture",
+        "lines": 250000,
+        "command": [
+          "forge_rustc.sh",
+          "--edition",
+          "2024",
+          "--crate-name",
+          "fixture_tier_250k",
+          "--crate-type",
+          "lib"
+        ],
+        "arm": null,
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "source_sha256": "addcff03c390f1d6417843169eccfc6367b2eb9e7efe6ba699f00fe1217e4be7"
+      },
+      "fingerprint": "b6414d67134ed4bafb86c60b7f907e78960412004f1acbcae3b88823164d262e",
+      "crosscheck": {
+        "wait4_ru_maxrss_kb": 2213668,
+        "gnu_time_maxrss_kb": 2213668,
+        "sampler_largest_process_kb": 2190697,
+        "delta_pct": 1.0,
+        "basis": "gnu time -v on the same run"
+      },
+      "fits": {
+        "verdict": "fits",
+        "ceiling_kb": 15318924,
+        "headroom_kb": 13128058,
+        "peak_over_ceiling_pct": 14.3
+      }
+    },
+    {
+      "exit": 0,
+      "timed_out": false,
+      "wall_s": 25.16,
+      "cpu_s": 27.4,
+      "samples": 568,
+      "ru_maxrss_kb": 4191788,
+      "gnu_time_maxrss_kb": 4191788,
+      "curve": {
+        "path": "../forge/curves/ci-forge-tier-500k.csv",
+        "sha256": "7cef903c5ad96dac4c26b7128e3d7d7d3cbd7dade2ee7eee867f0a679ff999cb",
+        "interval_ms": 10,
+        "samples": 568,
+        "t_end_ms": 25151.4
+      },
+      "peaks": {
+        "sum_vmhwm_kb": 4193420,
+        "tree_pss_kb": 4160391,
+        "tree_rss_kb": 4164200,
+        "at_pss": {
+          "t_ms": 21890.9,
+          "rss_kb": 4164200,
+          "pss_kb": 4160391,
+          "hwm_kb": 4188512,
+          "procs": 2,
+          "top_pss_kb": 4160222,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_500k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        },
+        "at_vmhwm": {
+          "t_ms": 22125.1,
+          "rss_kb": 4153512,
+          "pss_kb": 3945303,
+          "hwm_kb": 4193420,
+          "procs": 2,
+          "top_pss_kb": 3945134,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_500k",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        }
+      },
+      "single_process": {
+        "pid": 3275,
+        "kb": 4160222,
+        "label": {
+          "comm": "rustc",
+          "crate": "fixture_tier_500k",
+          "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+        }
+      },
+      "stderr_tail": "",
+      "stdout_tail": "",
+      "id": "tier-500k",
+      "kind": "fixture",
+      "lines": 500000,
+      "source": {
+        "sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed",
+        "files": 4287,
+        "lines": 500000
+      },
+      "command": [
+        "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "--edition",
+        "2024",
+        "--crate-name",
+        "fixture_tier_500k",
+        "--crate-type",
+        "lib",
+        "/home/runner/work/_temp/forge/forge/fixture/tier-500k/src/lib.rs",
+        "-o",
+        "/home/runner/work/_temp/forge/forge/out/tier-500k/fixture_tier-500k.rlib"
+      ],
+      "cwd": "/home/runner/work/bustycom/bustycom",
+      "jobs": 1,
+      "bytes": {
+        "total": 361587476,
+        "by_ext": {
+          ".rlib": 361587476
+        }
+      },
+      "rustc": {
+        "invocations": 1,
+        "crates": [
+          {
+            "crate": "fixture_tier_500k",
+            "arm": "fixture",
+            "peak_kb": 4191788,
+            "wall_ms": 25160.0,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "8cdf4b18f3da5112",
+            "calls": 1,
+            "exit": 0
+          }
+        ],
+        "crate_peak_sum_kb": 4191788,
+        "crate_set_sha256": "04b67ee716d3a08566289525c2572653bcfd46c8df5d1cdbff06024c10b9c471"
+      },
+      "deps": {
+        "lock_packages": null,
+        "unique_names": null
+      },
+      "host": "ci-forge",
+      "prior": [],
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "toolchain": "1.99.1"
+      },
+      "derived": {
+        "tree_pss_mib": 4062.9,
+        "sum_vmhwm_mib": 4095.1,
+        "tree_rss_mib": 4066.6,
+        "kib_per_line_tree_pss": 8.321,
+        "kib_per_line_sum_vmhwm": 8.387,
+        "crate_peak_sum_mib": 4093.5,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 0.8
+      },
+      "identity": {
+        "id": "tier-500k",
+        "kind": "fixture",
+        "lines": 500000,
+        "command": [
+          "forge_rustc.sh",
+          "--edition",
+          "2024",
+          "--crate-name",
+          "fixture_tier_500k",
+          "--crate-type",
+          "lib"
+        ],
+        "arm": null,
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "source_sha256": "20524a3ee682a46da93c8ab7d76cb8d5058f45f15733f8a4c8193d446669b9ed"
+      },
+      "fingerprint": "b752a19172ef0e35d7bcb03d8598c97bf4d43cc4efd92d40c736ac97b15f5bd0",
+      "crosscheck": {
+        "wait4_ru_maxrss_kb": 4191788,
+        "gnu_time_maxrss_kb": 4191788,
+        "sampler_largest_process_kb": 4160222,
+        "delta_pct": 0.8,
+        "basis": "gnu time -v on the same run"
+      },
+      "fits": {
+        "verdict": "fits",
+        "ceiling_kb": 15318924,
+        "headroom_kb": 11158533,
+        "peak_over_ceiling_pct": 27.2
+      }
+    },
+    {
+      "exit": 0,
+      "timed_out": false,
+      "wall_s": 54.52,
+      "cpu_s": 58.51,
+      "samples": 728,
+      "ru_maxrss_kb": 8165236,
+      "gnu_time_maxrss_kb": 8165236,
+      "curve": {
+        "path": "../forge/curves/ci-forge-tier-1m.csv",
+        "sha256": "0b450a1b1bfaf48b1bf2c765a02ee40e9ceb87e64ead20d3c87d9d24dd403640",
+        "interval_ms": 10,
+        "samples": 728,
+        "t_end_ms": 54509.1
+      },
+      "peaks": {
+        "sum_vmhwm_kb": 8166868,
+        "tree_pss_kb": 8093103,
+        "tree_rss_kb": 8119368,
+        "at_pss": {
+          "t_ms": 46338.2,
+          "rss_kb": 8096808,
+          "pss_kb": 8093103,
+          "hwm_kb": 8126404,
+          "procs": 2,
+          "top_pss_kb": 8092935,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_1m",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        },
+        "at_vmhwm": {
+          "t_ms": 46524.6,
+          "rss_kb": 8078988,
+          "pss_kb": 8082027,
+          "hwm_kb": 8166868,
+          "procs": 2,
+          "top_pss_kb": 8081859,
+          "top": {
+            "comm": "rustc",
+            "crate": "fixture_tier_1m",
+            "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+          }
+        }
+      },
+      "single_process": {
+        "pid": 3324,
+        "kb": 8092935,
+        "label": {
+          "comm": "rustc",
+          "crate": "fixture_tier_1m",
+          "argv_head": "/home/runner/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc -Zcodegen-backend=/home/runner/.capy/work/forg"
+        }
+      },
+      "stderr_tail": "",
+      "stdout_tail": "",
+      "id": "tier-1m",
+      "kind": "fixture",
+      "lines": 1000000,
+      "source": {
+        "sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1",
+        "files": 8570,
+        "lines": 1000000
+      },
+      "command": [
+        "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "--edition",
+        "2024",
+        "--crate-name",
+        "fixture_tier_1m",
+        "--crate-type",
+        "lib",
+        "/home/runner/work/_temp/forge/forge/fixture/tier-1m/src/lib.rs",
+        "-o",
+        "/home/runner/work/_temp/forge/forge/out/tier-1m/fixture_tier-1m.rlib"
+      ],
+      "cwd": "/home/runner/work/bustycom/bustycom",
+      "jobs": 1,
+      "bytes": {
+        "total": 721655270,
+        "by_ext": {
+          ".rlib": 721655270
+        }
+      },
+      "rustc": {
+        "invocations": 1,
+        "crates": [
+          {
+            "crate": "fixture_tier_1m",
+            "arm": "fixture",
+            "peak_kb": 8165236,
+            "wall_ms": 54520.0,
+            "opt": null,
+            "types": [
+              "lib"
+            ],
+            "argv_sha": "98d6c6b4e9805f3c",
+            "calls": 1,
+            "exit": 0
+          }
+        ],
+        "crate_peak_sum_kb": 8165236,
+        "crate_set_sha256": "41e899fbb26ad2e937002f2369de125ea26e6c8dd231930ae6d57028cde5a318"
+      },
+      "deps": {
+        "lock_packages": null,
+        "unique_names": null
+      },
+      "host": "ci-forge",
+      "prior": [],
+      "compiler": {
+        "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "path": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+        "toolchain": "1.99.1"
+      },
+      "derived": {
+        "tree_pss_mib": 7903.4,
+        "sum_vmhwm_mib": 7975.5,
+        "tree_rss_mib": 7929.1,
+        "kib_per_line_tree_pss": 8.093,
+        "kib_per_line_sum_vmhwm": 8.167,
+        "crate_peak_sum_mib": 7973.9,
+        "crates_compiled": 1,
+        "crosscheck_delta_pct": 0.9
+      },
+      "identity": {
+        "id": "tier-1m",
+        "kind": "fixture",
+        "lines": 1000000,
+        "command": [
+          "forge_rustc.sh",
+          "--edition",
+          "2024",
+          "--crate-name",
+          "fixture_tier_1m",
+          "--crate-type",
+          "lib"
+        ],
+        "arm": null,
+        "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+        "source_sha256": "106f0e23db23b3417734abad5e69f3891879c31f9a2efb30072a86f2096175b1"
+      },
+      "fingerprint": "87c141bde14dd4c9da4461677f722784b4462c28518f5c5ce1b945aa673f9d50",
+      "crosscheck": {
+        "wait4_ru_maxrss_kb": 8165236,
+        "gnu_time_maxrss_kb": 8165236,
+        "sampler_largest_process_kb": 8092935,
+        "delta_pct": 0.9,
+        "basis": "gnu time -v on the same run"
+      },
+      "fits": {
+        "verdict": "fits",
+        "ceiling_kb": 15318924,
+        "headroom_kb": 7225821,
+        "peak_over_ceiling_pct": 52.8
+      }
+    }
+  ]
+}
