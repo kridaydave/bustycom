@@ -325,6 +325,13 @@ pub enum TySrc {
     /// `&T` / `&mut T`. Only an ADT pointee is accepted; anything else is carried
     /// as [`TySrc::Unsupported`] with the source's own spelling.
     Ref { mutable: bool, of: Box<TySrc> },
+    /// `[T; N]`, by value. The length is the literal the source wrote: a length
+    /// that is not an integer literal (`[T; LEN]`, `[T; 2 + 1]`) is a const
+    /// evaluation this build does not do, and it is refused by name rather than
+    /// folded optimistically.
+    Array { elem: Box<TySrc>, len: u64 },
+    /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
+    Slice { mutable: bool, of: Box<TySrc> },
     Unsupported(String),
 }
 
@@ -343,6 +350,9 @@ impl TySrc {
             }
             TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
+            TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
+            TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -446,6 +456,24 @@ pub enum ExprKind {
     /// `&place` / `&mut place`. The operand must be a place; a borrow of a
     /// temporary is refused by name rather than given a lifetime it does not have.
     Ref { mutable: bool, inner: Box<ExprTree> },
+    /// `[a, b, c]`: every element written out.
+    Array { elements: Vec<ExprTree> },
+    /// `[value; len]`: one value repeated. `len_span` is where the refusal names
+    /// a length this build cannot fold.
+    Repeat { value: Box<ExprTree>, len: Box<ExprTree>, len_span: Span },
+    /// `base[index]`. The index is an integer expression or a range, and which
+    /// of the two it is decides whether the result is an element or a subslice.
+    Index { base: Box<ExprTree>, index: Box<ExprTree> },
+    /// `a..b`, `a..=b`, `a..`, `..b`, `..`. A range is not a value here: it is
+    /// read where it means something, by a `for` loop or an index.
+    Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
+    /// `for pattern in iter { body }`. The pattern is a binding `i`/`mut i`, or
+    /// `_` for an element the body ignores.
+    For {
+        binding: Option<(String, Span, bool)>,
+        iter: Box<ExprTree>,
+        body: BodyTree,
+    },
     /// `receiver.name(args…)`.
     MethodCall { receiver: Box<ExprTree>, name: String, name_span: Span, args: Vec<ExprTree> },
     /// `match scrutinee { pattern => body, … }`.
@@ -1369,9 +1397,28 @@ fn ty_src(ty: &syn::Type) -> TySrc {
         // `&T` / `&mut T`. What the pointee may be is registration's question: a
         // parameter and an applied type are both refutable there, an unsupported
         // type is refused by the type itself.
-        syn::Type::Reference(reference) => TySrc::Ref {
-            mutable: reference.mutability.is_some(),
-            of: Box::new(ty_src(&reference.elem)),
+        syn::Type::Reference(reference) => {
+            // `&[T]` is a slice, not a reference to one: this compiler's slice
+            // type is the fat pointer itself, so the two are one shape here.
+            if let syn::Type::Slice(slice) = &*reference.elem {
+                return TySrc::Slice {
+                    mutable: reference.mutability.is_some(),
+                    of: Box::new(ty_src(&slice.elem)),
+                };
+            }
+            TySrc::Ref {
+                mutable: reference.mutability.is_some(),
+                of: Box::new(ty_src(&reference.elem)),
+            }
+        }
+        // `[T; N]`. The length has to be an integer literal: a constant length is
+        // a const evaluation this build refuses by name rather than guesses.
+        syn::Type::Array(array) => match &array.len {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => match int.base10_parse::<u64>() {
+                Ok(len) => TySrc::Array { elem: Box::new(ty_src(&array.elem)), len },
+                Err(_) => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+            },
+            _ => TySrc::Unsupported(format!("the type `{}` (an array length that is not an integer literal)", quote::quote!(#ty))),
         },
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
@@ -1785,6 +1832,57 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             None => ExprKind::NotAValue,
         },
         syn::Expr::Macro(mac) => macro_expr(&mac.mac, lines, file),
+        syn::Expr::Array(array) => ExprKind::Array {
+            elements: array.elems.iter().map(|element| expr_tree(element, lines, file)).collect(),
+        },
+        syn::Expr::Repeat(repeat) => ExprKind::Repeat {
+            value: Box::new(expr_tree(&repeat.expr, lines, file)),
+            len: Box::new(expr_tree(&repeat.len, lines, file)),
+            len_span: lines.span_of(repeat.len.span(), file),
+        },
+        syn::Expr::Index(index) => ExprKind::Index {
+            base: Box::new(expr_tree(&index.expr, lines, file)),
+            index: Box::new(expr_tree(&index.index, lines, file)),
+        },
+        syn::Expr::Range(range) => ExprKind::Range {
+            start: range.start.as_ref().map(|bound| Box::new(expr_tree(bound, lines, file))),
+            end: range.end.as_ref().map(|bound| Box::new(expr_tree(bound, lines, file))),
+            inclusive: matches!(range.limits, syn::RangeLimits::Closed(_)),
+        },
+        syn::Expr::ForLoop(for_loop) => {
+            // A label names a loop to break out of, and dropping it would retarget
+            // the `break`; the body is refused by name like every other labelled
+            // loop in this build.
+            if let Some(label) = &for_loop.label {
+                let written = label.name.ident.to_string();
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: for … in …`)")),
+                };
+            }
+            let binding = match &*for_loop.pat {
+                syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
+                    ident.ident.to_string(),
+                    lines.span_of(ident.ident.span(), file),
+                    ident.mutability.is_some(),
+                )),
+                syn::Pat::Wild(_) => None,
+                other => {
+                    return ExprTree {
+                        span,
+                        kind: ExprKind::Unsupported(format!(
+                            "a `for` loop whose pattern is not a binding (`{}`)",
+                            quote::quote!(#other)
+                        )),
+                    };
+                }
+            };
+            ExprKind::For {
+                binding,
+                iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
+                body: block_tree(&for_loop.body, lines, file),
+            }
+        }
         other => ExprKind::Unsupported(expr_name(other)),
     };
     ExprTree { span, kind }
@@ -2163,6 +2261,28 @@ fn expand_expr(expr: &ExprTree, diags: &mut Diags, failed: &mut bool) -> ExprTre
         ExprKind::Print { format, args } => keep(ExprKind::Print {
             format: format.clone(),
             args: args.iter().map(|arg| expand_expr(arg, diags, failed)).collect(),
+        }),
+        ExprKind::Array { elements } => keep(ExprKind::Array {
+            elements: elements.iter().map(|element| expand_expr(element, diags, failed)).collect(),
+        }),
+        ExprKind::Repeat { value, len, len_span } => keep(ExprKind::Repeat {
+            value: Box::new(expand_expr(value, diags, failed)),
+            len: Box::new(expand_expr(len, diags, failed)),
+            len_span: *len_span,
+        }),
+        ExprKind::Index { base, index } => keep(ExprKind::Index {
+            base: Box::new(expand_expr(base, diags, failed)),
+            index: Box::new(expand_expr(index, diags, failed)),
+        }),
+        ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
+            start: start.as_ref().map(|bound| Box::new(expand_expr(bound, diags, failed))),
+            end: end.as_ref().map(|bound| Box::new(expand_expr(bound, diags, failed))),
+            inclusive: *inclusive,
+        }),
+        ExprKind::For { binding, iter, body } => keep(ExprKind::For {
+            binding: binding.clone(),
+            iter: Box::new(expand_expr(iter, diags, failed)),
+            body: expand_block(body, diags, failed),
         }),
         ExprKind::Int { .. }
         | ExprKind::Float { .. }

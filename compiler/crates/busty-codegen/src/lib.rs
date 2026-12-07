@@ -80,6 +80,13 @@ impl<'a> CodegenItem<'a> {
             Ty::Float(busty_store::FloatTy::F64) => "double".to_owned(),
             Ty::Unit | Ty::Never => "void".to_owned(),
             Ty::Ref { .. } => "ptr".to_owned(),
+            // An array is its length of elements back to back, and a slice is the
+            // pair rustc's fat pointer is: a data pointer and a length. LLVM's
+            // pointers are opaque here, so every slice of every element is one
+            // type.
+            Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
+            Ty::Slice { .. } => "{ ptr, i64 }".to_owned(),
+
             Ty::Adt(def) => match self.layout(def) {
                 Some(layout) if layout.is_zst() => "void".to_owned(),
                 _ => format!("%adt{def}"),
@@ -122,8 +129,14 @@ impl<'a> CodegenItem<'a> {
     fn collect_adts(&self, ty: Ty, order: &mut Vec<DefId>) {
         // A reference names its pointee's type in every `getelementptr` through it,
         // so the pointee is a type this module names even though no local holds one.
+        // An array's element is named the same way, by the `getelementptr` that
+        // walks it.
         let ty = match ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => match elem.adt() {
+                Some(def) => Ty::Adt(def),
+                None => return,
+            },
             other => other,
         };
         let Ty::Adt(def) = ty else { return };
@@ -540,6 +553,36 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
+        // The runtime checks an index and a subslice need: which panic functions
+        // this module's bodies can reach, and their definitions. They are internal
+        // to the module because every item is its own module here, and a program
+        // that never indexes emits none of them.
+        let mut panics: Vec<&'static str> = Vec::new();
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, rvalue) = statement else { continue };
+                match rvalue {
+                    Rvalue::Index { .. } => panics.push("index"),
+                    Rvalue::SliceRange { .. } => {
+                        panics.push("end");
+                        panics.push("order");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panics.sort_unstable();
+        panics.dedup();
+        if !panics.is_empty() {
+            ir.push_str("@stderr = external global ptr\n");
+            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
+            ir.push_str("declare void @exit(i32)\n");
+            for name in &panics {
+                ir.push_str(&panic_helper(name));
+            }
+            ir.push('\n');
+        }
+
         let is_main = item.symbol == "main";
         let params: Vec<String> = (0..item.mir.params)
             .map(|index| {
@@ -660,6 +703,117 @@ impl LlvmBackend {
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = load i32, ptr %{slot}\n"));
                         ir.push_str(&format!("  store i32 %{tag}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::Len(place) => {
+                        let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store i64 {len}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::ArrayLiteral(elements) => {
+                        let array_ty = item.llvm(dest_ty);
+                        let mut current = "undef".to_owned();
+                        for (index, element) in elements.iter().enumerate() {
+                            let (value, ty) = value_of(item, element, &mut temps, &mut ir)?;
+                            let temp = temps.next();
+                            ir.push_str(&format!(
+                                "  %{temp} = insertvalue {array_ty} {current}, {} {value}, {index}\n",
+                                item.llvm(ty)
+                            ));
+                            current = format!("%{temp}");
+                        }
+                        ir.push_str(&format!("  store {array_ty} {current}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::ArrayRepeat { value, len } => {
+                        let array_ty = item.llvm(dest_ty);
+                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let mut current = "undef".to_owned();
+                        for index in 0..*len {
+                            let temp = temps.next();
+                            ir.push_str(&format!(
+                                "  %{temp} = insertvalue {array_ty} {current}, {} {value}, {index}\n",
+                                item.llvm(ty)
+                            ));
+                            current = format!("%{temp}");
+                        }
+                        ir.push_str(&format!("  store {array_ty} {current}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::MakeSlice { place, .. } => {
+                        let (data, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
+                        let with_data = temps.next();
+                        ir.push_str(&format!(
+                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"
+                        ));
+                        let done = temps.next();
+                        ir.push_str(&format!(
+                            "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"
+                        ));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::SliceRange { base, start, end, inclusive } => {
+                        let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
+                        let (start_value, _) = value_of(item, start, &mut temps, &mut ir)?;
+                        let (end_value, _) = value_of(item, end, &mut temps, &mut ir)?;
+                        // An inclusive range reads one past the end it names, so the
+                        // end is stepped once here and every check below is the
+                        // half-open one.
+                        let end_value = match inclusive {
+                            true => {
+                                let stepped = temps.next();
+                                ir.push_str(&format!("  %{stepped} = add i64 {end_value}, 1\n"));
+                                format!("%{stepped}")
+                            }
+                            false => end_value,
+                        };
+                        let ordered = temps.next();
+                        ir.push_str(&format!("  %{ordered} = icmp ule i64 {start_value}, {end_value}\n"));
+                        ir.push_str(&format!("  br i1 %{ordered}, label %{ordered}.in, label %{ordered}.out\n"));
+                        ir.push_str(&format!(
+                            "{ordered}.out:\n  call void @busty_panic_slice_order(i64 {start_value}, i64 {end_value})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{ordered}.in:\n"));
+                        let inside = temps.next();
+                        ir.push_str(&format!("  %{inside} = icmp ule i64 {end_value}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{inside}, label %{inside}.in, label %{inside}.out\n"));
+                        ir.push_str(&format!(
+                            "{inside}.out:\n  call void @busty_panic_slice_end(i64 {end_value}, i64 {len})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{inside}.in:\n"));
+                        let at = temps.next();
+                        ir.push_str(&format!(
+                            "  %{at} = getelementptr inbounds {}, ptr {data}, i64 {start_value}\n",
+                            item.llvm(elem)
+                        ));
+                        let length = temps.next();
+                        ir.push_str(&format!("  %{length} = sub i64 {end_value}, {start_value}\n"));
+                        let with_data = temps.next();
+                        ir.push_str(&format!(
+                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr %{at}, 0\n"
+                        ));
+                        let done = temps.next();
+                        ir.push_str(&format!(
+                            "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 %{length}, 1\n"
+                        ));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::Index { base, index } => {
+                        let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
+                        let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
+                        let ok = temps.next();
+                        ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
+                        ir.push_str(&format!(
+                            "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{ok}.in:\n"));
+                        let element = temps.next();
+                        ir.push_str(&format!(
+                            "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
+                            item.llvm(elem)
+                        ));
+                        if item.llvm(elem) != "void" {
+                            let loaded = temps.next();
+                            ir.push_str(&format!("  %{loaded} = load {}, ptr %{element}\n", item.llvm(elem)));
+                            ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
+                        }
                     }
                     Rvalue::Use(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
@@ -818,6 +972,42 @@ impl TempCounter {
 
 /// The address of a place, and the type living there: a local's own address, then
 /// a `load ptr` for every `&` walked and a `getelementptr` for every field.
+/// A place holding an array or a slice, as the pointer to its first element and
+/// its length as an SSA `i64`. An array's length is the constant its type fixed;
+/// a slice's is the second word of its fat pointer.
+fn sequence_parts(
+    item: &CodegenItem<'_>,
+    place: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, String, Ty), String> {
+    let (pointer, ty) = place_address(item, place, temps, ir)?;
+    match ty {
+        Ty::Array { elem, len } => {
+            let data = temps.next();
+            ir.push_str(&format!(
+                "  %{data} = getelementptr inbounds {}, ptr {pointer}, i64 0, i64 0\n",
+                item.llvm(ty)
+            ));
+            Ok((format!("%{data}"), len.to_string(), elem.ty()))
+        }
+        Ty::Slice { elem, .. } => {
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr %{slot}\n"));
+            let length_slot = temps.next();
+            ir.push_str(&format!(
+                "  %{length_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 1\n"
+            ));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
+            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+        }
+        other => Err(format!("a `{}` indexed or sliced: only an array and a slice are one", other.name())),
+    }
+}
+
 fn place_address(
     item: &CodegenItem<'_>,
     place: &Place,
@@ -1073,6 +1263,34 @@ fn first_lines(text: &str, count: usize) -> String {
 
 /// One string as an LLVM `c"..."` body: bytes only, so a literal with a quote, a
 /// backslash or a non-ASCII character is escaped instead of ending the constant.
+/// The panic a failed run-time check reports, in rustc's words, written to stderr
+/// and ending the process with rustc's panic status (101). The location rustc
+/// prints before the message (`at src/main.rs:2:13`) is not here: MIR carries no
+/// spans in this build, and `compiler/corpus/README.md` names that difference
+/// rather than inventing a line number.
+fn panic_helper(kind: &str) -> String {
+    let (symbol, message) = match kind {
+        "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
+        "end" => ("busty_panic_slice_end", "range end index %lu out of range for slice of length %lu"),
+        _ => ("busty_panic_slice_order", "slice index starts at %lu but ends at %lu"),
+    };
+    let text = format!(
+        "thread 'main' panicked at '{message}'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    );
+    let escaped = escape_c_string(&text);
+    let bytes = text.len() + 1;
+    format!(
+        "@.busty.{symbol} = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
+         define internal void @{symbol}(i64 %first, i64 %second) {{\n  \
+         %err = load ptr, ptr @stderr\n  \
+         %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.{symbol}, i64 0, i64 0\n  \
+         %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt, i64 %first, i64 %second)\n  \
+         call void @exit(i32 101)\n  \
+         unreachable\n\
+         }}\n"
+    )
+}
+
 fn escape_c_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 1);
     for byte in text.as_bytes() {

@@ -35,7 +35,7 @@
 use busty_diag::{Code, Diags};
 use busty_resolve::Resolution;
 use busty_span::{Footprint, Span};
-use busty_store::{def_sig, AdtDef, AdtKind, DefId, FieldName, FnSig, IntTy, Store, Ty};
+use busty_store::{def_sig, AdtDef, AdtKind, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty};
 use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, PatTree, StmtForm, StmtTree, TySrc, UnOp};
 
 pub use busty_store::BodyId;
@@ -132,6 +132,25 @@ pub enum TExprKind {
     ReadField { base: Box<TExpr>, deref: bool, index: u32 },
     /// `&place` / `&mut place`.
     Borrow { place: TPlace, mutable: bool },
+    /// `[a, b, c]`: every element, in source order.
+    Array(Vec<TExpr>),
+    /// `[value; len]`: one value, repeated a length the checker folded.
+    Repeat { value: Box<TExpr>, len: u64 },
+    /// `base[index]`, bounds-checked at run time. `base` is a place and `index` an
+    /// integer; the element type is this expression's own type.
+    Index { base: TPlace, index: Box<TExpr> },
+    /// `&arr` / `&mut arr` as a slice: the array's place, its element, and the
+    /// length the array's type fixed.
+    MakeSlice { place: TPlace, mutable: bool, elem: ElemTy, len: u64 },
+    /// `&arr[start..end]` / `&arr[start..=end]` / `&arr[..]`: a subslice, with both
+    /// ends checked against the base's length at run time. A missing end is the
+    /// base's own length.
+    SliceRange { base: TPlace, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool, elem: ElemTy },
+    /// `for var in start..end { body }`: the counter is a local, incremented at
+    /// the head so a `continue` still steps it.
+    ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, body: TBlock },
+    /// `for var in slice { body }`: `var` is a copy of each element.
+    ForSlice { var: LocalId, slice: Box<TExpr>, body: TBlock },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
     /// A call. `callee` is the template until the body is finalised, when the
@@ -615,6 +634,15 @@ impl<'a> Checker<'a> {
                 }
                 Some(a)
             }
+            // Two arrays agree when their element and length agree. Two slices agree
+            // when their element does, and a `&mut [T]` where a `&[T]` is wanted is
+            // rustc's coercion: one LLVM type covers both.
+            (Ty::Array { elem: x, len: n }, Ty::Array { elem: y, len: m }) if x == y && n == m => Some(a),
+            (Ty::Slice { elem: x, mutable: m }, Ty::Slice { elem: y, mutable: n }) if x == y => match (m, n) {
+                (true, false) => Some(b),
+                (false, true) => None,
+                _ => Some(a),
+            },
             // Two applications of one template agree when their arguments agree:
             // `Pair<?0>` against `Pair<i64>` is what lets an expected type settle
             // the open arguments of a literal.
@@ -1108,6 +1136,26 @@ impl<'a> Checker<'a> {
                 Some(def) => Some(Ty::Ref { def, mutable: *mutable }),
                 None => None,
             },
+            TySrc::Array { elem, len } => {
+                let inner = self.ty_of(elem, span)?;
+                match ElemTy::of(inner) {
+                    Some(elem) => Some(Ty::Array { elem, len: *len }),
+                    None => {
+                        refusal(self.diags, span, &format!("a binding declared with {}", ty.describe()));
+                        None
+                    }
+                }
+            }
+            TySrc::Slice { mutable, of } => {
+                let inner = self.ty_of(of, span)?;
+                match ElemTy::of(inner) {
+                    Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
+                    None => {
+                        refusal(self.diags, span, &format!("a binding declared with {}", ty.describe()));
+                        None
+                    }
+                }
+            }
             TySrc::Unsupported(text) => {
                 refusal(self.diags, span, &format!("a binding declared with {text}"));
                 None
@@ -1943,6 +1991,206 @@ impl<'a> Checker<'a> {
     /// A place, with its projections and its type. `write` says whether the use
     /// writes (an assignment or a `&mut` borrow), which is what decides the
     /// mutability of the root binding and of every reference walked through.
+    /// The element type of an expression that will sit inside an array or a slice.
+    /// An unsuffixed literal that nothing has settled falls back the way rustc's
+    /// inference does (`i32`, `f64`), because an array's type has to be concrete
+    /// for the layout to exist.
+    fn element_of(&mut self, ty: Ty) -> Option<ElemTy> {
+        let elem = match self.representative(ty) {
+            Ty::IntVar(_) => ElemTy::Int(IntTy::I32),
+            Ty::FloatVar(_) => ElemTy::Float(FloatTy::F64),
+            other => return ElemTy::of(other),
+        };
+        // The literal's own variable is bound to the element this settled on, so
+        // the expression and the array it fills cannot disagree later.
+        self.unify(ty, elem.ty());
+        Some(elem)
+    }
+
+    /// `[a, b, c]`: every element against the first (and against the expected
+    /// array's element, when there is one).
+    fn check_array_literal(&mut self, elements: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<(Ty, TExprKind), ()> {
+        if elements.is_empty() {
+            refusal(self.diags, span, "an empty array literal `[]` (its element type cannot be inferred here)");
+            return Err(());
+        }
+        let expected_elem = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Array { elem, .. }) => Some(elem.ty()),
+            _ => None,
+        };
+        let first = self.check_expr(&elements[0], expected_elem)?;
+        let mut checked = Vec::with_capacity(elements.len());
+        checked.push(first);
+        if let Some(mut elem) = self.element_of(checked[0].ty) {
+            for element in &elements[1..] {
+                let checked_one = self.check_expr(element, Some(elem.ty()))?;
+                if let Some(settled) = self.element_of(checked_one.ty) {
+                    elem = settled;
+                }
+                checked.push(checked_one);
+            }
+            Ok((Ty::Array { elem, len: checked.len() as u64 }, TExprKind::Array(checked)))
+        } else {
+            refusal(self.diags, span, "an array whose element is not a number, a bool, a struct or an enum");
+            Err(())
+        }
+    }
+
+    /// The place an index reads and the element type it produces.
+    fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy), ()> {
+        if !self.is_place(base) {
+            refusal(self.diags, span, "an index into a temporary value");
+            return Err(());
+        }
+        let (place, ty) = self.check_place(base)?;
+        match self.representative(ty) {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Ok((place, elem)),
+            other => {
+                refusal(self.diags, span, &format!("indexing `{}`: only an array and a slice have an index", self.shown(other)));
+                Err(())
+            }
+        }
+    }
+
+    /// `&a[1..3]`: the base's place, the two ends (a missing end is the base's
+    /// own length), and the element of the slice it makes.
+    fn check_slice_range(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
+        let ExprKind::Range { start, end, inclusive } = &index.kind else {
+            unreachable!("check_slice_range is called on a range index only")
+        };
+        if !self.is_place(base) {
+            refusal(self.diags, span, "a slice of a temporary value");
+            return Err(());
+        }
+        let (place, ty) = self.check_place(base)?;
+        let elem = match self.representative(ty) {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
+            other => {
+                refusal(self.diags, span, &format!("slicing `{}`: only an array and a slice can be sliced", self.shown(other)));
+                return Err(());
+            }
+        };
+        if mutable {
+            self.check_place_can_write(&place, span)?;
+        }
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let start = match start {
+            Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+            None => None,
+        };
+        let end = match end {
+            Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+            None => None,
+        };
+        Ok(TExpr {
+            ty: Ty::Slice { elem, mutable },
+            span,
+            kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
+        })
+    }
+
+    /// Declare a `for` loop's binding in a scope of its own, so it is invisible
+    /// after the loop, and push that scope while the body is checked.
+    fn open_loop_binding(&mut self, binding: &Option<(String, Span, bool)>, ty: Ty, span: Span) -> LocalId {
+        let scope = self.next_scope;
+        self.next_scope += 1;
+        let local = match binding {
+            Some((name, _, mutable)) => {
+                self.locals.push(LocalDecl {
+                    name: name.clone(),
+                    ty,
+                    mutable: *mutable,
+                    param: false,
+                    span,
+                    scope,
+                    moved: false,
+                });
+                (self.locals.len() - 1) as LocalId
+            }
+            // `_` binds nothing: a local with no name, so the body cannot reach it.
+            None => {
+                self.locals.push(LocalDecl { name: String::new(), ty, mutable: false, param: false, span, scope, moved: false });
+                (self.locals.len() - 1) as LocalId
+            }
+        };
+        self.scopes.push(scope);
+        local
+    }
+
+    /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
+    /// loop machinery `while` already uses; what is new is the step at the head
+    /// (a counter, or the next element) and that `continue` runs it.
+    fn check_for(
+        &mut self,
+        binding: &Option<(String, Span, bool)>,
+        iter: &ExprTree,
+        body: &BodyTree,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let before = self.move_flags();
+        let mut kind = match &iter.kind {
+            ExprKind::Range { start, end, inclusive } => {
+                let (Some(start), Some(end)) = (start, end) else {
+                    refusal(self.diags, span, "a `for` loop over a range with no start or no end");
+                    return Err(());
+                };
+                let start = self.check_expr(start, None)?;
+                let end = self.check_expr(end, Some(self.representative(start.ty)))?;
+                let var_ty = self.representative(start.ty);
+                if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
+                    refusal(self.diags, span, &format!("a `for` loop over a range of `{}`", self.shown(var_ty)));
+                    return Err(());
+                }
+                let start_ty = start.ty;
+                let end = self.coerce(span, start_ty, end)?;
+                let var = self.open_loop_binding(binding, var_ty, span);
+                TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+            }
+            _ => {
+                let slice = self.check_expr(iter, None)?;
+                let elem = match self.representative(slice.ty) {
+                    Ty::Slice { elem, mutable: false } => elem,
+                    Ty::Slice { mutable: true, .. } => {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a `for` loop over a `&mut [T]` (its elements would be copies here, so it is refused rather than compiled into a program that does not write back)",
+                        );
+                        return Err(());
+                    }
+                    other => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a `for` loop over `{}` (this build iterates a range and a slice: `0..n`, `&arr`, and a slice)",
+                                self.shown(other)
+                            ),
+                        );
+                        return Err(());
+                    }
+                };
+                let var = self.open_loop_binding(binding, elem.ty(), span);
+                TExprKind::ForSlice { var, slice: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+            }
+        };
+        self.loops.push(LoopInfo { broken: false, break_flags: None });
+        let checked = self.check_block(body, Some(Ty::Unit), span);
+        let exits = self.loops.pop().and_then(|info| info.break_flags);
+        self.scopes.pop();
+        let checked = checked?;
+        match &mut kind {
+            TExprKind::ForRange { body, .. } | TExprKind::ForSlice { body, .. } => *body = checked,
+            _ => unreachable!("check_for builds a for loop"),
+        }
+        self.moved_across_back_edge(&before, span)?;
+        self.restore_move_flags(&before);
+        if let Some(flags) = exits {
+            self.merge_move_flags(&flags);
+        }
+        Ok(TExpr { ty: Ty::Unit, span, kind })
+    }
+
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         match &expr.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
@@ -2844,6 +3092,14 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Ref { mutable, inner } => {
+                // `&a[i..j]` is a subslice, not a borrow of a place: the range is
+                // what makes it one, and it is checked against the base's length
+                // when the program runs.
+                if let ExprKind::Index { base, index } = &inner.kind {
+                    if matches!(index.kind, ExprKind::Range { .. }) {
+                        return self.check_slice_range(base, index, *mutable, span);
+                    }
+                }
                 // A borrow needs a place: rustc extends a temporary's life for
                 // `&make()`, and that rule is part of the borrow checker this build
                 // does not have, so the shape is refused by name.
@@ -2855,6 +3111,15 @@ impl<'a> Checker<'a> {
                 let referent = self.representative(ty);
                 let borrowed = match referent {
                     Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
+                    // `&arr` / `&mut arr` is a slice: the borrow carries the
+                    // array's address and the length its type fixed.
+                    Ty::Array { elem, len } => {
+                        return Ok(TExpr {
+                            ty: Ty::Slice { elem, mutable: *mutable },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len },
+                        });
+                    }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
                     // known, which is why it is carried as an applied reference.
@@ -2881,6 +3146,49 @@ impl<'a> Checker<'a> {
                 }
                 (borrowed, TExprKind::Borrow { place, mutable: *mutable })
             }
+            ExprKind::Range { .. } => {
+                refusal(
+                    self.diags,
+                    span,
+                    "a range used as a value (a range is read by a `for` loop and by an index, and this build has no range type)",
+                );
+                return Err(());
+            }
+            ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
+            ExprKind::Repeat { value, len, len_span } => {
+                let ExprKind::Int { value: count, suffix: None } = &len.kind else {
+                    refusal(self.diags, *len_span, "a repeat length that is not an integer literal");
+                    return Err(());
+                };
+                if *count < 0 {
+                    refusal(self.diags, *len_span, "a repeat length that is negative");
+                    return Err(());
+                }
+                let element = match expected.map(|ty| self.representative(ty)) {
+                    Some(Ty::Array { elem, .. }) => Some(elem.ty()),
+                    _ => None,
+                };
+                let value = self.check_expr(value, element)?;
+                let Some(elem) = self.element_of(value.ty) else {
+                    refusal(self.diags, span, "a repeat expression whose element is not a number, a bool, a struct or an enum");
+                    return Err(());
+                };
+                (Ty::Array { elem, len: *count as u64 }, TExprKind::Repeat { value: Box::new(value), len: *count as u64 })
+            }
+            ExprKind::Index { base, index } => {
+                if matches!(index.kind, ExprKind::Range { .. }) {
+                    refusal(
+                        self.diags,
+                        span,
+                        "a slice that is not borrowed (`a[1..3]`): borrow it (`&a[1..3]`), because a bare slice has no size",
+                    );
+                    return Err(());
+                }
+                let (base, elem) = self.check_index_base(base, span)?;
+                let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
+                (elem.ty(), TExprKind::Index { base, index: Box::new(index) })
+            }
+            ExprKind::For { binding, iter, body } => return self.check_for(binding, iter, body, span),
             ExprKind::StructLit { path, fields, .. } => {
                 let (def, variant) = match path.len() {
                     1 => {
@@ -3810,7 +4118,31 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Assign { value, .. } => self.expr(value, false),
-            TExprKind::Read { .. } | TExprKind::Borrow { .. } => {}
+            TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } => {}
+            TExprKind::Array(elements) => {
+                for element in elements.iter_mut() {
+                    self.expr(element, false);
+                }
+            }
+            TExprKind::Repeat { value, .. } => self.expr(value, false),
+            TExprKind::Index { index, .. } => self.expr(index, false),
+            TExprKind::SliceRange { start, end, .. } => {
+                if let Some(start) = start {
+                    self.expr(start, false);
+                }
+                if let Some(end) = end {
+                    self.expr(end, false);
+                }
+            }
+            TExprKind::ForRange { start, end, body, .. } => {
+                self.expr(start, false);
+                self.expr(end, false);
+                self.block(body);
+            }
+            TExprKind::ForSlice { slice, body, .. } => {
+                self.expr(slice, false);
+                self.block(body);
+            }
             TExprKind::ReadField { base, .. } => self.expr(base, false),
             TExprKind::Struct { def, inst, fields, .. } => {
                 if !inst.is_empty() {

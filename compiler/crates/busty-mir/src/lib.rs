@@ -23,7 +23,7 @@
 
 use busty_diag::Diags;
 use busty_span::Footprint;
-use busty_store::{BodyId, DefId, IntTy, Store, Ty};
+use busty_store::{BodyId, DefId, ElemTy, IntTy, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
 use busty_typeck::{CheckedBody, TArm, TBlock, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 
@@ -90,6 +90,20 @@ pub enum Rvalue {
     Aggregate { variant: Option<u32>, fields: Vec<Operand> },
     /// The `i32` tag of an enum value.
     Discriminant(Place),
+    /// `[a, b, c]`: the elements, in order.
+    ArrayLiteral(Vec<Operand>),
+    /// `[value; len]`: one value repeated.
+    ArrayRepeat { value: Operand, len: u64 },
+    /// `base[index]`. The bounds check is codegen's: it knows the base's length
+    /// (a constant for an array, the fat pointer's second word for a slice) and
+    /// is where the failure block and the panic call are emitted.
+    Index { base: Place, index: Operand },
+    /// `&arr` as a slice: the array's address and its length.
+    MakeSlice { place: Place, elem: ElemTy, len: u64 },
+    /// `&arr[start..end]`: a subslice of an array or of another slice.
+    SliceRange { base: Place, start: Operand, end: Operand, inclusive: bool },
+    /// The length of an array or a slice, as a `usize`.
+    Len(Place),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -401,6 +415,57 @@ impl Builder {
                 }
                 Ok(Operand::Unit)
             }
+            TExprKind::MakeSlice { place, elem, len, .. } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::MakeSlice { place: self.place(place), elem: *elem, len: *len });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Array(elements) => {
+                let mut operands = Vec::with_capacity(elements.len());
+                for element in elements {
+                    operands.push(self.lower_expr(element)?);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ArrayLiteral(operands));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Repeat { value, len } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ArrayRepeat { value, len: *len });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Index { base, index } => {
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Index { base: self.place(base), index });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::SliceRange { base, start, end, inclusive, .. } => {
+                // Both ends are read before the subslice exists; a missing end is
+                // the base's own length, which is why it is a `Len` here and not a
+                // constant.
+                let base = self.place(base);
+                let start = match start {
+                    Some(start) => self.lower_expr(start)?,
+                    None => Operand::Int(0, Ty::Int(IntTy::Usize)),
+                };
+                let end = match end {
+                    Some(end) => self.lower_expr(end)?,
+                    None => {
+                        let len = self.temp(Ty::Int(IntTy::Usize));
+                        self.assign(len, Rvalue::Len(base.clone()));
+                        Operand::Copy(len)
+                    }
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::SliceRange { base, start, end, inclusive: *inclusive });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::ForRange { var, start, end, inclusive, body } => {
+                self.lower_for_range(*var, start, end, *inclusive, body)
+            }
+            TExprKind::ForSlice { var, slice, body } => self.lower_for_slice(*var, slice, body),
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(self.place(place)));
@@ -565,6 +630,83 @@ impl Builder {
                 Ok(Operand::Unit)
             }
         }
+    }
+
+    /// `for i in start..end`. The counter is the loop's own local, the end is
+    /// evaluated once, and `continue` walks to the step block so it still
+    /// increments — the reason this is not a `while` desugaring.
+    fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, body: &TBlock) -> Result<Operand, ()> {
+        let var = Local(var);
+        let start_value = self.lower_expr(start)?;
+        self.assign(var, Rvalue::Use(start_value));
+        let end_value = self.lower_expr(end)?;
+        let end_ty = end.ty;
+        let end_local = self.temp(end_ty);
+        self.assign(end_local, Rvalue::Use(end_value));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let op = match inclusive {
+            true => BinOp::Le,
+            false => BinOp::Lt,
+        };
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(op, Operand::Copy(var), Operand::Copy(end_local)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        self.loops.push(LoopTarget { head: step, exit });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        let var_ty = self.mir.locals.get(var.0 as usize).copied().unwrap_or(Ty::Int(IntTy::I32));
+        self.assign(var, Rvalue::Binary(BinOp::Add, Operand::Copy(var), Operand::Int(1, var_ty)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
+    /// `for x in slice`. The index is the loop's counter and each element is read
+    /// into the binding; the read carries the same bounds check an `s[i]` would,
+    /// so a loop cannot walk off the end even if the length changed underneath it.
+    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(slice)?;
+        let slice_local = self.temp(slice.ty);
+        self.assign(slice_local, Rvalue::Use(value));
+        let slice_place = Place { local: slice_local, projections: Vec::new() };
+        let index = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(index, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let len = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(len, Rvalue::Len(slice_place.clone()));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let element = self.temp(self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit));
+        self.assign(element, Rvalue::Index { base: slice_place, index: Operand::Copy(index) });
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
+        self.loops.push(LoopTarget { head: step, exit });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, Ty::Int(IntTy::Usize))));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
     }
 
     /// `match`, lowered to a chain of tests over one copy of the scrutinee: each
@@ -744,9 +886,21 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(right));
                         }
                         Rvalue::Call { args, .. } => read.extend(args.iter().filter_map(operand_local)),
-                        Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) => {
+                        Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place) => {
                             read.push(place.local)
                         }
+                        Rvalue::Index { base, index } => {
+                            read.push(base.local);
+                            read.extend(operand_local(index));
+                        }
+                        Rvalue::MakeSlice { place, .. } => read.push(place.local),
+                        Rvalue::SliceRange { base, start, end, .. } => {
+                            read.push(base.local);
+                            read.extend(operand_local(start));
+                            read.extend(operand_local(end));
+                        }
+                        Rvalue::ArrayLiteral(elements) => read.extend(elements.iter().filter_map(operand_local)),
+                        Rvalue::ArrayRepeat { value, .. } => read.extend(operand_local(value)),
                         Rvalue::Aggregate { fields, .. } => {
                             read.extend(fields.iter().filter_map(operand_local))
                         }

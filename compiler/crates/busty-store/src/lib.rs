@@ -237,6 +237,62 @@ impl FloatTy {
 /// `let` with no annotation, and they never leave the type checker: a body whose
 /// check succeeds has every one of them resolved (rustc's fallback is `i32` and
 /// `f64`, and so is this compiler's).
+/// The element of an array or a slice: a type small enough to sit inside a
+/// [`Ty`] without indirection, which is what keeps `Ty` `Copy` for the whole
+/// pipeline.
+///
+/// It is the reason `[[T; N]; M]` is a refusal rather than a type: an element
+/// cannot hold an array. A nested array is a shape this build does not lay out,
+/// and it says so by name in `compiler/corpus/README.md` rather than guessing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ElemTy {
+    Bool,
+    Int(IntTy),
+    Float(FloatTy),
+    /// A struct or an enum of this crate. A zero-sized element cannot be held by
+    /// an array here: its layout has no byte to point at.
+    Adt(DefId),
+}
+
+impl ElemTy {
+    /// The element a type is, when it can be one at all.
+    pub fn of(ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Bool => Some(ElemTy::Bool),
+            Ty::Int(int) => Some(ElemTy::Int(int)),
+            Ty::Float(float) => Some(ElemTy::Float(float)),
+            Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            _ => None,
+        }
+    }
+
+    pub fn ty(self) -> Ty {
+        match self {
+            ElemTy::Bool => Ty::Bool,
+            ElemTy::Int(int) => Ty::Int(int),
+            ElemTy::Float(float) => Ty::Float(float),
+            ElemTy::Adt(def) => Ty::Adt(def),
+        }
+    }
+
+    /// How a diagnostic names the element. A struct's name is the caller's, as
+    /// everywhere the store is out of reach.
+    pub fn name(self) -> String {
+        match self {
+            ElemTy::Adt(_) => "{struct}".to_owned(),
+            other => other.ty().name(),
+        }
+    }
+
+    /// Every struct and enum this element names, for a module's declarations.
+    pub fn adt(self) -> Option<DefId> {
+        match self {
+            ElemTy::Adt(def) => Some(def),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Bool,
@@ -255,6 +311,11 @@ pub enum Ty {
     /// `&T` / `&mut T`, by the pointee's def: a struct or an enum this crate
     /// declares, which is what `&self` and `&place` in this layer can be.
     Ref { def: DefId, mutable: bool },
+    /// `[T; N]`, by value: `N` elements laid out back to back.
+    Array { elem: ElemTy, len: u64 },
+    /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
+    /// what `&arr` coerces to and what an index is bounds-checked against.
+    Slice { elem: ElemTy, mutable: bool },
     /// A generic parameter, by its position in the enclosing item's parameter
     /// list. It exists only in a *template* — a declared signature or a body
     /// before an instantiation — and monomorphisation replaces it with a
@@ -300,6 +361,9 @@ impl Ty {
             Ty::Adt(_) => "{struct}".to_owned(),
             Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
+            Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
+            Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
+            Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
             Ty::Param(_) => "{type parameter}".to_owned(),
             Ty::App(_) => "{struct}".to_owned(),
             Ty::GenVar(_) => "{generic}".to_owned(),

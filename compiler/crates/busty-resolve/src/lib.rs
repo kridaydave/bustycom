@@ -43,7 +43,8 @@ use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{Footprint, Span};
 use busty_store::{
-    def_kind, AdtDef, AdtKind, AdtLayout, DefId, DefRow, FieldDef, FnSig, ImplRow, Store, StrId, Ty, TyData, TyId,
+    def_kind, AdtDef, AdtKind, AdtLayout, DefId, DefRow, ElemTy, FieldDef, FnSig, ImplRow, Store, StrId, Ty, TyData,
+    TyId,
     TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
@@ -1437,6 +1438,30 @@ fn ty_of(
             }
             None => None,
         },
+        TySrc::Array { elem, len } => {
+            let inner = ty_of(store, res, elem, scope, what, span, diags)?;
+            // A type that is not an element (an array of arrays, a reference, a
+            // generic parameter) is refused by name: `Ty` carries an element
+            // without indirection, and a shape it cannot hold is a shape this build
+            // does not lay out.
+            match ElemTy::of(inner) {
+                Some(elem) => Some(Ty::Array { elem, len: *len }),
+                None => {
+                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", inner.name()));
+                    None
+                }
+            }
+        }
+        TySrc::Slice { mutable, of } => {
+            let inner = ty_of(store, res, of, scope, what, span, diags)?;
+            match ElemTy::of(inner) {
+                Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
+                None => {
+                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", inner.name()));
+                    None
+                }
+            }
+        }
         TySrc::Unsupported(text) => {
             diags.error(
                 Code::UNSUPPORTED,
