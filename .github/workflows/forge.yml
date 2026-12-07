@@ -100,7 +100,7 @@ jobs:
         # The decomposition needs a quiet host more than the peaks do: it compares
         # two readings of one front half, and at load 24 on the device those two
         # readings differed by 9.2%. Here they are taken back to back on an idle
-        # runner, medians of two `-Zno-codegen` reps per arm.
+        # runner, medians of three `-Zno-codegen` reps per arm.
         env:
           PHASE_TIERS: ${{ github.event.inputs.phase_tiers || '250k,1m' }}
         run: |

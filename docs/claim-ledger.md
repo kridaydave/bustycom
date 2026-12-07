@@ -745,11 +745,12 @@ rendered from them by `scripts/forge_measure.py`, which `harness/tests/test_forg
 | FG-16 | "forge's 89 MB against LLVM's 232 MB is the size of the `rustc` binary it produced, not process memory" | upstream: their benchmarks page | unverified (not a memory figure, and not measured here) | — |
 <!-- /forge:ledger -->
 
-**What the page's conclusion rests on.** Two readings of each arm: the reference arm moved by up to
-three percent between runs of the same runner while the forge arm repeated to half a percent, so a
-between-arm difference smaller than that spread is not claimed — which is every rung from 250k up. The
-stable facts are the shape of the peak (the front half reads the same on both arms) and the CPU and
-byte columns, which are not peaks.
+**What the page's conclusion rests on.** Two readings of each arm: the reference arm moved by more between
+runs of the same runner than the forge arm repeated to, so a between-arm difference smaller than that
+spread is not claimed — which is every rung from 250k up. Those spreads are printed on the page's
+repeat table rather than restated here, because a figure this section typed is a figure no row holds.
+The stable facts are the shape of the peak (the front half reads the same on both arms) and the CPU
+and byte columns, which are not peaks.
 
 ## Counts
 

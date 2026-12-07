@@ -4,7 +4,7 @@
 #   1. fetch and verify the pinned release (archive + plugin sha256);
 #   2. both arms on every rung this host can hold (500k and 1m do not fit a
 #      7.7 GB box — the phase probe is the expensive one);
-#   3. the codegen split at 250k, medians of two reps;
+#   3. the codegen split at 250k, medians of three reps;
 #   4. hello scale, for the byte and CPU claims;
 #   5. re-derive every published block from the artifacts.
 #

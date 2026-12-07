@@ -41,7 +41,11 @@ def cmd_run(args):
     if problems:
         raise SystemExit("; ".join(problems))
     host = fm.host_base()
-    artifact = (fm.read_json(OUT) if (args.merge and os.path.exists(OUT))
+    # The page prints one hello row per host the ladder measured, with a grade beside
+    # it. A device run of the same source has no grade and would replace the CI row's
+    # ratio, so it lands in its own file and the published artifact is not touched.
+    out = OUT if host == "ci" else os.path.join(HERE, "results", f"{host}-hello.json")
+    artifact = (fm.read_json(out) if (args.merge and os.path.exists(out))
                 else {"experiment": "forge-hello", "runs": []})
     work = tempfile.mkdtemp(prefix="forge-hello-")
     src = os.path.join(work, "hello.rs")
@@ -69,10 +73,12 @@ def cmd_run(args):
         artifact["runs"].append(row)
     else:
         artifact["runs"][idx] = row
-    fm.write_json(OUT, artifact)
-    fm.render(fm.read_json(fm.ARTIFACT) if os.path.exists(fm.ARTIFACT) else {"rungs": []},
-              fm.read_phases(), fm.README, write=True)
-    payload = {"ok": not errors, "host": host,
+    fm.write_json(out, artifact)
+    if host == "ci":
+        fm.render(fm.read_json(fm.ARTIFACT) if os.path.exists(fm.ARTIFACT) else {"rungs": []},
+                  fm.read_phases(), fm.README, write=True)
+    payload = {"ok": not errors, "host": host, "artifact": os.path.relpath(out, HERE),
+               "rendered": host == "ci",
                "bytes": {a: row["arms"][a]["exe_bytes"] for a in row["arms"]},
                "errors": errors}
     fm.emit(payload, args)

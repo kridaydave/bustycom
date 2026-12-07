@@ -133,7 +133,7 @@ this ladder cannot reach is marked not measured rather than inferred from anothe
 - **Cold-build CPU** is checkable, and the ladder's CPU column is the basis: `wait4`'s
   user+sys for the same two compiles. It is not a wall clock, but on a host the run graded busy it
   is an observation rather than a claim, and the table says which host got which grade.
-- **Binary size** is checkable at the scale this directory measmures — the rlib bytes above,
+- **Binary size** is checkable at the scale this directory measures — the rlib bytes above,
   and a hello-world executable, which is the smallest whole-program build the ladder has.
 - **No-op rebuild** is a property of their crate store, not of the backend: a rung here is one
   clean compile with no second build, and nothing in this directory measures a cache hit. It
@@ -166,15 +166,16 @@ this ladder cannot reach is marked not measured rather than inferred from anothe
 ## What this means for us
 
 Two readings of the same arm decide what can be said here, and they change the answer. The forge arm
-repeats to within half a percent of itself; the reference arm moved by up to three percent
-between two runs of the same runner. So the rungs where the difference is larger than that spread —
+repeats to within 0.5 % of itself; the reference arm moved by up to 3.0 % between two runs of
+the same runner. So the rungs where the difference is larger than that spread —
 10k, 50k and 100k, at −6.8%, −5.7% and −4.3% — are the ones this page calls reductions, and from
 250k up the two arms sit inside the reference arm's own spread, where the page claims no difference
 at all rather than the direction of one run.
 
 What is stable, at every rung and in both readings, is the shape: the front half reads the same on
-both arms to within a tenth of a percent, codegen's own share of the peak is a fifth to a quarter of it,
-and the codegen increment at 250k falls by a few percent on the arm with the smaller backend. The
+both arms — 0.9993× at 250k and 0.9994× at 1m, which is the ladder's own ratio — codegen's own
+share of the peak is 20.8 % to 22.4 % of it, and the codegen increment at 250k falls from 569.8 MiB
+to 518.4 MiB on the arm with the smaller backend. The
 CPU and byte columns move the same way in both readings, but a CPU second on a host this run graded
 busy is an observation, and the tables print the grade beside it for exactly that reason.
 

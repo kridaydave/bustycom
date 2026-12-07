@@ -271,6 +271,27 @@ class Gates(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stdout)
         self.assertIn("hello: ci/forge: backend is not the pin", out.stdout)
 
+    def test_a_worded_prose_figure_fails(self):
+        text = open(README).read()
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False)
+        try:
+            tmp.write(text.replace("repeats to within 0.5 % of itself",
+                                   "repeats to within half a percent of itself", 1))
+            tmp.close()
+            problems = forge.problems_for(artifact(), phases(), tmp.name)
+        finally:
+            os.unlink(tmp.name)
+        self.assertTrue(any("in words" in p for p in problems), problems)
+
+    def test_a_hello_row_on_a_host_the_ladder_never_measured_is_refused(self):
+        hello = json.loads(json.dumps(forge.read_json(os.path.join(HERE, "results", "hello.json"))))
+        hello["runs"].append(json.loads(json.dumps(hello["runs"][0])))
+        hello["runs"][-1]["host"] = "device"
+        problems = forge.problems_for(artifact(), phases(), None, hello)
+        self.assertTrue(any("device" in p and "no grade" in p for p in problems), problems)
+        self.assertEqual(forge.hello_rows(artifact(), hello), [r for r in hello["runs"][:-1]
+                                                               if r["host"] == "ci"])
+
     def test_an_edited_ledger_row_fails(self):
         """The ledger's rows are rendered from the artifact, not typed beside it."""
         import re

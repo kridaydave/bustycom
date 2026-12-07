@@ -533,6 +533,16 @@ def ratio_text(front, host, tier, which):
     return f"{f[which] / u[which]:.4f}×"
 
 
+def hello_rows(artifact, hello):
+    """The hello rows this page may print: one per host the ladder measured.
+
+    A device run of the same source has no grade beside it and would replace the
+    CI row's ratio in both blocks, so the blocks read only the ladder's hosts.
+    """
+    hosts = {r.get("host") for r in artifact.get("rungs") or []}
+    return [r for r in (hello or {}).get("runs") or [] if r.get("host") in hosts]
+
+
 def render_claims(artifact, hello):
     """Their figure beside the one our instrument gives for the same claim.
 
@@ -552,7 +562,7 @@ def render_claims(artifact, hello):
         if u["bytes"]["total"] and f["bytes"]["total"]:
             rlib.append(f["bytes"]["total"] / u["bytes"]["total"])
     exe = None
-    for row in (hello or {}).get("runs") or []:
+    for row in hello_rows(artifact, hello):
         a, b = row["arms"].get("rustc"), row["arms"].get("forge")
         if a and b and a.get("exe_bytes"):
             exe = b["exe_bytes"] / a["exe_bytes"]
@@ -589,7 +599,7 @@ def render_cold(artifact, hello):
                    f"{fmt(a.get('cpu_s'), 2)} | "
                    f"{fmt(b.get('cpu_s'), 2)} | {a['bytes']['total']:,} | {b['bytes']['total']:,} | "
                    f"{'—' if ratio is None else f'{ratio:.3f}×'} |")
-    for row in (hello or {}).get("runs") or []:
+    for row in hello_rows(artifact, hello):
         a, b = row["arms"].get("rustc"), row["arms"].get("forge")
         if not (a and b):
             continue
@@ -728,6 +738,24 @@ def flags_of(rec):
             arg = os.sep.join("<arm>" if part in ARMS else part for part in arg.split(os.sep))
         out.append(arg)
     return out
+
+
+WORD_FIGURES = ("half third quarter fifth sixth seventh eighth ninth tenth eleventh "
+                "twelfth twentieth hundredth thousandth one two three four five six seven "
+                "eight nine ten eleven twelve fifteen twenty thirty forty fifty sixty "
+                "seventy eighty ninety hundred thousand").split()
+
+
+def worded_figures(text):
+    """A percentage spelled out in words escapes a check that reads decimal literals.
+
+    "half a percent" and "thirty percent" are the same claim as `0.5 %` and `30 %`,
+    and a reader takes them as one, so the prose either prints the decimal a block
+    holds or says it without a figure at all.
+    """
+    import re as _re
+    pat = r"\b(" + "|".join(WORD_FIGURES) + r")\b(?:(?!\bper ?cent\b)\W+\w+){0,3}\W+\bper ?cent\b"
+    return [m.group(0) for m in _re.finditer(pat, text, _re.I)]
 
 
 def problems_for(artifact, phases, readme_path, hello=None):
@@ -876,11 +904,16 @@ def problems_for(artifact, phases, readme_path, hello=None):
                             "(the gate allows 0.5%)")
 
     hello_path = os.path.join(HERE, "results", "hello.json")
-    if os.path.exists(hello_path):
+    if hello is None and os.path.exists(hello_path):
         hello = read_json(hello_path)
+    if hello is not None:
         if not hello.get("runs"):
             problems.append("hello: no run")
+        hosts = {r.get("host") for r in artifact.get("rungs") or []}
         for run in hello.get("runs") or []:
+            if run.get("host") not in hosts:
+                problems.append(f"hello: {run.get('host')}: the ladder has no row on that host, "
+                                "so the page has no grade for this row")
             for arm in ARMS:
                 rec = (run.get("arms") or {}).get(arm)
                 if not rec or not rec.get("exe_bytes"):
@@ -926,6 +959,9 @@ def problems_for(artifact, phases, readme_path, hello=None):
     for figure in sorted(set(_re.findall(r"\d[\d,]*\.\d+", outside))):
         if figure not in held:
             problems.append(f"README: prose states {figure}, which no block holds")
+    for phrase in worded_figures(outside):
+        problems.append(f"README: prose states {phrase!r} in words, which no block can "
+                        "be held against; write the decimal the block prints")
     if os.path.exists(LEDGER):
         with open(LEDGER) as f:
             ledger = f.read()
@@ -942,6 +978,9 @@ def problems_for(artifact, phases, readme_path, hello=None):
                 if figure not in held:
                     problems.append(f"ledger: section 14 prose states {figure}, "
                                     "which no rendered row holds")
+            for phrase in worded_figures(prose):
+                problems.append(f"ledger: section 14 prose states {phrase!r} in words, "
+                                "which no rendered row can be held against")
         else:
             problems.append("ledger: no rendered block marker for the forge rows")
     for name, body in blocks.items():
