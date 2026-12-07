@@ -481,7 +481,11 @@ fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt
         PendingAdt::Fn(_) => None,
         PendingAdt::Struct(s) => {
             let fields = resolve_fields(store, res, &s.fields, &format!("a field of `{}`", s.name), diags)?;
-            Some(AdtDef { name: s.name.clone(), kind: AdtKind::Struct, variants: vec![VariantDef { name: s.name.clone(), fields }] })
+            Some(AdtDef {
+                name: s.name.clone(),
+                kind: AdtKind::Struct,
+                variants: vec![VariantDef { name: s.name.clone(), fields, tuple: s.style == FieldsStyle::Tuple }],
+            })
         }
         PendingAdt::Enum(e) => {
             let mut variants = Vec::with_capacity(e.variants.len());
@@ -512,7 +516,11 @@ fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt
                     Some(fields) => fields,
                     None => return None,
                 };
-                variants.push(VariantDef { name: variant.name.clone(), fields });
+                variants.push(VariantDef {
+                    name: variant.name.clone(),
+                    fields,
+                    tuple: variant.style == FieldsStyle::Tuple,
+                });
             }
             if duplicate {
                 return None;

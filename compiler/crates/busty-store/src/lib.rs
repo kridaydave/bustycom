@@ -340,6 +340,10 @@ pub struct FieldDef {
 pub struct VariantDef {
     pub name: String,
     pub fields: Vec<FieldDef>,
+    /// Whether the variant was written with parentheses — `A()` is a callable
+    /// constructor of zero fields, `A` is a value — which is what decides whether
+    /// `A()` in an expression is a call or an error.
+    pub tuple: bool,
 }
 
 /// One struct or enum declaration, after registration resolved its field types.

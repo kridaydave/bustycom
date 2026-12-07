@@ -994,7 +994,10 @@ impl<'a> Checker<'a> {
                 refusal(self.diags, callee_span, &format!("calling `{callee}`"));
                 return Err(());
             };
-            if adt.kind == AdtKind::Struct && !adt.variants[0].fields.is_empty() {
+            // A tuple struct written with parentheses is a constructor even with
+            // no fields (`struct P(); P()`), while `struct P;` is a value that
+            // cannot be called.
+            if adt.kind == AdtKind::Struct && (adt.variants[0].tuple || !adt.variants[0].fields.is_empty()) {
                 return self.check_variant_ctor(def, 0, args, span);
             }
             self.diags.error(
@@ -1113,9 +1116,15 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "constructing this type");
             return Err(());
         };
-        if field_tys.is_empty() {
+        let callable = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.get(variant as usize))
+            .is_some_and(|variant| variant.tuple);
+        if field_tys.is_empty() && !callable {
             // A unit variant is a value, not a function: `E::A()` has nothing to
-            // call, which is rustc's E0618.
+            // call, which is rustc's E0618. `E::A()` declared with parentheses is
+            // a constructor of zero fields and stays callable.
             self.diags.error(
                 Code::NOT_CALLABLE,
                 span,
@@ -2041,7 +2050,7 @@ impl<'a> Checker<'a> {
                         // A unit struct is a value; a tuple struct and an enum are
                         // types, and rustc refuses them in value position.
                         let Some(adt) = self.res.adt(adt_def) else { return Err(()) };
-                        let unit = adt.kind == AdtKind::Struct && adt.variants[0].fields.is_empty();
+                        let unit = adt.kind == AdtKind::Struct && adt.variants[0].fields.is_empty() && !adt.variants[0].tuple;
                         if !unit {
                             self.diags.error(
                                 Code::NOT_CALLABLE,

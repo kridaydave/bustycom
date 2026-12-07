@@ -127,11 +127,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   usable; a `&mut` that aliases another live reference is accepted; a move while a
   borrow is live (`let r = &p; let q = p;`, rustc's `E0505`) is accepted; and a
   reference that outlives its referent inside one body — `let r = { let q = p; &q };`
-  — is accepted, and so is an assignment to a field of a temporary
-  (`make().n = 2;`, `refusals/assign_temporary_field.rs`), which rustc compiles as
-  a write to a temporary place this build has none of — it is refused by name.
-  Those are programs rustc rejects and this build compiles, so the corpus keeps to
-  shapes both accept, and a value is never read twice in one body.
+  — is accepted. Those are programs rustc rejects and this build compiles, so the
+  corpus keeps to shapes both accept, and a value is never read twice in one body.
+  One refusal runs the other way: `make().n = 2;`
+  (`refusals/assign_temporary_field.rs`) writes to a temporary's field, which rustc
+  compiles and this build has no place for, so it is refused by name.
 - **Recursion by value.** A type that contains itself with no indirection is
   rustc's `E0072` here too (`refusals/recursive_type.rs`), and a reference field
   needs a lifetime parameter, which this build refuses as `E0106`

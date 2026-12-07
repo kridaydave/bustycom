@@ -2246,7 +2246,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_unit_struct_carries_its_derives_and_its_derive_free_input() {
         let src = "#[derive(Greeting, hello_derive::Other)]\nstruct Greeter;\n";
         let mut diags = Diags::new();
@@ -2304,6 +2303,7 @@ mod tests {
         assert_eq!(f.body.stmts.len(), 1);
     }
 
+    #[test]
     fn a_placeholder_or_a_second_argument_is_refused_by_name() {
         for (src, named) in [
             // `{}` with an argument is the supported shape now, so the refusals
@@ -2324,6 +2324,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn macro_output_that_is_not_items_is_an_error_naming_the_parse() {
+        let err = parse_items("struct", Span::new(FileId(0), 0, 1)).expect_err("a bare keyword is not an item");
+        assert!(err.contains("expected"), "the parse's own words come back: {err}");
+    }
+
     /// Every decision on a format string is taken on the **value**, not on the
     /// token text: a smiley written as an escape is a smiley, and a brace written
     /// as an escape is a brace. (Round 5 of the slice's review found both halves
@@ -2331,7 +2337,7 @@ mod tests {
     /// `\x7d` printed a brace rustc refuses.)
     #[test]
     fn a_format_string_is_read_by_value_not_by_token_text() {
-        let (body, diags) = expand("fn main() { println!(\"\\u{263A}\", 1); }");
+        let (_body, diags) = expand("fn main() { println!(\"\\u{263A}\", 1); }");
         assert!(diags.has_errors(), "a placeholder before the argument count is checked is still a placeholder");
         let (body, _) = expand("fn main() { println!(\"\\u{263A}\"); }");
         let body = body.expect("a smiley is not a placeholder");
