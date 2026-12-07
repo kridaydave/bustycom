@@ -638,7 +638,9 @@ Rust's `Display` — an expression nested more than 256 levels deep and a block 
 are refused with `BUSTY002` instead of being walked, because every pass recurses
 over the tree, what nested blocks cost this build grows superlinearly with depth,
 and rustc builds trees this build's stack and its measured cost do not (the driver runs its work on a worker thread whose stack it
-sizes for this recursion, which is the margin behind the expression bound). The corpus avoids the first
+sizes for this recursion, which is the margin behind the expression bound, and a
+source nested more than 2048 levels deep is refused before the parser recurses
+over it). The corpus avoids the first
 two, `p19_unreachable` pins the reachability rule the overflow and division lints
 follow (a branch behind a guard that folds away, a statement after a `return`, and
 the code after an `if`, which follows the branch that runs rather than the guard), and `refusals/deep_expression.rs` is the fourth. The constant

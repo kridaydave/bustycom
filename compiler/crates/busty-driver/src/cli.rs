@@ -429,9 +429,9 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             return Err(usage("unstable options (`-Z`) are not implemented".to_owned()));
         }
         // A lint level glued to its value (`-Wwarnings`, which cargo's probe
-        // passes); the separate form is handled with the other flags below. No
-        // lint of this compiler's can fire yet and `--cap-lints allow` is honoured
-        // trivially, so the level is accepted and has nothing to apply to.
+        // passes); the separate form is handled with the other flags below. The
+        // three lints this build's constant folder stands in for are set by name;
+        // any other name is accepted and has nothing to apply to.
         if arg.len() > 2 && arg.starts_with('-') && matches!(arg.as_bytes()[1], b'A' | b'W' | b'D' | b'F') {
             let level = match arg.as_bytes()[1] {
                 b'A' => busty_diag::LintLevel::Allow,
@@ -551,9 +551,15 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                 // name this build does not emit is accepted and has nothing to
                 // apply to (cargo passes several).
                 let name = value(&flag)?;
+                if flag == "--force-warn" {
+                    // A forced warning survives `--cap-lints`, so it is set apart
+                    // from the other levels.
+                    let _ = inv.lints.force_warn(&name);
+                    continue;
+                }
                 let level = match flag.as_str() {
                     "-A" | "--allow" => busty_diag::LintLevel::Allow,
-                    "-W" | "--warn" | "--force-warn" => busty_diag::LintLevel::Warn,
+                    "-W" | "--warn" => busty_diag::LintLevel::Warn,
                     "-F" | "--forbid" => busty_diag::LintLevel::Forbid,
                     _ => busty_diag::LintLevel::Deny,
                 };

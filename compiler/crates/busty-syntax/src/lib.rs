@@ -349,10 +349,86 @@ pub trait Expand {
 pub struct SynFrontend;
 
 #[cfg(feature = "syn-frontend")]
+/// The deepest delimiter nesting this build will hand to the parser.
+///
+/// The depth budgets below are checked while the tree is built, which is after
+/// `syn` has already recursed over the source: a file nested three thousand levels
+/// deep overflows the parse (or the drop of its result) before any of them runs.
+/// This reads the source first — skipping string literals, character literals and
+/// comments — and refuses by name, which rustc's ICE at the same depth does not.
+#[cfg(feature = "syn-frontend")]
+const MAX_SOURCE_NESTING: usize = 2048;
+
+/// The deepest run of `(`, `[` and `{` in a source file, ignoring the ones inside
+/// strings, characters and comments.
+#[cfg(feature = "syn-frontend")]
+fn source_nesting(src: &str) -> usize {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'\'' => {
+                // A character literal or a lifetime: a lifetime has no closing
+                // quote, so only a `\'x\'` shape is skipped.
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                    i += 3;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                    i += 2;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    deepest
+}
+
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
         use quote::ToTokens;
         use syn::spanned::Spanned;
+        if source_nesting(src) > MAX_SOURCE_NESTING {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, 0, 0),
+                format!("a source nested more than {MAX_SOURCE_NESTING} levels deep is not implemented in this build"),
+            );
+            return None;
+        }
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
@@ -647,11 +723,12 @@ fn macro_expr(mac: &syn::Macro, lines: &LineIndex<'_>, file: FileId) -> ExprKind
 
 /// How deep an expression may nest before this build refuses it.
 ///
-/// rustc's own `recursion_limit` defaults to the same 128, and it exists for the
-/// same reason: every walk of the tree below recurses, and a ~700-term `a + b +
-/// …` overflowed this compiler's stack and aborted with exit 134 and no
-/// diagnostic — after it had already written an object. Refusing by name keeps a
-/// source program from crashing the driver.
+/// rustc has a `recursion_limit` of its own for the same reason: every walk of the
+/// tree below recurses, and a ~700-term `a + b + …` overflowed this compiler's
+/// stack and aborted with exit 134 and no diagnostic — after it had already
+/// written an object. Refusing by name keeps a source program from crashing the
+/// driver, and 256 is where this build's own margin sits rather than a copy of
+/// rustc's number.
 #[cfg(feature = "syn-frontend")]
 const MAX_EXPR_DEPTH: usize = 256;
 

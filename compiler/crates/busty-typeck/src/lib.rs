@@ -1226,12 +1226,8 @@ impl Finalize<'_> {
                             return;
                         }
                         if negated < int.min() || negated > int.max() {
-                            self.diags.error(
-                                Code::LITERAL_OUT_OF_RANGE,
-                                expr.span,
-                                format!("literal out of range for `{}`: {negated}", int.name()),
-                            );
-                            self.ok = false;
+                            let message = format!("literal out of range for `{}`: {negated}", int.name());
+                            self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                         }
                     }
                     inner.ty = expr.ty;
