@@ -66,11 +66,18 @@ because they are runtime behaviour this layer deliberately does not implement:
   build cannot fold traps at run time instead of panicking. The three are also
   lints under rustc's names, so `-A arithmetic_overflow` (or
   `-A overflowing_literals`, `-A unconditional_panic`) builds and `-W` warns.
-- **Expression depth.** An expression nested more than 256 levels deep is refused
-  (`BUSTY002`, `refusals/deep_expression.rs`) rather than walked: every pass
-  recurses over the tree, and a long enough chain overflowed the stack and aborted
-  the driver with no diagnostic. rustc builds a chain of this shape at 900 terms,
-  so this is a real divergence, named here rather than discovered by a user.
+- **Depth.** An expression nested more than 256 levels deep is refused (`BUSTY002`,
+  `refusals/deep_expression.rs`, `refusals/deep_parens.rs`), and a block nested
+  more than 12 levels deep is refused the same way (`refusals/deep_blocks.rs`).
+  Every pass recurses over these trees: a long chain or 700 nested parentheses
+  overflowed the stack and aborted the driver with no diagnostic before the
+  expression budget existed, and nested blocks cost this build about three times
+  as much per level as the level inside them (fourteen nested `if`s take three
+  seconds, sixteen take eight), so the block budget is where a refusal still
+  returns promptly. rustc builds a 900-term chain and three hundred nested blocks,
+  so both bounds are real divergences, named here rather than discovered by a
+  user; the driver also runs its work on a 64 MiB stack, which is the margin behind
+  the expression budget.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.

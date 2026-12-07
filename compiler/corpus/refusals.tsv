@@ -47,3 +47,5 @@ deep_expression.rs	BUSTY002	an expression nested more than 256 levels deep
 negate_min.rs	BUSTY003	this arithmetic operation will overflow `i8`
 min_division.rs	BUSTY003	`i8::MIN / -1` overflows
 min_remainder.rs	BUSTY003	`i8::MIN % -1` overflows
+deep_parens.rs	BUSTY002	an expression nested more than 256 levels deep
+deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep

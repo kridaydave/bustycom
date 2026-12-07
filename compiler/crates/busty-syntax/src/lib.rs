@@ -518,6 +518,25 @@ fn ty_src(ty: &syn::Type) -> TySrc {
 
 #[cfg(feature = "syn-frontend")]
 fn block_tree(block: &syn::Block, lines: &LineIndex<'_>, file: FileId) -> BodyTree {
+    let depth = BLOCK_DEPTH.with(|open| {
+        let depth = open.get() + 1;
+        open.set(depth);
+        depth
+    });
+    let built = block_tree_at(block, lines, file, depth);
+    BLOCK_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    built
+}
+
+#[cfg(feature = "syn-frontend")]
+fn block_tree_at(block: &syn::Block, lines: &LineIndex<'_>, file: FileId, depth: usize) -> BodyTree {
+    if depth > MAX_BLOCK_DEPTH {
+        // Refused here, before the cost, and by name: the walk of a deeply nested
+        // block is what makes this build's front end slow, and a refusal is what
+        // keeps a source program from hanging it.
+        let why = format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep");
+        return BodyTree { stmts: vec![StmtTree { span: Span::DUMMY, form: StmtForm::Unsupported(why) }], tail: None };
+    }
     let mut stmts: Vec<StmtTree> = block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect();
     let mut tail = None;
     // A block's last expression with no semicolon is its value. syn keeps it as a
@@ -640,7 +659,21 @@ const MAX_EXPR_DEPTH: usize = 256;
 thread_local! {
     /// The number of `expr_tree` frames open on this thread.
     static EXPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The number of nested blocks open on this thread. Blocks are statements
+    /// rather than expressions, so the expression budget above does not see them,
+    /// and each level costs this build about three times the one inside it.
+    static BLOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// How deeply blocks may nest before this build refuses the program.
+///
+/// rustc builds three hundred levels. This build costs about three times as much
+/// per level as the level inside it — fourteen nested `if`s take three seconds and
+/// sixteen take eight — so the bound is where a refusal still returns promptly
+/// (twelve levels take about a second). The cost itself is a defect that has not
+/// been profiled; the refusal is named rather than left to become a hang.
+#[cfg(feature = "syn-frontend")]
+const MAX_BLOCK_DEPTH: usize = 12;
 
 #[cfg(feature = "syn-frontend")]
 fn expr_tree(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {

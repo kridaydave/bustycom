@@ -983,8 +983,9 @@ fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, li
     // `arithmetic_overflow`, and `let d = 0; 10 / d` is its `unconditional_panic`.
     // Only an immutable binding is tracked, because only it cannot be reassigned.
     let values = vec![None; body.locals.len()];
+    let bools = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
-    let mut ctx = Finalize { vars, diags, ok: true, values, mutable, reachable: true, lints };
+    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
@@ -998,6 +999,9 @@ struct Finalize<'a> {
     ok: bool,
     /// The value of each binding the folder knows, by `LocalId`.
     values: Vec<Option<i128>>,
+    /// The truth of each binding the folder knows, by `LocalId`: a guard held in
+    /// a binding prunes its branch the same way a written `true` does.
+    bools: Vec<Option<bool>>,
     /// Which bindings may be reassigned: a `mut` binding's value is not a
     /// constant, however it was initialised.
     mutable: Vec<bool>,
@@ -1054,6 +1058,10 @@ impl Finalize<'_> {
     fn const_bool(&self, expr: &TExpr) -> Option<bool> {
         match &expr.kind {
             TExprKind::Bool(value) => Some(*value),
+            TExprKind::Local(id) => self.bools.get(*id as usize).copied().flatten(),
+            TExprKind::Block(block) if block.stmts.is_empty() => {
+                self.const_bool(block.tail.as_ref()?)
+            }
             TExprKind::Unary(UnOp::Not, inner) => self.const_bool(inner).map(|value| !value),
             TExprKind::Binary(op, left, right) => match op {
                 BinOp::And => match (self.const_bool(left), self.const_bool(right)) {
@@ -1086,6 +1094,10 @@ impl Finalize<'_> {
             TExprKind::Int(value) => Some(*value),
             TExprKind::Unary(UnOp::Neg, inner) => self.const_value(inner).and_then(i128::checked_neg),
             TExprKind::Local(id) => self.values.get(*id as usize).copied().flatten(),
+            // `{ a }` is `a`: a block that binds nothing is its tail.
+            TExprKind::Block(block) if block.stmts.is_empty() => {
+                self.const_value(block.tail.as_ref()?)
+            }
             TExprKind::Binary(op, left, right) => {
                 let lhs = self.const_value(left)?;
                 let rhs = self.const_value(right)?;
@@ -1113,6 +1125,11 @@ impl Finalize<'_> {
                         false => self.const_value(init),
                     };
                     self.values[*local as usize] = known;
+                    let truth = match self.mutable[*local as usize] {
+                        true => None,
+                        false => self.const_bool(init),
+                    };
+                    self.bools[*local as usize] = truth;
                     if matches!(self.representative(init.ty), Ty::Never) {
                         // A statement that diverges (`return`, `break`, a call to
                         // a diverging tail) ends the run of code that can execute.
@@ -1162,12 +1179,8 @@ impl Finalize<'_> {
                         self.ok = false;
                         return;
                     };
-                    self.diags.error(
-                        Code::LITERAL_OUT_OF_RANGE,
-                        expr.span,
-                        format!("literal out of range for `{}`: {value}", float.name()),
-                    );
-                    self.ok = false;
+                    let message = format!("literal out of range for `{}`: {value}", float.name());
+                    self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
             TExprKind::Bool(_) | TExprKind::Local(_) | TExprKind::Break | TExprKind::Continue => {}
@@ -1280,19 +1293,28 @@ impl Finalize<'_> {
                 self.expr(cond, false);
                 let outer = self.reachable;
                 let guard = self.const_bool(cond);
-                if guard == Some(false) {
-                    // The branch cannot run, so an overflow inside it is not a
-                    // program that would panic: rustc's lints follow reachability.
-                    self.reachable = false;
-                }
+                // A branch the guard excludes cannot run, so an overflow inside it
+                // is not a program that would panic: rustc's lints follow
+                // reachability. Reachability is restored before each branch, or a
+                // guard that excluded the `then` arm would silence the `else` too.
+                self.reachable = outer && guard != Some(false);
                 self.block(then);
-                if let Some(branch) = otherwise {
-                    if guard == Some(true) {
-                        self.reachable = false;
+                let then_diverges = matches!(self.representative(then.ty), Ty::Never);
+                match otherwise {
+                    Some(branch) => {
+                        self.reachable = outer && guard != Some(true);
+                        self.expr(branch, false);
+                        self.reachable = outer && guard != Some(true);
                     }
-                    self.expr(branch, false);
+                    None => {
+                        // `if true { return; }` on its own: the code after it cannot
+                        // run, which is the idiom `let a = 1; if a > 0 { return; } a + a`.
+                        self.reachable = match guard {
+                            Some(true) if then_diverges => false,
+                            _ => outer,
+                        };
+                    }
                 }
-                self.reachable = outer;
             }
             TExprKind::While { cond, body } => {
                 self.expr(cond, false);
