@@ -2916,17 +2916,17 @@ impl<'a> Checker<'a> {
         })?;
         self.no_move = was;
         let ty = self.representative(checked.ty);
-        let (sig, kind, def) = match ty {
+        let (sig, kind) = match ty {
             Ty::Closure(id) => {
                 let Some(row) = self.store.closures.get(id as usize) else { return Err(()) };
-                (row.sig.clone(), Some(row.kind), None)
+                (row.sig.clone(), Some(row.kind))
             }
             Ty::FnPtr(id) => {
                 let Some(sig) = self.store.fn_ptrs.get(id as usize) else { return Err(()) };
-                (sig.clone(), Some(CallKind::Fn), None)
+                (sig.clone(), Some(CallKind::Fn))
             }
             Ty::FnItem(def) => match self.res.sig(def).cloned() {
-                Some(sig) => (sig, Some(CallKind::Fn), Some(def)),
+                Some(sig) => (sig, Some(CallKind::Fn)),
                 None => {
                     self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
                     return Err(());
@@ -2940,7 +2940,7 @@ impl<'a> Checker<'a> {
                         params: bound.sig.params.clone(),
                         ret: bound.sig.ret,
                     };
-                    (sig, Some(bound.kind), None)
+                    (sig, Some(bound.kind))
                 }
                 None => {
                     self.diags.error(
@@ -2960,17 +2960,17 @@ impl<'a> Checker<'a> {
                 return Err(());
             }
         };
-        // A `FnMut` closure is called through a mutable borrow of the binding, and
-        // a `FnOnce` one consumes it: rustc says E0596 for the first and moves the
-        // second. A parameter bounded by `Fn(..)` is none of these yet — its kind is
-        // the instantiation's, and the bound is what holds it to `Fn` — so the rule
-        // is applied only where the callee's type is a closure's.
-        if matches!(ty, Ty::Closure(_)) {
-        if let ExprKind::Path { segments, .. } = &callee.kind {
-            if let Some(name) = segments.first().filter(|_| segments.len() == 1) {
-                if let Some(local) = self.lookup_local(name) {
-                    match kind {
-                        Some(CallKind::FnMut) if !self.locals[local as usize].mutable => {
+        // A `FnMut` closure is called through a mutable borrow of the binding: rustc
+        // says E0596 when the binding is not `mut`. A `FnOnce` closure is consumed
+        // instead, and reading the callee already moved it. A parameter bounded by
+        // `Fn(..)` is neither yet — its kind is the instantiation's, and the bound is
+        // what holds it to `Fn` — so the rule is applied only where the callee's type
+        // is a closure's.
+        if matches!(ty, Ty::Closure(_)) && kind == Some(CallKind::FnMut) {
+            if let ExprKind::Path { segments, .. } = &callee.kind {
+                if let Some(name) = segments.first().filter(|_| segments.len() == 1) {
+                    if let Some(local) = self.lookup_local(name) {
+                        if !self.locals[local as usize].mutable {
                             self.diags.error(
                                 Code::BORROW_AS_MUTABLE,
                                 span,
@@ -2978,17 +2978,10 @@ impl<'a> Checker<'a> {
                             );
                             return Err(());
                         }
-                        // A `FnOnce` closure is consumed, and the callee's own
-                        // read is what moves it: moving it twice is this compiler's
-                        // error, not rustc's.
-                        Some(CallKind::FnOnce) => {}
-                        _ => {}
                     }
                 }
             }
         }
-        }
-        let _ = def;
         // A closure's arity error is rustc's `E0057`; a call through a function
         // pointer or a function item is an ordinary function call and reports the
         // `E0061` a named function gets.
