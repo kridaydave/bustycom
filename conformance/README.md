@@ -32,7 +32,7 @@ value that is not a JSON string are errors too.
 | `kind` | yes | `pass`, `refuse`, or `error` |
 | `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
 | `exit` | `pass`, `refuse` | the exit code rustc's binary returns |
-| `code` | `refuse`, `error` | the diagnostic code busty must emit (`BUSTY002`, `E0601`, …) |
+| `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
 | `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
 | `notes` | no | a sentence for the reader; never read by the rig |
 

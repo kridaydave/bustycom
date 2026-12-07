@@ -183,6 +183,11 @@ def parse_case(path):
         # `replace` would measure a source the author did not write, and the failure
         # would then read as the case's expectation being wrong.
         raise CaseError("%s is not valid UTF-8 (%s): a case is a UTF-8 source" % (os.path.relpath(path, ROOT), e))
+    # A leading byte-order mark is what an editor wrote, not what the author wrote:
+    # read through it rather than failing the header at line 1 and blaming a
+    # separator three lines below.
+    if text.startswith("\ufeff"):
+        text = text[1:]
     lines = text.splitlines()
     header = {}
     body_start = None
@@ -295,17 +300,29 @@ def load_corpus(corpus=CORPUS):
     for path in paths:
         parts = os.path.relpath(path, corpus).split(os.sep)
         if len(parts) != 2:
-            raise CaseError("%s: a case is `corpus/<category>/<name>.rs`, and this is %d levels deep"
-                            % (os.path.relpath(path, ROOT), len(parts) - 1))
+            raise CaseError("%s: a case is `corpus/<category>/<name>.rs`, and this is %s"
+                            % (os.path.relpath(path, ROOT),
+                               "at the corpus root" if len(parts) == 1 else "%d levels deep" % (len(parts) - 1)))
+    loaded = {os.path.abspath(path) for path in paths}
     # Everything else in the tree is a file nobody compiles: a case saved as
     # `case.rs.bak`, a `.RS`, a stray note. A corpus whose contents are only partly
     # visible is a corpus that reports a fraction and calls it the whole.
+    # The glob does not see a name beginning with `.`, and `os.walk` does: a case
+    # saved as `.name.rs` or under a `.hidden/` directory would otherwise be a file
+    # the corpus counts as absent, which is the "invisible case" the README promises
+    # cannot exist.
     for root, _, names in os.walk(corpus, onerror=_walk_error):
         for name in names:
-            if name.endswith(".rs") or name == "README.md":
+            path = os.path.join(root, name)
+            if name.endswith(".rs"):
+                if os.path.abspath(path) in loaded:
+                    continue
+                raise CaseError("%s is a case the corpus does not load: a name beginning with `.` is skipped, so "
+                                "rename it to `corpus/<category>/<name>.rs`" % os.path.relpath(path, ROOT))
+            if name == "README.md":
                 continue
             raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs`"
-                            % os.path.relpath(os.path.join(root, name), ROOT))
+                            % os.path.relpath(path, ROOT))
     for path in paths:
         if os.path.isdir(path):
             raise CaseError("%s is a directory whose name ends in `.rs`: a case is a file"
@@ -934,7 +951,7 @@ def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
     rendered = page_with(page, render(artifact))
     if rendered is None:
         return ["%s has no conformance block to write into" % _label(page_path, "README.md")]
-    problems = check(rendered, artifact, corpus, floor)
+    problems = check(rendered, artifact, corpus, floor, page_path)
     if problems:
         return problems
     os.makedirs(os.path.dirname(artifact_path) or ".", exist_ok=True)
@@ -986,15 +1003,15 @@ def page_with(page, block):
     return page[:start] + "\n\n" + block + "\n\n" + page[end:]
 
 
-def block_of(page_text):
+def block_of(page_text, page_path=PAGE):
     start = page_text.find(BEGIN)
     end = page_text.find(END, start)
     if start < 0 or end < 0:
-        raise NoSubject("README.md has no conformance block")
+        raise NoSubject("%s has no conformance block" % _label(page_path, "README.md"))
     return start + len(BEGIN), end
 
 
-def check(page_text, artifact, corpus=CORPUS, floor=None):
+def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE):
     """Every property the published block claims, against the artifact and the disk."""
     problems = []
     require_artifact(artifact)
@@ -1041,7 +1058,7 @@ def check(page_text, artifact, corpus=CORPUS, floor=None):
         problems.append("README.md carries %d conformance blocks and %d ends: the block is re-derived once, and a "
                         "second copy is a stale copy that nothing checks"
                         % (page_text.count(BEGIN), page_text.count(END)))
-    block_start, block_end = block_of(page_text)
+    block_start, block_end = block_of(page_text, page_path)
     rendered = render(artifact)
     if page_text[block_start:block_end].strip("\n") != rendered:
         problems.append("the conformance block does not re-derive from conformance/scoreboard.json")
@@ -1097,8 +1114,17 @@ def gate(artifact, committed, floor):
         elif case not in live:
             problems.append("%s is in the committed scoreboard and not in the corpus: re-run `--write`" % case)
         elif _row_fingerprint(live[case]) != _row_fingerprint(recorded[case]):
-            problems.append("%s reads %s in this run and %r in the committed scoreboard: re-run `--write`"
-                            % (case, _row_fingerprint(live[case]), _row_fingerprint(recorded[case])))
+            # Naming the fields, because two 17-field tuples are not a diagnosis, and
+            # naming the next step per field, because a row that differs on the
+            # reference side is a corpus decision and never a `--write`.
+            fields = _row_differences(live[case], recorded[case])
+            names = ", ".join("`%s`" % name for name, _, _ in fields)
+            if any(name.startswith("rustc.") for name, _, _ in fields):
+                problems.append("%s differs from the committed scoreboard on %s: the reference compiler decides "
+                                "this case differently here, so the case needs a corpus decision — this is not a "
+                                "`--write` decision" % (case, names))
+            else:
+                problems.append("%s differs from the committed scoreboard on %s: re-run `--write`" % (case, names))
     # What the block publishes and nothing else re-derives: the corpus digest, its
     # case count, and the two compilers. A committed scoreboard may not claim a
     # compiler the run did not use.
@@ -1198,6 +1224,17 @@ def host_failures(artifact):
     return problems
 
 
+ROW_FIELDS = ("kind", "category", "verdict", "reason", "refusal", "promote", "detail",
+              "rustc.status", "rustc.code", "rustc.stdout", "rustc.stdout_sha256", "rustc.exit",
+              "busty.status", "busty.code", "busty.stdout", "busty.stdout_sha256", "busty.exit")
+
+
+def _row_differences(live, recorded):
+    """The fields of two rows that disagree, named — a bare tuple is not a diagnosis."""
+    return [(name, left, right) for name, left, right in zip(ROW_FIELDS, _row_fingerprint(live), _row_fingerprint(recorded))
+            if left != right]
+
+
 def _row_fingerprint(row):
     """Everything a row claims about one case, both compilers included.
 
@@ -1233,6 +1270,11 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
                 totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
         if mutations_caught is not None:
             print("%d mutations, %d caught" % mutations_caught)
+        if (extra or {}).get("reference"):
+            reference = extra["reference"]
+            print("reference: recorded %s, live %s — %s"
+                  % (reference["recorded"], reference["live"],
+                     "the same" if reference["same"] else "a different rustc, which the row comparison accounts for"))
         if not ok:
             for problem in problems[:40]:
                 print(problem)
@@ -1346,7 +1388,8 @@ def main(argv=None):
                 live = (artifact["compilers"] or {}).get("rustc")
                 artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
                 if args.text:
-                    return report(not problems, problems, artifact, text=True)
+                    return report(not problems, problems, artifact, text=True,
+                                  extra={"reference": artifact["reference"]})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             if args.text:
@@ -1371,7 +1414,7 @@ def main(argv=None):
                 page = f.read()
         except OSError as e:
             return report(False, ["%s: %s" % (args.page, e)], text=args.text)
-        problems = check(page, artifact, args.corpus, floor)
+        problems = check(page, artifact, args.corpus, floor, args.page)
         if problems:
             return report(False, problems, artifact, text=args.text)
         if args.mutate:

@@ -172,6 +172,38 @@ class CorpusTest(unittest.TestCase):
             with self.assertRaises(conformance.CaseError):
                 conformance.load_corpus(corpus)
 
+    def test_a_case_a_glob_cannot_see_is_an_error(self):
+        """The glob skips a leading `.` and `os.walk` does not: no case may be invisible."""
+        for relative in [("slice", ".case.rs"), (".hidden", "case.rs")]:
+            with tempfile.TemporaryDirectory() as corpus:
+                os.makedirs(os.path.join(corpus, "slice"))
+                directory, name = relative
+                os.makedirs(os.path.join(corpus, directory), exist_ok=True)
+                with open(os.path.join(corpus, directory, name), "w") as f:
+                    f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n')
+                with self.assertRaises(conformance.CaseError) as raised:
+                    conformance.load_corpus(corpus)
+                self.assertIn("does not load", str(raised.exception))
+
+    def test_a_byte_order_mark_does_not_hide_the_header(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            with open(os.path.join(corpus, "slice", "case.rs"), "wb") as f:
+                f.write(b'\xef\xbb\xbf// kind = "pass"\n// stdout = "hi\\n"\n// exit = 0\n// ---\nfn main() {}\n')
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["kind"], "pass")
+        self.assertEqual(cases[0]["expect_stdout"], "hi\n")
+
+    def test_a_page_with_no_block_names_the_page_it_was_given(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            page = os.path.join(scratch, "other.md")
+            with open(page, "w") as f:
+                f.write("no block here\n")
+            result = run("--check", "--page", page)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("other.md has no conformance block", json.loads(result.stdout)["problems"][0])
+
     def test_a_header_key_declared_twice_or_unknown_is_an_error(self):
         for body, why in [
             ('// kind = "pass"\n// stdout = "hi\\n"\n// exit = 0\n// exit = 3\n// ---\nfn main() {}\n', "twice"),
@@ -369,16 +401,20 @@ class GateTest(unittest.TestCase):
 
     def test_a_tampered_row_fails_even_with_the_totals_unmoved(self):
         live = self.artifact([self.row("a"), self.row("b")])
-        committed = self.artifact([self.row("a", stdout="TAMPERED\n"), self.row("b")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
+        committed["cases"][0]["busty"]["stdout_sha256"] = hashlib.sha256(b"TAMPERED\n").hexdigest()
         self.assertEqual(live["totals"], committed["totals"])
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads", "re-run `--write`")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `busty.stdout`", "re-run `--write`")
 
     def test_a_tampered_rendering_fails_even_when_its_hash_agrees(self):
         """The published sentence is a column too: rewrite it and leave the sha alone."""
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `busty.stdout`")
 
     def test_a_moved_exemption_is_a_moved_floor(self):
         """The field that moves when an exemption is retired is part of the floor."""
@@ -406,19 +442,23 @@ class GateTest(unittest.TestCase):
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["rustc"]["exit"] = 7
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `rustc.exit`")
 
     def test_a_tampered_rustc_code_fails_the_gate(self):
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["rustc"]["code"] = "E0999"
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `rustc.code`")
 
     def test_two_cases_swapping_verdicts_fails_with_the_totals_unmoved(self):
         live = self.artifact([self.row("a"), self.row("b", verdict="refused")])
         committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
         self.assertEqual(live["totals"], committed["totals"])
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads", "b reads")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `verdict`",
+                               "b differs from the committed scoreboard on `verdict`")
 
     def test_a_false_rustc_column_fails_the_gate(self):
         """The row is both compilers: the first fingerprint compared the busty half only."""
@@ -426,7 +466,28 @@ class GateTest(unittest.TestCase):
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["rustc"]["stdout_sha256"] = hashlib.sha256(b"TAMPERED-RUSTC\n").hexdigest()
         committed["cases"][0]["rustc"]["exit"] = 42
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `rustc.stdout_sha256`, `rustc.exit`")
+
+    def test_a_row_that_differs_on_the_reference_side_names_no_write(self):
+        """A reference that decides a case differently is a corpus decision, not a `--write`."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["rustc"]["exit"] = 7
+        problems = conformance.gate(live, committed, self.floor(live))
+        joined = "\n".join(problems)
+        self.assertIn("not a `--write` decision", joined, problems)
+        self.assertNotIn("re-run `--write`", joined, problems)
+
+    def test_gate_text_names_the_reference_it_used(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            conformance.report(True, [], extra={"reference": {"recorded": "rustc 1.96.1", "live": "rustc 1.100.1",
+                                                              "same": False}}, text=True)
+        printed = out.getvalue()
+        self.assertIn("recorded rustc 1.96.1", printed)
+        self.assertIn("live rustc 1.100.1", printed)
+        self.assertIn("a different rustc", printed)
 
     def test_a_category_that_moved_fails_the_gate(self):
         live = self.artifact([self.row("a")])
@@ -439,7 +500,8 @@ class GateTest(unittest.TestCase):
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["kind"] = "error"
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
+                               "a differs from the committed scoreboard on `kind`")
 
     def test_a_bustyc_the_committed_scoreboard_did_not_use_fails_the_gate(self):
         """The compiler under test is built from this commit, so its identity must agree."""
