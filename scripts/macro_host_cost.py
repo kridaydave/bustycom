@@ -19,8 +19,9 @@ expansion of a dylib the real rustc built:
   ./scripts/macro_host_cost.py                    # check the committed page against the artifact
   ./scripts/macro_host_cost.py --check
   ./scripts/macro_host_cost.py --mutate           # ... and require every number in it to be gated:
-                                                  #     each rendered number, and each artifact
-                                                  #     value the block is rendered from
+                                                  #     each rendered number, each published row
+                                                  #     removed, and each artifact value the block
+                                                  #     is rendered from
   ./scripts/macro_host_cost.py --text
 
 Exit 0 when the page re-derives and no mutation passes, 2 on any disagreement, 4
@@ -39,7 +40,8 @@ which release the machine was not using. It is never compared to the pin.
 
 `--out` names an artifact other than the committed one, which is how a reviewer
 opens the artifact a CI run uploaded: that artifact is held to its own stages and
-the committed pin, and not to this page, which is rendered from the committed
+the committed pin — every published row present and re-derived from them, as the
+committed artifact is — and not to this page, which is rendered from the committed
 artifact and is a reading of another host.
 
 The readings are host ones (`VmHWM`, a peak the kernel may lower under reclaim), so
@@ -93,6 +95,12 @@ FIVE_ROW = "five expansions above one"
 LOAD_WALL_ROW = "opening and scanning a proc-macro dylib (scan + dlopen), wall"
 EXPANSION_WALL_ROW = "one expansion's stage (open, scan, dlopen, one expansion), wall"
 DERIVED_ROWS = [LOAD_ROW, EXPANSION_ROW, IN_PROCESS_EXPANSION_ROW, FIVE_ROW, LOAD_WALL_ROW, EXPANSION_WALL_ROW]
+# The two rows the block prints from a stage rather than from a derived row: the
+# child-process stage in the stage table, and its peak in the readings table. Both
+# are published rows, so a block that stops carrying one has lost a number the
+# prose beside it still points at.
+PROCESS_STAGE_LABEL = "process (child host, one request)"
+PROCESS_ROW = "a child host's peak, one expansion"
 # The wall rows and the stage each one's median comes from.
 WALL_ROWS = {LOAD_WALL_ROW: "load", EXPANSION_WALL_ROW: "expand"}
 # The decimals a wall row is recorded with. Milliseconds over a whole run are a
@@ -199,12 +207,13 @@ def derived_rows(stages, claimable):
 def require_readings(artifact, strict=True):
     """Refuse an artifact this page cannot be rendered from, or that reads wrong.
 
-    `strict` is the committed artifact, the one the page is rendered from: every
-    published row must be present, in the precise form this recorder writes, and
-    every stage must name its release. A foreign artifact (a CI run's, passed with
-    `--out`) is not rendered, so it is held to its own stages and the pin: a row it
-    carries must be arithmetic on those stages, but a row an older recorder did not
-    write is its absence, not a contradiction.
+    Every artifact, committed or a run's, must carry every published row and must
+    re-derive each of them from its own stages and the pin. `strict` adds the form
+    this recorder writes: a stage must name its release, and a wall row must record
+    the millisecond's decimals. A foreign artifact (a CI run's, passed with `--out`)
+    is not rendered, so a row it carries is checked at the precision it records —
+    but its absence is still a contradiction, because a run's artifact is the one
+    the workflow publishes.
     """
     stages = artifact.get("stages") or []
     if not stages:
@@ -318,12 +327,15 @@ def require_readings(artifact, strict=True):
             % (level, claimable))
     expected_rows = derived_rows(stages, claimable)
     recorded = {row.get("name"): row for row in artifact["derived"]}
-    if strict and sorted(recorded) != sorted(DERIVED_ROWS):
+    # Every published row, in every artifact: a run's artifact is the one the
+    # workflow uploads and the one a reader opens, so a row missing from it is a
+    # number published nowhere, not a row an older recorder did not write. The page
+    # is only rendered from the committed artifact, which is why this used to be
+    # checked there alone — the artifact that gates the run went unchecked.
+    if sorted(recorded) != sorted(DERIVED_ROWS):
         raise NoSubject("the artifact's derived rows are %r, not %r" % (sorted(recorded), sorted(DERIVED_ROWS)))
     for expected in expected_rows:
-        row = recorded.get(expected["name"])
-        if row is None:
-            continue
+        row = recorded[expected["name"]]
         # A wall row is compared at the precision it records. The committed
         # artifact must record the millisecond's decimals, because whole
         # milliseconds round a sub-millisecond reading away to 0; a foreign
@@ -451,6 +463,25 @@ def reading(row):
     return text
 
 
+def stage_label(stage):
+    """What the stage table calls a stage, in the block's own words."""
+    return PROCESS_STAGE_LABEL if stage == "process" else stage
+
+
+def published_rows(artifact):
+    """Every row the block publishes, by the first cell of the line it prints on.
+
+    One list for the renderer, the check and the mutation sweep, so the three
+    cannot disagree about which rows exist. A row that a change to `render()` stops
+    writing is invisible to a check that only compares the block to what `render()`
+    now returns — the page, regenerated by `--write`, loses it in the same edit —
+    which is why the check holds the block to this list rather than to itself.
+    """
+    return ([stage_label(stage) for stage in STAGES]
+            + [row["name"] for row in artifact["derived"]]
+            + [PROCESS_ROW])
+
+
 def render(artifact):
     """The block, character for character, from the artifact alone."""
     subject = artifact["subject"]
@@ -459,6 +490,10 @@ def render(artifact):
     noise = artifact["noise"]
 
     process = median("vm_hwm_kb", "process", artifact)
+    # The child stage's peak is a raw median rather than a derived row, but it is
+    # published beside them, so it prints through the same `reading` and cannot
+    # spell a number in a precision or a bound of its own.
+    process_row = {"value": process, "unit": "kB"}
     load_row = derived_row(artifact, LOAD_ROW)
     whole_row = derived_row(artifact, IN_PROCESS_EXPANSION_ROW)
     expansion_row = derived_row(artifact, EXPANSION_ROW)
@@ -489,11 +524,8 @@ def render(artifact):
     lines.append("| stage | VmHWM (kB) | VmRSS (kB) |")
     lines.append("|---|---:|---:|")
     for stage in STAGES:
-        label = stage
-        if stage == "process":
-            label = "process (child host, one request)"
         lines.append("| %s | %d | %d |" % (
-            label, median("vm_hwm_kb", stage, artifact), median("vm_rss_kb", stage, artifact)))
+            stage_label(stage), median("vm_hwm_kb", stage, artifact), median("vm_rss_kb", stage, artifact)))
     lines.append("")
     # The artifact records the spread and each row records whether it is inside
     # it, so the block cannot widen or narrow its own bound.
@@ -503,7 +535,7 @@ def render(artifact):
     for row in artifact["derived"]:
         lines.append("| %s | %s | %s | %s |" % (
             row["name"], reading(row), row["unit"], row["from"]))
-    lines.append("| a child host's peak, one expansion | %d | kB | `process` |" % process)
+    lines.append("| %s | %d | kB | `process` |" % (PROCESS_ROW, process))
     lines.append("")
     bounded = [row["name"] for row in artifact["derived"] if row["within_spread"]]
     if len(bounded) == 1:
@@ -522,28 +554,32 @@ def render(artifact):
         % (spread_kb, noise["level"], bounded_sentence),
         width=100))
     lines.append("")
+    # Every number this paragraph states goes through `reading`, the same one the
+    # table prints: a row inside the spread is printed as `≤ spread` there, so a
+    # sentence that printed its value raw would state a measurement the table had
+    # already refused to make.
     if load_row["within_spread"]:
         choice = (
             "The choice is between two costs of different sizes and kinds. **in-process**, one "
             "expansion in a compiler-shaped process costs %s kB — loading the dylib and scanning "
-            "its string table is bound by the spread (`≤ %d kB`), and the expansion itself adds %d kB"
+            "its string table is bound by the spread (`%s kB`), and the expansion itself adds %s kB"
             " on top — and that total joins the compiler's peak, where a macro that aborts also "
             "takes the compiler down with it. **process**, the compiler's rows are untouched and a "
-            "child host peaks at %d kB, with the compiler reading a coded refusal off the pipe when "
+            "child host peaks at %s kB, with the compiler reading a coded refusal off the pipe when "
             "the child dies. The trade this build takes is isolation, and the second process's floor "
             "is the price, paid outside the peak the compiler is measured by."
-            % (reading(whole_row), load_row["value"], expansion_row["value"], process))
+            % (reading(whole_row), reading(load_row), reading(expansion_row), reading(process_row)))
     else:
         choice = (
             "The choice follows the two numbers it is a choice between. **in-process**, one "
-            "expansion in a compiler-shaped process adds %d kB: %d kB to open and scan the dylib, "
-            "plus %d kB for the expansion itself. That total — the *delta*, not this binary's "
+            "expansion in a compiler-shaped process adds %s kB: %s kB to open and scan the dylib, "
+            "plus %s kB for the expansion itself. That total — the *delta*, not this binary's "
             "absolute floor — is what joins the compiler's peak, and a macro that aborts takes the "
             "compiler with it. **process**, the compiler's rows are untouched and a child host peaks "
-            "at %d kB, with the compiler reading a coded refusal off the pipe when the child dies. "
+            "at %s kB, with the compiler reading a coded refusal off the pipe when the child dies. "
             "Paying a second process's floor, outside the peak the compiler is measured by, for a "
             "failure that also stays outside it, is the trade this build takes."
-            % (whole_row["value"], load_row["value"], expansion_row["value"], process))
+            % (reading(whole_row), reading(load_row), reading(expansion_row), reading(process_row)))
     lines.extend(textwrap.wrap(choice, width=100))
     lines.append("")
     return "\n".join(lines)
@@ -564,6 +600,15 @@ def check_page(page, artifact):
     rendered = render(artifact).strip("\n")
     if current != rendered:
         return "the block does not re-derive from the artifact"
+    # Two blocks that lost the same row agree with each other, so comparing the
+    # page to the rendering cannot see a row the renderer stopped writing. The
+    # block is held to the rows the artifact publishes instead: a page that lost
+    # one is a page whose prose still points at a number that is no longer there.
+    lines = rendered.splitlines()
+    missing = [name for name in published_rows(artifact)
+               if not any(line.startswith("| %s |" % name) for line in lines)]
+    if missing:
+        return "the block carries no row for %r" % (missing,)
     return None
 
 
@@ -651,9 +696,12 @@ def artifact_mutations(artifact):
 def mutate(artifact, page=None):
     """Edit one published thing at a time and require the check to catch it.
 
-    Two populations: a number in the rendered block (something the renderer
-    wrote), and a value in the artifact the block is rendered from (something the
-    renderer read). The second is what a renderer that ignores a field fails.
+    Three populations: a number in the rendered block (something the renderer
+    wrote), a value in the artifact the block is rendered from (something the
+    renderer read), and a *row* deleted from the block (something the renderer
+    stopped publishing). The second is what a renderer that ignores a field fails,
+    and the third is what a renderer that ignores a row fails: every mutation above
+    edits a number that is still there, so none of them could see a row go missing.
     """
     page = read_page() if page is None else page
     rendered = render(artifact)
@@ -671,6 +719,21 @@ def mutate(artifact, page=None):
             text_caught += 1
         else:
             problems.append("a mutation of %r passed" % match.group(0))
+    removals_tried = 0
+    removals_caught = 0
+    for name in published_rows(artifact):
+        removals_tried += 1
+        lines = rendered.splitlines()
+        index = next((i for i, line in enumerate(lines) if line.startswith("| %s |" % name)), None)
+        if index is None:
+            problems.append("the block publishes no row for %r" % name)
+            continue
+        removed = "\n".join(lines[:index] + lines[index + 1:])
+        edited_page = page[:begin + len(BEGIN)] + "\n" + removed + "\n" + page[end:]
+        if check_page(edited_page, artifact) is not None:
+            removals_caught += 1
+        else:
+            problems.append("a mutation that removed the row %r passed" % name)
     artifact_tried = 0
     artifact_caught = 0
     for label, mutated in artifact_mutations(artifact):
@@ -688,10 +751,12 @@ def mutate(artifact, page=None):
         else:
             problems.append("a mutation of the artifact (%s) left the page passing" % label)
     return {
-        "tried": text_tried + artifact_tried,
-        "caught": text_caught + artifact_caught,
+        "tried": text_tried + artifact_tried + removals_tried,
+        "caught": text_caught + artifact_caught + removals_caught,
         "text_tried": text_tried,
         "text_caught": text_caught,
+        "row_removals_tried": removals_tried,
+        "row_removals_caught": removals_caught,
         "artifact_tried": artifact_tried,
         "artifact_caught": artifact_caught,
         "problems": problems,
@@ -1015,12 +1080,16 @@ def main(argv=None):
                 "mutations_caught": summary["caught"],
                 "text_mutations_tried": summary["text_tried"],
                 "text_mutations_caught": summary["text_caught"],
+                "row_removals_tried": summary["row_removals_tried"],
+                "row_removals_caught": summary["row_removals_caught"],
                 "artifact_mutations_tried": summary["artifact_tried"],
                 "artifact_mutations_caught": summary["artifact_caught"],
                 "problems": summary["problems"],
-            }, lambda d: "%d/%d mutations caught (%d/%d rendered text, %d/%d artifact values)%s" % (
+            }, lambda d: "%d/%d mutations caught (%d/%d rendered text, %d/%d row removals, "
+                        "%d/%d artifact values)%s" % (
                 d["mutations_caught"], d["mutations_tried"],
                 d["text_mutations_caught"], d["text_mutations_tried"],
+                d["row_removals_caught"], d["row_removals_tried"],
                 d["artifact_mutations_caught"], d["artifact_mutations_tried"],
                 "" if d["ok"] else "\n" + "\n".join(d["problems"] or ["too few mutations to gate"])))
             return 0 if ok else 2

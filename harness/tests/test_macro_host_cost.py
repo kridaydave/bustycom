@@ -43,6 +43,9 @@ IN_PROCESS_EXPANSION_ROW = "one expansion in a compiler-shaped process (open, sc
 FIVE_ROW = "five expansions above one"
 LOAD_WALL_ROW = "opening and scanning a proc-macro dylib (scan + dlopen), wall"
 EXPANSION_WALL_ROW = "one expansion's stage (open, scan, dlopen, one expansion), wall"
+# The child-process stage's peak, printed from a stage median rather than a row;
+# it is a published row all the same, and the prose beside it names the number.
+PROCESS_ROW = "a child host's peak, one expansion"
 WALL_DECIMALS = 3
 # A bare number with a unit is a measurement wherever it sits on the page.
 NUMBER_WITH_UNIT = re.compile(r"(?<![\w§.])(\d+(?:\.\d+)?)\s?(kB|MB|GB|ms|\u00b5s|us|ns|%)")
@@ -144,6 +147,36 @@ class HostingBlockTest(unittest.TestCase):
         self.assertGreater(summary["artifact_mutations_tried"], 10, "the artifact carries too few values for the gate to mean anything")
         self.assertEqual(summary["artifact_mutations_caught"], summary["artifact_mutations_tried"],
                          "a mutation of the artifact left the page passing: %r" % (summary["problems"],))
+
+    def test_the_mutation_sweep_covers_every_published_row_removal(self):
+        # A removal is not an edit: deleting the child-host row from `render()` left
+        # `--check --mutate` green (every mutation edited a number that was still
+        # there), while the page lost the 3788 kB floor its own prose points at. The
+        # sweep now deletes each published row in turn.
+        result = run("--mutate")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["row_removals_caught"], summary["row_removals_tried"],
+                         "a removed row passed: %r" % (summary["problems"],))
+        # One per stage row, one per derived row, and the child host's peak.
+        self.assertEqual(summary["row_removals_tried"], len(STAGES) + 6 + 1)
+
+    def test_a_renderer_that_stops_publishing_a_row_fails_the_check(self):
+        # The block and the page agree on a row that is gone when the renderer is
+        # the thing that lost it and `--write` regenerated the page from it, so a
+        # check that only compares the two cannot see it. The check holds the block
+        # to the rows the artifact publishes instead.
+        module = load_script()
+        data = artifact()
+        full = module.render(data)
+        for dropped in (PROCESS_ROW, "expand", EXPANSION_ROW):
+            shortened = "\n".join(line for line in full.splitlines()
+                                  if not line.startswith("| %s |" % dropped))
+            page = "<!-- a page -->\n\n%s\n%s\n%s\n" % (module.BEGIN, shortened.strip("\n"), module.END)
+            with mock.patch.object(module, "render", lambda _artifact, block=shortened: block):
+                reason = module.check_page(page, data)
+            self.assertIsNotNone(reason, "a block that lost %r passed the check" % dropped)
+            self.assertIn(dropped, reason, "the check does not name the row the block lost")
 
     def test_a_stage_that_expanded_nothing_is_refused(self):
         # The repro from review: `measure --stage expand --dylib /nonexistent`
@@ -287,15 +320,17 @@ class ArtifactArithmeticTest(unittest.TestCase):
     def test_an_artifact_in_the_shape_the_ci_run_uploaded_passes(self):
         # Run 47853839649's artifact, reproduced field for field: the ambient rustc
         # is the runner's 1.100.1, the child stage predates the per-stage release
-        # record, the wall rows were recorded in whole milliseconds, and the
-        # in-process expansion row did not exist yet. Every fact that artifact
-        # claims is true of the pin, so the check has to pass it.
+        # record, and the wall rows were recorded in whole milliseconds. Every fact
+        # that artifact claims is true of the pin, so the check has to pass it.
+        # The one field of that shape the check now refuses is the row it did not
+        # carry — see `test_a_run_artifact_missing_a_derived_row_is_refused`: a
+        # foreign artifact is checked at the precision it records, but not for a
+        # smaller set of rows than the measurement publishes.
         data = artifact()
         data["host"]["ambient_rustc"] = "1.100.1"
         for stage in data["stages"]:
             if stage["stage"] == "process":
                 del stage["rustc"]
-        data["derived"] = [row for row in data["derived"] if row["name"] != IN_PROCESS_EXPANSION_ROW]
         for row in data["derived"]:
             if row["unit"] == "ms":
                 row["value"] = int(round(row["value"]))
@@ -310,6 +345,19 @@ class ArtifactArithmeticTest(unittest.TestCase):
             "compiler_peak_delta_loading_within_spread")
         result = self.checked(lambda copy: copy.update(data))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_run_artifact_missing_a_derived_row_is_refused(self):
+        # The finding: the completeness check at the loader ran only for the
+        # committed page, so `--check --out` accepted the artifact the workflow
+        # publishes with a derived row missing — a number published nowhere, from
+        # the file that is the run's own record of what it measured.
+        for dropped in (IN_PROCESS_EXPANSION_ROW, LOAD_ROW):
+            data = artifact()
+            data["derived"] = [row for row in data["derived"] if row["name"] != dropped]
+            result = self.checked(lambda copy, data=data: copy.update(data))
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn(dropped, result.stdout,
+                          "the refusal does not name the row the artifact lost")
 
     def test_a_run_artifact_names_the_run_that_took_it(self):
         # A reading the workflow took carries the head sha, the run and the
@@ -649,6 +697,73 @@ class WallPrecisionTest(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         finally:
             os.unlink(other)
+
+
+class ChoiceParagraphTest(unittest.TestCase):
+    """The choice paragraph states the readings the table prints, bounds included.
+
+    A row inside the spread prints there as `≤ spread`; a sentence that printed the
+    same row's value through a plain format said "the expansion itself adds 600 kB"
+    while the table above it said `≤ 600` — a measurement the table had already
+    refused to make.
+    """
+
+    def bounded_artifact(self, load_is_empty, expand_is_load):
+        """The committed artifact with stages moved so the spread bounds a delta."""
+        module = load_script()
+        data = artifact()
+        stages = {stage["stage"]: stage for stage in data["stages"]}
+        if load_is_empty:
+            stages["load"]["vm_hwm_kb"] = list(stages["empty"]["vm_hwm_kb"])
+            stages["load"]["vm_rss_kb"] = list(stages["empty"]["vm_rss_kb"])
+        if expand_is_load:
+            stages["expand"]["vm_hwm_kb"] = list(stages["load"]["vm_hwm_kb"])
+            stages["expand"]["vm_rss_kb"] = list(stages["load"]["vm_rss_kb"])
+        data["spread_kb"] = module.spread(data)
+        data["derived"] = module.derived_rows(data["stages"], data["noise"]["claimable"])
+        rows = {row["name"]: row for row in data["derived"]}
+        data["recommendation"].update({
+            "host_peak_kb": module.median("vm_hwm_kb", "process", data),
+            "compiler_peak_delta_loading_kb": rows[LOAD_ROW]["value"],
+            "compiler_peak_delta_loading_within_spread": rows[LOAD_ROW]["within_spread"],
+            "compiler_peak_delta_one_expansion_kb": rows[IN_PROCESS_EXPANSION_ROW]["value"],
+            "compiler_peak_delta_one_expansion_within_spread":
+                rows[IN_PROCESS_EXPANSION_ROW]["within_spread"],
+        })
+        # The artifact the paragraph is rendered from is one its own loader accepts.
+        module.require_readings(data)
+        return module, data, rows
+
+    def paragraph(self, block):
+        start = block.find("The choice")
+        self.assertGreaterEqual(start, 0, "the block carries no choice paragraph")
+        return " ".join(block[start:block.find("\n\n", start)].split())
+
+    def test_a_bounded_expansion_term_prints_as_the_bound(self):
+        module, data, rows = self.bounded_artifact(load_is_empty=False, expand_is_load=True)
+        row = rows[EXPANSION_ROW]
+        self.assertTrue(row["within_spread"], "the fixture does not bound the expansion term")
+        self.assertFalse(rows[LOAD_ROW]["within_spread"], "the fixture bounds the loading term too")
+        paragraph = self.paragraph(module.render(data))
+        self.assertIn("plus %s kB for the expansion itself" % module.reading(row), paragraph)
+        self.assertIsNone(re.search(r"(?<!\u2264 )\b%d kB" % row["value"], paragraph),
+                          "the paragraph states a spread-bounded term as a measured value: %r"
+                          % paragraph)
+
+    def test_every_bounded_term_in_the_other_branch_prints_as_the_bound(self):
+        # The sentence the finding did not name: with the loading row inside the
+        # spread too, the paragraph states three bounded terms instead of one.
+        module, data, rows = self.bounded_artifact(load_is_empty=True, expand_is_load=True)
+        bounded = [rows[LOAD_ROW], rows[EXPANSION_ROW], rows[IN_PROCESS_EXPANSION_ROW]]
+        for row in bounded:
+            self.assertTrue(row["within_spread"], row["name"])
+        paragraph = self.paragraph(module.render(data))
+        for row in bounded:
+            self.assertIn(module.reading(row) + " kB", paragraph,
+                          "the paragraph does not print %r as the table does" % row["name"])
+            self.assertIsNone(re.search(r"(?<!\u2264 )\b%d kB" % row["value"], paragraph),
+                              "the paragraph states %r's bounded value as a measurement"
+                              % row["name"])
 
 
 class LimitsTest(unittest.TestCase):
