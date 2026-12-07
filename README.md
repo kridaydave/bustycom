@@ -14,9 +14,11 @@ over borrows, no monomorphiser and no macro engine. The 10x claim is not made, a
 until the equivalence gate passes on a real compiler: same diagnostics, same object output.
 
 Every number on this page is a row in [docs/claim-ledger.md](docs/claim-ledger.md), which names the
-artifact, the commit and the command behind it. Each row here carries its scope on the same line. The
-one exception is the slice's phase-stamp block, rendered from `compiler/slice/phase-stamps.json` by
-`scripts/compiler_slice.py` and gated in `./busty selftest`.
+artifact, the commit and the command behind it. Each row here carries its scope on the same line. Two
+blocks are exceptions in kind rather than in discipline: the slice's phase-stamp block, rendered from
+`compiler/slice/phase-stamps.json` by `scripts/compiler_slice.py`, and the conformance scoreboard,
+rendered from `conformance/scoreboard.json` by `scripts/conformance.py`. Both are gated in
+`./busty selftest`, and the second also row by row against a live run in its own `--gate` step.
 
 ## Why memory
 

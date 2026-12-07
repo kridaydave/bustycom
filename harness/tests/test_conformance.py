@@ -560,6 +560,25 @@ class GateTest(unittest.TestCase):
         self.assertEqual(printed.count("first problem"), 1, printed)
         self.assertEqual(printed.count("second problem"), 1, printed)
 
+    def test_a_promoted_row_is_told_to_promote_not_to_rewrite(self):
+        """`--write` cannot clear a promotion: the message must not send an operator there."""
+        live = self.artifact([self.row("a")])
+        live["cases"][0]["promote"] = True
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
+        problems = conformance.gate(live, committed, self.floor(live))
+        joined = "\n".join(problems)
+        self.assertIn("promote it to `pass`", joined, problems)
+        self.assertNotIn("re-run `--write`", joined, problems)
+
+    def test_an_artifact_at_another_path_is_named_by_its_path(self):
+        with open(ARTIFACT) as f:
+            artifact = json.load(f)
+        artifact["totals"]["cases"] = 0
+        with self.assertRaises(conformance.NoArtifact) as raised:
+            conformance.require_artifact(artifact, "/scratch/other.json")
+        self.assertIn("/scratch/other.json records no case", str(raised.exception))
+
     def test_a_category_that_moved_fails_the_gate(self):
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])

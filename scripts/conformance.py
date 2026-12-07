@@ -707,52 +707,53 @@ def gate_of(floor, totals, rows=()):
             "failed_exempt": sorted(exempt), "ok": not reasons, "reasons": reasons}
 
 
-def require_artifact(artifact):
+def require_artifact(artifact, artifact_path=ARTIFACT):
     """The committed scoreboard has to hold rows before anything reads them."""
+    label = _label(artifact_path, "conformance/scoreboard.json")
     totals = artifact.get("totals")
     if not isinstance(totals, dict) or not isinstance(totals.get("cases"), int) or totals["cases"] < 1:
-        raise NoArtifact("conformance/scoreboard.json records no case: a scoreboard of nothing is not a result")
+        raise NoArtifact("%s records no case: a scoreboard of nothing is not a result" % label)
     for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
                   "passed_promoted"):
         if not isinstance(totals.get(field), int) or totals[field] < 0:
-            raise NoArtifact("conformance/scoreboard.json's totals carry no integer `%s`: %r" % (field, totals.get(field)))
+            raise NoArtifact("%s's totals carry no integer `%s`: %r" % (label, field, totals.get(field)))
     gate = artifact.get("gate")
     if not isinstance(gate, dict) or not isinstance(gate.get("min_cases"), int) \
             or not isinstance(gate.get("min_passed"), int) or not isinstance(gate.get("ok"), bool) \
             or not isinstance(gate.get("failed_exempt"), list) \
             or not all(isinstance(case, str) and case for case in gate.get("failed_exempt")):
-        raise NoArtifact("conformance/scoreboard.json carries no `gate` block with two integer rungs, an `ok` "
-                         "and an exemption list: %r" % (gate,))
+        raise NoArtifact("%s carries no `gate` block with two integer rungs, an `ok` "
+                         "and an exemption list: %r" % (label, gate))
     if not isinstance(artifact.get("cases"), list) or not artifact["cases"]:
-        raise NoArtifact("conformance/scoreboard.json carries no case row: a scoreboard of nothing is not a result")
+        raise NoArtifact("%s carries no case row: a scoreboard of nothing is not a result" % label)
     subject, compilers, categories = artifact.get("subject"), artifact.get("compilers"), artifact.get("categories")
     if not isinstance(subject, dict) or not isinstance(subject.get("cases"), int) \
             or not isinstance(subject.get("sha256"), str) or not isinstance(subject.get("corpus"), str) \
             or not subject.get("corpus"):
-        raise NoArtifact("conformance/scoreboard.json carries no `subject` with a corpus path, a case count and a "
-                         "digest: %r" % (subject,))
+        raise NoArtifact("%s carries no `subject` with a corpus path, a case count and a "
+                         "digest: %r" % (label, subject))
     if not isinstance(compilers, dict) or not isinstance(compilers.get("rustc"), str) \
             or not isinstance(compilers.get("bustyc"), str):
-        raise NoArtifact("conformance/scoreboard.json carries no `compilers` block naming rustc and bustyc: %r"
-                         % (compilers,))
+        raise NoArtifact("%s carries no `compilers` block naming rustc and bustyc: %r"
+                         % (label, compilers))
     if not isinstance(categories, list) or not categories:
-        raise NoArtifact("conformance/scoreboard.json carries no `categories` table: %r" % (categories,))
+        raise NoArtifact("%s carries no `categories` table: %r" % (label, categories))
     for row in categories:
         if not isinstance(row, dict) or not isinstance(row.get("category"), str) \
                 or not all(isinstance(row.get(field), int) for field in ("cases",) + VERDICTS):
-            raise NoArtifact("conformance/scoreboard.json carries a category row that is not one: %r" % (row,))
+            raise NoArtifact("%s carries a category row that is not one: %r" % (label, row))
     for row in artifact["cases"]:
         if not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row.get(key)
                                                 for key in ("case", "verdict", "kind", "category")):
-            raise NoArtifact("conformance/scoreboard.json carries a row that is not a case row: %r" % (row,))
+            raise NoArtifact("%s carries a row that is not a case row: %r" % (label, row))
         if row["verdict"] not in VERDICTS:
-            raise NoArtifact("conformance/scoreboard.json carries a row with verdict %r" % (row["verdict"],))
+            raise NoArtifact("%s carries a row with verdict %r" % (label, row["verdict"]))
         if row["kind"] not in KINDS:
-            raise NoArtifact("conformance/scoreboard.json carries a row with kind %r" % (row["kind"],))
+            raise NoArtifact("%s carries a row with kind %r" % (label, row["kind"]))
         for side in ("rustc", "busty"):
             if not isinstance(row.get(side), dict) or not isinstance((row.get(side) or {}).get("status"), str):
-                raise NoArtifact("conformance/scoreboard.json carries a row whose `%s` is not an observation: %r"
-                                 % (side, row.get(side)))
+                raise NoArtifact("%s carries a row whose `%s` is not an observation: %r"
+                                 % (label, side, row.get(side)))
     return artifact
 
 
@@ -1134,6 +1135,10 @@ def gate(artifact, committed, floor):
                 problems.append("%s differs from the committed scoreboard on %s: the reference compiler decides "
                                 "this case differently here, so the case needs a corpus decision — this is not a "
                                 "`--write` decision" % (case, names))
+            elif live[case].get("promote"):
+                problems.append("%s differs from the committed scoreboard on %s: the compiler compiles this case "
+                                "now, so promote it to `pass` and raise `min_passed` in the same commit — "
+                                "`--write` cannot clear this" % (case, names))
             else:
                 problems.append("%s differs from the committed scoreboard on %s: re-run `--write`" % (case, names))
     # What the block publishes and nothing else re-derives: the corpus digest, its
@@ -1378,7 +1383,8 @@ def main(argv=None):
             # with nothing built.
             committed = None
             if args.gate:
-                committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")))
+                committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
+                                             args.artifact)
             artifact = measure(args.corpus, args.bustyc)
             floor = load_floor(args.floor)
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"])
@@ -1420,7 +1426,8 @@ def main(argv=None):
             print(json.dumps(artifact, indent=2))
             return 0
 
-        artifact = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")))
+        artifact = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
+                                    args.artifact)
         floor = load_floor(args.floor)
         artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"]))
         try:
