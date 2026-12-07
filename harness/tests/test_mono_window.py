@@ -89,11 +89,39 @@ class MonoSplitTest(unittest.TestCase):
                         json.dump(cells, f)
                 else:
                     shutil.copy(src, tmp)
-            mod.EXP = tmp
-            changed = mod.build()
+            changed = mod.build(tmp)
         self.assertNotEqual(changed["tiers"]["1000000"]["set_mb"],
                             _committed()["tiers"]["1000000"]["set_mb"])
         self.assertNotEqual(mod.page(changed), mod.page(_committed()))
+
+    def test_a_cleaned_up_cells_dir_is_not_left_on_the_module(self):
+        """D-30: a cells dir passed to one build must not outlive that build.
+
+        The tests here that build against a temporary copy of the cells — four of
+        them used to point the module's `EXP` at it — That left the constant naming
+        a directory `tempfile` had just deleted, so the next build on that module
+        resolved its lookup there and died with `cannot read .../cells-*.json` —
+        D-30's shape. The cells dir is now an argument, so the module carries no
+        lifetime at all: the temp build must move the split, and a default build
+        after the cleanup must still read the committed artifacts.
+        """
+        mod = _module()
+        committed = _committed()
+        with tempfile.TemporaryDirectory() as cells:
+            self._fresh(cells)
+            with open(os.path.join(cells, "cells-tier-1000000.json")) as f:
+                data = json.load(f)
+            for rep in data["arms"]["tiny"]["reps"]:
+                rep["ledger"]["window_kb"] += 50000
+            with open(os.path.join(cells, "cells-tier-1000000.json"), "w") as f:
+                json.dump(data, f)
+            changed = mod.build(cells)
+        self.assertNotEqual(changed["tiers"]["1000000"]["set_mb"],
+                            committed["tiers"]["1000000"]["set_mb"],
+                            "the temp cells dir did not move the split, so this proves nothing")
+        self.assertEqual(mod.build(), committed,
+                         "a build after the temp dir was removed read the cells from the "
+                         "directory the last test deleted")
 
     def test_one_edited_published_number_fails_the_check(self):
         """--check must fail on any page number the artifact does not produce.
@@ -137,8 +165,7 @@ class MonoSplitTest(unittest.TestCase):
                     shutil.copy(os.path.join(EXP, name), tmp)
                 shutil.copy(os.path.join(EXP, "cells-tier-250000.json"), tmp)
                 shutil.copy(os.path.join(EXP, "cells-tier-500000.json"), tmp)
-                mod.EXP = tmp
-                mod.build()
+                mod.build(tmp)
 
     def _fresh(self, tmp, move_kb=0):
         for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
@@ -179,8 +206,7 @@ class MonoSplitTest(unittest.TestCase):
             data["arms"]["tiny"]["runtime_noise"]["claimable"] = True
             with open(os.path.join(cells, "cells-tier-250000.json"), "w") as f:
                 json.dump(data, f)
-            mod.EXP = cells
-            changed = mod.build()
+            changed = mod.build(cells)
         self.assertNotEqual(mod.page(changed), mod.page(_committed()))
 
     def test_the_cell_counts_in_the_page_are_derived(self):
@@ -193,8 +219,7 @@ class MonoSplitTest(unittest.TestCase):
             data["cells"].append(dict(data["cells"][0], label=data["cells"][0]["label"] + "-copy"))
             with open(os.path.join(cells, "cells-types.json"), "w") as f:
                 json.dump(data, f)
-            mod.EXP = cells
-            changed = mod.build()
+            changed = mod.build(cells)
         index = {e["file"]: e["what"] for e in changed["artifact_index"]}
         self.assertIn("7 cells", index["cells-types.json"])
         self.assertIn("6 cells", {e["file"]: e["what"] for e in _committed()["artifact_index"]}
