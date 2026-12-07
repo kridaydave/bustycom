@@ -172,7 +172,9 @@ pub enum TPat {
     /// The whole scrutinee bound to a local (`x => …`).
     Bind(LocalId),
     Bool(bool),
-    Int(i128),
+    /// A literal pattern. The span is carried so a scrutinee that was still an
+    /// inference variable at check time can be range-checked once it resolves.
+    Int { value: i128, span: Span },
     /// An enum variant, with the projection each bound field was read from.
     Variant { variant: u32, bindings: Vec<(u32, LocalId)> },
 }
@@ -255,6 +257,10 @@ struct VarCell {
 
 struct LoopInfo {
     broken: bool,
+    /// The move flags on every path that leaves through `break`, OR'd together:
+    /// a `break` continues at the code after the loop, so a value it moved is
+    /// still moved there — unlike a `return`, whose moves leave with the frame.
+    break_flags: Option<Vec<bool>>,
 }
 
 /// What a parameter is called, so a body can name it. Registration carries types
@@ -1220,7 +1226,7 @@ impl<'a> Checker<'a> {
                 busty_syntax::ReceiverKind::MutRef => {
                     if !mutable {
                         self.diags.error(
-                            Code::ASSIGN_THROUGH_SHARED_REF,
+                            Code::BORROW_AS_MUTABLE,
                             span,
                             format!("cannot borrow the receiver as mutable, as it is behind a `&` reference"),
                         );
@@ -1412,7 +1418,7 @@ impl<'a> Checker<'a> {
         }
         if through_shared {
             self.diags.error(
-                Code::ASSIGN_THROUGH_SHARED_REF,
+                Code::BORROW_AS_MUTABLE,
                 span,
                 format!("cannot borrow `{}` as mutable, as it is behind a `&` reference", local.name),
             );
@@ -1421,7 +1427,7 @@ impl<'a> Checker<'a> {
         if !writable {
             // A borrow, not an assignment: rustc's E0596.
             self.diags.error(
-                Code::ASSIGN_THROUGH_SHARED_REF,
+                Code::BORROW_AS_MUTABLE,
                 span,
                 format!("cannot borrow `{}` as mutable, as it is not declared as mutable", local.name),
             );
@@ -1440,7 +1446,14 @@ impl<'a> Checker<'a> {
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
         let scrutinee = self.check_expr(scrutinee, None)?;
-        let scrutinee_ty = self.representative(scrutinee.ty);
+        // A `match self` inside an `&self` method reads through the reference:
+        // rustc's default binding mode derefs a reference scrutinee, so the
+        // patterns see the type behind it and a scalar payload still copies.
+        let whole_ty = self.representative(scrutinee.ty);
+        let (scrutinee_ty, deref) = match whole_ty {
+            Ty::Ref { def, .. } => (Ty::Adt(def), true),
+            other => (other, false),
+        };
         if arms.is_empty() {
             // A type with no values has nothing to cover: `match x {}` over an
             // uninhabited enum is exhaustive and diverges.
@@ -1468,6 +1481,19 @@ impl<'a> Checker<'a> {
             moved: false,
         });
 
+        // Reading the scrutinee moved it if it named a place. Matching binds
+        // *fields* out of it, and binding a field of a scalar type copies instead
+        // of moving, so an arm that binds nothing movable leaves the place usable:
+        // `match s { Step::Done => break, _ => {} }` does not consume `s` (rustc
+        // allows the next iteration to read it again). The arm that does bind a
+        // whole value still moves the scrutinee.
+        let scrutinee_place = match &scrutinee.kind {
+            TExprKind::Local(local) => Some(*local),
+            TExprKind::Read { place } => Some(place.local),
+            _ => None,
+        };
+        let mut moved_by_an_arm = false;
+
         let mut covered: Vec<Cover> = Vec::new();
         let mut checked_arms = Vec::with_capacity(arms.len());
         let mut result_ty: Option<Ty> = None;
@@ -1478,7 +1504,7 @@ impl<'a> Checker<'a> {
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
-            let pattern = match self.check_pattern(&arm.pattern, scrutinee_ty, scrutinee_local) {
+            let pattern = match self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, deref) {
                 Ok(pattern) => pattern,
                 Err(()) => {
                     self.scopes.pop();
@@ -1486,6 +1512,13 @@ impl<'a> Checker<'a> {
                 }
             };
             self.note_cover(&mut covered, &pattern);
+            // The arm's body sees the scrutinee whether or not this pattern moved
+            // something out of it.
+            if !self.pattern_moves(&pattern) {
+                if let Some(local) = scrutinee_place {
+                    self.locals[local as usize].moved = false;
+                }
+            }
             let body = match self.check_expr(&arm.body, expected.or(result_ty)) {
                 Ok(body) => body,
                 Err(()) => {
@@ -1516,6 +1549,7 @@ impl<'a> Checker<'a> {
                     }
                 },
             });
+            moved_by_an_arm |= self.pattern_moves(&pattern);
             checked_arms.push(TArm { pattern, body });
             if completes {
                 arm_moves.push(self.move_flags());
@@ -1534,6 +1568,11 @@ impl<'a> Checker<'a> {
             }
             None => self.restore_move_flags(&before_arms),
         }
+        if !moved_by_an_arm {
+            if let Some(local) = scrutinee_place {
+                self.locals[local as usize].moved = false;
+            }
+        }
         self.check_exhaustive(&covered, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
@@ -1541,6 +1580,28 @@ impl<'a> Checker<'a> {
             None => Ty::Never,
         };
         Ok((ty, TExprKind::Match { scrutinee: Box::new(scrutinee), arms: checked_arms }))
+    }
+
+    /// Whether binding this pattern moves anything out of the scrutinee. A scalar
+    /// is copied into the binding; a struct or enum value is moved.
+    fn pattern_moves(&self, pattern: &TPat) -> bool {
+        match pattern {
+            TPat::Wild => false,
+            TPat::Bind(local) => !self.is_copy(*local),
+            TPat::Bool(_) | TPat::Int { .. } => false,
+            TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local)| !self.is_copy(*local)),
+        }
+    }
+
+    fn is_copy(&self, local: LocalId) -> bool {
+        matches!(
+            self.representative(self.locals[local as usize].ty),
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Ref { .. }
+        )
+    }
+
+    fn is_scalar(&self, ty: Ty) -> bool {
+        matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_) | Ty::Bool)
     }
 
     fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
@@ -1551,12 +1612,23 @@ impl<'a> Checker<'a> {
             // An integer literal on an integer scrutinee covers one value, and
             // this build cannot enumerate an integer's range: the `_` arm is what
             // makes such a match exhaustive.
-            TPat::Int(_) => {}
+            TPat::Int { .. } => {}
         }
     }
 
     /// Every arm's pattern against the scrutinee's type; bindings become locals.
-    fn check_pattern(&mut self, pattern: &PatTree, scrutinee_ty: Ty, scrutinee_local: LocalId) -> Result<TPat, ()> {
+    /// One pattern against the scrutinee. `scrutinee_ty` is the type the pattern
+    /// sees — behind a reference when `deref` is set, which is rustc's default
+    /// binding mode for `match self` inside an `&self` method — and `whole_ty` is
+    /// the type of the value itself, which is what a whole-scrutinee binding binds.
+    fn check_pattern(
+        &mut self,
+        pattern: &PatTree,
+        scrutinee_ty: Ty,
+        whole_ty: Ty,
+        scrutinee_local: LocalId,
+        deref: bool,
+    ) -> Result<TPat, ()> {
         match pattern {
             PatTree::Wild => Ok(TPat::Wild),
             PatTree::Unsupported { what, span } => {
@@ -1564,9 +1636,38 @@ impl<'a> Checker<'a> {
                 Err(())
             }
             PatTree::Binding { name, mutable, span } => {
+                // A binding named the same as a variant of the matched type covers
+                // every value and swallows the arms after it, which is a program
+                // that reads as a match and does not match: rustc refuses it with
+                // E0170 rather than let the arm always take.
+                if let Ty::Adt(def) = self.representative(scrutinee_ty) {
+                    if self.variant_of(def, name).is_some() {
+                        self.diags.error(
+                            Code::PATTERN_SHADOWS_VARIANT,
+                            *span,
+                            format!(
+                                "pattern binding `{name}` is named the same as one of the variants of the type `{}`",
+                                self.res.adt_name(def).unwrap_or("this type")
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
+                // A bare name that is a type is a unit struct pattern in rustc's
+                // reading, not a binding: against any other type it is E0308.
+                if self.res.lookup_type(self.store, name).is_some() {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        *span,
+                        format!(
+                            "mismatched types: `{name}` is interpreted as a unit struct, not a new binding"
+                        ),
+                    );
+                    return Err(());
+                }
                 self.locals.push(LocalDecl {
                     name: name.clone(),
-                    ty: scrutinee_ty,
+                    ty: whole_ty,
                     mutable: *mutable,
                     param: false,
                     span: *span,
@@ -1579,6 +1680,11 @@ impl<'a> Checker<'a> {
                 Ok(TPat::Bind(local))
             }
             PatTree::Literal(literal) => match (&literal.kind, scrutinee_ty) {
+                // The scrutinee is still an inference variable: an unsuffixed
+                // literal pattern leaves it open, the way rustc does, so
+                // `let n = 3; match n { 0 => .. }` and a later `take(n)` taking an
+                // `i64` both hold. The range check waits for the type to resolve.
+                (ExprKind::Int { value, .. }, Ty::IntVar(_)) => Ok(TPat::Int { value: *value, span: literal.span }),
                 (ExprKind::Int { value, .. }, Ty::Int(int)) => {
                     if *value < int.min() || *value > int.max() {
                         self.diags.error(
@@ -1588,7 +1694,7 @@ impl<'a> Checker<'a> {
                         );
                         return Err(());
                     }
-                    Ok(TPat::Int(*value))
+                    Ok(TPat::Int { value: *value, span: literal.span })
                 }
                 (ExprKind::Bool(value), Ty::Bool) => Ok(TPat::Bool(*value)),
                 // rustc words a literal pattern against the wrong type as a
@@ -1616,27 +1722,27 @@ impl<'a> Checker<'a> {
                 }
             },
             PatTree::Variant { path, path_span, args } => {
+                let name = path.last().cloned().unwrap_or_default();
                 let Ty::Adt(def) = scrutinee_ty else {
+                    // A variant path against a value that is not an enum: rustc
+                    // reads the path as naming the enum and reports the mismatch.
+                    let named = path
+                        .first()
+                        .and_then(|first| self.res.lookup_type(self.store, first))
+                        .and_then(|other| self.res.adt_name(other));
+                    let found = match named {
+                        Some(other) => format!("`{other}`"),
+                        None => "a variant pattern".to_owned(),
+                    };
                     self.diags.error(
-                        Code::EXPECTED_UNIT_PATTERN,
+                        Code::TYPE_MISMATCH,
                         *path_span,
-                        format!(
-                            "expected unit struct, unit variant or constant, found a value of type `{}`",
-                            self.shown(scrutinee_ty)
-                        ),
+                        format!("mismatched types: expected `{}`, found {found}", self.shown(scrutinee_ty)),
                     );
                     return Err(());
                 };
-                let name = path.last().cloned().unwrap_or_default();
                 if self.res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct) {
-                    self.diags.error(
-                        Code::EXPECTED_UNIT_PATTERN,
-                        *path_span,
-                        format!(
-                            "expected unit struct, unit variant or constant, found struct `{}`",
-                            self.res.adt_name(def).unwrap_or("this type")
-                        ),
-                    );
+                    refusal(self.diags, *path_span, "a tuple struct pattern");
                     return Err(());
                 }
                 let Some(variant) = self.variant_of(def, &name) else {
@@ -1670,28 +1776,52 @@ impl<'a> Checker<'a> {
                 }
                 let Some(field_tys) = self.variant_field_tys(def, variant) else { return Err(()) };
                 if args.len() != field_tys.len() {
-                    self.diags.error(
-                        Code::WRONG_ARG_COUNT,
-                        *path_span,
-                        format!(
-                            "this pattern has {} field{}, but the variant has {}",
-                            args.len(),
-                            if args.len() == 1 { "" } else { "s" },
-                            field_tys.len()
-                        ),
-                    );
+                    let plural = |count: usize| if count == 1 { "" } else { "s" };
+                    if args.is_empty() {
+                        self.diags.error(
+                            Code::PATTERN_MISSING_ARGS,
+                            *path_span,
+                            format!(
+                                "expected unit struct, unit variant or constant, found tuple variant `{}::{name}`",
+                                self.res.adt_name(def).unwrap_or("this enum")
+                            ),
+                        );
+                    } else {
+                        self.diags.error(
+                            Code::PATTERN_FIELD_COUNT,
+                            *path_span,
+                            format!(
+                                "this pattern has {} field{}, but the corresponding tuple variant has {} field{}",
+                                args.len(),
+                                plural(args.len()),
+                                field_tys.len(),
+                                plural(field_tys.len())
+                            ),
+                        );
+                    }
                     return Err(());
                 }
                 let layout = self.res.layout(def).ok_or(())?.clone();
                 let mut bindings = Vec::new();
                 for (index, (arg, ty)) in args.iter().zip(field_tys).enumerate() {
-                    let place = TPlace {
-                        local: scrutinee_local,
-                        projections: vec![TProjection::Field(layout.llvm_index(variant, index as u32).ok_or(())?)],
-                    };
+                    let slot = layout.llvm_index(variant, index as u32).ok_or(())?;
+                    let mut projections = Vec::new();
+                    if deref {
+                        projections.push(TProjection::Deref);
+                    }
+                    projections.push(TProjection::Field(slot));
+                    let place = TPlace { local: scrutinee_local, projections };
                     match arg {
                         PatTree::Wild => {}
                         PatTree::Binding { name, mutable, span } => {
+                            // rustc binds a payload read through a `&` as a
+                            // reference to the field; this build has no binding of
+                            // that shape, and copying the value would be a
+                            // different program, so the shape is refused by name.
+                            if deref && !self.is_scalar(ty) {
+                                refusal(self.diags, *span, "a payload bound through a reference");
+                                return Err(());
+                            }
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
                                 ty,
@@ -1703,7 +1833,7 @@ impl<'a> Checker<'a> {
                             });
                             let local = (self.locals.len() - 1) as LocalId;
                             let _ = place;
-                            bindings.push((layout.llvm_index(variant, index as u32).ok_or(())?, local));
+                            bindings.push((slot, local));
                         }
                         other => {
                             let (what, span) = match other {
@@ -2151,7 +2281,7 @@ impl<'a> Checker<'a> {
             ExprKind::While { cond, body } => {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
                 let before = self.move_flags();
-                self.loops.push(LoopInfo { broken: false });
+                self.loops.push(LoopInfo { broken: false, break_flags: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -2159,14 +2289,17 @@ impl<'a> Checker<'a> {
                         return Err(());
                     }
                 };
-                self.loops.pop();
+                let exits = self.loops.pop().and_then(|info| info.break_flags);
                 self.moved_across_back_edge(&before, span)?;
                 self.restore_move_flags(&before);
+                if let Some(flags) = exits {
+                    self.merge_move_flags(&flags);
+                }
                 (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
             }
             ExprKind::Loop { body } => {
                 let before = self.move_flags();
-                self.loops.push(LoopInfo { broken: false });
+                self.loops.push(LoopInfo { broken: false, break_flags: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -2174,9 +2307,14 @@ impl<'a> Checker<'a> {
                         return Err(());
                     }
                 };
-                let broken = self.loops.pop().map(|info| info.broken).unwrap_or(false);
+                let info = self.loops.pop();
+                let broken = info.as_ref().is_some_and(|info| info.broken);
+                let exits = info.and_then(|info| info.break_flags);
                 self.moved_across_back_edge(&before, span)?;
                 self.restore_move_flags(&before);
+                if let Some(flags) = exits {
+                    self.merge_move_flags(&flags);
+                }
                 // `loop` with a `break` has the type `()`; without one it diverges.
                 let ty = match broken {
                     true => Ty::Unit,
@@ -2213,8 +2351,19 @@ impl<'a> Checker<'a> {
                 (Ty::Never, TExprKind::Return(value))
             }
             ExprKind::Break => {
+                let flags = self.move_flags();
                 match self.loops.last_mut() {
-                    Some(info) => info.broken = true,
+                    Some(info) => {
+                        info.broken = true;
+                        match &mut info.break_flags {
+                            Some(seen) => {
+                                for (seen, now) in seen.iter_mut().zip(&flags) {
+                                    *seen = *seen || *now;
+                                }
+                            }
+                            None => info.break_flags = Some(flags),
+                        }
+                    }
                     None => {
                         self.diags.error(Code::BREAK_OUTSIDE_LOOP, span, "`break` outside of a loop");
                         return Err(());
@@ -2265,18 +2414,13 @@ impl<'a> Checker<'a> {
                 refusal(self.diags, span, what);
                 return Err(());
             }
+            ExprKind::NotAValue => {
+                self.diags.error(Code::NOT_ASSIGNABLE, span, "invalid left-hand side of assignment".to_owned());
+                return Err(());
+            }
         };
         let ty = self.expect(span, ty, expected)?;
         Ok(TExpr { ty, span, kind })
-    }
-}
-
-impl TStmt {
-    fn ty(&self) -> Ty {
-        match self {
-            TStmt::Let { .. } => Ty::Unit,
-            TStmt::Expr(expr) => expr.ty,
-        }
     }
 }
 
@@ -2709,9 +2853,22 @@ impl Finalize<'_> {
             }
             TExprKind::Match { scrutinee, arms } => {
                 self.expr(scrutinee, false);
+                let scrutinee_ty = scrutinee.ty;
                 let outer = self.reachable;
                 for arm in arms {
                     self.reachable = outer;
+                    // A literal pattern whose scrutinee was still an inference
+                    // variable at check time is range-checked here, where the type
+                    // it resolved to is known: rustc's `overflowing_literals` is a
+                    // deny-by-default error.
+                    if let TPat::Int { value, span } = &arm.pattern {
+                        if let Ty::Int(int) = self.representative(scrutinee_ty) {
+                            if *value < int.min() || *value > int.max() {
+                                let message = format!("literal out of range for `{}`: {value}", int.name());
+                                self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, *span, message);
+                            }
+                        }
+                    }
                     self.expr(&mut arm.body, false);
                 }
                 self.reachable = outer;

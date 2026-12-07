@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-five programs this compiler must compile **and run like rustc**.
+- `src/bin/` — twenty-seven programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -44,6 +44,8 @@ comparison. Neither is a discovery.
 | `p21_enums` | unit and payload variants, construction, `match` over a known set with bindings, `_`, integer literals and `bool` |
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
+| `p27_self_match` | `match self` in an `&self` method, a match on a receiver field and on a borrow of a local |
+| `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
 
@@ -109,8 +111,18 @@ because they are runtime behaviour this layer deliberately does not implement:
   a borrowed method receiver (`p.get()` after `p` moved), a write into a moved
   value, and a value moved again on the next turn of a loop, which rustc reports as
   a move "in a previous iteration". A reassignment puts a value back, a move in a
-  branch that cannot complete does not reach the join, and a move in both arms of
-  one `if` is not a second use. What is *not* checked is the rest of rustc's borrow
+  branch that cannot complete does not reach the join, a move in both arms of
+  one `if` is not a second use, a `break` carries its moves out of the loop it
+  exits (`loop { let x = a; break; } println!("{}", a.n);` is `E0382`), and a
+  `match` moves its scrutinee only when an arm binds a value that moves — binding
+  a scalar payload copies, so `match s { Step::More(n) => .. }` with `n: i64`
+  leaves `s` usable and the state-check idiom `loop { match s { Step::Done =>
+  break, _ => {} } }` compiles (`p25_enum_loop`). A reference scrutinee is
+  matched through one dereference (`match self` in an `&self` method,
+  `refusals/move_out_of_ref.rs` for the receiver that cannot), a non-scalar
+  payload read through one is refused by name (`refusals/pattern_moves_payload.rs`),
+  and a scalar bound out of a reference is a copy here where rustc binds a `&` to
+  it — `p27_self_match` prints the same either way. What is *not* checked is the rest of rustc's borrow
   checker: a field read does not move the field, so `let a = p.inner;` leaves `p`
   usable; a `&mut` that aliases another live reference is accepted; a move while a
   borrow is live (`let r = &p; let q = p;`, rustc's `E0505`) is accepted; and a

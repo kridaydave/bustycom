@@ -630,7 +630,11 @@ access, field assignment, and use in a signature and a return type; **enums** wi
 unit and payload variants and `match` over a known set — literal patterns,
 variant patterns with their bindings, `_`, and exhaustiveness checked against the
 variants the enum declares, so a missing one is rustc's `E0004` and not a
-fall-through; **inherent `impl` blocks** with `self`, `&self` and `&mut self`
+fall-through. A reference scrutinee is matched through itself, which is what
+`match self` inside an `&self` method needs; a bare name is a binding, and one
+that names a variant of the type being matched is `E0170` rather than an arm
+that swallows the rest. A unit pattern on a variant that carries fields is
+`E0532` and a pattern with the wrong field count is `E0023`; **inherent `impl` blocks** with `self`, `&self` and `&mut self`
 receivers, associated functions, method-call syntax, and the arity and type
 checking a call gets; and **references to a declared type** (`&T`, `&mut T`) in a
 signature, a receiver and a borrow expression, which is the far end of recursion
@@ -640,12 +644,14 @@ generics feature above this layer and is `E0106` by name.
 
 A construct outside that list is a **coded refusal naming it** — `BUSTY002` for
 something this compiler does not implement (a generic parameter or `where`
-clause, a trait implementation, a struct pattern, a `match` guard, a `Box` field),
+clause, a trait implementation, a struct or tuple-struct pattern, a `match`
+guard, a `Box` field),
 and rustc's own code where the error is rustc's (a mismatch, a wrong arity, an
 unknown name, a missing or unknown field, a field a type does not have, a method
 a type does not have, a non-exhaustive match, a duplicate method, a write through
 a `&` or to a frozen binding, a recursive type, a reference field without a
-lifetime, an assignment to an immutable binding, a `break` outside a loop, an `if`
+lifetime, a field a literal initialises twice, an assignment to an immutable
+binding or to something that is not a place, a `break` outside a loop, an `if`
 missing its `else`, an operator that does not apply, a literal that does not fit,
 and `main`'s two shape errors). A function whose *return* type is a reference is
 refused by name as well: returning a `&local` dangles, and rustc's borrow checker
@@ -655,9 +661,7 @@ struct or an enum **moves** it and a second use is `E0382`; the borrow checker
 proper is still the stub §5 describes, so a partial move, an aliased `&mut` and a
 reference outliving its referent inside one body are accepted where rustc refuses.
 That gap is named, with the programs it accepts, in `compiler/corpus/README.md`
-rather than left to be found: a partial move, an aliased `&mut`, a move while a
-borrow is live and a reference outliving its referent inside one body are the
-programs rustc refuses and this build accepts.
+rather than left to be found.
 
 The evidence is a differential corpus rather than an assertion:
 `compiler/corpus` holds programs covering exactly that list, and

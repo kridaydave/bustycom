@@ -86,3 +86,11 @@ path = "src/bin/p24_refs.rs"
 [[bin]]
 name = "p25_enum_loop"
 path = "src/bin/p25_enum_loop.rs"
+
+[[bin]]
+name = "p26_match_copy"
+path = "src/bin/p26_match_copy.rs"
+
+[[bin]]
+name = "p27_self_match"
+path = "src/bin/p27_self_match.rs"

@@ -582,7 +582,14 @@ impl Builder {
                 temp
             }
         };
-        let scrutinee_place = Place { local: scrutinee_local, projections: Vec::new() };
+        // A reference scrutinee is read through itself before the patterns see it:
+        // `match self` inside an `&self` method compares the tag of the value the
+        // receiver points at, not the pointer.
+        let through = match scrutinee.ty {
+            Ty::Ref { .. } => vec![Projection::Deref],
+            _ => Vec::new(),
+        };
+        let scrutinee_place = Place { local: scrutinee_local, projections: through.clone() };
         let dest = self.temp(expr.ty);
         let join = self.new_block();
         let mut arm_blocks = Vec::with_capacity(arms.len());
@@ -612,7 +619,7 @@ impl Builder {
                     );
                     Some((Operand::Copy(yes), block))
                 }
-                TPat::Int(value) => {
+                TPat::Int { value, .. } => {
                     let yes = self.temp(Ty::Bool);
                     self.assign(
                         yes,
@@ -650,14 +657,13 @@ impl Builder {
                 }
                 TPat::Variant { bindings, .. } => {
                     for (index, local) in bindings {
-                        let place = Place {
-                            local: scrutinee_local,
-                            projections: vec![Projection::Field(*index)],
-                        };
+                        let mut projections = through.clone();
+                        projections.push(Projection::Field(*index));
+                        let place = Place { local: scrutinee_local, projections };
                         self.assign(Local(*local), Rvalue::Read(place));
                     }
                 }
-                TPat::Wild | TPat::Int(_) | TPat::Bool(_) => {}
+                TPat::Wild | TPat::Int { .. } | TPat::Bool(_) => {}
             }
             let value = self.lower_expr(&arm.body)?;
             if self.open {

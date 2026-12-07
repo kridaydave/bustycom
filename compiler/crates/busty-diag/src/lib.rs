@@ -221,9 +221,10 @@ impl Code {
     /// An assignment to a place that is not mutable: a field of a frozen binding,
     /// or a write through a shared reference.
     pub const ASSIGN_TO_FROZEN: Code = Code("E0594");
-    /// A write through a `&` reference, and a `&mut` borrow of a binding that was
-    /// not declared `mut`: rustc reports both under E0596.
-    pub const ASSIGN_THROUGH_SHARED_REF: Code = Code("E0596");
+    /// A `&mut` borrow of a binding that was not declared `mut`, including a
+    /// `&mut self` receiver. rustc's E0596 is "cannot borrow as mutable"; a write
+    /// through a `&` reference is the assignment code above.
+    pub const BORROW_AS_MUTABLE: Code = Code("E0596");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");
     /// A by-value use of something reached through a reference.
@@ -234,8 +235,13 @@ impl Code {
     pub const MISSING_LIFETIME: Code = Code("E0106");
     /// One field name declared twice in a struct or a variant.
     pub const DUPLICATE_FIELD_DECL: Code = Code("E0124");
-    /// A pattern that names a variant where the scrutinee is not an enum.
-    pub const EXPECTED_UNIT_PATTERN: Code = Code("E0533");
+    /// A pattern that gives the wrong number of fields for the variant it names.
+    pub const PATTERN_FIELD_COUNT: Code = Code("E0023");
+    /// A unit pattern (`E::A`) naming a variant that carries fields.
+    pub const PATTERN_MISSING_ARGS: Code = Code("E0532");
+    /// A binding named the same as a variant of the type being matched, which
+    /// binds instead of matching and swallows every other arm.
+    pub const PATTERN_SHADOWS_VARIANT: Code = Code("E0170");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

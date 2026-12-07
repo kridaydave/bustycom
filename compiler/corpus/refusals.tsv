@@ -74,3 +74,10 @@ duplicate_variant.rs	E0428	the name `A` is defined multiple times
 zst_slot.rs	BUSTY002	a field of the zero-sized type
 borrow_temporary.rs	BUSTY002	a borrow of a temporary
 impl_const.rs	BUSTY002	inside an `impl` block
+move_before_break.rs	E0382	borrow of moved value: `a`
+pattern_shadows_variant.rs	E0170	is named the same as one of the variants
+pattern_field_count.rs	E0023	but the corresponding tuple variant has
+pattern_unit_variant.rs	E0532	found tuple variant
+duplicate_field_literal.rs	E0062	specified more than once
+assign_to_rvalue.rs	E0070	invalid left-hand side of assignment
+pattern_moves_payload.rs	BUSTY002	a payload bound through a reference
