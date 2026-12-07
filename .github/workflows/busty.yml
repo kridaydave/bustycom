@@ -179,9 +179,15 @@ jobs:
         # `pipefail` is load-bearing: without it the step's status is `tee`'s, and a
         # red gate would upload a green one. The build needs an IR assembler
         # (`llc`, or `clang -x ir`), which the step three above installs.
+        # The build runs from `compiler/`, not `--manifest-path` from the root: its
+        # `.cargo/config.toml` scopes `RUSTC_BOOTSTRAP` to the proc-macro host and its
+        # `rust-toolchain.toml` pins the rustc whose `proc_macro` bridge that host
+        # speaks. Building from the root picked up neither, so the host failed to
+        # compile on the runner (E0554 on `#![feature(proc_macro_internals)]`) and the
+        # gate died before it could measure anything.
         run: |
           set -o pipefail
-          cargo build --manifest-path compiler/Cargo.toml -p busty-driver --bin bustyc
+          (cd compiler && cargo build -p busty-driver --bin bustyc)
           ./scripts/conformance.py --gate --json | tee conformance-run.json
 
       - name: Keep the conformance run
