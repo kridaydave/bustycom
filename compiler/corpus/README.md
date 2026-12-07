@@ -146,7 +146,18 @@ because they are runtime behaviour this layer deliberately does not implement:
   `name/mod.rs` beside the file that declares it (the crate root's own directory,
   any module file's stem directory), and `use`, `crate::`, `super::` and `self::`
   resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
-  enforced at every access site. What is *not* implemented, each refused by name
+  enforced wherever an item is *named* — a path, a field access, a struct literal,
+  a method call or a re-export. A private type reached by *inference* is a
+  divergence: `mod a { pub enum E { V } pub fn mk() -> E { E::V } }` with
+  `let e = a::mk();` outside `a` is "type `E` is private" in rustc and accepted
+  here, because this build checks the paths a source writes and not the type every
+  expression carries; rustc's diagnostic carries no code, so the corpus cannot hold
+  it as a row. The *order* of two errors can differ as well: a private field that a
+  literal initialises and a later statement reads is `E0451` first here and
+  `E0616` first in rustc, so the corpus pins the pure-initialising shape
+  (`crate/private_field_init`) where rustc's first code is `E0451`, and a program
+  that does both is refused by both compilers under one code or the other.
+  What is *not* implemented, each refused by name
   under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
   importing an enum variant (`use E::V`), a name imported from another crate
   (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
@@ -155,11 +166,14 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
   path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a
   divergence the corpus avoids by keeping to this crate's own items, and it is the
-  shape the metadata reader closes. A crate with more than 64 `mod` files below its
-  root (65 files in all) is refused under `BUSTY002` where rustc builds it: the bound
-  keeps one directory tree from being read without end, and
-  `crates/busty-driver/tests/module_depth.rs` pins it — a 65-file crate builds and a
-  66-file one is refused — so the number cannot move silently.
+  shape the metadata reader closes. A `mod` nested more than 64 levels deep is
+  refused under `BUSTY002` where rustc builds it: the crate root is level 0, every
+  file a `mod` loads adds a level, and every inline `mod` adds one too. It is a depth
+  and not a count — seventy modules beside the root build, a chain of 65 files
+  builds, a 66th file in the chain is refused, and forty files each wrapped in one
+  inline `mod` is refused at eighty levels.
+  `crates/busty-driver/tests/module_depth.rs` pins all three facts, so the bound
+  cannot move silently.
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —

@@ -199,12 +199,23 @@ def module_files(text):
     i = 0
     while i < len(text):
         char = text[i]
-        if char in "\"'":
-            # A literal: skip to its end, escapes included.
-            quote = char
+        if char == "\"":
+            # A string literal: skip to its end, escapes included.
             i += 1
-            while i < len(text) and text[i] != quote:
+            while i < len(text) and text[i] != "\"":
                 i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if char == "'":
+            # A char literal or a lifetime: `'}'` is a literal whose brace must not
+            # open a module, and `'static` is a lifetime whose next quote is far
+            # away. A literal closes within a few characters and on the same line.
+            close = i + 1
+            while close < len(text) and close - i <= 8 and text[close] != "\n" and text[close] != "'":
+                close += 2 if text[close] == "\\" else 1
+            if close < len(text) and text[close] == "'" and close - i <= 8:
+                i = close + 1
+                continue
             i += 1
             continue
         if char == "{":
@@ -1258,6 +1269,15 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
         raise NoSubject("the corpus on disk holds no case")
     if artifact.get("notes") != NOTES:
         problems.append("the artifact's `notes` is not the sentence this script publishes: re-run `--write`")
+    # The artifact's rows must be this corpus's cases, both ways: a row the disk
+    # does not hold is a phantom that totals and categories happily re-derive from,
+    # and a case the artifact has no row for is a case nothing published.
+    on_disk = {case["path"] for case in cases}
+    in_artifact = set(names)
+    for missing in sorted(on_disk - in_artifact):
+        problems.append("the corpus holds %s and the artifact has no row for it: re-run `--write`" % missing)
+    for extra in sorted(in_artifact - on_disk):
+        problems.append("the artifact has a row for %s, which the corpus does not hold: re-run `--write`" % extra)
     published = artifact.get("subject") or {}
     if published.get("corpus") != _label(corpus, "conformance/corpus"):
         problems.append("the artifact names its corpus %r and this check read %r"

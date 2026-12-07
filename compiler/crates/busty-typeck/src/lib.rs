@@ -1030,7 +1030,7 @@ impl<'a> Checker<'a> {
                     Some(variant) => return Ok((def, variant)),
                     None => {
                         self.diags.error(
-                            Code::NO_FIELD,
+                            Code::NO_METHOD,
                             span,
                             format!("cannot find variant `{name}` in {}", self.res.type_kind_name(def)),
                         );
@@ -2318,7 +2318,7 @@ impl<'a> Checker<'a> {
                             return Err(());
                         }
                         self.diags.error(
-                            Code::NO_FIELD,
+                            Code::NO_METHOD,
                             span,
                             format!("cannot find variant `{name}` in {}", self.res.type_kind_name(adt_def)),
                         );

@@ -448,6 +448,21 @@ class CorpusTest(unittest.TestCase):
                 conformance.load_corpus(corpus)
         self.assertIn("is an empty directory", str(caught.exception))
 
+    def test_a_lifetime_does_not_hide_a_mod_declaration(self):
+        """`&'static str` is not a char literal: reading it as one would swallow the
+        rest of the file and call a declared module unreachable."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        "mod leaf;\n\nfn label() -> &'static str {\n    leaf::label()\n}\n\n"
+                        "fn main() {}\n")
+            with open(os.path.join(case, "leaf.rs"), "w") as f:
+                f.write('pub fn label() -> &\'static str {\n    "leaf"\n}\n')
+            staged = dict(conformance.case_files(case))
+        self.assertEqual(sorted(staged), ["leaf.rs"])
+
     def test_a_module_file_named_main_is_a_module_not_the_root(self):
         """`a.rs` declaring `mod main;` reaches `a/main.rs`, and that file's own
         `mod leaf;` reaches `a/main/leaf.rs` — the stem rule applies to a module
@@ -872,6 +887,19 @@ class ArtifactTest(unittest.TestCase):
         artifact["notes"] = "the old sentence"
         problems = conformance.check(self.page(), artifact, floor=self.floor())
         self.assertTrue(any("`notes`" in problem for problem in problems), problems)
+
+    def test_a_phantom_row_fails_the_check(self):
+        """A row the corpus does not hold re-derives every total, category and gate
+        entry happily — the row set itself has to be compared, both ways."""
+        artifact = self.artifact()
+        rows = artifact["cases"]
+        rows[0] = dict(rows[0], case=os.path.join("conformance", "corpus", "slice", "phantom.rs"))
+        artifact["totals"] = conformance.derive_totals(rows)
+        artifact["categories"] = conformance.derive_categories(rows)
+        page = conformance.page_with(self.page(), conformance.render(artifact))
+        problems = conformance.check(page, artifact, floor=self.floor())
+        self.assertTrue(any("which the corpus does not hold" in problem for problem in problems), problems)
+        self.assertTrue(any("has no row for it" in problem for problem in problems), problems)
 
     def test_a_corpus_path_the_artifact_names_is_the_one_checked(self):
         """`--corpus` is public, so the published path has to be the one that was read."""

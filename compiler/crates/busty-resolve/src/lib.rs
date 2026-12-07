@@ -1016,25 +1016,26 @@ fn resolve_leaf(
     let module = leaf_modules(res, store, from, path, leaf.leading_colon)?;
     let name = leaf.alias.clone().unwrap_or_else(|| last.clone());
     if let Some(child) = res.child(store, module, last) {
-        // Readable by the module the `use` is written in *and* by the module its
-        // own visibility names: `pub use` of something the crate root cannot see is
-        // rustc's E0603, not a wider door.
-        if !res.visible(&child.vis, module, from) || !res.visible(&child.vis, module, scope) {
+        // A module the `use` itself cannot see is rustc's E0603. One it can see but
+        // the re-export's own reach cannot is a *widening* — `E0364`/`E0365` — which
+        // is why the widening test comes before the reach test.
+        if !res.visible(&child.vis, module, from) {
             return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
         }
-        // And not widened: a module that is only `pub(crate)` cannot be re-exported
-        // outside the crate, which rustc gives its own code.
         if matches!(vis, Vis::Public) && !matches!(child.vis, Vis::Public) {
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
             });
         }
+        if !res.visible(&child.vis, module, scope) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
+        }
         return Ok((Target::Module(child.module), name));
     }
     for ns in [Namespace::Type, Namespace::Value] {
         if let Some(entry) = res.binding(store, module, last, ns) {
-            if !res.visible(&entry.vis, module, from) || !res.visible(&entry.vis, module, scope) {
+            if !res.visible(&entry.vis, module, from) {
                 return Err(PathError {
                     code: Code::PRIVATE_ITEM,
                     message: format!("{} `{last}` is private", noun_of(store, entry.def)),
@@ -1044,6 +1045,12 @@ fn resolve_leaf(
                 return Err(PathError {
                     code: Code::RE_EXPORT_ITEM,
                     message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
+                });
+            }
+            if !res.visible(&entry.vis, module, scope) {
+                return Err(PathError {
+                    code: Code::PRIVATE_ITEM,
+                    message: format!("{} `{last}` is private", noun_of(store, entry.def)),
                 });
             }
             return Ok((Target::Item(entry.def), name));
@@ -1455,7 +1462,7 @@ fn resolve_adt(
                     duplicate = true;
                     continue;
                 }
-                let fields = match resolve_fields(
+                let mut fields = match resolve_fields(
                     store,
                     res,
                     module,
@@ -1466,6 +1473,12 @@ fn resolve_adt(
                     Some(fields) => fields,
                     None => return None,
                 };
+                // A variant's fields are public by construction: rustc forbids
+                // visibility on them (`E0449`), so they are not private-by-default
+                // the way a struct's fields are.
+                for field in &mut fields {
+                    field.vis = FieldVis::Public;
+                }
                 variants.push(VariantDef {
                     name: variant.name.clone(),
                     fields,

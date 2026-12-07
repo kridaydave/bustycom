@@ -1252,10 +1252,12 @@ pub fn module_dir_of(path: &Path) -> Option<PathBuf> {
     Some(parent.join(stem))
 }
 
-/// How many `mod` files may be loaded below the crate root before this build
-/// refuses them: a bound keeps a crate from being one file's directory tree read
-/// without end. The root is not counted, so a crate of 65 files — the root and 64
-/// others — builds and a 66th is refused.
+/// How deep a `mod` may nest before this build refuses it: a bound keeps a crate
+/// from being one file's directory tree read without end. The crate root is level
+/// 0, every file a `mod` loads adds a level, and every inline `mod` adds one too —
+/// so a chain of 65 files builds and a 66th is refused, a crate with seventy
+/// modules beside its root builds, and forty files each wrapped in one inline
+/// `mod` is refused at eighty levels.
 const MAX_MODULE_DEPTH: usize = 64;
 
 /// Read every `mod name;` under `items` into the module that declares it, and
@@ -1306,7 +1308,7 @@ fn load_module(
             Code::UNSUPPORTED,
             span,
             format!(
-                "a `mod` chain more than {MAX_MODULE_DEPTH} module files deep below the crate root is not implemented in this build"
+                "a `mod` declared more than {MAX_MODULE_DEPTH} levels deep is not implemented in this build"
             ),
         );
         return None;

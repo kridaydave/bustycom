@@ -1664,7 +1664,6 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
         }
         syn::Expr::Struct(literal) => {
-            let mut segments = Vec::with_capacity(literal.path.segments.len());
             for segment in literal.path.segments.iter() {
                 if !matches!(segment.arguments, syn::PathArguments::None) {
                     return ExprTree {
@@ -1672,8 +1671,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                         kind: ExprKind::Unsupported(format!("the type `{}`", quote::quote!(#literal.path))),
                     };
                 }
-                segments.push(segment.ident.to_string());
             }
+            let segments = path_segments(&literal.path);
             if literal.rest.is_some() {
                 return ExprTree {
                     span,
