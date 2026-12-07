@@ -27,9 +27,12 @@ A case is one file. Its header is a handful of `// key = value` lines, then a
 Three verdicts, and only three. `passed` means the two compilers agreed: the same
 stdout bytes and the same exit code, or — for an `error` case, whose whole demand
 is that the program be rejected — the same diagnostic code. `refused` means busty
-stopped with a coded diagnostic and emitted nothing, so there is nothing to compare
-and nothing was claimed. `failed` means something is wrong: a miscompile, a crash, a
-refusal with no code, a coded refusal a build system cannot classify.
+stopped with `BUSTY002`, the code for a surface this build does not implement,
+having emitted nothing, so there is nothing to compare and nothing was claimed.
+`failed` means something is wrong: a miscompile, a crash, a refusal with no code, a
+coded refusal a build system cannot classify, or a refusal under any other code —
+`BUSTY001` is an internal invariant, and an `E####` code is a diagnostic a build
+system reads as an error rather than as busty declining a case.
 
 A refusal is never counted as a pass of a program that must run, and the artifact
 keeps the two kinds of pass apart (`passed_behaviour`, `passed_diagnostic`) so the
@@ -735,10 +738,11 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
         "categories": categories,
         "cases": rows,
         "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the "
-                 "program's exit code. `refused` means busty stopped with a coded diagnostic and emitted "
-                 "nothing, so nothing was claimed about its behaviour. `failed` is a bug in one of the two "
-                 "compilers or a stale case — `reason` says which, and `corpus-invalid` is a defect in this "
-                 "corpus rather than in busty.",
+                 "program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not "
+                 "implemented) and emitted nothing, so nothing was claimed about its behaviour; a refusal "
+                 "under any other code is `failed`. `failed` is a bug in one of the two compilers or a stale "
+                 "case — `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in "
+                 "busty.",
     }
 
 

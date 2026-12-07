@@ -169,8 +169,9 @@ jobs:
         # The differential rig: every case in conformance/corpus/ is built twice —
         # with the system rustc and with `bustyc` behind `RUSTC=` — and both
         # executables are run and compared byte for byte on stdout and exit code.
-        # A coded refusal is a result and counts as `refused`; anything else that
-        # is not an exact match counts as `failed`. This step enforces
+        # A refusal under `BUSTY002` — the surface is not implemented yet — is a
+        # result and counts as `refused`; any other diagnostic on a `pass` case, and
+        # anything else that is not an exact match, counts as `failed`. This step enforces
         # conformance/floor.json (cases cannot shrink, N must pass, and the only
         # exempted failure is named) and requires the live run to agree with the
         # committed scoreboard, so the README's table cannot describe a corpus
