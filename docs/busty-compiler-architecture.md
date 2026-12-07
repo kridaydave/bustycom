@@ -134,6 +134,14 @@ that includes an expansion is this compiler's peak plus the host's. The budget
 below is a single-process budget and says so. Anything that claims a peak for a
 crate with derives in it has to say which process it means.
 
+That choice is now measured rather than assumed: `docs/proc-macro-hosting.md`
+records what in-process loading and a host process each cost on the device for one
+expansion, the working derive the compiler expands end to end, and every
+`proc_macro` API the host refuses by name. Its figures are rendered from
+`compiler/slice/macro-host-cost.json` and gated by `./scripts/macro_host_cost.py`;
+the compiler workspace pins the rustc release whose bridge the host speaks, because
+that boundary is unstable.
+
 ## 4. Type checking and borrow checking: the minimum, and what is deferred
 
 The measured case for the per-item shape is in `docs/typeck-per-item.md`: the

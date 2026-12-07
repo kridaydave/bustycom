@@ -37,7 +37,7 @@ use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
-use busty_syntax::{BodyTree, Expand, ExprKind, Frontend, ItemData, ParsedFile, StmtForm};
+use busty_syntax::{BodyTree, Derive, Expand, ExprKind, FieldShape, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
 use busty_typeck::{build_coherence, check_body, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
@@ -436,7 +436,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         );
         return finish(s, inv, None);
     }
-    if let Some(extern_crate) = inv.externs.first() {
+    // A proc-macro `--extern` is a dylib this build loads and expands (it reads no
+    // metadata, exactly as rustc reads none for one). Every other extern needs the
+    // metadata reader, which is refused by name rather than resolved against
+    // nothing.
+    if let Some(extern_crate) = inv.externs.iter().find(|extern_crate| !extern_crate.is_proc_macro()) {
         s.diags.error(
             Code::UNSUPPORTED,
             Span::DUMMY,
@@ -496,7 +500,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // 2. Parse, one file.
     s.trace.push(Phase::Parse);
-    let Some(parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
+    let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     };
@@ -513,9 +517,18 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
 
-    // 3. Expand, one file's token trees: item-level macros, then every body's.
+    // 3. Expand, one file's token trees: item-level macros, then every body's, then
+    //    the derives — a proc macro produces items, and everything after this phase
+    //    sees the items that exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
-    let produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    let _produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    if !expand_derives(&mut parsed.items, inv, &mut s.diags) {
+        // A refusal in expansion is the end of the phase: lowering the items that
+        // exist so far would compile what a macro did not finish answering for, and
+        // bury the refusal under the errors that follow from it.
+        s.stamps.stamp(Phase::Expand, &s.store);
+        return finish(s, inv, input_path.as_deref());
+    }
     {
         let mut expanded = Vec::with_capacity(parsed.items.len());
         let mut failed = false;
@@ -528,10 +541,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                         expanded.push(None);
                     }
                 },
-                ItemData::Other | ItemData::Macro(_) => expanded.push(None),
+                ItemData::Struct(_) | ItemData::Other | ItemData::Macro(_) => expanded.push(None),
             }
         }
-        let _ = produced;
         s.stamps.stamp(Phase::Expand, &s.store);
         if failed {
             // A body with a macro this engine cannot expand must not reach a later
@@ -564,7 +576,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
 
     // A variadic signature is a fact the def row has no bit for, so it is refused
-    // here rather than dropped: `fn main(...)` built and printed before this.
+    // here rather than dropped: `fn main(...)` built and printed before this. The
+    // scan reads the list lowering just consumed, the items a derive produced
+    // included: one a derive made is as variadic as one written in the file.
     let variadic: Vec<Span> = parsed
         .items
         .iter()
@@ -588,28 +602,18 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // before any body runs. Half a crate compiled is worse than none: a `struct`
     // this compiler cannot lay out would make every function that touches it
     // wrong, and the build would say nothing.
+    //
     // Item-level macros are left to expansion, which has already refused them by
-    // name; every other non-function item is refused here, once.
-    let unsupported: Vec<(Span, &'static str)> = parsed
-        .items
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item.kind,
-                busty_syntax::ItemKind::Fn
-                    | busty_syntax::ItemKind::MacroDef
-                    | busty_syntax::ItemKind::MacroCall
-            )
-        })
-        .map(|item| (item.span, item.kind.describe()))
-        .collect();
+    // name. A *unit* struct is the one item kind this build lowers without more:
+    // it is zero-sized, its def row is the whole of it, and nothing can reference
+    // it yet — which is what lets `#[derive(…)]` be demonstrated end to end (the
+    // derive's input item has to exist). Every other struct shape, and every other
+    // item, is refused once, naming the item — and naming the macro that produced
+    // it when a macro did.
+    let unsupported: Vec<(Span, String)> = parsed.items.iter().filter_map(refuse_item).collect();
     if !unsupported.is_empty() {
-        for (span, what) in unsupported {
-            s.diags.error(
-                Code::UNSUPPORTED,
-                span,
-                format!("{what} is not implemented in this build; only a function crate is compiled here"),
-            );
+        for (span, message) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, message);
         }
         return finish(s, inv, input_path.as_deref());
     }
@@ -838,6 +842,204 @@ fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
     })
 }
 
+/// How deep a chain of derives may nest before its fixpoint is treated as
+/// non-terminating. A derive that emits a struct carrying the same derive is legal
+/// and expands to a fixpoint; one that does it forever is refused here rather than
+/// expanded unrolled. This is a *depth*, not a budget: a file with a hundred structs
+/// that each derive something is ordinary code, and every one of those chains is
+/// one level deep.
+const DERIVE_DEPTH_BOUND: usize = 64;
+
+/// How many expansions one compilation may run in total. Generous, and refused
+/// under its own message: a derive that emits several deriving items multiplies per
+/// level, so a depth bound alone would let one crate ask for an unbounded amount of
+/// work before it was reached.
+const DERIVE_EXPANSION_LIMIT: usize = 4096;
+
+/// One queued expansion: the derives on one item, the item's tokens, and how many
+/// levels of expansion produced it.
+struct Pending {
+    derives: Vec<Derive>,
+    input: String,
+    depth: usize,
+}
+
+/// Expand every `#[derive(…)]` in the item list, appending the items the derives
+/// produce — and expanding those too, because a derive may return an item that
+/// itself carries a derive. Each produced item that carries derives joins the
+/// worklist one level deeper, so the pass runs to a fixpoint rather than reading
+/// the source once; `DERIVE_DEPTH_BOUND` caps one chain and
+/// `DERIVE_EXPANSION_LIMIT` caps the whole crate, each refused under its own
+/// message (`BUSTY004`, naming the macro and its crate) instead of expanding
+/// unrolled.
+///
+/// Returns whether the phase finished. A refusal — the bound, a derive that
+/// failed — is a diagnostic and a `false`: the caller stops the phase, so the run
+/// does not lower the items that were produced up to the moment of the refusal and
+/// bury the cause under the errors that follow from compiling them.
+fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) -> bool {
+    let carried = |item: &ItemTree| match &item.data {
+        ItemData::Struct(structure) if !structure.derives.is_empty() => {
+            Some((structure.derives.clone(), structure.input.clone()))
+        }
+        _ => None,
+    };
+    let mut worklist: std::collections::VecDeque<Pending> = items
+        .iter()
+        .filter_map(carried)
+        .map(|(derives, input)| Pending { derives, input, depth: 0 })
+        .collect();
+    if worklist.is_empty() {
+        return true;
+    }
+    let errors_before = diags.errors();
+    // A derive with no proc-macro crate linked is a missing dependency, not a
+    // macro that answered nothing: refused by name rather than dropped.
+    if !inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) {
+        for pending in &worklist {
+            for derive in &pending.derives {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` is not declared by any proc-macro crate this compilation links (none is linked)",
+                        derive.path
+                    ),
+                );
+            }
+        }
+        return false;
+    }
+    let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return false };
+    let mut expanded = 0usize;
+    while let Some(Pending { derives, input, depth }) = worklist.pop_front() {
+        for derive in derives {
+            if depth >= DERIVE_DEPTH_BOUND {
+                diags.error(
+                    Code::MACRO_FAILED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` from crate `{}` produced an item that carries a derive {DERIVE_DEPTH_BOUND} levels deep: refusing rather than expanding without a bound",
+                        derive.path,
+                        deriver_crate(&mut macros, &derive)
+                    ),
+                );
+                return false;
+            }
+            if expanded == DERIVE_EXPANSION_LIMIT {
+                diags.error(
+                    Code::MACRO_FAILED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` from crate `{}` ran {DERIVE_EXPANSION_LIMIT} expansions in one crate and was still producing items that carry derives: refusing rather than expanding without a bound",
+                        derive.path,
+                        deriver_crate(&mut macros, &derive)
+                    ),
+                );
+                return false;
+            }
+            expanded += 1;
+            if let Some(made) = expand_one(&mut macros, &derive, &input, diags) {
+                for item in &made {
+                    if let Some((derives, input)) = carried(item) {
+                        worklist.push_back(Pending { derives, input, depth: depth + 1 });
+                    }
+                }
+                items.extend(made);
+            }
+        }
+    }
+    diags.errors() == errors_before
+}
+
+/// The crate that declares `derive`, for a diagnostic that must name it even
+/// though no expansion happened.
+fn deriver_crate(macros: &mut crate::macros::ProcMacros, derive: &Derive) -> String {
+    macros.resolve(derive).map(|resolved| resolved.krate).unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// One derive: resolve it to its crate, ask the host, parse the tokens.
+fn expand_one(
+    macros: &mut crate::macros::ProcMacros,
+    derive: &Derive,
+    input: &str,
+    diags: &mut Diags,
+) -> Option<Vec<ItemTree>> {
+    let resolved = match macros.resolve(derive) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            crate::macros::report(diags, &error, derive.span);
+            return None;
+        }
+    };
+    let tokens = match macros.expand(&resolved, input) {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            crate::macros::report(diags, &error, derive.span);
+            return None;
+        }
+    };
+    match busty_syntax::parse_items(&tokens, derive.span) {
+        Ok(mut items) => {
+            let origin = format!("`#[derive({})]` from crate `{}`", derive.path, resolved.krate);
+            for item in &mut items {
+                item.origin = Some(origin.clone());
+            }
+            Some(items)
+        }
+        Err(error) => {
+            diags.error(
+                Code::MACRO_FAILED,
+                derive.span,
+                format!(
+                    "the tokens `#[derive({})]` from crate `{}` produced do not parse as items: {error}",
+                    derive.path, resolved.krate
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// Why an item is refused, in the sentence the diagnostic carries: the item's
+/// kind, and the macro that produced it when a macro did.
+fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
+    let (what, detail) = match (&item.kind, &item.data) {
+        (busty_syntax::ItemKind::Fn, _)
+        | (busty_syntax::ItemKind::MacroDef, _)
+        | (busty_syntax::ItemKind::MacroCall, _) => return None,
+        (busty_syntax::ItemKind::Struct, ItemData::Struct(structure)) => {
+            let shape = if structure.generics > 0 || structure.where_clause {
+                "a generic `struct`".to_owned()
+            } else if structure.attrs > 0 {
+                "a `struct` with an attribute".to_owned()
+            } else if structure.fields != FieldShape::Unit {
+                structure.fields.describe()
+            } else {
+                return None;
+            };
+            // The refusal names the item kind first — `a `struct` item` is how the
+            // corpus's refusal table names this row — and the shape second, so a
+            // reader learns both what was met and why it is not compiled.
+            ("a `struct` item", Some(shape))
+        }
+        _ => (item.kind.describe(), None),
+    };
+    let refused = match (&item.origin, detail) {
+        (Some(origin), Some(detail)) => format!(
+            "{origin} produced {what}, which this build does not implement: {detail} is only compiled as a unit struct"
+        ),
+        (None, Some(detail)) => {
+            format!("{what} is not implemented in this build: {detail} is only compiled as a unit struct")
+        }
+        (Some(origin), None) => format!(
+            "{origin} produced {what}, which this build does not implement; only a function crate is compiled here"
+        ),
+        (None, None) => format!("{what} is not implemented in this build; only a function crate is compiled here"),
+    };
+    Some((item.span, refused))
+}
+
 /// Lower one file's items into the store. Every item is a def; a function is also
 /// a body, whose HIR rows are its statements and whose statement tree the item
 /// pass reads and drops.
@@ -869,6 +1071,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Option<BodyTree>]) {
                 }
                 (Some(f.name.as_str()), def_kind::FN, sig)
             }
+            ItemData::Struct(structure) => (Some(structure.name.as_str()), def_kind::STRUCT, 0),
             ItemData::Other | ItemData::Macro(_) => (None, item_kind(item.kind), 0),
         };
         let name = match name {
@@ -1242,6 +1445,25 @@ mod tests {
         assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
     }
 
+    /// A variadic parameter is refused by name. The gate used to read the item
+    /// list *after* it had been moved out, so it saw nothing and `fn f(...)` built
+    /// the variadic signature rustc rejects; this test is why that cannot return.
+    #[test]
+    fn a_variadic_parameter_is_refused_by_name() {
+        for source in [
+            "fn f(...) {}\nfn main() { println!(\"x\"); }",
+            "fn main(...) { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains("variadic"), "{source}: {}", first.message);
+        }
+    }
+
     /// A construct the slice does not support stops at type checking with a coded
     /// refusal — never with a silently emitted object, and never with a panic.
     #[test]
@@ -1356,17 +1578,78 @@ mod tests {
         assert_eq!(first_error(&s).code, Some(Code::MAIN_NOT_FOUND));
     }
 
-    /// An item kind this build does not implement is refused by name rather than
-    /// compiled around: half a crate is worse than none.
+    /// A unit struct is the one non-function item this build lowers: it is
+    /// zero-sized, its def is the whole of it, and it is what a derive's input has
+    /// to be for the derive path to be demonstrable at all.
     #[test]
-    fn an_item_the_slice_does_not_lower_is_refused_by_name() {
-        let path = write_crate("struct A;\nfn main() { println!(\"x\"); }\n");
+    fn a_unit_struct_is_lowered_and_the_crate_compiles() {
+        let path = write_crate("struct Marker;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.store.counts().defs, 2, "a def for the struct and one for main");
+        assert_eq!(s.store.counts().bodies, 1, "only the function has a body");
+    }
+
+    /// Every other struct shape is refused by name, so a promise about layout is
+    /// never made by omission.
+    #[test]
+    fn a_struct_this_build_cannot_lay_out_is_refused_by_shape() {
+        for (source, named) in [
+            ("struct A { x: u8 }\nfn main() { println!(\"x\"); }", "1 named field"),
+            ("struct A(u8);\nfn main() { println!(\"x\"); }", "tuple `struct` with 1 field"),
+            ("struct A {}\nfn main() { println!(\"x\"); }", "empty braces"),
+            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic `struct`"),
+            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "`struct` with an attribute"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// Two unit structs with one name are rustc's E0428, not a silent acceptance:
+    /// a name that resolves to two things is not a name.
+    #[test]
+    fn two_unit_structs_with_one_name_collide() {
+        let path = write_crate("struct A;\nstruct A;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(first_error(&s).code, Some(Code::DUPLICATE_DEFINITION));
+    }
+
+    /// A derive with nothing linked to expand it is a missing dependency, refused
+    /// by name: dropping it would compile a program whose items never existed.
+    #[test]
+    fn a_derive_with_no_proc_macro_crate_is_refused_by_name() {
+        let path = write_crate("#[derive(Greeting)]\nstruct Greeter;\nfn main() { println!(\"x\"); }\n");
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
-        assert!(first.message.contains("`struct` item"), "{}", first.message);
+        assert!(first.message.contains("`Greeting`"), "{}", first.message);
+        assert!(first.message.contains("none is linked"), "{}", first.message);
+    }
+
+    /// An item kind this build does not implement is refused by name rather than
+    /// compiled around: half a crate is worse than none.
+    #[test]
+    fn an_item_the_slice_does_not_lower_is_refused_by_name() {
+        // A unit struct is lowered now (it is a derive's input item); every other
+        // non-function item is still refused by name.
+        let path = write_crate("enum E {}\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("`enum` item"), "{}", first.message);
         assert_eq!(s.store.counts().defs, 2, "the item still has its row in the store");
     }
 

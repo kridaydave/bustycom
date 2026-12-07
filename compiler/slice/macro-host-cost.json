@@ -1,0 +1,249 @@
+{
+  "subject": {
+    "what": "one `#[derive(Greeting)]` expansion of a rustc-built proc-macro dylib",
+    "fixture": "compiler/slice/derive/src/lib.rs",
+    "fixture_sha256": "25d7594bc805376995dd4998cf6f46f8213d9203896a07193701bff21fcea802",
+    "built_by_rustc": "1.96.1",
+    "dylib_bytes": 5565032
+  },
+  "host": {
+    "hostname": "poopmachine",
+    "ambient_rustc": "1.96.1",
+    "pin": "1.96.1",
+    "host_rustc": "1.96.1",
+    "kernel": "7.2.15-4-omarchy",
+    "units": "kB; VmHWM and VmRSS from /proc/self/status"
+  },
+  "noise": {
+    "level": "quiet",
+    "claimable": true
+  },
+  "reps": 7,
+  "stages": [
+    {
+      "stage": "empty",
+      "vm_hwm_kb": [
+        3016,
+        2996,
+        3004,
+        3000,
+        2960,
+        2972,
+        2972
+      ],
+      "vm_rss_kb": [
+        3016,
+        2996,
+        3004,
+        3000,
+        2960,
+        2972,
+        2972
+      ],
+      "wall_ms": [
+        0.094696,
+        0.095219,
+        0.095174,
+        0.092327,
+        0.100133,
+        0.140877,
+        0.139796
+      ],
+      "expansions": 0,
+      "error": null,
+      "rustc": "1.96.1"
+    },
+    {
+      "stage": "load",
+      "vm_hwm_kb": [
+        3348,
+        3348,
+        3256,
+        3356,
+        3272,
+        3260,
+        3272
+      ],
+      "vm_rss_kb": [
+        3348,
+        3348,
+        3256,
+        3356,
+        3272,
+        3260,
+        3272
+      ],
+      "wall_ms": [
+        0.394239,
+        0.429384,
+        0.389309,
+        0.355124,
+        0.387134,
+        0.352328,
+        0.41263
+      ],
+      "expansions": 0,
+      "error": null,
+      "rustc": "1.96.1"
+    },
+    {
+      "stage": "expand",
+      "vm_hwm_kb": [
+        3844,
+        3852,
+        3916,
+        3928,
+        3864,
+        3852,
+        3892
+      ],
+      "vm_rss_kb": [
+        3844,
+        3852,
+        3916,
+        3928,
+        3864,
+        3852,
+        3892
+      ],
+      "wall_ms": [
+        0.474865,
+        0.495748,
+        0.632718,
+        0.447066,
+        0.476895,
+        0.455116,
+        0.457706
+      ],
+      "expansions": 1,
+      "error": null,
+      "rustc": "1.96.1"
+    },
+    {
+      "stage": "expand5",
+      "vm_hwm_kb": [
+        3868,
+        3900,
+        3828,
+        3824,
+        3844,
+        3848,
+        3856
+      ],
+      "vm_rss_kb": [
+        3868,
+        3900,
+        3828,
+        3824,
+        3844,
+        3848,
+        3856
+      ],
+      "wall_ms": [
+        0.586462,
+        0.551623,
+        0.577903,
+        0.585786,
+        0.531545,
+        0.56288,
+        0.607199
+      ],
+      "expansions": 5,
+      "error": null,
+      "rustc": "1.96.1"
+    },
+    {
+      "stage": "process",
+      "vm_hwm_kb": [
+        3780,
+        3752,
+        3780,
+        3836,
+        3788,
+        3800,
+        3800
+      ],
+      "vm_rss_kb": [
+        3780,
+        3752,
+        3780,
+        3836,
+        3788,
+        3800,
+        3800
+      ],
+      "wall_ms": [
+        1.7108620004364639,
+        2.332862000002933,
+        1.9700470002135262,
+        1.6824869999254588,
+        1.5328569998018793,
+        1.5238699998008087,
+        1.5287280002667103
+      ],
+      "expansions": 1,
+      "error": null,
+      "rustc": "1.96.1"
+    }
+  ],
+  "spread_kb": 100,
+  "spread_basis": "the in-process stages (empty, load, expand, expand5); the child-process stage is one population away and does not bound their deltas",
+  "derived": [
+    {
+      "name": "opening and scanning the proc-macro dylib in a compiler-shaped process",
+      "value": 276,
+      "unit": "kB",
+      "from": "`load` \u2212 `empty`",
+      "label": "measured",
+      "within_spread": false
+    },
+    {
+      "name": "one expansion above the loaded and scanned dylib",
+      "value": 592,
+      "unit": "kB",
+      "from": "`expand` \u2212 `load`",
+      "label": "measured",
+      "within_spread": false
+    },
+    {
+      "name": "one expansion in a compiler-shaped process (open, scan, dlopen, expand)",
+      "value": 868,
+      "unit": "kB",
+      "from": "`expand` \u2212 `empty`",
+      "label": "measured",
+      "within_spread": false
+    },
+    {
+      "name": "five expansions above one",
+      "value": 100,
+      "unit": "kB",
+      "from": "`expand5` \u2212 `expand`",
+      "label": "measured",
+      "within_spread": true
+    },
+    {
+      "name": "opening and scanning a proc-macro dylib (scan + dlopen), wall",
+      "value": 0.389,
+      "unit": "ms",
+      "from": "`load`, median wall (claimable)",
+      "label": "measured, claimable",
+      "within_spread": false
+    },
+    {
+      "name": "one expansion's stage (open, scan, dlopen, one expansion), wall",
+      "value": 0.475,
+      "unit": "ms",
+      "from": "`expand`, median wall (claimable)",
+      "label": "measured, claimable",
+      "within_spread": false
+    }
+  ],
+  "recommendation": {
+    "transport": "process",
+    "host_peak_kb": 3788,
+    "compiler_peak_delta_loading_kb": 276,
+    "compiler_peak_delta_loading_within_spread": false,
+    "compiler_peak_delta_one_expansion_kb": 868,
+    "compiler_peak_delta_one_expansion_within_spread": false
+  }
+}

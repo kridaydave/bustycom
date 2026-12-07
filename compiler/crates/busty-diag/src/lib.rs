@@ -205,6 +205,10 @@ impl Code {
     /// the type it landed in. It carries one here so a build system can classify
     /// it like every other refusal.
     pub const LITERAL_OUT_OF_RANGE: Code = Code("BUSTY003");
+    /// A proc macro failed: it panicked, emitted an error diagnostic, produced
+    /// tokens that are not items, or the host that was running it died. Distinct
+    /// from `BUSTY002`, which is this compiler not implementing what was asked.
+    pub const MACRO_FAILED: Code = Code("BUSTY004");
 }
 
 /// One annotated region of source.

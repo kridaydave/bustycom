@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "the proc-macro host process: loads a proc-macro dylib and answers expansion requests over a pipe"
+description = "the proc-macro host: loads a rustc-built proc-macro dylib, speaks the proc_macro bridge, and answers one expansion at a time"
 
 [dependencies]
-busty-span.workspace = true
+libloading.workspace = true
+proc-macro2.workspace = true
+
+[lib]
+name = "busty_macro_host"
+path = "src/lib.rs"
 
 [[bin]]
 name = "busty-macro-host"

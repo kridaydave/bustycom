@@ -45,6 +45,10 @@ pub struct ItemTree {
     pub kind: ItemKind,
     pub tokens: TokenStream,
     pub data: ItemData,
+    /// Where an item came from when a macro produced it, in the words a refusal
+    /// quotes: "`#[derive(Greeting)]` from crate `hello_derive`". `None` for
+    /// items written in the file, so a refusal can say which it is refusing.
+    pub origin: Option<String>,
 }
 
 /// The item kinds the front end distinguishes. Anything unrecognised arrives as
@@ -96,6 +100,8 @@ impl ItemKind {
 #[derive(Clone, Debug)]
 pub enum ItemData {
     Fn(FnTree),
+    /// A struct item, with the shape and derives the expansion phase reads.
+    Struct(StructTree),
     /// An item-level macro invocation, with the path it names: a refusal has to say
     /// which macro it met, not that it met "a macro".
     Macro(String),
@@ -130,6 +136,49 @@ impl TySrc {
     }
 }
 
+/// A struct's shape, as much of it as expansion and lowering need.
+#[derive(Clone, Debug)]
+pub struct StructTree {
+    pub name: String,
+    /// What is between the name and the semicolon. Only [`FieldShape::Unit`] is
+    /// compiled by this build; the others are carried so the refusal says which.
+    pub fields: FieldShape,
+    /// Generic parameters, lifetimes included.
+    pub generics: usize,
+    pub where_clause: bool,
+    /// Every `#[derive(…)]` on the item, in source order.
+    pub derives: Vec<Derive>,
+    /// Attributes that are not derives: carried and refused, never dropped.
+    pub attrs: usize,
+    /// The item's tokens with its `#[derive]` attributes removed — the input
+    /// rustc hands a derive macro.
+    pub input: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldShape {
+    /// `struct A;`
+    Unit,
+    /// `struct A {}`
+    Empty,
+    /// `struct A { x: u8, … }`, with the field count.
+    Named(usize),
+    /// `struct A(u8, …)`, with the field count.
+    Tuple(usize),
+}
+
+impl FieldShape {
+    /// How a refusal names this shape.
+    pub fn describe(self) -> String {
+        match self {
+            FieldShape::Unit => "a unit `struct`".to_owned(),
+            FieldShape::Empty => "a `struct` with empty braces".to_owned(),
+            FieldShape::Named(n) => format!("a `struct` with {n} named field(s)"),
+            FieldShape::Tuple(n) => format!("a tuple `struct` with {n} field(s)"),
+        }
+    }
+}
+
 /// One parameter: its name, its declared type, and the pattern's span.
 #[derive(Clone, Debug)]
 pub struct ParamTree {
@@ -137,6 +186,21 @@ pub struct ParamTree {
     /// `mut` on the pattern: the body may assign this parameter.
     pub mutable: bool,
     pub ty: TySrc,
+    pub span: Span,
+}
+
+/// One derive a struct asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derive {
+    /// The path as written: `Greeting`, or `hello_derive::Greeting`.
+    pub path: String,
+    /// The last segment, which is the macro's name.
+    pub name: String,
+    /// Every segment written before the macro's name: empty for a bare name, one
+    /// crate name for `hello_derive::Greeting`. A longer path names a module, and
+    /// it is carried whole so resolution can refuse it instead of dropping the
+    /// middle segments and expanding a macro the source did not name.
+    pub qualifier: Vec<String>,
     pub span: Span,
 }
 
@@ -538,8 +602,6 @@ fn source_shape(src: &str) -> (usize, usize, usize) {
 
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
-        use quote::ToTokens;
-        use syn::spanned::Spanned;
         let (nesting, run, operators) = source_shape(src);
         if nesting > MAX_SOURCE_NESTING {
             diags.error(
@@ -574,28 +636,7 @@ impl Frontend for SynFrontend {
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
-                let items = ast
-                    .items
-                    .iter()
-                    .map(|item| ItemTree {
-                        span: lines.span_of(item.span(), file),
-                        kind: kind_of(item),
-                        tokens: item.to_token_stream(),
-                        data: match item {
-                            syn::Item::Fn(f) => ItemData::Fn(fn_tree(f, &lines, file)),
-                            syn::Item::Macro(m) => ItemData::Macro(
-                                m.mac
-                                    .path
-                                    .segments
-                                    .iter()
-                                    .map(|seg| seg.ident.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("::"),
-                            ),
-                            _ => ItemData::Other,
-                        },
-                    })
-                    .collect();
+                let items = ast.items.iter().map(|item| item_tree(item, &lines, file)).collect();
                 Some(ParsedFile { file, items, attrs: ast.attrs.len() })
             }
             Err(err) => {
@@ -612,6 +653,147 @@ impl Frontend for SynFrontend {
             }
         }
     }
+}
+
+/// Parse a macro's output — items as token text — into the same item rows the
+/// front end produces for a file, with every span at `at` (the invocation the
+/// tokens came from: the host has no source map, so the only honest position for
+/// them is the macro that produced them).
+///
+/// The `Err` is the parse failure as text. The caller owns the diagnostic because
+/// only it knows which macro and crate produced the tokens.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_items(tokens: &str, at: Span) -> Result<Vec<ItemTree>, String> {
+    let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
+    Ok(file.items.iter().map(|item| item_tree_at(item, at)).collect())
+}
+
+/// One parsed item, with its spans measured against the file it was written in.
+#[cfg(feature = "syn-frontend")]
+fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId) -> ItemTree {
+    let mut tree = item_tree_spans(item, lines, file);
+    tree.origin = None;
+    tree
+}
+
+/// One parsed item that a macro produced: every span is the invocation's.
+#[cfg(feature = "syn-frontend")]
+fn item_tree_at(item: &syn::Item, at: Span) -> ItemTree {
+    let mut tree = item_tree_spans(item, &SpanMap(at), at.file);
+    tree.origin = None;
+    tree
+}
+
+/// The two span sources the item mapper needs: a real file's line index, or one
+/// invocation's span for every node of a macro's output.
+#[cfg(feature = "syn-frontend")]
+trait SpanSource {
+    fn span_of(&self, span: proc_macro2::Span, file: FileId) -> Span;
+}
+
+#[cfg(feature = "syn-frontend")]
+impl SpanSource for LineIndex<'_> {
+    fn span_of(&self, span: proc_macro2::Span, file: FileId) -> Span {
+        LineIndex::span_of(self, span, file)
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+struct SpanMap(Span);
+
+#[cfg(feature = "syn-frontend")]
+impl SpanSource for SpanMap {
+    fn span_of(&self, _span: proc_macro2::Span, _file: FileId) -> Span {
+        self.0
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> ItemTree {
+    use quote::ToTokens;
+    use syn::spanned::Spanned;
+    ItemTree {
+        span: spans.span_of(item.span(), file),
+        kind: kind_of(item),
+        tokens: item.to_token_stream(),
+        data: match item {
+            syn::Item::Fn(f) => ItemData::Fn(fn_tree(f, spans, file)),
+            syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, spans, file)),
+            syn::Item::Macro(m) => ItemData::Macro(
+                m.mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
+            ),
+            _ => ItemData::Other,
+        },
+        origin: None,
+    }
+}
+
+/// A struct's shape: its name, what follows it, and every derive it asks for.
+#[cfg(feature = "syn-frontend")]
+fn struct_tree<S: SpanSource>(s: &syn::ItemStruct, spans: &S, file: FileId) -> StructTree {
+    use quote::ToTokens;
+    let (derives, attrs) = split_attrs(&s.attrs, spans, file);
+    let fields = match &s.fields {
+        syn::Fields::Unit => FieldShape::Unit,
+        syn::Fields::Named(named) if named.named.is_empty() => FieldShape::Empty,
+        syn::Fields::Named(named) => FieldShape::Named(named.named.len()),
+        syn::Fields::Unnamed(unnamed) => FieldShape::Tuple(unnamed.unnamed.len()),
+    };
+    // What rustc passes a derive is the item without its `#[derive]` attributes;
+    // keeping them in would make the derive's own input name itself.
+    let input = {
+        let mut stripped = s.clone();
+        stripped.attrs.retain(|attr| !attr.path().is_ident("derive"));
+        stripped.to_token_stream().to_string()
+    };
+    StructTree {
+        name: s.ident.to_string(),
+        fields,
+        generics: s.generics.params.len(),
+        where_clause: s.generics.where_clause.is_some(),
+        derives,
+        attrs,
+        input,
+    }
+}
+
+/// Split an item's attributes into the derives it asks for and a count of the
+/// ones this build must refuse. A malformed `#[derive(…)]` is counted with the
+/// refusals rather than parsed optimistically.
+#[cfg(feature = "syn-frontend")]
+fn split_attrs<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId) -> (Vec<Derive>, usize) {
+    use syn::spanned::Spanned;
+    let mut derives = Vec::new();
+    let mut other = 0;
+    for attr in attrs {
+        if !attr.path().is_ident("derive") {
+            other += 1;
+            continue;
+        }
+        let parsed = attr.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+        );
+        match parsed {
+            Ok(paths) => {
+                for path in paths {
+                    let segments: Vec<String> =
+                        path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+                    let Some((name, qualifier)) = segments.split_last() else {
+                        other += 1;
+                        continue;
+                    };
+                    derives.push(Derive {
+                        path: segments.join("::"),
+                        name: name.clone(),
+                        qualifier: qualifier.to_vec(),
+                        span: spans.span_of(path.span(), file),
+                    });
+                }
+            }
+            Err(_) => other += 1,
+        }
+    }
+    (derives, other)
 }
 
 /// Byte offsets for `proc_macro2` line/column positions.
@@ -661,7 +843,7 @@ impl<'a> LineIndex<'a> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
+fn fn_tree<S: SpanSource>(f: &syn::ItemFn, lines: &S, file: FileId) -> FnTree {
     FnTree {
         name: f.sig.ident.to_string(),
         name_span: lines.span_of(f.sig.ident.span(), file),
@@ -683,7 +865,7 @@ fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn param_tree(arg: &syn::FnArg, lines: &LineIndex<'_>, file: FileId) -> ParamTree {
+fn param_tree<S: SpanSource>(arg: &syn::FnArg, lines: &S, file: FileId) -> ParamTree {
     use syn::spanned::Spanned;
     match arg {
         syn::FnArg::Typed(pat) => {
@@ -735,7 +917,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn block_tree(block: &syn::Block, lines: &LineIndex<'_>, file: FileId) -> BodyTree {
+fn block_tree<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId) -> BodyTree {
     let depth = BLOCK_DEPTH.with(|open| {
         let depth = open.get() + 1;
         open.set(depth);
@@ -747,7 +929,7 @@ fn block_tree(block: &syn::Block, lines: &LineIndex<'_>, file: FileId) -> BodyTr
 }
 
 #[cfg(feature = "syn-frontend")]
-fn block_tree_at(block: &syn::Block, lines: &LineIndex<'_>, file: FileId, depth: usize) -> BodyTree {
+fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, depth: usize) -> BodyTree {
     if depth > MAX_BLOCK_DEPTH {
         // Refused here, before the cost, and by name: the walk of a deeply nested
         // block is what makes this build's front end slow, and a refusal is what
@@ -769,7 +951,7 @@ fn block_tree_at(block: &syn::Block, lines: &LineIndex<'_>, file: FileId, depth:
 }
 
 #[cfg(feature = "syn-frontend")]
-fn stmt_tree(s: &syn::Stmt, lines: &LineIndex<'_>, file: FileId) -> StmtTree {
+fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
     let attributed = match s {
         syn::Stmt::Macro(m) => !m.attrs.is_empty(),
@@ -821,7 +1003,7 @@ fn stmt_tree(s: &syn::Stmt, lines: &LineIndex<'_>, file: FileId) -> StmtTree {
 
 /// A macro invocation, with its token stream read as `"format", args…`.
 #[cfg(feature = "syn-frontend")]
-fn macro_expr(mac: &syn::Macro, lines: &LineIndex<'_>, file: FileId) -> ExprKind {
+fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprKind {
     use syn::parse::Parser;
     use syn::spanned::Spanned;
     let path: Vec<String> = mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
@@ -895,7 +1077,7 @@ thread_local! {
 const MAX_BLOCK_DEPTH: usize = 12;
 
 #[cfg(feature = "syn-frontend")]
-fn expr_tree(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {
+fn expr_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use syn::spanned::Spanned;
     let depth = EXPR_DEPTH.with(|open| {
         let depth = open.get() + 1;
@@ -914,7 +1096,7 @@ fn expr_tree(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree 
 }
 
 #[cfg(feature = "syn-frontend")]
-fn expr_tree_at(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {
+fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
     let span = lines.span_of(expr.span(), file);
@@ -1559,6 +1741,70 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_struct_carries_its_derives_and_its_derive_free_input() {
+        let src = "#[derive(Greeting, hello_derive::Other)]\nstruct Greeter;\n";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let ItemData::Struct(s) = &parsed.items[0].data else { panic!("not a struct") };
+        assert_eq!(s.name, "Greeter");
+        assert_eq!(s.fields, FieldShape::Unit);
+        assert_eq!(s.attrs, 0);
+        let names: Vec<&str> = s.derives.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["Greeting", "Other"]);
+        assert_eq!(s.derives[1].qualifier, ["hello_derive"]);
+        assert_eq!(&src[s.derives[0].span.lo as usize..s.derives[0].span.hi() as usize], "Greeting",
+            "a derive is named at its own path, so a refusal points there");
+        // rustc hands a derive the item with the derive attribute stripped.
+        assert!(!s.input.contains("derive"), "{}", s.input);
+        assert!(s.input.contains("struct Greeter"), "{}", s.input);
+    }
+
+    #[test]
+    fn a_struct_shape_is_carried_so_a_refusal_can_name_it() {
+        for (src, shape, described) in [
+            ("struct A;", FieldShape::Unit, "unit"),
+            ("struct A {}", FieldShape::Empty, "empty braces"),
+            ("struct A { x: u8, y: u8 }", FieldShape::Named(2), "2 named field"),
+            ("struct A(u8);", FieldShape::Tuple(1), "tuple"),
+        ] {
+            let mut diags = Diags::new();
+            let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+            let ItemData::Struct(s) = &parsed.items[0].data else { panic!("not a struct") };
+            assert_eq!(s.fields, shape, "{src}");
+            assert!(s.fields.describe().contains(described), "{src}: {}", s.fields.describe());
+        }
+    }
+
+    #[test]
+    fn a_non_derive_attribute_is_counted_not_dropped() {
+        let src = "#[cfg(any())]\nstruct A;";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let ItemData::Struct(s) = &parsed.items[0].data else { panic!("not a struct") };
+        assert_eq!(s.attrs, 1, "`#[cfg]` decides whether an item exists");
+    }
+
+    #[test]
+    fn macro_output_parses_into_items_positioned_at_the_invocation() {
+        let src = "struct Greeter;";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let at = parsed.items[0].span;
+        let items = parse_items("fn main() { println!(\"hi\"); }", at).expect("the tokens parse");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, ItemKind::Fn);
+        assert_eq!(items[0].span, at, "everything a macro produced points at its invocation");
+        let ItemData::Fn(f) = &items[0].data else { panic!("not a function") };
+        assert_eq!(f.body.stmts.len(), 1);
+    }
+
+    #[test]
+    fn macro_output_that_is_not_items_is_an_error_naming_the_parse() {
+        let err = parse_items("struct", Span::new(FileId(0), 0, 1)).expect_err("a bare keyword is not an item");
+        assert!(!err.is_empty());
+    }
+
+    #[test]
     fn a_placeholder_or_a_second_argument_is_refused_by_name() {
         for (src, named) in [
             // `{}` with an argument is the supported shape now, so the refusals
@@ -1586,7 +1832,7 @@ mod tests {
     /// `\x7d` printed a brace rustc refuses.)
     #[test]
     fn a_format_string_is_read_by_value_not_by_token_text() {
-        let (body, diags) = expand("fn main() { println!(\"\\u{263A}\", 1); }");
+        let (_body, diags) = expand("fn main() { println!(\"\\u{263A}\", 1); }");
         assert!(diags.has_errors(), "a placeholder before the argument count is checked is still a placeholder");
         let (body, _) = expand("fn main() { println!(\"\\u{263A}\"); }");
         let body = body.expect("a smiley is not a placeholder");
