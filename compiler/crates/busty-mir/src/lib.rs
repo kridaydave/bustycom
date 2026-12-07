@@ -71,6 +71,8 @@ pub enum Statement {
     Assign(Local, Rvalue),
     /// A write through one or more projections (`p.x = v`, `self.n = v`).
     Store { place: Place, value: Operand },
+    /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
+    StoreIndex { base: Place, index: Operand, value: Operand },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -420,6 +422,11 @@ impl Builder {
                 self.assign(temp, Rvalue::MakeSlice { place: self.place(place), elem: *elem, len: *len });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::Len(place) => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Len(self.place(place)));
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Array(elements) => {
                 let mut operands = Vec::with_capacity(elements.len());
                 for element in elements {
@@ -440,6 +447,12 @@ impl Builder {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Index { base: self.place(base), index });
                 Ok(Operand::Copy(temp))
+            }
+            TExprKind::IndexAssign { base, index, value } => {
+                let index = self.lower_expr(index)?;
+                let value = self.lower_expr(value)?;
+                self.emit(Statement::StoreIndex { base: self.place(base), index, value });
+                Ok(Operand::Unit)
             }
             TExprKind::SliceRange { base, start, end, inclusive, .. } => {
                 // Both ends are read before the subslice exists; a missing end is
@@ -908,6 +921,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                 }
                 Statement::Store { place, value } => {
                     read.push(place.local);
+                    read.extend(operand_local(value));
+                }
+                Statement::StoreIndex { base, index, value } => {
+                    read.push(base.local);
+                    read.extend(operand_local(index));
                     read.extend(operand_local(value));
                 }
             }

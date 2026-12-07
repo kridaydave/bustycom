@@ -6,7 +6,6 @@
 # purpose: a language surface that grew has to say so.
 #
 # file<TAB>code<TAB>phrase in the refusal
-for_loop.rs	BUSTY002	a `for` loop
 reference_type.rs	BUSTY002	a reference to `i64`
 cast.rs	BUSTY002	a cast (`as`)
 tuple.rs	BUSTY002	a tuple expression
@@ -99,3 +98,7 @@ ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
 ref_param_return.rs	BUSTY002	a function that returns a reference
 generic_method.rs	BUSTY002	a generic method
+array_of_array.rs	BUSTY002	an array of
+for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
+for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
+slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed

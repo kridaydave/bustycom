@@ -97,3 +97,15 @@ path = "src/bin/p27_self_match.rs"
 [[bin]]
 name = "p28_generics"
 path = "src/bin/p28_generics.rs"
+
+[[bin]]
+name = "p29_arrays"
+path = "src/bin/p29_arrays.rs"
+
+[[bin]]
+name = "p30_slices"
+path = "src/bin/p30_slices.rs"
+
+[[bin]]
+name = "p31_index_panic"
+path = "src/bin/p31_index_panic.rs"

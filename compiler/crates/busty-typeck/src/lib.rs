@@ -139,6 +139,10 @@ pub enum TExprKind {
     /// `base[index]`, bounds-checked at run time. `base` is a place and `index` an
     /// integer; the element type is this expression's own type.
     Index { base: TPlace, index: Box<TExpr> },
+    /// `base[index] = value`: the same bounds check, then the write.
+    IndexAssign { base: TPlace, index: Box<TExpr>, value: Box<TExpr> },
+    /// `arr.len()` / `slice.len()`: the length as a `usize`.
+    Len(TPlace),
     /// `&arr` / `&mut arr` as a slice: the array's place, its element, and the
     /// length the array's type fixed.
     MakeSlice { place: TPlace, mutable: bool, elem: ElemTy, len: u64 },
@@ -637,12 +641,18 @@ impl<'a> Checker<'a> {
             // Two arrays agree when their element and length agree. Two slices agree
             // when their element does, and a `&mut [T]` where a `&[T]` is wanted is
             // rustc's coercion: one LLVM type covers both.
-            (Ty::Array { elem: x, len: n }, Ty::Array { elem: y, len: m }) if x == y && n == m => Some(a),
-            (Ty::Slice { elem: x, mutable: m }, Ty::Slice { elem: y, mutable: n }) if x == y => match (m, n) {
-                (true, false) => Some(b),
-                (false, true) => None,
-                _ => Some(a),
-            },
+            (Ty::Array { elem: x, len: n }, Ty::Array { elem: y, len: m }) if n == m => {
+                let elem = self.unify_elem(x, y)?;
+                Some(Ty::Array { elem, len: n })
+            }
+            (Ty::Slice { elem: x, mutable: m }, Ty::Slice { elem: y, mutable: n }) => {
+                let elem = self.unify_elem(x, y)?;
+                match (m, n) {
+                    (true, false) => Some(Ty::Slice { elem, mutable: false }),
+                    (false, true) => None,
+                    _ => Some(Ty::Slice { elem, mutable: m }),
+                }
+            }
             // Two applications of one template agree when their arguments agree:
             // `Pair<?0>` against `Pair<i64>` is what lets an expected type settle
             // the open arguments of a literal.
@@ -1141,7 +1151,7 @@ impl<'a> Checker<'a> {
                 match ElemTy::of(inner) {
                     Some(elem) => Some(Ty::Array { elem, len: *len }),
                     None => {
-                        refusal(self.diags, span, &format!("a binding declared with {}", ty.describe()));
+                        refusal(self.diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", inner.name()));
                         None
                     }
                 }
@@ -1151,7 +1161,7 @@ impl<'a> Checker<'a> {
                 match ElemTy::of(inner) {
                     Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                     None => {
-                        refusal(self.diags, span, &format!("a binding declared with {}", ty.describe()));
+                        refusal(self.diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", inner.name()));
                         None
                     }
                 }
@@ -1850,6 +1860,14 @@ impl<'a> Checker<'a> {
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
+        // `len()` on an array or a slice is built in: the length is the array's
+        // type or the slice's fat pointer, and no trait here declares it.
+        if name == "len" && args.is_empty() && self.is_place(receiver) {
+            let (place, ty) = self.check_place(receiver)?;
+            if matches!(self.representative(ty), Ty::Array { .. } | Ty::Slice { .. }) {
+                return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(place) });
+            }
+        }
         // The receiver is read *without* moving it: whether `p.area()` moves `p`
         // depends on the method's receiver (`&self` borrows, `self` moves), and the
         // method is not chosen yet. A receiver that is a bare local keeps its
@@ -1992,19 +2010,46 @@ impl<'a> Checker<'a> {
     /// writes (an assignment or a `&mut` borrow), which is what decides the
     /// mutability of the root binding and of every reference walked through.
     /// The element type of an expression that will sit inside an array or a slice.
-    /// An unsuffixed literal that nothing has settled falls back the way rustc's
-    /// inference does (`i32`, `f64`), because an array's type has to be concrete
-    /// for the layout to exist.
+    /// An unsuffixed literal stays an open variable here, the way rustc leaves it
+    /// open: `let mut buf = [0; 4]; buf[i] = i * 3;` settles the element on `usize`
+    /// from the write, and a fallback applied at the literal would have made it
+    /// `i32` and refused that program.
     fn element_of(&mut self, ty: Ty) -> Option<ElemTy> {
-        let elem = match self.representative(ty) {
-            Ty::IntVar(_) => ElemTy::Int(IntTy::I32),
-            Ty::FloatVar(_) => ElemTy::Float(FloatTy::F64),
-            other => return ElemTy::of(other),
-        };
-        // The literal's own variable is bound to the element this settled on, so
-        // the expression and the array it fills cannot disagree later.
-        self.unify(ty, elem.ty());
-        Some(elem)
+        ElemTy::of(self.representative(ty))
+    }
+
+    /// Unify two array or slice elements, binding an open one to what it meets.
+    fn unify_elem(&mut self, a: ElemTy, b: ElemTy) -> Option<ElemTy> {
+        if a == b {
+            return Some(a);
+        }
+        match (a, b) {
+            (ElemTy::IntVar(i), ElemTy::IntVar(j)) => {
+                self.vars[i as usize].bound = Some(Ty::IntVar(j));
+                Some(b)
+            }
+            (ElemTy::IntVar(i), ElemTy::Int(t)) => {
+                self.vars[i as usize].bound = Some(Ty::Int(t));
+                Some(b)
+            }
+            (ElemTy::Int(t), ElemTy::IntVar(i)) => {
+                self.vars[i as usize].bound = Some(Ty::Int(t));
+                Some(a)
+            }
+            (ElemTy::FloatVar(i), ElemTy::FloatVar(j)) => {
+                self.vars[i as usize].bound = Some(Ty::FloatVar(j));
+                Some(b)
+            }
+            (ElemTy::FloatVar(i), ElemTy::Float(t)) => {
+                self.vars[i as usize].bound = Some(Ty::Float(t));
+                Some(b)
+            }
+            (ElemTy::Float(t), ElemTy::FloatVar(i)) => {
+                self.vars[i as usize].bound = Some(Ty::Float(t));
+                Some(a)
+            }
+            _ => None,
+        }
     }
 
     /// `[a, b, c]`: every element against the first (and against the expected
@@ -3189,6 +3234,17 @@ impl<'a> Checker<'a> {
                 (elem.ty(), TExprKind::Index { base, index: Box::new(index) })
             }
             ExprKind::For { binding, iter, body } => return self.check_for(binding, iter, body, span),
+            ExprKind::IndexAssign { base, index, value } => {
+                if matches!(index.kind, ExprKind::Range { .. }) {
+                    refusal(self.diags, span, "a slice assignment (`a[1..3] = …`)");
+                    return Err(());
+                }
+                let (base, elem) = self.check_index_base(base, span)?;
+                self.check_place_can_write(&base, span)?;
+                let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
+                let value = self.check_expr(value, Some(elem.ty()))?;
+                (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
+            }
             ExprKind::StructLit { path, fields, .. } => {
                 let (def, variant) = match path.len() {
                     1 => {
@@ -3657,6 +3713,11 @@ impl Finalize<'_> {
     /// a layout for.
     fn resolve(&mut self, ty: Ty) -> Ty {
         match self.representative(ty) {
+            // An array or a slice whose element the checker left open settles on
+            // rustc's fallback once the body is done: `i32` for an integer, `f64`
+            // for a float.
+            Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
+            Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
             Ty::GenVar(index) => {
@@ -3729,6 +3790,20 @@ impl Finalize<'_> {
                 }
             }
             other => other,
+        }
+    }
+
+    /// One element after inference: a bound variable's type, or rustc's fallback
+    /// for a variable nothing settled.
+    fn resolve_elem(&mut self, elem: ElemTy) -> ElemTy {
+        let fallback = match elem {
+            ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
+            ElemTy::IntVar(_) => ElemTy::Int(IntTy::I32),
+            other => return other,
+        };
+        match ElemTy::of(self.representative(elem.ty())) {
+            Some(settled) if !settled.is_open() => settled,
+            _ => fallback,
         }
     }
 
@@ -4118,7 +4193,7 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Assign { value, .. } => self.expr(value, false),
-            TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } => {}
+            TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } | TExprKind::Len(_) => {}
             TExprKind::Array(elements) => {
                 for element in elements.iter_mut() {
                     self.expr(element, false);
@@ -4126,6 +4201,10 @@ impl Finalize<'_> {
             }
             TExprKind::Repeat { value, .. } => self.expr(value, false),
             TExprKind::Index { index, .. } => self.expr(index, false),
+            TExprKind::IndexAssign { index, value, .. } => {
+                self.expr(index, false);
+                self.expr(value, false);
+            }
             TExprKind::SliceRange { start, end, .. } => {
                 if let Some(start) = start {
                     self.expr(start, false);

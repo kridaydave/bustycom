@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-eight programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-one programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -49,6 +49,9 @@ comparison. Neither is a discovery.
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
+| `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
+| `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice, `a.len()`, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
+| `p31_index_panic` | an index past the end at run time: rustc's panic words on stderr and exit 101 |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -99,9 +102,39 @@ because they are runtime behaviour this layer deliberately does not implement:
   is refused by name (`BUSTY002`) rather than printed with a format that differs
   from Rust's `Display`. The float programs therefore read their values through
   comparisons.
-- **Panics and unwinding.** There is no panic runtime in this build, so
-  `panic!`, array indexing and `unwrap` do not exist here at all — they are
-  refusals, not runtime divergences.
+- **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
+  do not exist here at all and are refusals. Indexing does exist, and it checks
+  its bounds — but the failure path is a call to a small helper the module emits,
+  which writes rustc's message to stderr and exits 101 rather than unwinding. The
+  message carries no `at src/main.rs:2:13` line: MIR here has no spans, and
+  inventing one would be worse than leaving it out. `p31_index_panic` compares
+  what the corpus can compare — stdout and the exit status.
+- **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
+  compile time, through the deny-by-default `unconditional_panic` lint — an error
+  with no code, which neither corpus format can express. This build instead emits
+  the run-time check for every index, constant or not, so that program builds and
+  panics when it runs. The same holds for a constant subslice end. It is one
+  program where a build that rustc refuses succeeds here, and it is named here
+  rather than left to be discovered.
+- **Arrays and slices: what is a type and what is not.** `[T; N]` and `&[T]` /
+  `&mut [T]` are types; a borrow of an array (`&arr`) *is* a `&[T]` here, so
+  `&[T; N]` is not a type of its own — a `let` annotation or a parameter of that
+  shape is refused (`BUSTY002`) where rustc accepts it, and nothing observable
+  differs for a program that only reads through the slice. An array's element is
+  a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
+  `refusals/array_of_array.rs`), an array of references and an array of a generic
+  parameter are refused by name, because `Ty` carries an element without
+  indirection. An array's length must be an integer literal: `[T; LEN]` naming a
+  constant is refused rather than folded. A `for` loop's binding is a **copy** of
+  each element, where rustc binds `&T` for a borrowed sequence and `T` for an
+  array by value. A program that reads the element prints the same either way
+  (`total + x`, `println!("{}", x)` are implemented for both), but `*x` and
+  `x as &T` shapes do not type here, `for x in arr` over an array by value is
+  refused (`refusals/for_over_array_value.rs`), and so is a `for` over a
+  `&mut [T]` (`refusals/for_over_mut_slice.rs`), whose writes a copy would drop.
+  A subslice has to be borrowed — `a[1..3]` alone is refused
+  (`refusals/slice_not_borrowed.rs`) because nothing here holds an unsized place.
+  `&str` indexing is not implemented: this build has no `str` type at all.
 - **Optimisation and codegen shape.** Every item is one module assembled by a
   system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
   whose result depends on optimiser behaviour (uninitialised reads, pointer

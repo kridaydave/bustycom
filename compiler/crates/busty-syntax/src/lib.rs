@@ -464,6 +464,9 @@ pub enum ExprKind {
     /// `base[index]`. The index is an integer expression or a range, and which
     /// of the two it is decides whether the result is an element or a subslice.
     Index { base: Box<ExprTree>, index: Box<ExprTree> },
+    /// `base[index] = value`: a write through an index, which is the shape a
+    /// buffer is filled in.
+    IndexAssign { base: Box<ExprTree>, index: Box<ExprTree>, value: Box<ExprTree> },
     /// `a..b`, `a..=b`, `a..`, `..b`, `..`. A range is not a value here: it is
     /// read where it means something, by a `for` loop or an index.
     Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
@@ -1821,15 +1824,25 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             None => ExprKind::Continue,
         },
-        syn::Expr::Assign(assign) => match place_tree(&assign.left, lines, file) {
-            Some(place) => ExprKind::Assign { place, value: Box::new(expr_tree(&assign.right, lines, file)) },
-            // A field of a temporary is a place rustc writes and discards; this
-            // build has no place for a temporary, so the shape is refused by name
-            // rather than mistaken for an invalid left-hand side.
-            None if matches!(&*assign.left, syn::Expr::Field(_)) => {
-                ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
-            }
-            None => ExprKind::NotAValue,
+        // `a[i] = v` is not a place this build projects into; it is its own shape,
+        // because the write goes through a run-time bounds check and a place
+        // cannot carry one.
+        syn::Expr::Assign(assign) => match (&*assign.left, &*assign.right) {
+            (syn::Expr::Index(index), value) => ExprKind::IndexAssign {
+                base: Box::new(expr_tree(&index.expr, lines, file)),
+                index: Box::new(expr_tree(&index.index, lines, file)),
+                value: Box::new(expr_tree(value, lines, file)),
+            },
+            _ => match place_tree(&assign.left, lines, file) {
+                Some(place) => ExprKind::Assign { place, value: Box::new(expr_tree(&assign.right, lines, file)) },
+                // A field of a temporary is a place rustc writes and discards; this
+                // build has no place for a temporary, so the shape is refused by name
+                // rather than mistaken for an invalid left-hand side.
+                None if matches!(&*assign.left, syn::Expr::Field(_)) => {
+                    ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
+                }
+                None => ExprKind::NotAValue,
+            },
         },
         syn::Expr::Macro(mac) => macro_expr(&mac.mac, lines, file),
         syn::Expr::Array(array) => ExprKind::Array {
@@ -2273,6 +2286,11 @@ fn expand_expr(expr: &ExprTree, diags: &mut Diags, failed: &mut bool) -> ExprTre
         ExprKind::Index { base, index } => keep(ExprKind::Index {
             base: Box::new(expand_expr(base, diags, failed)),
             index: Box::new(expand_expr(index, diags, failed)),
+        }),
+        ExprKind::IndexAssign { base, index, value } => keep(ExprKind::IndexAssign {
+            base: Box::new(expand_expr(base, diags, failed)),
+            index: Box::new(expand_expr(index, diags, failed)),
+            value: Box::new(expand_expr(value, diags, failed)),
         }),
         ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
             start: start.as_ref().map(|bound| Box::new(expand_expr(bound, diags, failed))),
@@ -2784,7 +2802,7 @@ mod tests {
         for (src, named) in [
             ("fn main() { let f = |x: i32| x; }", "a closure"),
             ("fn main() { let x = *p; }", "a dereference (`*`)"),
-            ("fn main() { for i in 0..1 {} }", "a `for` loop"),
+            ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
             ("fn main() { let x = (1, 2); }", "a tuple expression"),

@@ -252,6 +252,12 @@ pub enum ElemTy {
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
+    /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
+    /// the first write into it makes it, exactly as rustc infers it. Only the type
+    /// checker ever holds one; finalization resolves every one of them before a
+    /// body reaches MIR.
+    IntVar(u32),
+    FloatVar(u32),
 }
 
 impl ElemTy {
@@ -262,6 +268,8 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
+            Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             _ => None,
         }
     }
@@ -272,7 +280,14 @@ impl ElemTy {
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::IntVar(index) => Ty::IntVar(index),
+            ElemTy::FloatVar(index) => Ty::FloatVar(index),
         }
+    }
+
+    /// Whether the checker still has to settle this element.
+    pub fn is_open(self) -> bool {
+        matches!(self, ElemTy::IntVar(_) | ElemTy::FloatVar(_))
     }
 
     /// How a diagnostic names the element. A struct's name is the caller's, as

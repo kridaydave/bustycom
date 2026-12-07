@@ -156,17 +156,20 @@ impl<'a> CodegenItem<'a> {
 
 /// Whether a type is one monomorphisation was supposed to have replaced.
 fn is_open(ty: Ty) -> bool {
-    matches!(
-        ty,
+    match ty {
         Ty::Param(_)
-            | Ty::ParamRef { .. }
-            | Ty::App(_)
-            | Ty::AppRef { .. }
-            | Ty::GenVar(_)
-            | Ty::GenRef { .. }
-            | Ty::IntVar(_)
-            | Ty::FloatVar(_)
-    )
+        | Ty::ParamRef { .. }
+        | Ty::App(_)
+        | Ty::AppRef { .. }
+        | Ty::GenVar(_)
+        | Ty::GenRef { .. }
+        | Ty::IntVar(_)
+        | Ty::FloatVar(_) => true,
+        // An array whose element the checker left open has no length-by-element
+        // to emit: it would be an `[4 x i32]` the array's own type never named.
+        Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem.is_open(),
+        _ => false,
+    }
 }
 
 /// One emitted object file's bytes.
@@ -513,7 +516,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { .. } => continue,
+                    Statement::Store { .. } | Statement::StoreIndex { .. } => continue,
                 };
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -626,6 +629,14 @@ impl LlvmBackend {
                     Statement::Store { place, value } => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        if item.llvm(ty) != "void" {
+                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        }
+                        continue;
+                    }
+                    Statement::StoreIndex { base, index, value } => {
+                        let (pointer, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }
@@ -795,23 +806,10 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Index { base, index } => {
-                        let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
-                        let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
-                        let ok = temps.next();
-                        ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
-                        ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
-                        ir.push_str(&format!(
-                            "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
-                        ));
-                        ir.push_str(&format!("{ok}.in:\n"));
-                        let element = temps.next();
-                        ir.push_str(&format!(
-                            "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
-                            item.llvm(elem)
-                        ));
+                        let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;
                         if item.llvm(elem) != "void" {
                             let loaded = temps.next();
-                            ir.push_str(&format!("  %{loaded} = load {}, ptr %{element}\n", item.llvm(elem)));
+                            ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.llvm(elem)));
                             ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
                         }
                     }
@@ -972,6 +970,33 @@ impl TempCounter {
 
 /// The address of a place, and the type living there: a local's own address, then
 /// a `load ptr` for every `&` walked and a `getelementptr` for every field.
+/// One bounds-checked element address: `base[index]` after the check that the
+/// index is inside the base's length, with the failure path panicking in rustc's
+/// words and exiting 101.
+fn checked_element(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    index: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty), String> {
+    let (index_value, _) = value_of(item, index, temps, ir)?;
+    let (data, len, elem) = sequence_parts(item, base, temps, ir)?;
+    let ok = temps.next();
+    ir.push_str(&format!("  %{ok} = icmp ult i64 {index_value}, {len}\n"));
+    ir.push_str(&format!("  br i1 %{ok}, label %{ok}.in, label %{ok}.out\n"));
+    ir.push_str(&format!(
+        "{ok}.out:\n  call void @busty_panic_index(i64 {len}, i64 {index_value})\n  unreachable\n"
+    ));
+    ir.push_str(&format!("{ok}.in:\n"));
+    let element = temps.next();
+    ir.push_str(&format!(
+        "  %{element} = getelementptr inbounds {}, ptr {data}, i64 {index_value}\n",
+        item.llvm(elem)
+    ));
+    Ok((format!("%{element}"), elem))
+}
+
 /// A place holding an array or a slice, as the pointer to its first element and
 /// its length as an SSA `i64`. An array's length is the constant its type fixed;
 /// a slice's is the second word of its fat pointer.
