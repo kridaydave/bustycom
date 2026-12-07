@@ -765,18 +765,15 @@ impl LlvmBackend {
                         let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
                         let (start_value, _) = value_of(item, start, &mut temps, &mut ir)?;
                         let (end_value, _) = value_of(item, end, &mut temps, &mut ir)?;
-                        // An inclusive range reads one past the end it names, so the
-                        // end it must be *inside* the length is one less than the
-                        // half-open one — and the message names the end the source
-                        // wrote, not the stepped one.
+                        // An inclusive range reads one past the end it names, so it is
+                        // inside the length when the end itself is — one less than the
+                        // half-open bound. The step that turns it into a half-open end
+                        // happens *after* the two checks: stepping `usize::MAX` first
+                        // wraps to 0 and would pass both of them.
                         let written_end = end_value.clone();
-                        let end_value = match inclusive {
-                            true => {
-                                let stepped = temps.next();
-                                ir.push_str(&format!("  %{stepped} = add i64 {end_value}, 1\n"));
-                                format!("%{stepped}")
-                            }
-                            false => end_value,
+                        let inside_op = match inclusive {
+                            true => "ult",
+                            false => "ule",
                         };
                         // rustc checks the two ends against the length before it
                         // checks their order, which is why `&a[5..3]` reports the
@@ -789,12 +786,20 @@ impl LlvmBackend {
                         ));
                         ir.push_str(&format!("{started}.in:\n"));
                         let inside = temps.next();
-                        ir.push_str(&format!("  %{inside} = icmp ule i64 {end_value}, {len}\n"));
+                        ir.push_str(&format!("  %{inside} = icmp {inside_op} i64 {written_end}, {len}\n"));
                         ir.push_str(&format!("  br i1 %{inside}, label %{inside}.in, label %{inside}.out\n"));
                         ir.push_str(&format!(
                             "{inside}.out:\n  call void @busty_panic_slice_end(i64 {written_end}, i64 {len})\n  unreachable\n"
                         ));
                         ir.push_str(&format!("{inside}.in:\n"));
+                        let end_value = match inclusive {
+                            true => {
+                                let stepped = temps.next();
+                                ir.push_str(&format!("  %{stepped} = add i64 {written_end}, 1\n"));
+                                format!("%{stepped}")
+                            }
+                            false => written_end,
+                        };
                         let ordered = temps.next();
                         ir.push_str(&format!("  %{ordered} = icmp ule i64 {start_value}, {end_value}\n"));
                         ir.push_str(&format!("  br i1 %{ordered}, label %{ordered}.in, label %{ordered}.out\n"));

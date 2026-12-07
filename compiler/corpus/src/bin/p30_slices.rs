@@ -34,6 +34,10 @@ fn fill(s: &mut [i32], value: i32) {
     }
 }
 
+fn id<T>(x: T) -> T {
+    x
+}
+
 fn main() {
     let a = [3, 1, 4, 1, 5];
     println!("{}", a.len());
@@ -93,6 +97,19 @@ fn main() {
     for i in 1..=3 {
         println!("{}", a[i]);
     }
+
+    // A borrow through a generic function is a coercion site: the slice's element
+    // has to survive the `T` it was passed as.
+    let through = id(&a);
+    println!("{}", through.len());
+    println!("{}", through[3]);
+    let piece = id(&a[1..3]);
+    println!("{}", piece.len());
+    println!("{}", sum(piece));
+
+    // `&mut [T]` narrows to `&[T]` where a shared slice is wanted.
+    let mut owned = [6, 7];
+    println!("{}", sum(&mut owned));
 
     // An inclusive range that ends at its type's maximum: stepping past the end
     // would wrap, so the loop stops at the end instead of counting on.

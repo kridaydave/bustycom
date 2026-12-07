@@ -54,7 +54,7 @@ comparison. Neither is a discovery.
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice, `a.len()`, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
-| `p31_index_panic` | an index past the end at run time: rustc's panic words on stderr and exit 101 |
+| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the words it writes to stderr are rustc's too, but no rig compares stderr) |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -143,12 +143,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
   `E0594` here. A scalar element has no `&T` type in this build, so its binding is
   a *copy* and it is immutable: `for x in &a { println!("{}", x) }` and
-  `total + x` read the same value rustc reads. A program that compares the
-  binding to an integer (`if x == 2`) is accepted here and is rustc's `E0277` —
-  the one shape where the copy is a silent acceptance rather than a refusal. An
-  assignment to it is refused by both, under different codes (`E0384` here,
-  `E0308` in rustc, because rustc is refusing a type mismatch and this build a
-  write to an immutable binding). `for x in arr` over an array by value is refused here
+  `total + x` read the same value rustc reads. Everywhere else the copy is a
+  silent acceptance — a shape rustc refuses that this build compiles — because
+  there is no `&i32` here to be the type of the binding: `if x == 2` is rustc's
+  `E0277`, `take(x)` passed to an `i32` parameter (`fn take(n: i32)`) and
+  `let y: i32 = x` are rustc's `E0308`, and an assignment to the binding is
+  refused by both under different codes (`E0384` here, `E0308` in rustc, because
+  rustc refuses a type mismatch and this build a write to an immutable binding).
+  None of them is a program whose *output* differs: they are programs one
+  compiler builds and the other does not. `for x in arr` over an array by value is refused here
   (`refusals/for_over_array_value.rs`) as is a `for` over a `&mut [T]`
   (`refusals/for_over_mut_slice.rs`). `[v; N]` needs `Copy` — rustc's `E0277` —
   and no struct in this build derives it, so a struct repeat is refused with

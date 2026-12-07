@@ -3642,10 +3642,16 @@ impl<'a> Checker<'a> {
                     // `&arr` / `&mut arr` is a slice: the borrow carries the
                     // array's address and the length its type fixed.
                     Ty::Array { elem, len } => {
-                        // The borrow is the one shape here that returns early, and
-                        // it has to meet the expected type on the way: without this
-                        // an argument's `&arr` left a `T` at the call site open, so
+                        // The borrow is the one shape here that returns early, so it
+                        // owes what the shapes below it get from the code after the
+                        // match: the write check a `&mut` needs (an immutable
+                        // binding, a field of one and a field behind `&self` are all
+                        // rustc's E0596), and the expected type — without it an
+                        // argument's `&arr` left a `T` at the call site open, so
                         // `id(&arr)` typed as `{generic}` at its use.
+                        if *mutable {
+                            self.check_place_can_write(&place, inner.span)?;
+                        }
                         let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
                         return Ok(TExpr {
                             ty,
