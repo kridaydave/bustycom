@@ -488,6 +488,16 @@ class GateTest(unittest.TestCase):
                  "rustc": {"status": "refused", "code": "E0601"}, "busty": {"status": "refused", "code": "BUSTY002"}}]
         live = self.artifact(rows)
         self.assertTrue(any("measured the host" in problem for problem in conformance.host_failures(live)))
+        linked = self.artifact([{"case": "a", "category": "slice", "kind": "pass", "verdict": "refused",
+                                 "rustc": {"status": "ran"}, "busty": {"status": "refused", "code": "BUSTY002"}},
+                                {"case": "b", "category": "slice", "kind": "pass", "verdict": "refused",
+                                 "rustc": {"status": "ran"}, "busty": {"status": "refused", "code": "BUSTY002"}}])
+        self.assertTrue(any("measured the host" in problem for problem in conformance.host_failures(linked)),
+                        "a link failure is BUSTY002, which reads refused, and must still refuse the write")
+        panicked = self.artifact([{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed",
+                                   "reason": "nocode", "rustc": {"status": "ran"},
+                                   "busty": {"status": "nocode"}}])
+        self.assertTrue(any("measured the host" in problem for problem in conformance.host_failures(panicked)))
         healthy = self.artifact([{"case": "a", "category": "slice", "kind": "pass", "verdict": "passed",
                                   "rustc": {"status": "ran"}, "busty": {"status": "ran"}},
                                  {"case": "b", "category": "slice", "kind": "pass", "verdict": "failed",
@@ -774,13 +784,20 @@ class LimitTest(unittest.TestCase):
                 with open(stub, "w") as f:
                     f.write("#!/bin/sh\nexit 1\n")
                 os.chmod(stub, 0o755)
+                calls = []
+                real_build = conformance.build
+                conformance.build = lambda *a, **k: calls.append(a) or real_build(*a, **k)
                 out = io.StringIO()
-                with contextlib.redirect_stdout(out):
-                    code = conformance.main(["--run", "--corpus", corpus, "--bustyc", stub])
+                try:
+                    with contextlib.redirect_stdout(out):
+                        code = conformance.main(["--run", "--corpus", corpus, "--bustyc", stub])
+                finally:
+                    conformance.build = real_build
         finally:
             del os.environ["CONFORMANCE_RUN_TIMEOUT_S"]
         self.assertEqual(code, 2)
         self.assertIn("CONFORMANCE_RUN_TIMEOUT_S", out.getvalue())
+        self.assertEqual(calls, [], "the limits are resolved before anything is staged or built")
 
     def test_an_unset_limit_is_the_default_and_a_number_is_taken(self):
         self.assertEqual(conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180), 180)

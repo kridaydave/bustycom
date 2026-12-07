@@ -1183,9 +1183,13 @@ def host_failures(artifact):
     # expects to run fail, and the rows blame the compiler. If not one program that must
     # run did run while the reference built it, the run measured the host.
     ran = [row for row in rows if row.get("verdict") == "passed" and row.get("kind") == "pass"]
-    broken = [row for row in rows if row.get("kind") == "pass" and row.get("verdict") == "failed"
+    # A case that must run and did not, on a host where the reference ran it: refused
+    # (`BUSTY002`, which is what a link failure reports and what an unimplemented
+    # surface reports) or failed (`nocode`, a panic). Either way, if not one program
+    # that must run did run, this is not a corpus.
+    broken = [row for row in rows if row.get("kind") == "pass" and row.get("verdict") != "passed"
               and (row.get("rustc") or {}).get("status") == "ran"
-              and (row.get("busty") or {}).get("status") == "refused"]
+              and (row.get("busty") or {}).get("status") in ("refused", "nocode")]
     if not ran and broken:
         problems.append("%s: every program this corpus expects to run failed while the reference built and ran it "
                         "(%s) — the compiler under test cannot produce one here, so this run measured the host or "
