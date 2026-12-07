@@ -7,10 +7,10 @@
 //! named failure modes requirement 4 lists — a panic, an unimplemented API, output
 //! that does not parse, and output the compiler cannot compile. None of them is a
 //! mock: each is a real `#[proc_macro_derive]` dylib built by rustc. `Chain`,
-//! `Loop`, `Fan`, `Chatty`, `Partial` and `Noisy` are the expansion-phase ones: a
-//! derive that emits a derive (a fixpoint, and one with none), and macros that
-//! write to stdout — with and without a newline — or a lot of stderr while they
-//! run.
+//! `Loop`, `Fan`, `Chatty`, `Partial`, `Blob` and `Noisy` are the expansion-phase
+//! ones: a derive that emits a derive (a fixpoint, and one with none), and macros
+//! that write to stdout — with and without a newline, and one newline-free blob
+//! past the client's byte bound — or a lot of stderr while they run.
 //!
 //! `Literals` and `Quoted` cover the literal path of the bridge: the first reads
 //! every literal in its *input* and prints their text, the second parses a literal
@@ -104,6 +104,22 @@ pub fn flood(_input: TokenStream) -> TokenStream {
         println!("flood line {i}");
     }
     "fn main() { println!(\"hello from Flood\"); }".parse().expect("the derive's own output parses")
+}
+
+/// Prints a newline-free blob larger than the client's byte cap. The line bound
+/// never fires on it — no line ever ends — so it exercises the byte bound, where
+/// `Flood` only exercises the line count.
+#[proc_macro_derive(Blob)]
+pub fn blob(_input: TokenStream) -> TokenStream {
+    use std::io::Write;
+    let chunk = "x".repeat(64 * 1024);
+    let mut stdout = std::io::stdout();
+    // Four times the client's cap: the bound is reached, not approached.
+    for _ in 0..(4 * 8 * 1024 * 1024 / chunk.len()) {
+        stdout.write_all(chunk.as_bytes()).expect("stdout accepts the blob");
+    }
+    stdout.flush().expect("stdout flushes");
+    "fn main() { println!(\"hello from Blob\"); }".parse().expect("the derive's own output parses")
 }
 
 /// Prints to stdout while expanding. The host answers on the same pipe, so a

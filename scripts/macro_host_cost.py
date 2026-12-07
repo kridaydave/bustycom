@@ -277,6 +277,20 @@ def require_readings(artifact, strict=True):
                 "stage %r names rustc %r, not the pinned %r: the reading is of another bridge"
                 % (stage["stage"], stage["rustc"], pin))
 
+    # A reading the workflow took says which run took it. A reading taken on the
+    # device carries no `ci` object, and both shapes are admissible; a `ci` object
+    # that names only part of its run is provenance with a hole and is refused.
+    ci = artifact.get("ci")
+    if ci is not None:
+        if not isinstance(ci, dict):
+            raise NoSubject("the artifact records `ci` as %r, not an object naming the run that produced it" % (ci,))
+        for key in ("head_sha", "run_id", "repository"):
+            value = ci.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise NoSubject(
+                    "the artifact's `ci` object does not name its %s: a partial run record is not provenance"
+                    % key)
+
     # The arithmetic, recomputed from the stages: a hand-edited cell is the one edit
     # the mutation gate cannot see, because the renderer reads the same cell.
     recorded_spread = artifact.get("spread_kb")
@@ -597,6 +611,15 @@ def artifact_mutations(artifact):
         copy = json.loads(json.dumps(artifact))
         copy["stages"][index]["rustc"] = "1.0.0"
         yield "stage %s rustc off the pin" % stage["stage"], copy
+    # The run record, which the block cannot render (the committed reading has no
+    # `ci` object): a mutation of it is caught by the loader or not at all.
+    copy = json.loads(json.dumps(artifact))
+    if isinstance(copy.get("ci"), dict):
+        copy["ci"]["run_id"] = ""
+        yield "ci.run_id blanked", copy
+    else:
+        copy["ci"] = {"head_sha": "0" * 40, "repository": "kridaydave/bustycom"}
+        yield "ci naming no run id", copy
     for key in ("compiler_peak_delta_loading_within_spread",
                 "compiler_peak_delta_one_expansion_within_spread"):
         if key not in artifact.get("recommendation", {}):
@@ -791,6 +814,24 @@ def doctor():
     return json.loads(done.stdout)
 
 
+def ci_provenance():
+    """What the environment says about the run that produced a reading, or `None`.
+
+    A reading taken on the device has no run behind it; one taken by the workflow
+    does, and the artifact should carry it so a reader can open the run rather than
+    take the file's word for which head it measured. Recorded only when the
+    environment provides all three — a partial record is provenance with a hole.
+    """
+    fields = {
+        "head_sha": os.environ.get("GITHUB_SHA", "").strip(),
+        "run_id": os.environ.get("GITHUB_RUN_ID", "").strip(),
+        "repository": os.environ.get("GITHUB_REPOSITORY", "").strip(),
+    }
+    if not all(fields.values()):
+        return None
+    return fields
+
+
 def measure(reps=REPS):
     pin = pinned_toolchain()
     build_host()
@@ -845,7 +886,7 @@ def measure(reps=REPS):
     load_row = next(row for row in rows if row["name"] == LOAD_ROW)
     whole_row = next(row for row in rows if row["name"] == IN_PROCESS_EXPANSION_ROW)
     process = int(statistics.median(stages[4]["vm_hwm_kb"]))
-    return {
+    artifact = {
         "subject": {
             "what": "one `#[derive(Greeting)]` expansion of a rustc-built proc-macro dylib",
             "fixture": "compiler/slice/derive/src/lib.rs",
@@ -882,6 +923,13 @@ def measure(reps=REPS):
             "compiler_peak_delta_one_expansion_within_spread": whole_row["within_spread"],
         },
     }
+    # A reading the workflow took names the run that took it; a reading taken on the
+    # device carries no `ci` object at all. `--check` admits both shapes and refuses
+    # one that names only part of its run.
+    provenance = ci_provenance()
+    if provenance is not None:
+        artifact["ci"] = provenance
+    return artifact
 
 
 def write_artifact(artifact, path=ARTIFACT):

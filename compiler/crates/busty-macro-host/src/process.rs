@@ -20,7 +20,9 @@
 //! - every request carries a `seq` the answer echoes, so output that arrives after
 //!   the separator is skipped rather than read as the next answer.
 //!
-//! Skipping is bounded: a macro that never stops printing is a coded refusal
+//! Skipping is bounded twice — by the lines it skips and by the bytes one line
+//! may buffer — because a writer that never ends a line never reaches the line
+//! count: a macro that goes on printing either way is a coded refusal
 //! (`host/flooded`, with the child killed) rather than a compiler that hangs. The
 //! child's stderr goes to `/dev/null`, because a panic reaches the compiler
 //! through the protocol, not through the macro's stderr.
@@ -28,7 +30,7 @@
 //! There is no per-expansion timeout, matching rustc: a macro that loops forever
 //! hangs the compiler that invoked it.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -117,6 +119,13 @@ pub const RECORD_SEPARATOR: char = '\u{1e}';
 /// output. A macro that prints thousands of lines is tolerated; one that prints
 /// without end is a refusal naming the host, not a compiler that hangs.
 const MAX_SKIPPED_LINES: usize = 4096;
+
+/// How many bytes of one line the client will buffer while it looks for an
+/// answer. The line bound above only sees a line that ends: a macro that writes
+/// one newline-free blob makes `read_line` grow its buffer until the compiler
+/// dies, so the bytes are bounded as well. Generous — an answer is a token
+/// stream of a few kilobytes — and finite.
+const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 impl Response {
     /// The answer to request `seq`, or `None` when the line is not one: a macro's
@@ -226,9 +235,28 @@ impl HostProcess {
         let mut answer = String::new();
         loop {
             answer.clear();
-            match self.stdout.read_line(&mut answer) {
+            let read = self.stdout.by_ref().take(MAX_ANSWER_BYTES as u64).read_line(&mut answer);
+            match read {
                 Ok(0) => return Err(self.died("the host exited without answering".to_owned())),
-                Ok(_) => {
+                Ok(read) => {
+                    if !answer.ends_with('\n') && read >= MAX_ANSWER_BYTES {
+                        // The line ran past the byte cap without ending, so no answer
+                        // can be found behind what the client already stopped
+                        // buffering. The host is killed for the same reason the line
+                        // bound kills it: an answer still queued would be read as the
+                        // next request's.
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return Err(MacroError::new(
+                            ErrorCode::Flooded,
+                            format!(
+                                "a macro expanded by the proc-macro host `{}` wrote more than {MAX_ANSWER_BYTES} bytes \
+                                 to the host's stdout without a newline or the host's answer to request {seq} among \
+                                 them: the client stopped buffering and killed the host",
+                                self.path.display()
+                            ),
+                        ));
+                    }
                     if let Some(response) = Response::parse_for(answer.trim_end(), seq) {
                         return Ok(response);
                     }

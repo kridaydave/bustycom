@@ -12,9 +12,9 @@ stops.
 A proc-macro crate is a separate compilation unit. `rustc --crate-type proc-macro`
 writes a `cdylib` that exports one `#[used] static __rustc_proc_macro_decls_<hash>__`
 of type `&[ProcMacro]` — the macros' names, their kinds, and a `Client<I, O>` per
-macro — and links its own copy of the `proc_macro` crate, whose client half
+macro — and links its own copy of the `proc_macro` crate, whose client side
 serializes every request it makes about token streams, symbols and spans. The
-compiler supplies the *server* half through `proc_macro::bridge`. `busty-macro-host`
+compiler supplies the *server* side through `proc_macro::bridge`. `busty-macro-host`
 is that server: it opens the dylib, reads the declarations symbol, and answers one
 expansion through the real client. Nothing about the ABI is invented here, which is
 the point — a hand-rolled stand-in would pass its own tests and fail on the first
@@ -30,44 +30,44 @@ gates every number in it.
 ### Hosting cost, measured on `poopmachine`
 
 One `#[derive(Greeting)]` expansion of a proc-macro dylib built by rustc 1.96.1
-(`compiler/slice/derive/src/lib.rs`, 5552784 bytes); the host that expanded it is built by the same
+(`compiler/slice/derive/src/lib.rs`, 5565032 bytes); the host that expanded it is built by the same
 release, the one `compiler/rust-toolchain.toml` pins, because the bridge is version-locked. Each
 stage is a fresh process's peak resident set (`VmHWM`, kB): `empty` is the host binary with nothing
 loaded, `load` is it after opening the dylib, scanning its string table for the declarations symbol
 and `dlopen`ing it, `expand` and `expand5` are it after one and five expansions, and `process` is a
 child host answering one request over its pipe. Medians of 7 runs each; `poopmachine` reports
-`noise.level: busy` and `can_claim_differences: false`, so these are resident-byte readings, not
-wall-time claims.
+`noise.level: quiet` and `can_claim_differences: true`, so the wall rows below are claimable deltas
+at this host's noise level.
 
 | stage | VmHWM (kB) | VmRSS (kB) |
 |---|---:|---:|
-| empty | 2984 | 2984 |
-| load | 3264 | 3264 |
-| expand | 3848 | 3848 |
-| expand5 | 3844 | 3844 |
-| process (child host, one request) | 3800 | 3800 |
+| empty | 2996 | 2996 |
+| load | 3272 | 3272 |
+| expand | 3864 | 3864 |
+| expand5 | 3848 | 3848 |
+| process (child host, one request) | 3788 | 3788 |
 
 | reading | value | unit | from |
 |---|---:|---|---|
-| opening and scanning the proc-macro dylib in a compiler-shaped process | 280 | kB | `load` − `empty` |
-| one expansion above the loaded and scanned dylib | 584 | kB | `expand` − `load` |
-| one expansion in a compiler-shaped process (open, scan, dlopen, expand) | 864 | kB | `expand` − `empty` |
-| five expansions above one | ≤ 112 | kB | `expand5` − `expand` |
-| opening and scanning a proc-macro dylib (scan + dlopen), wall | 0.435 | ms | `load`, median wall (not claimable) |
-| one expansion's stage (open, scan, dlopen, one expansion), wall | 0.550 | ms | `expand`, median wall (not claimable) |
-| a child host's peak, one expansion | 3800 | kB | `process` |
+| opening and scanning the proc-macro dylib in a compiler-shaped process | 276 | kB | `load` − `empty` |
+| one expansion above the loaded and scanned dylib | 592 | kB | `expand` − `load` |
+| one expansion in a compiler-shaped process (open, scan, dlopen, expand) | 868 | kB | `expand` − `empty` |
+| five expansions above one | ≤ 100 | kB | `expand5` − `expand` |
+| opening and scanning a proc-macro dylib (scan + dlopen), wall | 0.389 | ms | `load`, median wall (claimable) |
+| one expansion's stage (open, scan, dlopen, one expansion), wall | 0.475 | ms | `expand`, median wall (claimable) |
+| a child host's peak, one expansion | 3788 | kB | `process` |
 
-A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 112 kB,
+A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 100 kB,
 taken from the four in-process stages — `empty`, `load`, `expand`, `expand5` — because they are the
 population those deltas are between; the child-process row is one population away and bounds nothing
-about them): the host reports `noise.level: busy`, and a difference smaller than the instrument's
+about them): the host reports `noise.level: quiet`, and a difference smaller than the instrument's
 own spread is not a measurement. That is why five expansions above one reads as a bound.
 
 The choice follows the two numbers it is a choice between. **in-process**, one expansion in a
-compiler-shaped process adds 864 kB: 280 kB to open and scan the dylib, plus 584 kB for the
+compiler-shaped process adds 868 kB: 276 kB to open and scan the dylib, plus 592 kB for the
 expansion itself. That total — the *delta*, not this binary's absolute floor — is what joins the
 compiler's peak, and a macro that aborts takes the compiler with it. **process**, the compiler's
-rows are untouched and a child host peaks at 3800 kB, with the compiler reading a coded refusal off
+rows are untouched and a child host peaks at 3788 kB, with the compiler reading a coded refusal off
 the pipe when the child dies. Paying a second process's floor, outside the peak the compiler is
 measured by, for a failure that also stays outside it, is the trade this build takes.
 
@@ -76,24 +76,21 @@ measured by, for a failure that also stays outside it, is the trade this build t
 The two costs are not the same kind of number. In-process, one expansion adds two things
 to a peak the memory budget is written in — the row the design document composes: the
 dylib's resident pages and one bounded scan, and then the expansion itself. Both are
-charged to the compiler's peak, and the two artifacts agree about their total: the in-
-process row above is this host's reading of it, and the runner's artifact of the same
-pin and fixture (`proc-macro-host-cost-<sha>`, uploaded by the workflow, and the durable
-reading for that machine) lands within a few per cent of it. The split between the two
-halves does not hold still there: the runner artifacts recorded at this pin have put the
-loading half first on one run and second on another, and the loading half alone has
-reached nearly a factor of two between two hosts at one pin, which is what a `VmHWM`
-reading is — a peak of that process on that machine, re-measured rather than compared
-across machines. Only the five-expansion delta falls inside this host's spread, and that
-row is printed as a bound rather than as a saving; the rest are point measurements the
-instrument can resolve. The delta, not this host's floor, is what transfers to the
-compiler, and a macro that aborts takes the compiler down with it. A host process keeps
-the compiler's rows untouched and turns a hard failure into a coded refusal read off a
-closed pipe, which is the property the fourth requirement asks for. That trade is worth
-a second process's floor here because the peak the programme is defending is the
-compiler's own; the host's floor is not in it, and is stated wherever it applies. What
-the measurement does not support is a claim that in-process hosting is cheap: whichever
-half is the larger on a given host, both are charged to the compiler's peak.
+charged to the compiler's peak. The in-process row above is this host's reading of that
+total; the runner's artifact of the same pin and fixture (`proc-macro-host-cost-<sha>`,
+uploaded by the workflow, and the durable reading for that machine) is a reading of the
+same two stages on another host, and a `VmHWM` peak is re-measured on the host that
+takes it rather than compared across machines, so the split between the loading stage and
+the expansion stage is not one number that transfers. Only the five-expansion delta falls
+inside this host's spread, and that row is printed as a bound rather than as a saving;
+the rest are point measurements the instrument can resolve. The delta, not this host's
+floor, is what transfers to the compiler, and a macro that aborts takes the compiler down
+with it. A host process keeps the compiler's rows untouched and turns a hard failure into
+a coded refusal read off a closed pipe, which is the property the fourth requirement asks
+for. That trade is worth a second process's floor here because the peak the programme is
+defending is the compiler's own; the host's floor is not in it, and is stated wherever it
+applies. What the measurement does not support is a claim that in-process hosting is
+cheap: both stages are charged to the compiler's peak.
 
 ## What runs end to end
 
@@ -162,7 +159,7 @@ scripts and a full `proc_macro` API are out of scope, as the brief says.
 | the tokens it returned do not parse as items | `BUSTY004` | the macro, its crate, and the parse error |
 | it returned an item this compiler cannot compile | `BUSTY002` | the macro, its crate, and what it produced |
 | it called a refused `proc_macro` API | `BUSTY002` | the API, the macro and its crate |
-| it printed more lines than the client will skip | `BUSTY004` (`host/flooded`) | the macro, its crate, and that the host was killed rather than left with an answer queued |
+| it printed more lines than the client will skip, or one newline-free blob longer than it will buffer | `BUSTY004` (`host/flooded`) | the macro, its crate, and that the host was killed rather than left with an answer queued |
 | no linked crate declares the derive, or two do, or the kind is wrong | `BUSTY002` | the derive and the crates that were searched |
 | the dylib is not a proc-macro crate, or the host died | `BUSTY002`/`BUSTY004` | the path, and the host's exit |
 | the host binary could not be started | `BUSTY002` | the path and the spawn error |
@@ -209,15 +206,25 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   (RS, `\u{1e}`) immediately before the answer object, so the answer is what
   follows the separator inside a line the macro left half-written, and every
   request carries a `seq` the answer echoes, so a macro's printable output is not
-  an answer. Skipping is bounded: a macro that never stops printing is
-  `host/flooded`, and the client kills the host rather than leave an answer queued
-  behind the text it gave up reading. A macro can still forge an answer if it
-  prints a whole response object with the right id behind a separator, which no
-  fixture does and which the trust boundary already excludes.
+  an answer. Skipping is bounded in both dimensions — by the lines the client will
+  skip, and by the bytes it will buffer for one line, because a writer that never
+  ends a line never reaches the line count — and either bound is `host/flooded`,
+  with the client killing the host rather than leave an answer queued behind the
+  text it gave up reading. A macro can still forge an answer if it prints a whole response
+  object with the right id behind a separator, which no fixture does and which the
+  trust boundary already excludes.
 - **The symbol table is one append-only table for the host process's lifetime**,
   not one per expansion: ids are indices into it and are never reused, so two
   expansions in one host never disagree about what an id means. Nothing frees a
   string while the process lives, which is what ident equality by id requires.
+- **The artifact records the run that produced it.** An artifact written inside the
+  workflow carries a `ci` object naming the head sha (`ci.head_sha`), the workflow
+  run (`ci.run_id`) and the repository (`ci.repository`); the block above is
+  rendered from a reading taken on this device, which was not taken in a run and
+  carries no `ci` object, and `--check` accepts both shapes while refusing a `ci`
+  object that names only part of its run. The workflow uploads a run's artifact
+  only when its measurement step succeeded, so a cancelled or failed run does not
+  publish a reading as if it were the run's result.
 
 ## What the next thread builds on
 
@@ -228,7 +235,7 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   a macro that reports a location, or a diagnostic that points inside expanded code,
   needs the expansion's source text and will have to be given it explicitly. The
   refusal names the method so the gap is visible in a build, not in a bug report.
-- **`proc_macro` is unstable.** The server half is `#[feature(proc_macro_internals)]`
+- **`proc_macro` is unstable.** The server side is `#[feature(proc_macro_internals)]`
   and the crate is built with `RUSTC_BOOTSTRAP=busty_macro_host`, scoped to this one
   crate in `compiler/.cargo/config.toml` — every other crate in the workspace is
   still the stable channel, and `#![feature]` elsewhere is still E0554. The bridge's

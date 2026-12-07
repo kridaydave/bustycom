@@ -46,15 +46,38 @@ WALL_DECIMALS = 3
 # A bare number with a unit is a measurement wherever it sits on the page.
 NUMBER_WITH_UNIT = re.compile(r"(?<![\w§.])(\d+(?:\.\d+)?)\s?(kB|MB|GB|ms|\u00b5s|us|ns|%)")
 
+# A ratio spelled in words is a measurement too. "lands within a few per cent of
+# it" and "reached nearly a factor of two" state a quantity with no digit for the
+# unit pattern above to attach to, so a guard that reads only digits passes them:
+# both were on this page until the round-5 review.
+NUMBER_WORD = r"(?:one|two|three|four|five|six|seven|eight|nine|ten|a\s+few|a\s+couple\s+of|several)"
+SPELLED_QUANTITY = re.compile(
+    r"\b(?:"
+    r"factor\s+of\s+(?:" + NUMBER_WORD + r"|\d+)\b"
+    r"|twice(?![-\w])"
+    r"|doubl(?:e|ed|es|ing)(?![-\w])"
+    r"|halv(?:e|es|ed|ing)(?![-\w])"
+    r"|half(?![-\w])"
+    r"|a\s+(?:third|quarter|tenth)\b"
+    r"|" + NUMBER_WORD + r"[\s-]*fold\b"
+    r"|" + NUMBER_WORD + r"\s+per\s*cent\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def measured_numbers(text):
-    """Every reading-shaped number in `text`: `724 kB`, `5.4 MB`, `13 ms`, `3%`.
+    """Every reading-shaped number in `text`: `724 kB`, `5.4 MB`, `13 ms`, `3%`,
+    `nearly a factor of two`, `a few per cent`.
 
     Codes (`BUSTY002`), section numbers (`§3`) and identifiers (`proc_macro2`)
     are not readings: a digit inside a word, after a section sign or after a dot is
-    part of a name, not a measurement of its own.
+    part of a name, not a measurement of its own. A quantity spelled in words is a
+    reading with no unit to catch it, so it is caught by its own pattern.
     """
-    return [match.group(0) for match in NUMBER_WITH_UNIT.finditer(text)]
+    found = [(match.start(), match.group(0)) for match in NUMBER_WITH_UNIT.finditer(text)]
+    found += [(match.start(), match.group(0)) for match in SPELLED_QUANTITY.finditer(text)]
+    return [match for _, match in sorted(found)]
 
 
 def run(*args):
@@ -287,6 +310,26 @@ class ArtifactArithmeticTest(unittest.TestCase):
         result = self.checked(lambda copy: copy.update(data))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_run_artifact_names_the_run_that_took_it(self):
+        # A reading the workflow took carries the head sha, the run and the
+        # repository; the committed reading was taken on the device and carries no
+        # `ci` object. Both shapes are admissible, which is what lets one check gate
+        # each.
+        def edit(data):
+            data["ci"] = {"head_sha": "a" * 40, "run_id": "47876222025",
+                          "repository": "kridaydave/bustycom"}
+        result = self.checked(edit)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("ci", artifact(), "the committed reading names a run it was not taken in")
+
+    def test_a_ci_record_that_names_only_part_of_its_run_is_refused(self):
+        # Provenance with a hole is not provenance: the head sha without the run
+        # cannot be opened, and a cancelled run's file becomes indistinguishable
+        # from a green one's.
+        def edit(data):
+            data["ci"] = {"head_sha": "a" * 40, "repository": "kridaydave/bustycom"}
+        self.assert_refused(self.checked(edit), "ci")
+
     def test_a_wall_row_in_whole_milliseconds_is_refused_by_the_committed_artifact(self):
         # Whole milliseconds round a 0.39 ms reading to `0` and the reading is gone.
         # The committed artifact is the one the page renders, so it must carry the
@@ -404,6 +447,14 @@ class MeasureStepTest(unittest.TestCase):
             self.assertIn("ambient_rustc", artifact["host"])
             for stage in artifact["stages"]:
                 self.assertEqual(stage["rustc"], artifact["host"]["pin"], stage["stage"])
+            # A measurement taken inside the workflow records which run took it,
+            # and one taken on a bare device records nothing: the same code writes
+            # both shapes.
+            ci = artifact.get("ci")
+            if ci is not None:
+                self.assertEqual(sorted(ci), ["head_sha", "repository", "run_id"])
+                for value in ci.values():
+                    self.assertTrue(value)
 
 
 class ArtifactIntentTest(unittest.TestCase):
@@ -505,6 +556,34 @@ class ArtifactIntentTest(unittest.TestCase):
         # ... and the detector is real: a bare reading put outside the block fails.
         for needle in ("5.4 MB", "724 kB", "13 ms", "3%"):
             self.assertTrue(measured_numbers(outside + "\n" + needle), "the check cannot see %r" % needle)
+
+    def test_a_spelled_ratio_outside_the_block_fails_the_guard(self):
+        # The mutation the round-5 review asked for: the previous head's two
+        # phrases, put back one at a time. A guard that reads only digits passes
+        # every one of them, which is how they survived a green check.
+        with open(PAGE) as f:
+            page = f.read()
+        begin = page.index("<!-- macro-host-cost")
+        end = page.index("<!-- /macro-host-cost -->")
+        outside = page[:begin] + page[end:]
+        self.assertEqual(measured_numbers(outside), [], "a spelled ratio is still on the page")
+        for phrase in (
+            "the runner's artifact lands within a few per cent of it",
+            "the loading stage has reached nearly a factor of two",
+            "the split is twice as large",
+            "the split doubles",
+            "half the delta",
+            "the loading stage halves",
+            "two-fold",
+            "a few per cent",
+            "three per cent",
+            "factor of 2",
+        ):
+            self.assertNotEqual(measured_numbers(outside + "\n" + phrase), [],
+                                "a spelled ratio passed the guard: %r" % phrase)
+        # ... and the detector does not fire on the page's hyphenated compounds.
+        self.assertEqual(measured_numbers(outside + " a half-written line"), [],
+                         "the guard reads a hyphenated compound as a ratio")
 
 
 class WallPrecisionTest(unittest.TestCase):

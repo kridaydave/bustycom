@@ -110,6 +110,7 @@ jobs:
         run: ./scripts/macro_host_cost.py --check --mutate
 
       - name: Measure proc-macro hosting on the runner, and keep it
+        id: measure-proc-macro-hosting
         # The committed block is rendered from the device's artifact, because a
         # `VmHWM` reading is a property of the host. This measures the same two
         # options on the runner and uploads what it read, so a reviewer reads a run
@@ -125,7 +126,13 @@ jobs:
         run: ./scripts/macro_host_cost.py --check --out macro-host-cost.json
 
       - name: Keep the hosting measurement
-        if: always()
+        # Only a run whose measurement step succeeded publishes a reading. Under
+        # `if: always()` a cancelled or failed run uploaded whatever was there —
+        # nothing, or a stale file — and the artifact was indistinguishable from a
+        # green run's. The gate step is deliberately not in this condition: if the
+        # artifact fails its own check, a reviewer should still be able to open the
+        # file that failed rather than take the log's word for it.
+        if: steps.measure-proc-macro-hosting.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: proc-macro-host-cost-${{ github.event.pull_request.head.sha || github.sha }}

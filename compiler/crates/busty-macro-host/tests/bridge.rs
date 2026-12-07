@@ -72,6 +72,39 @@ fn every_quoted_literal_kind_survives_a_derives_input() {
 }
 
 #[test]
+fn escaped_literals_survive_a_derives_input() {
+    // SAFETY: the fixture is built by this test; expanding it runs this repository's
+    // own code in the test process.
+    let krate = unsafe { ProcMacroCrate::load(common::fixture()) }.expect("the fixture loads");
+    // Escapes are where the input direction can lose text: the literal's source
+    // spelling has to cross the bridge unchanged, not be decoded and re-escaped.
+    // The field syntax is not a type, which the compiler would refuse to compile and
+    // the bridge must carry anyway — the same shape the test above uses.
+    let literals = [
+        "\"a\\tb\"",
+        "\"a\\\\b\"",
+        "b\"\\x00\"",
+        "'\\u{1f600}'",
+        "r#\"a \"quote\"\"#",
+        "r##\"has # and a \"quote\" inside\"##",
+        "\"a\\\"nested\\\" b\"",
+    ];
+    let fields = literals
+        .iter()
+        .enumerate()
+        .map(|(index, literal)| format!("f{index}: {literal}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let input = format!("struct S {{ {fields} }}");
+    let tokens = krate.expand_derive("Literals", &input).expect("the derive reads its input");
+    // `Literals` prints the concatenated literal text through `{:?}`, so the
+    // expected token text is the debug form of the spellings above. A literal that
+    // arrived decoded (`a<TAB>b`) or re-spelled fails here.
+    let expected = format!("{:?}", literals.join(" | "));
+    assert!(tokens.contains(&expected), "an escaped literal was re-spelled in the input direction: {tokens}");
+}
+
+#[test]
 fn every_quoted_literal_kind_parses_from_its_source_text() {
     // SAFETY: as above.
     let krate = unsafe { ProcMacroCrate::load(common::fixture()) }.expect("the fixture loads");
@@ -223,6 +256,20 @@ fn a_macro_that_floods_the_pipe_is_refused_under_its_own_code() {
     // whose answer the client gave up on: the next request finds a dead pipe.
     let next = host.expand_derive(common::fixture(), "Greeting", "struct Greeter;");
     assert!(next.is_err(), "a refused host was reused");
+}
+
+#[test]
+fn a_newline_free_blob_past_the_byte_cap_is_refused() {
+    // `Flood` writes lines, so the line count stops it. This fixture never ends a
+    // line: without the byte cap the client's buffer grows until the compiler dies.
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_busty-macro-host"));
+    let mut host = HostProcess::spawn(&binary).expect("the host starts");
+    let error = host
+        .expand_derive(common::fixture(), "Blob", "struct Greeter;")
+        .expect_err("the client stops buffering");
+    assert_eq!(error.code, ErrorCode::Flooded, "{}", error.message);
+    assert!(error.message.contains("bytes"), "{}", error.message);
+    assert!(error.message.contains("without a newline"), "{}", error.message);
 }
 
 #[test]
