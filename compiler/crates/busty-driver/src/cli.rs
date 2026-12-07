@@ -535,9 +535,11 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                     "allow" => busty_diag::LintLevel::Allow,
                     "warn" => busty_diag::LintLevel::Warn,
                     "deny" => busty_diag::LintLevel::Deny,
+                    // rustc accepts `forbid` here; as a cap it lowers nothing.
+                    "forbid" => busty_diag::LintLevel::Forbid,
                     other => {
                         return Err(usage(format!(
-                            "`--cap-lints {other}`: the level is one of allow, warn or deny"
+                            "`--cap-lints {other}`: the level is one of allow, warn, deny or forbid"
                         )))
                     }
                 };
@@ -563,8 +565,9 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                     "-F" | "--forbid" => busty_diag::LintLevel::Forbid,
                     _ => busty_diag::LintLevel::Deny,
                 };
-                // A name this build does not emit is accepted and ignored, as rustc
-                // accepts `-A unused` for a crate with nothing to warn about; the
+                // A name this build does not emit is accepted and ignored; rustc
+                // additionally warns `E0602` for an unknown name, which this build
+                // does not (named in docs/busty-compiler-architecture.md §12). The
                 // three names it does emit are the ones applied.
                 let _ = inv.lints.set(&name, level);
             }

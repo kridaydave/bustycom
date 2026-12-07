@@ -227,7 +227,9 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         })
         .filter(|(_, code)| code.starts_with('E'))
         .collect();
-    assert!(rows.len() >= 19, "only {} rustc-coded refusals are checked", rows.len());
+    // Exact, like the other counts: a row added beside a row downgraded to a
+    // `BUSTY…` code would keep the total and silently lose its check.
+    assert_eq!(rows.len(), 19, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();

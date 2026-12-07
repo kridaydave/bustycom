@@ -414,6 +414,9 @@ fn a_constant_overflow_follows_its_lint_level() {
     // rule: `-F arithmetic_overflow --cap-lints allow` is a clean build there.
     let capped_forbid = build("-Farithmetic_overflow --cap-lints=allow");
     assert_eq!(capped_forbid.status.code(), Some(0), "the cap lowers `-F`");
+    // `forbid` is a cap value rustc accepts, and as a cap it lowers nothing.
+    let capped_at_forbid = build("-Farithmetic_overflow --cap-lints=forbid");
+    assert_eq!(capped_at_forbid.status.code(), Some(1), "`--cap-lints forbid` caps nothing");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
