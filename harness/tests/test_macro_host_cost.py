@@ -204,7 +204,7 @@ class ArtifactArithmeticTest(unittest.TestCase):
 
     def test_a_recommendation_that_disagrees_with_the_stages_is_refused(self):
         def edit(data):
-            data["recommendation"]["compiler_peak_delta_kb"] += 1
+            data["recommendation"]["compiler_peak_delta_loading_kb"] += 1
         self.assert_refused(self.checked(edit), "recommendation")
 
     def test_an_artifact_measured_by_another_release_is_refused(self):
@@ -275,8 +275,15 @@ class ArtifactArithmeticTest(unittest.TestCase):
         for row in data["derived"]:
             if row["unit"] == "ms":
                 row["value"] = int(round(row["value"]))
-        for key in ("in_process_one_expansion_kb", "in_process_one_expansion_within_spread"):
+        # Its recommendation predates the names that say which peak-delta figure is
+        # which, so it is reproduced under the names it was written with; the check
+        # still holds it to its own stages.
+        for key in ("compiler_peak_delta_one_expansion_kb", "compiler_peak_delta_one_expansion_within_spread"):
             data["recommendation"].pop(key)
+        data["recommendation"]["compiler_peak_delta_kb"] = data["recommendation"].pop(
+            "compiler_peak_delta_loading_kb")
+        data["recommendation"]["compiler_peak_delta_within_spread"] = data["recommendation"].pop(
+            "compiler_peak_delta_loading_within_spread")
         result = self.checked(lambda copy: copy.update(data))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -308,6 +315,74 @@ class ArtifactArithmeticTest(unittest.TestCase):
         def edit(data):
             data["derived"] = []
         self.assert_refused(self.checked(edit), "derived row")
+
+
+class ClaimabilityTest(unittest.TestCase):
+    """A quiet host's artifact agrees with itself, and its own gate passes.
+
+    `--write` on a quiet host stamps `noise.claimable: true`. Every row and
+    sentence that says whether a wall reading is usable follows that flag, and the
+    `--mutate` gate has to be able to catch a flip of it: the old mutation set
+    `noise.level` to `quiet`, which on a quiet artifact changed nothing, so
+    `--mutate` exited 2 on exactly the recording path it exists to check.
+    """
+
+    def written_and_gated(self, claimable):
+        """The block `--write` would publish, then the gate `--check --mutate` runs.
+
+        `--write` is measure + `write_artifact` + `write_page`; nothing here fakes
+        a measurement, because the stages are the committed artifact's and only
+        the claimability differs. The page is a scratch file carrying the two
+        markers, so `write_page` does the same edit it does on the real page, and
+        `check_page` / `mutate` read it back the same way `--check --mutate` does.
+        """
+        module = load_script()
+        data = json.loads(json.dumps(artifact()))
+        data["noise"] = {"level": "quiet" if claimable else "busy", "claimable": claimable}
+        data["derived"] = module.derived_rows(data["stages"], claimable)
+        with tempfile.TemporaryDirectory() as scratch:
+            page = os.path.join(scratch, "page.md")
+            with open(page, "w") as f:
+                f.write("# a page\n\n%s\n\n%s\n" % (module.BEGIN, module.END))
+            module.write_page(data, page)
+            with open(page) as f:
+                text = f.read()
+        self.assertIsNone(module.check_page(text, data), "the written block does not re-derive")
+        summary = module.mutate(data, page=text)
+        self.assertEqual(summary["problems"], [])
+        self.assertEqual(summary["caught"], summary["tried"], "a mutation passed on this noise level")
+        self.assertGreater(summary["text_tried"], 10)
+        self.assertGreater(summary["artifact_tried"], 10)
+        return text
+
+    def test_a_quiet_artifact_passes_write_then_check_and_mutate(self):
+        text = self.written_and_gated(claimable=True)
+        self.assertIn("claimable deltas", text)
+        self.assertNotIn("resident-byte readings", text,
+                         "a quiet artifact's block denies the claimability it just printed")
+
+    def test_a_busy_artifact_passes_write_then_check_and_mutate(self):
+        text = self.written_and_gated(claimable=False)
+        self.assertIn("resident-byte readings", text)
+
+    def test_the_committed_artifact_labels_its_wall_rows_for_its_own_noise(self):
+        module = load_script()
+        data = artifact()
+        want = module.wall_label(data["noise"]["claimable"])
+        for row in data["derived"]:
+            if row["unit"] == "ms":
+                self.assertEqual(row["label"], want,
+                                 "the artifact says claimable: %r and labels a wall row %r"
+                                 % (data["noise"]["claimable"], row["label"]))
+                self.assertIn(module.wall_basis(data["noise"]["claimable"]), row["from"])
+
+    def test_an_artifact_whose_level_and_flag_disagree_is_refused(self):
+        module = load_script()
+        data = artifact()
+        data["noise"]["claimable"] = not data["noise"]["claimable"]
+        with self.assertRaises(module.NoSubject) as refused:
+            module.require_readings(data)
+        self.assertIn("disagree", str(refused.exception))
 
 
 class MeasureStepTest(unittest.TestCase):
@@ -393,10 +468,15 @@ class ArtifactIntentTest(unittest.TestCase):
         # delta, and the cost of one expansion in-process, which is the row the
         # decision argues from.
         self.assertEqual(data["recommendation"]["host_peak_kb"], medians["process"])
-        self.assertEqual(data["recommendation"]["compiler_peak_delta_kb"], dylib["value"])
-        self.assertEqual(data["recommendation"]["compiler_peak_delta_within_spread"], dylib["within_spread"])
-        self.assertEqual(data["recommendation"]["in_process_one_expansion_kb"], whole["value"])
-        self.assertEqual(data["recommendation"]["in_process_one_expansion_within_spread"], whole["within_spread"])
+        # Named for which half each one is: the loading cost alone, and the whole
+        # in-process expansion the decision turns on.
+        self.assertEqual(data["recommendation"]["compiler_peak_delta_loading_kb"], dylib["value"])
+        self.assertEqual(data["recommendation"]["compiler_peak_delta_loading_within_spread"], dylib["within_spread"])
+        self.assertEqual(data["recommendation"]["compiler_peak_delta_one_expansion_kb"], whole["value"])
+        self.assertEqual(data["recommendation"]["compiler_peak_delta_one_expansion_within_spread"],
+                         whole["within_spread"])
+        self.assertNotIn("compiler_peak_delta_kb", data["recommendation"],
+                         "the loading delta is recorded under a name that does not say it is the loading half")
 
     def test_the_artifact_was_measured_with_the_pinned_toolchain(self):
         data = artifact()
@@ -442,7 +522,7 @@ class WallPrecisionTest(unittest.TestCase):
         # 0.390 and 0.441 ms: the reading was rounded away, not small.
         module = load_script()
         stages = self.stages_with_walls(module, [0.389, 0.390, 0.391], [0.440, 0.441, 0.442])
-        rows = {row["name"]: row for row in module.derived_rows(stages)}
+        rows = {row["name"]: row for row in module.derived_rows(stages, claimable=False)}
         load = rows[LOAD_WALL_ROW]
         self.assertEqual(load["value"], 0.39)
         self.assertEqual(module.reading(load), "0.390")

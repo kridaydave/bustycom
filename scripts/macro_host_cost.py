@@ -44,8 +44,10 @@ artifact and is a reading of another host.
 
 The readings are host ones (`VmHWM`, a peak the kernel may lower under reclaim), so
 they are re-measured rather than compared across machines: `--write` on this device,
-the block from the artifact. Wall times are recorded and never published as a claim:
-this host reports `noise.level: busy` and `can_claim_differences: false`.
+the block from the artifact. Wall times are recorded, and published as a claim only
+when the host's own `noise` record says its differences are claimable: a busy host
+reports `can_claim_differences: false`, and then every row and sentence that would
+call a wall reading usable says so instead.
 """
 
 import argparse
@@ -138,12 +140,26 @@ def wall_value(median_ms):
     return value
 
 
-def derived_rows(stages):
-    """Every derived row, computed from the stage readings alone.
+def wall_label(claimable):
+    """What a wall row is labelled: the host's noise decides, never a constant."""
+    return "measured, claimable" if claimable else "measured, not claimable"
+
+
+def wall_basis(claimable):
+    """What a wall row's `from` cell says this reading is worth."""
+    return "claimable" if claimable else "not claimable"
+
+
+def derived_rows(stages, claimable):
+    """Every derived row, computed from the stage readings and the host's noise.
 
     One function writes the artifact's rows and one checks them, so a row cannot
     drift from the stages it is derived from: the published value is the delta, or
-    the spread when the delta is inside it, and `within_spread` says which.
+    the spread when the delta is inside it, and `within_spread` says which. The
+    two wall rows are the only rows whose claimability depends on the host, so
+    their label and their `from` text follow `noise.claimable` rather than being
+    typed: an artifact that says `claimable: true` and labels a wall row "not
+    claimable" contradicts itself in one file.
     """
     medians = {stage["stage"]: int(statistics.median(stage["vm_hwm_kb"])) for stage in stages}
     walls = {stage["stage"]: wall_value(statistics.median(stage["wall_ms"])) for stage in stages}
@@ -172,10 +188,10 @@ def derived_rows(stages):
         {"name": FIVE_ROW, "value": five_delta, "unit": "kB", "from": "`expand5` − `expand`",
          "label": "measured", "within_spread": five_inside},
         {"name": LOAD_WALL_ROW, "value": walls["load"], "unit": "ms",
-         "from": "`load`, median wall (not claimable)", "label": "measured, not claimable",
+         "from": "`load`, median wall (%s)" % wall_basis(claimable), "label": wall_label(claimable),
          "within_spread": False},
         {"name": EXPANSION_WALL_ROW, "value": walls["expand"], "unit": "ms",
-         "from": "`expand`, median wall (not claimable)", "label": "measured, not claimable",
+         "from": "`expand`, median wall (%s)" % wall_basis(claimable), "label": wall_label(claimable),
          "within_spread": False},
     ]
 
@@ -268,7 +284,25 @@ def require_readings(artifact, strict=True):
         raise NoSubject(
             "the artifact records a spread of %r kB, but the in-process stages span %d kB"
             % (recorded_spread, spread(artifact)))
-    expected_rows = derived_rows(stages)
+    # Claimability is one fact, recorded once: every row and sentence that says
+    # whether a wall reading is usable is recomputed from it, so an artifact
+    # cannot publish `claimable: true` beside a row labelled "not claimable".
+    claimable = artifact.get("noise", {}).get("claimable")
+    if not isinstance(claimable, bool):
+        raise NoSubject(
+            "the artifact records noise.claimable as %r: a measurement that does not say whether its "
+            "readings are claimable is one the page cannot label" % (claimable,))
+    # `busty doctor`'s two levels, and its rule: a difference is claimable on a
+    # quiet host and not on a busy one. The artifact records the flag twice, so the
+    # two records must agree with each other as well as with every row.
+    level = artifact.get("noise", {}).get("level")
+    if level not in ("quiet", "busy"):
+        raise NoSubject("the artifact records noise.level %r, not a `busty doctor` level" % (level,))
+    if claimable != (level == "quiet"):
+        raise NoSubject(
+            "the artifact records noise.level %r with noise.claimable %r: the two records disagree"
+            % (level, claimable))
+    expected_rows = derived_rows(stages, claimable)
     recorded = {row.get("name"): row for row in artifact["derived"]}
     if strict and sorted(recorded) != sorted(DERIVED_ROWS):
         raise NoSubject("the artifact's derived rows are %r, not %r" % (sorted(recorded), sorted(DERIVED_ROWS)))
@@ -291,13 +325,12 @@ def require_readings(artifact, strict=True):
                 want = int(round(statistics.median(next(
                     stage["wall_ms"] for stage in stages if stage["stage"] == WALL_ROWS[expected["name"]]))))
         for key, value in (("value", want), ("within_spread", expected["within_spread"]),
-                           ("unit", expected["unit"])):
+                           ("unit", expected["unit"]), ("label", expected["label"]),
+                           ("from", expected["from"])):
             if row.get(key) != value:
                 raise NoSubject(
                     "derived row %r records %s %r, but its stages give %r"
                     % (expected["name"], key, row.get(key), value))
-        if not row.get("from"):
-            raise NoSubject("derived row %r does not say what it is derived from" % expected["name"])
 
     recommendation = artifact.get("recommendation") or {}
     process = int(statistics.median(next(s for s in stages if s["stage"] == "process")["vm_hwm_kb"]))
@@ -309,21 +342,31 @@ def require_readings(artifact, strict=True):
         raise NoSubject(
             "the recommendation quotes a host peak of %r kB, not the child stage's %d kB"
             % (recommendation.get("host_peak_kb"), process))
-    if recommendation.get("compiler_peak_delta_kb") != load_row["value"]:
+    # The two compiler-peak deltas are named for which half each one is: the
+    # loading cost alone, and the whole in-process expansion the decision turns on.
+    # An artifact recorded before the rename is still checked under its own names.
+    loading_kb = recommendation.get(
+        "compiler_peak_delta_loading_kb", recommendation.get("compiler_peak_delta_kb"))
+    loading_spread = recommendation.get(
+        "compiler_peak_delta_loading_within_spread", recommendation.get("compiler_peak_delta_within_spread"))
+    if loading_kb != load_row["value"]:
         raise NoSubject(
-            "the recommendation quotes a compiler delta of %r kB, not the loading row's %r kB"
-            % (recommendation.get("compiler_peak_delta_kb"), load_row["value"]))
-    if recommendation.get("compiler_peak_delta_within_spread") != load_row["within_spread"]:
+            "the recommendation quotes a loading delta of %r kB, not the loading row's %r kB"
+            % (loading_kb, load_row["value"]))
+    if loading_spread != load_row["within_spread"]:
         raise NoSubject("the recommendation does not agree with the loading row about the spread")
-    for key, row in (("in_process_one_expansion_kb", whole_row),
-                     ("in_process_one_expansion_within_spread", whole_row)):
-        if key not in recommendation:
+    for suffix, row in (("one_expansion_kb", whole_row),
+                        ("one_expansion_within_spread", whole_row)):
+        key = "compiler_peak_delta_" + suffix
+        legacy = ("in_process_" + suffix)
+        if key not in recommendation and legacy not in recommendation:
             continue
-        field = "within_spread" if key.endswith("within_spread") else "value"
-        if recommendation[key] != row[field]:
+        value = recommendation[key] if key in recommendation else recommendation[legacy]
+        field = "within_spread" if suffix.endswith("within_spread") else "value"
+        if value != row[field]:
             raise NoSubject(
                 "the recommendation quotes %s %r, but the in-process expansion row gives %r"
-                % (key, recommendation[key], row[field]))
+                % (key, value, row[field]))
     return artifact
 
 
@@ -376,6 +419,13 @@ def spread(artifact):
         for row in artifact["stages"] if row["stage"] in IN_PROCESS)
 
 
+def claim_consequence(claimable):
+    """The clause that follows the host's noise flags, in the flags' own terms."""
+    if claimable:
+        return "so the wall rows below are claimable deltas at this host's noise level."
+    return "so these are resident-byte readings, not wall-time claims."
+
+
 def reading(row):
     """A derived row as it prints: a value in its own precision, `≤` inside the spread."""
     if row["unit"] == "ms":
@@ -410,11 +460,13 @@ def render(artifact):
         "`empty` is the host binary with nothing loaded, `load` is it after opening the dylib, scanning its string table for the declarations symbol and `dlopen`ing it, "
         "`expand` and `expand5` are it after one and five expansions, and `process` is a child "
         "host answering one request over its pipe. Medians of %d runs each; `%s` reports "
-        "`noise.level: %s` and `can_claim_differences: %s`, so these are resident-byte readings, "
-        "not wall-time claims." % (
+        "`noise.level: %s` and `can_claim_differences: %s`, %s" % (
             host["host_rustc"], subject["fixture"], subject["dylib_bytes"], reps,
-            host["hostname"], noise["level"], str(noise["claimable"]).lower()))
-    if host.get("ambient_rustc"):
+            host["hostname"], noise["level"], str(noise["claimable"]).lower(),
+            claim_consequence(noise["claimable"])))
+    # A machine whose default rustc *is* the pin built both sides with it, so the
+    # sentence that separates the two releases would be false there.
+    if host.get("ambient_rustc") and host["ambient_rustc"] != host["pin"]:
         prose += (
             " The machine's default rustc is %s; it built neither side of the bridge and is "
             "recorded only so the two releases are not confused." % host["ambient_rustc"])
@@ -525,7 +577,7 @@ def artifact_mutations(artifact):
     copy = json.loads(json.dumps(artifact))
     copy["spread_kb"] = artifact["spread_kb"] + 1
     yield "spread_kb +1", copy
-    for key in ("host_peak_kb", "compiler_peak_delta_kb"):
+    for key in ("host_peak_kb", "compiler_peak_delta_loading_kb", "compiler_peak_delta_one_expansion_kb"):
         copy = json.loads(json.dumps(artifact))
         copy["recommendation"][key] = copy["recommendation"][key] + 1
         yield "recommendation %s +1" % key, copy
@@ -545,29 +597,42 @@ def artifact_mutations(artifact):
         copy = json.loads(json.dumps(artifact))
         copy["stages"][index]["rustc"] = "1.0.0"
         yield "stage %s rustc off the pin" % stage["stage"], copy
-    for key in ("in_process_one_expansion_kb", "in_process_one_expansion_within_spread"):
+    for key in ("compiler_peak_delta_loading_within_spread",
+                "compiler_peak_delta_one_expansion_within_spread"):
         if key not in artifact.get("recommendation", {}):
             continue
         copy = json.loads(json.dumps(artifact))
         value = copy["recommendation"][key]
         copy["recommendation"][key] = (not value) if isinstance(value, bool) else value + 1
         yield "recommendation %s changed" % key, copy
+    # The noise mutations go to the *other* value, never to a constant: on a quiet
+    # artifact `noise.level = "quiet"` is a no-op, and a mutation that changes
+    # nothing cannot be caught, which is how `--mutate` came to fail on exactly the
+    # recording path it exists to gate.
     copy = json.loads(json.dumps(artifact))
-    copy["noise"]["level"] = "quiet"
-    yield "noise.level quiet", copy
+    copy["noise"]["level"] = "busy" if artifact["noise"]["level"] == "quiet" else "quiet"
+    yield "noise.level %s" % copy["noise"]["level"], copy
     copy = json.loads(json.dumps(artifact))
     copy["noise"]["claimable"] = not artifact["noise"]["claimable"]
     yield "noise.claimable flipped", copy
+    # ... and the wall rows that repeat the flag in their label and basis.
+    copy = json.loads(json.dumps(artifact))
+    for row in copy["derived"]:
+        if row.get("unit") == "ms":
+            row["label"] = wall_label(not artifact["noise"]["claimable"])
+            row["from"] = row["from"].replace(
+                wall_basis(artifact["noise"]["claimable"]), wall_basis(not artifact["noise"]["claimable"]))
+    yield "the wall rows relabelled for the other noise", copy
 
 
-def mutate(artifact):
+def mutate(artifact, page=None):
     """Edit one published thing at a time and require the check to catch it.
 
     Two populations: a number in the rendered block (something the renderer
     wrote), and a value in the artifact the block is rendered from (something the
     renderer read). The second is what a renderer that ignores a field fails.
     """
-    page = read_page()
+    page = read_page() if page is None else page
     rendered = render(artifact)
     text_tried = 0
     text_caught = 0
@@ -761,15 +826,25 @@ def measure(reps=REPS):
     # The rows themselves come from one function the check recomputes with, so a
     # hand-edited cell is a disagreement and not a value. Rounded, not truncated: a
     # 4.6 ms median printed as 4 ms is a number the measurement did not produce.
-    rows = derived_rows(stages)
+    # The host's noise decides whether a wall row is claimable, so it is read
+    # before the rows are written and a host that cannot say is refused: a
+    # measured artifact that a later `--check` would refuse is not one to leave on
+    # disk.
+    info = doctor()
+    host = info.get("host", {})
+    noise = info.get("noise", {})
+    if not isinstance(noise.get("claimable"), bool) or noise.get("level") not in ("quiet", "busy"):
+        raise SystemExit(
+            "`./busty doctor` reported noise %r: a measurement that cannot say whether its wall "
+            "readings are claimable is not one to label" % (noise,))
+    claimable = noise["claimable"]
+    rows = derived_rows(stages, claimable)
     spread_kb = max(
         max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
         for stage in stages if stage["stage"] in IN_PROCESS)
     load_row = next(row for row in rows if row["name"] == LOAD_ROW)
     whole_row = next(row for row in rows if row["name"] == IN_PROCESS_EXPANSION_ROW)
     process = int(statistics.median(stages[4]["vm_hwm_kb"]))
-    info = doctor()
-    host = info.get("host", {})
     return {
         "subject": {
             "what": "one `#[derive(Greeting)]` expansion of a rustc-built proc-macro dylib",
@@ -789,8 +864,7 @@ def measure(reps=REPS):
             "kernel": host.get("kernel"),
             "units": "kB; VmHWM and VmRSS from /proc/self/status",
         },
-        "noise": {"level": info.get("noise", {}).get("level"),
-                  "claimable": info.get("noise", {}).get("claimable")},
+        "noise": {"level": noise["level"], "claimable": claimable},
         "reps": reps,
         "stages": stages,
         "spread_kb": spread_kb,
@@ -799,12 +873,13 @@ def measure(reps=REPS):
         "recommendation": {
             "transport": "process",
             "host_peak_kb": process,
-            "compiler_peak_delta_kb": load_row["value"],
-            "compiler_peak_delta_within_spread": load_row["within_spread"],
+            # The loading half on its own: opening and scanning the dylib.
+            "compiler_peak_delta_loading_kb": load_row["value"],
+            "compiler_peak_delta_loading_within_spread": load_row["within_spread"],
             # What in-process hosting would add to the compiler's peak for one
             # expansion: loading plus the expansion, not the loading alone.
-            "in_process_one_expansion_kb": whole_row["value"],
-            "in_process_one_expansion_within_spread": whole_row["within_spread"],
+            "compiler_peak_delta_one_expansion_kb": whole_row["value"],
+            "compiler_peak_delta_one_expansion_within_spread": whole_row["within_spread"],
         },
     }
 

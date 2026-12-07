@@ -199,8 +199,10 @@ impl HostProcess {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
+                // The host never ran, so nothing about the macro failed: this is
+                // the loading side, and it reads `BUSTY002`, not `BUSTY004`.
                 MacroError::new(
-                    ErrorCode::HostExited,
+                    ErrorCode::Load,
                     format!("could not start the proc-macro host `{}`: {e}", binary.display()),
                 )
             })?;

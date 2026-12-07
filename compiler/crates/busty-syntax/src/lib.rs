@@ -196,8 +196,11 @@ pub struct Derive {
     pub path: String,
     /// The last segment, which is the macro's name.
     pub name: String,
-    /// The first segment when the path is qualified.
-    pub qualifier: Option<String>,
+    /// Every segment written before the macro's name: empty for a bare name, one
+    /// crate name for `hello_derive::Greeting`. A longer path names a module, and
+    /// it is carried whole so resolution can refuse it instead of dropping the
+    /// middle segments and expanding a macro the source did not name.
+    pub qualifier: Vec<String>,
     pub span: Span,
 }
 
@@ -775,14 +778,14 @@ fn split_attrs<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId)
                 for path in paths {
                     let segments: Vec<String> =
                         path.segments.iter().map(|segment| segment.ident.to_string()).collect();
-                    let Some(name) = segments.last().cloned() else {
+                    let Some((name, qualifier)) = segments.split_last() else {
                         other += 1;
                         continue;
                     };
                     derives.push(Derive {
                         path: segments.join("::"),
-                        name,
-                        qualifier: if segments.len() > 1 { segments.first().cloned() } else { None },
+                        name: name.clone(),
+                        qualifier: qualifier.to_vec(),
                         span: spans.span_of(path.span(), file),
                     });
                 }
@@ -1748,7 +1751,7 @@ mod tests {
         assert_eq!(s.attrs, 0);
         let names: Vec<&str> = s.derives.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["Greeting", "Other"]);
-        assert_eq!(s.derives[1].qualifier.as_deref(), Some("hello_derive"));
+        assert_eq!(s.derives[1].qualifier, ["hello_derive"]);
         assert_eq!(&src[s.derives[0].span.lo as usize..s.derives[0].span.hi() as usize], "Greeting",
             "a derive is named at its own path, so a refusal points there");
         // rustc hands a derive the item with the derive attribute stripped.

@@ -870,7 +870,7 @@ struct Pending {
 /// worklist one level deeper, so the pass runs to a fixpoint rather than reading
 /// the source once; `DERIVE_DEPTH_BOUND` caps one chain and
 /// `DERIVE_EXPANSION_LIMIT` caps the whole crate, each refused under its own
-/// message (`BUSTY003`, naming the macro and its crate) instead of expanding
+/// message (`BUSTY004`, naming the macro and its crate) instead of expanding
 /// unrolled.
 ///
 /// Returns whether the phase finished. A refusal — the bound, a derive that

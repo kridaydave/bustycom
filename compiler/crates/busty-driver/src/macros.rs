@@ -51,13 +51,12 @@ struct CrateInfo {
 }
 
 impl CrateInfo {
-    fn answers_to(&self, name: &str) -> bool {
-        self.name == name || self.extern_name.as_deref() == Some(name)
-    }
-
-    /// Every name a qualified path may use for this crate.
-    fn names(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.name.as_str()).chain(self.extern_name.as_deref())
+    /// The name a path addresses this crate by. `--extern other=libbar.so` renames
+    /// the crate: rustc keeps only the extern name in scope, so the dylib's own
+    /// name is not a path that resolves, and accepting it would expand a macro the
+    /// build never wrote.
+    fn addressed_as(&self) -> &str {
+        self.extern_name.as_deref().unwrap_or(&self.name)
     }
 }
 
@@ -164,21 +163,51 @@ impl Registry {
     /// refused rather than picked between: rustc resolves that through the extern
     /// prelude and an import, which this build does not have, so a guess would be
     /// a wrong expansion rather than a refusal.
+    ///
+    /// The subset is `name` or `crate::name`, and nothing else is guessed at. A
+    /// path through a module (`hello_derive::nope::Greeting`) is refused whole: the
+    /// first and last segments are not a crate and a name, and expanding the name
+    /// anyway expands a macro the source did not name.
     pub fn resolve(&self, derive: &Derive) -> Result<Resolved, MacroError> {
-        if let Some(qualifier) = &derive.qualifier {
-            let Some(krate) = self.crates.iter().find(|krate| krate.answers_to(qualifier)) else {
-                let known: Vec<&str> = self.crates.iter().flat_map(CrateInfo::names).collect();
+        let qualifier = match derive.qualifier.as_slice() {
+            [] => return self.resolve_bare(derive),
+            [qualifier] => qualifier,
+            _ => {
                 return Err(MacroError::new(
                     ErrorCode::NoSuchMacro,
                     format!(
-                        "names crate `{qualifier}`, which is not a proc-macro crate this compilation links (known: {})",
-                        if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+                        "writes `{}`, and this build resolves a derive only as `name` or `crate::name`: a path through a module of a proc-macro crate is refused rather than truncated to its last segment",
+                        derive.path
                     ),
                 )
-                .for_macro(derive.name.clone()));
-            };
+                .for_macro(derive.name.clone()))
+            }
+        };
+        if let Some(krate) = self.crates.iter().find(|krate| krate.addressed_as() == qualifier) {
             return self.find_in(krate, &derive.name);
         }
+        if let Some(krate) = self.crates.iter().find(|krate| &krate.name == qualifier) {
+            return Err(MacroError::new(
+                ErrorCode::NoSuchMacro,
+                format!(
+                    "names crate `{qualifier}` by its own name, but this build links it as `{}`: rustc addresses a renamed crate only by the name the extern wrote",
+                    krate.addressed_as()
+                ),
+            )
+            .for_macro(derive.name.clone()));
+        }
+        let known: Vec<&str> = self.crates.iter().map(CrateInfo::addressed_as).collect();
+        Err(MacroError::new(
+            ErrorCode::NoSuchMacro,
+            format!(
+                "names crate `{qualifier}`, which is not a proc-macro crate this compilation links (known: {})",
+                if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+            ),
+        )
+        .for_macro(derive.name.clone()))
+    }
+
+    fn resolve_bare(&self, derive: &Derive) -> Result<Resolved, MacroError> {
         let mut matches: Vec<&CrateInfo> = self
             .crates
             .iter()
@@ -192,7 +221,7 @@ impl Registry {
                 let known: Vec<String> = self
                     .crates
                     .iter()
-                    .flat_map(|krate| krate.macros.iter().map(|m| format!("{}::{}", krate.name, m.name)))
+                    .flat_map(|krate| krate.macros.iter().map(move |m| format!("{}::{}", krate.addressed_as(), m.name)))
                     .collect();
                 Err(MacroError::new(
                     ErrorCode::NoSuchMacro,
@@ -205,7 +234,7 @@ impl Registry {
             }
             _ => {
                 matches.sort_by(|a, b| a.name.cmp(&b.name));
-                let names: Vec<&str> = matches.iter().map(|krate| krate.name.as_str()).collect();
+                let names: Vec<&str> = matches.iter().map(|krate| krate.addressed_as()).collect();
                 Err(MacroError::new(
                     ErrorCode::Ambiguous,
                     format!("is declared by more than one crate ({}); qualify it as `crate::{}`", names.join(", "), derive.name),
@@ -296,10 +325,11 @@ mod tests {
 
     fn derive(path: &str) -> Derive {
         let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
+        let (name, qualifier) = segments.split_last().expect("a derive path has a name");
         Derive {
             path: path.to_owned(),
-            name: segments.last().cloned().unwrap(),
-            qualifier: if segments.len() > 1 { segments.first().cloned() } else { None },
+            name: name.clone(),
+            qualifier: qualifier.to_vec(),
             span: Span::DUMMY,
         }
     }
@@ -349,26 +379,46 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_extern_resolves_by_the_name_the_build_wrote_and_by_its_own() {
+    fn a_renamed_extern_resolves_by_the_name_the_build_wrote() {
         // `--extern other=libbar.so` is how rustc addresses a renamed dependency:
-        // both `other::Greeting` and `bar::Greeting` name the same crate, and one
-        // crate answering to two names is not an ambiguity.
+        // the extern prelude holds `other`, and a path through it resolves.
         let renamed_crate = || vec![crate_info_as("bar", Some("other"), &[("Greeting", MacroKind::Derive)])];
         let renamed = lookup(renamed_crate(), "other::Greeting").expect("the extern name resolves");
         assert_eq!(renamed.krate, "bar");
         assert_eq!(renamed.dylib, PathBuf::from("/tmp/libbar.so"));
-        let own = lookup(renamed_crate(), "bar::Greeting").expect("the crate's own name resolves");
-        assert_eq!(own.krate, "bar");
         let bare = lookup(renamed_crate(), "Greeting").expect("a bare name is not ambiguous");
         assert_eq!(bare.krate, "bar");
     }
 
     #[test]
-    fn an_unknown_qualifier_lists_both_names_a_crate_answers_to() {
+    fn a_renamed_crates_own_name_is_refused_because_rustc_does_not_have_it() {
+        // With `--extern other=libbar.so`, rustc has no crate named `bar` in scope:
+        // `bar::Greeting` is E0433 there, so expanding it here would accept a
+        // program the real compiler refuses.
+        let crates = vec![crate_info_as("bar", Some("other"), &[("Greeting", MacroKind::Derive)])];
+        let error = lookup(crates, "bar::Greeting").expect_err("the own name is not in scope");
+        assert_eq!(error.code, ErrorCode::NoSuchMacro);
+        assert!(error.message.contains("links it as `other`"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_path_through_a_module_is_refused_rather_than_truncated() {
+        // The repro from review: `#[derive(hello_derive::nope::Greeting)]` expanded
+        // `Greeting`, because resolution read the first segment as the crate and
+        // the last as the name and dropped the middle. rustc refuses the path.
+        let crates = vec![crate_info("hello_derive", &[("Greeting", MacroKind::Derive)])];
+        let error = lookup(crates, "hello_derive::nope::Greeting").expect_err("a module path is refused");
+        assert_eq!(error.code, ErrorCode::NoSuchMacro);
+        assert!(error.message.contains("hello_derive::nope::Greeting"), "{}", error.message);
+        assert!(error.message.contains("refused rather than truncated"), "{}", error.message);
+    }
+
+    #[test]
+    fn an_unknown_qualifier_lists_the_name_that_addresses_each_crate() {
         let crates = vec![crate_info_as("bar", Some("other"), &[("Greeting", MacroKind::Derive)])];
         let error = lookup(crates, "nope::Greeting").expect_err("unknown crate");
         assert_eq!(error.code, ErrorCode::NoSuchMacro);
-        assert!(error.message.contains("bar, other"), "{}", error.message);
+        assert!(error.message.contains("known: other"), "{}", error.message);
     }
 
     #[test]

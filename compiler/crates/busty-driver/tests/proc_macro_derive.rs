@@ -260,7 +260,10 @@ fn a_missing_host_binary_is_a_coded_refusal_not_a_silent_fallback() {
         .expect("the compiler runs");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("BUSTY004"), "{stderr}");
+    // The host could not be started, so no macro ran: `BUSTY002` (this build's
+    // loading side), not `BUSTY004` (the macro failing).
+    assert!(stderr.contains("BUSTY002"), "{stderr}");
+    assert!(!stderr.contains("BUSTY004"), "{stderr}");
     assert!(stderr.contains("/nonexistent/busty-macro-host"), "{stderr}");
 }
 
@@ -295,7 +298,7 @@ fn a_derive_that_never_stops_producing_derives_is_refused_at_the_bound() {
     let output = invocation.run();
     assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
     let stderr = invocation.stderr(&output);
-    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("BUSTY004"), "{stderr}");
     assert!(stderr.contains("`Loop`"), "{stderr}");
     assert!(stderr.contains("`hello_derive`"), "{stderr}");
     assert!(stderr.contains("without a bound"), "{stderr}");
@@ -343,7 +346,7 @@ fn a_derive_that_multiplies_past_the_whole_crate_limit_is_refused_under_its_own_
     let output = invocation.run();
     assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
     let stderr = invocation.stderr(&output);
-    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("BUSTY004"), "{stderr}");
     assert!(stderr.contains("`Fan`"), "{stderr}");
     assert!(stderr.contains("`hello_derive`"), "{stderr}");
     assert!(stderr.contains("4096 expansions in one crate"), "{stderr}");
@@ -361,7 +364,7 @@ fn a_derive_that_emits_an_error_diagnostic_is_a_coded_refusal() {
     let output = invocation.run();
     assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
     let stderr = invocation.stderr(&output);
-    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("BUSTY004"), "{stderr}");
     assert!(stderr.contains("`Yeller`"), "{stderr}");
     assert!(stderr.contains("`hello_derive`"), "{stderr}");
     assert!(stderr.contains("the Yeller derive refuses this struct"), "{stderr}");
@@ -443,7 +446,7 @@ fn a_derive_that_floods_the_hosts_stdout_is_refused_under_its_own_code() {
     // The host was alive and the client gave up on its output, so the refusal has
     // its own code rather than `host/host-exited` — and it names the macro, which
     // the transport alone could not.
-    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("BUSTY004"), "{stderr}");
     assert!(stderr.contains("host/flooded"), "{stderr}");
     assert!(stderr.contains("`Flood`"), "{stderr}");
     assert!(stderr.contains("`hello_derive`"), "{stderr}");

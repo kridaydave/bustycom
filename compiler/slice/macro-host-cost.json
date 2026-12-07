@@ -23,31 +23,31 @@
     {
       "stage": "empty",
       "vm_hwm_kb": [
-        2988,
-        2992,
-        3020,
+        3024,
         2984,
+        3004,
+        2968,
         2964,
-        2980,
-        3020
+        3004,
+        2976
       ],
       "vm_rss_kb": [
-        2988,
-        2992,
-        3020,
+        3024,
         2984,
+        3004,
+        2968,
         2964,
-        2980,
-        3020
+        3004,
+        2976
       ],
       "wall_ms": [
-        0.172862,
-        0.192907,
-        3.097256,
-        8.146548,
-        2.384369,
-        1.865055,
-        3.421926
+        0.127307,
+        0.116425,
+        0.094184,
+        0.103542,
+        0.176397,
+        0.279949,
+        0.179972
       ],
       "expansions": 0,
       "error": null,
@@ -57,30 +57,30 @@
       "stage": "load",
       "vm_hwm_kb": [
         3256,
-        3348,
-        3244,
         3260,
-        3248,
+        3352,
         3264,
-        3248
+        3244,
+        3296,
+        3272
       ],
       "vm_rss_kb": [
         3256,
-        3348,
-        3244,
         3260,
-        3248,
+        3352,
         3264,
-        3248
+        3244,
+        3296,
+        3272
       ],
       "wall_ms": [
-        5.079549,
-        2.33132,
-        4.158661,
-        0.686195,
-        4.236583,
-        1.685875,
-        4.198963
+        0.433276,
+        0.466235,
+        0.435106,
+        0.413203,
+        0.577836,
+        0.392507,
+        0.512844
       ],
       "expansions": 0,
       "error": null,
@@ -89,31 +89,31 @@
     {
       "stage": "expand",
       "vm_hwm_kb": [
-        3876,
-        3852,
-        3816,
-        3836,
-        3852,
-        3940,
-        3840
+        3840,
+        3848,
+        3912,
+        3828,
+        3800,
+        3896,
+        3888
       ],
       "vm_rss_kb": [
-        3876,
-        3852,
-        3816,
-        3836,
-        3852,
-        3940,
-        3840
+        3840,
+        3848,
+        3912,
+        3828,
+        3800,
+        3896,
+        3888
       ],
       "wall_ms": [
-        4.631381,
-        0.897998,
-        9.976776,
-        0.887427,
-        5.10402,
-        4.074607,
-        5.139309
+        0.944735,
+        0.67047,
+        0.626413,
+        0.540145,
+        0.549582,
+        0.520527,
+        0.522711
       ],
       "expansions": 1,
       "error": null,
@@ -122,31 +122,31 @@
     {
       "stage": "expand5",
       "vm_hwm_kb": [
-        3832,
+        3844,
+        3848,
+        3820,
         3876,
-        3892,
-        3884,
-        3856,
-        3828,
-        3812
+        3840,
+        3880,
+        3800
       ],
       "vm_rss_kb": [
-        3832,
+        3844,
+        3848,
+        3820,
         3876,
-        3892,
-        3884,
-        3856,
-        3828,
-        3812
+        3840,
+        3880,
+        3800
       ],
       "wall_ms": [
-        6.539257,
-        1.051042,
-        1.127432,
-        1.036212,
-        1.105051,
-        4.800249,
-        1.093519
+        0.618456,
+        0.924926,
+        2.765346,
+        0.639715,
+        0.626089,
+        0.599648,
+        0.610492
       ],
       "expansions": 5,
       "error": null,
@@ -155,43 +155,43 @@
     {
       "stage": "process",
       "vm_hwm_kb": [
-        3832,
-        3748,
-        3780,
-        3764,
-        3796,
-        3812,
-        3796
+        3804,
+        3768,
+        3784,
+        3800,
+        3740,
+        3828,
+        3820
       ],
       "vm_rss_kb": [
-        3832,
-        3748,
-        3780,
-        3764,
-        3796,
-        3812,
-        3796
+        3804,
+        3768,
+        3784,
+        3800,
+        3740,
+        3828,
+        3820
       ],
       "wall_ms": [
-        7.947070000000167,
-        9.767494000016086,
-        3.884908999907566,
-        7.585984000115786,
-        8.00194399994325,
-        7.649949000096967,
-        9.509691999937786
+        1.7883650007206597,
+        1.9202530002075946,
+        3.267381999648933,
+        2.635476999785169,
+        2.586135999990802,
+        1.811668999835092,
+        1.7219540004589362
       ],
       "expansions": 1,
       "error": null,
       "rustc": "1.96.1"
     }
   ],
-  "spread_kb": 124,
+  "spread_kb": 112,
   "spread_basis": "the in-process stages (empty, load, expand, expand5); the child-process stage is one population away and does not bound their deltas",
   "derived": [
     {
       "name": "opening and scanning the proc-macro dylib in a compiler-shaped process",
-      "value": 268,
+      "value": 280,
       "unit": "kB",
       "from": "`load` \u2212 `empty`",
       "label": "measured",
@@ -199,7 +199,7 @@
     },
     {
       "name": "one expansion above the loaded and scanned dylib",
-      "value": 596,
+      "value": 584,
       "unit": "kB",
       "from": "`expand` \u2212 `load`",
       "label": "measured",
@@ -215,7 +215,7 @@
     },
     {
       "name": "five expansions above one",
-      "value": 124,
+      "value": 112,
       "unit": "kB",
       "from": "`expand5` \u2212 `expand`",
       "label": "measured",
@@ -223,7 +223,7 @@
     },
     {
       "name": "opening and scanning a proc-macro dylib (scan + dlopen), wall",
-      "value": 4.159,
+      "value": 0.435,
       "unit": "ms",
       "from": "`load`, median wall (not claimable)",
       "label": "measured, not claimable",
@@ -231,7 +231,7 @@
     },
     {
       "name": "one expansion's stage (open, scan, dlopen, one expansion), wall",
-      "value": 4.631,
+      "value": 0.55,
       "unit": "ms",
       "from": "`expand`, median wall (not claimable)",
       "label": "measured, not claimable",
@@ -240,10 +240,10 @@
   ],
   "recommendation": {
     "transport": "process",
-    "host_peak_kb": 3796,
-    "compiler_peak_delta_kb": 268,
-    "compiler_peak_delta_within_spread": false,
-    "in_process_one_expansion_kb": 864,
-    "in_process_one_expansion_within_spread": false
+    "host_peak_kb": 3800,
+    "compiler_peak_delta_loading_kb": 280,
+    "compiler_peak_delta_loading_within_spread": false,
+    "compiler_peak_delta_one_expansion_kb": 864,
+    "compiler_peak_delta_one_expansion_within_spread": false
   }
 }

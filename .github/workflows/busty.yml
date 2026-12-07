@@ -117,6 +117,13 @@ jobs:
         # two hosts do not have one floor.
         run: ./scripts/macro_host_cost.py --measure --out macro-host-cost.json
 
+      - name: Gate the hosting artifact this run uploads
+        # The page is not compared — it is rendered from the device's artifact, a
+        # reading of another host. What this job publishes must re-derive from its
+        # own stages and the committed pin, so the artifact a reviewer opens is one
+        # the run checked rather than only wrote.
+        run: ./scripts/macro_host_cost.py --check --out macro-host-cost.json
+
       - name: Keep the hosting measurement
         if: always()
         uses: actions/upload-artifact@v4

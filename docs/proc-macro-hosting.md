@@ -37,57 +37,63 @@ loaded, `load` is it after opening the dylib, scanning its string table for the 
 and `dlopen`ing it, `expand` and `expand5` are it after one and five expansions, and `process` is a
 child host answering one request over its pipe. Medians of 7 runs each; `poopmachine` reports
 `noise.level: busy` and `can_claim_differences: false`, so these are resident-byte readings, not
-wall-time claims. The machine's default rustc is 1.96.1; it built neither side of the bridge and is
-recorded only so the two releases are not confused.
+wall-time claims.
 
 | stage | VmHWM (kB) | VmRSS (kB) |
 |---|---:|---:|
-| empty | 2988 | 2988 |
-| load | 3256 | 3256 |
-| expand | 3852 | 3852 |
-| expand5 | 3856 | 3856 |
-| process (child host, one request) | 3796 | 3796 |
+| empty | 2984 | 2984 |
+| load | 3264 | 3264 |
+| expand | 3848 | 3848 |
+| expand5 | 3844 | 3844 |
+| process (child host, one request) | 3800 | 3800 |
 
 | reading | value | unit | from |
 |---|---:|---|---|
-| opening and scanning the proc-macro dylib in a compiler-shaped process | 268 | kB | `load` − `empty` |
-| one expansion above the loaded and scanned dylib | 596 | kB | `expand` − `load` |
+| opening and scanning the proc-macro dylib in a compiler-shaped process | 280 | kB | `load` − `empty` |
+| one expansion above the loaded and scanned dylib | 584 | kB | `expand` − `load` |
 | one expansion in a compiler-shaped process (open, scan, dlopen, expand) | 864 | kB | `expand` − `empty` |
-| five expansions above one | ≤ 124 | kB | `expand5` − `expand` |
-| opening and scanning a proc-macro dylib (scan + dlopen), wall | 4.159 | ms | `load`, median wall (not claimable) |
-| one expansion's stage (open, scan, dlopen, one expansion), wall | 4.631 | ms | `expand`, median wall (not claimable) |
-| a child host's peak, one expansion | 3796 | kB | `process` |
+| five expansions above one | ≤ 112 | kB | `expand5` − `expand` |
+| opening and scanning a proc-macro dylib (scan + dlopen), wall | 0.435 | ms | `load`, median wall (not claimable) |
+| one expansion's stage (open, scan, dlopen, one expansion), wall | 0.550 | ms | `expand`, median wall (not claimable) |
+| a child host's peak, one expansion | 3800 | kB | `process` |
 
-A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 124 kB,
+A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 112 kB,
 taken from the four in-process stages — `empty`, `load`, `expand`, `expand5` — because they are the
 population those deltas are between; the child-process row is one population away and bounds nothing
 about them): the host reports `noise.level: busy`, and a difference smaller than the instrument's
 own spread is not a measurement. That is why five expansions above one reads as a bound.
 
 The choice follows the two numbers it is a choice between. **in-process**, one expansion in a
-compiler-shaped process adds 864 kB: 268 kB to open and scan the dylib, plus 596 kB for the
+compiler-shaped process adds 864 kB: 280 kB to open and scan the dylib, plus 584 kB for the
 expansion itself. That total — the *delta*, not this binary's absolute floor — is what joins the
 compiler's peak, and a macro that aborts takes the compiler with it. **process**, the compiler's
-rows are untouched and a child host peaks at 3796 kB, with the compiler reading a coded refusal off
+rows are untouched and a child host peaks at 3800 kB, with the compiler reading a coded refusal off
 the pipe when the child dies. Paying a second process's floor, outside the peak the compiler is
 measured by, for a failure that also stays outside it, is the trade this build takes.
 
 <!-- /macro-host-cost -->
 
-The two costs are not the same kind of number. In-process, one expansion adds two
-things to a peak the memory budget is written in — the row the design document
-composes: the dylib's resident pages and one bounded scan, and then the expansion
-itself, which is the larger half at this size. Both are point measurements the
-instrument can resolve; only the five-expansion delta falls inside its spread, and
-that row is printed as a bound rather than as a saving. The delta, not this host's
-floor, is what transfers to the compiler, and a macro that aborts takes the compiler
-down with it. A host process keeps the compiler's rows untouched and turns a hard
-failure into a coded refusal read off a closed pipe, which is the property the
-fourth requirement asks for. That trade is worth a second process's floor here
-because the peak the programme is defending is the compiler's own; the host's floor
-is not in it, and is stated wherever it applies. What the measurement does not
-support is a claim that in-process hosting is cheap: its loading half is small, and
-its expansion half is the larger of the two, both charged to the compiler's peak.
+The two costs are not the same kind of number. In-process, one expansion adds two things
+to a peak the memory budget is written in — the row the design document composes: the
+dylib's resident pages and one bounded scan, and then the expansion itself. Both are
+charged to the compiler's peak, and the two artifacts agree about their total: the in-
+process row above is this host's reading of it, and the runner's artifact of the same
+pin and fixture (`proc-macro-host-cost-<sha>`, uploaded by the workflow, and the durable
+reading for that machine) lands within a few per cent of it. The split between the two
+halves does not hold still there: the runner artifacts recorded at this pin have put the
+loading half first on one run and second on another, and the loading half alone has
+reached nearly a factor of two between two hosts at one pin, which is what a `VmHWM`
+reading is — a peak of that process on that machine, re-measured rather than compared
+across machines. Only the five-expansion delta falls inside this host's spread, and that
+row is printed as a bound rather than as a saving; the rest are point measurements the
+instrument can resolve. The delta, not this host's floor, is what transfers to the
+compiler, and a macro that aborts takes the compiler down with it. A host process keeps
+the compiler's rows untouched and turns a hard failure into a coded refusal read off a
+closed pipe, which is the property the fourth requirement asks for. That trade is worth
+a second process's floor here because the peak the programme is defending is the
+compiler's own; the host's floor is not in it, and is stated wherever it applies. What
+the measurement does not support is a claim that in-process hosting is cheap: whichever
+half is the larger on a given host, both are charged to the compiler's peak.
 
 ## What runs end to end
 
@@ -156,9 +162,10 @@ scripts and a full `proc_macro` API are out of scope, as the brief says.
 | the tokens it returned do not parse as items | `BUSTY004` | the macro, its crate, and the parse error |
 | it returned an item this compiler cannot compile | `BUSTY002` | the macro, its crate, and what it produced |
 | it called a refused `proc_macro` API | `BUSTY002` | the API, the macro and its crate |
-| it printed more lines than the client will skip | `BUSTY003` (`host/flooded`) | the macro, its crate, and that the host was killed rather than left with an answer queued |
+| it printed more lines than the client will skip | `BUSTY004` (`host/flooded`) | the macro, its crate, and that the host was killed rather than left with an answer queued |
 | no linked crate declares the derive, or two do, or the kind is wrong | `BUSTY002` | the derive and the crates that were searched |
 | the dylib is not a proc-macro crate, or the host died | `BUSTY002`/`BUSTY004` | the path, and the host's exit |
+| the host binary could not be started | `BUSTY002` | the path and the spawn error |
 
 Two codes, because the two failures are different facts: `BUSTY004` is the macro
 failing, `BUSTY002` is this compiler not implementing what it was asked. Both are
@@ -190,7 +197,7 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
 - **Derive expansion is bounded by depth and, separately, by a crate-wide total.**
   A derive may return an item that carries a derive, so the pass runs to a fixpoint;
   a chain that keeps producing derives is refused at a depth of 64, and one crate may
-  run at most 4096 expansions in total, each refusal a `BUSTY003` naming the macro
+  run at most 4096 expansions in total, each refusal a `BUSTY004` naming the macro
   and its crate and saying which bound it reached. The depth is a depth and not a
   budget: a file of a hundred independent derives expands normally, because each of
   those chains is one level deep. A refusal stops the expansion phase, so the errors
