@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds twenty-seven programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds twenty-eight programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -59,12 +59,19 @@ fn cargo_build(corpus: &Path, target: &Path, rustc: &Path) -> Output {
 }
 
 /// Every program in the corpus, by its binary's name.
+///
+/// A program is one file, or a directory whose root source is `main.rs` — a crate
+/// with modules is more than one file, and `p28_modules` is one.
 fn programs(corpus: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(corpus.join("src/bin"))
         .expect("the corpus has src/bin")
         .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .filter_map(|path| {
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                return Some(path.file_stem().unwrap().to_string_lossy().into_owned());
+            }
+            path.join("main.rs").is_file().then(|| path.file_name().unwrap().to_string_lossy().into_owned())
+        })
         .collect();
     names.sort();
     names
@@ -82,7 +89,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 27, "the corpus is twenty-seven programs: {names:?}");
+    assert_eq!(names.len(), 28, "the corpus is twenty-eight programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");

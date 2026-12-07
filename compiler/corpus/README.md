@@ -2,7 +2,9 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-seven programs this compiler must compile **and run like rustc**.
+- `src/bin/` — twenty-eight programs this compiler must compile **and run like rustc**.
+  One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
+  its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -48,6 +50,7 @@ comparison. Neither is a discovery.
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
+| `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -139,9 +142,26 @@ because they are runtime behaviour this layer deliberately does not implement:
   *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
   lifetime-annotated `&`, and both sit above this layer.
 
+- **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
+  `name/mod.rs` beside the file that declares it (the crate root's own directory,
+  any module file's stem directory), and `use`, `crate::`, `super::` and `self::`
+  resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
+  enforced at every access site. What is *not* implemented, each refused by name
+  under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
+  importing an enum variant (`use E::V`), a name imported from another crate
+  (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
+  `#[path]`/`#[cfg]` on a `mod`, and an inner attribute in a module file. A path
+  *through* a crate in expression position (`std::process::exit(0)`) is a different
+  case: it fails as an unresolved path with rustc's `E0433`, where rustc resolves
+  the sysroot crate. That is a divergence the corpus avoids by keeping to this
+  crate's own items, and it is the shape the metadata reader closes.
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —
-if it prints — nothing else: the test finds it by name. A refusal case needs a
-file in `refusals/` **and** a row in `refusals.tsv`, because a refusal nothing
-asserts is a claim nothing holds.
+if it prints — nothing else: the test finds it by name. A crate with modules adds a
+directory `pNN_name/` whose root is `main.rs` (the `[[bin]]` path points at it) and
+whose other `.rs` files are the modules it declares; a module file beside
+`src/bin/pNN_name/main.rs` is `src/bin/pNN_name/<module>.rs`, and one declared by
+that module is `src/bin/pNN_name/<module>/<child>.rs`. A refusal case needs a file
+in `refusals/` **and** a row in `refusals.tsv`, because a refusal nothing asserts is
+a claim nothing holds.

@@ -253,6 +253,35 @@ impl Code {
     /// A pattern binding whose name a tuple struct or an enum variant in scope
     /// already holds.
     pub const SHADOWED_STRUCT: Code = Code("E0530");
+    /// A path, an import or a module naming something the reader's module may not
+    /// see: rustc's "is private". Both a private item and a private module carry
+    /// this code, because that is the code rustc emits for either.
+    pub const PRIVATE_ITEM: Code = Code("E0603");
+    /// A `use` whose path names nothing: rustc's "unresolved import", quoted at
+    /// the longest prefix that failed.
+    pub const UNRESOLVED_IMPORT: Code = Code("E0432");
+    /// Two `use` declarations binding one name in one module.
+    pub const DUPLICATE_IMPORT: Code = Code("E0252");
+    /// A `use` binding a name an item of the same module already holds. Distinct
+    /// from [`Code::DUPLICATE_IMPORT`]: rustc reports the import-versus-item
+    /// collision under its own code.
+    pub const IMPORT_CONFLICT: Code = Code("E0255");
+    /// A qualified type path that names no type. Distinct from
+    /// [`Code::TYPE_NOT_FOUND`] because rustc gives a type path in a signature its
+    /// own code, `E0412`.
+    pub const TYPE_PATH_NOT_FOUND: Code = Code("E0412");
+    /// A `mod name;` with no `name.rs` or `name/mod.rs` beside the file that
+    /// declared it.
+    pub const FILE_NOT_FOUND_FOR_MODULE: Code = Code("E0583");
+    /// A `mod name;` with both `name.rs` and `name/mod.rs` beside it.
+    pub const AMBIGUOUS_MODULE_FILE: Code = Code("E0761");
+    /// A struct literal whose path names no struct, variant or union type.
+    pub const STRUCT_NOT_FOUND: Code = Code("E0422");
+    /// A field the reading module may not see: rustc's "field `y` of struct `P`
+    /// is private".
+    pub const PRIVATE_FIELD: Code = Code("E0616");
+    /// A struct literal initialising a field the writing module may not see.
+    pub const PRIVATE_FIELD_INIT: Code = Code("E0451");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

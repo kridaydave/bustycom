@@ -5,9 +5,10 @@ Does busty produce the same program as rustc, on the same source? Every case in
 case twice — once with the system `rustc`, once with `bustyc` behind `RUSTC=` — and
 running both executables.
 
-Adding a case is adding a file, and raising `min_cases` to the new count in the same
-commit — the floor is exact in both directions. `corpus/<category>/<name>.rs` is one crate source
-with a header of `// key = value` lines above a `// ---` line:
+Adding a case is adding a file (or a directory), and raising `min_cases` to the new
+count in the same commit — the floor is exact in both directions.
+`corpus/<category>/<name>.rs` is one crate source with a header of `// key = value`
+lines above a `// ---` line:
 
 ```rust
 // kind = "pass"
@@ -20,12 +21,32 @@ fn main() { println!("hello"); }
 The directory is the category (`slice`, `items`, `macros`, `expr`, `crate`,
 `errors`), the file name is the case name, and the header is the whole contract.
 
+## A case is one file, or a directory of files
+
+A crate with modules is a directory: `corpus/<category>/<name>/`, whose root source
+is `main.rs` — that file holds the header, and its source is what sits below the
+`// ---` line — and whose other `.rs` files are the modules the root reaches:
+
+```
+corpus/crate/mod_file/
+├── main.rs        the header, then `mod shapes; fn main() { … }`
+└── shapes.rs      the module `main.rs` declares
+```
+
+The files are staged into `src/` at the paths they have in the case directory, so
+`main.rs` becomes `src/main.rs` and `shapes/point.rs` becomes `src/shapes/point.rs`.
+Every other `.rs` file must be reachable from `main.rs` through a `mod name;`
+declaration, resolved as `name.rs` or `name/mod.rs` beside the file that declares it:
+an unreachable file is an error, because neither compiler would compile it and the
+case would count a file it never read. A case directory holds `.rs` files and nothing
+else. One directory is one case, whatever it holds.
+
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
-`corpus/<category>/<name>.rs` — at the root, or one directory too deep — is an error,
-and so is any other file in the tree that is not a `README.md`: a case saved as
-`case.rs.bak` or a stray note is a corpus whose contents are only partly counted.
-An unknown key, a key declared twice, a key the `kind` cannot use, and a quoted
-value that is not a JSON string are errors too.
+`corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
+one directory too deep — is an error, and so is any other file in the tree that is
+not a `README.md`: a case saved as `case.rs.bak` or a stray note is a corpus whose
+contents are only partly counted. An unknown key, a key declared twice, a key the
+`kind` cannot use, and a quoted value that is not a JSON string are errors too.
 
 | key | required | what it is |
 |---|---|---|

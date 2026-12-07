@@ -113,7 +113,15 @@ class CorpusTest(unittest.TestCase):
             for case in cases[:-1]:
                 target = os.path.join(corpus, case["category"])
                 os.makedirs(target, exist_ok=True)
-                shutil.copy(os.path.join(ROOT, case["path"]), os.path.join(target, os.path.basename(case["path"])))
+                source = os.path.join(ROOT, case["path"])
+                destination = os.path.join(target, os.path.basename(case["path"]))
+                # A case is one file, or a directory of files for a crate with
+                # modules: copying it whole is what keeps every file of it in the
+                # copied corpus.
+                if os.path.isdir(source):
+                    shutil.copytree(source, destination)
+                else:
+                    shutil.copy(source, destination)
             with open(ARTIFACT) as f:
                 artifact = json.load(f)
             with open(PAGE) as f:
@@ -261,8 +269,12 @@ class CorpusTest(unittest.TestCase):
                 relative = case["path"].split("conformance/corpus/")[1]
                 target = os.path.join(corpus, os.path.dirname(relative))
                 os.makedirs(target, exist_ok=True)
-                with open(os.path.join(ROOT, case["path"]), "rb") as source:
-                    body = source.read()
+                source = os.path.join(ROOT, case["path"])
+                if os.path.isdir(source):
+                    shutil.copytree(source, os.path.join(corpus, relative))
+                    continue
+                with open(source, "rb") as source_file:
+                    body = source_file.read()
                 with open(os.path.join(corpus, relative), "wb") as f:
                     f.write(body)
             _, before = conformance.load_corpus(corpus)
@@ -338,6 +350,70 @@ class CorpusTest(unittest.TestCase):
             finally:
                 os.chmod(path, 0o644)
         self.assertIn("cannot be read", str(caught.exception))
+
+    def test_a_case_directory_carries_the_files_its_mod_declarations_reach(self):
+        """A crate with modules is a directory: the root holds the header, and the
+        files beside it are the modules the root's `mod` declarations name."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "shapes"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = "x\\n"\n// exit = 0\n// ---\nmod shapes;\nfn main() { println!("x"); }\n')
+            with open(os.path.join(case, "shapes", "mod.rs"), "w") as f:
+                f.write("pub fn area() -> i32 { 1 }\n")
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["name"], "multi")
+        self.assertEqual(cases[0]["source"], 'mod shapes;\nfn main() { println!("x"); }\n')
+        self.assertEqual([name for name, _ in cases[0]["files"]], [os.path.join("shapes", "mod.rs")])
+
+    def test_a_file_no_mod_declaration_reaches_is_an_error(self):
+        """Neither compiler would read an unreached file, so a case holding one would
+        count a file it never compiled."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n')
+            with open(os.path.join(case, "orphan.rs"), "w") as f:
+                f.write("pub fn nobody() {}\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("not reachable", str(caught.exception))
+
+    def test_a_case_directory_holding_a_non_source_is_an_error(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n')
+            with open(os.path.join(case, "notes.txt"), "w") as f:
+                f.write("a note nobody compiles\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("is not a source", str(caught.exception))
+
+    def test_staging_a_case_directory_writes_its_modules_beside_the_root(self):
+        """The paths are the contract: `mod shapes;` in `main.rs` finds `src/shapes.rs`,
+        and `shapes/mod.rs`'s children find `src/shapes/*.rs`."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "shapes"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod shapes;\nfn main() {}\n')
+            with open(os.path.join(case, "shapes", "mod.rs"), "w") as f:
+                f.write("pub mod point;\n")
+            with open(os.path.join(case, "shapes", "point.rs"), "w") as f:
+                f.write("pub struct Point;\n")
+            cases, _ = conformance.load_corpus(corpus)
+            with tempfile.TemporaryDirectory() as work:
+                staged = conformance.stage(cases[0], work)
+                written = sorted(
+                    os.path.relpath(os.path.join(root, name), os.path.join(staged, "src"))
+                    for root, _, names in os.walk(os.path.join(staged, "src"))
+                    for name in names
+                )
+        self.assertEqual(written, ["main.rs", os.path.join("shapes", "mod.rs"), os.path.join("shapes", "point.rs")])
 
     def test_a_directory_named_like_a_case_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:
