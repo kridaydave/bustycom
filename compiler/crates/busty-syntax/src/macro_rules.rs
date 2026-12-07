@@ -14,8 +14,9 @@
 //!   is refused by name when the definition is first used, never silently
 //!   matched as something it is not.
 //! - **Repetition**: `$( … )*`, `$( … )+` and `$( … )?`, with an optional
-//!   separator token and nested to any depth. A trailing separator in the
-//!   invocation is accepted, as rustc accepts it.
+//!   separator token and nested to any depth. A trailing separator is rejected
+//!   exactly as rustc rejects it; the idiom for allowing one is `$(,)?` after the
+//!   repetition, which is a repetition of its own.
 //! - **Fragments are parsed, not scanned.** `expr`, `ty`, `pat` and `path` are
 //!   matched by asking `syn` to parse the candidate token range, longest first,
 //!   so `$x:expr` before a `,` binds `a + b` and not `a`. rustc matches with an
@@ -45,8 +46,12 @@ pub const RECURSION_LIMIT: usize = 128;
 pub enum Binding {
     /// The tokens one fragment matched.
     Tokens(Vec<TokenTree>),
-    /// One binding map per iteration of the repetition that binds this name.
-    Seq(Vec<Bindings>),
+    /// One binding per iteration of the repetition that binds this name, in
+    /// iteration order. The values are this name's bindings, not whole maps: a
+    /// repetition over n tokens then costs O(n) bindings rather than n maps of
+    /// every metavariable, which is the difference between a doubling macro being
+    /// refused and a doubling macro exhausting the machine.
+    Seq(Vec<Binding>),
 }
 
 pub type Bindings = BTreeMap<String, Binding>;
@@ -102,7 +107,10 @@ impl Fragment {
                 match self {
                     Fragment::Expr => syn::parse2::<syn::Expr>(stream).is_ok(),
                     Fragment::Ty => syn::parse2::<syn::Type>(stream).is_ok(),
-                    Fragment::Pat => syn::parse::Parser::parse2(syn::Pat::parse_single, stream).is_ok(),
+                    // `pat` matches an or-pattern at the top level, as rustc's does:
+                    // `m!(1 | 2)` is a match here that the front end then refuses
+                    // by name when the expansion is read, not a "no rule matched".
+                    Fragment::Pat => syn::parse::Parser::parse2(syn::Pat::parse_multi_with_leading_vert, stream).is_ok(),
                     Fragment::Path => syn::parse2::<syn::Path>(stream).is_ok(),
                     _ => unreachable!(),
                 }
@@ -425,8 +433,18 @@ fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bi
             match_from(rest, tokens, pos + 1, &bound)
         }
         Matcher::Fragment { name, kind } => {
-            for end in (pos + 1..=tokens.len()).rev() {
-                if !kind.accepts(&tokens[pos..end]) {
+            // A `tt`, `ident` or `lifetime` is one token tree and a `literal` is
+            // one or two, so their candidate lengths are known; asking `syn` for
+            // every shorter range as well would make matching quadratic in the
+            // number of tokens a repetition carries.
+            let lengths: Vec<usize> = match kind {
+                Fragment::Tt | Fragment::Ident | Fragment::Lifetime => vec![1],
+                Fragment::Literal => vec![2, 1],
+                _ => (1..=tokens.len() - pos).rev().collect(),
+            };
+            for length in lengths {
+                let end = pos + length;
+                if end > tokens.len() || !kind.accepts(&tokens[pos..end]) {
                     continue;
                 }
                 let mut bound = bindings.clone();
@@ -439,41 +457,44 @@ fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bi
         }
         Matcher::Repeat { items: inner, sep, op } => {
             let least = if *op == RepeatOp::OneOrMore { 1 } else { 0 };
-            // Every prefix of the repetition, shortest to longest, each with the
-            // token position it ends at. A separator is only consumed when
-            // another iteration follows it, so the position before a trailing
-            // separator is a candidate too.
-            let mut prefixes: Vec<(Vec<Bindings>, usize)> = vec![(Vec::new(), pos)];
-            let mut done: Vec<Bindings> = Vec::new();
+            // The repetition's iterations, in order, and where each one ends. A
+            // separator is only consumed when another iteration follows it: rustc
+            // rejects a trailing separator for `$( … ),*` ("unexpected end of macro
+            // invocation"), and a macro that wants one writes `$( … ),* $(,)?`.
+            // Nothing is cloned per iteration: a repetition over n tokens would
+            // otherwise hold O(n²) bindings before the first candidate is tried.
+            let names = metavariables(inner);
+            let mut iterations: BTreeMap<String, Vec<Binding>> = names.iter().map(|name| (name.clone(), Vec::new())).collect();
+            let mut ends: Vec<usize> = vec![pos];
             let mut at = pos;
             loop {
                 let Some((bound, end)) = match_from(inner, tokens, at, &Bindings::new()) else { break };
                 if end == at {
                     break;
                 }
-                done.push(bound);
+                for (name, taken) in iterations.iter_mut() {
+                    let element = bound.get(name).cloned().unwrap_or(Binding::Tokens(Vec::new()));
+                    taken.push(element);
+                }
                 at = end;
-                prefixes.push((done.clone(), at));
+                ends.push(at);
                 match sep {
                     Some(written) => match tokens.get(at) {
-                        Some(found) if token_matches(written, found) => {
-                            at += 1;
-                            prefixes.push((done.clone(), at));
-                        }
+                        Some(found) if token_matches(written, found) => at += 1,
                         _ => break,
                     },
                     None => {}
                 }
             }
-            for (taken, end) in prefixes.into_iter().rev() {
-                if taken.len() < least {
-                    continue;
-                }
+            // Longest first: the greedy repetition is the one a matcher means, and
+            // the shorter prefixes are only tried when the rest fails.
+            let total = ends.len() - 1;
+            for count in (least..=total).rev() {
                 let mut bound = bindings.clone();
-                for name in metavariables(inner) {
-                    bound.insert(name, Binding::Seq(taken.clone()));
+                for (name, taken) in &iterations {
+                    bound.insert(name.clone(), Binding::Seq(taken[..count].to_vec()));
                 }
-                if let Some(found) = match_from(rest, tokens, end, &bound) {
+                if let Some(found) = match_from(rest, tokens, ends[count], &bound) {
                     return Some(found);
                 }
             }
@@ -622,9 +643,11 @@ fn bound_identifiers(bindings: &Bindings, names: &mut Vec<String>) {
     for binding in bindings.values() {
         match binding {
             Binding::Tokens(tokens) => collect_idents(tokens, names),
-            Binding::Seq(maps) => {
-                for map in maps {
-                    bound_identifiers(map, names);
+            Binding::Seq(elements) => {
+                for element in elements {
+                    let mut one: Bindings = Bindings::new();
+                    one.insert(String::new(), element.clone());
+                    bound_identifiers(&one, names);
                 }
             }
         }
@@ -632,9 +655,16 @@ fn bound_identifiers(bindings: &Bindings, names: &mut Vec<String>) {
 }
 
 fn collect_idents(tokens: &[TokenTree], names: &mut Vec<String>) {
-    for token in tokens {
+    for (at, token) in tokens.iter().enumerate() {
         match token {
-            TokenTree::Ident(ident) => names.push(ident.to_string()),
+            TokenTree::Ident(ident) => {
+                // `p.x` names a field, not the caller's local `x`, and refusing
+                // it would refuse a program that is right.
+                let field = matches!(at.checked_sub(1).and_then(|index| tokens.get(index)), Some(TokenTree::Punct(dot)) if dot.as_char() == '.');
+                if !field {
+                    names.push(ident.to_string());
+                }
+            }
             TokenTree::Group(group) => {
                 let inside: Vec<TokenTree> = group.stream().into_iter().collect();
                 collect_idents(&inside, names);
@@ -701,16 +731,17 @@ fn transcribe(items: &[Transcriber], bindings: &Bindings, out: &mut Vec<TokenTre
                     return Err(Failure::Unsupported("a `+` repetition transcribed zero iterations".to_owned()));
                 }
                 for index in 0..count {
-                    let mut one = bindings.clone();
+                    // The map this iteration sees: each metavariable the
+                    // repetition bound takes the value it held in this iteration,
+                    // and a metavariable an outer repetition bound is carried
+                    // through. Nothing else is cloned.
+                    let mut one: Bindings = Bindings::new();
                     for (name, binding) in bindings {
-                        if let Binding::Seq(taken) = binding {
-                            if taken.len() == count {
-                                one.remove(name);
-                                for (inner_name, inner) in &taken[index] {
-                                    one.insert(inner_name.clone(), inner.clone());
-                                }
-                            }
-                        }
+                        let value = match binding {
+                            Binding::Seq(taken) if taken.len() == count => taken[index].clone(),
+                            other => other.clone(),
+                        };
+                        one.insert(name.clone(), value);
                     }
                     transcribe(items, &one, out)?;
                     if let Some(separator) = sep {
@@ -798,8 +829,15 @@ mod tests {
         let src = "macro_rules! m { ($($x:expr),*) => { f($($x),*) } }";
         assert_eq!(expand(src, "1, 2, 3").unwrap(), "f (1 , 2 , 3)");
         assert_eq!(expand(src, "").unwrap(), "f ()");
-        // A trailing separator is accepted, as rustc accepts it.
+        // rustc rejects a trailing separator for `$( … ),*`; so does this.
+        assert!(expand(src, "1, 2,").is_err(), "a trailing separator is rustc's error, not a match");
+    }
+
+    #[test]
+    fn an_optional_trailing_comma_is_a_repetition_of_its_own() {
+        let src = "macro_rules! m { ($($x:expr),* $(,)?) => { f($($x),*) } }";
         assert_eq!(expand(src, "1, 2,").unwrap(), "f (1 , 2)");
+        assert_eq!(expand(src, "1, 2").unwrap(), "f (1 , 2)");
     }
 
     #[test]

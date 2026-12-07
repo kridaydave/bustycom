@@ -2054,6 +2054,18 @@ pub struct BuiltinExpansion {
     /// one level deep and doubles the work at every level, so the count is the
     /// bound that catches it.
     expanded: usize,
+    /// How many tokens this file's expansions have produced so far. The two
+    /// counts above bound *invocations*; a macro that doubles its own arguments
+    /// (`grow!($($t)* $($t)*)`) doubles the token stream per level while the
+    /// invocation count rises by one, so volume is the quantity that has to be
+    /// bounded — a doubling macro exhausted the machine at ~30 expansions before
+    /// this bound existed.
+    expanded_tokens: usize,
+    /// Set once an expansion has been refused by one of the bounds. Every later
+    /// call is left unexpanded and silent: a branching macro would otherwise
+    /// report the same refusal once per branch — 4,097 diagnostics for one
+    /// program — and the first one is the diagnostic.
+    halted: bool,
 }
 
 /// The most invocations one file may expand. A file of ordinary macros expands
@@ -2061,6 +2073,14 @@ pub struct BuiltinExpansion {
 /// budget ordinary code approaches.
 #[cfg(feature = "syn-frontend")]
 const EXPANSION_LIMIT: usize = 4096;
+
+/// The most tokens one file's expansions may produce. A macro expansion writes a
+/// body's worth of tokens, not a page: the whole of blueline's `macro_rules!`
+/// usage is a few thousand tokens per file, and this is two orders of magnitude
+/// above that. It is a bound on a program that multiplies itself, not a budget
+/// ordinary code approaches.
+#[cfg(feature = "syn-frontend")]
+const EXPANDED_TOKENS_LIMIT: usize = 250_000;
 
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
@@ -2176,7 +2196,11 @@ impl BuiltinExpansion {
         depth: usize,
         diags: &mut Diags,
     ) -> Option<TokenStream> {
+        if self.halted {
+            return None;
+        }
         if depth >= macro_rules::RECURSION_LIMIT {
+            self.halted = true;
             diags.error(
                 busty_diag::Code::MACRO_FAILED,
                 at,
@@ -2188,6 +2212,7 @@ impl BuiltinExpansion {
             return None;
         }
         if self.expanded >= EXPANSION_LIMIT {
+            self.halted = true;
             diags.error(
                 busty_diag::Code::MACRO_FAILED,
                 at,
@@ -2198,13 +2223,26 @@ impl BuiltinExpansion {
             return None;
         }
         self.expanded += 1;
-        match definition.expand(tokens) {
-            Ok(expanded) => Some(expanded),
+        let expanded = match definition.expand(tokens) {
+            Ok(expanded) => expanded,
             Err(failure) => {
                 report_expansion(diags, name, at, failure);
-                None
+                return None;
             }
+        };
+        self.expanded_tokens += token_volume(&expanded);
+        if self.expanded_tokens > EXPANDED_TOKENS_LIMIT {
+            self.halted = true;
+            diags.error(
+                busty_diag::Code::MACRO_FAILED,
+                at,
+                format!(
+                    "this file's macro expansions produced more than {EXPANDED_TOKENS_LIMIT} tokens and the macro `{name}!` produced another: refusing rather than expanding without a bound"
+                ),
+            );
+            return None;
         }
+        Some(expanded)
     }
 
     /// Expand one expression. A macro call whose definition is in scope is
@@ -2513,6 +2551,21 @@ fn report_expansion(diags: &mut Diags, name: &str, at: Span, failure: macro_rule
     }
 }
 
+/// How many tokens a stream holds, counting the ones inside groups: a token
+/// stream's top level is a handful of tokens however much a group contains, and a
+/// budget that counts only the top level never sees the volume grow.
+#[cfg(feature = "syn-frontend")]
+fn token_volume(tokens: &TokenStream) -> usize {
+    let mut total = 0usize;
+    for token in tokens.clone() {
+        total += 1;
+        if let proc_macro2::TokenTree::Group(group) = token {
+            total += token_volume(&group.stream());
+        }
+    }
+    total
+}
+
 /// One line of an expansion for a diagnostic: a macro can produce a page of
 /// tokens, and a message that quotes all of it is a message nobody reads.
 #[cfg(feature = "syn-frontend")]
@@ -2734,6 +2787,21 @@ mod tests {
             }
         }
         (out, diags)
+    }
+
+    /// Expand on a thread with the driver's worker stack: a chain of expansions
+    /// this build permits is 128 deep, and a test thread's two megabyte stack is
+    /// not the stack a compilation runs on (`bustyc` gives its worker 64 MiB).
+    fn expand_on_a_worker_stack(src: &'static str) -> Vec<(Option<busty_diag::Code>, String)> {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let (_, diags) = expand_all(src);
+                diags.items().iter().map(|d| (d.code, d.message.clone())).collect::<Vec<_>>()
+            })
+            .expect("a worker thread")
+            .join()
+            .expect("the expansion finishes")
     }
 
     fn body_of<'a>(items: &'a [ItemTree], name: &str) -> &'a BodyTree {
@@ -3147,6 +3215,33 @@ mod tests {
         let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
         assert!(message.contains("the macro `echo!` reached this build's expansion depth"), "{message}");
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::MACRO_FAILED));
+    }
+
+    #[test]
+    fn a_macro_that_doubles_its_own_arguments_is_bounded_and_reported_once() {
+        // The failure this bound exists for: the invocation count rises by one per
+        // level while the token stream doubles, so the count bound alone let this
+        // exhaust the machine.
+        let errors = expand_on_a_worker_stack(
+            "macro_rules! grow { ($($t:tt)*) => { grow!($($t)* $($t)*) } }\nfn main() { let x = grow!(1); }\n",
+        )
+        .into_iter()
+        .filter(|(code, _)| code.is_some())
+        .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "one refusal, not one per level: {errors:?}");
+        assert_eq!(errors[0].0, Some(busty_diag::Code::MACRO_FAILED));
+        assert!(errors[0].1.contains("tokens"), "{}", errors[0].1);
+    }
+
+    #[test]
+    fn a_branching_macro_refuses_once_not_once_per_branch() {
+        let errors = expand_on_a_worker_stack(
+            "macro_rules! grow { ($($t:tt)*) => { f(grow!($($t)*), grow!($($t)*)) } }\nfn main() { let x = grow!(1); }\n",
+        )
+        .into_iter()
+        .filter(|(code, _)| code.is_some())
+        .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:?}");
     }
 
     #[test]
