@@ -209,6 +209,65 @@ pub enum TPat {
     Variant { variant: u32, bindings: Vec<(u32, LocalId)> },
 }
 
+/// Lay out a closure's environment: one field per capture, holding either the value
+/// or the address of the place it came from.
+fn register_environment(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    env: DefId,
+    name: &str,
+    captures: &[Capture],
+    span: Span,
+) {
+    let mut fields = Vec::with_capacity(captures.len());
+    for (index, capture) in captures.iter().enumerate() {
+        let ty = match capture.by_ref {
+            true => Ty::Ptr(store.intern_pointee(capture.ty)),
+            false => capture.ty,
+        };
+        fields.push(busty_store::FieldDef {
+            name: Some(index.to_string()),
+            ty,
+            span,
+            vis: busty_store::FieldVis::Public,
+        });
+    }
+    res.set_adt(
+        env,
+        busty_store::AdtDef {
+            name: name.to_owned(),
+            kind: AdtKind::Struct,
+            variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
+        },
+    );
+}
+
+/// Re-resolve one closure's capture types against the creating body's settled
+/// inference, and rewrite its environment when a capture's width changed.
+fn refresh_captures(store: &mut Store, res: &mut busty_resolve::Resolution, id: u32, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) {
+    let Some(row) = store.closures.get(id as usize).cloned() else { return };
+    let mut changed = false;
+    let mut captures = row.captures.clone();
+    for capture in captures.iter_mut() {
+        let resolved = resolve_ty(capture.ty, vars, generic);
+        if resolved != capture.ty {
+            capture.ty = resolved;
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Some(row) = store.closures.get_mut(id as usize) {
+        row.captures = captures.clone();
+    }
+    let name = match store.def_name(row.env) {
+        Some(name) => name.to_owned(),
+        None => String::new(),
+    };
+    register_environment(store, res, row.env, &name, &captures, Span::DUMMY);
+}
+
 /// The type a capture has once the body's inference is settled: the same rule the
 /// finalizer applies to every type in a body, without the spans and lints.
 fn resolve_ty(ty: Ty, vars: &[VarCell], generic: &[(Option<Ty>, Span)]) -> Ty {
@@ -586,10 +645,19 @@ struct Checker<'a> {
     closure: Option<ClosureBody>,
     /// When this body is a closure's, the closures written inside it, whose bodies
     /// are handed back with this body's check.
-    inner_closures: Vec<CheckedBody>,
+    inner_closures: Vec<PendingClosure>,
     /// Whether a refusal has already been reported for this expression, so the
     /// name-not-found error that would follow it is not printed as a second cause.
     suppressed: bool,
+    /// Every closure this body created, so their capture types can be resolved once
+    /// the body's own inference has settled. A capture taken before its variable's
+    /// type was known would otherwise lay its environment field out at the wrong
+    /// width.
+    created_closures: Vec<u32>,
+    /// While set, a whole-value read does not move what it reads. A call through a
+    /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
+    /// would have consumed it.
+    no_move: bool,
 }
 
 /// What a closure body's checker needs that an ordinary body's does not: the
@@ -627,6 +695,15 @@ struct OuterLocal {
     name: String,
     ty: Ty,
     mutable: bool,
+}
+
+/// A closure body waiting for its creator's inference to settle: the body, and the
+/// variable space the body's types are written in.
+struct PendingClosure {
+    id: u32,
+    body: CheckedBody,
+    vars: Vec<VarCell>,
+    generic: Vec<(Option<Ty>, Span)>,
 }
 
 /// Where one capture lives in the environment.
@@ -751,6 +828,8 @@ pub fn check_body(
         closure: None,
         inner_closures: Vec::new(),
         suppressed: false,
+        no_move: false,
+        created_closures: Vec::new(),
     };
     let params = checker.declare_params(&sig, params);
     let block = match checker.check_block(ast, Some(sig.ret), item_span) {
@@ -760,6 +839,8 @@ pub fn check_body(
     if checker.diags.has_errors() {
         return None;
     }
+    let created = std::mem::take(&mut checker.created_closures);
+    let mut pending = std::mem::take(&mut checker.inner_closures);
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
     let mut checked = CheckedBody {
@@ -770,12 +851,39 @@ pub fn check_body(
         locals: std::mem::take(&mut checker.locals),
         params,
         block,
-        closures: std::mem::take(&mut checker.inner_closures),
+        closures: Vec::new(),
     };
     // Everything downstream of here reads concrete types: the inference variables
     // are resolved (with rustc's `i32`/`f64` fallback), every literal is checked
     // against the type it landed in, and each `println!`'s `printf` format is built.
     drop(checker);
+    // The body's inference has settled: a capture whose variable was still open
+    // when the closure was built is laid out now, at the width it actually has.
+    for id in created {
+        refresh_captures(store, res, id, &vars, &generic);
+    }
+    // A closure body was finalised before its creator finished, so a capture it read
+    // as an open variable is finalised again against what the creator settled. The
+    // creator's variable space is the prefix of the closure's, which is what makes
+    // the closure's indices readable in it.
+    for closure in pending.iter_mut() {
+        let mut merged = vars.clone();
+        while merged.len() < closure.vars.len() {
+            match closure.vars.get(merged.len()) {
+                Some(cell) => merged.push(cell.clone()),
+                None => break,
+            }
+        }
+        if !finalize_body(&mut closure.body, &merged, &closure.generic, store, res, diags, lints) {
+            return None;
+        }
+        // The shim's signature is the one the body settled: a return type nothing
+        // declared is the tail's, resolved against the creator's inference.
+        if let Some(row) = store.closures.get_mut(closure.id as usize) {
+            row.sig = closure.body.sig.clone();
+        }
+    }
+    checked.closures = pending.into_iter().map(|closure| closure.body).collect();
     if !finalize_body(&mut checked, &vars, &generic, store, res, diags, lints) {
         return None;
     }
@@ -1104,6 +1212,9 @@ impl<'a> Checker<'a> {
     /// A whole-value read of a struct or an enum moves it; a second read is
     /// rustc's E0382. Numbers, `bool`s and references are `Copy` and never move.
     fn move_out(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
+        if self.no_move {
+            return Ok(());
+        }
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
@@ -1819,7 +1930,7 @@ impl<'a> Checker<'a> {
         // local is resolved as an item path below, which is what keeps `f(…)` for a
         // function of this crate a direct call.
         if let [name] = callee {
-            if self.lookup_local(name).is_some() {
+            if self.lookup_local(name).is_some() || self.captured_name(name) {
                 let callee_expr = ExprTree { span: callee_span, kind: ExprKind::Path { segments: callee.to_vec(), span: callee_span } };
                 // The callee is checked here rather than through `check_expr`, so a
                 // local that is both a value and a type name still calls its value.
@@ -2761,7 +2872,9 @@ impl<'a> Checker<'a> {
         }
         let (ty, mutable) = (outer.ty, outer.mutable);
         let by_move = closure.by_move;
-        let mutable_capture = mutable && !by_move;
+        // A capture is writable when the variable it came from is `mut`: a `move`
+        // closure writes its own copy, which is rustc's `FnMut` closure as well.
+        let mutable_capture = mutable;
         let field = closure.captures.len() as u32;
         let source = outer.local;
         if let Some(closure) = self.closure.as_mut() {
@@ -2785,7 +2898,23 @@ impl<'a> Checker<'a> {
     /// `f(…)` where `f` is a binding rather than a name: a closure, a function
     /// pointer, or a function item held in a local.
     fn check_value_call(&mut self, callee: &ExprTree, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
-        let checked = self.check_expr(callee, None)?;
+        // The call's own kind decides whether reading the callee moves it: a `Fn` or
+        // `FnMut` call borrows the closure, and only a `FnOnce` one consumes it.
+        let local = match &callee.kind {
+            ExprKind::Path { segments, .. } if segments.len() == 1 => self.lookup_local(&segments[0]),
+            _ => None,
+        };
+        let kind_of_callee = local.and_then(|local| match self.representative(self.locals[local as usize].ty) {
+            Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.kind),
+            _ => None,
+        });
+        let was = self.no_move;
+        self.no_move = !matches!(kind_of_callee, Some(CallKind::FnOnce));
+        let checked = self.check_expr(callee, None).map_err(|error| {
+            self.no_move = was;
+            error
+        })?;
+        self.no_move = was;
         let ty = self.representative(checked.ty);
         let (sig, kind, def) = match ty {
             Ty::Closure(id) => {
@@ -2860,11 +2989,16 @@ impl<'a> Checker<'a> {
         }
         }
         let _ = def;
-        // A closure's arity error is rustc's `E0057`, not the `E0061` a named
-        // function gets.
+        // A closure's arity error is rustc's `E0057`; a call through a function
+        // pointer or a function item is an ordinary function call and reports the
+        // `E0061` a named function gets.
         if args.len() != sig.params.len() {
+            let code = match ty {
+                Ty::Closure(_) => Code::CLOSURE_WRONG_ARG_COUNT,
+                _ => Code::WRONG_ARG_COUNT,
+            };
             self.diags.error(
-                Code::CLOSURE_WRONG_ARG_COUNT,
+                code,
                 span,
                 format!(
                     "this function takes {} argument{} but {} {} supplied",
@@ -2941,7 +3075,9 @@ impl<'a> Checker<'a> {
         let ret_hint = match (declared_ret, expected) {
             (Some(ty), _) => Some(ty),
             (None, Some(sig)) => Some(sig.ret),
-            (None, None) => None,
+            // Nothing declared it: the body's tail decides, and a `return` inside the
+            // body has to unify with that decision rather than with `()`.
+            (None, None) => Some(self.fresh_generic(span)),
         };
         if let (Some(declared), Some(expected)) = (declared_ret, expected) {
             if declared != expected.ret {
@@ -3037,6 +3173,8 @@ impl<'a> Checker<'a> {
             next_scope: 1,
             loops: Vec::new(),
             suppressed: false,
+            no_move: false,
+            created_closures: Vec::new(),
             closure: Some(ClosureBody {
                 id,
                 env,
@@ -3079,6 +3217,7 @@ impl<'a> Checker<'a> {
             });
             param_ids.push((sub.locals.len() - 1) as LocalId);
         }
+        self.created_closures.push(id);
         let body_tree = BodyTree { stmts: Vec::new(), tail: Some(Box::new(body.clone())) };
         let checked_block = match sub.check_block(&body_tree, ret_hint, span) {
             Ok(block) => block,
@@ -3092,18 +3231,35 @@ impl<'a> Checker<'a> {
         // type is what the tail must have, and it is the closure's return type.
         sig.ret = match ret_hint {
             Some(want) => {
-                if body_ty != want && body_ty != Ty::Never {
-                    sub.mismatch(span, want, body_ty)?;
+                if body_ty != Ty::Never {
+                    sub.unify(want, body_ty);
                 }
-                want
+                // The tail settles a return type nothing declared; a `return` that
+                // bound it first wins only when there is no tail value at all.
+                match sub.representative(want) {
+                    Ty::GenVar(_) => body_ty,
+                    other => other,
+                }
             }
             None => body_ty,
         };
-        let (captures, mut kind, sources) = match sub.closure.take() {
-            Some(closure) => (closure.captures, closure.kind, closure.sources),
-            None => (Vec::new(), CallKind::Fn, Vec::new()),
+        // The kind is what the body does to its captures: a write is `FnMut`, and a
+        // capture the body moved out of is `FnOnce`. A `move` closure that only
+        // reads is `Fn` like any other — its environment is *its own* copy, and
+        // calling it borrows that copy, which is why rustc calls such a closure
+        // twice without complaint.
+        let (captures, mut kind, sources, accesses) = match sub.closure.take() {
+            Some(closure) => (closure.captures, closure.kind, closure.sources, closure.accesses),
+            None => (Vec::new(), CallKind::Fn, Vec::new(), Vec::new()),
         };
+        // A capture the body moved out of is gone after the call, so the closure is
+        // `FnOnce`. A write already made it `FnMut`, and moving out of a capture is
+        // the stronger fact.
+        if accesses.iter().any(|(local, _)| sub.locals.get(*local as usize).is_some_and(|decl| decl.moved)) {
+            kind = CallKind::FnOnce;
+        }
         let inner = std::mem::take(&mut sub.inner_closures);
+        let sub_created = std::mem::take(&mut sub.created_closures);
         let vars = sub.vars.clone();
         let generic = std::mem::take(&mut sub.generic);
         let locals = std::mem::take(&mut sub.locals);
@@ -3133,45 +3289,24 @@ impl<'a> Checker<'a> {
             locals,
             params: param_ids,
             block: checked_block,
-            closures: inner,
+            closures: inner.into_iter().map(|closure| closure.body).collect(),
         };
-        if !finalize_body(&mut checked, &vars, &generic, self.store, self.res, self.diags, busty_diag::Lints::default()) {
-            return Err(());
-        }
+        // The body is *not* finalised here. Its types are written in the creating
+        // body's variable space — `|| n` returns whatever `n` turns out to be — and
+        // resolving them now would freeze the fallback width into a type the creator
+        // is about to settle. The creating body finalises it once, at its own end.
 
         // The environment, now that its fields are known: one field per capture,
         // holding either the value or the address of the place it came from. A
         // capture's type is resolved here the way the body's types are, because a
         // capture taken before its variable's type was settled — `let n = 3; |
         // x| x + n` — would otherwise lay the field out as the fallback width.
-        let mut captures = captures;
-        for capture in captures.iter_mut() {
-            capture.ty = resolve_ty(capture.ty, &vars, &generic);
-        }
-        let mut fields = Vec::with_capacity(captures.len());
-        for (index, capture) in captures.iter().enumerate() {
-            let ty = match capture.by_ref {
-                true => Ty::Ptr(self.store.intern_pointee(capture.ty)),
-                false => capture.ty,
-            };
-            fields.push(busty_store::FieldDef {
-                name: Some(index.to_string()),
-                ty,
-                span,
-                vis: busty_store::FieldVis::Public,
-            });
-        }
-        self.res.set_adt(env, busty_store::AdtDef {
-            name: env_name,
-            kind: AdtKind::Struct,
-            variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false }],
-        });
-        // A closure that captures a value by move and holds it itself can only be
-        // called once: the environment is copied into the closure value, so a
-        // second call would see the state the first one left in a copy.
-        if by_move && captures.iter().any(|capture| !capture.by_ref && !self.is_copy_ty(capture.ty)) {
-            kind = CallKind::FnOnce;
-        }
+        // The capture types are left exactly as the body saw them, inference
+        // variables included: the creating body has not finished, and a variable it
+        // pins later would leave the field at the fallback width. `refresh_captures`
+        // at the end of that body settles them.
+        let captures = captures;
+        register_environment(self.store, self.res, env, &env_name, &captures, span);
         // A closure that captured nothing keeps no environment parameter, which is
         // what makes its shim the same shape as a function pointer. The local was
         // declared first to have an index for a capture to be read through, so it
@@ -3208,7 +3343,13 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        self.inner_closures.push(checked);
+        self.inner_closures.push(PendingClosure {
+            id,
+            body: checked,
+            vars: vars.clone(),
+            generic: generic.clone(),
+        });
+        self.created_closures.extend(sub_created);
         Ok(TExpr {
             ty: Ty::Closure(id),
             span,
@@ -3223,6 +3364,9 @@ impl<'a> Checker<'a> {
             _ => self.try_value_path(segments, Span::DUMMY)?,
         };
         match self.res.sig(def) {
+            // A generic function's address is one instantiation's, and a value has
+            // no type arguments to name which: rustc refuses the coercion too.
+            Some(_) if !self.res.params(def).is_empty() => None,
             Some(_) => Some(def),
             None => None,
         }
@@ -3258,11 +3402,17 @@ impl<'a> Checker<'a> {
     fn is_copy_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Adt(_) | Ty::App(_) => false,
+            // A written capture makes the closure a thing with state: copying it
+            // would give two values one environment, so it is moved like a struct.
             Ty::Closure(id) => self
                 .store
                 .closures
                 .get(id as usize)
-                .map(|row| row.captures.iter().all(|capture| capture.by_ref || self.is_copy_ty(capture.ty)))
+                .map(|row| {
+                    row.captures
+                        .iter()
+                        .all(|capture| !capture.mutable && (capture.by_ref || self.is_copy_ty(capture.ty)))
+                })
                 .unwrap_or(false),
             _ => true,
         }
@@ -3327,7 +3477,11 @@ impl<'a> Checker<'a> {
         let capture = self.capture_of(local);
         if let Some(access) = capture {
             if access.by_ref {
-                if !self.locals[local as usize].mutable {
+                // A captured variable is writable through the closure when the
+                // binding is `mut`, and also when what it holds is a `&mut T` — the
+                // same rule a write through a borrow follows outside a closure.
+                let through_mut = matches!(self.representative(self.locals[local as usize].ty), Ty::Ref { mutable: true, .. });
+                if !self.locals[local as usize].mutable && !through_mut {
                     let written = write_text(place);
                     self.diags.error(
                         Code::ASSIGN_TO_FROZEN,
@@ -3336,19 +3490,12 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 }
-                if let Some(closure) = self.closure.as_mut() {
-                    if let Some(row) = closure.captures.get_mut(access.field as usize) {
-                        row.mutable = true;
-                    }
-                    closure.kind = CallKind::FnMut;
+            }
+            if let Some(closure) = self.closure.as_mut() {
+                if let Some(row) = closure.captures.get_mut(access.field as usize) {
+                    row.mutable = true;
                 }
-            } else {
-                refusal(
-                    self.diags,
-                    place.span,
-                    "an assignment to a capture taken by value in a `move` closure",
-                );
-                return Err(());
+                closure.kind = CallKind::FnMut;
             }
         }
         let base_local = match capture {
@@ -4196,7 +4343,13 @@ impl<'a> Checker<'a> {
                             // item is a function pointer, which this build refuses by
                             // name. `m::S` and `S` therefore answer the same thing.
                             if self.res.adt(value).is_none() && self.res.sig(value).is_some() {
-                                // `m::helper` as a value: the function itself.
+                                // `m::helper` as a value: the function itself, unless it
+                                // is generic — one address cannot stand for every
+                                // instantiation.
+                                if !self.res.params(value).is_empty() {
+                                    refusal(self.diags, span, &format!("a generic function used as a value (`{}`)", segments.join("::")));
+                                    return Err(());
+                                }
                                 return Ok(TExpr { ty: Ty::FnItem(value), span, kind: TExprKind::FnItem(value) });
                             }
                             if let Some(adt) = self.res.adt(value) {
@@ -4362,7 +4515,22 @@ impl<'a> Checker<'a> {
                             return Err(());
                         }
                         (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, inst: Vec::new(), variant: None, fields: Vec::new() })
-                    } else if let Some(def) = self.lookup_value(&name).filter(|def| self.res.sig(*def).is_some()) {
+                    } else if let Some(def) = self
+                        .lookup_value(&name)
+                        .filter(|def| self.res.sig(*def).is_some())
+                        .filter(|def| {
+                            let generic = !self.res.params(*def).is_empty();
+                            if generic {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!("a generic function used as a value (`{name}`)"),
+                                );
+                                self.suppressed = true;
+                            }
+                            !generic
+                        })
+                    {
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
                         (Ty::FnItem(def), TExprKind::FnItem(def))

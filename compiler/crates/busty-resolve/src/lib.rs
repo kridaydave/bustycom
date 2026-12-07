@@ -440,7 +440,6 @@ impl Resolution {
         self.adt(def).map(|adt| adt.name.as_str())
     }
 
-    /// One ADT's layout.
     /// Register an ADT and its layout for a def the checker synthesised — a
     /// closure's environment — replacing whatever an earlier call wrote for it. A
     /// closure body projects into its environment while the capture list is still
@@ -458,6 +457,7 @@ impl Resolution {
         }
     }
 
+    /// One ADT's layout.
     pub fn layout(&self, def: DefId) -> Option<&AdtLayout> {
         self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
     }

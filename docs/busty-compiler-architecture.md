@@ -54,6 +54,16 @@ checker cannot drop (`docs/typeck-per-item.md`). Everything else crate-wide is
 single-digit megabytes, and everything else large is per item and freed. That is
 the design's whole bet.
 
+Closures add a third crate-wide surface without moving the bet: each closure
+*expression* — per instantiation, since a closure in a generic body is built once
+for each one — is a def, a `BodyData` row, a `ClosureRow`, an environment `AdtDef`
+with its layout in the resolver, and its signature. Those rows are created during
+the item pass and `Store::truncate` does not reach them, so a crate with many
+closures holds them for its whole compilation. They are small (a row per closure,
+not per line), and they are the price of the property that matters: a closure's
+body is an ordinary item body, so nothing downstream of the checker has a
+calling convention for closures to learn.
+
 Generics add two costs to that bet and they are stated here rather than priced
 away. First, the resolver holds one **instantiation row** per concrete argument
 tuple (its template and its arguments) and one clone def per row: an instantiation

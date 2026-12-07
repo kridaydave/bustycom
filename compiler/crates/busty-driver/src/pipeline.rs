@@ -788,6 +788,24 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if position == 0 {
             s.stamps.stamp(Phase::BorrowCheck, &s.store);
         }
+        // A closure's body is a body of its own: its MIR is built and checked here,
+        // before the `--emit` question is asked, so `--emit=metadata` — the mode
+        // `cargo check` uses — sees the same structural audit a linked build does.
+        let mut closure_bodies: Vec<(busty_typeck::CheckedBody, busty_mir::MirBody)> = Vec::new();
+        let mut closure_queue: std::collections::VecDeque<busty_typeck::CheckedBody> =
+            std::mem::take(&mut checked.closures).into();
+        while let Some(mut closure) = closure_queue.pop_front() {
+            for inner in std::mem::take(&mut closure.closures) {
+                closure_queue.push_back(inner);
+            }
+            let Some(mut closure_mir) = busty_mir::build(&s.store, &closure, closure.body, &mut s.diags) else {
+                return finish(s, inv, input_path.as_deref());
+            };
+            if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
+                return finish(s, inv, input_path.as_deref());
+            }
+            closure_bodies.push((closure, closure_mir));
+        }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
             s.stamps.stamp(Phase::Mono, &s.store);
@@ -835,18 +853,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // any other. Its signature is concrete by construction — a closure is only
         // created inside a body that was already instantiated — so it needs no
         // monomorphisation of its own.
-        let mut closures: std::collections::VecDeque<busty_typeck::CheckedBody> =
-            std::mem::take(&mut checked.closures).into();
-        while let Some(mut closure) = closures.pop_front() {
-            for inner in std::mem::take(&mut closure.closures) {
-                closures.push_back(inner);
-            }
-            let Some(mut closure_mir) = busty_mir::build(&s.store, &closure, closure.body, &mut s.diags) else {
-                return finish(s, inv, input_path.as_deref());
-            };
-            if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
-                return finish(s, inv, input_path.as_deref());
-            }
+        for (closure, closure_mir) in closure_bodies.iter() {
             let symbol = busty_codegen::item_symbol(&prefix, closure.owner);
             let codegen_item = CodegenItem {
                 def: closure.owner,

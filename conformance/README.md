@@ -91,11 +91,20 @@ different surface. None of those is exercised here. The divergences that *are* n
   captures the whole `p`. A program that uses one field through a closure and
   another field directly is fine in both, but a program whose borrow checker result
   depends on the narrower capture is not in the corpus.
-- **A closure that captures a variable its enclosing closure captured is refused**
-  (`BUSTY002`, `corpus/expr/closure_nested_capture.rs`): the name lives in the
-  parent's environment and this build has no place to put a reference to it. A
-  closure inside a closure that captures nothing of the parent's is ordinary and
-  passes.
+- **A capture is not borrow-checked.** The checker refuses a write through a
+  captured variable that is not `mut`, and a moved value read twice, but it does not
+  reason about the *lifetime* of a capture: two closures mutably capturing one
+  variable compile here where rustc says `E0499`, and a write to a variable a closure
+  borrowed compiles where rustc says `E0506`. The non-closure forms of both are
+  already accepted at master, so this is the borrow checker's existing reach rather
+  than something the closure layer removed; no case depends on it either way.
+- **A closure inside a closure may not capture at all** (`BUSTY002`,
+  `corpus/expr/closure_nested_capture.rs`): the name lives in the parent's
+  environment — whether it is the parent's capture, its parameter, or its own local —
+  and this build has no place to put a reference into another environment. A closure
+  inside a closure that captures nothing of the parent's is ordinary and passes.
+- **A generic function used as a value is refused** (`BUSTY002`): one address cannot
+  stand for every instantiation, and the value has no type arguments to say which.
 
 ## The three kinds
 
