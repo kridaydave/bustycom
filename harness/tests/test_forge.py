@@ -7,6 +7,7 @@ of those figures is typed: `scripts/forge_measure.py` renders every block from
 re-derives them. These tests require that, and require the gate to fail when it should:
 
 - an edited published figure fails, one figure at a time, in every block;
+- a run that measured nothing cannot pass a gate that says it must;
 - a decimal in the prose that no block holds fails;
 - an artifact with no rungs, or a rung missing an arm, fails;
 - two arms that compiled different sources, ran different flags or ran different
@@ -224,6 +225,31 @@ class Gates(unittest.TestCase):
             self.assertIn("arm_identity", rung["arms"][arm])
             self.assertNotIn("commit", rung["arms"][arm]["identity"])
 
+    def test_require_new_fails_on_a_merge_that_measured_nothing(self):
+        """A narrowed dispatch must not pass its gate on rows an earlier run wrote."""
+        art = json.loads(json.dumps(artifact()))
+        for rung in art["rungs"]:
+            for rec in rung["arms"].values():
+                rec.pop("measured_in_this_run", None)
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        try:
+            json.dump(art, tmp)
+            tmp.close()
+            out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "forge_measure.py"),
+                                  "check", "--artifact", tmp.name, "--no-readme", "--require-new"],
+                                 capture_output=True, text=True, cwd=ROOT)
+        finally:
+            os.unlink(tmp.name)
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("measured no rung", out.stdout)
+
+    def test_the_prior_carry_survives_a_rerun(self):
+        """The flag that gates the carry is cleared at the start of a run, not persisted."""
+        src = open(os.path.join(SCRIPTS, "forge_measure.py")).read()
+        self.assertIn('arm_rec.pop("measured_in_this_run", None)', src,
+                      "a stale run flag would make the carry skip priors for ever")
+        self.assertIn('if old.get("peaks"):', src)
+
     def test_an_edited_ledger_row_fails(self):
         """The ledger's rows are rendered from the artifact, not typed beside it."""
         import re
@@ -239,7 +265,7 @@ class Gates(unittest.TestCase):
             problems = forge.problems_for(artifact(), phases(), README)
         finally:
             open(forge.LEDGER, "w").write(before)
-        self.assertTrue(any("ledger: section 13 differs" in x for x in problems), problems)
+        self.assertTrue(any("the forge rows differ" in x for x in problems), problems)
 
     def test_prose_figure_no_block_holds_fails(self):
         text = open(README).read()

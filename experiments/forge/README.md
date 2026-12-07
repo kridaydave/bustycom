@@ -38,7 +38,7 @@ exit 2 rather than a run under forge's name.
 | plugin | backend/1.99.1/librustc_codegen_forge.so |
 | plugin sha256 (checked before every run) | 4d55384fa114ef3662a46f26177e0f0a6eef403cecb9119b014164c93a23623f |
 | plugin size (MiB) | 65.4 |
-| rustc both arms ran | 1.99.1 (58cf8f9c3) |
+| rustc both arms ran (from the run) | 1.99.1 (58cf8f9c3) |
 | installed by | release archive: forge-v0.1.6-x86_64-unknown-linux-gnu.tar.gz from the GitHub release, sha256 checked against SHA256SUMS.txt from the same release, extracted to $FORGE_HOME (scripts/fetch.sh). Their install.sh was not run: it also installs a rustup toolchain and runs `forge setup`, and neither is needed to load a codegen backend. |
 <!-- /forge:install -->
 
@@ -62,25 +62,25 @@ The **grade** column is the run's own `noise` verdict for the host the row was m
 load that produced it. It is here because it decides what a row may be used for: a peak or a byte
 count on a busy host is still a reading of that host, but a wall clock or a CPU second is not
 claimable, and the two arms measure one after the other, so every difference on this ladder is
-unpaired. The `device` rows were taken on a box carrying more load than it has threads and the `ci`
-rows on a runner that was idle for the reference arm and carrying some for the forge arm; the grade
-on each row says which, with the load that produced it.
+unpaired. The two arms are graded separately because they ran one after the other: on this runner
+the reference arm was quiet and the forge arm was not, and both grades are printed beside every row
+with the load that produced it.
 
 <!-- forge:peaks (rendered from the artifacts by scripts/forge_measure.py; re-derived by check) -->
-| rung | host | grade | lines | basis | rustc (MiB) | forge (MiB) | forge − rustc (MiB) | % | rustc rlib (B) | forge rlib (B) |
-|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
-| `tier-10k` | ci | busy, unpaired (load 0.52×) | 10,000 | tree PSS | 294.1 | 274.3 | -19.8 | -6.8 | 6,944,148 | 6,545,028 |
-| `tier-10k` | ci | busy, unpaired (load 0.52×) | 10,000 | Σ VmHWM | 299.8 | 279.0 | -20.8 | -7.0 | 6,944,148 | 6,545,028 |
-| `tier-50k` | ci | busy, unpaired (load 0.52×) | 50,000 | tree PSS | 625.3 | 589.9 | -35.4 | -5.7 | 36,096,712 | 34,222,752 |
-| `tier-50k` | ci | busy, unpaired (load 0.52×) | 50,000 | Σ VmHWM | 642.6 | 599.0 | -43.6 | -6.8 | 36,096,712 | 34,222,752 |
-| `tier-100k` | ci | busy, unpaired (load 0.52×) | 100,000 | tree PSS | 1,026.6 | 982.0 | -44.6 | -4.3 | 73,044,822 | 68,994,510 |
-| `tier-100k` | ci | busy, unpaired (load 0.52×) | 100,000 | Σ VmHWM | 1,037.7 | 992.5 | -45.2 | -4.4 | 73,044,822 | 68,994,510 |
-| `tier-250k` | ci | busy, unpaired (load 0.52×) | 250,000 | tree PSS | 2,152.8 | 2,139.5 | -13.3 | -0.6 | 191,087,928 | 179,883,448 |
-| `tier-250k` | ci | busy, unpaired (load 0.52×) | 250,000 | Σ VmHWM | 2,189.7 | 2,163.4 | -26.3 | -1.2 | 191,087,928 | 179,883,448 |
-| `tier-500k` | ci | busy, unpaired (load 0.52×) | 500,000 | tree PSS | 4,062.7 | 4,062.9 | 0.2 | 0.0 | 384,064,164 | 361,587,476 |
-| `tier-500k` | ci | busy, unpaired (load 0.52×) | 500,000 | Σ VmHWM | 4,138.9 | 4,095.1 | -43.8 | -1.1 | 384,064,164 | 361,587,476 |
-| `tier-1m` | ci | busy, unpaired (load 0.52×) | 1,000,000 | tree PSS | 7,895.0 | 7,903.4 | 8.4 | 0.1 | 766,503,644 | 721,655,270 |
-| `tier-1m` | ci | busy, unpaired (load 0.52×) | 1,000,000 | Σ VmHWM | 8,047.6 | 7,975.5 | -72.1 | -0.9 | 766,503,644 | 721,655,270 |
+| rung | host | rustc grade | forge grade | lines | basis | rustc (MiB) | forge (MiB) | forge − rustc (MiB) | % | rustc rlib (B) | forge rlib (B) |
+|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `tier-10k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 10,000 | tree PSS | 294.1 | 274.3 | -19.8 | -6.8 | 6,944,148 | 6,545,028 |
+| `tier-10k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 10,000 | Σ VmHWM | 299.8 | 279.0 | -20.8 | -7.0 | 6,944,148 | 6,545,028 |
+| `tier-50k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 50,000 | tree PSS | 625.3 | 589.9 | -35.4 | -5.7 | 36,096,712 | 34,222,752 |
+| `tier-50k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 50,000 | Σ VmHWM | 642.6 | 599.0 | -43.6 | -6.8 | 36,096,712 | 34,222,752 |
+| `tier-100k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 100,000 | tree PSS | 1,026.6 | 982.0 | -44.6 | -4.3 | 73,044,822 | 68,994,510 |
+| `tier-100k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 100,000 | Σ VmHWM | 1,037.7 | 992.5 | -45.2 | -4.4 | 73,044,822 | 68,994,510 |
+| `tier-250k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 250,000 | tree PSS | 2,152.8 | 2,139.5 | -13.3 | -0.6 | 191,087,928 | 179,883,448 |
+| `tier-250k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 250,000 | Σ VmHWM | 2,189.7 | 2,163.4 | -26.3 | -1.2 | 191,087,928 | 179,883,448 |
+| `tier-500k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 500,000 | tree PSS | 4,062.7 | 4,062.9 | 0.2 | 0.0 | 384,064,164 | 361,587,476 |
+| `tier-500k` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 500,000 | Σ VmHWM | 4,138.9 | 4,095.1 | -43.8 | -1.1 | 384,064,164 | 361,587,476 |
+| `tier-1m` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 1,000,000 | tree PSS | 7,895.0 | 7,903.4 | 8.4 | 0.1 | 766,503,644 | 721,655,270 |
+| `tier-1m` | ci | quiet (load 0.17×) | busy, unpaired (load 0.52×) | 1,000,000 | Σ VmHWM | 8,047.6 | 7,975.5 | -72.1 | -0.9 | 766,503,644 | 721,655,270 |
 <!-- /forge:peaks -->
 
 ## What the difference is made of
@@ -119,9 +119,9 @@ measurement or the instrument:
 | rung | host | grade | arm | peak, codegen skipped (MiB) | peak, full build (MiB) | codegen's share of the peak (MiB) | share of the peak | front half, forge ÷ rustc | codegen share, forge ÷ rustc | `codegen_crate` increment, instrumented (MiB) |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
 | `250k` | ci | busy, unpaired (load 0.52×) | forge | 1,693.7 | 2,139.5 | 445.8 | 20.8 % | 0.9993× | 0.9737× | 518.4 |
-| `250k` | ci | busy, unpaired (load 0.52×) | rustc | 1,695.0 | 2,152.8 | 457.8 | 21.3 % | 0.9993× | 0.9737× | 569.8 |
+| `250k` | ci | quiet (load 0.17×) | rustc | 1,695.0 | 2,152.8 | 457.8 | 21.3 % | 0.9993× | 0.9737× | 569.8 |
 | `1m` | ci | busy, unpaired (load 0.52×) | forge | 6,132.0 | 7,903.4 | 1,771.4 | 22.4 % | 0.9994× | 1.0070× | 2,150.4 |
-| `1m` | ci | busy, unpaired (load 0.52×) | rustc | 6,135.9 | 7,895.0 | 1,759.1 | 22.3 % | 0.9994× | 1.0070× | 2,344.3 |
+| `1m` | ci | quiet (load 0.17×) | rustc | 6,135.9 | 7,895.0 | 1,759.1 | 22.3 % | 0.9994× | 1.0070× | 2,344.3 |
 <!-- /forge:phases -->
 
 ## Their claims, on our instrument
@@ -152,21 +152,21 @@ this ladder cannot reach is marked not measured rather than inferred from anothe
 <!-- /forge:claims -->
 
 <!-- forge:cold (rendered from the artifacts by scripts/forge_measure.py; re-derived by check) -->
-| rung | host | grade | rustc CPU (s) | forge CPU (s) | rustc rlib (B) | forge rlib (B) | forge ÷ rustc bytes |
+| rung | host | grades (rustc / forge) | rustc CPU (s) | forge CPU (s) | rustc rlib (B) | forge rlib (B) | forge ÷ rustc bytes |
 |---|---|---|---:|---:|---:|---:|---:|
-| `tier-10k` | ci | busy, unpaired (load 0.52×) | 0.57 | 0.40 | 6,944,148 | 6,545,028 | 0.943× |
-| `tier-50k` | ci | busy, unpaired (load 0.52×) | 3.20 | 2.27 | 36,096,712 | 34,222,752 | 0.948× |
-| `tier-100k` | ci | busy, unpaired (load 0.52×) | 6.75 | 5.06 | 73,044,822 | 68,994,510 | 0.945× |
-| `tier-250k` | ci | busy, unpaired (load 0.52×) | 18.04 | 12.97 | 191,087,928 | 179,883,448 | 0.941× |
-| `tier-500k` | ci | busy, unpaired (load 0.52×) | 38.05 | 27.40 | 384,064,164 | 361,587,476 | 0.941× |
-| `tier-1m` | ci | busy, unpaired (load 0.52×) | 81.93 | 58.51 | 766,503,644 | 721,655,270 | 0.941× |
-| hello | ci | busy, unpaired (load 0.52×) | 0.06 | 0.05 | 4,537,872 | 4,537,880 | 1.0000× |
+| `tier-10k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 0.57 | 0.40 | 6,944,148 | 6,545,028 | 0.943× |
+| `tier-50k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 3.20 | 2.27 | 36,096,712 | 34,222,752 | 0.948× |
+| `tier-100k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 6.75 | 5.06 | 73,044,822 | 68,994,510 | 0.945× |
+| `tier-250k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 18.04 | 12.97 | 191,087,928 | 179,883,448 | 0.941× |
+| `tier-500k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 38.05 | 27.40 | 384,064,164 | 361,587,476 | 0.941× |
+| `tier-1m` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 81.93 | 58.51 | 766,503,644 | 721,655,270 | 0.941× |
+| hello | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 0.06 | 0.05 | 4,537,872 | 4,537,880 | 1.0000× |
 <!-- /forge:cold -->
 
 ## What this means for us
 
 Two readings of the same arm decide what can be said here, and they change the answer. The forge arm
-repeats to within a fifth of a percent of itself; the reference arm moved by up to three percent
+repeats to within half a percent of itself; the reference arm moved by up to three percent
 between two runs of the same runner. So the rungs where the difference is larger than that spread —
 10k, 50k and 100k, at −6.8%, −5.7% and −4.3% — are the ones this page calls reductions, and from
 250k up the two arms sit inside the reference arm's own spread, where the page claims no difference
@@ -174,8 +174,9 @@ at all rather than the direction of one run.
 
 What is stable, at every rung and in both readings, is the shape: the front half reads the same on
 both arms to a twentieth of a percent, codegen's own share of the peak is a fifth to a quarter of it,
-and the codegen increment at 250k falls by a few percent on the arm with the smaller backend. CPU
-falls by about a quarter and the rlibs by about six percent — neither of which is a peak.
+and the codegen increment at 250k falls by a few percent on the arm with the smaller backend. The
+CPU and byte columns move the same way in both readings, but a CPU second on a host this run graded
+busy is an observation, and the tables print the grade beside it for exactly that reason.
 
 The conclusion the numbers support is narrower than a headline and it is the whole point for us: a
 swapped backend moves the part of the peak it owns, and the part it owns is the smaller part. It

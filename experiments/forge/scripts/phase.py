@@ -20,7 +20,7 @@ and it answers that twice, because the first answer turned out to need a second:
              So its peaks are recorded and its *shape* is quoted, never its peak.
 
 The pass table is kept whole in shape, trimmed in size: rustc emits one row per
-module for some passes (114,231 rows at 250k, 114,203 of them `drop_ast`), so the
+module for some passes (457,004 rows for a 1M compile, 456,946 of them repeats of a pass), so the
 table file keeps the highest-`rss_end` row of every distinct pass and a header
 line that states how many rows were dropped and by what rule. The artifact also
 carries `max_rss_end_kb` over the untrimmed table, so a reader can check that the
@@ -40,7 +40,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 sys.path.insert(0, ROOT)
 
-from harness.core import fixture  # noqa: E402
+from harness.core import fixture, host as hostmod  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(HERE, "scripts"))
@@ -131,6 +131,11 @@ def measure(tier, rung, arm, pin, work, args_reps=2):
         "host": host, "tier": tier, "lines": rung["lines"], "arm": arm,
         "compiler": fm.compiler_line(env),
         "arm_identity": fm.arm_identity(arm, pin),
+        # This probe's own host grade, so the page can print the grade of the run
+        # the number came from rather than borrowing the ladder's.
+        "noise": (lambda n: {"level": n["level"], "claimable": n["claimable"],
+                             "load": {"normalized": (n.get("load") or {}).get("normalized")}})(
+            hostmod.noise(0.5)),
         "command": [os.path.basename(base[0]), " ".join(base[1:6])],
         "nocodegen": {"reps": noc_reps, "median_tree_pss_kb": noc_median,
                       "peaks": {"tree_pss_kb": noc_median,

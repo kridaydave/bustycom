@@ -727,21 +727,22 @@ rendered from them by `scripts/forge_measure.py`, which `harness/tests/test_forg
 <!-- forge:ledger (rendered from experiments/forge/results/*.json by scripts/forge_measure.py; re-derived by check) -->
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
-| FG-1 | "1M: rustc **7,895.0 MiB**, forge **7,903.4 MiB** (tree PSS)" | `results/forge.json`, `rungs[host=ci, id=tier-1m]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-2 | "1M: forge − rustc **+8.4 MiB (+0.1%)**" | same row, both operands printed | measured (arithmetic) | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-3 | "1M: build CPU **81.93 s** against **58.51 s**, **1.40× less**" (host graded unpaired; an observation, not a claim) | `results/forge.json`, `rungs[host=ci, id=tier-1m].arms[*].cpu_s` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-4 | "1M: the rlib is **94.1%** of rustc's (721,655,270 B against 766,503,644 B)" | same row, `bytes.total` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-5 | "250k: rustc **2,152.8 MiB**, forge **2,139.5 MiB** (tree PSS)" | `results/forge.json`, `rungs[host=ci, id=tier-250k]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-6 | "250k: forge − rustc **-13.3 MiB (-0.6%)**" | same row, both operands printed | measured (arithmetic) | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-7 | "250k: build CPU **18.04 s** against **12.97 s**, **1.39× less**" (host graded unpaired; an observation, not a claim) | `results/forge.json`, `rungs[host=ci, id=tier-250k].arms[*].cpu_s` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-8 | "250k: the rlib is **94.1%** of rustc's (179,883,448 B against 191,087,928 B)" | same row, `bytes.total` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-9 | "1M: the front half is **6,135.9 MiB** (rustc) and **6,132.0 MiB** (forge), `-Zno-codegen`, medians of 3 reps — **-0.1%**" | `results/phases.json`, `runs[host=ci, tier=1m]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-10 | "1M: `codegen_crate` adds **2,344.3 MiB** (rustc) and **2,150.4 MiB** (forge), instrumented — **-8.3%**" | same row, `codegen.rss_start_kb`/`rss_end_kb` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-11 | "1M: resident at `codegen_crate` start is **5,827.1 MiB** (rustc) and **5,804.1 MiB** (forge)" | same row | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-12 | "250k: the front half is **1,695.0 MiB** (rustc) and **1,693.7 MiB** (forge), `-Zno-codegen`, medians of 3 reps — **-0.1%**" | `results/phases.json`, `runs[host=ci, tier=250k]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-13 | "250k: `codegen_crate` adds **569.8 MiB** (rustc) and **518.4 MiB** (forge), instrumented — **-9.0%**" | same row, `codegen.rss_start_kb`/`rss_end_kb` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-14 | "250k: resident at `codegen_crate` start is **1,640.0 MiB** (rustc) and **1,642.1 MiB** (forge)" | same row | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
-| FG-15 | "forge's 89 MB against LLVM's 232 MB is the size of the `rustc` binary it produced, not process memory" | upstream: their benchmarks page | unverified (not a memory figure, and not measured here) | — |
+| FG-1 | "both arms ran rustc **1.99.1** (58cf8f9c3), the forge arm exec'd by the wrapper sha256 `2ef704700030…` with backend sha256 `4d55384fa114…`" | `results/forge.json`, `rungs[*].arms[*].arm_identity` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-2 | "1M: rustc **7,895.0 MiB**, forge **7,903.4 MiB** (tree PSS)" | `results/forge.json`, `rungs[host=ci, id=tier-1m]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-3 | "1M: forge − rustc **+8.4 MiB (+0.1%)**" | same row, both operands printed | measured (arithmetic) | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-4 | "1M: build CPU **81.93 s** against **58.51 s**, **1.40× less**" (the host is unpaired for at least one arm; an observation, not a claim) | `results/forge.json`, `rungs[host=ci, id=tier-1m].arms[*].cpu_s` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-5 | "1M: the rlib is **94.1%** of rustc's (721,655,270 B against 766,503,644 B)" | same row, `bytes.total` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-6 | "250k: rustc **2,152.8 MiB**, forge **2,139.5 MiB** (tree PSS)" | `results/forge.json`, `rungs[host=ci, id=tier-250k]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-7 | "250k: forge − rustc **-13.3 MiB (-0.6%)**" | same row, both operands printed | measured (arithmetic) | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-8 | "250k: build CPU **18.04 s** against **12.97 s**, **1.39× less**" (the host is unpaired for at least one arm; an observation, not a claim) | `results/forge.json`, `rungs[host=ci, id=tier-250k].arms[*].cpu_s` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-9 | "250k: the rlib is **94.1%** of rustc's (179,883,448 B against 191,087,928 B)" | same row, `bytes.total` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-10 | "1M: the front half is **6,135.9 MiB** (rustc) and **6,132.0 MiB** (forge), `-Zno-codegen`, medians of 3 reps — **-0.1%**" | `results/phases.json`, `runs[host=ci, tier=1m]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-11 | "1M: `codegen_crate` adds **2,344.3 MiB** (rustc) and **2,150.4 MiB** (forge), instrumented — **-8.3%**" | same row, `codegen.rss_start_kb`/`rss_end_kb` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-12 | "1M: resident at `codegen_crate` start is **5,827.1 MiB** (rustc) and **5,804.1 MiB** (forge)" | same row | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-13 | "250k: the front half is **1,695.0 MiB** (rustc) and **1,693.7 MiB** (forge), `-Zno-codegen`, medians of 3 reps — **-0.1%**" | `results/phases.json`, `runs[host=ci, tier=250k]` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-14 | "250k: `codegen_crate` adds **569.8 MiB** (rustc) and **518.4 MiB** (forge), instrumented — **-9.0%**" | same row, `codegen.rss_start_kb`/`rss_end_kb` | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-15 | "250k: resident at `codegen_crate` start is **1,640.0 MiB** (rustc) and **1,642.1 MiB** (forge)" | same row | measured | `python3 experiments/forge/scripts/forge_measure.py check` |
+| FG-16 | "forge's 89 MB against LLVM's 232 MB is the size of the `rustc` binary it produced, not process memory" | upstream: their benchmarks page | unverified (not a memory figure, and not measured here) | — |
 <!-- /forge:ledger -->
 
 **What the page's conclusion rests on.** Two readings of each arm: the reference arm moved by up to
@@ -775,8 +776,8 @@ and byte columns, which are not peaks.
 | the packed HIR node (§12, 10 rows) | 9 (C2-1…4, 6, 7, 8, 9, 10) | 1 (C2-5) | 0 | 0 |
 | denominator (§6, 11 rows) | 11 (DN-1…11) | 0 | 0 | 0 |
 | the compiler's first slice (§13, 7 rows) | 7 (HS-1…7) | 0 | 0 | 0 |
-| the backend swap (§14, 11 rows) | 10 (FG-1…10) | 0 | 1 (FG-11) | 0 |
-| **total (271 rows)** | **234** | **27** | **7** | **3** |
+| the backend swap (§14, 12 rows) | 11 (FG-1…11) | 0 | 1 (FG-12) | 0 |
+| **total (272 rows)** | **235** | **27** | **7** | **3** |
 
 **What the §6 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and

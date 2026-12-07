@@ -264,6 +264,13 @@ def cmd_run(args):
     artifact = (read_json(ARTIFACT) if (args.merge and os.path.exists(ARTIFACT)) else {}) or {}
     base = host_base()
     held = {(r["host"], r["id"]): r for r in artifact.get("rungs") or []}
+    # `measured_in_this_run` is a property of the process, not of the artifact, but
+    # it is carried inside it so a CI gate can read it after the merge. Clear it
+    # from every row first: a stale flag would make the carry skip priors and make
+    # --require-new unable to fail, which is exactly what it did.
+    for row in held.values():
+        for arm_rec in (row.get("arms") or {}).values():
+            arm_rec.pop("measured_in_this_run", None)
     for rec in runs:
         identity = arm_identity(rec["arm"], pin)
         path = rec["artifact"]
@@ -289,7 +296,7 @@ def cmd_run(args):
             # and a single reading cannot: the generator's `carried()` does the same
             # for the denominator.
             old = (row["arms"].get(rec["arm"]) or {})
-            if old.get("peaks") and not old.get("measured_in_this_run"):
+            if old.get("peaks"):
                 rung["prior"] = (old.get("prior") or []) + [{
                     "measured_at": old.get("measured_at"), "peaks": old["peaks"],
                     "cpu_s": old.get("cpu_s"), "wall_s": old.get("wall_s")}]
@@ -338,18 +345,26 @@ def by_key(artifact):
 
 
 def noise_of(artifact):
-    """Each host's own grade, so a reader sees it beside the number it applies to."""
+    """Each arm's own grade, keyed by the full host label the arm ran under.
+
+    The two arms measure one after the other, so they can be graded differently: on
+    this runner the reference arm ran quiet and the forge arm did not.
+    """
     out = {}
     for host in artifact.get("hosts") or []:
         label = host.get("label") or ""
         noise = host.get("noise") or {}
-        out[label.rsplit("-", 1)[0]] = (noise.get("level"), noise.get("claimable"),
-                                        (noise.get("load") or {}).get("normalized"))
+        out[label] = (noise.get("level"), noise.get("claimable"),
+                      (noise.get("load") or {}).get("normalized"))
     return out
 
 
-def grade_text(noise, base):
-    level, claimable, normalized = noise.get(base, (None, None, None))
+def grade_text(noise, base, arm=None):
+    """The grade of one arm on one host. `arm=None` reports both when they differ."""
+    if arm is None:
+        grades = [grade_text(noise, base, a) for a in ARMS]
+        return " / ".join(grades) if grades[0] != grades[1] else grades[0]
+    level, claimable, normalized = noise.get(f"{base}-{arm}", (None, None, None))
     if level is None:
         return "—"
     return f"{level}{'' if claimable else ', unpaired'}" + (
@@ -368,6 +383,17 @@ def delta(rustc_kb, forge_kb):
     return round(d, 1), (round(pct, 1) if pct is not None else None)
 
 
+def ran_rustc(artifact):
+    """What the arms actually recorded, so the pin cannot stand in for the run."""
+    seen = set()
+    for rung in artifact.get("rungs") or []:
+        for arm in ARMS:
+            ident = ((rung.get("arms") or {}).get(arm) or {}).get("arm_identity") or {}
+            if ident.get("release"):
+                seen.add(f"{ident['release']} ({str(ident.get('commit'))[:9]})")
+    return " and ".join(sorted(seen)) if seen else "—"
+
+
 def render_install(artifact):
     """What was measured, pinned: a row is reproducible only if its install is."""
     inst = artifact.get("install") or {}
@@ -378,7 +404,7 @@ def render_install(artifact):
             ("archive", inst.get("archive")), ("archive sha256", inst.get("archive_sha256")),
             ("plugin", inst.get("plugin")), ("plugin sha256 (checked before every run)", inst.get("plugin_sha256")),
             ("plugin size (MiB)", fmt(size) if size else None),
-            ("rustc both arms ran", f"{(inst.get('rustc') or '')} ({(inst.get('rustc_commit') or '')})"),
+            ("rustc both arms ran (from the run)", ran_rustc(artifact)),
             ("installed by", inst.get("method"))]
     out = ["| field | value |", "|---|---|"]
     for k, v in rows:
@@ -390,16 +416,16 @@ def render_peaks(artifact):
     rows = [r for r in artifact.get("rungs") or []
             if "rustc" in r["arms"] and "forge" in r["arms"]]
     noise = noise_of(artifact)
-    out = ["| rung | host | grade | lines | basis | rustc (MiB) | forge (MiB) | "
+    out = ["| rung | host | rustc grade | forge grade | lines | basis | rustc (MiB) | forge (MiB) | "
            "forge − rustc (MiB) | % | rustc rlib (B) | forge rlib (B) |",
-           "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|"]
+           "|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|"]
     for r in sorted(rows, key=lambda r: (r["host"], r.get("lines") or 0)):
         a, b = r["arms"]["rustc"], r["arms"]["forge"]
         lines = r.get("lines")
         for basis, key in (("tree PSS", "tree_pss_kb"), ("Σ VmHWM", "sum_vmhwm_kb")):
             d, pct = delta(a["peaks"][key], b["peaks"][key])
-            out.append(f"| `{r['id']}` | {r['host']} | {grade_text(noise, r['host'])} | "
-                       f"{lines:,} | {basis} | "
+            out.append(f"| `{r['id']}` | {r['host']} | {grade_text(noise, r['host'], 'rustc')} | "
+                       f"{grade_text(noise, r['host'], 'forge')} | {lines:,} | {basis} | "
                        f"{fmt(mib(a['peaks'][key]))} | {fmt(mib(b['peaks'][key]))} | "
                        f"{fmt(d)} | {fmt(pct)} | "
                        f"{a['bytes']['total']:,} | {b['bytes']['total']:,} |")
@@ -463,12 +489,22 @@ def render_phases(phases, artifact):
             continue
         whole = full["peaks"]["tree_pss_kb"]
         share = whole - skip
-        out.append(f"| `{r['tier']}` | {r['host']} | {grade_text(noise, r['host'])} | {r['arm']} | "
+        out.append(f"| `{r['tier']}` | {r['host']} | {phase_grade(noise, r)} | {r['arm']} | "
                    f"{fmt(mib(skip))} | {fmt(mib(whole))} | {fmt(mib(share))} | "
                    f"{fmt(100.0 * share / whole)} % | {ratio_text(front, r['host'], r['tier'], 'skip')} | "
                    f"{ratio_text(front, r['host'], r['tier'], 'share')} | "
                    f"{fmt(inc_of(r))} |")
     return "\n".join(out)
+
+
+def phase_grade(noise, rec):
+    """The phase run's own grade if it recorded one, else the ladder row's for that arm."""
+    own = rec.get("noise") or {}
+    if own.get("level"):
+        load = (own.get("load") or {}).get("normalized")
+        return f"{own['level']}{'' if own.get('claimable') else ', unpaired'}" + (
+            f" (load {load:.2f}×)" if load is not None else "")
+    return grade_text(noise, rec["host"], rec["arm"])
 
 
 def front_half(phases, artifact):
@@ -540,15 +576,16 @@ def render_claims(artifact, hello):
 def render_cold(artifact, hello):
     """The claims that are not memory, measured the same way they are: CPU and bytes."""
     noise = noise_of(artifact)
-    out = ["| rung | host | grade | rustc CPU (s) | forge CPU (s) | rustc rlib (B) | "
-           "forge rlib (B) | forge ÷ rustc bytes |",
+    out = ["| rung | host | grades (rustc / forge) | rustc CPU (s) | forge CPU (s) | "
+           "rustc rlib (B) | forge rlib (B) | forge ÷ rustc bytes |",
            "|---|---|---|---:|---:|---:|---:|---:|"]
     for r in sorted(artifact.get("rungs") or [], key=lambda r: (r["host"], r.get("lines") or 0)):
         a, b = r["arms"].get("rustc"), r["arms"].get("forge")
         if not (a and b):
             continue
         ratio = (b["bytes"]["total"] / a["bytes"]["total"]) if a["bytes"]["total"] else None
-        out.append(f"| `{r['id']}` | {r['host']} | {grade_text(noise, r['host'])} | "
+        out.append(f"| `{r['id']}` | {r['host']} | "
+                   f"{grade_text(noise, r['host'], 'rustc')} / {grade_text(noise, r['host'], 'forge')} | "
                    f"{fmt(a.get('cpu_s'), 2)} | "
                    f"{fmt(b.get('cpu_s'), 2)} | {a['bytes']['total']:,} | {b['bytes']['total']:,} | "
                    f"{'—' if ratio is None else f'{ratio:.3f}×'} |")
@@ -557,7 +594,8 @@ def render_cold(artifact, hello):
         if not (a and b):
             continue
         ratio = b["exe_bytes"] / a["exe_bytes"] if a["exe_bytes"] else None
-        out.append(f"| hello | {row['host']} | {grade_text(noise, row['host'])} | "
+        out.append(f"| hello | {row['host']} | {grade_text(noise, row['host'], 'rustc')} / "
+                   f"{grade_text(noise, row['host'], 'forge')} | "
                    f"{fmt(a.get('cpu_s'), 2)} | {fmt(b.get('cpu_s'), 2)} | "
                    f"{a['exe_bytes']:,} | {b['exe_bytes']:,} | "
                    f"{'—' if ratio is None else f'{ratio:.4f}×'} |")
@@ -577,6 +615,17 @@ def render_ledger(artifact, phases):
         n += 1
         out.append(f"| FG-{n} | {claim} | {art} | {status} | {repro} |")
 
+    # What ran, from the run's own record: the install block prints the pin, and a
+    # ledger row should print what the arms reported.
+    first = (artifact.get("rungs") or [{}])[0].get("arms") or {}
+    ident = (first.get("forge") or {}).get("arm_identity") or {}
+    if ident:
+        add(f'"both arms ran rustc **{ident.get("release")}** ({str(ident.get("commit"))[:9]}), the '
+            f'forge arm exec\'d by the wrapper sha256 `{str(ident.get("wrapper_sha256"))[:12]}…` '
+            f'with backend sha256 `{str(ident.get("plugin_sha256"))[:12]}…`"',
+            "`results/forge.json`, `rungs[*].arms[*].arm_identity`", "measured",
+            "`python3 experiments/forge/scripts/forge_measure.py check`")
+
     for host, tid, label in (("ci", "tier-1m", "1M"), ("ci", "tier-250k", "250k")):
         r = rows.get((host, tid))
         if not r:
@@ -587,9 +636,11 @@ def render_ledger(artifact, phases):
         add(f'"{label}: rustc **{a:,.1f} MiB**, forge **{b:,.1f} MiB** (tree PSS)"', cell, "measured")
         add(f'"{label}: forge − rustc **{b - a:+,.1f} MiB ({100.0 * (b - a) / a:+.1f}%)**"',
             "same row, both operands printed", "measured (arithmetic)")
+        cpu_note = ("every arm claimable" if all(
+            (noise_of(artifact).get(f"{host}-{a}") or (None, False))[1] for a in ARMS)
+            else "the host is unpaired for at least one arm; an observation, not a claim")
         add(f'"{label}: build CPU **{u["cpu_s"]:.2f} s** against **{f["cpu_s"]:.2f} s**, '
-            f'**{u["cpu_s"] / f["cpu_s"]:.2f}× less**" (host graded '
-            f'{"claimable" if all(noise_of(artifact).get(host, (None,))[1] for _ in (0,)) else "unpaired; an observation, not a claim"})',
+            f'**{u["cpu_s"] / f["cpu_s"]:.2f}× less**" ({cpu_note})',
             f"`results/forge.json`, `rungs[host={host}, id={tid}].arms[*].cpu_s`", "measured")
         pct = 100.0 * f["bytes"]["total"] / u["bytes"]["total"]
         add(f'"{label}: the rlib is **{pct:.1f}%** of rustc\'s '
@@ -650,9 +701,12 @@ def render(artifact, phases, readme, write=False):
         if LEDGER_OPEN in ledger and LEDGER_CLOSE in ledger:
             head, rest = ledger.split(LEDGER_OPEN, 1)
             _, tail = rest.split(LEDGER_CLOSE, 1)
+            # Build the text before opening the file: a renderer that raises must
+            # not leave a truncated ledger behind, which is how this file was once
+            # emptied by an exception inside the `open(..., "w")` argument list.
+            body = render_ledger(artifact, phases)
             with open(LEDGER, "w") as f:
-                f.write(head + LEDGER_OPEN + "\n" + render_ledger(artifact, phases) + "\n"
-                        + LEDGER_CLOSE + tail)
+                f.write(head + LEDGER_OPEN + "\n" + body + "\n" + LEDGER_CLOSE + tail)
     return blocks
 
 
@@ -678,6 +732,7 @@ def flags_of(rec):
 
 def problems_for(artifact, phases, readme_path, hello=None):
     problems = []
+    pin_short = read_json(PIN)["rustc_commit"]
     rows = artifact.get("rungs") or []
     if not rows:
         problems.append("artifact: no rungs measured")
@@ -704,6 +759,10 @@ def problems_for(artifact, phases, readme_path, hello=None):
         if not ia or not ib:
             problems.append(f"{r['host']}/{r['id']}: an arm records no compiler identity")
         else:
+            if not str(ia.get("commit") or "").startswith(pin_short) or \
+                    not str(ib.get("commit") or "").startswith(pin_short):
+                problems.append(f"{r['host']}/{r['id']}: an arm is not the pinned rustc "
+                                f"({ia.get('commit')} / {ib.get('commit')} vs {pin_short})")
             if ia.get("commit") != ib.get("commit") or ia.get("release") != ib.get("release"):
                 problems.append(f"{r['host']}/{r['id']}: the arms are different rustc builds "
                                 f"({ia.get('commit')} vs {ib.get('commit')})")
@@ -811,10 +870,10 @@ def problems_for(artifact, phases, readme_path, hello=None):
             problems.append(f"phases: {host}/{tier}: the arms are different rustc builds")
         u = (a.get("nocodegen") or {}).get("peaks", {}).get("tree_pss_kb") or 0
         f = (b.get("nocodegen") or {}).get("peaks", {}).get("tree_pss_kb") or 0
-        if u and abs(f - u) / u > 0.02:
+        if u and abs(f - u) / u > 0.005:
             problems.append(f"phases: {host}/{tier}: the arms' codegen-skipped peaks differ by "
                             f"{100.0 * (f - u) / u:.1f}%, so they are not one front half "
-                            "(the gate allows 2%)")
+                            "(the gate allows 0.5%)")
 
     if readme_path is None:
         return problems
@@ -861,7 +920,16 @@ def problems_for(artifact, phases, readme_path, hello=None):
         if LEDGER_OPEN in ledger and LEDGER_CLOSE in ledger:
             got = ledger.split(LEDGER_OPEN, 1)[1].split(LEDGER_CLOSE, 1)[0].strip("\n")
             if got != render_ledger(artifact, phases):
-                problems.append("ledger: section 13 differs from the artifact")
+                problems.append("ledger: the forge rows differ from the artifact")
+            # The section's prose is gated the same way the page's is: a figure the
+            # rendered rows do not hold is a typed claim.
+            section = ledger.split("## 14. The backend swap", 1)[-1].split("\n## ", 1)[0]
+            prose = section.replace(got, "")
+            held = set(_re.findall(r"\d[\d,]*\.\d+", got))
+            for figure in sorted(set(_re.findall(r"\d[\d,]*\.\d+", prose))):
+                if figure not in held:
+                    problems.append(f"ledger: section 14 prose states {figure}, "
+                                    "which no rendered row holds")
         else:
             problems.append("ledger: no rendered block marker for the forge rows")
     for name, body in blocks.items():
