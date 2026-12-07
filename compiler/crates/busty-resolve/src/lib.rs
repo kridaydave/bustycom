@@ -123,14 +123,13 @@ struct Import {
 }
 
 /// What a path names: a module, or an item in one.
-#[derive(Clone, Copy, Debug)]
-pub enum Target {
-    Module(ModuleId),
-    /// A module *and* an item of the same name: `mod x` beside `fn x` is legal, and
-    /// `use a::x;` binds both namespaces — binding only the module would refuse a
-    /// program rustc builds.
-    ModuleAndItem(ModuleId, DefId),
-    Item(DefId),
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// The module of that name, when the path named one.
+    pub module: Option<ModuleId>,
+    /// Every item of that name the path reached, in the type and value namespaces:
+    /// `struct x` beside `fn x` is two declarations, and one `use` binds both.
+    pub defs: Vec<DefId>,
 }
 
 /// The namespace a final path segment is looked up in.
@@ -1019,7 +1018,8 @@ fn resolve_leaf(
             });
         }
         let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
-        return Ok((Target::Module(child.module), name));
+        let defs = holders(res, store, parent, module_name, from);
+        return Ok((Target { module: Some(child.module), defs }, name));
     }
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
@@ -1049,38 +1049,43 @@ fn resolve_leaf(
         // A module may share its name with a function or a type, and one `use`
         // binds both: returning only the module would make `x::f()` resolve and
         // `x()` fail.
-        for ns in [Namespace::Type, Namespace::Value] {
-            if let Some(entry) = res.binding(store, module, last, ns) {
+        let defs = holders(res, store, module, last, from);
+        for def in &defs {
+            if let Some(entry) = binding_of(res, store, module, last, *def) {
                 if !res.visible(&entry.vis, module, from) {
                     return Err(PathError {
                         code: Code::PRIVATE_ITEM,
                         message: format!("{} `{last}` is private", noun_of(store, entry.def)),
                     });
                 }
-                if vis_rank(vis) > vis_rank(&entry.vis) {
-                    return Err(PathError {
-                        code: Code::RE_EXPORT_ITEM,
-                        message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
-                    });
+                if wider_than(res, vis, from, &entry.vis, module) {
+                    return Err(widening_error(store, entry.def, last));
                 }
-                return Ok((Target::ModuleAndItem(child.module, entry.def), name));
             }
         }
-        return Ok((Target::Module(child.module), name));
+        return Ok((Target { module: Some(child.module), defs }, name));
     }
-    for ns in [Namespace::Type, Namespace::Value] {
-        if let Some(entry) = res.binding(store, module, last, ns) {
+    let defs = holders(res, store, module, last, from);
+    if !defs.is_empty() {
+        for def in &defs {
+            let Some(entry) = binding_of(res, store, module, last, *def) else { continue };
             if !res.visible(&entry.vis, module, from) {
                 return Err(PathError {
                     code: Code::PRIVATE_ITEM,
                     message: format!("{} `{last}` is private", noun_of(store, entry.def)),
                 });
             }
-            if vis_rank(vis) > vis_rank(&entry.vis) {
-                return Err(PathError {
-                    code: Code::RE_EXPORT_ITEM,
-                    message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
-                });
+            if wider_than(res, vis, from, &entry.vis, module) {
+                // The name the *import* binds, not the one the path ends with: an
+                // alias makes them different, and it is the bound name that can
+                // collide with something declared here.
+                if name_held_here(res, store, from, &name) {
+                    return Err(PathError {
+                        code: Code::IMPORT_CONFLICT,
+                        message: format!("the name `{last}` is defined multiple times"),
+                    });
+                }
+                return Err(widening_error(store, entry.def, last));
             }
             if !res.visible(&entry.vis, module, scope) {
                 return Err(PathError {
@@ -1088,8 +1093,8 @@ fn resolve_leaf(
                     message: format!("{} `{last}` is private", noun_of(store, entry.def)),
                 });
             }
-            return Ok((Target::Item(entry.def), name));
         }
+        return Ok((Target { module: None, defs }, name));
     }
     // A variant is an item a `use` can name and this build does not import: said
     // by name rather than reported as a name that does not exist.
@@ -1196,44 +1201,101 @@ fn bind(
 ) {
     let imported = true;
     let name_id = store.intern_str(name);
-    match target {
-        Target::ModuleAndItem(child, def) => {
-            if let Some(existing) = res.child(store, module, name) {
-                let code = collides_existing_child(existing);
-                diags.error(code, span, format!("the name `{name}` is defined multiple times"));
-                return;
-            }
-            res.modules.modules[module as usize].children.push(Child {
-                name: name_id,
-                module: child,
-                vis: vis.clone(),
-                imported,
-            });
-            bind_item(store, res, module, name, name_id, def, vis, span, diags);
+    // The module first: it lives in the type namespace, so a *type* of that name
+    // collides with it and a value does not — `use a::x` naming a function next to
+    // `use b::x` naming a module is legal, and two imports of one module are E0252.
+    if let Some(child) = target.module {
+        if let Some(existing) = res.child(store, module, name) {
+            let code = collides_existing_child(existing);
+            diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+            return;
         }
-        Target::Module(child) => {
-            if let Some(existing) = res.child(store, module, name) {
-                let code = collides_existing_child(existing);
-                diags.error(code, span, format!("the name `{name}` is defined multiple times"));
-                return;
-            }
-            // An item of that name holds the name just as a module does.
-            if res.binding(store, module, name, Namespace::Type).is_some()
-                || res.binding(store, module, name, Namespace::Value).is_some()
-            {
-                diags.error(Code::IMPORT_CONFLICT, span, format!("the name `{name}` is defined multiple times"));
-                return;
-            }
-            res.modules.modules[module as usize].children.push(Child {
-                name: name_id,
-                module: child,
-                vis: vis.clone(),
-                imported,
-            });
+        if res.binding(store, module, name, Namespace::Type).is_some() {
+            diags.error(Code::IMPORT_CONFLICT, span, format!("the name `{name}` is defined multiple times"));
+            return;
         }
-        Target::Item(def) => {
-            bind_item(store, res, module, name, name_id, def, vis, span, diags);
+        res.modules.modules[module as usize].children.push(Child {
+            name: name_id,
+            module: child,
+            vis: vis.clone(),
+            imported,
+        });
+    }
+    for def in target.defs {
+        bind_item(store, res, module, name, name_id, def, vis, span, diags);
+    }
+}
+
+/// Every item of one name that a `use` reaching `module` binds: the type and the
+/// value of that name, which `struct x` beside `fn x` makes two declarations.
+fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str, from: ModuleId) -> Vec<DefId> {
+    let mut defs: Vec<DefId> = Vec::new();
+    for ns in [Namespace::Type, Namespace::Value] {
+        if let Some(entry) = res.binding(store, module, name, ns) {
+            let _ = from;
+            if !defs.contains(&entry.def) {
+                defs.push(entry.def);
+            }
         }
+    }
+    defs
+}
+
+/// The binding row for one holder of a name, so its visibility is the one checked.
+fn binding_of<'a>(res: &'a Resolution, store: &Store, module: ModuleId, name: &str, def: DefId) -> Option<&'a Name> {
+    [Namespace::Type, Namespace::Value]
+        .into_iter()
+        .filter_map(|ns| res.binding(store, module, name, ns))
+        .find(|entry| entry.def == def)
+}
+
+/// Whether a `use` with visibility `vis`, written in `from`, reaches wider than
+/// something declared with `item_vis` in `at` — the re-export rule.
+///
+/// Reaches are compared as modules, not as a ladder of keywords: `pub(super)` on an
+/// item of a module whose parent is the crate root reaches the whole crate, so a
+/// `pub(crate) use` of it widens nothing, while a ladder that ranks the keywords
+/// would refuse it.
+fn wider_than(res: &Resolution, vis: &Vis, from: ModuleId, item_vis: &Vis, at: ModuleId) -> bool {
+    let ours = reach(res, vis, from);
+    let theirs = reach(res, item_vis, at);
+    match (ours, theirs) {
+        // `pub` reaches everything, and only `pub` does.
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(ours), Some(theirs)) => ours != theirs && res.modules.is_ancestor(ours, theirs),
+    }
+}
+
+/// The module a visibility reaches *from* the module it is written in: `None` for
+/// `pub`, the crate root for `pub(crate)`, the parent for `pub(super)`, and the
+/// writing module itself for anything private.
+fn reach(res: &Resolution, vis: &Vis, from: ModuleId) -> Option<ModuleId> {
+    match vis {
+        Vis::Public => None,
+        Vis::Crate | Vis::In(_) => Some(CRATE_ROOT),
+        Vis::Super => res.module(from).parent.or(Some(from)),
+        Vis::Private | Vis::SelfOnly => Some(from),
+    }
+}
+
+/// Whether an item or a type declared *in* this module already holds the name a
+/// `use` would bind: a conflict, which rustc reports before it reports a widening.
+fn name_held_here(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> bool {
+    res.child(store, module, name).is_some()
+        || [Namespace::Type, Namespace::Value].into_iter().any(|ns| {
+            res.binding(store, module, name, ns).is_some_and(|entry| !entry.imported)
+        })
+}
+
+/// The diagnostic a widening re-export gets: rustc's `E0364` for an item and
+/// `E0365` for a module.
+fn widening_error(store: &Store, def: DefId, name: &str) -> PathError {
+    let code = if kind_of(store, def) == def_kind::MOD { Code::RE_EXPORT_MODULE } else { Code::RE_EXPORT_ITEM };
+    PathError {
+        code,
+        message: format!("`{name}` is only public within the crate, and cannot be re-exported outside"),
     }
 }
 

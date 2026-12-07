@@ -1176,15 +1176,21 @@ impl<'a> Checker<'a> {
             // A tuple struct written with parentheses is a constructor even with
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
-            if adt.kind == AdtKind::Struct && (adt.variants[0].tuple || !adt.variants[0].fields.is_empty()) {
+            if adt.kind == AdtKind::Struct && adt.variants[0].tuple {
                 return self.check_variant_ctor(def, 0, args, span);
             }
-            self.diags.error(
-                Code::NOT_CALLABLE,
-                callee_span,
-                format!("expected function, found `{callee}`"),
-            );
-            return Err(());
+            // A braced struct or an enum is not a constructor, so `x()` may still be
+            // a call of a function of that name — a type and a function may share
+            // one — and only when there is none is it rustc's E0618.
+            let called = self.lookup_value(callee).and_then(|value| self.res.sig(value).map(|_| value));
+            if called.is_none() {
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!("expected function, found `{callee}`"),
+                );
+                return Err(());
+            }
         }
         let Some(def) = self.lookup_value(callee) else {
             self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
@@ -2002,8 +2008,20 @@ impl<'a> Checker<'a> {
                 let name = path.last().cloned().unwrap_or_default();
                 let Ty::Adt(def) = scrutinee_ty else {
                     // A variant path against a value that is not an enum: rustc
-                    // reads the path as naming the enum and reports the mismatch.
+                    // reads the path as naming the enum and reports the mismatch —
+                    // unless the path names nothing, in which case that is the error
+                    // it reports first.
                     let qualifier = &path[..path.len().saturating_sub(1)];
+                    if !qualifier.is_empty() {
+                        if let Err(error) =
+                            self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span)
+                        {
+                            if error.code != Code::TYPE_NOT_FOUND {
+                                self.diags.error(error.code, *path_span, error.message);
+                                return Err(());
+                            }
+                        }
+                    }
                     let named = (!qualifier.is_empty())
                         .then(|| self.try_type_path(qualifier, *path_span))
                         .flatten()

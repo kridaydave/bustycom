@@ -293,6 +293,9 @@ impl Code {
     /// A visibility qualifier on an enum variant's field: rustc forbids one
     /// (`E0449`), because a variant's fields are public by construction.
     pub const VARIANT_FIELD_VIS: Code = Code("E0449");
+    /// A type called as a function — `x()` where `x` is a struct or an enum and no
+    /// function of that name exists: rustc's "expected function, found `struct x`".
+    pub const NOT_A_FUNCTION: Code = Code("E0423");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

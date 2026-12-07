@@ -1256,8 +1256,9 @@ pub fn module_dir_of(path: &Path) -> Option<PathBuf> {
 /// from being one file's directory tree read without end. The crate root is level
 /// 0, every file a `mod` loads adds a level, and every inline `mod` adds one too —
 /// so a chain of 65 files builds and a 66th is refused, a crate with seventy
-/// modules beside its root builds, and forty files each wrapped in one inline
-/// `mod` is refused at eighty levels.
+/// modules beside its root builds, and a chain wrapped in one inline `mod` per file
+/// builds at 33 files and is refused at 34.
+/// `tests/module_depth.rs` builds each of those four facts.
 const MAX_MODULE_DEPTH: usize = 64;
 
 /// Read every `mod name;` under `items` into the module that declares it, and

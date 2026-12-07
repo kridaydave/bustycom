@@ -298,8 +298,8 @@ def case_files(directory):
         if current != CASE_ROOT and name != "mod.rs":
             base = os.path.join(base, os.path.splitext(name)[0])
         for prefix, name in module_files(strip_comments(found[current])):
-            directory = os.path.join(base, *prefix) if prefix else base
-            for candidate in (os.path.join(directory, name + ".rs"), os.path.join(directory, name, "mod.rs")):
+            where = os.path.join(base, *prefix) if prefix else base
+            for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
                 if candidate in found and candidate not in reached:
                     reached.add(candidate)
                     frontier.append(candidate)

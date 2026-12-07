@@ -463,6 +463,25 @@ class CorpusTest(unittest.TestCase):
             staged = dict(conformance.case_files(case))
         self.assertEqual(sorted(staged), ["leaf.rs"])
 
+    def test_an_orphan_beside_a_declared_module_names_the_case(self):
+        """The reachability guard has to report the *case*, not the last module
+        directory it walked: rebinding the case path inside the loop made this
+        shape a ValueError with no filename instead of a CaseError."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(case)
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod outer;\nfn main() {}\n')
+            with open(os.path.join(case, "outer.rs"), "w") as f:
+                f.write("pub fn leaf() {}\n")
+            with open(os.path.join(case, "stray.rs"), "w") as f:
+                f.write("pub fn nothing() {}\n")
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.case_files(case)
+        message = str(caught.exception)
+        self.assertIn("is not reachable", message)
+        self.assertIn("stray.rs", message)
+
     def test_a_module_file_named_main_is_a_module_not_the_root(self):
         """`a.rs` declaring `mod main;` reaches `a/main.rs`, and that file's own
         `mod leaf;` reaches `a/main/leaf.rs` — the stem rule applies to a module

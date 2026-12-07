@@ -129,7 +129,7 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
         std::fs::create_dir_all(&at).expect("a module directory");
     }
     let (code, stderr) = compile(&under.join("main.rs"), &out);
-    assert_eq!(code, Some(0), "33 wrapped files are 65 levels and must build:\n{stderr}");
+    assert_eq!(code, Some(0), "33 wrapped files are 63 levels and must build:\n{stderr}");
     let _ = std::fs::remove_dir_all(&under);
 
     let _ = std::fs::remove_dir_all(&wide);

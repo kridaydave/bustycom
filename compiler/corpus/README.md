@@ -172,11 +172,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   shape the metadata reader closes. A `mod` nested more than 64 levels deep is
   refused under `BUSTY002` where rustc builds it: the crate root is level 0, every
   file a `mod` loads adds a level, and every inline `mod` adds one too. It is a depth
-  and not a count — seventy modules beside the root build, a chain of 65 files
-  builds, a 66th file in the chain is refused, and forty files each wrapped in one
-  inline `mod` is refused at eighty levels.
-  `crates/busty-driver/tests/module_depth.rs` pins all three facts, so the bound
-  cannot move silently.
+  and not a count: seventy modules beside the root build, a chain of 65 files builds
+  and a 66th file in the chain is refused, and a chain wrapped in one inline `mod`
+  per file builds at 33 files and is refused at 34.
+  `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
+  bound cannot move silently.
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —
