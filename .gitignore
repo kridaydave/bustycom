@@ -25,3 +25,6 @@ experiments/ast-window/rep/raw/
 
 # The gate's own artifact, written into the checkout by the CI step and by a local --gate
 conformance-run.json
+
+# a bare `bustyc file.rs` writes its binary here
+busty_out
