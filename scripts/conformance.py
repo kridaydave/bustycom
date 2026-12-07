@@ -111,6 +111,8 @@ def parse_value(key, raw):
     if not raw.startswith('"'):
         if key == "exit" and re.fullmatch(r"-?\d+", raw):
             return int(raw)
+        if key == "exit":
+            raise CaseError("`exit` is a bare integer, not %r" % (raw,))
         raise CaseError("`%s` must be a quoted JSON string, not %r" % (key, raw))
     try:
         value = json.loads(raw)
@@ -778,6 +780,28 @@ def render(artifact):
     return "\n".join(lines)
 
 
+def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
+    """Write the artifact and the block, and only once the page is proved to re-derive.
+
+    Both files are replaced together or neither is: a page the check would reject
+    must not cost the committed scoreboard its rows, which is the state a `--write`
+    over a moved renderer used to leave behind.
+    """
+    with open(page_path) as f:
+        page = f.read()
+    rendered = page_with(page, render(artifact))
+    if rendered is None:
+        return ["%s has no conformance block to write into" % _label(page_path, "README.md")]
+    problems = check(rendered, artifact, corpus, floor)
+    if problems:
+        return problems
+    os.makedirs(os.path.dirname(artifact_path) or ".", exist_ok=True)
+    write_artifact(artifact, artifact_path)
+    with open(page_path, "w") as f:
+        f.write(rendered)
+    return None
+
+
 def page_with(page, block):
     start = page.find(BEGIN)
     if start < 0:
@@ -835,6 +859,10 @@ def check(page_text, artifact, corpus=CORPUS, floor=None):
     if published.get("cases") != len(cases):
         problems.append("the corpus on disk holds %d cases and the artifact describes %s"
                         % (len(cases), published.get("cases")))
+    if page_text.count(BEGIN) != 1 or page_text.count(END) != 1:
+        problems.append("README.md carries %d conformance blocks and %d ends: the block is re-derived once, and a "
+                        "second copy is a stale copy that nothing checks"
+                        % (page_text.count(BEGIN), page_text.count(END)))
     block_start, block_end = block_of(page_text)
     rendered = render(artifact)
     if page_text[block_start:block_end].strip("\n") != rendered:
@@ -979,6 +1007,12 @@ def write_artifact(artifact, path):
         f.write("\n")
 
 
+def _label(path, fallback):
+    """A file named the way the reader can find it, in a message about that file."""
+    rel = os.path.relpath(path, ROOT)
+    return fallback if rel.startswith("..") else rel
+
+
 def load_json(path, what, missing=NoArtifact):
     """Read one JSON object, and refuse anything that is not an object.
 
@@ -996,24 +1030,19 @@ def load_json(path, what, missing=NoArtifact):
 
 
 def load_floor(path=FLOOR):
-    floor = load_json(path, "conformance/floor.json", missing=NoSubject)
+    what = _label(path, "conformance/floor.json")
+    floor = load_json(path, what, missing=NoSubject)
     for key in ("min_cases", "min_passed"):
-        if not isinstance(floor.get(key), int):
-            raise NoSubject("conformance/floor.json declares no integer `%s`: a floor with no rung is not a floor" % key)
+        if type(floor.get(key)) is not int:
+            raise NoSubject("%s declares no integer `%s`: a floor with no rung is not a floor" % (what, key))
     seen = set()
     for entry in floor.get("failed_exempt") or []:
         if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
                 or not isinstance(entry.get("reason"), str) or not entry["reason"]:
-            raise NoSubject("conformance/floor.json exempts %r: every exemption must name its case and its reason"
-                            % (entry,))
+            raise NoSubject("%s exempts %r: every exemption must name its case and its reason" % (what, entry))
         if entry["case"] in seen:
-            raise NoSubject("conformance/floor.json exempts %s twice: the second entry would win silently"
-                            % entry["case"])
+            raise NoSubject("%s exempts %s twice: the second entry would win silently" % (what, entry["case"]))
         seen.add(entry["case"])
-        # A reason is what keeps the exemption from covering the whole file.
-        if not isinstance(entry.get("reason"), str) or not entry["reason"]:
-            raise NoSubject("conformance/floor.json exempts %s with no `reason`: an exemption without one covers "
-                            "every failure of that case, including a miscompile" % entry["case"])
     return floor
 
 
@@ -1041,20 +1070,14 @@ def main(argv=None):
             # with nothing built.
             committed = None
             if args.gate:
-                committed = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
+                committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")))
             artifact = measure(args.corpus, args.bustyc)
             floor = load_floor(args.floor)
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"])
             if args.write:
-                os.makedirs(os.path.dirname(args.artifact), exist_ok=True)
-                write_artifact(artifact, args.artifact)
-                with open(args.page) as f:
-                    page = f.read()
-                rendered = page_with(page, render(artifact))
-                if rendered is None:
-                    return report(False, ["README.md has no conformance block to write into"], text=args.text)
-                with open(args.page, "w") as f:
-                    f.write(rendered)
+                problems = persist(artifact, args.page, args.artifact, args.corpus, floor)
+                if problems:
+                    return report(False, problems, artifact, text=args.text)
                 # The artifact records reality whether or not the floor is met; the
                 # exit says which, so a run that lost a case cannot look green.
                 return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text)
@@ -1087,7 +1110,7 @@ def main(argv=None):
             print(json.dumps(artifact, indent=2))
             return 0
 
-        artifact = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
+        artifact = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")))
         floor = load_floor(args.floor)
         artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"]))
         try:

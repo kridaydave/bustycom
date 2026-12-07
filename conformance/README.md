@@ -5,7 +5,8 @@ Does busty produce the same program as rustc, on the same source? Every case in
 case twice — once with the system `rustc`, once with `bustyc` behind `RUSTC=` — and
 running both executables.
 
-Adding a case is adding a file. `corpus/<category>/<name>.rs` is one crate source
+Adding a case is adding a file, and raising `min_cases` to the new count in the same
+commit — the floor is exact in both directions. `corpus/<category>/<name>.rs` is one crate source
 with a header of `// key = value` lines above a `// ---` line:
 
 ```rust
@@ -56,7 +57,7 @@ line here, not an override buried in the runner.
 - **`refuse`** — the angle rustc accepts and busty does not implement yet. busty
   must stop with the coded diagnostic in `code` and emit nothing. That is a
   `refused`: a result, not a failure, and never counted as a pass. Every refusal
-  this compiler can emit today is `BUSTY002`, so that is what all twenty `refuse`
+  this compiler can emit today is `BUSTY002`, so that is what every `refuse`
   cases declare; the `code` is pinned per case so that the first refusal with a
   code of its own is a change the corpus has to be told about, not one it absorbs.
 - **`error`** — the program is invalid and rustc rejects it with `rustc_code`
@@ -116,7 +117,13 @@ disagreement between the page and the artifact, an unmet floor, or a case file t
 does not parse; 4 when the committed scoreboard is missing or empty, so a caller can
 tell "regenerate the artifact" from "the gate failed".
 
-`--run` and `--write` are recordings of the corpus, not verdicts: they exit 0 whenever
-the run finished, even with a `failed` row in it, and 2 only when a case file does not
-parse or the compiler is missing. A caller that wants a red corpus to be a red exit
-code runs `--gate`.
+`--run` is a recording of the corpus, not a verdict: it exits 0 whenever the run finished,
+even with a `failed` row in it, and 2 only when a case file does not parse or the compiler
+is missing.
+
+`--write` records the same run in the artifact and the block. It proves the new page
+re-derives first, so a page that would not check leaves both files untouched (exit 2). With
+the page proved, it writes both and exits 0 when the floor is met, 2 when it is not — the
+artifact still records a red corpus, because that is a fact to keep and the exit says so.
+
+A caller that wants a red corpus to be a red exit code runs `--gate`.

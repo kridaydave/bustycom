@@ -259,6 +259,11 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertIn("no such file", json.loads(result.stdout)["problems"][0].lower())
 
+    def test_a_bare_exit_token_is_told_to_be_an_integer(self):
+        with self.assertRaises(conformance.CaseError) as caught:
+            conformance.parse_value("exit", "zero")
+        self.assertIn("bare integer", str(caught.exception))
+
     def test_a_blank_line_inside_the_header_names_the_line_it_ended_on(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "blank.rs")
@@ -383,6 +388,13 @@ class GateTest(unittest.TestCase):
         live["gate"] = {"min_cases": 1, "min_passed": 1, "failed_exempt": [], "ok": True}
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "`gate` block")
 
+    def test_the_gate_applies_the_floor_it_is_given(self):
+        """Delete the `gate_of` call in `gate()` and this fails while the rest stays green."""
+        live = self.artifact([self.row("a"), self.row("b")])
+        floor = self.floor(live)
+        floor["min_passed"] = 3
+        self.assert_fails_with(conformance.gate(live, live, floor), "the floor is 3")
+
     def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
         rows = [self.row("a"), {"case": "b", "category": "errors", "kind": "error",
                                 "verdict": "failed", "reason": "corpus-invalid",
@@ -409,6 +421,11 @@ class ArtifactTest(unittest.TestCase):
     def floor(self):
         with open(os.path.join(ROOT, "conformance", "floor.json")) as f:
             return json.load(f)
+
+    def test_a_second_copy_of_the_block_fails_the_check(self):
+        page = self.page()
+        problems = conformance.check(page + "\n" + page, self.artifact(), floor=self.floor())
+        self.assertTrue(any("conformance blocks" in problem for problem in problems), problems)
 
     def test_a_published_rung_that_moves_fails_the_check(self):
         for field in ("min_passed", "min_cases"):
@@ -527,6 +544,43 @@ class WiringTest(unittest.TestCase):
         finally:
             conformance.build = original
         self.assertEqual(seen, [None, "/build/bustyc"])
+
+
+class WriteTest(unittest.TestCase):
+    """`persist()` replaces the artifact and the page together or leaves both alone.
+
+    The artifact used to be written before the page was validated, so a page the
+    check rejects cost the committed scoreboard its rows.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.page = os.path.join(self.dir, "README.md")
+        self.artifact_path = os.path.join(self.dir, "scoreboard.json")
+        shutil.copy(PAGE, self.page)
+        with open(ARTIFACT) as f:
+            self.artifact = json.load(f)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def test_a_page_that_does_not_rederive_leaves_the_artifact_untouched(self):
+        with open(self.artifact_path, "w") as f:
+            f.write("committed\n")
+        broken = json.loads(json.dumps(self.artifact))
+        broken["totals"]["cases"] += 1
+        problems = conformance.persist(broken, self.page, self.artifact_path, CORPUS,
+                                       conformance.load_floor())
+        self.assertTrue(problems)
+        with open(self.artifact_path) as f:
+            self.assertEqual(f.read(), "committed\n")
+
+    def test_a_page_that_rederives_is_written_with_the_artifact(self):
+        problems = conformance.persist(self.artifact, self.page, self.artifact_path, CORPUS,
+                                       conformance.load_floor())
+        self.assertIsNone(problems)
+        with open(self.artifact_path) as f:
+            self.assertEqual(json.load(f)["subject"], self.artifact["subject"])
 
 
 class VerdictTest(unittest.TestCase):
@@ -701,6 +755,17 @@ class FloorTest(unittest.TestCase):
                 conformance.load_floor(path)
         finally:
             os.unlink(path)
+
+    def test_a_boolean_is_not_a_rung(self):
+        for rung in ({"min_cases": True, "min_passed": 1}, {"min_cases": 1, "min_passed": False}):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(rung, f)
+                path = f.name
+            try:
+                with self.assertRaises(conformance.NoSubject):
+                    conformance.load_floor(path)
+            finally:
+                os.unlink(path)
 
     def test_a_corpus_bigger_than_the_rung_fails_until_the_floor_is_raised(self):
         """min_cases is exact both ways, or case 32 is deleteable in silence."""
