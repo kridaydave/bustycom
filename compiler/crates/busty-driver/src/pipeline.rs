@@ -1450,7 +1450,7 @@ mod tests {
             let inv = inv_for(&path, "--emit=metadata");
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = &s.diags.items()[0];
+            let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains("variadic"), "{source}: {}", first.message);
         }
@@ -1598,7 +1598,7 @@ mod tests {
             let inv = inv_for(&path, "--emit=metadata");
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = &s.diags.items()[0];
+            let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
@@ -1612,7 +1612,7 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        assert_eq!(s.diags.items()[0].code, Some(Code::DUPLICATE_DEFINITION));
+        assert_eq!(first_error(&s).code, Some(Code::DUPLICATE_DEFINITION));
     }
 
     /// A derive with nothing linked to expand it is a missing dependency, refused
@@ -1639,7 +1639,7 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        let first = &s.diags.items()[0];
+        let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
         assert!(first.message.contains("`enum` item"), "{}", first.message);
         assert_eq!(s.store.counts().defs, 2, "the item still has its row in the store");
