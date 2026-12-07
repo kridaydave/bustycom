@@ -1,0 +1,64 @@
+{
+  "name": "forge",
+  "notes": "The same rustc on both arms, one flag different: the artefact comparison is a backend swap, not a compiler swap. RUSTC names scripts/forge_rustc.sh, which execs rustc 1.99.1 with -Zcodegen-backend=<pinned forge plugin>. The rustc arm runs rustc 1.99.1 unmodified on the same rungs, same crate, same source fingerprint.",
+  "compiler": {
+    "env": "RUSTC",
+    "default": "experiments/forge/scripts/forge_rustc.sh",
+    "toolchain": "1.99.1"
+  },
+  "pin": {
+    "release": "v0.1.6",
+    "release_commit": "e137e6c5d8e50e07982987e643af1f3994797a68",
+    "plugin_sha256": "4d55384fa114ef3662a46f26177e0f0a6eef403cecb9119b014164c93a23623f",
+    "rustc": "1.99.1",
+    "rustc_commit": "58cf8f9c3"
+  },
+  "rungs": [
+    {
+      "id": "tier-10k",
+      "kind": "fixture",
+      "tier": "10k",
+      "lines": 10000,
+      "timeout_s": 600,
+      "min_bytes": 4000000
+    },
+    {
+      "id": "tier-50k",
+      "kind": "fixture",
+      "lines": 50000,
+      "timeout_s": 900,
+      "min_bytes": 20000000
+    },
+    {
+      "id": "tier-100k",
+      "kind": "fixture",
+      "tier": "100k",
+      "lines": 100000,
+      "timeout_s": 1800,
+      "min_bytes": 40000000
+    },
+    {
+      "id": "tier-250k",
+      "kind": "fixture",
+      "lines": 250000,
+      "timeout_s": 2400,
+      "min_bytes": 100000000
+    },
+    {
+      "id": "tier-500k",
+      "kind": "fixture",
+      "tier": "500k",
+      "lines": 500000,
+      "timeout_s": 3600,
+      "min_bytes": 200000000
+    },
+    {
+      "id": "tier-1m",
+      "kind": "fixture",
+      "tier": "1m",
+      "lines": 1000000,
+      "timeout_s": 5400,
+      "min_bytes": 400000000
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "experiment": "forge-hello",
+  "runs": [
+    {
+      "host": "ci",
+      "source_sha256": "4090b6c0100804b0b7191486e61bb3689c567ff47ab16b0c64740710283252bd",
+      "source": "results/ci-hello.rs",
+      "arms": {
+        "rustc": {
+          "exit": 0,
+          "wall_s": 0.1,
+          "cpu_s": 0.06,
+          "ru_maxrss_kb": 184108,
+          "peaks": {
+            "tree_pss_kb": 164314,
+            "sum_vmhwm_kb": 257532
+          },
+          "samples": 18,
+          "exe_bytes": 4537872,
+          "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+          "identity": {
+            "arm": "rustc",
+            "release": "1.99.1",
+            "commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+            "host": "x86_64-unknown-linux-gnu",
+            "rustc": "rustc"
+          }
+        },
+        "forge": {
+          "exit": 0,
+          "wall_s": 0.05,
+          "cpu_s": 0.05,
+          "ru_maxrss_kb": 181156,
+          "peaks": {
+            "tree_pss_kb": 173152,
+            "sum_vmhwm_kb": 249264
+          },
+          "samples": 14,
+          "exe_bytes": 4537880,
+          "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+          "identity": {
+            "arm": "forge",
+            "release": "1.99.1",
+            "commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+            "host": "x86_64-unknown-linux-gnu",
+            "rustc": "/home/runner/work/bustycom/bustycom/experiments/forge/scripts/forge_rustc.sh",
+            "wrapper_sha256": "2ef70470003018301b1362fafe78a4ba976be4134de8467683e348ad9e2b9c76",
+            "codegen_backend": "/home/runner/.capy/work/forge/v0.1.6/backend/1.99.1/librustc_codegen_forge.so",
+            "plugin_sha256": "4d55384fa114ef3662a46f26177e0f0a6eef403cecb9119b014164c93a23623f"
+          }
+        }
+      }
+    }
+  ]
+}

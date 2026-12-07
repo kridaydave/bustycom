@@ -1,0 +1,136 @@
+name: forge
+
+# Forge's swapped codegen backend on the denominator's ladder, both arms on one
+# runner so the pair is measured against the same box in the same session:
+# rustc 1.99.1 as it ships, and the same rustc with -Zcodegen-backend pointing
+# at the pinned forge plugin.
+#
+# The 500k and 1m rungs live here because they do not fit on the measurement
+# device (the denominator page's host-fit block says which rungs are CI-only and
+# why). The artifact this job uploads is the one the pull request that added it
+# names in its body; the committed page is rendered from the merged device + CI
+# artifact, never from a green check.
+on:
+  pull_request:
+    paths:
+      - 'experiments/forge/**'
+      - 'experiments/denominator/scripts/measure.py'
+      - 'harness/core/fixture.py'
+      - 'harness/core/sampler.py'
+      - 'fixtures/tiers.json'
+  workflow_dispatch:
+    inputs:
+      rungs:
+        description: 'comma separated rungs, or all'
+        default: 'all'
+        required: false
+      phase_tiers:
+        description: 'instrumented tiers for the codegen split'
+        default: '250k,1m'
+        required: false
+
+concurrency:
+  group: forge-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    # Twelve clean compiles (six rungs x two arms), two of them at 1M, plus two
+    # instrumented 1M runs for the codegen split.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # The toolchain forge v0.1.6 ships a backend for, and the one both
+          # arms run: the backend is version-locked to rustc's private ABI.
+          toolchain: 1.99.1
+
+      - name: Install GNU time (the /usr/bin/time -v cross-check)
+        run: sudo apt-get update -qq && sudo apt-get install -y time
+
+      - name: Pin and install forge
+        # Release archive plus the release's own SHA256SUMS, checked against
+        # pin.json as well. Their install.sh is not used: it also installs a
+        # toolchain and runs `forge setup`, which a codegen backend does not need.
+        run: |
+          ./experiments/forge/scripts/fetch.sh | tee forge-install.json
+          ./experiments/forge/scripts/forge_rustc.sh -V
+
+      - name: Ask the host
+        run: |
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          ./busty doctor --json | tee doctor.json
+
+      - name: Measure both arms on every rung, clean, under the tree sampler
+        env:
+          RUNGS: ${{ github.event.inputs.rungs || 'all' }}
+        run: |
+          python3 experiments/forge/scripts/forge_measure.py run \
+            --rungs "$RUNGS" --merge --work "$RUNNER_TEMP/forge" --progress
+
+      - name: Split the peak at codegen_crate, both arms
+        # The decomposition needs a quiet host more than the peaks do: it compares
+        # two readings of one front half, and at load 24 on the device those two
+        # readings differed by 9.2%. Here they are taken back to back on an idle
+        # runner, medians of two `-Zno-codegen` reps per arm.
+        env:
+          PHASE_TIERS: ${{ github.event.inputs.phase_tiers || '250k,1m' }}
+        run: |
+          python3 experiments/forge/scripts/phase.py run \
+            --tiers "$PHASE_TIERS" --merge --work "$RUNNER_TEMP/forge-phases"
+
+      - name: Hello scale, for the byte and CPU claims
+        run: python3 experiments/forge/scripts/hello.py run --merge
+
+      - name: Gate the artifacts against their own curves
+        # Every rung measured on both arms, both peak bases non-zero, each peak
+        # equal to the maximum of the curve the artifact names, the two arms on
+        # one source fingerprint and one flag list, and the plugin the artifact
+        # names equal to pin.json's. An artifact with no rungs exits 2 here.
+        run: |
+          python3 experiments/forge/scripts/forge_measure.py check --no-readme --require-new
+
+      - name: Name the rungs this run measured
+        if: always()
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os
+          p = "experiments/forge/results/forge.json"
+          if not os.path.exists(p):
+              print("no artifact was written"); raise SystemExit(0)
+          a = json.load(open(p))
+          print("| rung | lines | rustc tree PSS (MiB) | forge tree PSS (MiB) | rustc CPU (s) | forge CPU (s) |")
+          print("|---|---:|---:|---:|---:|---:|")
+          for r in a["rungs"]:
+              arms = r.get("arms") or {}
+              if not any((x or {}).get("measured_in_this_run") for x in arms.values()):
+                  continue
+              if "rustc" not in arms or "forge" not in arms:
+                  continue
+              u, f = arms["rustc"], arms["forge"]
+              print(f"| {r['id']} | {r.get('lines') or ''} | "
+                    f"{u['derived']['tree_pss_mib']} | {f['derived']['tree_pss_mib']} | "
+                    f"{u.get('cpu_s')} | {f.get('cpu_s')} |")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        # Even when the gate above fails: the artifact is the evidence, and a
+        # failing gate with no artifact is a claim nobody can open.
+        if: always()
+        with:
+          name: forge-${{ github.run_id }}
+          path: |
+            experiments/forge/results/*.json
+            experiments/forge/curves/
+            experiments/forge/passes/
+            forge-install.json
+            doctor.json
+          retention-days: 30

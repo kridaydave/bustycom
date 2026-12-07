@@ -1,0 +1,18 @@
+{
+  "name": "forge",
+  "url": "https://github.com/0xtlt/forge",
+  "release": "v0.1.6",
+  "release_commit": "e137e6c5d8e50e07982987e643af1f3994797a68",
+  "built_at": "2026-12-07T08:49:32Z",
+  "installed": "2026-12-07",
+  "method": "release archive: forge-v0.1.6-x86_64-unknown-linux-gnu.tar.gz from the GitHub release, sha256 checked against SHA256SUMS.txt from the same release, extracted to $FORGE_HOME (scripts/fetch.sh). Their install.sh was not run: it also installs a rustup toolchain and runs `forge setup`, and neither is needed to load a codegen backend.",
+  "archive": "forge-v0.1.6-x86_64-unknown-linux-gnu.tar.gz",
+  "archive_sha256": "41a3f275da80c9a5a87755299fa7ad5703e27017c4384a344cfca103750acf4b",
+  "plugin": "backend/1.99.1/librustc_codegen_forge.so",
+  "plugin_sha256": "4d55384fa114ef3662a46f26177e0f0a6eef403cecb9119b014164c93a23623f",
+  "rustc": "1.99.1",
+  "rustc_commit": "58cf8f9c3",
+  "rustc_llvm": "23.1.1",
+  "why_this_release": "v0.1.6 is the newest stable release at the time of measurement and the last one on disk when the work started; the release ships backends for rustc 1.100.1, 1.99.1 and nightly-2026-11-13, and 1.99.1 is the closest to the 1.97.1 the committed denominator page is measured on. Both arms of the comparison are measured on 1.99.1, so the backend's toolchain lock is not a difference between them.",
+  "wrapper": "scripts/forge_rustc.sh — the same rustc, one flag different: -Zcodegen-backend=<plugin>. RUSTC_BOOTSTRAP=1 is what lets a stable rustc accept the flag, and it is in their documented path too."
+}

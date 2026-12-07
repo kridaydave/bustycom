@@ -41,16 +41,6 @@ measure = _load("pipeline_measure", "measure.py")
 check_render = _load("pipeline_check_render", "check_render.py")
 
 
-# A range separator may be a hyphen, an en dash or an em dash: the number is the
-# claim, the punctuation is not, and the page is free to spell it any of the three.
-_DEAD_DASHES = str.maketrans({chr(0x2013): "-", chr(0x2014): "-", chr(0x2212): "-"})
-
-
-def by_value(text):
-    """Whitespace collapsed and every dash normalised, for comparing two writings."""
-    return " ".join(text.translate(_DEAD_DASHES).split())
-
-
 def root_budget_problems(text, data):
     """The repo README's two budget bullets are a third publication of these
     figures, and no other check reads them. They are derived here the same way."""
@@ -67,8 +57,7 @@ def root_budget_problems(text, data):
     want = ["**%.2f MB**" % join_mb, "**%.2f MB**" % fresh_mb,
             "**%.2f MB over and %.2f MB under**" % (over, under),
             "ingest+lower alone is %.2f MB" % ingest_mb]
-    seen = by_value(text)
-    return [w for w in want if by_value(w) not in seen]
+    return [w for w in want if w not in text]
 
 
 class PipelineClaims(unittest.TestCase):
