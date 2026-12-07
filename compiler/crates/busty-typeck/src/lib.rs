@@ -674,6 +674,29 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// The instantiation a template and a tuple of arguments name, or `None` with
+    /// the reason reported: an infinite type (`E0072`), a chain that never ends, or
+    /// an argument that breaks one of the template's bounds (`E0277`).
+    fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
+        for (arg, bound) in self.res.broken_bounds(template, args) {
+            let trait_name = self.res.trait_name(self.store, bound);
+            let arg_name = self.res.ty_name(arg);
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+            );
+            return None;
+        }
+        match self.res.instantiate(self.store, template, args) {
+            Some(clone) => Some(clone),
+            None => {
+                busty_resolve::report_instantiation_failure(self.store, self.res, template, span, self.diags);
+                None
+            }
+        }
+    }
+
     /// The type a name in type position stands for: `Self` in a method body, a
     /// parameter of the body's own item, or a type this crate declares.
     fn type_path(&mut self, name: &str, span: Span) -> Result<Ty, ()> {
@@ -1029,7 +1052,7 @@ impl<'a> Checker<'a> {
                 for arg in args {
                     concrete.push(self.ty_of(arg, span)?);
                 }
-                self.res.instantiate(self.store, def, &concrete).map(Ty::Adt)
+                self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
             }
             TySrc::Ref { mutable, of } => match self.ty_of_ref(of, span) {
                 Some(def) => Some(Ty::Ref { def, mutable: *mutable }),
@@ -1362,11 +1385,12 @@ impl<'a> Checker<'a> {
         if let Some(variant) = self.variant_of(def, item) {
             return self.check_variant_ctor(def, inst, variant, args, span);
         }
-        let Some(method) = self.res.method(self_ty, item).cloned() else {
+        // An associated function is a candidate with no receiver; a method reached
+        // through `::` is rustc's "it is a method and needs a receiver".
+        let Some((method, _)) = self.applicable_method(self_ty, item, callee_span, false) else {
             // An associated constant used as a call is not callable, and a name
             // that is not there is rustc's E0599 either way.
-            if let Some(constant) = self.res.const_by_name(self_ty, item).cloned() {
-                let _ = constant;
+            if self.res.const_by_name(self_ty, item).is_some() {
                 self.diags.error(
                     Code::NOT_CALLABLE,
                     callee_span,
@@ -1401,12 +1425,50 @@ impl<'a> Checker<'a> {
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
+    /// The method `name` on `ty` that actually applies, with the instantiation it is
+    /// called at. Two impls of one trait on two instantiations of one type share a
+    /// head, so the first candidate is not necessarily the answer: each one's self
+    /// type is unified against the receiver, and a candidate that does not fit has
+    /// the type variables it touched put back before the next one is tried.
+    fn applicable_method(
+        &mut self,
+        ty: Ty,
+        name: &str,
+        span: Span,
+        needs_receiver: bool,
+    ) -> Option<(busty_resolve::Method, Vec<Ty>)> {
+        for method in self.res.candidates(ty, name) {
+            if method.receiver.is_some() != needs_receiver {
+                continue;
+            }
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let inst = self.instance_of(&method, ty, span);
+            // A bare template type name carries no arguments to match against
+            // (`Outer::wrap(7)` names `Outer`, not `Outer<i64>`): its head is all
+            // the lookup has, which is what it matched on.
+            if matches!(self.representative(ty), Ty::Adt(_)) {
+                return Some((method, inst));
+            }
+            let expected = self.res.subst_shape(method.self_ty, &inst);
+            if self.unify(ty, expected).is_some() {
+                return Some((method, inst));
+            }
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+        }
+        None
+    }
+
     /// The instantiation arguments a call through `self_ty` uses: the arguments the
     /// type already carries, or one open generic per impl parameter for a call that
     /// has only a bare type name to go on.
     fn instance_of(&mut self, method: &busty_resolve::Method, self_ty: Ty, span: Span) -> Vec<Ty> {
+        if method.impl_params.is_empty() {
+            return Vec::new();
+        }
         let known = self.args_of(self_ty);
-        if !known.is_empty() || method.impl_params.is_empty() {
+        if !known.is_empty() {
             return known;
         }
         method.impl_params.iter().map(|_| self.fresh_generic(span)).collect()
@@ -1529,7 +1591,7 @@ impl<'a> Checker<'a> {
             Ty::AppRef { app, .. } => Ty::App(app),
             other => other,
         };
-        let Some(method) = self.res.method(base_ty, name).cloned() else {
+        let Some((method, inst)) = self.applicable_method(base_ty, name, span, true) else {
             self.diags.error(
                 Code::NO_METHOD,
                 name_span,
@@ -1551,26 +1613,6 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
-        // The instantiation a method is called at: the receiver's own arguments,
-        // which is what `wrap.show()` on `Wrap<i32>` runs.
-        let inst = self.instance_of(&method, base_ty, span);
-        // The impl's own self type, at those arguments, has to be the receiver's
-        // type: `impl Show for Wrap<i64>` applies to `Wrap<i64>` and not to
-        // `Wrap<bool>`, and unifying the two is also what infers an open argument
-        // from an impl — `Wrap { v: 4 }.show()` settles `T` on the only `Show`
-        // impl there is.
-        let expected_receiver = self.res.subst_shape(method.self_ty, &inst);
-        if self.unify(base_ty, expected_receiver).is_none() {
-            self.diags.error(
-                Code::NO_METHOD,
-                name_span,
-                format!(
-                    "no method named `{name}` found for {} in the current scope",
-                    self.res.type_kind_name(base_ty)
-                ),
-            );
-            return Err(());
-        }
         let shape = self.shape_of_sig(&method.sig, &inst);
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
@@ -2423,7 +2465,7 @@ impl<'a> Checker<'a> {
                             return Ok(TExpr { ty, span, kind });
                         }
                         // `Point::new` used as a value is a function pointer.
-                        if self.res.method(path_ty, &name).is_some() {
+                        if self.res.any_named(path_ty, &name) {
                             refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
                             return Err(());
                         }
@@ -2957,6 +2999,7 @@ fn finalize_body(
         reachable: true,
         lints,
         reported: Vec::new(),
+        span: Span::DUMMY,
     };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
@@ -2979,6 +3022,9 @@ struct Finalize<'a> {
     /// The generic variables already reported, so one unresolved call is one
     /// E0282 rather than one per place its type was read.
     reported: Vec<u32>,
+    /// The expression being walked, which is the span a materialisation that
+    /// cannot be built is reported at.
+    span: Span,
     diags: &'a mut Diags,
     ok: bool,
     /// The value of each binding the folder knows, by `LocalId`.
@@ -3045,9 +3091,24 @@ impl Finalize<'_> {
             Ty::App(id) => {
                 let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
+                for (arg, bound) in self.res.broken_bounds(def, &args) {
+                    let trait_name = self.res.trait_name(self.store, bound);
+                    let arg_name = self.res.ty_name(arg);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        self.span,
+                        format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+                    );
+                    self.ok = false;
+                    return ty;
+                }
                 match self.res.instantiate(self.store, def, &args) {
                     Some(clone) => Ty::Adt(clone),
-                    None => ty,
+                    None => {
+                        busty_resolve::report_instantiation_failure(self.store, self.res, def, self.span, self.diags);
+                        self.ok = false;
+                        ty
+                    }
                 }
             }
             Ty::GenRef { var, mutable } => match self.resolve(Ty::GenVar(var)) {
@@ -3106,11 +3167,7 @@ impl Finalize<'_> {
                 inst.clear();
             }
             None => {
-                self.diags.error(
-                    Code::NOT_BUILT,
-                    span,
-                    format!("def {callee} could not be instantiated: registration and the checker disagree on its parameters"),
-                );
+                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, span, self.diags);
                 self.ok = false;
             }
         }
@@ -3330,6 +3387,7 @@ impl Finalize<'_> {
     }
 
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
+        self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
         match &mut expr.kind {
             TExprKind::Int(value) => {

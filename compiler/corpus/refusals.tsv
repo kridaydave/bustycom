@@ -91,3 +91,5 @@ pattern_shadow_tuple_struct.rs	E0530	match bindings cannot shadow tuple structs
 struct_variant_as_value.rs	E0533	expected value, found struct variant `E::V`
 pattern_struct_variant.rs	E0533	found struct variant `E::V`
 enum_void_as_value.rs	E0423	expected value, found enum `Void`
+generic_recursive_type.rs	E0072	recursive type
+instantiation_limit.rs	BUSTY005	reached the recursion limit

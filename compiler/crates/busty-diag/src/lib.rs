@@ -226,6 +226,11 @@ impl Code {
     pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
     /// An `impl` that does not provide every item its trait declares.
     pub const MISSING_TRAIT_ITEM: Code = Code("E0046");
+    /// An instantiation chain that never ends: a generic that asks for a new
+    /// instantiation of itself at every step. rustc reports the same condition
+    /// uncoded ("reached the recursion limit while instantiating"); a build system
+    /// classifies on a code, so this build has one.
+    pub const INSTANTIATION_LIMIT: Code = Code("BUSTY005");
     /// A generic argument nothing determines.
     pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
     /// A trait bound a call site does not satisfy. rustc's code, and the one a
@@ -248,8 +253,6 @@ impl Code {
     pub const MISSING_LIFETIME: Code = Code("E0106");
     /// One field name declared twice in a struct or a variant.
     pub const DUPLICATE_FIELD_DECL: Code = Code("E0124");
-    /// Two associated items of one type with one name.
-    pub const DUPLICATE_ITEM: Code = Code("E0592");
     /// A pattern that gives the wrong number of fields for the variant it names.
     pub const PATTERN_FIELD_COUNT: Code = Code("E0023");
     /// A unit pattern (`E::A`) naming a variant that carries fields.

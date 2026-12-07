@@ -639,10 +639,15 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.trace.push(Phase::Coherence);
     let coherence = build_coherence(&s.store, &resolution, &mut s.diags);
     // The index is the trait-impl surface: registration refuses an overlapping
-    // pair where it can see both (E0119), and the key it is built in is the store's
-    // type row. A crate with no trait impl has an empty index, which is the case
-    // every layer below this one had.
-    let _ = coherence.entries();
+    // pair (E0119), and the key it is built in is the store's type row. What this
+    // asserts is that the index and the store agree on which impls are trait impls
+    // — a disagreement would mean the pass is reading a different crate than
+    // registration wrote.
+    debug_assert_eq!(
+        coherence.entries(),
+        s.store.impls.iter().filter(|row| row.trait_ty != 0).count(),
+        "the coherence index and the store disagree on how many impls are trait impls"
+    );
     s.stamps.stamp(Phase::Coherence, &s.store);
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
@@ -671,20 +676,25 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // instantiation is its own def — so the work list starts with every
     // non-generic body and grows as call sites name the instantiations they need,
     // which is this pipeline's answer to monomorphisation.
-    let mut work: Vec<Job> = Vec::new();
+    // First in, first out: a body's instantiations are checked after the body
+    // that asked for them and before the ones later call sites ask for, which is
+    // the order the source reads and the order a reader fixes errors in.
+    let mut work: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
         if !resolution.params(owner).is_empty() {
             continue;
         }
-        work.push(Job { instance: owner, template: owner, body, args: Vec::new() });
+        work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), depth: 0 });
     }
     let mut position = 0usize;
-    while let Some(job) = work.pop() {
+    while let Some(job) = work.pop_front() {
         s.items_checked += 1;
-        // A body is taken out of the session when this is its only instantiation
-        // and cloned when it is not: a template is checked again for the next call
-        // site, and one body is resident at a time either way.
+        // A non-generic body is taken out of the session and dropped when its
+        // object exists. A *template* is cloned instead, because the next call site
+        // checks it again: its AST is therefore resident for the whole compilation,
+        // which is the one residency cost generics add and is stated in
+        // `docs/busty-compiler-architecture.md` rather than hidden here.
         // The parameter names lowering carried: read before the body is taken,
         // because a body taken out of its slot takes them with it.
         let Some(params) = s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()).map(|lowered| lowered.params.clone()) else {
@@ -723,6 +733,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             Some(template_ty) => resolution.subst_ty(&mut s.store, template_ty, &job.args),
             None => None,
         };
+        resolution.depth = job.depth;
         let checked = check_body(
             &mut s.store,
             &mut resolution,
@@ -744,7 +755,8 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // The instantiations this body asked for join the work list: the checker
         // created one clone def per (template, arguments) tuple and left its body
         // for this pass, so a call from a call is monomorphised the same way.
-        for (clone, template, args) in std::mem::take(&mut resolution.pending) {
+        for instance in std::mem::take(&mut resolution.pending) {
+            let template = instance.template;
             let Some(body) = (0..s.store.counts().bodies as busty_store::BodyId)
                 .find(|body| s.store.bodies.get(*body as usize).is_some_and(|row| row.owner == template))
             else {
@@ -755,7 +767,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 );
                 return finish(s, inv, input_path.as_deref());
             };
-            work.push(Job { instance: clone, template, body, args });
+            work.push_back(Job {
+                instance: instance.def,
+                template,
+                body,
+                args: instance.args,
+                depth: instance.depth,
+            });
         }
         let Some(mut mir) = busty_mir::build(&s.store, &checked, job.body, &mut s.diags) else {
             return finish(s, inv, input_path.as_deref());
@@ -940,6 +958,9 @@ struct Job {
     template: DefId,
     body: busty_store::BodyId,
     args: Vec<busty_store::Ty>,
+    /// How far this instantiation sits from the crate's own call sites, which is
+    /// what bounds a generic that instantiates itself.
+    depth: u32,
 }
 
 /// How deep a chain of derives may nest before its fixpoint is treated as

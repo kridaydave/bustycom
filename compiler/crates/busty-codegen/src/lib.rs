@@ -141,6 +141,21 @@ impl<'a> CodegenItem<'a> {
     }
 }
 
+/// Whether a type is one monomorphisation was supposed to have replaced.
+fn is_open(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Param(_)
+            | Ty::ParamRef { .. }
+            | Ty::App(_)
+            | Ty::AppRef { .. }
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+    )
+}
+
 /// One emitted object file's bytes.
 pub struct Object {
     pub name: String,
@@ -426,6 +441,16 @@ impl LlvmBackend {
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
     fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
+        // Monomorphisation replaces every parameter and every open application
+        // with the instantiation it names, so a body the checker finished holds no
+        // open type. One that does is this compiler's own bug, and it is refused
+        // here rather than emitted as the `i32` the type-name fallback would give:
+        // a wrong type is a wrong program, and a listener is worth more than it.
+        for ty in &item.mir.locals {
+            if is_open(*ty) {
+                return Err(format!("a body reached codegen with the open type `{}`, which no instantiation replaced", ty.name()));
+            }
+        }
         let mut ir = String::new();
         ir.push_str(&format!("; item {}\n", item.symbol));
         ir.push_str(&format!("source_filename = \"busty/{}\"\n", item.symbol));

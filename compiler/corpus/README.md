@@ -44,11 +44,11 @@ comparison. Neither is a discovery.
 | `p21_enums` | unit and payload variants, construction, `match` over a known set with bindings, `_`, integer literals and `bool` |
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
+| `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
 | `p27_self_match` | `match self` in an `&self` method, a match on a receiver field and on a borrow of a local |
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
-| `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -153,8 +153,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   dereference in this build, so nothing a `&i64` allows could be written.
 - **No prelude.** Only the traits a crate declares exist, and only the types it
   declares: `Box`, `Vec`, `Option`, `String` and `Drop` resolve to nothing, so a
-  program naming one is refused where rustc's prelude would have supplied it. A
-  tree therefore still needs an indirection this layer does not have.
+  program naming one is refused (`E0425` for the type, `E0405` for the trait) where
+  rustc's prelude would have supplied it. A tree therefore still needs an
+  indirection this layer does not have. **This divergence has no case in either
+  rig**: a `refuse` case may only carry `BUSTY002`, an `error` case must match a
+  code rustc emits, and rustc accepts these programs — so it is named here and
+  asserted nowhere, which is the debt this line is.
 - **Trait objects.** `dyn Trait` is refused by name (`BUSTY002`): it needs a vtable
   and a data pointer, a new object layout no other pass in this build agrees with.
   Dispatch here is static — one instantiation per concrete type.

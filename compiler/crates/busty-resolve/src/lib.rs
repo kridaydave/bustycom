@@ -156,6 +156,22 @@ pub struct ConstDef {
     pub span: Span,
 }
 
+/// One instantiation whose body the item pass still has to check.
+#[derive(Clone, Debug)]
+pub struct InstanceJob {
+    pub def: DefId,
+    pub template: DefId,
+    pub args: Vec<Ty>,
+    /// How far this body sits from the crate's own call sites.
+    pub depth: u32,
+}
+
+/// How many instantiations one body's chain may nest before the instantiation is
+/// refused: rustc's recursion limit, for the same reason. A generic that
+/// instantiates itself under a fresh type at every step has no last instantiation,
+/// and without a bound the item pass would walk it forever.
+pub const INSTANTIATION_DEPTH_LIMIT: u32 = 128;
+
 /// One instantiation: the clone a template produced for a tuple of arguments.
 #[derive(Clone, Debug)]
 pub struct InstRow {
@@ -192,9 +208,22 @@ pub struct Resolution {
     pub apps: Vec<(DefId, Vec<Ty>)>,
     /// The instantiation cache: a template and an argument tuple name one clone.
     clones: HashMap<(DefId, Vec<Ty>), DefId>,
-    /// Instances whose bodies are waiting for the item pass: the clone, its
-    /// template, and the arguments the body is checked under.
-    pub pending: Vec<(DefId, DefId, Vec<Ty>)>,
+    /// Instances whose bodies are waiting for the item pass.
+    pub pending: Vec<InstanceJob>,
+    /// How deep the body being checked sits in the instantiation chain: 0 for one
+    /// the crate calls directly, one more for each instantiation a body asks for.
+    /// The driver sets it per body; [`instantiate`](Resolution::instantiate) reads
+    /// it to bound a generic that instantiates itself.
+    pub depth: u32,
+    /// Whether the depth bound was reached. `instantiate` returns `None` there
+    /// without a span to report at, so the caller — which has one — says so.
+    pub recursion_limit: bool,
+    /// The templates currently being instantiated, so a type that contains itself
+    /// with no indirection is caught before its layout is an infinite walk.
+    building: Vec<DefId>,
+    /// The template whose instantiation turned out to be infinitely deep, once one
+    /// has: the type a caller reports as `E0072`.
+    pub infinite: Option<DefId>,
 }
 
 impl Resolution {
@@ -447,19 +476,31 @@ impl Resolution {
         }
     }
 
-    /// The inherent method or associated function `name` on `recv`, if the crate
-    /// has one. Inherent methods win over trait methods, which is rustc's rule and
-    /// the one a program depends on when both define `show`.
-    pub fn method(&self, recv: Ty, name: &str) -> Option<&Method> {
+    /// Every method or associated function named `name` whose self type's head is
+    /// `recv`'s, inherent ones first. The caller picks the first that *applies* —
+    /// one impl of a trait on two instantiations of a type share a head, and only
+    /// the impl whose self type is the receiver's answers for it.
+    pub fn candidates(&self, recv: Ty, name: &str) -> Vec<Method> {
         let head = self.head(recv);
-        self.methods
+        let mut found: Vec<Method> = self
+            .methods
             .iter()
-            .find(|method| method.trait_def.is_none() && self.head(method.self_ty) == head && method.name == name)
-            .or_else(|| {
-                self.methods
-                    .iter()
-                    .find(|method| method.trait_def.is_some() && self.head(method.self_ty) == head && method.name == name)
-            })
+            .filter(|method| method.trait_def.is_none() && self.head(method.self_ty) == head && method.name == name)
+            .cloned()
+            .collect();
+        found.extend(
+            self.methods
+                .iter()
+                .filter(|method| method.trait_def.is_some() && self.head(method.self_ty) == head && method.name == name)
+                .cloned(),
+        );
+        found
+    }
+
+    /// Whether any method of that name exists on the head of `recv`, for the
+    /// diagnostics that only need to know it is missing.
+    pub fn any_named(&self, recv: Ty, name: &str) -> bool {
+        !self.candidates(recv, name).is_empty()
     }
 
     /// One type's associated constant, inherent first.
@@ -481,20 +522,122 @@ impl Resolution {
         self.methods.iter().find(|method| method.def == method_def).map(|method| method.self_ty)
     }
 
-    /// Whether `ty` implements `trait_def`, through some impl in this crate. An
-    /// impl's own parameter bounds are obligations too — `impl<T: Show> Show for
-    /// Wrap<T>` applies to `Wrap<X>` only where `X: Show` — so they are followed
-    /// down the type's arguments rather than assumed.
+    /// Whether `ty` implements `trait_def`, through some impl in this crate. The
+    /// query is *matched* against each impl's self type, not compared by head: an
+    /// impl for `Wrap<i64>` does not answer for `Wrap<bool>`. An impl's own
+    /// parameter bounds are obligations too — `impl<T: Show> Show for Wrap<T>`
+    /// applies to `Wrap<X>` only where `X: Show` — and they are followed down the
+    /// argument the parameter took.
     pub fn implements(&self, ty: Ty, trait_def: DefId) -> bool {
         let ty = ty_matched(self, ty);
-        let head = self.head(ty);
         self.impls.iter().any(|header| {
-            header.trait_def == Some(trait_def)
-                && self.head(header.self_ty) == head
-                && header.params.iter().zip(self.inst_args(ty).unwrap_or_default().iter()).all(|(param, arg)| {
-                    param.bounds.iter().all(|bound| self.implements(*arg, *bound))
-                })
+            if header.trait_def != Some(trait_def) {
+                return false;
+            }
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            if !self.match_template(header.self_ty, ty, &mut binds) {
+                return false;
+            }
+            header.params.iter().enumerate().all(|(index, param)| {
+                let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
+                param.bounds.iter().all(|bound| self.implements(arg, *bound))
+            })
         })
+    }
+
+    /// Match a template type against a concrete one, recording what each of the
+    /// template's parameters stands for.
+    fn match_template(&self, template: Ty, actual: Ty, binds: &mut [Option<Ty>]) -> bool {
+        match template {
+            Ty::Param(index) => match binds.get(index as usize).copied().flatten() {
+                Some(bound) => bound == actual,
+                None => match binds.get_mut(index as usize) {
+                    Some(slot) => {
+                        *slot = Some(actual);
+                        true
+                    }
+                    None => false,
+                },
+            },
+            Ty::ParamRef { index, mutable } => match actual {
+                Ty::Ref { def, mutable: mutability } if mutability == mutable => match binds.get_mut(index as usize) {
+                    Some(slot @ None) => {
+                        *slot = Some(Ty::Adt(def));
+                        true
+                    }
+                    Some(Some(bound)) => *bound == Ty::Adt(def),
+                    None => false,
+                },
+                _ => false,
+            },
+            Ty::Adt(def) => match (self.decompose(Ty::Adt(def)), self.decompose(actual)) {
+                (Some((ours, our_args)), Some((theirs, their_args))) => {
+                    ours == theirs
+                        && our_args.len() == their_args.len()
+                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.match_template(*left, *right, binds))
+                }
+                _ => false,
+            },
+            Ty::Ref { def, mutable } => match actual {
+                Ty::Ref { def: theirs, mutable: mutability } if mutability == mutable => {
+                    self.match_template(Ty::Adt(def), Ty::Adt(theirs), binds)
+                }
+                _ => false,
+            },
+            other => other == actual,
+        }
+    }
+
+    /// Whether two impl self types can describe the same type: a parameter on
+    /// either side matches anything, which is what makes `Wrap<T>` and `Wrap<i64>`
+    /// an overlap while `Wrap<i64>` and `Wrap<bool>` are not.
+    pub fn overlaps(&self, one: Ty, other: Ty) -> bool {
+        self.matches_loose(one, other) && self.matches_loose(other, one)
+    }
+
+    fn matches_loose(&self, template: Ty, other: Ty) -> bool {
+        match template {
+            Ty::Param(_) => true,
+            Ty::ParamRef { mutable, .. } => match other {
+                Ty::Ref { mutable: theirs, .. } | Ty::AppRef { mutable: theirs, .. } => theirs == mutable,
+                _ => false,
+            },
+            Ty::Adt(def) => match (self.decompose(Ty::Adt(def)), self.decompose(other)) {
+                (Some((ours, our_args)), Some((theirs, their_args))) => {
+                    ours == theirs
+                        && our_args.len() == their_args.len()
+                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.matches_loose(*left, *right))
+                }
+                _ => false,
+            },
+            Ty::Ref { def, mutable } => match other {
+                Ty::Ref { def: theirs, mutable: mutability } if mutability == mutable => {
+                    self.matches_loose(Ty::Adt(def), Ty::Adt(theirs))
+                }
+                _ => false,
+            },
+            other_self => other_self == other,
+        }
+    }
+
+    /// The bounds an instantiation breaks: `(argument, trait)` for every parameter
+    /// of `template` whose argument is a concrete type that does not satisfy one of
+    /// its bounds. A template instantiated with parameters of its own (a signature
+    /// inside another template) has nothing to check yet, and says so by checking
+    /// nothing.
+    pub fn broken_bounds(&self, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId)> {
+        let mut broken = Vec::new();
+        for (param, arg) in self.params(template).iter().zip(args.iter()) {
+            if !closed(*arg) {
+                continue;
+            }
+            for bound in &param.bounds {
+                if !self.implements(*arg, *bound) {
+                    broken.push((*arg, *bound));
+                }
+            }
+        }
+        broken
     }
 
     /// The template a name's def is, for a method table lookup.
@@ -555,12 +698,40 @@ impl Resolution {
     /// or its fields substituted, and — for a function — a body waiting for the
     /// item pass.
     pub fn instantiate(&mut self, store: &mut Store, template: DefId, args: &[Ty]) -> Option<DefId> {
-        if args.is_empty() {
+        // A def with no parameters is its own instantiation: instantiating it
+        // again would clone a body for a tuple it does not have.
+        if args.is_empty() || self.params(template).is_empty() {
             return Some(template);
         }
         if let Some(found) = self.clones.get(&(template, args.to_vec())) {
             return Some(*found);
         }
+        // A chain of instantiations has to end: `fn f<T>(x: T) { f(Wrap { v: x }) }`
+        // asks for a new instantiation at every level, and there is no level that
+        // is not asking for another.
+        let depth = self.depth + 1;
+        if depth > INSTANTIATION_DEPTH_LIMIT {
+            self.recursion_limit = true;
+            return None;
+        }
+        // A type that contains itself with no indirection has no size. The layout
+        // pass catches it for a declaration whose field names its own template; a
+        // *generic* one names an instantiation of it, so the cycle is caught here,
+        // where the instantiation is what is being built.
+        if self.building.contains(&template) {
+            self.infinite = Some(template);
+            return None;
+        }
+        self.building.push(template);
+        let built = self.instantiate_uncached(store, template, args, depth);
+        self.building.pop();
+        let clone = built?;
+        self.instances.push(InstRow { def: clone, template, args: args.to_vec() });
+        self.clones.insert((template, args.to_vec()), clone);
+        Some(clone)
+    }
+
+    fn instantiate_uncached(&mut self, store: &mut Store, template: DefId, args: &[Ty], depth: u32) -> Option<DefId> {
         let row = store.defs.get(template as usize)?.clone();
         let clone = match row.kind {
             def_kind::FN | def_kind::METHOD => {
@@ -578,7 +749,7 @@ impl Resolution {
                     .map(|param| GenericParam { bounds: Vec::new(), ..param.clone() })
                     .collect();
                 self.generics.push((def, params));
-                self.pending.push((def, template, args.to_vec()));
+                self.pending.push(InstanceJob { def, template, args: args.to_vec(), depth });
                 def
             }
             def_kind::STRUCT | def_kind::ENUM => {
@@ -599,10 +770,17 @@ impl Resolution {
             }
             _ => return None,
         };
-        self.instances.push(InstRow { def: clone, template, args: args.to_vec() });
-        self.clones.insert((template, args.to_vec()), clone);
         Some(clone)
     }
+}
+
+/// Whether a type is closed enough for a bound to be checked against it: no
+/// parameter, no open application and no inference variable.
+fn closed(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) | Ty::Adt(_) | Ty::Ref { .. }
+    )
 }
 
 /// The type a match should compare heads of: a reference is its pointee's type
@@ -715,6 +893,10 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         apps: Vec::new(),
         clones: HashMap::new(),
         pending: Vec::new(),
+        depth: 0,
+        recursion_limit: false,
+        building: Vec::new(),
+        infinite: None,
     };
     if !externs.crates.is_empty() {
         diags.error(
@@ -859,15 +1041,58 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // 3. Resolve every field type now that the type namespace is complete, then
     //    compute every layout. A field naming a type that is not declared is
     //    rustc's E0412, not an "unsupported".
-    let mut resolved_adts: Vec<(DefId, AdtDef)> = Vec::new();
-    for (def, item) in &pending {
-        let params = res.params(*def).to_vec();
-        let scope = Scope { params: &params, self_ty: None };
-        if let Some(adt_def) = resolve_adt(store, &mut res, item, &scope, diags) {
-            resolved_adts.push((*def, adt_def));
+    // A field may name an instantiation of a type declared *below* it, and an
+    // instantiation needs that template's fields — so this runs to a fixpoint
+    // rather than in source order. A field that fails with a diagnostic has
+    // failed for good and is reported once; a field that fails silently was
+    // waiting for a template this pass has not reached yet, and is retried.
+    let mut remaining: Vec<(DefId, &PendingItem)> = pending
+        .iter()
+        .filter(|(_, item)| matches!(item, PendingItem::Struct(_) | PendingItem::Enum(_)))
+        .map(|(def, item)| (*def, item))
+        .collect();
+    while !remaining.is_empty() {
+        let mut next: Vec<(DefId, &PendingItem)> = Vec::new();
+        let mut resolved_any = false;
+        for (def, item) in remaining {
+            let params = res.params(def).to_vec();
+            let scope = Scope { params: &params, self_ty: None };
+            let mut scratch = Diags::new();
+            // A field that instantiates the type being declared is a type that
+            // contains itself with no indirection: the instantiation has to be
+            // built from fields that do not exist yet, which is the cycle.
+            res.building.push(def);
+            let resolved = resolve_adt(store, &mut res, item, &scope, &mut scratch);
+            res.building.pop();
+            match resolved {
+                Some(adt_def) => {
+                    res.adts.push((def, adt_def));
+                    resolved_any = true;
+                }
+                None if scratch.has_errors() => {
+                    for diagnostic in scratch.items() {
+                        diags.push(diagnostic.clone());
+                    }
+                }
+                None => next.push((def, item)),
+            }
         }
+        if next.is_empty() {
+            break;
+        }
+        if !resolved_any {
+            // Every one of them is waiting for something none of them provides.
+            for (def, _) in next {
+                diags.error(
+                    Code::NOT_BUILT,
+                    Span::DUMMY,
+                    format!("the fields of def {def} could not be resolved: a type they name is not available"),
+                );
+            }
+            break;
+        }
+        remaining = next;
     }
-    res.adts = resolved_adts;
     compute_layouts(&mut res.adts, &mut res.layouts, diags);
 
     // 4. Signatures, now that `Ty` can name a struct or an enum.
@@ -964,12 +1189,15 @@ fn generic_params(
                 BoundTree::Trait(name) => match res.lookup_trait(store, name) {
                     Some(trait_def) => bounds.push(trait_def.def),
                     None => {
+                        // The parameter is still registered, with the bounds that
+                        // resolved: losing it would turn one mistake into a second
+                        // complaint about a type the source did declare, and the
+                        // error above is the one that names the cause.
                         diags.error(
                             Code::TRAIT_NOT_FOUND,
                             param.span,
                             format!("cannot find trait `{name}` in this scope"),
                         );
-                        return None;
                     }
                 },
                 BoundTree::Unsupported(text) => {
@@ -1100,7 +1328,13 @@ fn ty_of(
             for arg in args {
                 concrete.push(ty_of(store, res, arg, scope, what, span, diags)?);
             }
-            res.instantiate(store, def, &concrete).map(Ty::Adt)
+            match res.instantiate(store, def, &concrete) {
+                Some(clone) => Some(Ty::Adt(clone)),
+                None => {
+                    report_instantiation_failure(store, res, def, span, diags);
+                    None
+                }
+            }
         }
         TySrc::Ref { mutable, of } => match ty_of(store, res, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
@@ -1124,6 +1358,41 @@ fn ty_of(
             None
         }
     }
+}
+
+/// Why an instantiation could not be built, in rustc's terms: a type that contains
+/// itself (`E0072`), an instantiation chain that never ends, or a bound its
+/// concrete argument does not satisfy (`E0277`).
+pub fn report_instantiation_failure(store: &Store, res: &Resolution, template: DefId, span: Span, diags: &mut Diags) {
+    if let Some(inner) = res.infinite {
+        let name = res.adt_name(inner).map(str::to_owned).unwrap_or_else(|| {
+            store.get_str(store.defs.get(inner as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("this type").to_owned()
+        });
+        diags.error(
+            Code::RECURSIVE_TYPE,
+            span,
+            format!(
+                "recursive type `{name}` has infinite size: it contains `{name}` by value, and this build has no indirection to size it"
+            ),
+        );
+        return;
+    }
+    if res.recursion_limit {
+        diags.error(
+            Code::INSTANTIATION_LIMIT,
+            span,
+            format!(
+                "reached the recursion limit while instantiating `{}`: a generic item that asks for a new instantiation of itself at every step has no last one (this build's limit is {INSTANTIATION_DEPTH_LIMIT})",
+                store.get_str(store.defs.get(template as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("a generic item")
+            ),
+        );
+        return;
+    }
+    diags.error(
+        Code::NOT_BUILT,
+        span,
+        format!("the instantiation of `{}` could not be built", res.adt_name(template).unwrap_or("a generic item")),
+    );
 }
 
 /// One struct or enum, with its fields resolved.
@@ -1546,9 +1815,10 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
         None => return,
     };
     if let Some(trait_def) = trait_def {
-        let trait_params = res.trait_of(trait_def).map(|t| t.name.clone()).unwrap_or_default();
-        let _ = trait_params;
-        if res.impls.iter().any(|header| header.trait_def == Some(trait_def) && res.head(header.self_ty) == res.head(self_ty)) {
+        // Two impls of one trait conflict when their self types can describe the
+        // same type: `impl Show for Wrap<T>` and `impl Show for Wrap<i64>` do,
+        // `impl Show for Wrap<i64>` and `impl Show for Wrap<bool>` do not.
+        if res.impls.iter().any(|header| header.trait_def == Some(trait_def) && res.overlaps(header.self_ty, self_ty)) {
             diags.error(
                 Code::CONFLICTING_IMPL,
                 span,
@@ -1609,9 +1879,12 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
     for f in &tree.methods {
         // A name is taken by a method of this type, in this block or in one
         // written above it: rustc's E0592 is about the type, not the block.
+        // A name is taken by an inherent method of a type that can be *this*
+        // type: `impl Pair<i64> { fn tag }` and `impl Pair<bool> { fn tag }` are
+        // two methods on two types, not one name twice.
         let taken = declared.iter().any(|name| name == &f.name)
             || res.methods.iter().any(|method| {
-                method.trait_def.is_none() && res.head(method.self_ty) == res.head(self_ty) && method.name == f.name
+                method.trait_def.is_none() && res.overlaps(method.self_ty, self_ty) && method.name == f.name
             });
         if taken {
             diags.error(
@@ -1743,7 +2016,7 @@ fn register_const(
         .any(|seen| seen.name == constant.name && seen.trait_def == trait_def && res.head(seen.self_ty) == res.head(self_ty))
     {
         diags.error(
-            Code::DUPLICATE_ITEM,
+            Code::DUPLICATE_METHOD,
             constant.name_span,
             format!("duplicate definitions with name `{}`", constant.name),
         );
