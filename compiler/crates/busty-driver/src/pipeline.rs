@@ -1004,12 +1004,12 @@ fn expand_one(
 /// Why an item is refused, in the sentence the diagnostic carries: the item's
 /// kind, and the macro that produced it when a macro did.
 fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
-    let what = match (&item.kind, &item.data) {
+    let (what, detail) = match (&item.kind, &item.data) {
         (busty_syntax::ItemKind::Fn, _)
         | (busty_syntax::ItemKind::MacroDef, _)
         | (busty_syntax::ItemKind::MacroCall, _) => return None,
         (busty_syntax::ItemKind::Struct, ItemData::Struct(structure)) => {
-            if structure.generics > 0 || structure.where_clause {
+            let shape = if structure.generics > 0 || structure.where_clause {
                 "a generic `struct`".to_owned()
             } else if structure.attrs > 0 {
                 "a `struct` with an attribute".to_owned()
@@ -1017,19 +1017,27 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
                 structure.fields.describe()
             } else {
                 return None;
-            }
+            };
+            // The refusal names the item kind first — `a `struct` item` is how the
+            // corpus's refusal table names this row — and the shape second, so a
+            // reader learns both what was met and why it is not compiled.
+            ("a `struct` item", Some(shape))
         }
-        _ => item.kind.describe().to_owned(),
+        _ => (item.kind.describe(), None),
     };
-    Some((
-        item.span,
-        match &item.origin {
-            Some(origin) => format!(
-                "{origin} produced {what}, which this build does not implement; only a function crate is compiled here"
-            ),
-            None => format!("{what} is not implemented in this build; only a function crate is compiled here"),
-        },
-    ))
+    let refused = match (&item.origin, detail) {
+        (Some(origin), Some(detail)) => format!(
+            "{origin} produced {what}, which this build does not implement: {detail} is only compiled as a unit struct"
+        ),
+        (None, Some(detail)) => {
+            format!("{what} is not implemented in this build: {detail} is only compiled as a unit struct")
+        }
+        (Some(origin), None) => format!(
+            "{origin} produced {what}, which this build does not implement; only a function crate is compiled here"
+        ),
+        (None, None) => format!("{what} is not implemented in this build; only a function crate is compiled here"),
+    };
+    Some((item.span, refused))
 }
 
 /// Lower one file's items into the store. Every item is a def; a function is also
