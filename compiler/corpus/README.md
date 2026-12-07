@@ -155,7 +155,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **Bounded, and the bound names the macro.** A chain of expansions bounded at
     rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
     token-volume budget are refused under `BUSTY004`, and the numbers live in
-    `compiler/crates/busty-syntax/src/lib.rs` rather than in this page:
+    `RECURSION_LIMIT` in `compiler/crates/busty-syntax/src/macro_rules.rs` and
+    the two per-crate budgets in `compiler/crates/busty-syntax/src/lib.rs`
+    rather than in this page:
     `refusals/macro_recursion_limit.rs` is a macro that expands to itself, and the
     token budget is the bound a macro that *duplicates* its arguments meets. rustc refuses the same program with an uncoded "recursion limit
     reached while expanding `echo!`", which is why this row carries this build's

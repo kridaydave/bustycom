@@ -495,13 +495,15 @@ fn match_from(
             match_from(rest, tokens, pos + 1, &bound, follow)
         }
         Matcher::Fragment { name, kind } => {
-            // A `tt`, `ident` or `lifetime` is one token tree and a `literal` is
-            // one or two, so their candidate lengths are known. A parsed fragment
+            // A `tt` or `ident` is one token tree, a `lifetime` is two (`'` and
+            // its name) and a `literal` is one or two, so their candidate lengths
+            // are known. A parsed fragment
             // takes any range, but only a range that ends where the rest of the
             // matcher can pick up is worth asking `syn` about: without that filter
             // a repetition of `expr` fragments is cubic in its element count.
             let ends: Vec<usize> = match kind {
-                Fragment::Tt | Fragment::Ident | Fragment::Lifetime => vec![pos + 1],
+                Fragment::Tt | Fragment::Ident => vec![pos + 1],
+                Fragment::Lifetime => vec![pos + 2],
                 Fragment::Literal => vec![pos + 2, pos + 1],
                 _ => candidate_ends(rest, tokens, pos, follow.clone()),
             };
@@ -949,15 +951,28 @@ impl Renamer {
                     }
                 }
                 Transcriber::Token(TokenTree::Ident(word)) => {
-                    // A name after `.` or `::` is a field, a method or a path
-                    // segment, and one before `:` is a field label or a type: none
-                    // of them is the binding, so none of them is renamed.
-                    let member = match at.checked_sub(1).and_then(|index| items.get(index)) {
-                        Some(Transcriber::Token(TokenTree::Punct(p))) => p.as_char() == '.' || p.as_char() == ':',
-                        _ => false,
+                    // Three positions where a word is not the binding and must not
+                    // be renamed: after `.` or `::` it is a field, a method or a
+                    // path segment; and when it opens a struct literal (`P { x: … }`)
+                    // it is a label. A bound name that *receives* a method call
+                    // (`x.go()`) or fills a field (`P { x: val }`) is none of these
+                    // and is renamed.
+                    let punctuation = |index: usize| match index.checked_sub(1).and_then(|back| items.get(back)) {
+                        Some(Transcriber::Token(TokenTree::Punct(p))) => Some((p.as_char(), p.spacing())),
+                        _ => None,
                     };
-                    let labelled = matches!(items.get(at + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' || p.as_char() == '.');
-                    let renamed = match member || labelled {
+                    let previous = punctuation(at);
+                    // `.name` is a field or method and `::name` a path segment; a
+                    // bare `name: value` is a struct-literal *value* and does get
+                    // renamed, while the label before the colon does not.
+                    let member = matches!(previous, Some(('.', _)))
+                        || matches!(previous, Some((':', proc_macro2::Spacing::Joint)));
+                    // A label opens a brace group's stream or follows a comma in
+                    // one, and the colon after it is never part of a `::`.
+                    let starts = previous.is_none() || matches!(previous, Some(('{', _)) | Some((',', _)));
+                    let label = starts
+                        && matches!(items.get(at + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Alone);
+                    let renamed = match member || label {
                         true => None,
                         false => scope.iter().rev().find(|(written, _)| written == &word.to_string()).map(|(_, fresh)| fresh.clone()),
                     };
@@ -1062,6 +1077,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_rewrites_a_bound_name_that_receives_or_fills() {
+        // The other half of the member rules: a bound name used as a receiver or
+        // as a field's value is a use of the binding, and has to move with it.
+        assert_eq!(
+            expand("macro_rules! m { ($s:expr) => {{ let x = $s; x.go() }} }", "s").unwrap(),
+            "{ let x__macro0_1 = s ; x__macro0_1 . go () }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { ($v:expr) => {{ let val = $v; P { n: val } }} }", "4").unwrap(),
+            "{ let val__macro0_1 = 4 ; P { n : val__macro0_1 } }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let x = P { n: 5 }; x.n }} }", "").unwrap(),
+            "{ let x__macro0_1 = P { n : 5 } ; x__macro0_1 . n }"
+        );
+    }
+
+    #[test]
     fn a_rename_leaves_fields_methods_and_labels_alone() {
         // A name after `.` or before `:` is a member, not the binding: renaming it
         // would produce `s . x__macro…` and a program rustc accepts would fail.
@@ -1072,6 +1105,12 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { ($v:expr) => { P { x: $v } } }", "2").unwrap(),
             "P { x : 2 }"
+        );
+        // The same label with the binding's own name: the label stays, the value
+        // that fills it is renamed.
+        assert_eq!(
+            expand("macro_rules! m { ($v:expr) => {{ let x = $v; P { x: x }.x }} }", "2").unwrap(),
+            "{ let x__macro0_1 = 2 ; P { x : x__macro0_1 } . x }"
         );
         assert_eq!(
             expand("macro_rules! m { ($s:expr) => {{ let go = $s.go(); go }} }", "s").unwrap(),
@@ -1116,6 +1155,20 @@ mod tests {
         // The transcriber's own `v` is renamed per expansion: rustc's hygiene keeps
         // it away from a `v` at the call site, and so does this.
         assert_eq!(expand("macro_rules! m { ($t:ty) => { let v: $t = 1; } }", "u8").unwrap(), "let v__macro0_1 : u8 = 1 ;");
+    }
+
+    #[test]
+    fn a_lifetime_fragment_binds_the_tick_and_the_name() {
+        assert_eq!(
+            expand("macro_rules! m { ($l:lifetime) => { & $l u8 } }", "'a").unwrap(),
+            "& 'a u8"
+        );
+        assert_eq!(
+            expand("macro_rules! m { ($l:lifetime, $i:ident) => { $i $l } }", "'static, x").unwrap(),
+            "x 'static"
+        );
+        assert!(expand("macro_rules! m { ($l:lifetime) => { $l } }", "a").is_err());
+        assert!(expand("macro_rules! m { ($l:lifetime) => { $l } }", "'a 'b").is_err());
     }
 
     #[test]
