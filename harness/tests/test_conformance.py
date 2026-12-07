@@ -264,6 +264,12 @@ class CorpusTest(unittest.TestCase):
             conformance.parse_value("exit", "zero")
         self.assertIn("bare integer", str(caught.exception))
 
+    def test_a_label_outside_the_repository_is_the_path_it_was_given(self):
+        self.assertEqual(conformance._label("/tmp/floor0.json", "conformance/floor.json"), "/tmp/floor0.json")
+        self.assertEqual(conformance._label(os.path.join(ROOT, "conformance", "floor.json"),
+                                            "conformance/floor.json"),
+                         os.path.join("conformance", "floor.json"))
+
     def test_a_case_file_that_cannot_be_read_is_a_case_error(self):
         with tempfile.TemporaryDirectory() as corpus:
             os.makedirs(os.path.join(corpus, "slice"))
@@ -372,6 +378,16 @@ class GateTest(unittest.TestCase):
         committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
+    def test_a_moved_exemption_is_a_moved_floor(self):
+        """The field that moves when an exemption is retired is part of the floor."""
+        live = self.artifact([self.row("a"), self.row("b")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        floor = self.floor(committed)
+        live["gate"] = conformance.gate_of(floor, live["totals"], live["cases"])
+        committed["gate"] = dict(conformance.gate_of(floor, committed["totals"], committed["cases"]))
+        committed["gate"]["failed_exempt"] = ["b"]
+        self.assert_fails_with(conformance.gate(live, committed, floor), "after the floor moved")
+
     def test_a_live_regression_is_not_reported_as_a_moved_floor(self):
         """'re-run `--write`' is the one instruction that would commit a regression."""
         live = self.artifact([self.row("a"), self.row("b", verdict="failed")])
@@ -442,7 +458,7 @@ class GateTest(unittest.TestCase):
         committed = self.artifact([self.row("a")])
         committed["gate"] = {"min_cases": 1, "min_passed": 0, "failed_exempt": [], "ok": True}
         live["gate"] = {"min_cases": 1, "min_passed": 1, "failed_exempt": [], "ok": True}
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "floor rungs are")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "after the floor moved")
 
     def test_the_gate_applies_the_floor_it_is_given(self):
         """Delete the `gate_of` call in `gate()` and this fails while the rest stays green."""
@@ -558,6 +574,13 @@ class ArtifactTest(unittest.TestCase):
         with self.assertRaises(conformance.NoArtifact):
             conformance.require_artifact(artifact)
 
+    def test_a_subject_without_a_corpus_path_is_not_an_artifact(self):
+        """`render()` prints `subject.corpus`, so the validator has to require it."""
+        artifact = self.artifact()
+        artifact["subject"].pop("corpus")
+        with self.assertRaises(conformance.NoArtifact):
+            conformance.require_artifact(artifact)
+
     def test_a_gate_block_that_is_not_a_gate_block_is_not_an_artifact(self):
         artifact = self.artifact()
         artifact["gate"].pop("min_cases")
@@ -623,6 +646,14 @@ class RenderTest(unittest.TestCase):
         self.assertIn("and 1 is a refusal the compiler has outgrown", text)
         self.assertNotIn("are of two kinds: 8", text)
 
+    def test_a_count_of_one_does_not_read_as_one_cases(self):
+        artifact = self.artifact(0, 0, 0)
+        artifact["totals"].update(cases=1, passed=0, refused=1, failed=0)
+        artifact["gate"].update(min_cases=1, min_passed=1)
+        text = " ".join(conformance.render(artifact).split())
+        self.assertIn("Of 1 case, 0 pass, 1 is a refusal and 0 fail.", text)
+        self.assertIn("The floor is 1 case passing and 1 case in the corpus", text)
+
     def test_the_failure_count_agrees_with_its_verb(self):
         artifact = self.artifact(0, 0, 0)
         artifact["totals"].update(cases=1, passed=0, refused=0, failed=1)
@@ -671,6 +702,27 @@ class WriteTest(unittest.TestCase):
         problems = conformance.persist(broken, self.page, self.artifact_path, CORPUS,
                                        conformance.load_floor())
         self.assertTrue(problems)
+        with open(self.artifact_path) as f:
+            self.assertEqual(f.read(), "committed\n")
+
+    def test_a_page_that_cannot_be_written_leaves_the_artifact_alone(self):
+        """Both files move into place together, or neither does."""
+        if os.geteuid() == 0:
+            self.skipTest("a root process can write into a directory it has no permission on")
+        locked = os.path.join(self.dir, "locked")
+        os.makedirs(locked)
+        page = os.path.join(locked, "README.md")
+        shutil.copy(PAGE, page)
+        with open(self.artifact_path, "w") as f:
+            f.write("committed\n")
+        os.chmod(locked, 0o555)
+        try:
+            problems = conformance.persist(self.artifact, page, self.artifact_path, CORPUS,
+                                           conformance.load_floor())
+        finally:
+            os.chmod(locked, 0o755)
+        self.assertTrue(problems)
+        self.assertIn("as a pair", problems[0])
         with open(self.artifact_path) as f:
             self.assertEqual(f.read(), "committed\n")
 

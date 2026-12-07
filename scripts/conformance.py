@@ -257,7 +257,6 @@ def parse_case(path):
         "expect_exit": header.get("exit"),
         "notes": header.get("notes", ""),
         "source": source,
-        "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
         # The header is part of the contract too: a case whose declared code moved
         # is a changed case, even when the source under it did not.
         "file_sha256": hashlib.sha256(raw).hexdigest(),
@@ -678,9 +677,10 @@ def require_artifact(artifact):
         raise NoArtifact("conformance/scoreboard.json carries no case row: a scoreboard of nothing is not a result")
     subject, compilers, categories = artifact.get("subject"), artifact.get("compilers"), artifact.get("categories")
     if not isinstance(subject, dict) or not isinstance(subject.get("cases"), int) \
-            or not isinstance(subject.get("sha256"), str):
-        raise NoArtifact("conformance/scoreboard.json carries no `subject` with a case count and a digest: %r"
-                         % (subject,))
+            or not isinstance(subject.get("sha256"), str) or not isinstance(subject.get("corpus"), str) \
+            or not subject.get("corpus"):
+        raise NoArtifact("conformance/scoreboard.json carries no `subject` with a corpus path, a case count and a "
+                         "digest: %r" % (subject,))
     if not isinstance(compilers, dict) or not isinstance(compilers.get("rustc"), str) \
             or not isinstance(compilers.get("bustyc"), str):
         raise NoArtifact("conformance/scoreboard.json carries no `compilers` block naming rustc and bustyc: %r"
@@ -739,7 +739,7 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
     if not os.path.exists(bustyc):
         raise NoSubject("no bustyc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
                         "-p busty-driver --bin bustyc` — a gate that skips is not a gate"
-                        % os.path.relpath(bustyc, ROOT))
+                        % _label(bustyc, "compiler/target/debug/bustyc"))
     with tempfile.TemporaryDirectory(prefix="conformance-") as work:
         started = time.time()
         rows = [run_case(case, work, bustyc) for case in cases]
@@ -784,6 +784,11 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
 # --- the page ---------------------------------------------------------------
 
 
+def _plural(count, singular, plural=None):
+    """`n singular` or `n plural`, so a count of one does not read `1 cases`."""
+    return singular if count == 1 else (plural or singular + "s")
+
+
 def _passes_sentence(totals):
     """The passes, split, and the arithmetic that has to add up.
 
@@ -822,14 +827,17 @@ def render(artifact):
         "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
         "`refused`: a result, not a failure. A case that busty compiles into a different program, crashes on, "
         "or refuses under any other code — `BUSTY001` and a compiler error code included — is `failed`, a bug. "
-        "Of %d cases, %d pass, %d are refusals "
-        "and %d %s. %s The floor is %d cases passing and %d cases in the "
+        "Of %d %s, %d %s, %d %s and %d %s. %s The floor is %d %s passing and %d %s in the "
         "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
         "language."
-        % (totals["cases"], totals["passed"], totals["refused"],
-           totals["failed"], "fail" if totals["failed"] != 1 else "fails",
+        % (totals["cases"], _plural(totals["cases"], "case"),
+           totals["passed"], _plural(totals["passed"], "passes", "pass"),
+           totals["refused"], "is a refusal" if totals["refused"] == 1 else "are refusals",
+           totals["failed"], _plural(totals["failed"], "fails", "fail"),
            _passes_sentence(totals),
-           artifact["gate"]["min_passed"], artifact["gate"]["min_cases"]), width=100))
+           artifact["gate"]["min_passed"], _plural(artifact["gate"]["min_passed"], "case"),
+           artifact["gate"]["min_cases"], _plural(artifact["gate"]["min_cases"], "case")),
+        width=100))
     lines.append("")
     lines.append("| category | cases | passed | refused | failed |")
     lines.append("|---|---:|---:|---:|---:|")
@@ -881,9 +889,25 @@ def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
     if problems:
         return problems
     os.makedirs(os.path.dirname(artifact_path) or ".", exist_ok=True)
-    write_artifact(artifact, artifact_path)
-    with open(page_path, "w", encoding="utf-8") as f:
-        f.write(rendered)
+    # Both files are written beside their targets and moved into place together, so
+    # a page that cannot be replaced cannot leave the artifact describing a block the
+    # page does not show.
+    page_tmp = "%s.tmp-%d" % (page_path, os.getpid())
+    artifact_tmp = "%s.tmp-%d" % (artifact_path, os.getpid())
+    try:
+        with open(page_tmp, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        write_artifact(artifact, artifact_tmp)
+        os.replace(artifact_tmp, artifact_path)
+        os.replace(page_tmp, page_path)
+    except OSError as e:
+        for leftover in (page_tmp, artifact_tmp):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+        return ["cannot write %s and %s as a pair: %s" % (_label(page_path, "README.md"),
+                                                          _label(artifact_path, "conformance/scoreboard.json"), e)]
     return None
 
 
@@ -1029,13 +1053,17 @@ def gate(artifact, committed, floor):
                            (committed.get("compilers") or {}).get("bustyc")))
     live_gate, recorded_gate = artifact.get("gate") or {}, committed.get("gate") or {}
     if live_gate != recorded_gate:
-        floor_moved = (live_gate.get("min_cases"), live_gate.get("min_passed")) != (
-            recorded_gate.get("min_cases"), recorded_gate.get("min_passed"))
+        floor_moved = ((live_gate.get("min_cases"), live_gate.get("min_passed"),
+                        sorted(map(str, live_gate.get("failed_exempt") or [])))
+                       != (recorded_gate.get("min_cases"), recorded_gate.get("min_passed"),
+                           sorted(map(str, recorded_gate.get("failed_exempt") or []))))
         if floor_moved:
-            problems.append("this run's floor rungs are %r/%r and the committed scoreboard's are %r/%r: "
-                            "re-run `--write` after the floor moved"
+            problems.append("this run's floor is %r/%r with %d exemption(s) and the committed scoreboard's is "
+                            "%r/%r with %d: re-run `--write` after the floor moved"
                             % (live_gate.get("min_passed"), live_gate.get("min_cases"),
-                               recorded_gate.get("min_passed"), recorded_gate.get("min_cases")))
+                               len(live_gate.get("failed_exempt") or []),
+                               recorded_gate.get("min_passed"), recorded_gate.get("min_cases"),
+                               len(recorded_gate.get("failed_exempt") or [])))
         else:
             problems.append("this run's `gate` block says ok=%r and the committed scoreboard's says ok=%r for "
                             "the same rungs, so the run stopped meeting `floor.json` rather than the floor "
@@ -1127,7 +1155,7 @@ def load_json(path, what, missing=NoArtifact):
     the container is validated where it is read rather than at each use.
     """
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
         raise missing("%s: %s" % (what, e))
@@ -1229,7 +1257,7 @@ def main(argv=None):
         floor = load_floor(args.floor)
         artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"]))
         try:
-            with open(args.page) as f:
+            with open(args.page, encoding="utf-8") as f:
                 page = f.read()
         except OSError as e:
             return report(False, ["%s: %s" % (args.page, e)], text=args.text)
