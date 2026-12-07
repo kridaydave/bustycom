@@ -23,9 +23,9 @@
 
 use busty_diag::Diags;
 use busty_span::Footprint;
-use busty_store::{BodyId, DefId, Store, Ty};
+use busty_store::{BodyId, DefId, IntTy, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
-use busty_typeck::{CheckedBody, TBlock, TExpr, TExprKind, TStmt};
+use busty_typeck::{CheckedBody, TArm, TBlock, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 
 pub type Bb = u32;
 
@@ -47,18 +47,49 @@ pub struct BasicBlock {
     pub terminator: Option<Terminator>,
 }
 
-/// A MIR statement: a value written into a local.
+/// One projection out of a place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Projection {
+    /// Through a reference local or a reference field.
+    Deref,
+    /// A struct member, by its index in the ADT's LLVM struct. The type checker
+    /// computed the index from the layout registration fixed, so a field cannot be
+    /// at one position here and another in the object.
+    Field(u32),
+}
+
+/// A place: a local, then the projections a read or a write walks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub local: Local,
+    pub projections: Vec<Projection>,
+}
+
+/// A MIR statement: a value written into a local, or into a place.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Assign(Local, Rvalue),
+    /// A write through one or more projections (`p.x = v`, `self.n = v`).
+    Store { place: Place, value: Operand },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rvalue {
     Use(Operand),
+    /// A place read: one projection or more.
+    Read(Place),
+    /// `&place` / `&mut place`: the address of a place, which is what a reference
+    /// local holds.
+    Borrow(Place),
     Binary(BinOp, Operand, Operand),
     Unary(UnOp, Operand),
     Call { callee: Callee, args: Vec<Operand> },
+    /// A struct or enum value. `variant` is `Some` for an enum constructor, and
+    /// `fields` are the payload in declaration order; codegen places each field
+    /// with the layout, and writes the tag for an enum.
+    Aggregate { variant: Option<u32>, fields: Vec<Operand> },
+    /// The `i32` tag of an enum value.
+    Discriminant(Place),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -272,6 +303,37 @@ impl Builder {
         Ok(value)
     }
 
+    /// One checked place as a MIR place.
+    fn place(&self, place: &TPlace) -> Place {
+        Place {
+            local: Local(place.local),
+            projections: place
+                .projections
+                .iter()
+                .map(|projection| match projection {
+                    TProjection::Deref => Projection::Deref,
+                    TProjection::Field(index) => Projection::Field(*index),
+                })
+                .collect(),
+        }
+    }
+
+    /// The local a receiver is borrowed from: the place the receiver expression
+    /// names, or a temporary holding its value. A `&mut self` method that writes
+    /// through its receiver must be given the *place*, not a copy of it.
+    fn receiver_place(&mut self, expr: &TExpr) -> Result<Place, ()> {
+        match &expr.kind {
+            TExprKind::Local(local) => Ok(Place { local: Local(*local), projections: Vec::new() }),
+            TExprKind::Read { place } => Ok(self.place(place)),
+            _ => {
+                let value = self.lower_expr(expr)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Use(value));
+                Ok(Place { local: temp, projections: Vec::new() })
+            }
+        }
+    }
+
     /// Lower one expression to an operand. Control-flow expressions are lowered
     /// into a temporary and returned as a copy of it.
     fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
@@ -328,13 +390,64 @@ impl Builder {
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::Assign { local, value } => {
+            TExprKind::Assign { place, value } => {
                 let value = self.lower_expr(value)?;
-                // The local's own type, not the expression's: an assignment's
-                // value is a copy of what was stored.
-                self.assign(Local(*local), Rvalue::Use(value));
+                let place = self.place(place);
+                match place.projections.is_empty() {
+                    // The local's own type, not the expression's: an assignment's
+                    // value is a copy of what was stored.
+                    true => self.assign(place.local, Rvalue::Use(value)),
+                    false => self.emit(Statement::Store { place, value }),
+                }
                 Ok(Operand::Unit)
             }
+            TExprKind::Read { place } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Read(self.place(place)));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Borrow { place, .. } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Borrow(self.place(place)));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Struct { variant, fields, .. } => {
+                let mut operands = Vec::with_capacity(fields.len());
+                for field in fields {
+                    operands.push(self.lower_expr(field)?);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Aggregate { variant: *variant, fields: operands });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::MethodCall { callee, receiver, autoref, args } => {
+                let receiver = match autoref {
+                    // The method takes a reference: borrow the receiver's own
+                    // place, so a `&mut self` method writes through the caller's
+                    // value and not through a copy of it.
+                    Some(_) => {
+                        let place = self.receiver_place(receiver)?;
+                        let referent = match receiver.ty {
+                            Ty::Adt(def) => def,
+                            Ty::Ref { def, .. } => def,
+                            _ => return Err(()),
+                        };
+                        let ty = Ty::Ref { def: referent, mutable: autoref.unwrap_or(false) };
+                        let temp = self.temp(ty);
+                        self.assign(temp, Rvalue::Borrow(place));
+                        Operand::Copy(temp)
+                    }
+                    None => self.lower_expr(receiver)?,
+                };
+                let mut operands = vec![receiver];
+                for arg in args {
+                    operands.push(self.lower_expr(arg)?);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Match { scrutinee, arms } => self.lower_match(expr, scrutinee, arms),
             TExprKind::Print { format, args } => {
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
@@ -441,6 +554,110 @@ impl Builder {
         }
     }
 
+    /// `match`, lowered to a chain of tests over one copy of the scrutinee: each
+    /// arm's pattern becomes a comparison against the tag or the literal, and the
+    /// arm's bindings are read out of the scrutinee's place. A `_` or a binding
+    /// covers the rest and ends the chain.
+    fn lower_match(&mut self, expr: &TExpr, scrutinee: &TExpr, arms: &[TArm]) -> Result<Operand, ()> {
+        // One copy of the scrutinee: a `match` moves its scrutinee, so it is
+        // evaluated once and every arm reads that value.
+        let scrutinee_local = match self.lower_expr(scrutinee)? {
+            Operand::Copy(local) => local,
+            value => {
+                let temp = self.temp(scrutinee.ty);
+                self.assign(temp, Rvalue::Use(value));
+                temp
+            }
+        };
+        let scrutinee_place = Place { local: scrutinee_local, projections: Vec::new() };
+        let dest = self.temp(expr.ty);
+        let join = self.new_block();
+        let mut arm_blocks = Vec::with_capacity(arms.len());
+        for _ in arms {
+            arm_blocks.push(self.new_block());
+        }
+        let fallthrough = self.new_block();
+
+        for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
+            let test: Option<(Operand, Bb)> = match &arm.pattern {
+                TPat::Wild | TPat::Bind(_) => {
+                    // Covers everything: no test, straight to the arm.
+                    self.terminate(Terminator::Goto(block));
+                    None
+                }
+                TPat::Variant { variant, .. } => {
+                    let tag = self.temp(Ty::Int(IntTy::I32));
+                    self.assign(tag, Rvalue::Discriminant(scrutinee_place.clone()));
+                    let yes = self.temp(Ty::Bool);
+                    self.assign(
+                        yes,
+                        Rvalue::Binary(
+                            BinOp::Eq,
+                            Operand::Copy(tag),
+                            Operand::Int(*variant as i128, Ty::Int(IntTy::I32)),
+                        ),
+                    );
+                    Some((Operand::Copy(yes), block))
+                }
+                TPat::Int(value) => {
+                    let yes = self.temp(Ty::Bool);
+                    self.assign(
+                        yes,
+                        Rvalue::Binary(
+                            BinOp::Eq,
+                            Operand::Copy(scrutinee_local),
+                            Operand::Int(*value, scrutinee.ty),
+                        ),
+                    );
+                    Some((Operand::Copy(yes), block))
+                }
+                TPat::Bool(value) => {
+                    let yes = self.temp(Ty::Bool);
+                    self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(scrutinee_local), Operand::Bool(*value)));
+                    Some((Operand::Copy(yes), block))
+                }
+            };
+            if let Some((cond, then_bb)) = test {
+                let next = self.new_block();
+                self.terminate(Terminator::Switch { cond, then_bb, else_bb: next });
+                self.switch_to(next);
+            }
+        }
+        if self.open {
+            // No pattern covered this value — the checker refused that, so this
+            // block cannot be reached by a program that got this far.
+            self.terminate(Terminator::Goto(fallthrough));
+        }
+
+        for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
+            self.switch_to(block);
+            match &arm.pattern {
+                TPat::Bind(local) => {
+                    self.assign(Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
+                }
+                TPat::Variant { bindings, .. } => {
+                    for (index, local) in bindings {
+                        let place = Place {
+                            local: scrutinee_local,
+                            projections: vec![Projection::Field(*index)],
+                        };
+                        self.assign(Local(*local), Rvalue::Read(place));
+                    }
+                }
+                TPat::Wild | TPat::Int(_) | TPat::Bool(_) => {}
+            }
+            let value = self.lower_expr(&arm.body)?;
+            if self.open {
+                self.assign(dest, Rvalue::Use(value));
+                self.terminate(Terminator::Goto(join));
+            }
+        }
+        self.switch_to(fallthrough);
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
     /// A block's value as an operand: its tail's, or the unit value.
     fn block_value(&self, tail: Option<Operand>) -> Operand {
         match tail {
@@ -493,19 +710,35 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
             }
         }
         for statement in &block.statements {
-            let Statement::Assign(dest, rvalue) = statement;
-            let mut read: Vec<Option<Local>> = vec![Some(*dest)];
-            match rvalue {
-                Rvalue::Use(operand) | Rvalue::Unary(_, operand) => read.push(operand_local(operand)),
-                Rvalue::Binary(_, left, right) => {
-                    read.push(operand_local(left));
-                    read.push(operand_local(right));
+            // Every local a statement touches: the destination, the place a read
+            // or a write goes through, and every operand.
+            let mut read: Vec<Local> = Vec::new();
+            match statement {
+                Statement::Assign(dest, rvalue) => {
+                    read.push(*dest);
+                    match rvalue {
+                        Rvalue::Use(operand) | Rvalue::Unary(_, operand) => {
+                            read.extend(operand_local(operand))
+                        }
+                        Rvalue::Binary(_, left, right) => {
+                            read.extend(operand_local(left));
+                            read.extend(operand_local(right));
+                        }
+                        Rvalue::Call { args, .. } => read.extend(args.iter().filter_map(operand_local)),
+                        Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) => {
+                            read.push(place.local)
+                        }
+                        Rvalue::Aggregate { fields, .. } => {
+                            read.extend(fields.iter().filter_map(operand_local))
+                        }
+                    }
                 }
-                Rvalue::Call { args, .. } => {
-                    read.extend(args.iter().map(operand_local));
+                Statement::Store { place, value } => {
+                    read.push(place.local);
+                    read.extend(operand_local(value));
                 }
             }
-            for local in read.into_iter().flatten() {
+            for local in read {
                 if local.0 >= locals {
                     diags.error(
                         busty_diag::Code::NOT_BUILT,

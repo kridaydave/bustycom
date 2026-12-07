@@ -90,6 +90,12 @@ pub mod def_kind {
     pub const FN: u8 = 1;
     pub const STRUCT: u8 = 2;
     pub const OTHER: u8 = 3;
+    pub const ENUM: u8 = 4;
+    /// An `impl` block. Its *method* defs are `FN` rows, like a free function.
+    pub const IMPL: u8 = 5;
+    /// A method or an associated function: a `FN` in every respect, but it is
+    /// reached through its self type rather than by an unqualified name.
+    pub const METHOD: u8 = 6;
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -242,10 +248,21 @@ pub enum Ty {
     Never,
     IntVar(u32),
     FloatVar(u32),
+    /// A struct or an enum this crate declares, by its def row. The definition —
+    /// its fields, its variants, its layout — is [`AdtDef`], which registration
+    /// builds and every later phase reads.
+    Adt(DefId),
+    /// `&T` / `&mut T`. Only a reference to a struct or an enum this crate
+    /// declares: `&i64` needs no layout a reference could not carry, but nothing
+    /// in this layer's contract tests it, and the type a program writes is a
+    /// refusal by name rather than an acceptance this build has not checked.
+    Ref { def: DefId, mutable: bool },
 }
 
 impl Ty {
-    /// How a diagnostic names this type: rustc writes `i32`, `f64`, `()`.
+    /// How a diagnostic names this type: rustc writes `i32`, `f64`, `()`. An ADT
+    /// is named by the caller, which is the only place the store is reachable;
+    /// this spelling is what a type with no name of its own prints as.
     pub fn name(self) -> String {
         match self {
             Ty::Bool => "bool".to_owned(),
@@ -255,6 +272,9 @@ impl Ty {
             Ty::Never => "!".to_owned(),
             Ty::IntVar(_) => "{integer}".to_owned(),
             Ty::FloatVar(_) => "{float}".to_owned(),
+            Ty::Adt(_) => "{struct}".to_owned(),
+            Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
+            Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
         }
     }
 
@@ -294,7 +314,161 @@ pub struct ImplRow {
     pub trait_ty: TyId,
     pub span_lo: BytePos,
     pub file: FileId,
+    /// The def of the `impl` block itself, which is the row a method's parent
+    /// points at. Zero when the impl was registered without a block def.
+    pub def: DefId,
 }
+
+/// Whether a declaration introduces a struct or an enum. Both are one
+/// [`AdtDef`] with one or more variants: a struct is the degenerate case, one
+/// variant whose fields are the struct's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AdtKind {
+    Struct,
+    Enum,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    /// The field's name: `None` for a tuple field, which is reached by index.
+    pub name: Option<String>,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDef {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+/// One struct or enum declaration, after registration resolved its field types.
+#[derive(Clone, Debug)]
+pub struct AdtDef {
+    pub name: String,
+    pub kind: AdtKind,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+impl AdtDef {
+    /// The one variant of a struct.
+    pub fn sole_variant(&self) -> Option<&VariantDef> {
+        match self.kind {
+            AdtKind::Struct => self.variants.first(),
+            AdtKind::Enum => None,
+        }
+    }
+
+    pub fn field(&self, variant: u32, index: u32) -> Option<&FieldDef> {
+        self.variants.get(variant as usize)?.fields.get(index as usize)
+    }
+
+    /// The logical field index a name or tuple position names, within one variant.
+    pub fn field_index(&self, variant: u32, name: &FieldName) -> Option<u32> {
+        let variant = self.variants.get(variant as usize)?;
+        match name {
+            FieldName::Named(name) => variant
+                .fields
+                .iter()
+                .position(|field| field.name.as_deref() == Some(name.as_str()))
+                .map(|i| i as u32),
+            FieldName::Index(index) => match (variant.fields.get(*index as usize), variant.fields.first()) {
+                // A tuple field is only addressable on a tuple-shaped variant; on
+                // a named one `.0` is rustc's "no field `0` on type".
+                (Some(field), _) if field.name.is_none() => Some(*index),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// How a field is named in source: `.x` or `.0`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FieldName {
+    Named(String),
+    Index(u32),
+}
+
+impl FieldName {
+    pub fn describe(&self) -> String {
+        match self {
+            FieldName::Named(name) => name.clone(),
+            FieldName::Index(index) => index.to_string(),
+        }
+    }
+}
+
+/// One variant's payload, laid out in the ADT's LLVM struct: `first` is the LLVM
+/// field index of its field 0, and `fields` are the payload types in order.
+#[derive(Clone, Debug, Default)]
+pub struct VariantLayout {
+    pub first: u32,
+    pub fields: Vec<Ty>,
+}
+
+/// An ADT's layout, computed once at registration and read by type checking (to
+/// turn a field into a place), by MIR (to project) and by codegen (to declare the
+/// LLVM struct). It is the one place the two shapes agree, so it is the one place
+/// a disagreement could hide.
+///
+/// A struct is its fields and nothing else. An enum is an `i32` tag followed by
+/// every variant's payload, one variant's worth live at a time: waste in space, and
+/// the simplest thing that is correct without a union type or a bitcast.
+#[derive(Clone, Debug, Default)]
+pub struct AdtLayout {
+    pub has_tag: bool,
+    pub variants: Vec<VariantLayout>,
+}
+
+impl AdtLayout {
+    pub fn is_zst(&self) -> bool {
+        !self.has_tag && self.variants.iter().all(|variant| variant.fields.is_empty())
+    }
+
+    /// The LLVM struct index of a payload field. The tag is index 0 when there is
+    /// one, so a struct's field `i` is `i` and an enum's variant-3 field 1 is the
+    /// tag plus the payloads before it.
+    pub fn llvm_index(&self, variant: u32, field: u32) -> Option<u32> {
+        let variant = self.variants.get(variant as usize)?;
+        if field as usize >= variant.fields.len() {
+            return None;
+        }
+        Some(variant.first + field)
+    }
+
+    /// The type at one LLVM struct index: `None` is the tag itself.
+    pub fn field_ty(&self, llvm_index: u32) -> Option<Ty> {
+        let mut index = llvm_index;
+        if self.has_tag {
+            if index == 0 {
+                return None;
+            }
+            index -= 1;
+        }
+        for variant in &self.variants {
+            if index < variant.fields.len() as u32 {
+                return Some(variant.fields[index as usize]);
+            }
+            index -= variant.fields.len() as u32;
+        }
+        None
+    }
+
+    /// Every LLVM struct member's type, the tag included.
+    pub fn members(&self) -> Vec<Ty> {
+        let mut members = Vec::new();
+        if self.has_tag {
+            members.push(Ty::Int(IntTy::I32));
+        }
+        for variant in &self.variants {
+            members.extend(variant.fields.iter().copied());
+        }
+        members
+    }
+}
+
 
 /// A truncation point: what `store.truncate(mark)` returns to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

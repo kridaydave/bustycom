@@ -622,12 +622,40 @@ integer and float arithmetic with the usual operators, comparison, logical
 operators with their short-circuit order, ordinary calls including recursion and
 mutual recursion, `if`/`else` as a statement and as a value, `while`, `loop`,
 `break`, `continue`, early `return`, assignment to `mut` bindings, and
-`println!` of integers and booleans. A construct outside that list is a
-**coded refusal naming it** — `BUSTY002` for something this compiler does not
-implement, and rustc's own code where the error is rustc's (a mismatch, a wrong
-arity, an unknown name, an assignment to an immutable binding, a `break` outside
-a loop, an `if` missing its `else`, an operator that does not apply, a literal
-that does not fit, and `main`'s two shape errors).
+`println!` of integers and booleans.
+
+On that core the data layer is the one almost every crate is written in:
+**structs** in their named-field, tuple and unit forms, with construction, field
+access, field assignment, and use in a signature and a return type; **enums** with
+unit and payload variants and `match` over a known set — literal patterns,
+variant patterns with their bindings, `_`, and exhaustiveness checked against the
+variants the enum declares, so a missing one is rustc's `E0004` and not a
+fall-through; **inherent `impl` blocks** with `self`, `&self` and `&mut self`
+receivers, associated functions, method-call syntax, and the arity and type
+checking a call gets; and **references to a declared type** (`&T`, `&mut T`) in a
+signature, a receiver and a borrow expression, which is the far end of recursion
+this build can carry: a type that contains itself with no indirection has no size
+and is `E0072`, and a reference *field* needs a lifetime parameter, which is a
+generics feature above this layer and is `E0106` by name.
+
+A construct outside that list is a **coded refusal naming it** — `BUSTY002` for
+something this compiler does not implement (a generic parameter or `where`
+clause, a trait implementation, a struct pattern, a `match` guard, a `Box` field),
+and rustc's own code where the error is rustc's (a mismatch, a wrong arity, an
+unknown name, a missing or unknown field, a field a type does not have, a method
+a type does not have, a non-exhaustive match, a duplicate method, a write through
+a `&` or to a frozen binding, a recursive type, a reference field without a
+lifetime, an assignment to an immutable binding, a `break` outside a loop, an `if`
+missing its `else`, an operator that does not apply, a literal that does not fit,
+and `main`'s two shape errors). A function whose *return* type is a reference is
+refused by name as well: returning a `&local` dangles, and rustc's borrow checker
+is what refuses it, so this build refuses the shape rather than emit a pointer
+with nothing checking how long it lives. Within one body, a whole-value use of a
+struct or an enum **moves** it and a second use is `E0382`; the borrow checker
+proper is still the stub §5 describes, so a partial move, an aliased `&mut` and a
+reference outliving its referent inside one body are accepted where rustc refuses.
+That gap is named, with the programs it accepts, in `compiler/corpus/README.md`
+rather than left to be found.
 
 The evidence is a differential corpus rather than an assertion:
 `compiler/corpus` holds programs covering exactly that list, and

@@ -82,19 +82,19 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 4904 | 4904 | 0 | 0 | 0 |
-| expand | 4904 | 4904 | 0 | 0 | 0 |
-| lower | 4904 | 4904 | 1 | 2 | 1 |
-| resolve | 4908 | 4908 | 1 | 2 | 1 |
-| coherence | 4908 | 4908 | 1 | 2 | 1 |
-| typeck | 4908 | 4908 | 1 | 2 | 1 |
-| mir | 4908 | 4908 | 1 | 2 | 1 |
-| borrowck | 4908 | 4908 | 1 | 2 | 1 |
-| mono | 4908 | 4908 | 1 | 2 | 1 |
-| codegen | 4972 | 4972 | 1 | 2 | 1 |
-| link | 4976 | 4976 | 1 | 2 | 1 |
+| parse | 5196 | 5196 | 0 | 0 | 0 |
+| expand | 5196 | 5196 | 0 | 0 | 0 |
+| lower | 5200 | 5200 | 1 | 2 | 1 |
+| resolve | 5212 | 5212 | 1 | 2 | 1 |
+| coherence | 5212 | 5212 | 1 | 2 | 1 |
+| typeck | 5276 | 5276 | 1 | 2 | 1 |
+| mir | 5276 | 5276 | 1 | 2 | 1 |
+| borrowck | 5276 | 5276 | 1 | 2 | 1 |
+| mono | 5276 | 5276 | 1 | 2 | 1 |
+| codegen | 5340 | 5340 | 1 | 2 | 1 |
+| link | 5344 | 5344 | 1 | 2 | 1 |
 
-Peak over the run: **4976 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **5344 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -105,42 +105,48 @@ is typed.
 
 <!-- compiler-core:phase-stamps (rendered from compiler/slice/phase-stamps-core.json by scripts/compiler_slice.py) -->
 
-### The language core: parameters, returns, locals, arithmetic, calls, control flow
+### The language core: structs, enums, `match`, inherent methods, on the arithmetic core
 
 ```text
 gcd(48, 18) = 6
+pair.gcd() = 6
+flipped = 18 48
+scaled = 96 36
+meter = 7
+steps walked = 3
 collatz(27) = 111
 fib(15) = 610
 float identity holds
 ```
 
 The same interface on a program that is no longer one shape: the block above is what this crate
-prints and 0 is what it exits, through `cargo build` with `RUSTC` naming `bustyc`. It computes a
-greatest common divisor with a `while` whose condition is a comparison and whose body carries a `%`,
-a Collatz chain with a `loop`, an `if`/`else` and a `break`, a Fibonacci number by recursion with an
-early `return`, and it branches on a float comparison — the constructs the language core adds, in
-the shapes a reader writes them. Every row is the same instrument as the first slice's: `VmHWM` at
-one phase boundary, from `/proc/self/status`, with the store's own counts beside it, so a phase that
-starts retaining more than its budget shows on its row rather than a year later in a profile. These
-are still process-floor readings of a debug build of a few dozen lines and are not a budget claim.
+prints and 0 is what it exits, through `cargo build` with `RUSTC` naming `bustyc`. It declares a
+named-field struct with an `impl` block whose methods take `&self`, `&mut self` and no receiver, a
+tuple struct read by index, and an enum whose `match` binds a payload and takes its other arm from
+`_`; and on that it still computes a greatest common divisor with a `while`, a Collatz chain with a
+`loop`, a Fibonacci number by recursion with an early `return`, and branches on a float comparison.
+Every row is the same instrument as the first slice's: `VmHWM` at one phase boundary, from
+`/proc/self/status`, with the store's own counts beside it, so a phase that starts retaining more
+than its budget shows on its row rather than a year later in a profile. These are still process-
+floor readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 5144 | 5144 | 0 | 0 | 0 |
-| expand | 5144 | 5144 | 0 | 0 | 0 |
-| lower | 5144 | 5144 | 4 | 19 | 4 |
-| resolve | 5144 | 5144 | 4 | 19 | 4 |
-| coherence | 5144 | 5144 | 4 | 19 | 4 |
-| typeck | 5144 | 5144 | 4 | 19 | 4 |
-| mir | 5144 | 5144 | 4 | 19 | 4 |
-| borrowck | 5144 | 5144 | 4 | 19 | 4 |
-| mono | 5144 | 5144 | 4 | 19 | 4 |
-| codegen | 5208 | 5208 | 4 | 19 | 4 |
-| link | 5208 | 5208 | 4 | 19 | 4 |
+| parse | 5548 | 5548 | 0 | 0 | 0 |
+| expand | 5548 | 5548 | 0 | 0 | 0 |
+| lower | 5548 | 5548 | 12 | 44 | 8 |
+| resolve | 5560 | 5560 | 12 | 44 | 8 |
+| coherence | 5560 | 5560 | 12 | 44 | 8 |
+| typeck | 5624 | 5624 | 12 | 44 | 8 |
+| mir | 5624 | 5624 | 12 | 44 | 8 |
+| borrowck | 5624 | 5624 | 12 | 44 | 8 |
+| mono | 5624 | 5624 | 12 | 44 | 8 |
+| codegen | 5752 | 5752 | 12 | 44 | 8 |
+| link | 5752 | 5752 | 12 | 44 | 8 |
 
-Peak over the run: **5208 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **5752 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
-`compiler/slice/core/src/main.rs` at sha256 `74bfc97fa234cf63`. Measured on the device
+`compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
 `compiler/slice/phase-stamps-core.json`. A run writes that file and no one edits it, so no figure
 above is typed.

@@ -45,10 +45,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use busty_diag::{Code, Diags};
-use busty_mir::{Callee, Local, MirBody, Operand, Rvalue, Statement, Terminator};
+use busty_mir::{Callee, Local, MirBody, Operand, Place, Projection, Rvalue, Statement, Terminator};
 use busty_mono::Instance;
 use busty_span::Span;
-use busty_store::{DefId, FnSig, Ty};
+use busty_store::{AdtLayout, DefId, FnSig, Ty};
 use busty_syntax::{BinOp, UnOp};
 
 /// One item's worth of work: the body, the instantiations it needs, and the
@@ -59,6 +59,68 @@ pub struct CodegenItem<'a> {
     pub mir: &'a MirBody,
     pub instances: &'a [Instance],
     pub sigs: &'a [(DefId, FnSig)],
+    /// Every ADT's layout, keyed by def. A struct's LLVM type *is* this layout, so
+    /// the module and the type checker cannot disagree about where a field is.
+    pub layouts: &'a [(DefId, AdtLayout)],
+}
+
+impl<'a> CodegenItem<'a> {
+    fn layout(&self, def: DefId) -> Option<&AdtLayout> {
+        self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
+    }
+
+    /// The LLVM type of one of this compiler's types. A zero-sized struct has no
+    /// LLVM type — rustc's backend gives a ZST none either — so it is `void` and
+    /// no instruction touches it.
+    fn llvm(&self, ty: Ty) -> String {
+        match ty {
+            Ty::Bool => "i1".to_owned(),
+            Ty::Int(int) => format!("i{}", int.bits()),
+            Ty::Float(busty_store::FloatTy::F32) => "float".to_owned(),
+            Ty::Float(busty_store::FloatTy::F64) => "double".to_owned(),
+            Ty::Unit | Ty::Never => "void".to_owned(),
+            Ty::Ref { .. } => "ptr".to_owned(),
+            Ty::Adt(def) => match self.layout(def) {
+                Some(layout) if layout.is_zst() => "void".to_owned(),
+                _ => format!("%adt{def}"),
+            },
+            // An inference variable here would be a body that left the checker
+            // unresolved; the checker finalizes every type before MIR exists.
+            Ty::IntVar(_) | Ty::FloatVar(_) => "i32".to_owned(),
+        }
+    }
+
+    /// Every ADT this module names, dependencies first, so a struct's definition
+    /// precedes the definition that embeds it. A ZST has no definition: nothing in
+    /// the module names it.
+    fn adt_defs(&self) -> Vec<DefId> {
+        let mut order: Vec<DefId> = Vec::new();
+        for ty in &self.mir.locals {
+            self.collect_adts(*ty, &mut order);
+        }
+        order
+    }
+
+    fn collect_adts(&self, ty: Ty, order: &mut Vec<DefId>) {
+        // A reference names its pointee's type in every `getelementptr` through it,
+        // so the pointee is a type this module names even though no local holds one.
+        let ty = match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            other => other,
+        };
+        let Ty::Adt(def) = ty else { return };
+        if order.contains(&def) {
+            return;
+        }
+        let Some(layout) = self.layout(def) else { return };
+        if layout.is_zst() {
+            return;
+        }
+        for member in layout.members() {
+            self.collect_adts(member, order);
+        }
+        order.push(def);
+    }
 }
 
 /// One emitted object file's bytes.
@@ -310,26 +372,6 @@ impl Backend for LlvmBackend {
     }
 }
 
-/// The LLVM type of one of this compiler's types. `void` is not a first-class LLVM
-/// type and every `void` here is a function's return, never a local's.
-fn llvm_ty(ty: Ty) -> &'static str {
-    match ty {
-        Ty::Bool => "i1",
-        Ty::Int(int) => match int.bits() {
-            8 => "i8",
-            16 => "i16",
-            32 => "i32",
-            _ => "i64",
-        },
-        Ty::Float(busty_store::FloatTy::F32) => "float",
-        Ty::Float(busty_store::FloatTy::F64) => "double",
-        Ty::Unit | Ty::Never => "void",
-        // An inference variable here would be a body that left the checker
-        // unresolved; the checker finalizes every type before MIR exists.
-        Ty::IntVar(_) | Ty::FloatVar(_) => "i32",
-    }
-}
-
 /// A float constant, written with enough decimal digits that its round trip is
 /// exact: 17 significant digits for `f64` and 9 for `f32` are the widths those
 /// formats need to name every value they have, and LLVM's parser rounds a decimal
@@ -371,6 +413,19 @@ impl LlvmBackend {
         ir.push_str(&format!("source_filename = \"busty/{}\"\n", item.symbol));
         ir.push_str(&format!("target triple = \"{}\"\n\n", self.triple));
 
+        // Every struct and enum this module names, dependencies first. A struct's
+        // LLVM type is the layout registration computed, so a field's position in
+        // the type is the position the checker projected.
+        let adts = item.adt_defs();
+        for def in adts.iter().copied() {
+            let Some(layout) = item.layout(def).cloned() else { continue };
+            let members: Vec<String> = layout.members().iter().map(|ty| item.llvm(*ty)).collect();
+            ir.push_str(&format!("%adt{def} = type {{ {} }}\n", members.join(", ")));
+        }
+        if !adts.is_empty() {
+            ir.push('\n');
+        }
+
         for (i, text) in item.mir.literals.iter().enumerate() {
             let escaped = escape_c_string(text);
             ir.push_str(&format!(
@@ -400,7 +455,10 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         for block in &item.mir.blocks {
             for statement in &block.statements {
-                let Statement::Assign(_, rvalue) = statement;
+                let rvalue = match statement {
+                    Statement::Assign(_, rvalue) => rvalue,
+                    Statement::Store { .. } => continue,
+                };
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
@@ -414,11 +472,11 @@ impl LlvmBackend {
                         let params: Vec<String> = sig
                             .params
                             .iter()
-                            .map(|ty| format!("{} noundef", llvm_ty(*ty)))
+                            .map(|ty| format!("{} noundef", item.llvm(*ty)))
                             .collect();
                         declares.push_str(&format!(
                             "declare {} @{}({})\n",
-                            llvm_ty(sig.ret),
+                            item.llvm(sig.ret),
                             item_symbol(&self.prefix, *def),
                             params.join(", ")
                         ));
@@ -443,27 +501,27 @@ impl LlvmBackend {
         let params: Vec<String> = (0..item.mir.params)
             .map(|index| {
                 let ty = item.mir.locals.get(index as usize).copied().unwrap_or(Ty::Unit);
-                format!("{} noundef %p{index}", llvm_ty(ty))
+                format!("{} noundef %p{index}", item.llvm(ty))
             })
             .collect();
         // `main` returns `int` to the C runtime whatever this compiler's `()` is:
         // a `void main` would leave the exit status to whatever the caller's
         // register held.
         let ret_ty = match is_main {
-            true => "i32",
-            false => llvm_ty(item.mir.ret),
+            true => "i32".to_owned(),
+            false => item.llvm(item.mir.ret),
         };
         ir.push_str(&format!("define {} @{}({}) {{\n", ret_ty, item.symbol, params.join(", ")));
         ir.push_str("entry:\n");
         for index in 0..item.mir.locals.len() {
-            let ty = llvm_ty(item.mir.locals[index]);
+            let ty = item.llvm(item.mir.locals[index]);
             if ty == "void" {
                 continue;
             }
             ir.push_str(&format!("  %l{index} = alloca {ty}\n"));
         }
         for index in 0..item.mir.params {
-            let ty = llvm_ty(item.mir.locals[index as usize]);
+            let ty = item.llvm(item.mir.locals[index as usize]);
             if ty == "void" {
                 continue;
             }
@@ -477,19 +535,99 @@ impl LlvmBackend {
         for (index, block) in item.mir.blocks.iter().enumerate() {
             ir.push_str(&format!("b{index}:\n"));
             for statement in &block.statements {
-                let Statement::Assign(dest, rvalue) = statement;
+                let (dest, rvalue) = match statement {
+                    Statement::Assign(dest, rvalue) => (dest, rvalue),
+                    Statement::Store { place, value } => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let (written, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        if item.llvm(ty) != "void" {
+                            ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
+                        }
+                        continue;
+                    }
+                };
                 let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
                 match rvalue {
+                    Rvalue::Read(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if item.llvm(ty) != "void" {
+                            let temp = temps.next();
+                            ir.push_str(&format!("  %{temp} = load {}, ptr {pointer}\n", item.llvm(ty)));
+                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(ty), dest.0));
+                        }
+                    }
+                    Rvalue::Borrow(place) => {
+                        let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
+                        // A reference is a pointer: the local holding it is an
+                        // `alloca ptr`, so the address goes straight in.
+                        ir.push_str(&format!("  store ptr {pointer}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::Aggregate { variant, fields } => {
+                        let Ty::Adt(def) = dest_ty else {
+                            return Err(format!("an aggregate was built into a `{}`", dest_ty.name()));
+                        };
+                        let Some(layout) = item.layout(def).cloned() else {
+                            return Err(format!("no layout for def {def}"));
+                        };
+                        if layout.is_zst() {
+                            // A zero-sized struct has no LLVM value at all.
+                        } else {
+                            let adt_ty = item.llvm(dest_ty);
+                            let variant_index = variant.unwrap_or(0);
+                            let mut current = if layout.has_tag {
+                                let temp = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{temp} = insertvalue {adt_ty} undef, i32 {variant_index}, 0\n"
+                                ));
+                                format!("%{temp}")
+                            } else {
+                                "undef".to_owned()
+                            };
+                            for (index, field) in fields.iter().enumerate() {
+                                let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
+                                let Some(slot) = layout.llvm_index(variant_index, index as u32) else {
+                                    return Err(format!("no slot for field {index} of variant {variant_index}"));
+                                };
+                                let temp = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{temp} = insertvalue {adt_ty} {current}, {} {value}, {slot}\n",
+                                    item.llvm(ty)
+                                ));
+                                current = format!("%{temp}");
+                            }
+                            ir.push_str(&format!("  store {adt_ty} {current}, ptr %l{}\n", dest.0));
+                        }
+                    }
+                    Rvalue::Discriminant(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let Ty::Adt(def) = ty else {
+                            return Err("a discriminant was read from a value that is not an enum".to_owned());
+                        };
+                        let Some(layout) = item.layout(def).cloned() else {
+                            return Err(format!("no layout for def {def}"));
+                        };
+                        if !layout.has_tag {
+                            return Err(format!("def {def} has no tag to read"));
+                        }
+                        let slot = temps.next();
+                        ir.push_str(&format!(
+                            "  %{slot} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 0\n",
+                            item.llvm(ty)
+                        ));
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = load i32, ptr %{slot}\n"));
+                        ir.push_str(&format!("  store i32 %{tag}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::Use(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
-                        if llvm_ty(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {value}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} {value}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
                         }
                     }
                     Rvalue::Binary(op, left, right) => {
                         let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
-                        if llvm_ty(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} {text}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} {text}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
                         }
                     }
                     Rvalue::Unary(op, operand) => {
@@ -497,22 +635,22 @@ impl LlvmBackend {
                         let temp = temps.next();
                         match (op, ty) {
                             (UnOp::Neg, Ty::Float(_)) => {
-                                ir.push_str(&format!("  %{temp} = fneg {} {value}\n", llvm_ty(ty)))
+                                ir.push_str(&format!("  %{temp} = fneg {} {value}\n", item.llvm(ty)))
                             }
                             (UnOp::Neg, _) => ir.push_str(&format!(
                                 "  %{temp} = sub {} 0, {value}\n",
-                                llvm_ty(ty)
+                                item.llvm(ty)
                             )),
                             (UnOp::Not, Ty::Bool) => {
                                 ir.push_str(&format!("  %{temp} = xor i1 {value}, true\n"))
                             }
                             (UnOp::Not, _) => ir.push_str(&format!(
                                 "  %{temp} = xor {} {value}, -1\n",
-                                llvm_ty(ty)
+                                item.llvm(ty)
                             )),
                         }
-                        if llvm_ty(dest_ty) != "void" {
-                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
                         }
                     }
                     Rvalue::Call { callee, args } => {
@@ -530,7 +668,7 @@ impl LlvmBackend {
                                             ));
                                             format!("ptr %{temp}")
                                         }
-                                        other => promote(&mut ir, &mut temps, value, other),
+                                        other => promote(item, &mut ir, &mut temps, value, other),
                                     });
                                 }
                                 if let Callee::Println(index) = callee {
@@ -549,10 +687,10 @@ impl LlvmBackend {
                                 for (position, arg) in args.iter().enumerate() {
                                     let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
                                     let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
-                                    rendered.push(format!("{} {value}", llvm_ty(param_ty)));
+                                    rendered.push(format!("{} {value}", item.llvm(param_ty)));
                                 }
                                 let callee_symbol = item_symbol(&self.prefix, *def);
-                                let ret = llvm_ty(sig.ret);
+                                let ret = item.llvm(sig.ret);
                                 // A call that returns `void` has no result, and LLVM
                                 // refuses a name on it: `%t0 = call void @f()` is the
                                 // shape that made every call to a `()`-returning
@@ -568,10 +706,10 @@ impl LlvmBackend {
                                         "  %{temp} = call {ret} @{callee_symbol}({})\n",
                                         rendered.join(", ")
                                     ));
-                                    if llvm_ty(dest_ty) != "void" {
+                                    if item.llvm(dest_ty) != "void" {
                                         ir.push_str(&format!(
                                             "  store {} %{temp}, ptr %l{}\n",
-                                            llvm_ty(dest_ty),
+                                            item.llvm(dest_ty),
                                             dest.0
                                         ));
                                     }
@@ -596,7 +734,7 @@ impl LlvmBackend {
                     (false, None) => ir.push_str("  unreachable\n"),
                     (false, Some(operand)) => {
                         let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
-                        match llvm_ty(ty) {
+                        match item.llvm(ty).as_str() {
                             // A return of a value the function does not have is a
                             // path that never returns — `fn f() -> i32 { loop {} }`
                             // — and `ret void 0` is not an instruction.
@@ -631,6 +769,56 @@ impl TempCounter {
     }
 }
 
+/// The address of a place, and the type living there: a local's own address, then
+/// a `load ptr` for every `&` walked and a `getelementptr` for every field.
+fn place_address(
+    item: &CodegenItem<'_>,
+    place: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, Ty), String> {
+    let Some(mut ty) = item.mir.locals.get(place.local.0 as usize).copied() else {
+        return Err(format!("a place names local {}, which is not declared", place.local.0));
+    };
+    if item.llvm(ty) == "void" {
+        return Err(format!(
+            "a place is taken of a `{}`, which has no storage in this build",
+            ty.name()
+        ));
+    }
+    let mut pointer = format!("%l{}", place.local.0);
+    for projection in &place.projections {
+        match projection {
+            Projection::Deref => {
+                let Ty::Ref { def, .. } = ty else {
+                    return Err(format!("a dereference of a `{}`", ty.name()));
+                };
+                let temp = temps.next();
+                ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                pointer = format!("%{temp}");
+                ty = Ty::Adt(def);
+            }
+            Projection::Field(index) => {
+                let Ty::Adt(def) = ty else {
+                    return Err(format!("a field of a `{}`", ty.name()));
+                };
+                let Some(layout) = item.layout(def).cloned() else {
+                    return Err(format!("no layout for def {def}"));
+                };
+                let adt_ty = item.llvm(ty);
+                let temp = temps.next();
+                ir.push_str(&format!(
+                    "  %{temp} = getelementptr inbounds {adt_ty}, ptr {pointer}, i32 0, i32 {index}\n"
+                ));
+                pointer = format!("%{temp}");
+                // The tag is an `i32`; every other slot has its payload's type.
+                ty = layout.field_ty(*index).unwrap_or(Ty::Int(busty_store::IntTy::I32));
+            }
+        }
+    }
+    Ok((pointer, ty))
+}
+
 /// An operand's type without emitting anything: a local's own type, or the
 /// type a constant carries.
 fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty> {
@@ -656,14 +844,13 @@ fn value_of(
         Operand::Unit => Ok(("0".to_owned(), Ty::Unit)),
         Operand::Copy(Local(index)) => {
             let ty = item.mir.locals.get(*index as usize).copied().unwrap_or(Ty::Unit);
-            // `()` and `!` both have no LLVM type: a load of one is not an
-            // instruction, and a nested `if`/`else` whose arms both return leaves
-            // exactly such a read behind.
-            if ty == Ty::Unit || matches!(ty, Ty::Never) {
+            // `()`, `!` and a zero-sized struct have no LLVM type: a load of one
+            // is not an instruction.
+            if item.llvm(ty) == "void" {
                 return Ok(("0".to_owned(), Ty::Unit));
             }
             let temp = temps.next();
-            ir.push_str(&format!("  %{temp} = load {}, ptr %l{index}\n", llvm_ty(ty)));
+            ir.push_str(&format!("  %{temp} = load {}, ptr %l{index}\n", item.llvm(ty)));
             Ok((format!("%{temp}"), ty))
         }
     }
@@ -672,7 +859,7 @@ fn value_of(
 /// Widen an integer to the width `printf` reads from its varargs list: the C
 /// calling convention passes `int` and `long`, so a narrow argument is extended
 /// before the call and never passed at its own width.
-fn promote(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> String {
+fn promote(item: &CodegenItem<'_>, ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> String {
     match ty {
         Ty::Int(int) => {
             let bits = int.bits();
@@ -692,7 +879,7 @@ fn promote(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> S
             ir.push_str(&format!("  %{temp} = zext i1 {value} to i32\n"));
             format!("i32 %{temp}")
         }
-        _ => format!("{} {value}", llvm_ty(ty)),
+        _ => format!("{} {value}", item.llvm(ty)),
     }
 }
 
@@ -715,7 +902,7 @@ fn binary_op(
         Ty::Int(int) => int.signed(),
         _ => false,
     };
-    let ty = llvm_ty(lhs_ty);
+    let ty = item.llvm(lhs_ty);
     let instruction = match op {
         BinOp::Add if float => "fadd",
         BinOp::Sub if float => "fsub",
@@ -903,7 +1090,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -922,7 +1109,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -943,10 +1130,38 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
+    }
+
+    /// An ADT is declared in the module as the layout registration computed: a
+    /// struct's members are its fields, and an enum's is its tag and every
+    /// variant's payload in declaration order.
+    #[test]
+    fn an_adt_is_declared_as_its_layout() {
+        use busty_store::{AdtLayout, VariantLayout};
+        let backend = backend();
+        let layouts = vec![(
+            0u32,
+            AdtLayout {
+                has_tag: true,
+                variants: vec![
+                    VariantLayout { first: 1, fields: Vec::new() },
+                    VariantLayout { first: 1, fields: vec![Ty::Int(IntTy::I32), Ty::Bool] },
+                ],
+            },
+        )];
+        let mut mir = hello_mir();
+        mir.locals = vec![Ty::Adt(0)];
+        mir.literals.clear();
+        mir.blocks[0].statements.clear();
+        mir.blocks[0].terminator = Some(Terminator::Return(None));
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts };
+        let text = backend.module_text(&item).expect("a module");
+        assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
+        assert!(text.contains("%l0 = alloca %adt0"), "{text}");
     }
 
     #[test]

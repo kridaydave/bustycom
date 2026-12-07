@@ -35,8 +35,8 @@
 use busty_diag::{Code, Diags};
 use busty_resolve::Resolution;
 use busty_span::{Footprint, Span};
-use busty_store::{def_sig, DefId, FnSig, IntTy, Store, Ty};
-use busty_syntax::{BinOp, BodyTree, ExprKind, ExprTree, StmtForm, StmtTree, TySrc, UnOp};
+use busty_store::{def_sig, AdtKind, DefId, FieldName, FnSig, IntTy, Store, Ty};
+use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, PatTree, StmtForm, StmtTree, TySrc, UnOp};
 
 pub use busty_store::BodyId;
 
@@ -68,6 +68,10 @@ pub struct LocalDecl {
     /// branches of one `if` are two scopes at the same nesting depth, and a
     /// depth counter made them one scope.
     pub scope: usize,
+    /// Whether this binding's value has been moved into something else. Only a
+    /// struct or an enum moves — a number, a `bool` and a reference are `Copy` —
+    /// and an assignment puts a new value back.
+    pub moved: bool,
 }
 
 /// A checked block: its statements, its tail value, and the type it has.
@@ -91,6 +95,22 @@ pub struct TExpr {
     pub kind: TExprKind,
 }
 
+/// One projection out of a place. `Field` carries the index in the ADT's LLVM
+/// struct, which is what the layout fixed at registration; `Deref` walks through a
+/// reference, which is how `self.x` reads `x` out of `&self`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TProjection {
+    Deref,
+    Field(u32),
+}
+
+/// One assignable place: a local, then a chain of projections.
+#[derive(Clone, Debug)]
+pub struct TPlace {
+    pub local: LocalId,
+    pub projections: Vec<TProjection>,
+}
+
 #[derive(Clone, Debug)]
 pub enum TExprKind {
     /// An integer literal, kept at full width so a range check against its
@@ -99,10 +119,22 @@ pub enum TExprKind {
     Float(f64),
     Bool(bool),
     Local(LocalId),
+    /// A place read through at least one projection (`p.x`, `self.inner.n`).
+    Read { place: TPlace },
+    /// `&place` / `&mut place`.
+    Borrow { place: TPlace, mutable: bool },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
     Call { callee: DefId, args: Vec<TExpr> },
-    Assign { local: LocalId, value: Box<TExpr> },
+    /// A struct or enum value: `fields` are in the variant's declaration order,
+    /// and `variant` is `Some` for an enum constructor and `None` for a struct.
+    Struct { def: DefId, variant: Option<u32>, fields: Vec<TExpr> },
+    /// A method call. `autoref` is `Some(mutable)` when the checker borrowed the
+    /// receiver to match the method's own receiver (`p.area()` for `&self`), and
+    /// `None` when the receiver already had the method's receiver type.
+    MethodCall { callee: DefId, receiver: Box<TExpr>, autoref: Option<bool>, args: Vec<TExpr> },
+    Match { scrutinee: Box<TExpr>, arms: Vec<TArm> },
+    Assign { place: TPlace, value: Box<TExpr> },
     If { cond: Box<TExpr>, then: TBlock, otherwise: Option<Box<TExpr>> },
     While { cond: Box<TExpr>, body: TBlock },
     Loop { body: TBlock },
@@ -116,6 +148,33 @@ pub enum TExprKind {
     /// known.
     Print { format: String, args: Vec<TExpr> },
 }
+
+/// One checked `match` arm: a pattern whose bindings are already locals, and the
+/// body they are visible in.
+#[derive(Clone, Debug)]
+pub struct TArm {
+    pub pattern: TPat,
+    pub body: TExpr,
+}
+
+#[derive(Clone, Debug)]
+pub enum TPat {
+    Wild,
+    /// The whole scrutinee bound to a local (`x => …`).
+    Bind(LocalId),
+    Bool(bool),
+    Int(i128),
+    /// An enum variant, with the projection each bound field was read from.
+    Variant { variant: u32, bindings: Vec<(u32, LocalId)> },
+}
+
+/// What one arm covers, for the exhaustiveness check.
+enum Cover {
+    All,
+    Variant(u32),
+    Bool(bool),
+}
+
 
 /// The crate-wide index coherence is checked against. R1–R3 in
 /// `docs/typeck-per-item.md`: an impl key per non-blanket impl, one impl list per
@@ -162,6 +221,12 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
     let _ = res;
     let mut index = CoherenceIndex::default();
     for (i, impl_row) in store.impls.iter().enumerate() {
+        // An inherent impl (`trait_ty` 0) overlaps nothing: its methods live in one
+        // namespace per type, which registration already made duplicate-free. The
+        // index is the *trait* impl surface, which is what the pass exists to check.
+        if impl_row.trait_ty == 0 {
+            continue;
+        }
         let span = Span::new(impl_row.file, impl_row.span_lo, 0);
         index.insert(i as u64, i as DefId, impl_row.trait_ty, span);
     }
@@ -384,6 +449,8 @@ impl<'a> Checker<'a> {
             (Ty::Float(x), Ty::Float(y)) if x == y => Some(a),
             (Ty::Bool, Ty::Bool) => Some(Ty::Bool),
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
+            (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
+            (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if a == b && m == n => Some(Ty::Ref { def: a, mutable: m }),
             _ => None,
         }
     }
@@ -394,7 +461,7 @@ impl<'a> Checker<'a> {
         match self.representative(ty) {
             Ty::IntVar(_) => IntTy::I32.name().to_owned(),
             Ty::FloatVar(_) => "f64".to_owned(),
-            other => other.name(),
+            other => self.res.ty_name(other),
         }
     }
 
@@ -432,7 +499,7 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
-            self.locals.push(LocalDecl { name, ty, mutable, param: true, span, scope: 0 });
+            self.locals.push(LocalDecl { name, ty, mutable, param: true, span, scope: 0, moved: false });
             declared.push((self.locals.len() - 1) as LocalId);
         }
         declared
@@ -447,6 +514,58 @@ impl<'a> Checker<'a> {
             .rev()
             .find(|(_, local)| local.name == name && self.scopes.contains(&local.scope))
             .map(|(index, _)| index as LocalId)
+    }
+
+    /// A whole-value read of a struct or an enum moves it; a second read is
+    /// rustc's E0382. Numbers, `bool`s and references are `Copy` and never move.
+    fn move_out(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
+        let ty = self.representative(self.locals[local as usize].ty);
+        let moved = match ty {
+            Ty::Adt(_) => {
+                let decl = &mut self.locals[local as usize];
+                let was = decl.moved;
+                decl.moved = true;
+                was
+            }
+            _ => false,
+        };
+        if moved {
+            let name = self.locals[local as usize].name.clone();
+            self.diags.error(Code::USE_OF_MOVED, span, format!("borrow of moved value: `{name}`"));
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Any use of a place whose value was moved out — a read of a field, a write
+    /// through it, a borrow of it — is rustc's E0382: once the value is gone,
+    /// every part of it is gone.
+    fn use_place(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
+        if self.locals[local as usize].moved {
+            let name = self.locals[local as usize].name.clone();
+            self.diags.error(Code::USE_OF_MOVED, span, format!("borrow of moved value: `{name}`"));
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn move_flags(&self) -> Vec<bool> {
+        self.locals.iter().map(|local| local.moved).collect()
+    }
+
+    fn restore_move_flags(&mut self, flags: &[bool]) {
+        for (local, moved) in self.locals.iter_mut().zip(flags) {
+            local.moved = *moved;
+        }
+    }
+
+    /// The flags after one branch, merged into what the other branch left: a value
+    /// moved on either path is moved after the join, and a value moved on neither
+    /// is not.
+    fn merge_move_flags(&mut self, flags: &[bool]) {
+        for (local, moved) in self.locals.iter_mut().zip(flags) {
+            local.moved = local.moved || *moved;
+        }
     }
 
     fn local_of(&mut self, name: &str, span: Span) -> Result<LocalId, ()> {
@@ -549,6 +668,7 @@ impl<'a> Checker<'a> {
                     param: false,
                     span: stmt.span,
                     scope: *self.scopes.last().unwrap_or(&0),
+                    moved: false,
                 });
                 Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init })
             }
@@ -566,10 +686,40 @@ impl<'a> Checker<'a> {
             TySrc::Int(int) => Some(Ty::Int(*int)),
             TySrc::Float(float) => Some(Ty::Float(*float)),
             TySrc::Bool => Some(Ty::Bool),
+            TySrc::Named(name) => match self.res.lookup_type(self.store, name) {
+                Some(def) => Some(Ty::Adt(def)),
+                None => {
+                    self.diags.error(
+                        Code::TYPE_NOT_FOUND,
+                        span,
+                        format!("cannot find type `{name}` in this scope"),
+                    );
+                    None
+                }
+            },
+            TySrc::Ref { mutable, of } => match self.ty_of_ref(of, span) {
+                Some(def) => Some(Ty::Ref { def, mutable: *mutable }),
+                None => None,
+            },
             TySrc::Unsupported(text) => {
                 refusal(self.diags, span, &format!("a binding declared with {text}"));
                 None
             }
+        }
+    }
+
+    fn ty_of_ref(&mut self, of: &TySrc, span: Span) -> Option<DefId> {
+        match self.ty_of(of, span) {
+            Some(Ty::Adt(def)) => Some(def),
+            Some(other) => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a reference to `{}` (only a reference to a struct or an enum is a type here)", other.name()),
+                );
+                None
+            }
+            None => None,
         }
     }
 
@@ -692,13 +842,35 @@ impl<'a> Checker<'a> {
         Ok((ty, left, right))
     }
 
+    /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
+    /// (`Point::new(…)`, `Shape::Circle(…)`).
     fn check_call(
         &mut self,
-        callee: &str,
+        callee: &[String],
         callee_span: Span,
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
+        if callee.len() == 2 {
+            let name = &callee[0];
+            let item = &callee[1];
+            // `Shape::Circle(…)` is a constructor, `Point::new(…)` an associated
+            // function; both are reached through the type, never through a bare
+            // name.
+            if let Some(def) = self.res.lookup_type(self.store, name) {
+                if let Some(variant) = self.variant_of(def, item) {
+                    return self.check_variant_ctor(def, variant, args, span);
+                }
+                return self.check_assoc_call(def, item, callee_span, args, span);
+            }
+            self.diags.error(
+                Code::TYPE_NOT_FOUND,
+                callee_span,
+                format!("cannot find type `{name}` in this scope: `{name}::{item}` names a type's item"),
+            );
+            return Err(());
+        }
+        let callee = callee.first().map(String::as_str).unwrap_or_default();
         // A binding shadows an item of the same name, so `let big = 42; big()` is
         // a call of an `i32`: rustc's E0618. Resolving the item anyway called the
         // function the binding hides.
@@ -711,6 +883,23 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
+        // A tuple `struct`'s constructor is named like a function and is not one:
+        // its fields are their own types, checked positionally.
+        if let Some(def) = self.res.lookup_type(self.store, callee) {
+            let Some(adt) = self.res.adt(def) else {
+                refusal(self.diags, callee_span, &format!("calling `{callee}`"));
+                return Err(());
+            };
+            if adt.kind == AdtKind::Struct && !adt.variants[0].fields.is_empty() {
+                return self.check_variant_ctor(def, 0, args, span);
+            }
+            self.diags.error(
+                Code::NOT_CALLABLE,
+                callee_span,
+                format!("expected function, found `{callee}`"),
+            );
+            return Err(());
+        }
         let Some(def) = self.res.lookup(self.store, callee) else {
             self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
             return Err(());
@@ -719,6 +908,13 @@ impl<'a> Checker<'a> {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
         };
+        let checked = self.check_args(&sig, args, span)?;
+        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, args: checked } })
+    }
+
+    /// A call's arguments against a signature: arity first (rustc's E0061), then
+    /// each argument against its parameter's type.
+    fn check_args(&mut self, sig: &FnSig, args: &[ExprTree], span: Span) -> Result<Vec<TExpr>, ()> {
         if args.len() != sig.params.len() {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
@@ -735,9 +931,744 @@ impl<'a> Checker<'a> {
         }
         let mut checked = Vec::with_capacity(args.len());
         for (arg, param) in args.iter().zip(sig.params.iter().copied()) {
-            checked.push(self.check_expr(arg, Some(param))?);
+            let found = self.check_expr(arg, Some(param))?;
+            let found = self.coerce(span, param, found)?;
+            checked.push(found);
         }
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, args: checked } })
+        Ok(checked)
+    }
+
+    /// The one coercion this layer has: a `&mut T` where a `&T` is expected, which
+    /// is the reborrow every method taking `&self` needs and which can never change
+    /// what the program means.
+    fn coerce(&mut self, _span: Span, expected: Ty, found: TExpr) -> Result<TExpr, ()> {
+        match (self.representative(expected), self.representative(found.ty)) {
+            (Ty::Ref { def: want, mutable: false }, Ty::Ref { def: got, mutable: true }) if want == got => {
+                Ok(TExpr { ty: Ty::Ref { def: got, mutable: false }, ..found })
+            }
+            _ => Ok(found),
+        }
+    }
+
+    /// The variant index of `name` in `def`, if `def` is an enum with that variant.
+    fn variant_of(&self, def: DefId, name: &str) -> Option<u32> {
+        let adt = self.res.adt(def)?;
+        if adt.kind != AdtKind::Enum {
+            return None;
+        }
+        adt.variants.iter().position(|variant| variant.name == name).map(|i| i as u32)
+    }
+
+    /// `Point::new(…)`: an associated function, which is a function in this
+    /// build's tables with a self type and no receiver.
+    fn check_assoc_call(
+        &mut self,
+        self_def: DefId,
+        name: &str,
+        callee_span: Span,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let Some(method) = self.res.method(self_def, name) else {
+            self.diags.error(
+                Code::NO_METHOD,
+                callee_span,
+                format!(
+                    "no function or associated item named `{name}` found for {} in the current scope",
+                    self.res.type_kind_name(self_def)
+                ),
+            );
+            return Err(());
+        };
+        if method.receiver.is_some() {
+            self.diags.error(
+                Code::NO_METHOD,
+                callee_span,
+                format!(
+                    "no function or associated item named `{name}` found for {} in the current scope: it is a method and needs a receiver",
+                    self.res.type_kind_name(self_def)
+                ),
+            );
+            return Err(());
+        }
+        let sig = method.sig.clone();
+        let checked = self.check_args(&sig, args, span)?;
+        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, args: checked } })
+    }
+
+    /// A struct literal or an enum-variant constructor's arguments, positionally
+    /// against the variant's fields.
+    fn check_variant_ctor(
+        &mut self,
+        def: DefId,
+        variant: u32,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let Some(field_tys) = self.variant_field_tys(def, variant) else {
+            refusal(self.diags, span, "constructing this type");
+            return Err(());
+        };
+        if args.len() != field_tys.len() {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!(
+                    "this function takes {} argument{} but {} {} supplied",
+                    field_tys.len(),
+                    if field_tys.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" }
+                ),
+            );
+            return Err(());
+        }
+        let mut fields = Vec::with_capacity(args.len());
+        for (arg, ty) in args.iter().zip(field_tys) {
+            fields.push(self.check_expr(arg, Some(ty))?);
+        }
+        Ok(TExpr { ty: Ty::Adt(def), span, kind: TExprKind::Struct { def, variant: Some(variant), fields } })
+    }
+
+    fn variant_field_tys(&self, def: DefId, variant: u32) -> Option<Vec<Ty>> {
+        self.res.adt(def)?.variants.get(variant as usize).map(|v| v.fields.iter().map(|f| f.ty).collect())
+    }
+
+    /// A method call: resolve through the receiver's type, check the receiver
+    /// against the method's own receiver (borrowing it when the method asks for a
+    /// reference), then the arguments.
+    fn check_method_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        name_span: Span,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        // The receiver is read *without* moving it: whether `p.area()` moves `p`
+        // depends on the method's receiver (`&self` borrows, `self` moves), and the
+        // method is not chosen yet. A receiver that is a bare local keeps its
+        // identity so the move can be recorded once the receiver kind is known.
+        let (receiver_expr, receiver_local) = match &receiver.kind {
+            ExprKind::Path { segments, .. } if segments.len() == 1 => match self.lookup_local(&segments[0]) {
+                Some(local) => (
+                    TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
+                    Some(local),
+                ),
+                None => (self.check_expr(receiver, None)?, None),
+            },
+            _ => (self.check_expr(receiver, None)?, None),
+        };
+        let receiver_ty = self.representative(receiver_expr.ty);
+        let self_def = match receiver_ty {
+            Ty::Adt(def) => def,
+            Ty::Ref { def, .. } => def,
+            other => {
+                self.diags.error(
+                    Code::NO_METHOD,
+                    name_span,
+                    format!(
+                        "no method named `{name}` found for type `{}` in the current scope",
+                        self.shown(other)
+                    ),
+                );
+                return Err(());
+            }
+        };
+        let Some(method) = self.res.method(self_def, name) else {
+            self.diags.error(
+                Code::NO_METHOD,
+                name_span,
+                format!(
+                    "no method named `{name}` found for {} in the current scope",
+                    self.res.type_kind_name(self_def)
+                ),
+            );
+            return Err(());
+        };
+        let Some(kind) = method.receiver else {
+            self.diags.error(
+                Code::NO_METHOD,
+                name_span,
+                format!(
+                    "no method named `{name}` found for {} in the current scope: it is an associated function and needs `::`",
+                    self.res.type_kind_name(self_def)
+                ),
+            );
+            return Err(());
+        };
+        // The receiver is the callee's first parameter in the ABI, but a method
+        // call's argument list never names it: this is the signature the written
+        // arguments are checked against.
+        let args_sig = FnSig { params: method.sig.params.iter().skip(1).copied().collect(), ret: method.sig.ret };
+        let callee = method.def;
+        let (receiver_expr, autoref) = match receiver_ty {
+            // A reference receiver passes straight through when the method takes
+            // one; a by-value method reached through a reference would move the
+            // referent out, which rustc refuses (E0507) and this build cannot emit.
+            Ty::Ref { mutable, .. } => match kind {
+                busty_syntax::ReceiverKind::Value => {
+                    self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        span,
+                        format!(
+                            "cannot move out of a reference in a call to `{name}`: `{}` is not `Copy`",
+                            self.shown(receiver_ty)
+                        ),
+                    );
+                    return Err(());
+                }
+                busty_syntax::ReceiverKind::Ref => (receiver_expr, None),
+                busty_syntax::ReceiverKind::MutRef => {
+                    if !mutable {
+                        self.diags.error(
+                            Code::ASSIGN_THROUGH_SHARED_REF,
+                            span,
+                            format!("cannot borrow the receiver as mutable, as it is behind a `&` reference"),
+                        );
+                        return Err(());
+                    }
+                    (receiver_expr, None)
+                }
+            },
+            _ => match kind {
+                busty_syntax::ReceiverKind::Value => {
+                    if let Some(local) = receiver_local {
+                        self.move_out(local, span)?;
+                    }
+                    (receiver_expr, None)
+                }
+                busty_syntax::ReceiverKind::Ref => (receiver_expr, Some(false)),
+                busty_syntax::ReceiverKind::MutRef => {
+                    // A `&mut` borrow of a place needs the place to be writable; of
+                    // a value, rustc gives a mutable temporary.
+                    if let ExprKind::Path { segments, span: path_span } = &receiver.kind {
+                        if segments.len() == 1 {
+                            if let Some(local) = self.lookup_local(&segments[0]) {
+                                if !self.locals[local as usize].mutable {
+                                    self.diags.error(
+                                        Code::ASSIGN_TO_FROZEN,
+                                        *path_span,
+                                        format!(
+                                            "cannot borrow `{}` as mutable, as it is not declared as mutable",
+                                            segments[0]
+                                        ),
+                                    );
+                                    return Err(());
+                                }
+                            }
+                        }
+                    }
+                    (receiver_expr, Some(true))
+                }
+            },
+        };
+        let checked = self.check_args(&args_sig, args, span)?;
+        Ok(TExpr { ty: args_sig.ret, span, kind: TExprKind::MethodCall { callee, receiver: Box::new(receiver_expr), autoref, args: checked } })
+    }
+
+    /// A place, with its projections and its type. `write` says whether the use
+    /// writes (an assignment or a `&mut` borrow), which is what decides the
+    /// mutability of the root binding and of every reference walked through.
+    fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
+        match &expr.kind {
+            ExprKind::Path { segments, .. } if segments.len() == 1 => {
+                let local = self.local_of(&segments[0], expr.span)?;
+                self.use_place(local, expr.span)?;
+                let ty = self.locals[local as usize].ty;
+                Ok((TPlace { local, projections: Vec::new() }, ty))
+            }
+            ExprKind::Field { base, field, field_span } => {
+                let (mut place, base_ty) = self.check_place(base)?;
+                let mut base_ty = self.representative(base_ty);
+                if let Ty::Ref { def, .. } = base_ty {
+                    place.projections.push(TProjection::Deref);
+                    base_ty = Ty::Adt(def);
+                }
+                let Ty::Adt(def) = base_ty else {
+                    self.diags.error(
+                        Code::NO_FIELD,
+                        *field_span,
+                        format!(
+                            "no field `{}` on type `{}`",
+                            field.describe(),
+                            self.shown(base_ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                let adt = self.res.adt(def).ok_or(())?.clone();
+                if adt.kind != AdtKind::Struct {
+                    self.diags.error(
+                        Code::NO_FIELD,
+                        *field_span,
+                        format!("no field `{}` on type `{}`", field.describe(), adt.name),
+                    );
+                    return Err(());
+                }
+                let Some(index) = adt.field_index(0, field) else {
+                    self.diags.error(
+                        Code::NO_FIELD,
+                        *field_span,
+                        format!("no field `{}` on type `{}`", field.describe(), adt.name),
+                    );
+                    return Err(());
+                };
+                let layout = self.res.layout(def).ok_or(())?;
+                let llvm = layout.llvm_index(0, index).ok_or(())?;
+                let ty = adt.variants[0].fields[index as usize].ty;
+                place.projections.push(TProjection::Field(llvm));
+                Ok((place, ty))
+            }
+            _ => {
+                self.diags.error(
+                    Code::NOT_ASSIGNABLE,
+                    expr.span,
+                    "invalid left-hand side of an assignment",
+                );
+                Err(())
+            }
+        }
+    }
+
+
+    /// A place being assigned to: the projections, their type, and the two
+    /// mutability rules rustc applies — a frozen binding is E0594 (or E0384 for a
+    /// whole binding), and a write through a `&` is E0596.
+    fn check_place_target(&mut self, place: &busty_syntax::PlaceTree) -> Result<(TPlace, Ty), ()> {
+        let local = self.local_of(&place.base, place.base_span)?;
+        // Assigning to the whole binding puts a new value in a moved-out one, which
+        // Rust allows; a write *into* a moved value is a use of it.
+        if !place.fields.is_empty() {
+            self.use_place(local, place.base_span)?;
+        }
+        let mut ty = self.locals[local as usize].ty;
+        // Writability follows the projections: a plain binding is writable only
+        // if it is `mut`, and a dereference is writable only if it goes through a
+        // `&mut` — which is why writing `p.x` needs no `mut p` when `p: &mut T`
+        // and does need it when `p: T`.
+        let mut writable = self.locals[local as usize].mutable;
+        let mut through_shared = false;
+        let mut projections = Vec::new();
+        for field in &place.fields {
+            if let Ty::Ref { def, mutable } = self.representative(ty) {
+                writable = mutable;
+                if !mutable {
+                    through_shared = true;
+                }
+                projections.push(TProjection::Deref);
+                ty = Ty::Adt(def);
+            }
+            let Ty::Adt(def) = self.representative(ty) else {
+                self.diags.error(
+                    Code::NO_FIELD,
+                    place.span,
+                    format!("no field `{}` on type `{}`", field.describe(), self.shown(ty)),
+                );
+                return Err(());
+            };
+            let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
+            if adt.kind != AdtKind::Struct {
+                self.diags.error(
+                    Code::NO_FIELD,
+                    place.span,
+                    format!("no field `{}` on type `{}`", field.describe(), adt.name),
+                );
+                return Err(());
+            }
+            let Some(index) = adt.field_index(0, field) else {
+                self.diags.error(
+                    Code::NO_FIELD,
+                    place.span,
+                    format!("no field `{}` on type `{}`", field.describe(), adt.name),
+                );
+                return Err(());
+            };
+            let Some(llvm) = self.res.layout(def).and_then(|layout| layout.llvm_index(0, index)) else {
+                return Err(());
+            };
+            ty = adt.variants[0].fields[index as usize].ty;
+            projections.push(TProjection::Field(llvm));
+        }
+        let written = write_text(place);
+        if through_shared {
+            self.diags.error(
+                Code::ASSIGN_THROUGH_SHARED_REF,
+                place.span,
+                format!("cannot assign to `{written}`, which is behind a `&` reference"),
+            );
+            return Err(());
+        }
+        if !writable {
+            // rustc's two wordings: a parameter is an argument, every other
+            // binding has already been initialised by its `let`; a place inside
+            // any binding is E0594, a whole binding E0384.
+            let message = match (self.locals[local as usize].param, place.fields.is_empty()) {
+                (true, true) => format!("cannot assign to immutable argument `{}`", place.base),
+                (false, true) => format!("cannot assign twice to immutable variable `{}`", place.base),
+                _ => format!("cannot assign to `{written}`, as `{}` is not declared as mutable", place.base),
+            };
+            let code = match place.fields.is_empty() {
+                true => Code::ASSIGN_TO_IMMUTABLE,
+                false => Code::ASSIGN_TO_FROZEN,
+            };
+            self.diags.error(code, place.span, message);
+            return Err(());
+        }
+        Ok((TPlace { local, projections }, ty))
+    }
+
+    /// `&mut place`: the same two mutability rules, with the borrow's own wording.
+    fn check_place_can_write(&mut self, place: &TPlace, span: Span) -> Result<(), ()> {
+        let local = &self.locals[place.local as usize];
+        let mut ty = local.ty;
+        let mut writable = local.mutable;
+        let mut through_shared = false;
+        for projection in &place.projections {
+            if let TProjection::Deref = projection {
+                if let Ty::Ref { def, mutable } = self.representative(ty) {
+                    writable = mutable;
+                    if !mutable {
+                        through_shared = true;
+                    }
+                    ty = Ty::Adt(def);
+                }
+            }
+        }
+        if through_shared {
+            self.diags.error(
+                Code::ASSIGN_THROUGH_SHARED_REF,
+                span,
+                format!("cannot borrow `{}` as mutable, as it is behind a `&` reference", local.name),
+            );
+            return Err(());
+        }
+        if !writable {
+            self.diags.error(
+                Code::ASSIGN_TO_FROZEN,
+                span,
+                format!("cannot borrow `{}` as mutable, as it is not declared as mutable", local.name),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// `match scrutinee { … }`: one pattern per arm, one type for every body, and
+    /// a check that the arms cover every value the scrutinee can have.
+    fn check_match(
+        &mut self,
+        scrutinee: &ExprTree,
+        arms: &[ArmTree],
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<(Ty, TExprKind), ()> {
+        let scrutinee = self.check_expr(scrutinee, None)?;
+        let scrutinee_ty = self.representative(scrutinee.ty);
+        if arms.is_empty() {
+            self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
+            return Err(());
+        }
+        // The scrutinee is read once, into a local, and every arm reads its
+        // bindings out of that one place: a `match` moves its scrutinee, so
+        // re-evaluating it per arm would run side effects once per arm.
+        let scrutinee_local = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl {
+            name: "<scrutinee>".to_owned(),
+            ty: scrutinee_ty,
+            mutable: false,
+            param: false,
+            span,
+            scope: *self.scopes.last().unwrap_or(&0),
+            moved: false,
+        });
+
+        let mut covered: Vec<Cover> = Vec::new();
+        let mut checked_arms = Vec::with_capacity(arms.len());
+        let mut result_ty: Option<Ty> = None;
+        let before_arms = self.move_flags();
+        let mut arm_moves: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.restore_move_flags(&before_arms);
+            let scope = self.next_scope;
+            self.next_scope += 1;
+            self.scopes.push(scope);
+            let pattern = match self.check_pattern(&arm.pattern, scrutinee_ty, scrutinee_local) {
+                Ok(pattern) => pattern,
+                Err(()) => {
+                    self.scopes.pop();
+                    return Err(());
+                }
+            };
+            self.note_cover(&mut covered, &pattern);
+            let body = match self.check_expr(&arm.body, expected.or(result_ty)) {
+                Ok(body) => body,
+                Err(()) => {
+                    self.scopes.pop();
+                    return Err(());
+                }
+            };
+            self.scopes.pop();
+            let body_ty = self.representative(body.ty);
+            result_ty = Some(match result_ty {
+                None => body_ty,
+                Some(previous) if matches!(previous, Ty::Never) => body_ty,
+                Some(previous) if matches!(body_ty, Ty::Never) => previous,
+                Some(previous) => match self.unify(previous, body_ty) {
+                    Some(ty) => ty,
+                    None => {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            arm.span,
+                            format!(
+                                "`match` arms have incompatible types: expected `{}`, found `{}`",
+                                self.shown(previous),
+                                self.shown(body_ty)
+                            ),
+                        );
+                        return Err(());
+                    }
+                },
+            });
+            checked_arms.push(TArm { pattern, body });
+            arm_moves.push(self.move_flags());
+        }
+        self.restore_move_flags(&before_arms);
+        for flags in &arm_moves {
+            self.merge_move_flags(flags);
+        }
+        self.check_exhaustive(&covered, scrutinee_ty, span)?;
+        let ty = result_ty.unwrap_or(Ty::Unit);
+        // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
+        let ty = match ty {
+            Ty::Never => Ty::Never,
+            other => other,
+        };
+        Ok((ty, TExprKind::Match { scrutinee: Box::new(scrutinee), arms: checked_arms }))
+    }
+
+    fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
+        match pattern {
+            TPat::Wild | TPat::Bind(_) => covered.push(Cover::All),
+            TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
+            TPat::Bool(value) => covered.push(Cover::Bool(*value)),
+            // An integer literal on an integer scrutinee covers one value, and
+            // this build cannot enumerate an integer's range: the `_` arm is what
+            // makes such a match exhaustive.
+            TPat::Int(_) => {}
+        }
+    }
+
+    /// Every arm's pattern against the scrutinee's type; bindings become locals.
+    fn check_pattern(&mut self, pattern: &PatTree, scrutinee_ty: Ty, scrutinee_local: LocalId) -> Result<TPat, ()> {
+        match pattern {
+            PatTree::Wild => Ok(TPat::Wild),
+            PatTree::Unsupported { what, span } => {
+                refusal(self.diags, *span, what);
+                Err(())
+            }
+            PatTree::Binding { name, mutable, span } => {
+                self.locals.push(LocalDecl {
+                    name: name.clone(),
+                    ty: scrutinee_ty,
+                    mutable: *mutable,
+                    param: false,
+                    span: *span,
+                    scope: *self.scopes.last().unwrap_or(&0),
+                    moved: false,
+                });
+                let local = (self.locals.len() - 1) as LocalId;
+                // A binding of the whole scrutinee is a copy of it, and it covers
+                // everything the scrutinee could be.
+                Ok(TPat::Bind(local))
+            }
+            PatTree::Literal(literal) => match (&literal.kind, scrutinee_ty) {
+                (ExprKind::Int { value, .. }, Ty::Int(int)) => {
+                    if *value < int.min() || *value > int.max() {
+                        self.diags.error(
+                            Code::LITERAL_OUT_OF_RANGE,
+                            literal.span,
+                            format!("literal out of range for `{}`: {value}", int.name()),
+                        );
+                        return Err(());
+                    }
+                    Ok(TPat::Int(*value))
+                }
+                (ExprKind::Bool(value), Ty::Bool) => Ok(TPat::Bool(*value)),
+                // rustc words a literal pattern against the wrong type as a
+                // mismatch on the pattern: "found integer" is its own spelling for
+                // an unsuffixed literal.
+                (ExprKind::Int { .. }, ty) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        literal.span,
+                        format!("mismatched types: expected `{}`, found integer", self.shown(ty)),
+                    );
+                    Err(())
+                }
+                (ExprKind::Bool(_), ty) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        literal.span,
+                        format!("mismatched types: expected `{}`, found `bool`", self.shown(ty)),
+                    );
+                    Err(())
+                }
+                (_, ty) => {
+                    refusal(self.diags, literal.span, &format!("a literal pattern against `{}`", self.shown(ty)));
+                    Err(())
+                }
+            },
+            PatTree::Variant { path, path_span, args } => {
+                let Ty::Adt(def) = scrutinee_ty else {
+                    self.diags.error(
+                        Code::EXPECTED_UNIT_PATTERN,
+                        *path_span,
+                        format!(
+                            "expected unit struct, unit variant or constant, found a value of type `{}`",
+                            self.shown(scrutinee_ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                let name = path.last().cloned().unwrap_or_default();
+                if self.res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct) {
+                    self.diags.error(
+                        Code::EXPECTED_UNIT_PATTERN,
+                        *path_span,
+                        format!(
+                            "expected unit struct, unit variant or constant, found struct `{}`",
+                            self.res.adt_name(def).unwrap_or("this type")
+                        ),
+                    );
+                    return Err(());
+                }
+                let Some(variant) = self.variant_of(def, &name) else {
+                    self.diags.error(
+                        Code::NO_METHOD,
+                        *path_span,
+                        format!("cannot find variant `{name}` in {}", self.res.type_kind_name(def)),
+                    );
+                    return Err(());
+                };
+                if path.len() > 2 {
+                    refusal(self.diags, *path_span, "a qualified variant path");
+                    return Err(());
+                }
+                let Some(field_tys) = self.variant_field_tys(def, variant) else { return Err(()) };
+                if args.len() != field_tys.len() {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        *path_span,
+                        format!(
+                            "this pattern has {} field{}, but the variant has {}",
+                            args.len(),
+                            if args.len() == 1 { "" } else { "s" },
+                            field_tys.len()
+                        ),
+                    );
+                    return Err(());
+                }
+                let layout = self.res.layout(def).ok_or(())?.clone();
+                let mut bindings = Vec::new();
+                for (index, (arg, ty)) in args.iter().zip(field_tys).enumerate() {
+                    let place = TPlace {
+                        local: scrutinee_local,
+                        projections: vec![TProjection::Field(layout.llvm_index(variant, index as u32).ok_or(())?)],
+                    };
+                    match arg {
+                        PatTree::Wild => {}
+                        PatTree::Binding { name, mutable, span } => {
+                            self.locals.push(LocalDecl {
+                                name: name.clone(),
+                                ty,
+                                mutable: *mutable,
+                                param: false,
+                                span: *span,
+                                scope: *self.scopes.last().unwrap_or(&0),
+                                moved: false,
+                            });
+                            let local = (self.locals.len() - 1) as LocalId;
+                            let _ = place;
+                            bindings.push((layout.llvm_index(variant, index as u32).ok_or(())?, local));
+                        }
+                        other => {
+                            let (what, span) = match other {
+                                PatTree::Unsupported { what, span } => (what.clone(), *span),
+                                _ => ("a nested pattern".to_owned(), *path_span),
+                            };
+                            refusal(self.diags, span, &what);
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(TPat::Variant { variant, bindings })
+            }
+        }
+    }
+
+    fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
+        let all = covered.iter().any(|cover| matches!(cover, Cover::All));
+        match scrutinee_ty {
+            _ if all => Ok(()),
+            Ty::Adt(def) => {
+                let Some(adt) = self.res.adt(def) else { return Ok(()) };
+                if adt.kind != AdtKind::Enum {
+                    // A `_` arm covers a struct: it has no variants to enumerate.
+                    self.diags.error(
+                        Code::NON_EXHAUSTIVE_MATCH,
+                        span,
+                        "non-exhaustive patterns: `_` not covered".to_owned(),
+                    );
+                    return Err(());
+                }
+                for (index, variant) in adt.variants.iter().enumerate() {
+                    let hit = covered.iter().any(|cover| matches!(cover, Cover::Variant(v) if *v == index as u32));
+                    if !hit {
+                        self.diags.error(
+                            Code::NON_EXHAUSTIVE_MATCH,
+                            span,
+                            format!("non-exhaustive patterns: `{}::{}` not covered", adt.name, variant.name),
+                        );
+                        return Err(());
+                    }
+                }
+                // An enum with no variants at all is uninhabited: every match over
+                // it is exhaustive, and the loop above proves it.
+                Ok(())
+            }
+            Ty::Bool => {
+                let yes = covered.iter().any(|cover| matches!(cover, Cover::Bool(true)));
+                let no = covered.iter().any(|cover| matches!(cover, Cover::Bool(false)));
+                match yes && no {
+                    true => Ok(()),
+                    false => {
+                        let missing = if yes { "false" } else { "true" };
+                        self.diags.error(
+                            Code::NON_EXHAUSTIVE_MATCH,
+                            span,
+                            format!("non-exhaustive patterns: `{missing}` not covered"),
+                        );
+                        Err(())
+                    }
+                }
+            }
+            Ty::Int(_) => {
+                self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
+                Err(())
+            }
+            other => {
+                let _ = other;
+                // No literal and no variant can be the only pattern here: a `_`
+                // is what makes the match exhaustive.
+                self.diags.error(
+                    Code::NON_EXHAUSTIVE_MATCH,
+                    span,
+                    "non-exhaustive patterns: `_` not covered".to_owned(),
+                );
+                Err(())
+            }
+        }
     }
 
     fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
@@ -747,8 +1678,19 @@ impl<'a> Checker<'a> {
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
+        if let ExprKind::MethodCall { receiver, name, name_span, args } = &expr.kind {
+            let call = self.check_method_call(receiver, name, *name_span, args, span)?;
+            let ty = self.expect(span, call.ty, expected)?;
+            return Ok(TExpr { ty, ..call });
+        }
+        if let ExprKind::Match { scrutinee, arms } = &expr.kind {
+            let (ty, kind) = self.check_match(scrutinee, arms, span, expected)?;
+            let ty = self.expect(span, ty, expected)?;
+            return Ok(TExpr { ty, span, kind });
+        }
         let (ty, kind) = match &expr.kind {
             ExprKind::Call { .. } => unreachable!("handled above"),
+            ExprKind::MethodCall { .. } | ExprKind::Match { .. } => unreachable!("handled above"),
             ExprKind::Int { value, suffix } => {
                 let ty = match suffix {
                     Some(suffix) => Ty::Int(*suffix),
@@ -764,9 +1706,201 @@ impl<'a> Checker<'a> {
                 (ty, TExprKind::Float(*value))
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
-            ExprKind::Path(name) => {
-                let local = self.local_of(name, span)?;
-                (self.locals[local as usize].ty, TExprKind::Local(local))
+            ExprKind::Path { segments, .. } => {
+                if segments.len() == 2 {
+                    // `Color::Red`: a unit variant. A variant with fields, or a
+                    // method reached as a value, is not a value here.
+                    let (def, name) = (segments[0].clone(), segments[1].clone());
+                    let Some(adt_def) = self.res.lookup_type(self.store, &def) else {
+                        self.diags.error(
+                            Code::TYPE_NOT_FOUND,
+                            span,
+                            format!("cannot find type `{def}` in this scope"),
+                        );
+                        return Err(());
+                    };
+                    let Some(variant) = self.variant_of(adt_def, &name) else {
+                        // `Point::new` used as a value is a function pointer.
+                        if self.res.method(adt_def, &name).is_some() {
+                            refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
+                            return Err(());
+                        }
+                        self.diags.error(
+                            Code::NO_FIELD,
+                            span,
+                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(adt_def)),
+                        );
+                        return Err(());
+                    };
+                    let Some(fields) = self.variant_field_tys(adt_def, variant) else { return Err(()) };
+                    if !fields.is_empty() {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            span,
+                            format!("expected unit variant, found tuple variant `{name}`"),
+                        );
+                        return Err(());
+                    }
+                    (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, variant: Some(variant), fields: Vec::new() })
+                } else {
+                    let name = segments.first().cloned().unwrap_or_default();
+                    if let Some(local) = self.lookup_local(&name) {
+                        self.move_out(local, span)?;
+                        (self.locals[local as usize].ty, TExprKind::Local(local))
+                    } else if let Some(adt_def) = self.res.lookup_type(self.store, &name) {
+                        // A unit struct is a value; a tuple struct and an enum are
+                        // types, and rustc refuses them in value position.
+                        let Some(adt) = self.res.adt(adt_def) else { return Err(()) };
+                        let unit = adt.kind == AdtKind::Struct && adt.variants[0].fields.is_empty();
+                        if !unit {
+                            self.diags.error(
+                                Code::NOT_CALLABLE,
+                                span,
+                                format!("expected value, found type `{name}`"),
+                            );
+                            return Err(());
+                        }
+                        (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, variant: None, fields: Vec::new() })
+                    } else {
+                        let _ = self.local_of(&name, span)?;
+                        return Err(());
+                    }
+                }
+            }
+            ExprKind::Field { .. } => {
+                let (place, ty) = self.check_place(expr)?;
+                (ty, TExprKind::Read { place })
+            }
+            ExprKind::Ref { mutable, inner } => {
+                let (place, ty) = self.check_place(inner)?;
+                let Ty::Adt(def) = self.representative(ty) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a reference to `{}` (only a `&T` to a struct or an enum is a type here)", self.shown(ty)),
+                    );
+                    return Err(());
+                };
+                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a reference to the zero-sized type `{}`", self.shown(ty)),
+                    );
+                    return Err(());
+                }
+                if *mutable {
+                    self.check_place_can_write(&place, inner.span)?;
+                }
+                (Ty::Ref { def, mutable: *mutable }, TExprKind::Borrow { place, mutable: *mutable })
+            }
+            ExprKind::StructLit { path, fields, .. } => {
+                let (def, variant) = match path.len() {
+                    1 => {
+                        let name = &path[0];
+                        let Some(def) = self.res.lookup_type(self.store, name) else {
+                            self.diags.error(
+                                Code::TYPE_NOT_FOUND,
+                                span,
+                                format!("cannot find type `{name}` in this scope"),
+                            );
+                            return Err(());
+                        };
+                        match self.res.adt(def) {
+                            Some(adt) if adt.kind == AdtKind::Struct => (def, 0),
+                            Some(adt) => {
+                                self.diags.error(
+                                    Code::NO_FIELD,
+                                    span,
+                                    format!("expected struct, variant or union type, found enum `{}`", adt.name),
+                                );
+                                return Err(());
+                            }
+                            None => return Err(()),
+                        }
+                    }
+                    2 => {
+                        let name = &path[0];
+                        let Some(def) = self.res.lookup_type(self.store, name) else {
+                            self.diags.error(
+                                Code::TYPE_NOT_FOUND,
+                                span,
+                                format!("cannot find type `{name}` in this scope"),
+                            );
+                            return Err(());
+                        };
+                        let Some(variant) = self.variant_of(def, &path[1]) else {
+                            self.diags.error(
+                                Code::NO_FIELD,
+                                span,
+                                format!("cannot find variant `{}` in {}", path[1], self.res.type_kind_name(def)),
+                            );
+                            return Err(());
+                        };
+                        (def, variant)
+                    }
+                    _ => {
+                        refusal(self.diags, span, "a qualified struct path");
+                        return Err(());
+                    }
+                };
+                let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
+                let Some(variant_def) = adt.variants.get(variant as usize).cloned() else { return Err(()) };
+                // Every initialiser against the variant's own fields, in
+                // declaration order: a missing field is E0063, an unknown one
+                // E0560, a repeated one E0062 — rustc's three.
+                let mut slots: Vec<Option<TExpr>> = vec![None; variant_def.fields.len()];
+                for (field, init, field_span) in fields {
+                    let position = variant_def.fields.iter().enumerate().find_map(|(index, candidate)| {
+                        let matched = match (&candidate.name, field) {
+                            (Some(name), FieldName::Named(written)) => name == written,
+                            (None, FieldName::Index(written)) => index as u32 == *written,
+                            _ => false,
+                        };
+                        matched.then_some(index)
+                    });
+                    let Some(index) = position else {
+                        self.diags.error(
+                            Code::NO_SUCH_FIELD,
+                            *field_span,
+                            format!("struct `{}` has no field named `{}`", adt.name, field.describe()),
+                        );
+                        return Err(());
+                    };
+                    if slots[index].is_some() {
+                        self.diags.error(
+                            Code::DUPLICATE_FIELD,
+                            *field_span,
+                            format!("field `{}` specified more than once", field.describe()),
+                        );
+                        return Err(());
+                    }
+                    let ty = variant_def.fields[index].ty;
+                    slots[index] = Some(self.check_expr(init, Some(ty))?);
+                }
+                let mut checked = Vec::with_capacity(slots.len());
+                for (index, slot) in slots.into_iter().enumerate() {
+                    match slot {
+                        Some(value) => checked.push(value),
+                        None => {
+                            self.diags.error(
+                                Code::MISSING_FIELD,
+                                span,
+                                format!(
+                                    "missing field `{}` in initializer of `{}`",
+                                    variant_def.fields[index].name.clone().unwrap_or_else(|| index.to_string()),
+                                    adt.name
+                                ),
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+                let variant_kind = match adt.kind {
+                    AdtKind::Struct => None,
+                    AdtKind::Enum => Some(variant),
+                };
+                (Ty::Adt(def), TExprKind::Struct { def, variant: variant_kind, fields: checked })
             }
             ExprKind::Unary(op, inner) => {
                 let inner = self.check_expr(inner, None)?;
@@ -800,26 +1934,25 @@ impl<'a> Checker<'a> {
                 let (ty, left, right) = self.check_binary(*op, left, right, span)?;
                 (ty, TExprKind::Binary(*op, Box::new(left), Box::new(right)))
             }
-            ExprKind::Assign { target, target_span, value } => {
-                let local = self.local_of(target, *target_span)?;
-                if !self.locals[local as usize].mutable {
-                    // rustc's two wordings for one code: a parameter is an
-                    // argument, and every other binding has already been
-                    // initialised by its `let`.
-                    let what = match self.locals[local as usize].param {
-                        true => format!("cannot assign to immutable argument `{target}`"),
-                        false => format!("cannot assign twice to immutable variable `{target}`"),
-                    };
-                    self.diags.error(Code::ASSIGN_TO_IMMUTABLE, *target_span, what);
-                    return Err(());
+            ExprKind::Assign { place, value } => {
+                let (place, place_ty) = self.check_place_target(place)?;
+                let place_ty = self.representative(place_ty);
+                let value = self.check_expr(value, Some(place_ty))?;
+                if place.projections.is_empty() {
+                    // A fresh value: the binding is no longer moved-out.
+                    self.locals[place.local as usize].moved = false;
                 }
-                let local_ty = self.locals[local as usize].ty;
-                let value = self.check_expr(value, Some(local_ty))?;
-                (Ty::Unit, TExprKind::Assign { local, value: Box::new(value) })
+                (Ty::Unit, TExprKind::Assign { place, value: Box::new(value) })
             }
             ExprKind::If { cond, then, otherwise } => {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
+                // A value moved in one arm is moved after the `if` unless the other
+                // arm moves it too — no: it is moved if *either* arm moves it, so
+                // the two arms' flags are both taken and merged.
+                let before = self.move_flags();
                 let then_block = self.check_block(then, expected, span)?;
+                let after_then = self.move_flags();
+                self.restore_move_flags(&before);
                 let else_expr = match otherwise {
                     None => {
                         // rustc's E0317: an `if` with no `else` is only allowed
@@ -840,6 +1973,12 @@ impl<'a> Checker<'a> {
                     }
                     Some(branch) => Some(self.check_expr(branch, expected.or(Some(then_block.ty)))?),
                 };
+                // The `else` arm's flags are now current; merge the `then` arm's.
+                if otherwise.is_some() {
+                    self.merge_move_flags(&after_then);
+                } else {
+                    self.merge_move_flags(&after_then);
+                }
                 let ty = match &else_expr {
                     None => Ty::Unit,
                     Some(branch) => match self.unify(then_block.ty, branch.ty) {
@@ -1388,6 +2527,27 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Assign { value, .. } => self.expr(value, false),
+            TExprKind::Read { .. } | TExprKind::Borrow { .. } => {}
+            TExprKind::Struct { fields, .. } => {
+                for field in fields {
+                    self.expr(field, false);
+                }
+            }
+            TExprKind::MethodCall { receiver, args, .. } => {
+                self.expr(receiver, false);
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            TExprKind::Match { scrutinee, arms } => {
+                self.expr(scrutinee, false);
+                let outer = self.reachable;
+                for arm in arms {
+                    self.reachable = outer;
+                    self.expr(&mut arm.body, false);
+                }
+                self.reachable = outer;
+            }
             TExprKind::If { cond, then, otherwise } => {
                 self.expr(cond, false);
                 let outer = self.reachable;
@@ -1474,6 +2634,16 @@ impl Finalize<'_> {
     }
 }
 
+
+/// A place as the source wrote it, for a diagnostic.
+fn write_text(place: &busty_syntax::PlaceTree) -> String {
+    let mut text = place.base.clone();
+    for field in &place.fields {
+        text.push('.');
+        text.push_str(&field.describe());
+    }
+    text
+}
 
 /// The `printf` format for one `println!`: every `%` in the source's text is
 /// doubled (a literal percent is not a specifier), each `{}` becomes the

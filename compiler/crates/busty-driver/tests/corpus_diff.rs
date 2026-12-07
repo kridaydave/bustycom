@@ -1,10 +1,12 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds nineteen programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds twenty-four programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
-//! `return`, and `println!` of integers and bools. Each one is built **twice
+//! `return`, `println!` of integers and bools, structs (named, tuple and unit),
+//! enums with payloads, `match` over a known set, inherent methods and `&T`
+//! signatures. Each one is built **twice
 //! through the interface a build system uses** — once with `RUSTC` naming this
 //! compiler and once with rustc — and the two executables' stdout and exit status
 //! are compared. A construct that compiles here but prints something else is the
@@ -80,7 +82,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 19, "the corpus is nineteen programs: {names:?}");
+    assert_eq!(names.len(), 24, "the corpus is twenty-four programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -159,7 +161,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 46, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 59, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -229,7 +231,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
     // `BUSTY…` code would keep the total and silently lose its check.
-    assert_eq!(rows.len(), 19, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 29, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();
