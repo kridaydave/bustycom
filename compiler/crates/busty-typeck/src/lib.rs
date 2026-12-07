@@ -2709,6 +2709,12 @@ impl<'a> Checker<'a> {
     /// `&mut place`: the same two mutability rules, with the borrow's own wording.
     fn check_place_can_write(&mut self, place: &TPlace, span: Span) -> Result<(), ()> {
         let local = &self.locals[place.local as usize];
+        // Writability follows the projections the place walks, exactly as
+        // `check_place_target` follows them for an assignment: a plain binding is
+        // writable only when it is `mut`, and a step through a reference is
+        // writable only when the reference is `&mut`. Reading it as one rule over
+        // the chain is what keeps a `&` behind a field, or behind a pointee that is
+        // still an open instantiation, from being writable.
         let mut ty = local.ty;
         let mut writable = local.mutable;
         let mut through_shared = false;
@@ -2723,13 +2729,38 @@ impl<'a> Checker<'a> {
             _ => {}
         }
         for projection in &place.projections {
-            if let TProjection::Deref = projection {
-                if let Ty::Ref { def, mutable } = self.representative(ty) {
-                    writable = mutable;
-                    if !mutable {
-                        through_shared = true;
+            match projection {
+                TProjection::Deref => match self.representative(ty) {
+                    Ty::Ref { def, mutable } => {
+                        writable = mutable;
+                        through_shared |= !mutable;
+                        ty = Ty::Adt(def);
                     }
-                    ty = Ty::Adt(def);
+                    // A reference to an instantiation that is still an application
+                    // is a reference like any other: it was the arm this rule had
+                    // no case for.
+                    Ty::AppRef { app, mutable } => {
+                        writable = mutable;
+                        through_shared |= !mutable;
+                        ty = Ty::App(app);
+                    }
+                    _ => {}
+                },
+                TProjection::Field(index) => {
+                    // The field's own type decides what the next projection walks
+                    // through: `s.data` where `data: &mut [i32]` is writable even
+                    // though `s` is not `mut`.
+                    let next = match self.representative(ty) {
+                        Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.field_ty(*index)),
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        ty = next;
+                        if let Ty::Slice { mutable, .. } = self.representative(ty) {
+                            writable = mutable;
+                            through_shared |= !mutable;
+                        }
+                    }
                 }
             }
         }

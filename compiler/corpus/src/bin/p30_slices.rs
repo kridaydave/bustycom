@@ -103,6 +103,7 @@ fn main() {
     let through = id(&a);
     println!("{}", through.len());
     println!("{}", through[3]);
+    println!("{}", (&a[1..3]).len());
     let piece = id(&a[1..3]);
     println!("{}", piece.len());
     println!("{}", sum(piece));
