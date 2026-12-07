@@ -185,6 +185,10 @@ pub struct Resolution {
     /// binds both namespaces — read from the declared shape rather than from the
     /// signature tables, which are not built when imports resolve.
     unit_structs: Vec<DefId>,
+    /// Every enum's variant names, keyed by def: a variant is a thing a `use` can
+    /// name, and `use E::V` has to be told apart from a module path at import time,
+    /// before the ADT table exists.
+    enum_variants: Vec<(DefId, Vec<String>)>,
 }
 
 impl Resolution {
@@ -652,6 +656,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         methods: Vec::new(),
         places: Vec::new(),
         unit_structs: Vec::new(),
+        enum_variants: Vec::new(),
     };
     if !externs.crates.is_empty() {
         diags.error(
@@ -808,6 +813,7 @@ fn register_items<'a>(
                     refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
                 } else if structure_is_plain(e.generics, e.where_clause, e.attrs, item.span, diags) {
                     register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
+                    res.enum_variants.push((*def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
                     pending.push((*def, PendingAdt::Enum(e), module));
                 }
             }
@@ -982,6 +988,25 @@ fn resolve_leaf(
     if segments.is_empty() {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
     }
+    if enum_variant_import(res, store, from, segments, leaf.leading_colon) {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: "importing an enum variant is not implemented in this build".to_owned(),
+        });
+    }
+    // `use crate as r;`: the leaf names a module and the alias names it. A keyword
+    // is not a name a `use` may bind, so the alias is required — rustc answers
+    // "imports need to be explicitly named", which carries no code.
+    if segments.len() == 1 && matches!(segments[0].as_str(), "crate" | "self" | "super") {
+        let Some(alias) = &leaf.alias else {
+            return Err(PathError {
+                code: Code::UNRESOLVED_IMPORT,
+                message: format!("unresolved import `{}`", segments[0]),
+            });
+        };
+        let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
+        return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+    }
     // `use crate::a::{self}` imports the module itself, under its own name.
     if segments.last().is_some_and(|last| last == "self") {
         let path = &segments[..segments.len() - 1];
@@ -992,6 +1017,24 @@ fn resolve_leaf(
             });
         };
         let scope = export_scope(res, from, vis)?;
+        if matches!(module_name.as_str(), "crate" | "self" | "super") {
+            // `use crate::{self as r};` names the crate root itself, and again the
+            // alias is the only thing that can name it.
+            let Some(alias) = &leaf.alias else {
+                return Err(PathError {
+                    code: Code::UNRESOLVED_IMPORT,
+                    message: format!("unresolved import `{}`", segments.join("::")),
+                });
+            };
+            let module = leaf_modules(res, store, from, path, leaf.leading_colon)?;
+            if name_held_here(res, store, from, alias) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{alias}` is defined multiple times"),
+                });
+            }
+            return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+        }
         let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
         let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
             code: Code::UNRESOLVED_IMPORT,
@@ -1009,6 +1052,13 @@ fn resolve_leaf(
             });
         }
         if wider_than(res, vis, from, &child.vis, parent) {
+            let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!(
@@ -1100,14 +1150,6 @@ fn resolve_leaf(
         }
         return Ok((Target { module: None, defs }, name));
     }
-    // A variant is an item a `use` can name and this build does not import: said
-    // by name rather than reported as a name that does not exist.
-    if variants_of_module(res, module, last) {
-        return Err(PathError {
-            code: Code::UNSUPPORTED,
-            message: "importing an enum variant is not implemented in this build".to_owned(),
-        });
-    }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
@@ -1184,11 +1226,26 @@ fn leaf_modules(
     Ok(module)
 }
 
-/// Whether any enum in `module` declares a variant by this name.
-fn variants_of_module(res: &Resolution, module: ModuleId, name: &str) -> bool {
-    res.module(module).types.iter().any(|entry| {
-        res.adt(entry.def).is_some_and(|adt| adt.kind == AdtKind::Enum && adt.variants.iter().any(|v| v.name == name))
-    })
+/// Whether a `use` leaf names an enum variant — `use E::V`, `use self::E::V`,
+/// `use crate::a::E::V` — which rustc imports into the importing module and this
+/// build refuses by name. A variant is not a module and not an item of one, so the
+/// shape is read from the qualified type and the enum's declared variants, not from
+/// the module walk that fails on it.
+fn enum_variant_import(
+    res: &Resolution,
+    store: &Store,
+    from: ModuleId,
+    segments: &[String],
+    leading: bool,
+) -> bool {
+    let Some((last, path)) = segments.split_last() else { return false };
+    let Some((type_name, modules)) = path.split_last() else { return false };
+    let Ok(module) = leaf_modules(res, store, from, modules, leading) else { return false };
+    let Some(def) = res.lookup_type(store, module, type_name) else { return false };
+    res.enum_variants
+        .iter()
+        .find(|(def_id, _)| *def_id == def)
+        .is_some_and(|(_, variants)| variants.iter().any(|variant| variant == last))
 }
 
 /// Bind one resolved `use` leaf into the importing module.
