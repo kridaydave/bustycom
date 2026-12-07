@@ -529,8 +529,8 @@ class GateTest(unittest.TestCase):
         """11 byte-for-byte + 3 diagnostic + 1 promoted is 15 passed, and the line says so."""
         with open(ARTIFACT) as f:
             artifact = json.load(f)
-        artifact["totals"]["passed"] = 15
-        artifact["totals"]["passed_promoted"] = 1
+        artifact["totals"].update({"passed": 15, "passed_behaviour": 11, "passed_diagnostic": 3,
+                                   "passed_promoted": 1, "refused": 16, "failed": 0, "cases": 31})
         real_measure = conformance.measure
         conformance.measure = lambda *a, **k: json.loads(json.dumps(artifact))
         out = io.StringIO()
