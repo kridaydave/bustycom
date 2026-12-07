@@ -204,7 +204,7 @@ def render(subject, artifact):
         "Peak over the run: **%d kB**; %d phases stamped once each, in the driver's order; the module "
         "was assembled by `%s` and the object linked by `%s`. The subject is `%s` at sha256 `%s`. "
         "Measured on the device `%s`, not in CI, and re-derived by `./scripts/compiler_slice.py` from "
-        "`%s` — which a run writes and no one edits, so no figure above is typed."
+        "`%s`. A run writes that file and no one edits it, so no figure above is typed."
         % (peak, len(stamps), compiler["assembler"], compiler["cc"],
            subject.path, artifact["subject"]["sha256"][:16], artifact["host"], subject.artifact),
         width=100))

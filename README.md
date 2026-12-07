@@ -142,8 +142,8 @@ Peak over the run: **5152 kB**; 11 phases stamped once each, in the driver's ord
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `74bfc97fa234cf63`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
-`compiler/slice/phase-stamps-core.json` — which a run writes and no one edits, so no figure above is
-typed.
+`compiler/slice/phase-stamps-core.json`. A run writes that file and no one edits it, so no figure
+above is typed.
 
 <!-- /compiler-core:phase-stamps -->
 
