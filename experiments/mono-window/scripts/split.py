@@ -66,7 +66,7 @@ def spread_kb(cell, key):
 def shown(path):
     """The path as the reader can find it: tree-relative inside the repo, verbatim outside.
 
-    `os.path.relpath` turns a fresh-run artifact in `/tmp` into eight `../` and hides
+    `os.path.relpath` turns a fresh-run artifact in `/tmp` into a run of `../` and hides
     which directory the lookup actually missed."""
     rel = os.path.relpath(path, ROOT)
     return path if rel.startswith("..") else rel

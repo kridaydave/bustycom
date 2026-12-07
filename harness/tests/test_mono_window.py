@@ -97,8 +97,8 @@ class MonoSplitTest(unittest.TestCase):
     def test_a_cleaned_up_cells_dir_is_not_left_on_the_module(self):
         """D-30: a cells dir passed to one build must not outlive that build.
 
-        Six tests here build against a temporary copy of the cells, and four of
-        them used to point the module's `EXP` at it. That left the constant naming
+        The tests here that build against a temporary copy of the cells — four of
+        them used to point the module's `EXP` at it — That left the constant naming
         a directory `tempfile` had just deleted, so the next build on that module
         resolved its lookup there and died with `cannot read .../cells-*.json` —
         D-30's shape. The cells dir is now an argument, so the module carries no
