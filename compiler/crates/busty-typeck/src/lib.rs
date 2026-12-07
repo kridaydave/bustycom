@@ -2394,7 +2394,39 @@ impl<'a> Checker<'a> {
                     let (def, name) = (qualifier.join("::"), name.clone());
                     if self.try_type_path(qualifier, span).is_none() {
                         let written = segments.join("::");
-                        if self.try_value_path(segments, span).is_some() {
+                        if let Some(value) = self.try_value_path(segments, span) {
+                            // A unit struct is a value under any spelling; a function
+                            // item is a function pointer, which this build refuses by
+                            // name. `m::S` and `S` therefore answer the same thing.
+                            if let Some(adt) = self.res.adt(value) {
+                                let unit = adt.kind == AdtKind::Struct
+                                    && adt
+                                        .variants
+                                        .first()
+                                        .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
+                                if unit {
+                                    let ty = Ty::Adt(value);
+                                    let kind = TExprKind::Struct { def: value, variant: Some(0), fields: Vec::new() };
+                                    return Ok(TExpr { ty, span, kind });
+                                }
+                            }
+                            refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
+                            return Err(());
+                        }
+                        // A tuple struct's constructor is a function item too, and the
+                        // resolver names it in the type namespace only, so the
+                        // qualified spelling refuses the way the bare one does.
+                        let ctor = self
+                            .res
+                            .item_path(self.store, self.module, segments, false, Namespace::Type, span)
+                            .ok()
+                            .filter(|def| {
+                                self.res.adt(*def).is_some_and(|adt| {
+                                    adt.kind == AdtKind::Struct
+                                        && adt.variants.first().is_some_and(|variant| variant.tuple)
+                                })
+                            });
+                        if ctor.is_some() {
                             refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
                             return Err(());
                         }

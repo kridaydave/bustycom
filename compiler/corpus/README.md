@@ -148,10 +148,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
   enforced wherever an item is *named* — a path, a field access, a struct literal,
   a method call or a re-export. Where a private type has to be *named* the two
-  compilers agree (`E0603` for the enum, `E0616` for the field); the difference is
-  the lint: rustc warns `private_interfaces` when a `pub fn` hands out a private
-  type and this build has no lints at all, so a warning is not conformance and not a
-  row. The *order* of two errors can differ as well: a private field that a
+  compilers agree (`E0603` for the enum, `E0616` for the field). Where it is reached
+  by *inference* they do not, and that is a named divergence: for
+  `mod a { enum E { V } pub fn mk() -> E { E::V } }` and `let e = a::mk();` rustc
+  1.96.1 warns `private_interfaces` at the declaration and then *refuses* the use
+  with an uncoded `type `E` is private`, while this build compiles the program. The
+  warning alone is not conformance (this build has no lints), and the refusal cannot
+  be a corpus row because rustc gives it no code for a row to compare. The *order* of two errors can differ as well: a private field that a
   literal initialises and a later statement reads is `E0451` first here and
   `E0616` first in rustc, so the corpus pins the pure-initialising shape
   (`crate/private_field_init`) where rustc's first code is `E0451`, and a program
