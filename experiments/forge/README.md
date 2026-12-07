@@ -173,15 +173,17 @@ between two runs of the same runner. So the rungs where the difference is larger
 at all rather than the direction of one run.
 
 What is stable, at every rung and in both readings, is the shape: the front half reads the same on
-both arms to a twentieth of a percent, codegen's own share of the peak is a fifth to a quarter of it,
+both arms to within a tenth of a percent, codegen's own share of the peak is a fifth to a quarter of it,
 and the codegen increment at 250k falls by a few percent on the arm with the smaller backend. The
 CPU and byte columns move the same way in both readings, but a CPU second on a host this run graded
 busy is an observation, and the tables print the grade beside it for exactly that reason.
 
 The conclusion the numbers support is narrower than a headline and it is the whole point for us: a
 swapped backend moves the part of the peak it owns, and the part it owns is the smaller part. It
-makes rustc cheaper to run. It does not make rustc smaller, and that is what this rebuild exists to
-do.
+makes rustc cheaper to run, if the CPU column is to be believed — the second half of that sentence the
+ladder cannot settle, because a CPU second on an unpaired host is an observation and the tables print
+the grade for exactly that reason. It does not make rustc smaller, and that is what this rebuild exists
+to do.
 
 ## Reproducing
 

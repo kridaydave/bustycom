@@ -89,7 +89,7 @@ jobs:
           open(p, "a").write("\n")
           PY
 
-      - name: Measure both arms on every rung, clean, under the tree sampler
+      - name: Measure both arms on the plan's rungs, clean, under the tree sampler
         env:
           RUNGS: ${{ github.event.inputs.rungs || 'all' }}
         run: |

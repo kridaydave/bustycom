@@ -875,10 +875,6 @@ def problems_for(artifact, phases, readme_path, hello=None):
                             f"{100.0 * (f - u) / u:.1f}%, so they are not one front half "
                             "(the gate allows 0.5%)")
 
-    if readme_path is None:
-        return problems
-    if readme_path is None:
-        return problems
     hello_path = os.path.join(HERE, "results", "hello.json")
     if os.path.exists(hello_path):
         hello = read_json(hello_path)
@@ -889,13 +885,27 @@ def problems_for(artifact, phases, readme_path, hello=None):
                 rec = (run.get("arms") or {}).get(arm)
                 if not rec or not rec.get("exe_bytes"):
                     problems.append(f"hello: {run.get('host')}/{arm} wrote no executable")
-                elif rec.get("exit") != 0:
+                    continue
+                if rec.get("exit") != 0:
                     problems.append(f"hello: {run.get('host')}/{arm} exited {rec.get('exit')}")
-            sha = {(run.get("arms") or {}).get(a, {}).get("identity", {}).get("commit") for a in ARMS}
-            if len(sha) != 1:
-                problems.append(f"hello: {run.get('host')}: the arms are different rustc builds")
+                ident = rec.get("identity") or {}
+                if not str(ident.get("commit") or "").startswith(pin_short):
+                    problems.append(f"hello: {run.get('host')}/{arm} is not the pinned rustc")
+                if arm == "forge":
+                    if ident.get("plugin_sha256") != read_json(PIN)["plugin_sha256"]:
+                        problems.append(f"hello: {run.get('host')}/forge: backend is not the pin")
+                    if ident.get("wrapper_sha256") != sha256_file(WRAPPER):
+                        problems.append(f"hello: {run.get('host')}/forge: wrapper is not the one "
+                                        "in the tree")
+                elif ident.get("plugin_sha256"):
+                    problems.append(f"hello: {run.get('host')}/rustc: the rustc arm carries a backend")
     else:
         problems.append("hello: no artifact")
+
+    # The README comparison is the only thing --no-readme skips: everything above,
+    # the hello attestation included, runs in the CI job too.
+    if readme_path is None:
+        return problems
 
     blocks = render(artifact, phases, readme_path, write=False)
     with open(readme_path) as f:

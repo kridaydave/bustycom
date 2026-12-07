@@ -250,6 +250,27 @@ class Gates(unittest.TestCase):
                       "a stale run flag would make the carry skip priors for ever")
         self.assertIn('if old.get("peaks"):', src)
 
+    def test_the_hello_gate_runs_in_the_ci_mode(self):
+        """--no-readme skips the README comparison and nothing else."""
+        art = json.loads(json.dumps(artifact()))
+        ph = json.loads(json.dumps(phases()))
+        hello = json.loads(json.dumps(forge.read_json(os.path.join(HERE, "results", "hello.json"))))
+        hello["runs"][0]["arms"]["forge"]["identity"]["plugin_sha256"] = "f" * 64
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        backup = os.path.join(HERE, "results", "hello.json")
+        try:
+            json.dump(hello, tmp)
+            tmp.close()
+            shutil.copyfile(backup, backup + ".bak")
+            shutil.copyfile(tmp.name, backup)
+            out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "forge_measure.py"),
+                                  "check", "--no-readme"], capture_output=True, text=True, cwd=ROOT)
+        finally:
+            shutil.move(backup + ".bak", backup)
+            os.unlink(tmp.name)
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("hello: ci/forge: backend is not the pin", out.stdout)
+
     def test_an_edited_ledger_row_fails(self):
         """The ledger's rows are rendered from the artifact, not typed beside it."""
         import re
