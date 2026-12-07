@@ -39,6 +39,9 @@ value that is not a JSON string are errors too.
 Every value but `exit` is a quoted JSON string — a bare token is an error, not a
 second looser syntax — and `exit` is a bare integer. A quoted value has to be
 UTF-8-encodable: `"\uD800"` is legal JSON and not a string any program can print.
+That also bounds what a case can demand: a program whose output is not valid UTF-8
+(`std::io::stdout().write_all(&[0xff])`) has no `stdout` a header can hold, and such
+a case reads `corpus-invalid` with the bytes named — the format cannot express it yet.
 
 Every case is built as `edition = "2024"`, in the dev profile, with no other flags.
 The corpus cannot say otherwise yet: an `edition` key is not in the format, and the

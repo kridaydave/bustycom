@@ -264,6 +264,27 @@ class CorpusTest(unittest.TestCase):
             conformance.parse_value("exit", "zero")
         self.assertIn("bare integer", str(caught.exception))
 
+    def test_a_case_file_that_cannot_be_read_is_a_case_error(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            path = os.path.join(corpus, "slice", "locked.rs")
+            with open(path, "w") as f:
+                f.write('// kind = "pass"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n')
+            os.chmod(path, 0)
+            try:
+                with self.assertRaises(conformance.CaseError) as caught:
+                    conformance.load_corpus(corpus)
+            finally:
+                os.chmod(path, 0o644)
+        self.assertIn("cannot be read", str(caught.exception))
+
+    def test_a_directory_named_like_a_case_is_an_error(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice", "not_a_case.rs"))
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("is a directory whose name ends in `.rs`", str(caught.exception))
+
     def test_a_refuse_case_may_only_name_the_surface_code(self):
         """`BUSTY001` is an internal invariant; a `refuse` case asking for it is a hole."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -684,6 +705,15 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict, "failed")
         self.assertEqual(extra["reason"], "corpus-invalid")
 
+    def test_a_program_printing_non_utf8_names_the_bytes(self):
+        """The format cannot declare raw bytes; saying so beats blaming the case."""
+        raw = {"status": "ran", "code": None, "stdout": "\\xff", "stdout_bytes": b"\xff",
+               "stdout_sha256": hashlib.sha256(b"\xff").hexdigest(), "exit": 0, "detail": ""}
+        verdict, extra = self.verdict("pass", raw, ran("x\n"))
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "corpus-invalid")
+        self.assertIn("not valid UTF-8", extra["detail"])
+
     def test_an_error_case_rustc_compiles_is_corpus_invalid(self):
         """The detail names the case's own fault, not a code mismatch it does not have."""
         verdict, extra = self.verdict("error", ran("x\n"), refused("E0601"), code="E0601")
@@ -803,6 +833,30 @@ class FloorTest(unittest.TestCase):
                 conformance.load_floor(path)
         finally:
             os.unlink(path)
+
+    def test_a_rung_of_zero_is_refused(self):
+        """A rung of zero requires nothing, and a corpus of refusals would meet it."""
+        for rung in ({"min_cases": 31, "min_passed": 0}, {"min_cases": 0, "min_passed": 0}):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(rung, f)
+                path = f.name
+            try:
+                with self.assertRaises(conformance.NoSubject) as caught:
+                    conformance.load_floor(path)
+            finally:
+                os.unlink(path)
+            self.assertIn("requires nothing", str(caught.exception))
+
+    def test_a_pass_rung_above_the_case_rung_is_refused(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"min_cases": 10, "min_passed": 11}, f)
+            path = f.name
+        try:
+            with self.assertRaises(conformance.NoSubject) as caught:
+                conformance.load_floor(path)
+        finally:
+            os.unlink(path)
+        self.assertIn("above `min_cases`", str(caught.exception))
 
     def test_a_boolean_is_not_a_rung(self):
         for rung in ({"min_cases": True, "min_passed": 1}, {"min_cases": 1, "min_passed": False}):

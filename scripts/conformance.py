@@ -136,6 +136,14 @@ def parse_value(key, raw):
     return value
 
 
+def _is_utf8(raw):
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def repo_path(path):
     """A path as the repository reads it, or absolute when it is outside."""
     rel = os.path.relpath(path, ROOT)
@@ -144,8 +152,13 @@ def repo_path(path):
 
 def parse_case(path):
     """One case file: its header, and the source below the `// ---` line."""
-    with open(path, "rb") as f:
-        raw = f.read()
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        # A filename a glob can see and a reader cannot is a corpus problem with a
+        # message, not a traceback: `--check`, `--gate` and CI all exit 2 on it.
+        raise CaseError("%s cannot be read: %s" % (os.path.relpath(path, ROOT), e))
     text = raw.decode("utf-8", "replace")
     lines = text.splitlines()
     header = {}
@@ -245,6 +258,10 @@ def parse_case(path):
     }
 
 
+def _walk_error(error):
+    raise CaseError("%s cannot be read: %s" % (os.path.relpath(error.filename or ".", ROOT), error))
+
+
 def load_corpus(corpus=CORPUS):
     """Every case, sorted, with a digest over the set — so a deleted case shows.
 
@@ -261,12 +278,16 @@ def load_corpus(corpus=CORPUS):
     # Everything else in the tree is a file nobody compiles: a case saved as
     # `case.rs.bak`, a `.RS`, a stray note. A corpus whose contents are only partly
     # visible is a corpus that reports a fraction and calls it the whole.
-    for root, _, names in os.walk(corpus):
+    for root, _, names in os.walk(corpus, onerror=_walk_error):
         for name in names:
             if name.endswith(".rs") or name == "README.md":
                 continue
             raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs`"
                             % os.path.relpath(os.path.join(root, name), ROOT))
+    for path in paths:
+        if os.path.isdir(path):
+            raise CaseError("%s is a directory whose name ends in `.rs`: a case is a file"
+                            % os.path.relpath(path, ROOT))
     cases = [parse_case(path) for path in paths]
     digest = hashlib.sha256()
     for case in sorted(cases, key=lambda c: c["path"]):
@@ -439,9 +460,17 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                               "detail": "rustc did not build and run a program this case expects it to accept (%s)"
                                         % (rustc_obs.get("code") or rustc_obs["status"])}
         if rustc_obs.get("stdout_bytes") != expect_stdout.encode() or rustc_obs["exit"] != expect_exit:
-            return "failed", {"reason": "corpus-invalid",
-                              "detail": "rustc printed %r and exited %r; the case declares %r and %r"
-                                        % (rustc_obs["stdout"], rustc_obs["exit"], expect_stdout, expect_exit)}
+            # A program that writes bytes no string can hold cannot be declared: the
+            # format has no `stdout` that is not UTF-8. Saying so is the difference
+            # between a case the format cannot express and a case that is wrong.
+            printed = rustc_obs.get("stdout_bytes") or b""
+            detail = ("rustc printed %r and exited %r; the case declares %r and %r"
+                      % (rustc_obs["stdout"], rustc_obs["exit"], expect_stdout, expect_exit))
+            if not _is_utf8(printed):
+                detail += (" — and rustc's output is not valid UTF-8 (%r), which this format cannot declare: "
+                           "a case that writes raw bytes has no `stdout` a header can hold yet"
+                           % printed)
+            return "failed", {"reason": "corpus-invalid", "detail": detail}
     else:
         if rustc_obs["status"] == "ran":
             return "failed", {"reason": "corpus-invalid",
@@ -1058,6 +1087,14 @@ def load_floor(path=FLOOR):
     for key in ("min_cases", "min_passed"):
         if type(floor.get(key)) is not int:
             raise NoSubject("%s declares no integer `%s`: a floor with no rung is not a floor" % (what, key))
+        if floor[key] < 1:
+            # A rung of zero requires nothing, and a run where every case is refused
+            # would meet it: the empty-plan failure this gate exists to prevent.
+            raise NoSubject("%s declares `%s` = %d: a rung of zero requires nothing, and a corpus that "
+                            "measures nothing would meet it" % (what, key, floor[key]))
+    if floor["min_passed"] > floor["min_cases"]:
+        raise NoSubject("%s declares `min_passed` = %d above `min_cases` = %d: no corpus can meet it"
+                        % (what, floor["min_passed"], floor["min_cases"]))
     seen = set()
     for entry in floor.get("failed_exempt") or []:
         if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
