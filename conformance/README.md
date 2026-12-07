@@ -86,7 +86,7 @@ Every `failed` carries a `reason`:
 | reason | whose defect it is |
 |---|---|
 | `mismatch`, `wrong-code`, `silent-accept`, `code-divergence` | the compiler's |
-| `nocode` | the compiler's — it stopped with no diagnostic a build system can read |
+| `nocode` | the compiler's — it stopped with no diagnostic a build system can read; on the *reference* side it is the host's, and `--write` refuses a run whose reference never produced a result |
 | `no-code` | the compiler's — its diagnostic is coded but the code is neither `BUSTY###` nor `E####`, so a build system can read the code but not trust it |
 | `corpus-invalid` | the case's: rustc did not do what the header says |
 | `timeout`, `unavailable`, `unrunnable` | neither: the build or the program did not finish, or cargo was not there |

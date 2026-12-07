@@ -468,12 +468,22 @@ class GateTest(unittest.TestCase):
         self.assert_fails_with(conformance.gate(live, live, floor), "the floor is 3")
 
     def test_a_host_that_could_not_run_the_reference_is_not_a_write(self):
+        for status in ("timeout", "unavailable", "unrunnable", "nocode"):
+            rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed", "reason": status,
+                     "detail": "the reference rustc %s: …" % status,
+                     "rustc": {"status": status, "detail": "…"},
+                     "busty": {"status": "refused", "code": "BUSTY002"}}]
+            live = self.artifact(rows)
+            problems = conformance.gate(live, live, self.floor(live, ["a"]))
+            self.assert_fails_with(problems, "measured the host and not the case")
+
+    def test_a_busty_hang_is_not_reported_as_a_reference_failure(self):
+        """The refusal keys on the reference's status, so this toolchain's hang stays its own finding."""
         rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed", "reason": "timeout",
-                 "detail": "the reference rustc timeout: 180 s",
-                 "rustc": {"status": "timeout"}, "busty": {"status": "refused", "code": "BUSTY002"}}]
+                 "detail": "the program did not finish",
+                 "rustc": {"status": "ran", "detail": ""}, "busty": {"status": "timeout", "detail": ""}}]
         live = self.artifact(rows)
-        problems = conformance.gate(live, live, self.floor(live, ["a"]))
-        self.assert_fails_with(problems, "measured the host and not the case")
+        self.assertEqual(conformance.host_failures(live), [])
 
     def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
         rows = [self.row("a"), {"case": "b", "category": "errors", "kind": "error",
@@ -506,6 +516,19 @@ class ArtifactTest(unittest.TestCase):
         page = self.page()
         problems = conformance.check(page + "\n" + page, self.artifact(), floor=self.floor())
         self.assertTrue(any("conformance blocks" in problem for problem in problems), problems)
+
+    def test_a_corpus_path_the_artifact_names_is_the_one_checked(self):
+        """`--corpus` is public, so the published path has to be the one that was read."""
+        artifact = self.artifact()
+        artifact["subject"]["corpus"] = "conformance/corpus-hello"
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("names its corpus" in problem for problem in problems), problems)
+
+    def test_the_block_says_which_kind_a_refusal_is_a_pass_for(self):
+        """Two `error` rows pass by being refused; the sentence must not call that a bug."""
+        text = " ".join(conformance.render(self.artifact()).split())
+        self.assertIn("A `pass` case that busty compiles into a different program", text)
+        self.assertIn("an `error` case is the one place a refusal is a pass", text)
 
     def test_a_published_rung_that_moves_fails_the_check(self):
         for field in ("min_passed", "min_cases"):

@@ -786,8 +786,9 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
         "cases": rows,
         "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the "
                  "program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not "
-                 "implemented) and emitted nothing, so nothing was claimed about its behaviour; a refusal "
-                 "under any other code is `failed`. `failed` is a bug in one of the two compilers or a stale "
+                 "implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` "
+                 "case a refusal under any other code is `failed`, while an `error` case's whole demand is that "
+                 "the program be refused. `failed` is a bug in one of the two compilers or a stale "
                  "case — `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in "
                  "busty.",
     }
@@ -837,8 +838,10 @@ def render(artifact):
         "Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind "
         "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. "
         "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
-        "`refused`: a result, not a failure. A case that busty compiles into a different program, crashes on, "
-        "or refuses under any other code — `BUSTY001` and a compiler error code included — is `failed`, a bug. "
+        "`refused`: a result, not a failure. A `pass` case that busty compiles into a different program, "
+        "crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is "
+        "`failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it "
+        "asks for. "
         "Of %d %s, %d %s, %d %s and %d %s. %s The floor is %d %s passing and %d %s in the "
         "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
         "language."
@@ -989,6 +992,9 @@ def check(page_text, artifact, corpus=CORPUS, floor=None):
     if not cases:
         raise NoSubject("the corpus on disk holds no case")
     published = artifact.get("subject") or {}
+    if published.get("corpus") != _label(corpus, "conformance/corpus"):
+        problems.append("the artifact names its corpus %r and this check read %r"
+                        % (published.get("corpus"), _label(corpus, "conformance/corpus")))
     if published.get("sha256") != digest:
         problems.append("the corpus on disk is sha256 %s and the artifact describes %s: a case was added, "
                         "edited or removed without `--write`" % (digest[:16], str(published.get("sha256"))[:16]))
@@ -1065,7 +1071,7 @@ def gate(artifact, committed, floor):
                         % (artifact["subject"].get("cases"), (committed.get("subject") or {}).get("cases")))
     # The compiler under test is built from this commit, so its identity must agree:
     # `RUSTC_COMPAT` and the package version, which move when the compiler does. The
-    # binary's sha256 is recorded in `subject.bustyc_sha256` and deliberately not
+    # binary's sha256 is recorded in `compilers.bustyc_sha256` and deliberately not
     # compared — a rebuild on another host is different bytes for the same commit, so
     # comparing it would fail every gate on a runner and demand a `--write` per host,
     # which is the defect the reference rustc string had before round 5.
@@ -1111,11 +1117,30 @@ def gate(artifact, committed, floor):
         if row.get("reason") == "corpus-invalid":
             problems.append("%s: the reference compiler no longer does what this case records (%s) — this is a "
                             "corpus decision, not a `--write`" % (row["case"], row.get("detail", "")))
-        elif row.get("reason") in ("timeout", "unavailable", "unrunnable"):
+    problems.extend(host_failures(artifact))
+    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"])["reasons"])
+    return problems
+
+
+REFERENCE_FAILURES = ("timeout", "unavailable", "unrunnable", "nocode")
+
+
+def host_failures(artifact):
+    """The rows where the reference compiler never produced a result.
+
+    Keyed on the reference's own status, not the row's reason: a `bustyc` hang is
+    this toolchain's defect and the row says so, while a reference that timed out or
+    stopped with no coded diagnostic (a host without a linker) measured the host. In
+    neither case is the answer `--write`, which would record the host as the corpus.
+    """
+    problems = []
+    for row in artifact.get("cases") or []:
+        reference = (row.get("rustc") or {}).get("status")
+        if reference in REFERENCE_FAILURES:
             problems.append("%s: the reference rustc %s here (%s), so this run measured the host and not the "
                             "case — this is not a `--write`, and the committed scoreboard must not be replaced"
-                            % (row["case"], row.get("reason"), row.get("detail", "")))
-    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"])["reasons"])
+                            % (row["case"], reference, (row.get("rustc") or {}).get("detail")
+                               or row.get("detail") or "no detail"))
     return problems
 
 
@@ -1249,7 +1274,7 @@ def main(argv=None):
             floor = load_floor(args.floor)
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"])
             if args.write:
-                problems = persist(artifact, args.page, args.artifact, args.corpus, floor)
+                problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
                 if problems:
                     return report(False, problems, artifact, text=args.text)
                 # The artifact records reality whether or not the floor is met; the

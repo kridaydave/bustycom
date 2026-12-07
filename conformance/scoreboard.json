@@ -13,8 +13,8 @@
     "bustyc_sha256": "da190d73fe378fb7"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-07T17:07:39Z",
-  "run_s": 10.9,
+  "measured_at": "2026-12-07T17:50:02Z",
+  "run_s": 12.2,
   "totals": {
     "cases": 31,
     "passed": 10,
@@ -712,7 +712,7 @@
       }
     }
   ],
-  "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; a refusal under any other code is `failed`. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
+  "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
     "min_cases": 31,
     "min_passed": 10,
