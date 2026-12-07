@@ -7,8 +7,9 @@ Two subjects, one instrument:
   slice — one program through `RUSTC=` to an executable that prints.
 - `core` (`compiler/slice/core`): the language core — parameters, return types,
   typed and inferred locals, integer and float arithmetic, comparison, ordinary
-  calls (recursive and cross-item), `if`/`else`, `while`, `loop` and early
-  `return` — as one program that computes and prints.
+  calls (recursive and cross-item), `if`/`else`, `while`, `loop`, early `return`,
+  and on top of them a struct with an `impl` block, a tuple struct, an enum whose
+  `match` binds a payload — as one program that computes and prints.
 
 Both are built the way any crate is built — `cargo build` with `RUSTC` naming
 `bustyc` — and what this script produces is not a benchmark result and says so:
@@ -119,15 +120,16 @@ SUBJECTS = [
         fixture="compiler/slice/core",
         artifact="compiler/slice/phase-stamps-core.json",
         path="compiler/slice/core/src/main.rs",
-        heading="### The language core: parameters, returns, locals, arithmetic, calls, control flow",
+        heading="### The language core: structs, enums, `match`, inherent methods, on the arithmetic core",
         intro=(
             'The same interface on a program that is no longer one shape: the block above is what this '
             'crate prints and {exit} is what it exits, through `cargo build` with `RUSTC` naming `bustyc`. '
-            'It computes a greatest common divisor with a `while` whose condition is a comparison and '
-            'whose body carries a `%`, a Collatz chain with a `loop`, an `if`/`else` and a `break`, a '
-            'Fibonacci number by recursion with an early `return`, and it branches on a float comparison '
-            '— the constructs the language core adds, in the shapes a reader writes them. Every row is the '
-            'same instrument as the first slice\'s: '
+            'It declares a named-field struct with an `impl` block whose methods take `&self`, `&mut self` '
+            'and no receiver, a tuple struct read by index, and an enum whose `match` binds a payload and '
+            'takes its other arm from `_`; and on that it still computes a greatest common divisor with a '
+            '`while`, a Collatz chain with a `loop`, a Fibonacci number by recursion with an early '
+            '`return`, and branches on a float comparison. Every row is the same instrument as the first '
+            'slice\'s: '
             '`VmHWM` at one phase boundary, from `/proc/self/status`, with the store\'s own counts beside '
             'it, so a phase that starts retaining more than its budget shows on its row rather than a year '
             'later in a profile. These are still process-floor readings of a debug build of a few dozen '

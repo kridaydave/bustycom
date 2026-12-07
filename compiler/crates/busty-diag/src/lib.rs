@@ -196,6 +196,63 @@ impl Code {
     pub const ARITHMETIC_ON_TYPE: Code = Code("E0369");
     pub const MAIN_WRONG_TYPE: Code = Code("E0580");
     pub const MAIN_NOT_FOUND: Code = Code("E0601");
+    /// A type name that no item declares. rustc reports it under `E0425` — the
+    /// same code as an unresolved value — since the type and value namespaces
+    /// share one resolution error in the compiler's own JSON.
+    pub const TYPE_NOT_FOUND: Code = Code("E0425");
+    /// A struct or enum that contains itself with no indirection, so it has no
+    /// finite size.
+    pub const RECURSIVE_TYPE: Code = Code("E0072");
+    /// A struct literal that omits a field.
+    pub const MISSING_FIELD: Code = Code("E0063");
+    /// A struct literal that names a field the type does not have.
+    pub const NO_SUCH_FIELD: Code = Code("E0560");
+    /// A struct literal that initialises one field twice.
+    pub const DUPLICATE_FIELD: Code = Code("E0062");
+    /// A field access on a type that has no such field.
+    pub const NO_FIELD: Code = Code("E0609");
+    /// A method call naming a method the self type does not have.
+    pub const NO_METHOD: Code = Code("E0599");
+    /// A `match` whose patterns do not cover every value.
+    pub const NON_EXHAUSTIVE_MATCH: Code = Code("E0004");
+    /// A method or associated function defined twice for one type. rustc reports
+    /// an inherent duplicate under `E0592` (`E0201` is the trait-impl case).
+    pub const DUPLICATE_METHOD: Code = Code("E0592");
+    /// An assignment to a place that is not mutable: a field of a frozen binding,
+    /// or a write through a shared reference.
+    pub const ASSIGN_TO_FROZEN: Code = Code("E0594");
+    /// A `&mut` borrow of a binding that was not declared `mut`, including a
+    /// `&mut self` receiver. rustc's E0596 is "cannot borrow as mutable"; a write
+    /// through a `&` reference is the assignment code above.
+    pub const BORROW_AS_MUTABLE: Code = Code("E0596");
+    /// A value used after it was moved into something else.
+    pub const USE_OF_MOVED: Code = Code("E0382");
+    /// A by-value use of something reached through a reference.
+    pub const MOVE_OUT_OF_REF: Code = Code("E0507");
+    /// The left side of an `=` that is not an assignable place.
+    pub const NOT_ASSIGNABLE: Code = Code("E0070");
+    /// A struct field of reference type with no lifetime parameter.
+    pub const MISSING_LIFETIME: Code = Code("E0106");
+    /// One field name declared twice in a struct or a variant.
+    pub const DUPLICATE_FIELD_DECL: Code = Code("E0124");
+    /// A pattern that gives the wrong number of fields for the variant it names.
+    pub const PATTERN_FIELD_COUNT: Code = Code("E0023");
+    /// A unit pattern (`E::A`) naming a variant that carries fields.
+    pub const PATTERN_MISSING_ARGS: Code = Code("E0532");
+    /// A binding named the same as a variant of the type being matched, which
+    /// binds instead of matching and swallows every other arm.
+    pub const PATTERN_SHADOWS_VARIANT: Code = Code("E0170");
+    /// A path qualifier that names no item: `Nope::A` in a pattern is a path
+    /// through something that does not exist.
+    pub const RESOLVE_FAILED: Code = Code("E0433");
+    /// An enum's own name where a value is expected.
+    pub const EXPECTED_VALUE_FOUND_ENUM: Code = Code("E0423");
+    /// A variant with named fields where a value, or a pattern without braces, was
+    /// written: rustc's "expected value, found struct variant".
+    pub const STRUCT_VARIANT: Code = Code("E0533");
+    /// A pattern binding whose name a tuple struct or an enum variant in scope
+    /// already holds.
+    pub const SHADOWED_STRUCT: Code = Code("E0530");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

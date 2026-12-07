@@ -126,7 +126,11 @@ class SliceBlockTest(unittest.TestCase):
             self.assertGreater(stamp["vm_hwm_kb"], 0, "%s stamped no peak resident set" % stamp["phase"])
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
         lowered = artifact["stamps"][PHASES.index("lower")]
-        self.assertEqual((lowered["defs"], lowered["bodies"]), (4, 4), "the core fixture is four items and four bodies")
+        self.assertEqual(
+            (lowered["defs"], lowered["bodies"]),
+            (12, 8),
+            "twelve defs over nine items and three methods, and eight bodies",
+        )
         self.assertGreater(lowered["hir"], 4, "its statements are HIR rows too")
 
     def test_the_two_artifacts_are_two_runs_of_two_programs(self):

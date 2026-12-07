@@ -6,12 +6,9 @@
 # purpose: a language surface that grew has to say so.
 #
 # file<TAB>code<TAB>phrase in the refusal
-match.rs	BUSTY002	a `match` expression
 for_loop.rs	BUSTY002	a `for` loop
-method_call.rs	BUSTY002	a method call
+generic_param.rs	BUSTY002	a generic parameter or a `where` clause
 reference_type.rs	BUSTY002	the type `& i64`
-struct_item.rs	BUSTY002	a `struct` item
-generic_param.rs	BUSTY002	the type `T`
 cast.rs	BUSTY002	a cast (`as`)
 tuple.rs	BUSTY002	a tuple expression
 nested_item.rs	BUSTY002	a nested item
@@ -52,3 +49,50 @@ deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
 overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
 deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
+match_guard.rs	BUSTY002	a `match` arm with a guard
+struct_pattern.rs	BUSTY002	a struct pattern
+trait_impl.rs	BUSTY002	a trait implementation
+generic_struct.rs	BUSTY002	a generic `struct`/`enum` declaration
+box_field.rs	BUSTY002	the type `Box < N >`
+recursive_type.rs	E0072	recursive type `Node` has infinite size
+ref_field.rs	E0106	missing lifetime specifier
+ref_return.rs	BUSTY002	a function that returns a reference
+unknown_type.rs	E0425	cannot find type `Nope` in this scope
+missing_field.rs	E0063	missing field `y` in initializer of `P`
+unknown_field.rs	E0560	struct `P` has no field named `y`
+field_access.rs	E0609	no field `y` on type `P`
+unknown_method.rs	E0599	no method named `nope` found
+nonexhaustive.rs	E0004	non-exhaustive patterns
+method_arity.rs	E0061	this function takes 1 argument but 0 were supplied
+use_after_move.rs	E0382	borrow of moved value: `p`
+duplicate_method.rs	E0592	duplicate definitions with name `f`
+duplicate_field.rs	E0124	field `x` is already declared
+move_out_of_ref.rs	E0507	cannot move out of a reference
+assign_behind_shared.rs	E0594	which is behind a `&` reference
+receiver_not_mut.rs	E0596	as it is not declared as mutable
+duplicate_variant.rs	E0428	the name `A` is defined multiple times
+zst_slot.rs	BUSTY002	a field of the zero-sized type
+borrow_temporary.rs	BUSTY002	a borrow of a temporary
+impl_const.rs	BUSTY002	inside an `impl` block
+move_before_break.rs	E0382	borrow of moved value: `a`
+pattern_shadows_variant.rs	E0170	is named the same as one of the variants
+pattern_field_count.rs	E0023	but the corresponding tuple variant has
+pattern_unit_variant.rs	E0532	found tuple variant
+duplicate_field_literal.rs	E0062	specified more than once
+assign_to_rvalue.rs	E0070	invalid left-hand side of assignment
+pattern_moves_payload.rs	BUSTY002	a payload bound through a reference
+pattern_foreign_variant.rs	E0308	mismatched types: expected `E1`, found `E2`
+pattern_unknown_qualifier.rs	E0433	cannot find type `Nope` in this scope
+duplicate_method_blocks.rs	E0592	duplicate definitions with name `f`
+unit_variant_called.rs	E0618	expected function, found enum variant `E::A`
+assign_temporary_field.rs	BUSTY002	an assignment to a field of a temporary
+pattern_paren_unit_variant.rs	E0532	found unit variant `E::A`
+pattern_unit_paren_variant.rs	E0532	found tuple variant `E::A`
+enum_type_as_value.rs	E0423	expected value, found enum `E`
+tuple_struct_as_value.rs	BUSTY002	using `P` as a value (a function pointer)
+paren_variant_as_value.rs	BUSTY002	a variant constructor used as a value
+move_in_loop.rs	E0382	the value is moved in a previous iteration of this loop
+pattern_shadow_tuple_struct.rs	E0530	match bindings cannot shadow tuple structs
+struct_variant_as_value.rs	E0533	expected value, found struct variant `E::V`
+pattern_struct_variant.rs	E0533	found struct variant `E::V`
+enum_void_as_value.rs	E0423	expected value, found enum `Void`

@@ -37,7 +37,7 @@ use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
-use busty_syntax::{BodyTree, Derive, Expand, ExprKind, FieldShape, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
+use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
 use busty_typeck::{build_coherence, check_body, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
@@ -530,19 +530,28 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
     {
-        let mut expanded = Vec::with_capacity(parsed.items.len());
+        // One expanded body per function, and one per method: an `impl` block's
+        // functions are bodies like any other, and a macro in one has to be
+        // expanded or refused before a later phase sees it.
+        let mut expanded: Vec<Vec<Option<BodyTree>>> = Vec::with_capacity(parsed.items.len());
         let mut failed = false;
         for item in &parsed.items {
-            match &item.data {
-                ItemData::Fn(f) => match s.expansion.expand_body(&f.body, &mut s.diags) {
-                    Some(body) => expanded.push(Some(body)),
+            let bodies: Vec<&BodyTree> = match &item.data {
+                ItemData::Fn(f) => vec![&f.body],
+                ItemData::Impl(tree) => tree.methods.iter().map(|method| &method.body).collect(),
+                _ => Vec::new(),
+            };
+            let mut out = Vec::with_capacity(bodies.len());
+            for body in bodies {
+                match s.expansion.expand_body(body, &mut s.diags) {
+                    Some(body) => out.push(Some(body)),
                     None => {
                         failed = true;
-                        expanded.push(None);
+                        out.push(None);
                     }
-                },
-                ItemData::Struct(_) | ItemData::Other | ItemData::Macro(_) => expanded.push(None),
+                }
             }
+            expanded.push(out);
         }
         s.stamps.stamp(Phase::Expand, &s.store);
         if failed {
@@ -563,6 +572,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     let externs = busty_resolve::Externs::default();
     let resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
     s.stamps.stamp(Phase::Resolve, &s.store);
+
+    // A signature or a declaration this build cannot register is a coded refusal,
+    // and the body that names it would only repeat itself as a missing signature:
+    // the build stops at the phase that refused.
+    if s.diags.has_errors() {
+        return finish(s, inv, input_path.as_deref());
+    }
 
     // A binary crate without a `main` is rustc's E0601 on every artifact path,
     // `cargo check` included: the metadata path cannot skip it either.
@@ -604,27 +620,25 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // wrong, and the build would say nothing.
     //
     // Item-level macros are left to expansion, which has already refused them by
-    // name. A *unit* struct is the one item kind this build lowers without more:
-    // it is zero-sized, its def row is the whole of it, and nothing can reference
-    // it yet — which is what lets `#[derive(…)]` be demonstrated end to end (the
-    // derive's input item has to exist). Every other struct shape, and every other
-    // item, is refused once, naming the item — and naming the macro that produced
-    // it when a macro did.
+    // name; every other item outside the kinds this layer compiles is refused here,
+    // once — and a refusal about an item a macro produced names that macro and its
+    // crate, because the source has no line to look at.
     let unsupported: Vec<(Span, String)> = parsed.items.iter().filter_map(refuse_item).collect();
     if !unsupported.is_empty() {
-        for (span, message) in unsupported {
-            s.diags.error(Code::UNSUPPORTED, span, message);
+        for (span, refused) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, refused);
         }
         return finish(s, inv, input_path.as_deref());
     }
 
-    // 6. Coherence: crate-wide, once. The language core has no impls, so the index
-    //    is empty and no body consults it — but the pass runs, on the order the
-    //    design document fixes, and it is what refuses a conflicting pair the day
-    //    the first impl arrives.
+    // 6. Coherence: crate-wide, once. This layer's `impl` blocks are inherent and
+    //    their methods share one namespace per type, which registration has
+    //    already refused a duplicate in — so the index holds no trait impl and no
+    //    body consults it. The pass still runs, on the order the design fixes, and
+    //    it is what refuses a conflicting pair the day a trait impl arrives.
     s.trace.push(Phase::Coherence);
     let coherence = build_coherence(&s.store, &resolution, &mut s.diags);
-    debug_assert!(coherence.is_empty());
+    debug_assert_eq!(coherence.len(), 0, "this layer declares no trait impl, so the coherence index is empty");
     s.stamps.stamp(Phase::Coherence, &s.store);
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
@@ -703,6 +717,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             mir: &mir,
             instances: &item_instances,
             sigs: &resolution.sigs,
+            layouts: &resolution.layouts,
         };
         let owner = mir.owner;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -1004,38 +1019,26 @@ fn expand_one(
 /// Why an item is refused, in the sentence the diagnostic carries: the item's
 /// kind, and the macro that produced it when a macro did.
 fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
-    let (what, detail) = match (&item.kind, &item.data) {
-        (busty_syntax::ItemKind::Fn, _)
-        | (busty_syntax::ItemKind::MacroDef, _)
-        | (busty_syntax::ItemKind::MacroCall, _) => return None,
-        (busty_syntax::ItemKind::Struct, ItemData::Struct(structure)) => {
-            let shape = if structure.generics > 0 || structure.where_clause {
-                "a generic `struct`".to_owned()
-            } else if structure.attrs > 0 {
-                "a `struct` with an attribute".to_owned()
-            } else if structure.fields != FieldShape::Unit {
-                structure.fields.describe()
-            } else {
-                return None;
-            };
-            // The refusal names the item kind first — `a `struct` item` is how the
-            // corpus's refusal table names this row — and the shape second, so a
-            // reader learns both what was met and why it is not compiled.
-            ("a `struct` item", Some(shape))
-        }
-        _ => (item.kind.describe(), None),
-    };
-    let refused = match (&item.origin, detail) {
-        (Some(origin), Some(detail)) => format!(
-            "{origin} produced {what}, which this build does not implement: {detail} is only compiled as a unit struct"
+    // The kinds this layer compiles: a function, a struct or enum in the shapes
+    // registration accepts, an inherent `impl`, and the macro items expansion has
+    // already answered for.
+    match item.kind {
+        busty_syntax::ItemKind::Fn
+        | busty_syntax::ItemKind::Struct
+        | busty_syntax::ItemKind::Enum
+        | busty_syntax::ItemKind::Impl
+        | busty_syntax::ItemKind::MacroDef
+        | busty_syntax::ItemKind::MacroCall => return None,
+        _ => {}
+    }
+    let what = item.kind.describe();
+    let refused = match &item.origin {
+        Some(origin) => format!(
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums and inherent impls"
         ),
-        (None, Some(detail)) => {
-            format!("{what} is not implemented in this build: {detail} is only compiled as a unit struct")
-        }
-        (Some(origin), None) => format!(
-            "{origin} produced {what}, which this build does not implement; only a function crate is compiled here"
+        None => format!(
+            "{what} is not implemented in this build; a crate here holds functions, structs, enums and inherent impls"
         ),
-        (None, None) => format!("{what} is not implemented in this build; only a function crate is compiled here"),
     };
     Some((item.span, refused))
 }
@@ -1050,83 +1053,165 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
 /// per-item state held between lowering and codegen. That is the residency rule
 /// the measured 201.1 kB per body is a statement about: a body's tree exists for
 /// one item, and is dropped when that item's object does.
-fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Option<BodyTree>]) {
+fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>]) {
     for (index, item) in parsed.items.iter().enumerate() {
-        let (name, kind, sig) = match &item.data {
+        let bodies = expanded.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        match &item.data {
             ItemData::Fn(f) => {
-                let mut sig = 0;
-                for (set, bit) in [
-                    (!f.params.is_empty(), def_sig::PARAMS),
-                    (f.generics > 0 || f.where_clause, def_sig::GENERICS),
-                    (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
-                    (f.attrs > 0, def_sig::ATTRS),
-                    (f.unsafety, def_sig::UNSAFE),
-                    (f.abi, def_sig::ABI),
-                    (f.constness, def_sig::CONST),
-                    (f.asyncness, def_sig::ASYNC),
-                ] {
-                    if set {
-                        sig |= bit;
-                    }
-                }
-                (Some(f.name.as_str()), def_kind::FN, sig)
+                let name = s.store.intern_str(&f.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::FN,
+                    sig: sig_bits(f),
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def });
+                let params: Vec<ParamName> = f
+                    .params
+                    .iter()
+                    .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
+                    .collect();
+                lower_body(s, def, bodies.first().and_then(|body| body.clone()), params);
             }
-            ItemData::Struct(structure) => (Some(structure.name.as_str()), def_kind::STRUCT, 0),
-            ItemData::Other | ItemData::Macro(_) => (None, item_kind(item.kind), 0),
-        };
-        let name = match name {
-            Some(name) => s.store.intern_str(name),
-            None => 0,
-        };
-        let def = s.store.add_def(DefRow {
-            span_lo: item.span.lo,
-            file: item.span.file,
-            name,
-            kind,
-            sig,
-            parent: 0,
-        });
-        s.store.push_hir(HirNode { kind: item_hir_kind(item.kind), span: item.span, def });
-        let Some(body) = expanded.get(index).and_then(|body| body.clone()) else {
-            // A body whose expansion failed, or an item that is not a function:
-            // no body row, and no entry in the body table. The table is indexed by
-            // `BodyId`, so it grows only where a body row does.
-            continue;
-        };
-        let params = match &item.data {
-            ItemData::Fn(f) => f
-                .params
-                .iter()
-                .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let first_hir = s.store.hir.len() as u32;
-        for statement in &body.stmts {
-            let (kind, span, value) = match &statement.form {
-                StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
-                StmtForm::Expr(expr) => match &expr.kind {
-                    ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
-                    _ => (hir_kind::STMT, statement.span, String::new()),
-                },
-                StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
-            };
-            let value = s.store.intern_str(&value);
-            s.store.push_hir(HirNode { kind, span, def: value });
+            ItemData::Impl(tree) => {
+                // One row for the block, then one def and one body per method:
+                // a method is a function whose first parameter is its receiver,
+                // and the item pass checks and emits it like any other.
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name: 0,
+                    kind: def_kind::IMPL,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+                for (position, method) in tree.methods.iter().enumerate() {
+                    let name = s.store.intern_str(&method.name);
+                    let method_def = s.store.add_def(DefRow {
+                        span_lo: method.name_span.lo,
+                        file: method.name_span.file,
+                        name,
+                        kind: def_kind::METHOD,
+                        sig: sig_bits(method),
+                        parent: def,
+                    });
+                    s.store.push_hir(HirNode { kind: hir_kind::FN_ITEM, span: item.span, def: method_def });
+                    // `self` is binding 0, so a method body names it like a
+                    // parameter. It is declared assignable: a write goes through
+                    // the receiver's `&mut`, not through this binding.
+                    let mut params = Vec::with_capacity(method.params.len() + 1);
+                    if method.receiver.is_some() {
+                        params.push(ParamName {
+                            name: "self".to_owned(),
+                            mutable: true,
+                            span: method.receiver.map(|receiver| receiver.span).unwrap_or(item.span),
+                        });
+                    }
+                    params.extend(method.params.iter().map(|param| ParamName {
+                        name: param.name.clone(),
+                        mutable: param.mutable,
+                        span: param.span,
+                    }));
+                    lower_body(s, method_def, bodies.get(position).and_then(|body| body.clone()), params);
+                }
+            }
+            ItemData::Struct(structure) => {
+                let name = s.store.intern_str(&structure.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::STRUCT,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::STRUCT_ITEM, span: item.span, def });
+            }
+            ItemData::Enum(enumeration) => {
+                let name = s.store.intern_str(&enumeration.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::ENUM,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+            }
+            ItemData::Other | ItemData::Macro(_) => {
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name: 0,
+                    kind: item_kind(item.kind),
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: item_hir_kind(item.kind), span: item.span, def });
+            }
         }
-        if let Some(tail) = &body.tail {
-            // The body's value is a row too, with its own span: a row that carried
-            // the item's span instead would say the whole function is its tail.
-            let value = s.store.intern_str("");
-            s.store.push_hir(HirNode { kind: hir_kind::STMT, span: tail.span, def: value });
-        }
-        let end_hir = s.store.hir.len() as u32;
-        let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: body.stmts.len() as u32 });
-        // The table and the store's body rows are the same length by construction;
-        // a body the item pass cannot find is this compiler's own bug and says so.
-        debug_assert_eq!(body_id as usize, s.bodies.len());
-        s.bodies.push(Some(LoweredBody { ast: body, params }));
     }
+}
+
+/// The signature byte a function's def row carries: the facts a call or a check
+/// needs and the row's kind cannot say.
+fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
+    let mut sig = 0;
+    for (set, bit) in [
+        (!f.params.is_empty(), def_sig::PARAMS),
+        (f.generics > 0 || f.where_clause, def_sig::GENERICS),
+        (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
+        (f.attrs > 0, def_sig::ATTRS),
+        (f.unsafety, def_sig::UNSAFE),
+        (f.abi, def_sig::ABI),
+        (f.constness, def_sig::CONST),
+        (f.asyncness, def_sig::ASYNC),
+    ] {
+        if set {
+            sig |= bit;
+        }
+    }
+    sig
+}
+
+/// One body's rows and its statement tree: the part of lowering that a function
+/// and a method share.
+fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<ParamName>) {
+    let Some(body) = body else {
+        // A body whose expansion failed: no body row, and no entry in the body
+        // table. The table is indexed by `BodyId`, so it grows only where a body
+        // row does.
+        return;
+    };
+    let first_hir = s.store.hir.len() as u32;
+    for statement in &body.stmts {
+        let (kind, span, value) = match &statement.form {
+            StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
+            StmtForm::Expr(expr) => match &expr.kind {
+                ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
+                _ => (hir_kind::STMT, statement.span, String::new()),
+            },
+            StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
+        };
+        let value = s.store.intern_str(&value);
+        s.store.push_hir(HirNode { kind, span, def: value });
+    }
+    if let Some(tail) = &body.tail {
+        // The body's value is a row too, with its own span: a row that carried
+        // the item's span instead would say the whole function is its tail.
+        let value = s.store.intern_str("");
+        s.store.push_hir(HirNode { kind: hir_kind::STMT, span: tail.span, def: value });
+    }
+    let end_hir = s.store.hir.len() as u32;
+    let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: body.stmts.len() as u32 });
+    // The table and the store's body rows are the same length by construction;
+    // a body the item pass cannot find is this compiler's own bug and says so.
+    debug_assert_eq!(body_id as usize, s.bodies.len());
+    s.bodies.push(Some(LoweredBody { ast: body, params }));
 }
 
 fn item_kind(kind: busty_syntax::ItemKind) -> u8 {
@@ -1469,10 +1554,10 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `let x = 1;` and `println!("{} x", 1)` are constructs this layer
-            // implements now, so the refused cases move one step up, to the next
-            // layer's surface (`match`) and to an operator it does not have.
-            ("fn main() { match 1 { _ => {} } }", "a `match` expression"),
+            // `match`, structs and methods are constructs this layer implements
+            // now, so the refused cases move one step up: a closure, and an
+            // operator this build does not have.
+            ("fn main() { let f = |x: i32| x; }", "a closure"),
             ("fn main() { let x = 1; let y = x << 2; }", "the operator `<<`"),
         ] {
             let path = write_crate(body);
@@ -1514,6 +1599,31 @@ mod tests {
         let first = err.diags.items().iter().find(|d| d.level == busty_diag::Level::Error).unwrap();
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
         assert!(first.message.contains("-Z"));
+    }
+
+    /// A refusal about an item a macro produced names the macro and its crate. The
+    /// item's span is the invocation's, so the origin is the only record of who
+    /// wrote it — and a program whose refusal says "a `trait` item" and nothing
+    /// else sends its reader looking for a `trait` in a file that has none.
+    #[test]
+    fn a_refused_item_names_the_macro_that_produced_it() {
+        let at = Span::new(busty_span::FileId(0), 0, 1);
+        let produced = ItemTree {
+            span: at,
+            kind: busty_syntax::ItemKind::Trait,
+            tokens: Default::default(),
+            data: ItemData::Other,
+            origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
+        };
+        let (span, message) = refuse_item(&produced).expect("a `trait` item is refused");
+        assert_eq!(span, at);
+        assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
+        assert!(message.contains("a `trait` item"), "{message}");
+
+        let written = ItemTree { origin: None, ..produced };
+        let (_, message) = refuse_item(&written).expect("a `trait` item is refused");
+        assert!(!message.contains("produced"), "{message}");
+        assert!(message.contains("a `trait` item"), "{message}");
     }
 
     /// An attribute or a signature qualifier is carried from the source and
@@ -1595,12 +1705,22 @@ mod tests {
     /// never made by omission.
     #[test]
     fn a_struct_this_build_cannot_lay_out_is_refused_by_shape() {
+        // Every shape this layer compiles now: a named, tuple and unit struct all
+        // reach the item pass, and what is left for a refusal is a `struct` that
+        // cannot be laid out at all.
+        for source in [
+            "struct A { x: u8 }\nfn main() { println!(\"x\"); }",
+            "struct A(u8);\nfn main() { println!(\"x\"); }",
+            "struct A {}\nfn main() { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Success, "{source}: {:?}", s.diags.items());
+        }
         for (source, named) in [
-            ("struct A { x: u8 }\nfn main() { println!(\"x\"); }", "1 named field"),
-            ("struct A(u8);\nfn main() { println!(\"x\"); }", "tuple `struct` with 1 field"),
-            ("struct A {}\nfn main() { println!(\"x\"); }", "empty braces"),
-            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic `struct`"),
-            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "`struct` with an attribute"),
+            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic"),
+            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "attribute"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -1635,22 +1755,39 @@ mod tests {
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
         assert!(first.message.contains("`Greeting`"), "{}", first.message);
         assert!(first.message.contains("none is linked"), "{}", first.message);
+        assert_eq!(s.store.counts().defs, 0, "the refusal lands in expansion, before any item is lowered");
     }
 
-    /// An item kind this build does not implement is refused by name rather than
-    /// compiled around: half a crate is worse than none.
+    /// A struct, an enum and an `impl` block go through every phase: each is a
+    /// def row, each method is a body, and the method's object is emitted like a
+    /// function's.
     #[test]
-    fn an_item_the_slice_does_not_lower_is_refused_by_name() {
-        // A unit struct is lowered now (it is a derive's input item); every other
-        // non-function item is still refused by name.
-        let path = write_crate("enum E {}\nfn main() { println!(\"x\"); }\n");
+    fn a_struct_an_enum_and_an_impl_reach_the_item_pass() {
+        let source = "struct P { x: i32 }\n\
+                      enum E { A, B(i32) }\n\
+                      impl P { fn get(&self) -> i32 { self.x } fn make() -> P { P { x: 1 } } }\n\
+                      fn main() { let p = P::make(); let e = E::B(p.get()); match e { E::A => {}, E::B(_) => {} } println!(\"{}\", p.get()); }\n";
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=link");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        let counts = s.store.counts();
+        assert_eq!(counts.defs, 6, "two types, one impl, two methods and `main`");
+        assert_eq!(counts.bodies, 3, "two methods and `main`");
+        assert_eq!(counts.impls, 1, "the impl row the coherence pass reads");
+        assert_eq!(s.objects, 3, "one object per body");
+    }
+
+    /// A type that contains itself by value has no size: rustc's E0072, refused at
+    /// the declaration before a layout could become an infinite walk.
+    #[test]
+    fn a_recursive_type_is_refused_with_rustcs_code() {
+        let path = write_crate("struct Node { next: Node }\nfn main() { println!(\"x\"); }\n");
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNSUPPORTED));
-        assert!(first.message.contains("`enum` item"), "{}", first.message);
-        assert_eq!(s.store.counts().defs, 2, "the item still has its row in the store");
+        assert_eq!(first_error(&s).code, Some(Code::RECURSIVE_TYPE));
+        assert!(first_error(&s).message.contains("recursive type `Node`"), "{}", first_error(&s).message);
     }
 
     /// The budget rows the document publishes are rows this session can be asked
