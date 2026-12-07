@@ -348,6 +348,20 @@ impl Diags {
         self.error(Code::NOT_BUILT, span, format!("{what} is not implemented in this build"));
     }
 
+    /// A mark taken before a speculative check, so the diagnostics it invented
+    /// can be taken back: a length and the two counters.
+    pub fn checkpoint(&self) -> (usize, u32, u32) {
+        (self.items.len(), self.errors, self.warnings)
+    }
+
+    /// Take back everything pushed since `mark`: a candidate that turned out not
+    /// to be the one a call reaches has not made the program ill-typed.
+    pub fn rewind(&mut self, mark: (usize, u32, u32)) {
+        self.items.truncate(mark.0);
+        self.errors = mark.1;
+        self.warnings = mark.2;
+    }
+
     pub fn has_errors(&self) -> bool {
         self.errors > 0
     }

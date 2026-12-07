@@ -551,6 +551,16 @@ impl Resolution {
     }
 
     /// One type's associated constant, inherent first.
+    /// Every associated constant named `name` whose self type could be this one:
+    /// the set a read has to pick from, so a constant on two impls of one type is
+    /// ambiguous rather than the first one written.
+    pub fn const_candidates(&self, self_ty: Ty, name: &str) -> Vec<&ConstDef> {
+        self.consts
+            .iter()
+            .filter(|constant| constant.name == name && self.overlaps_with(constant.self_ty, &constant.impl_params, self_ty, &[]))
+            .collect()
+    }
+
     pub fn const_by_name(&self, self_ty: Ty, name: &str) -> Option<&ConstDef> {
         let head = self.head(self_ty);
         self.consts
@@ -760,9 +770,13 @@ impl Resolution {
         // is not asking for another. A template appearing again in its own chain is
         // that shape; a chain of distinct templates is not, however long.
         let repeats = self.chain.iter().filter(|seen| **seen == template).count();
-        if repeats >= INSTANTIATION_REPEAT_LIMIT || self.chain.len() >= INSTANTIATION_DEPTH_LIMIT {
+        if repeats >= INSTANTIATION_REPEAT_LIMIT {
             self.recursion_limit = true;
             self.recursing = Some(template);
+            return None;
+        }
+        if self.chain.len() >= INSTANTIATION_DEPTH_LIMIT {
+            self.recursion_limit = true;
             return None;
         }
         // A type that contains itself with no indirection has no size. The layout
@@ -832,7 +846,15 @@ impl Resolution {
 fn closed(ty: Ty) -> bool {
     matches!(
         ty,
-        Ty::Bool | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) | Ty::Adt(_) | Ty::Ref { .. }
+        Ty::Bool
+            | Ty::Unit
+            | Ty::Never
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Adt(_)
+            | Ty::App(_)
+            | Ty::Ref { .. }
+            | Ty::AppRef { .. }
     )
 }
 
@@ -1439,6 +1461,16 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
         );
         return;
     }
+    if res.recursion_limit && res.recursing.is_none() {
+        diags.error(
+            Code::INSTANTIATION_LIMIT,
+            span,
+            format!(
+                "reached the instantiation depth limit: this body's chain is {INSTANTIATION_DEPTH_LIMIT} instantiations deep, and no program this build has seen nests that far"
+            ),
+        );
+        return;
+    }
     if res.recursion_limit {
         let repeating = res.recursing.unwrap_or(template);
         diags.error(
@@ -1985,9 +2017,10 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
         // type: `impl Pair<i64> { fn tag }` and `impl Pair<bool> { fn tag }` are
         // two methods on two types, not one name twice.
         let taken = declared.iter().any(|name| name == &f.name)
-            || res.methods.iter().any(|method| {
-                method.trait_def.is_none() && res.overlaps(method.self_ty, self_ty) && method.name == f.name
-            });
+            || (trait_def.is_none()
+                && res.methods.iter().any(|method| {
+                    method.trait_def.is_none() && res.overlaps(method.self_ty, self_ty) && method.name == f.name
+                }));
         if taken {
             diags.error(
                 Code::DUPLICATE_METHOD,

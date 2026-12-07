@@ -159,7 +159,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/ambiguous_bare_type.rs`). An instantiation chain that repeats one
   template is `BUSTY005` (`refusals/instantiation_limit.rs`); a *long* chain of
   distinct templates is ordinary code and is not refused, which is the difference
-  between a repeat count and a depth count.
+  between a repeat count and a depth count — up to a ceiling of 512 distinct
+  templates in one chain, which no hand-written program reaches and which is
+  refused under its own message rather than as a repeat. A bare type name that
+  names two impls is resolved by the written arguments when the item belongs to a
+  *trait* impl (`S::join(S { v: 1 }, …)`), which is rustc's rule, and is `E0034`
+  when it does not (`conformance/corpus/errors/inherent_assoc_ambiguous.rs`); the same name on two
+  impls' associated constants is `E0283` (`conformance/corpus/errors/const_two_impls.rs`).
 - **What is *not* checked** is a template no program instantiates: a generic
   function with a type error in its body that nothing calls compiles here where
   rustc refuses it, because this build checks templates at their call sites rather

@@ -173,23 +173,23 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 50 cases, 36 pass, 14 are refusals and 0 fail. The 36 passes are of two kinds: 25 are
-programs that wrote the bytes rustc's binary wrote, and 11 are invalid programs both compilers
+asks for. Of 57 cases, 43 pass, 14 are refusals and 0 fail. The 43 passes are of two kinds: 30 are
+programs that wrote the bytes rustc's binary wrote, and 13 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 36 cases passing and 50 cases in the corpus; the corpus cannot shrink, and the floor rises
+floor is 43 cases passing and 57 cases in the corpus; the corpus cannot shrink, and the floor rises
 on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
 | crate | 2 | 0 | 2 | 0 |
-| errors | 11 | 11 | 0 | 0 |
+| errors | 13 | 13 | 0 | 0 |
 | expr | 4 | 3 | 1 | 0 |
-| items | 20 | 14 | 6 | 0 |
+| items | 25 | 19 | 6 | 0 |
 | macros | 5 | 1 | 4 | 0 |
 | slice | 8 | 7 | 1 | 0 |
-| **total** | **50** | **36** | **14** | **0** |
+| **total** | **57** | **43** | **14** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `5d4c89c27c6fa170`, 50 cases, each one file: a header
+The corpus is `conformance/corpus` at sha256 `5fe0e4d8a0a03518`, 57 cases, each one file: a header
 naming the behaviour the case demands, then the source. This scoreboard was written with `bustyc`
 (which answers `rustc 1.99.0 (busty compiler 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`;
 the gate re-derives every case against whichever rustc it runs on and names a different reference in

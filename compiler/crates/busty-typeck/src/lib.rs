@@ -570,6 +570,51 @@ impl<'a> Checker<'a> {
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
             (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
             (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if a == b && m == n => Some(Ty::Ref { def: a, mutable: m }),
+            // A reference to an instantiation that is still an application (`&w`
+            // before the body is finalised) and a reference to the clone it names
+            // are one type: the pointee is what has to agree, and it agrees under
+            // the general rule below.
+            (Ty::Ref { def, mutable: m }, Ty::AppRef { app, mutable: n }) if m == n => {
+                self.unify(Ty::Adt(def), Ty::App(app))?;
+                Some(a)
+            }
+            (Ty::AppRef { app, mutable: m }, Ty::Ref { def, mutable: n }) if m == n => {
+                self.unify(Ty::App(app), Ty::Adt(def))?;
+                Some(b)
+            }
+            (Ty::AppRef { app: x, mutable: m }, Ty::AppRef { app: y, mutable: n }) if m == n => {
+                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
+                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                if dx != dy || ax.len() != ay.len() {
+                    return None;
+                }
+                for (left, right) in ax.iter().zip(ay.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(a)
+            }
+            (Ty::App(x), Ty::AppRef { app: y, mutable: _ }) => {
+                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
+                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                if dx != dy || ax.len() != ay.len() {
+                    return None;
+                }
+                for (left, right) in ax.iter().zip(ay.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(b)
+            }
+            (Ty::AppRef { app: y, mutable: _ }, Ty::App(x)) => {
+                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
+                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                if dx != dy || ax.len() != ay.len() {
+                    return None;
+                }
+                for (left, right) in ax.iter().zip(ay.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(a)
+            }
             // Two applications of one template agree when their arguments agree:
             // `Pair<?0>` against `Pair<i64>` is what lets an expected type settle
             // the open arguments of a literal.
@@ -1395,19 +1440,27 @@ impl<'a> Checker<'a> {
         let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
             Lookup::Found(method, inst) => (method, inst),
             Lookup::Ambiguous(undetermined) => {
-                let (code, message) = if undetermined {
-                    (
-                        Code::AMBIGUOUS_SELF_TYPE,
-                        format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
-                    )
-                } else {
-                    (
-                        Code::MULTIPLE_APPLICABLE,
-                        format!("multiple applicable items in scope: `{item}` is defined by more than one impl of `{type_name}`"),
-                    )
-                };
-                self.diags.error(code, callee_span, message);
-                return Err(());
+                // The written arguments can still pick one: rustc resolves the call
+                // by the impl whose signature they satisfy.
+                let fitting = self.candidates_by_args(self_ty, item, args, callee_span, false);
+                match fitting.len() {
+                    1 => (fitting.into_iter().next().expect("one fitting candidate"), Vec::new()),
+                    _ => {
+                        let (code, message) = if undetermined {
+                            (
+                                Code::AMBIGUOUS_SELF_TYPE,
+                                format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
+                            )
+                        } else {
+                            (
+                                Code::MULTIPLE_APPLICABLE,
+                                format!("multiple applicable items in scope: `{item}` is defined by more than one impl of `{type_name}`"),
+                            )
+                        };
+                        self.diags.error(code, callee_span, message);
+                        return Err(());
+                    }
+                }
             }
             Lookup::Missing => {
             // An associated constant used as a call is not callable, and a name
@@ -1519,6 +1572,49 @@ impl<'a> Checker<'a> {
         debug_assert!(fits, "the chosen candidate applies");
         let inst = self.instance_of(&chosen, ty, span);
         Lookup::Found(chosen, inst)
+    }
+
+    /// The candidates whose parameters the written arguments fit, checked
+    /// speculatively: rustc resolves `S::join(S { v: 1i64 }, …)` to the impl whose
+    /// signature those arguments satisfy, so a bare type name with two impls is not
+    /// automatically ambiguous. Each attempt's diagnostics and inference state are
+    /// taken back, so only the winners survive.
+    fn candidates_by_args(&mut self, ty: Ty, name: &str, args: &[ExprTree], span: Span, needs_receiver: bool) -> Vec<busty_resolve::Method> {
+        let mut fitting = Vec::new();
+        for method in self.res.candidates(ty, name) {
+            if method.receiver.is_some() != needs_receiver {
+                continue;
+            }
+            // Only a trait impl's item is reachable this way: rustc resolves a bare
+            // type name through the arguments to pick a *trait* impl, and treats two
+            // inherent impls of one name as E0034 whatever the arguments say.
+            if method.trait_def.is_none() {
+                continue;
+            }
+            let mark = self.diags.checkpoint();
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let saved_locals = self.locals.clone();
+            let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+            let shape = self.shape_of_sig(&method.sig, &vars);
+            let mut ok = shape.params.len() == args.len();
+            if ok {
+                for (arg, param) in args.iter().zip(shape.params.iter()) {
+                    if self.check_expr(arg, Some(*param)).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            self.diags.rewind(mark);
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+            self.locals = saved_locals;
+            if ok {
+                fitting.push(method);
+            }
+        }
+        fitting
     }
 
     /// Whether a candidate applies to `ty`: its self type unifies with the receiver
@@ -1739,7 +1835,7 @@ impl<'a> Checker<'a> {
             // A reference receiver passes straight through when the method takes
             // one; a by-value method reached through a reference would move the
             // referent out, which rustc refuses (E0507) and this build cannot emit.
-            Ty::Ref { mutable, .. } => match kind {
+            Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } => match kind {
                 busty_syntax::ReceiverKind::Value => {
                     self.diags.error(
                         Code::MOVE_OUT_OF_REF,
@@ -2572,6 +2668,18 @@ impl<'a> Checker<'a> {
                     let Some(variant) = self.variant_of(adt_def, &name) else {
                         // An associated constant is a value: `Point::N` is the
                         // folded initialiser, at the constant's own type.
+                        let candidates = self.res.const_candidates(path_ty, &name);
+                        if candidates.len() > 1 {
+                            // Two impls provide this constant and the path names
+                            // neither: that is rustc's E0283, not the first one
+                            // written.
+                            self.diags.error(
+                                Code::AMBIGUOUS_SELF_TYPE,
+                                span,
+                                format!("type annotations needed: `{def}::{name}` is defined by more than one impl"),
+                            );
+                            return Err(());
+                        }
                         if let Some(constant) = self.res.const_by_name(path_ty, &name).cloned() {
                             let (ty, kind) = match constant.value {
                                 busty_resolve::ConstVal::Int(value) => (constant.ty, TExprKind::Int(value)),
