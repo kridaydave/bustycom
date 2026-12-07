@@ -79,8 +79,8 @@ class CellsRootLifetimeTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     mod.build(missing)
         message = err.getvalue()
-        self.assertIn("cannot read " + missing, message,
-                      "the message must be the lookup's, not the OSError's own path echo")
+        self.assertIn("cannot read " + missing + "/cells-12k.json", message,
+                      "the message must name the file and directory missed, not the OSError's echo")
         self.assertNotIn("..", message)
 
     def test_an_empty_cells_argument_is_bad_input_not_a_default(self):

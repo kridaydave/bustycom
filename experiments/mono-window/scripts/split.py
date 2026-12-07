@@ -563,7 +563,7 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--agrees", metavar="RECORD",
                     help="compare the cells in --cells with a recorded split.json, within "
-                         "each value's own noise; needs --rungs")
+                         "each value's own noise; needs --cells (the fresh run) and --rungs")
     ap.add_argument("--rungs", help="comma separated tiers for --agrees")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
