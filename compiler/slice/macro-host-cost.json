@@ -8,7 +8,7 @@
   },
   "host": {
     "hostname": "poopmachine",
-    "rustc": "1.96.1",
+    "ambient_rustc": "1.96.1",
     "pin": "1.96.1",
     "host_rustc": "1.96.1",
     "kernel": "7.2.15-4-omarchy",
@@ -23,31 +23,31 @@
     {
       "stage": "empty",
       "vm_hwm_kb": [
-        3024,
-        3000,
-        2968,
-        2976,
+        2988,
         2992,
-        3000,
-        2980
+        3020,
+        2984,
+        2964,
+        2980,
+        3020
       ],
       "vm_rss_kb": [
-        3024,
-        3000,
-        2968,
-        2976,
+        2988,
         2992,
-        3000,
-        2980
+        3020,
+        2984,
+        2964,
+        2980,
+        3020
       ],
       "wall_ms": [
-        0.170483,
-        2.945214,
-        7.573036,
-        6.141309,
-        7.605345,
-        0.158689,
-        6.527239
+        0.172862,
+        0.192907,
+        3.097256,
+        8.146548,
+        2.384369,
+        1.865055,
+        3.421926
       ],
       "expansions": 0,
       "error": null,
@@ -56,31 +56,31 @@
     {
       "stage": "load",
       "vm_hwm_kb": [
-        3300,
-        3248,
-        3276,
         3256,
-        3268,
-        3356,
-        3356
+        3348,
+        3244,
+        3260,
+        3248,
+        3264,
+        3248
       ],
       "vm_rss_kb": [
-        3300,
-        3248,
-        3276,
         3256,
-        3268,
-        3356,
-        3356
+        3348,
+        3244,
+        3260,
+        3248,
+        3264,
+        3248
       ],
       "wall_ms": [
-        9.061292,
-        3.510197,
-        0.694062,
-        2.957004,
-        0.690784,
-        8.063311,
-        5.128326
+        5.079549,
+        2.33132,
+        4.158661,
+        0.686195,
+        4.236583,
+        1.685875,
+        4.198963
       ],
       "expansions": 0,
       "error": null,
@@ -89,31 +89,31 @@
     {
       "stage": "expand",
       "vm_hwm_kb": [
-        3840,
+        3876,
         3852,
+        3816,
+        3836,
         3852,
-        3844,
-        3884,
-        3848,
-        3856
+        3940,
+        3840
       ],
       "vm_rss_kb": [
-        3840,
+        3876,
         3852,
+        3816,
+        3836,
         3852,
-        3844,
-        3884,
-        3848,
-        3856
+        3940,
+        3840
       ],
       "wall_ms": [
-        3.427856,
-        2.791029,
-        7.052215,
-        11.387642,
-        5.648743,
-        5.820355,
-        4.654563
+        4.631381,
+        0.897998,
+        9.976776,
+        0.887427,
+        5.10402,
+        4.074607,
+        5.139309
       ],
       "expansions": 1,
       "error": null,
@@ -122,31 +122,31 @@
     {
       "stage": "expand5",
       "vm_hwm_kb": [
-        3828,
+        3832,
+        3876,
+        3892,
         3884,
-        3860,
-        3812,
-        3848,
-        3820,
-        3888
+        3856,
+        3828,
+        3812
       ],
       "vm_rss_kb": [
-        3828,
+        3832,
+        3876,
+        3892,
         3884,
-        3860,
-        3812,
-        3848,
-        3820,
-        3888
+        3856,
+        3828,
+        3812
       ],
       "wall_ms": [
-        2.904704,
-        0.968484,
-        1.078152,
-        2.212181,
-        3.352419,
-        7.854789,
-        6.72976
+        6.539257,
+        1.051042,
+        1.127432,
+        1.036212,
+        1.105051,
+        4.800249,
+        1.093519
       ],
       "expansions": 5,
       "error": null,
@@ -155,42 +155,43 @@
     {
       "stage": "process",
       "vm_hwm_kb": [
-        3808,
-        3788,
-        3792,
-        3792,
-        3776,
-        3792,
-        3736
+        3832,
+        3748,
+        3780,
+        3764,
+        3796,
+        3812,
+        3796
       ],
       "vm_rss_kb": [
-        3808,
-        3788,
-        3792,
-        3792,
-        3776,
-        3792,
-        3736
+        3832,
+        3748,
+        3780,
+        3764,
+        3796,
+        3812,
+        3796
       ],
       "wall_ms": [
-        8.479561999990892,
-        7.535899000004065,
-        11.986971999988327,
-        9.603380999976707,
-        9.548681000012493,
-        9.007727000010846,
-        6.678351000005023
+        7.947070000000167,
+        9.767494000016086,
+        3.884908999907566,
+        7.585984000115786,
+        8.00194399994325,
+        7.649949000096967,
+        9.509691999937786
       ],
       "expansions": 1,
-      "error": null
+      "error": null,
+      "rustc": "1.96.1"
     }
   ],
-  "spread_kb": 108,
+  "spread_kb": 124,
   "spread_basis": "the in-process stages (empty, load, expand, expand5); the child-process stage is one population away and does not bound their deltas",
   "derived": [
     {
       "name": "opening and scanning the proc-macro dylib in a compiler-shaped process",
-      "value": 284,
+      "value": 268,
       "unit": "kB",
       "from": "`load` \u2212 `empty`",
       "label": "measured",
@@ -198,15 +199,23 @@
     },
     {
       "name": "one expansion above the loaded and scanned dylib",
-      "value": 576,
+      "value": 596,
       "unit": "kB",
       "from": "`expand` \u2212 `load`",
       "label": "measured",
       "within_spread": false
     },
     {
+      "name": "one expansion in a compiler-shaped process (open, scan, dlopen, expand)",
+      "value": 864,
+      "unit": "kB",
+      "from": "`expand` \u2212 `empty`",
+      "label": "measured",
+      "within_spread": false
+    },
+    {
       "name": "five expansions above one",
-      "value": 108,
+      "value": 124,
       "unit": "kB",
       "from": "`expand5` \u2212 `expand`",
       "label": "measured",
@@ -214,7 +223,7 @@
     },
     {
       "name": "opening and scanning a proc-macro dylib (scan + dlopen), wall",
-      "value": 4,
+      "value": 4.159,
       "unit": "ms",
       "from": "`load`, median wall (not claimable)",
       "label": "measured, not claimable",
@@ -222,7 +231,7 @@
     },
     {
       "name": "one expansion's stage (open, scan, dlopen, one expansion), wall",
-      "value": 6,
+      "value": 4.631,
       "unit": "ms",
       "from": "`expand`, median wall (not claimable)",
       "label": "measured, not claimable",
@@ -231,8 +240,10 @@
   ],
   "recommendation": {
     "transport": "process",
-    "host_peak_kb": 3792,
-    "compiler_peak_delta_kb": 284,
-    "compiler_peak_delta_within_spread": false
+    "host_peak_kb": 3796,
+    "compiler_peak_delta_kb": 268,
+    "compiler_peak_delta_within_spread": false,
+    "in_process_one_expansion_kb": 864,
+    "in_process_one_expansion_within_spread": false
   }
 }

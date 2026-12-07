@@ -14,6 +14,7 @@ Run with the other self-checks: ./busty selftest
 """
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -37,9 +38,11 @@ EXPECTED_EXPANSIONS = {"empty": 0, "load": 0, "expand": 1, "expand5": 5, "proces
 # The derived rows the artifact must carry, by the names the script writes.
 LOAD_ROW = "opening and scanning the proc-macro dylib in a compiler-shaped process"
 EXPANSION_ROW = "one expansion above the loaded and scanned dylib"
+IN_PROCESS_EXPANSION_ROW = "one expansion in a compiler-shaped process (open, scan, dlopen, expand)"
 FIVE_ROW = "five expansions above one"
 LOAD_WALL_ROW = "opening and scanning a proc-macro dylib (scan + dlopen), wall"
 EXPANSION_WALL_ROW = "one expansion's stage (open, scan, dlopen, one expansion), wall"
+WALL_DECIMALS = 3
 # A bare number with a unit is a measurement wherever it sits on the page.
 NUMBER_WITH_UNIT = re.compile(r"(?<![\w§.])(\d+(?:\.\d+)?)\s?(kB|MB|GB|ms|\u00b5s|us|ns|%)")
 
@@ -56,6 +59,14 @@ def measured_numbers(text):
 
 def run(*args):
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True)
+
+
+def load_script():
+    """The script as a module, for the readings a subprocess's exit code cannot show."""
+    spec = importlib.util.spec_from_file_location("macro_host_cost", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def artifact():
@@ -201,11 +212,87 @@ class ArtifactArithmeticTest(unittest.TestCase):
         # 1.95.0 while the workspace pins another release. `--check` has to compare
         # against `compiler/rust-toolchain.toml`, not only against itself.
         def edit(data):
-            for key in ("pin", "rustc", "host_rustc"):
-                data["host"][key] = "1.95.0"
+            data["host"]["pin"] = "1.95.0"
+            data["host"]["host_rustc"] = "1.95.0"
             data["subject"]["built_by_rustc"] = "1.95.0"
         body = self.assert_refused(self.checked(edit), "pinned")
         self.assertIn("1.95.0", body["reason"])
+
+    def test_a_stage_measured_by_another_release_is_refused(self):
+        # A reviewer's green: moving every stage's `rustc` to a release that is not
+        # the pin exited 0, because the check read `host.host_rustc` and never each
+        # stage's own record of the host it ran.
+        def edit(data):
+            for stage in data["stages"]:
+                stage["rustc"] = "1.99.0"
+        body = self.assert_refused(self.checked(edit), "pinned")
+        self.assertIn("1.99.0", body["reason"])
+
+    def test_the_machines_default_rustc_is_recorded_and_is_not_gated(self):
+        # The blocker: a CI run's artifact records the runner's default rustc
+        # (1.100.1) beside the pin (1.96.1), and the old check compared that field
+        # to the pin and refused the artifact its own job had just uploaded. The
+        # default rustc builds neither side, so it is recorded and not gated.
+        data = artifact()
+        self.assertIn("ambient_rustc", data["host"], "the artifact does not record the machine's default rustc")
+        self.assertNotIn("rustc", data["host"], "the ambient rustc is still recorded under the gated field's name")
+
+        def edit(copy):
+            copy["host"]["ambient_rustc"] = "1.100.1"
+        result = self.checked(edit)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(json.loads(result.stdout)["ok"])
+
+    def test_an_artifact_from_another_host_at_the_pin_is_accepted_and_not_rendered(self):
+        # A CI run's artifact is a reading of another machine: its numbers are not
+        # this page's, so `--out` holds it to its own stages and the pin and says
+        # the page was not compared — instead of comparing it to a page it never
+        # wrote.
+        data = artifact()
+        for stage in data["stages"]:
+            stage["vm_hwm_kb"] = [value + 1000 for value in stage["vm_hwm_kb"]]
+            stage["vm_rss_kb"] = [value + 1000 for value in stage["vm_rss_kb"]]
+        data["host"]["hostname"] = "someotherrunner"
+        data["recommendation"]["host_peak_kb"] += 1000
+        result = self.checked(lambda copy: copy.update(data))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        body = json.loads(result.stdout)
+        self.assertTrue(body["ok"])
+        self.assertIn("not compared", body["page"])
+
+    def test_an_artifact_in_the_shape_the_ci_run_uploaded_passes(self):
+        # Run 47853839649's artifact, reproduced field for field: the ambient rustc
+        # is the runner's 1.100.1, the child stage predates the per-stage release
+        # record, the wall rows were recorded in whole milliseconds, and the
+        # in-process expansion row did not exist yet. Every fact that artifact
+        # claims is true of the pin, so the check has to pass it.
+        data = artifact()
+        data["host"]["ambient_rustc"] = "1.100.1"
+        for stage in data["stages"]:
+            if stage["stage"] == "process":
+                del stage["rustc"]
+        data["derived"] = [row for row in data["derived"] if row["name"] != IN_PROCESS_EXPANSION_ROW]
+        for row in data["derived"]:
+            if row["unit"] == "ms":
+                row["value"] = int(round(row["value"]))
+        for key in ("in_process_one_expansion_kb", "in_process_one_expansion_within_spread"):
+            data["recommendation"].pop(key)
+        result = self.checked(lambda copy: copy.update(data))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_wall_row_in_whole_milliseconds_is_refused_by_the_committed_artifact(self):
+        # Whole milliseconds round a 0.39 ms reading to `0` and the reading is gone.
+        # The committed artifact is the one the page renders, so it must carry the
+        # decimals; a foreign artifact is checked at the precision it records.
+        module = load_script()
+        data = artifact()
+        for row in data["derived"]:
+            if row["unit"] == "ms":
+                row["value"] = int(round(row["value"]))
+        with self.assertRaises(module.NoSubject) as refused:
+            module.require_readings(data, strict=True)
+        self.assertIn("whole milliseconds", str(refused.exception))
+        module.require_readings(data, strict=False)
 
     def test_a_structurally_broken_artifact_exits_with_json_not_a_traceback(self):
         def edit(data):
@@ -236,6 +323,12 @@ class MeasureStepTest(unittest.TestCase):
                 artifact = json.load(f)
             self.assertEqual([stage["stage"] for stage in artifact["stages"]], STAGES)
             self.assertEqual(artifact["host"]["host_rustc"], artifact["host"]["pin"])
+            # Every stage was served by that binary, so every stage names the
+            # release that built it; the machine's default rustc is recorded
+            # beside the pin and not as it.
+            self.assertIn("ambient_rustc", artifact["host"])
+            for stage in artifact["stages"]:
+                self.assertEqual(stage["rustc"], artifact["host"]["pin"], stage["stage"])
 
 
 class ArtifactIntentTest(unittest.TestCase):
@@ -264,7 +357,8 @@ class ArtifactIntentTest(unittest.TestCase):
     def test_each_derived_row_is_arithmetic_on_the_stages(self):
         data = artifact()
         medians = {stage["stage"]: int(statistics.median(stage["vm_hwm_kb"])) for stage in data["stages"]}
-        walls = {stage["stage"]: int(round(statistics.median(stage["wall_ms"]))) for stage in data["stages"]}
+        walls = {stage["stage"]: round(statistics.median(stage["wall_ms"]), WALL_DECIMALS)
+                 for stage in data["stages"]}
         # The bound is the in-process population's, not the child-process stage's:
         # that stage is one population away from the deltas it would bound.
         spread = max(max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
@@ -272,7 +366,8 @@ class ArtifactIntentTest(unittest.TestCase):
         self.assertEqual(data["spread_kb"], spread)
         self.assertIn("in-process stages", data["spread_basis"])
         rows = {row["name"]: row for row in data["derived"]}
-        self.assertEqual(sorted(rows), sorted([LOAD_ROW, EXPANSION_ROW, FIVE_ROW, LOAD_WALL_ROW, EXPANSION_WALL_ROW]))
+        self.assertEqual(sorted(rows), sorted([LOAD_ROW, EXPANSION_ROW, IN_PROCESS_EXPANSION_ROW, FIVE_ROW,
+                                               LOAD_WALL_ROW, EXPANSION_WALL_ROW]))
 
         def expected(delta):
             return spread if abs(delta) <= spread else delta
@@ -282,6 +377,11 @@ class ArtifactIntentTest(unittest.TestCase):
         self.assertEqual(dylib["within_spread"], abs(medians["load"] - medians["empty"]) <= spread)
         one = rows[EXPANSION_ROW]
         self.assertEqual(one["value"], expected(medians["expand"] - medians["load"]))
+        # The in-process cost of one expansion is the loading plus the expansion,
+        # measured as the two ends of the stages rather than as a sum of its parts.
+        whole = rows[IN_PROCESS_EXPANSION_ROW]
+        self.assertEqual(whole["value"], expected(medians["expand"] - medians["empty"]))
+        self.assertEqual(whole["within_spread"], abs(medians["expand"] - medians["empty"]) <= spread)
         five = rows[FIVE_ROW]
         self.assertEqual(five["value"], expected(medians["expand5"] - medians["expand"]))
         self.assertEqual(rows[LOAD_WALL_ROW]["value"], walls["load"])
@@ -289,10 +389,14 @@ class ArtifactIntentTest(unittest.TestCase):
         for row in data["derived"]:
             self.assertIn(row["unit"], ("kB", "ms"))
             self.assertTrue(row["from"], "a derived row must say what it is derived from")
-        # The recommendation quotes the same two numbers the block prints.
+        # The recommendation quotes the same numbers the block prints: the loading
+        # delta, and the cost of one expansion in-process, which is the row the
+        # decision argues from.
         self.assertEqual(data["recommendation"]["host_peak_kb"], medians["process"])
         self.assertEqual(data["recommendation"]["compiler_peak_delta_kb"], dylib["value"])
         self.assertEqual(data["recommendation"]["compiler_peak_delta_within_spread"], dylib["within_spread"])
+        self.assertEqual(data["recommendation"]["in_process_one_expansion_kb"], whole["value"])
+        self.assertEqual(data["recommendation"]["in_process_one_expansion_within_spread"], whole["within_spread"])
 
     def test_the_artifact_was_measured_with_the_pinned_toolchain(self):
         data = artifact()
@@ -321,6 +425,53 @@ class ArtifactIntentTest(unittest.TestCase):
         # ... and the detector is real: a bare reading put outside the block fails.
         for needle in ("5.4 MB", "724 kB", "13 ms", "3%"):
             self.assertTrue(measured_numbers(outside + "\n" + needle), "the check cannot see %r" % needle)
+
+
+class WallPrecisionTest(unittest.TestCase):
+    """A wall median is a fraction of a millisecond, and must not print as `0`."""
+
+    def stages_with_walls(self, module, load_ms, expand_ms):
+        data = artifact()
+        mean = {stage["stage"]: stage for stage in data["stages"]}
+        for name, values in (("load", load_ms), ("expand", expand_ms)):
+            mean[name]["wall_ms"] = values * data["reps"]
+        return data["stages"]
+
+    def test_a_sub_millisecond_median_keeps_its_digits(self):
+        # The head's CI artifact recorded both wall rows as `0`, from medians of
+        # 0.390 and 0.441 ms: the reading was rounded away, not small.
+        module = load_script()
+        stages = self.stages_with_walls(module, [0.389, 0.390, 0.391], [0.440, 0.441, 0.442])
+        rows = {row["name"]: row for row in module.derived_rows(stages)}
+        load = rows[LOAD_WALL_ROW]
+        self.assertEqual(load["value"], 0.39)
+        self.assertEqual(module.reading(load), "0.390")
+        self.assertEqual(module.reading(rows[EXPANSION_WALL_ROW]), "0.441")
+
+    def test_a_wall_reading_that_rounds_to_zero_is_refused(self):
+        module = load_script()
+        with self.assertRaises(module.NoSubject) as refused:
+            module.wall_value(0.0004)
+        self.assertIn("the reading is lost", str(refused.exception))
+
+    def test_the_committed_artifact_records_the_decimals(self):
+        module = load_script()
+        for row in artifact()["derived"]:
+            if row["unit"] == "ms":
+                self.assertIsInstance(row["value"], float, "a wall row in whole milliseconds loses the reading")
+                self.assertRegex(module.reading(row), r"^\d+\.\d{3}$")
+
+    def test_mutate_with_another_artifact_is_refused(self):
+        # `--mutate` edits the committed page; an artifact it is not rendered from
+        # would make every mutation "caught" by not being that artifact.
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(artifact(), f)
+            other = f.name
+        try:
+            result = run("--check", "--mutate", "--out", other)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        finally:
+            os.unlink(other)
 
 
 class LimitsTest(unittest.TestCase):

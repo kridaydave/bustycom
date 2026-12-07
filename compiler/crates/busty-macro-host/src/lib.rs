@@ -530,14 +530,20 @@ mod tests {
 
     #[test]
     fn the_scan_finds_a_symbol_that_straddles_a_window_boundary() {
-        // The needle starts four bytes before a 64-byte window ends, so a scan
-        // that forgot to carry an overlap would miss it: the file is scanned
-        // through a window small enough that the boundary is the interesting case.
-        let mut bytes = vec![b'.'; 60];
+        // The first read fills the window plus the overlap it keeps for exactly
+        // this case, and the needle starts four bytes before that end: its first
+        // bytes are in the first read, its terminator is in the second, and the
+        // file outlives both. A scan that dropped the carried overlap would resume
+        // at the boundary and never see the start of the needle.
+        let window_bytes = 64;
+        let overlap = DECLS_SYMBOL_PREFIX.len() - 1 + MAX_SYMBOL_BYTES;
+        let first_fill = window_bytes + overlap;
+        let mut bytes = vec![b'.'; first_fill - 4];
         bytes.extend_from_slice(b"__rustc_proc_macro_decls_0123456789abcdef__\0");
-        bytes.extend_from_slice(&[0u8; 40]);
+        bytes.resize(first_fill + window_bytes, b'.');
+        assert!(bytes.len() > first_fill, "the file must be longer than one read");
         let path = scratch("boundary.bin", &bytes);
-        let found = scan_for_prefix(&path, DECLS_SYMBOL_PREFIX, 64).expect("the scan reads");
+        let found = scan_for_prefix(&path, DECLS_SYMBOL_PREFIX, window_bytes).expect("the scan reads");
         assert_eq!(found.as_deref(), Some("__rustc_proc_macro_decls_0123456789abcdef__"));
     }
 

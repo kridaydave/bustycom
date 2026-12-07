@@ -30,58 +30,64 @@ gates every number in it.
 ### Hosting cost, measured on `poopmachine`
 
 One `#[derive(Greeting)]` expansion of a proc-macro dylib built by rustc 1.96.1
-(`compiler/slice/derive/src/lib.rs`, 5552784 bytes). Each stage is a fresh process's peak resident
-set (`VmHWM`, kB): `empty` is the host binary with nothing loaded, `load` is it after opening the
-dylib, scanning its string table for the declarations symbol and `dlopen`ing it, `expand` and
-`expand5` are it after one and five expansions, and `process` is a child host answering one request
-over its pipe. Medians of 7 runs each; `poopmachine` reports `noise.level: busy` and
-`can_claim_differences: false`, so these are resident-byte readings, not wall-time claims.
+(`compiler/slice/derive/src/lib.rs`, 5552784 bytes); the host that expanded it is built by the same
+release, the one `compiler/rust-toolchain.toml` pins, because the bridge is version-locked. Each
+stage is a fresh process's peak resident set (`VmHWM`, kB): `empty` is the host binary with nothing
+loaded, `load` is it after opening the dylib, scanning its string table for the declarations symbol
+and `dlopen`ing it, `expand` and `expand5` are it after one and five expansions, and `process` is a
+child host answering one request over its pipe. Medians of 7 runs each; `poopmachine` reports
+`noise.level: busy` and `can_claim_differences: false`, so these are resident-byte readings, not
+wall-time claims. The machine's default rustc is 1.96.1; it built neither side of the bridge and is
+recorded only so the two releases are not confused.
 
 | stage | VmHWM (kB) | VmRSS (kB) |
 |---|---:|---:|
-| empty | 2992 | 2992 |
-| load | 3276 | 3276 |
+| empty | 2988 | 2988 |
+| load | 3256 | 3256 |
 | expand | 3852 | 3852 |
-| expand5 | 3848 | 3848 |
-| process (child host, one request) | 3792 | 3792 |
+| expand5 | 3856 | 3856 |
+| process (child host, one request) | 3796 | 3796 |
 
 | reading | value | unit | from |
 |---|---:|---|---|
-| opening and scanning the proc-macro dylib in a compiler-shaped process | 284 | kB | `load` − `empty` |
-| one expansion above the loaded and scanned dylib | 576 | kB | `expand` − `load` |
-| five expansions above one | ≤ 108 | kB | `expand5` − `expand` |
-| opening and scanning a proc-macro dylib (scan + dlopen), wall | 4 | ms | `load`, median wall (not claimable) |
-| one expansion's stage (open, scan, dlopen, one expansion), wall | 6 | ms | `expand`, median wall (not claimable) |
-| a child host's peak, one expansion | 3792 | kB | `process` |
+| opening and scanning the proc-macro dylib in a compiler-shaped process | 268 | kB | `load` − `empty` |
+| one expansion above the loaded and scanned dylib | 596 | kB | `expand` − `load` |
+| one expansion in a compiler-shaped process (open, scan, dlopen, expand) | 864 | kB | `expand` − `empty` |
+| five expansions above one | ≤ 124 | kB | `expand5` − `expand` |
+| opening and scanning a proc-macro dylib (scan + dlopen), wall | 4.159 | ms | `load`, median wall (not claimable) |
+| one expansion's stage (open, scan, dlopen, one expansion), wall | 4.631 | ms | `expand`, median wall (not claimable) |
+| a child host's peak, one expansion | 3796 | kB | `process` |
 
-A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 108 kB,
+A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 124 kB,
 taken from the four in-process stages — `empty`, `load`, `expand`, `expand5` — because they are the
 population those deltas are between; the child-process row is one population away and bounds nothing
 about them): the host reports `noise.level: busy`, and a difference smaller than the instrument's
 own spread is not a measurement. That is why five expansions above one reads as a bound.
 
-The choice follows the two numbers it is a choice between: **in-process**, opening and scanning the
-dylib in a compiler-shaped process adds 284 kB — the *delta* is what transfers to the compiler's
-peak, not this binary's absolute floor — and a macro that aborts takes the compiler with it;
-**process**, the compiler's rows are untouched and a child peaks at 3792 kB, with a compiler that
-reads a coded refusal off the pipe when the child dies. That is the trade this build takes.
+The choice follows the two numbers it is a choice between. **in-process**, one expansion in a
+compiler-shaped process adds 864 kB: 268 kB to open and scan the dylib, plus 596 kB for the
+expansion itself. That total — the *delta*, not this binary's absolute floor — is what joins the
+compiler's peak, and a macro that aborts takes the compiler with it. **process**, the compiler's
+rows are untouched and a child host peaks at 3796 kB, with the compiler reading a coded refusal off
+the pipe when the child dies. Paying a second process's floor, outside the peak the compiler is
+measured by, for a failure that also stays outside it, is the trade this build takes.
 
 <!-- /macro-host-cost -->
 
-The two costs are not the same kind of number. In-process, opening the dylib and
-scanning its string table for the declarations symbol joins a peak the memory budget
-is written in — the row the design document composes — and the delta, not this
-host's floor, is what transfers to it; a macro that aborts takes the compiler down
-with it. The dylib's own pages are few enough at this size that the loading row is a
-point measurement the instrument can resolve, though a small one; the row that falls
-inside the spread is printed as a bound rather than as a saving. A host process keeps
-the compiler's rows untouched and turns a hard failure into a coded refusal read off
-a closed pipe, which is the property the fourth requirement asks for. That trade is
-worth a second process's floor here because the peak the programme is defending is
-the compiler's own; the host's floor is not in it, and is stated wherever it
-applies. What the measurement does not support is a claim that in-process loading
-is expensive: it costs the compiler the dylib's resident pages and one bounded scan,
-and the choice this build takes rests on isolation.
+The two costs are not the same kind of number. In-process, one expansion adds two
+things to a peak the memory budget is written in — the row the design document
+composes: the dylib's resident pages and one bounded scan, and then the expansion
+itself, which is the larger half at this size. Both are point measurements the
+instrument can resolve; only the five-expansion delta falls inside its spread, and
+that row is printed as a bound rather than as a saving. The delta, not this host's
+floor, is what transfers to the compiler, and a macro that aborts takes the compiler
+down with it. A host process keeps the compiler's rows untouched and turns a hard
+failure into a coded refusal read off a closed pipe, which is the property the
+fourth requirement asks for. That trade is worth a second process's floor here
+because the peak the programme is defending is the compiler's own; the host's floor
+is not in it, and is stated wherever it applies. What the measurement does not
+support is a claim that in-process hosting is cheap: its loading half is small, and
+its expansion half is the larger of the two, both charged to the compiler's peak.
 
 ## What runs end to end
 
@@ -173,10 +179,14 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   that the caller owns that precondition, because nothing on the compiler's path
   verifies it — the dylib's protocol carries no release to read. So
   `scripts/macro_host_cost.py` compares, on every `--check` as well as on every
-  measurement, the artifact's `subject.built_by_rustc`, `host.pin`, `host.rustc`
-  and `host.host_rustc` against `compiler/rust-toolchain.toml`, and refuses an
-  artifact that disagrees with the committed pin however consistent it is with
-  itself. The compiler takes the dylib it is handed.
+  measurement, the three releases the artifact claims for the bridge —
+  `subject.built_by_rustc` for the dylib, `host.host_rustc` for the host, and every
+  stage's `rustc` for the binary that served it — against
+  `compiler/rust-toolchain.toml`, and refuses an artifact that disagrees with the
+  committed pin however consistent it is with itself. The artifact also records
+  `host.ambient_rustc`, the machine's *default* rustc: it built neither side of the
+  bridge and no build here uses it, so it is recorded to be distinguished from the
+  pin and never compared to it. The compiler takes the dylib it is handed.
 - **Derive expansion is bounded by depth and, separately, by a crate-wide total.**
   A derive may return an item that carries a derive, so the pass runs to a fixpoint;
   a chain that keeps producing derives is refused at a depth of 64, and one crate may
