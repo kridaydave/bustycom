@@ -1040,7 +1040,9 @@ impl<'a> Checker<'a> {
             }
         }
         // Neither reading landed: the path names no type at all, which is rustc's
-        // "cannot find struct, variant or union type".
+        // "cannot find struct, variant or union type" — the code a struct literal
+        // path gets where the same path in expression position gets E0425 and a
+        // type position gets E0425 or E0433.
         let name = path.last().cloned().unwrap_or_default();
         if path.len() == 1 {
             self.diags.error(
@@ -1048,8 +1050,23 @@ impl<'a> Checker<'a> {
                 span,
                 format!("cannot find struct, variant or union type `{name}` in this scope"),
             );
-        } else if let Err(error) = self.res.item_path(self.store, self.module, path, false, Namespace::Type, span) {
-            self.diags.error(error.code, span, error.message);
+            return Err(());
+        }
+        let qualifier = &path[..path.len() - 1];
+        match self.res.item_path(self.store, self.module, path, false, Namespace::Type, span) {
+            Err(error) if error.code != Code::TYPE_NOT_FOUND => self.diags.error(error.code, span, error.message),
+            _ => match self.res.module_path(self.store, self.module, qualifier, false, span) {
+                Ok(module) => {
+                    let at = self.res.module_name(module);
+                    let where_ = if at == "the crate root" { at } else { format!("module `{at}`") };
+                    self.diags.error(
+                        Code::STRUCT_NOT_FOUND,
+                        span,
+                        format!("cannot find struct, variant or union type `{name}` in {where_}"),
+                    );
+                }
+                Err(error) => self.diags.error(error.code, span, error.message),
+            },
         }
         Err(())
     }

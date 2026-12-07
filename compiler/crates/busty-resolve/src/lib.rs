@@ -454,6 +454,22 @@ impl Resolution {
         Ok(entry.def)
     }
 
+    /// Resolve a path whose segments all name modules, from the module `from`.
+    /// The caller wants to know whether a prefix is a real module path at all —
+    /// a struct literal asks this to tell `m::Missing` (a module that exists, no
+    /// struct in it) from `nosuch::Missing` (no module either).
+    pub fn module_path(
+        &self,
+        store: &Store,
+        from: ModuleId,
+        segments: &[String],
+        leading: bool,
+        span: Span,
+    ) -> Result<ModuleId, PathError> {
+        let (start, consumed) = self.start(store, from, segments, leading, span)?;
+        self.walk_modules(store, start, &segments[consumed..], from)
+    }
+
     /// Whether the reading module `from` may see a field of `owner`, declared with
     /// `vis`. rustc's E0616 is this check, made at every field access.
     pub fn can_read_field(&self, _store: &Store, owner: DefId, vis: FieldVis, from: ModuleId) -> bool {
