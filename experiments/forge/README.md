@@ -96,7 +96,10 @@ and the last two columns print the ratios between the arms: the front half's, an
 share of the peak.
 
 The same arm, measured twice, is what decides whether a difference between the arms is a
-measurement or the instrument:
+measurement or the instrument. The two readings are two runs, and each is a file: `results/forge.json`
+is the run this page is written from, and `results/forge-prior.json` is the artifact that run measured
+on top of, saved by the merge before it touched anything. The spread column is their difference, so a
+reader can check both rows against both files.
 
 <!-- forge:repeats (rendered from the artifacts by scripts/forge_measure.py; re-derived by check) -->
 | rung | host | arm | this reading (MiB) | prior reading (MiB) | spread |
@@ -126,9 +129,11 @@ measurement or the instrument:
 
 ## Their claims, on our instrument
 
-Forge publishes 3.1× less CPU on cold builds, 34 ms no-op rebuilds and 20-52% smaller
-binaries. The table below puts each figure beside what this ladder can say about it; a claim
-this ladder cannot reach is marked not measured rather than inferred from another basis.
+Forge publishes figures for cold-build CPU, no-op rebuild time and binary size. The table
+below states each of them as its documentation does — that column is upstream, and quoted
+there rather than in this prose, where a figure has to be one a block holds — and puts it beside
+what this ladder can say about it; a claim this ladder cannot reach is marked not measured rather
+than inferred from another basis.
 
 - **Cold-build CPU** is checkable, and the ladder's CPU column is the basis: `wait4`'s
   user+sys for the same two compiles. It is not a wall clock, but on a host the run graded busy it
@@ -197,6 +202,8 @@ python3 scripts/phase.py run --tiers 250k --merge   # the decomposition at one r
 `check` fails on: an artifact with no rungs, a rung missing an arm, two arms that compiled
 different sources or ran different flags, a peak that is not its own curve's maximum, a curve
 or pass table whose sha256 moved, an install that is not `pin.json`'s, a pass table that does
-not say how many rows it dropped, a prose figure no block holds, and a block whose text
-differs from the artifact by one character. `harness/tests/test_forge.py` runs it inside
+not say how many rows it dropped, a prose figure no block holds whether it is written as a
+decimal, a whole percentage or in words, a repeat row with no prior reading in
+`results/forge-prior.json` or a row that carries its own prior, and a block whose text differs
+from the artifact by one character. `harness/tests/test_forge.py` runs it inside
 `./busty selftest`, and edits one published figure at a time to require that it fails.

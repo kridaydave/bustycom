@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
@@ -243,12 +244,25 @@ class Gates(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stdout)
         self.assertIn("measured no rung", out.stdout)
 
-    def test_the_prior_carry_survives_a_rerun(self):
-        """The flag that gates the carry is cleared at the start of a run, not persisted."""
+    def test_the_prior_is_a_saved_artifact_and_not_a_field(self):
+        """The reading a run replaces is a file, and a row cannot carry its own prior."""
         src = open(os.path.join(SCRIPTS, "forge_measure.py")).read()
+        self.assertIn("copyfile(ARTIFACT, PRIOR)", src)
         self.assertIn('arm_rec.pop("measured_in_this_run", None)', src,
-                      "a stale run flag would make the carry skip priors for ever")
-        self.assertIn('if old.get("peaks"):', src)
+                      "a stale run flag would let --require-new pass on nothing")
+        art = json.loads(json.dumps(artifact()))
+        art["rungs"][0]["arms"]["forge"]["prior"] = [{"peaks": {"tree_pss_kb": 1}}]
+        problems = forge.problems_for(art, phases(), None)
+        self.assertTrue(any("carries its own prior" in p for p in problems), problems)
+
+    def test_a_missing_prior_reading_fails(self):
+        """A repeat row whose prior artifact has no such rung is not a repeat."""
+        prior = json.loads(json.dumps(forge.read_json(forge.PRIOR)))
+        prior["rungs"] = [r for r in prior["rungs"] if not r["id"].startswith("tier-1m")]
+        self.assertEqual(forge.problems_for(artifact(), phases(), None), [])
+        with mock.patch.object(forge, "read_prior", lambda: prior):
+            problems = forge.problems_for(artifact(), phases(), None)
+        self.assertTrue(any("no prior reading" in p for p in problems), problems)
 
     def test_the_hello_gate_runs_in_the_ci_mode(self):
         """--no-readme skips the README comparison and nothing else."""

@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
+from shutil import copyfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
@@ -40,6 +41,7 @@ PLAN = os.path.join(HERE, "plan.json")
 PIN = os.path.join(HERE, "pin.json")
 ARTIFACT = os.path.join(HERE, "results", "forge.json")
 PHASES = os.path.join(HERE, "results", "phases.json")
+PRIOR = os.path.join(HERE, "results", "forge-prior.json")
 README = os.path.join(HERE, "README.md")
 DENOMINATOR = os.path.join(ROOT, "experiments", "denominator", "scripts", "measure.py")
 WRAPPER = os.path.join(HERE, "scripts", "forge_rustc.sh")
@@ -262,6 +264,12 @@ def cmd_run(args):
                           f"{(rec['payload'].get('errors') or [rec['stderr_tail']])[:2]}")
 
     artifact = (read_json(ARTIFACT) if (args.merge and os.path.exists(ARTIFACT)) else {}) or {}
+    # Two readings of one arm on one host are what separate a difference from the
+    # instrument's own spread, and a single reading cannot. The reading this run
+    # replaces stays a file of its own — the artifact this run measured on top of,
+    # byte for byte — so the repeat table names a run and not a field.
+    if args.merge and artifact.get("rungs") and os.path.exists(ARTIFACT):
+        copyfile(ARTIFACT, PRIOR)
     base = host_base()
     held = {(r["host"], r["id"]): r for r in artifact.get("rungs") or []}
     # `measured_in_this_run` is a property of the process, not of the artifact, but
@@ -291,15 +299,7 @@ def cmd_run(args):
                                         "lines": rung.get("lines"), "arms": {}})
             rung["arm"] = rec["arm"]
             rung["measured_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            # Carry the reading this row replaces. Two readings of one arm on one
-            # host are what separate a difference from the instrument's own spread,
-            # and a single reading cannot: the generator's `carried()` does the same
-            # for the denominator.
-            old = (row["arms"].get(rec["arm"]) or {})
-            if old.get("peaks"):
-                rung["prior"] = (old.get("prior") or []) + [{
-                    "measured_at": old.get("measured_at"), "peaks": old["peaks"],
-                    "cpu_s": old.get("cpu_s"), "wall_s": old.get("wall_s")}]
+            rung.pop("prior", None)
             # `identity` is already the denominator's own field (the rung's identity
             # tuple, from which it derives the fingerprint). Ours goes beside it.
             rung["arm_identity"] = identity
@@ -439,24 +439,33 @@ def inc_of(rec):
     return None if start is None or end is None else mib(end) - mib(start)
 
 
-def render_repeats(artifact):
+def prior_index(prior):
+    """Every arm reading in the prior artifact, by the row it belongs to."""
+    return {(r.get("host"), r.get("id"), arm): rec
+            for r in (prior or {}).get("rungs") or []
+            for arm, rec in (r.get("arms") or {}).items()}
+
+
+def render_repeats(artifact, prior):
     """The same arm, the same rung, two readings — the spread a delta must beat.
 
     Every row here is one arm measured twice: the reading this artifact carries and
-    the one it replaced, on the same host and the same script. The spread column is
+    the same row in `results/forge-prior.json`, the artifact this run measured on
+    top of, on the same host and the same script. The spread column is
     `(this − prior) ÷ prior` on tree PSS; a difference between arms smaller than a
     row's spread is not a claim this instrument can make.
     """
+    was_by = prior_index(prior)
     out = ["| rung | host | arm | this reading (MiB) | prior reading (MiB) | spread |",
            "|---|---|---|---:|---:|---:|"]
     for r in sorted(artifact.get("rungs") or [], key=lambda r: (r["host"], r.get("lines") or 0)):
         for arm in ARMS:
             rec = (r["arms"] or {}).get(arm) or {}
-            prior = rec.get("prior") or []
-            if not prior:
+            old = was_by.get((r.get("host"), r.get("id"), arm)) or {}
+            if not (rec.get("peaks") and (old.get("peaks") or {}).get("tree_pss_kb")):
                 continue
             now = mib(rec["peaks"]["tree_pss_kb"])
-            was = mib(prior[-1]["peaks"]["tree_pss_kb"])
+            was = mib(old["peaks"]["tree_pss_kb"])
             out.append(f"| `{r['id']}` | {r['host']} | {arm} | {fmt(now)} | {fmt(was)} | "
                        f"{fmt(100.0 * (now - was) / was)} % |")
     return "\n".join(out)
@@ -684,11 +693,15 @@ def render_ledger(artifact, phases):
     return "\n".join(out)
 
 
+def read_prior():
+    return read_json(PRIOR) if os.path.exists(PRIOR) else {}
+
+
 def render(artifact, phases, readme, write=False):
     hello = read_json(os.path.join(HERE, "results", "hello.json")) \
         if os.path.exists(os.path.join(HERE, "results", "hello.json")) else {}
     blocks = {"install": render_install(artifact), "peaks": render_peaks(artifact),
-              "repeats": render_repeats(artifact),
+              "repeats": render_repeats(artifact, read_prior()),
               "phases": render_phases(phases, artifact),
               "claims": render_claims(artifact, hello),
               "cold": render_cold(artifact, hello)}
@@ -740,10 +753,12 @@ def flags_of(rec):
     return out
 
 
-WORD_FIGURES = ("half third quarter fifth sixth seventh eighth ninth tenth eleventh "
-                "twelfth twentieth hundredth thousandth one two three four five six seven "
-                "eight nine ten eleven twelve fifteen twenty thirty forty fifty sixty "
-                "seventy eighty ninety hundred thousand").split()
+WORD_FIGURES = ("half third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth "
+                "thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth "
+                "twentieth hundredth thousandth zero one two three four five six seven eight "
+                "nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen "
+                "nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred "
+                "thousand").split()
 
 
 def worded_figures(text):
@@ -754,8 +769,20 @@ def worded_figures(text):
     holds or says it without a figure at all.
     """
     import re as _re
-    pat = r"\b(" + "|".join(WORD_FIGURES) + r")\b(?:(?!\bper ?cent\b)\W+\w+){0,3}\W+\bper ?cent\b"
+    pat = r"\b(" + "|".join(WORD_FIGURES) + r")\b(?:(?!\bper[ -]?cent\b)\W+\w+){0,3}" \
+          r"\W+\bper[ -]?cent\b"
     return [m.group(0) for m in _re.finditer(pat, text, _re.I)]
+
+
+def whole_percentages(text):
+    """A percentage written without a decimal is the same claim and the same escape.
+
+    The blocks print percentages to one decimal (`20.8 %`) and ratios to four, so a
+    prose `30 %` has no cell it could be held against; the prose writes the decimal
+    the block prints, or says the thing without a figure.
+    """
+    import re as _re
+    return [m.group(0) for m in _re.finditer(r"(?<![\d.])\d[\d,]*\s?%", text)]
 
 
 def problems_for(artifact, phases, readme_path, hello=None):
@@ -764,6 +791,41 @@ def problems_for(artifact, phases, readme_path, hello=None):
     rows = artifact.get("rungs") or []
     if not rows:
         problems.append("artifact: no rungs measured")
+    # The repeat table rests on two readings of one arm, and both are artifacts: the
+    # one this run wrote and the one it measured on top of. A row that carries its
+    # own prior is a figure with no run behind it, and a prior that is this run's
+    # own file is a spread of zero dressed as a repeat.
+    prior = read_prior()
+    for r in rows:
+        for arm, rec in (r.get("arms") or {}).items():
+            if rec.get("prior"):
+                problems.append(f"{r['host']}/{r['id']}/{arm}: the row carries its own prior; "
+                                "the prior reading is results/forge-prior.json")
+    if rows and not (prior.get("rungs") or []):
+        problems.append("repeats: no prior artifact at results/forge-prior.json")
+    else:
+        was_by = prior_index(prior)
+        same = 0
+        for r in rows:
+            for arm in ARMS:
+                rec = (r.get("arms") or {}).get(arm) or {}
+                old = was_by.get((r.get("host"), r.get("id"), arm)) or {}
+                if not rec.get("peaks"):
+                    continue
+                if not (old.get("peaks") or {}).get("tree_pss_kb"):
+                    problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: no prior reading "
+                                    "in results/forge-prior.json")
+                    continue
+                if old["peaks"]["tree_pss_kb"] == rec["peaks"]["tree_pss_kb"]:
+                    same += 1
+                ident = (old.get("arm_identity") or {}).get("commit")
+                if ident and not str(ident).startswith(pin_short):
+                    problems.append(f"repeats: {r['host']}/{r['id']}/{arm}: the prior reading "
+                                    "is not the pinned rustc")
+        if same and same == sum(1 for r in rows for arm in ARMS
+                                if (r.get("arms") or {}).get(arm, {}).get("peaks")):
+            problems.append("repeats: the prior artifact is this run's own readings, so the "
+                            "table would print a spread of zero for every row")
     for r in rows:
         arms = r.get("arms") or {}
         for arm in ARMS:
@@ -962,6 +1024,9 @@ def problems_for(artifact, phases, readme_path, hello=None):
     for phrase in worded_figures(outside):
         problems.append(f"README: prose states {phrase!r} in words, which no block can "
                         "be held against; write the decimal the block prints")
+    for phrase in whole_percentages(outside):
+        problems.append(f"README: prose states {phrase!r} without a decimal, which no block "
+                        "can be held against; write the decimal the block prints")
     if os.path.exists(LEDGER):
         with open(LEDGER) as f:
             ledger = f.read()
@@ -981,6 +1046,9 @@ def problems_for(artifact, phases, readme_path, hello=None):
             for phrase in worded_figures(prose):
                 problems.append(f"ledger: section 14 prose states {phrase!r} in words, "
                                 "which no rendered row can be held against")
+            for phrase in whole_percentages(prose):
+                problems.append(f"ledger: section 14 prose states {phrase!r} without a "
+                                "decimal, which no rendered row can be held against")
         else:
             problems.append("ledger: no rendered block marker for the forge rows")
     for name, body in blocks.items():
