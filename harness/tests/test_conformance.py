@@ -730,6 +730,40 @@ class RenderTest(unittest.TestCase):
         self.assertIn("The floor exempts 2 named failures, and only while they fail", text)
 
 
+class LimitTest(unittest.TestCase):
+    """A limit an operator types wrong is an error with a message, not a traceback."""
+
+    def test_a_limit_that_is_not_a_number_is_a_subject_error(self):
+        for raw in ("5m", "", "0", "-1"):
+            os.environ["CONFORMANCE_BUILD_TIMEOUT_S"] = raw
+            try:
+                with self.assertRaises(conformance.NoSubject) as caught:
+                    conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
+            finally:
+                del os.environ["CONFORMANCE_BUILD_TIMEOUT_S"]
+            self.assertIn("not a", str(caught.exception))
+
+    def test_a_bad_limit_through_the_cli_is_exit_2_with_json(self):
+        os.environ["CONFORMANCE_RUN_TIMEOUT_S"] = "5m"
+        try:
+            with tempfile.TemporaryDirectory() as corpus:
+                os.makedirs(os.path.join(corpus, "slice"))
+                with open(os.path.join(corpus, "slice", "a.rs"), "w") as f:
+                    f.write('// kind = "pass"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n')
+                code = conformance.main(["--run", "--corpus", corpus])
+        finally:
+            del os.environ["CONFORMANCE_RUN_TIMEOUT_S"]
+        self.assertEqual(code, 2)
+
+    def test_an_unset_limit_is_the_default_and_a_number_is_taken(self):
+        self.assertEqual(conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180), 180)
+        os.environ["CONFORMANCE_BUILD_TIMEOUT_S"] = "600"
+        try:
+            self.assertEqual(conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180), 600)
+        finally:
+            del os.environ["CONFORMANCE_BUILD_TIMEOUT_S"]
+
+
 class WriteRefusalTest(unittest.TestCase):
     """`--write` refuses a run whose reference never produced a result, before it writes."""
 

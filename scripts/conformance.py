@@ -90,9 +90,20 @@ CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
 # invariant (`BUSTY001`) as a result would let a compiler bug read as coverage.
 SURFACE_CODE = "BUSTY002"
 # A case that exceeds these lands in `REFERENCE_FAILURES`, which blocks `--write` — so
-# a slow case has to be able to raise its own limit rather than being unrecordable.
-BUILD_TIMEOUT_S = int(os.environ.get("CONFORMANCE_BUILD_TIMEOUT_S", 180))
-RUN_TIMEOUT_S = int(os.environ.get("CONFORMANCE_RUN_TIMEOUT_S", 20))
+# a slow case has to be able to raise its own limit rather than being unrecordable. A
+# limit that does not parse is an error with a message, not a traceback at import:
+# `5m` and an empty export are the two shapes an operator actually types.
+def _seconds(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise NoSubject("%s=%r is not a number of seconds" % (name, raw))
+    if value < 1:
+        raise NoSubject("%s=%r is not a positive number of seconds" % (name, raw))
+    return value
 
 
 class NoSubject(Exception):
@@ -106,6 +117,10 @@ class NoArtifact(NoSubject):
 
 class CaseError(Exception):
     """A case file that does not declare what conformance demands of it."""
+
+
+# Read at use rather than at import, so a bad value reaches the CLI's `NoSubject`
+# handler as exit 2 with a message instead of an import traceback.
 
 
 # --- the corpus -------------------------------------------------------------
@@ -337,12 +352,14 @@ path = "src/main.rs"
 """
 
 
-def build(crate_dir, name, rustc=None, timeout=BUILD_TIMEOUT_S):
+def build(crate_dir, name, rustc=None, timeout=None):
     """`cargo build` one staged crate, with rustc or with bustyc behind RUSTC=.
 
     The diagnostics are read from `--message-format=json` and never from the human
     text cargo writes to stderr: cargo classifies on `code.code`, and so must we.
     """
+    if timeout is None:
+        timeout = _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
     env = base_env(os.path.join(crate_dir, "target-" + ("busty" if rustc else "rustc")))
     if rustc:
         env["RUSTC"] = rustc
@@ -395,8 +412,10 @@ def build(crate_dir, name, rustc=None, timeout=BUILD_TIMEOUT_S):
     }
 
 
-def run_executable(path, cwd, timeout=RUN_TIMEOUT_S):
+def run_executable(path, cwd, timeout=None):
     """Run the built binary: its stdout bytes and its exit code, nothing else."""
+    if timeout is None:
+        timeout = _seconds("CONFORMANCE_RUN_TIMEOUT_S", 20)
     try:
         proc = subprocess.run([path], cwd=cwd, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=timeout)
