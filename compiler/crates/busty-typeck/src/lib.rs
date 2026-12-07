@@ -2122,9 +2122,10 @@ impl<'a> Checker<'a> {
                             );
                             return Err(());
                         }
-                        let shape = adt.variants.first();
-                        let tuple = shape.is_some_and(|variant| variant.tuple);
-                        let unit = shape.is_some_and(|variant| variant.fields.is_empty() && !variant.tuple);
+                        let unit = adt
+                            .variants
+                            .first()
+                            .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple);
                         if !unit {
                             refusal(
                                 self.diags,
