@@ -40,9 +40,25 @@ pub struct Resolved {
 /// A proc-macro crate the compiler knows about: what `--extern` named, where its
 /// dylib is, and the macros the host read out of it.
 struct CrateInfo {
+    /// The crate's own name, read out of the dylib by the host.
     name: String,
+    /// The `--extern` name or path stem when it disagrees with `name`:
+    /// `--extern other=libbar.so` renames the crate, and rustc resolves both the
+    /// extern name a build wrote and the crate's own name.
+    extern_name: Option<String>,
     path: PathBuf,
     macros: Vec<MacroInfo>,
+}
+
+impl CrateInfo {
+    fn answers_to(&self, name: &str) -> bool {
+        self.name == name || self.extern_name.as_deref() == Some(name)
+    }
+
+    /// Every name a qualified path may use for this crate.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.extern_name.as_deref())
+    }
 }
 
 /// The proc-macro crates one compilation links, and where each lives. Resolution
@@ -92,13 +108,14 @@ impl ProcMacros {
         for (name, path) in externs {
             match host.request(&Request::list(&path)) {
                 Ok(response) if response.ok => {
-                    let krate = response.crate_name.unwrap_or(name);
+                    let krate = response.crate_name.unwrap_or_else(|| name.clone());
                     let macros = response
                         .macros
                         .iter()
                         .map(|(name, kind)| MacroInfo { name: name.clone(), kind: *kind, helper_attributes: Vec::new() })
                         .collect();
-                    crates.push(CrateInfo { name: krate, path, macros });
+                    let extern_name = (krate != name).then_some(name);
+                    crates.push(CrateInfo { name: krate, extern_name, path, macros });
                 }
                 Ok(response) => {
                     let error = response.error.unwrap_or_else(|| {
@@ -126,8 +143,16 @@ impl ProcMacros {
     }
 
     /// Expand one derive over the item's token text.
+    ///
+    /// A refusal the *transport* makes (a flooded pipe, a dead host) cannot name
+    /// the macro it was running, so the names are attached here: every diagnostic
+    /// from expansion names the macro and its crate, whoever noticed the failure.
     pub fn expand(&mut self, resolved: &Resolved, input: &str) -> Result<String, MacroError> {
-        self.host.expand_derive(&resolved.dylib, &resolved.macro_name, input)
+        self.host.expand_derive(&resolved.dylib, &resolved.macro_name, input).map_err(|error| MacroError {
+            krate: error.krate.or_else(|| Some(resolved.krate.clone())),
+            macro_name: error.macro_name.or_else(|| Some(resolved.macro_name.clone())),
+            ..error
+        })
     }
 }
 
@@ -141,8 +166,8 @@ impl Registry {
     /// a wrong expansion rather than a refusal.
     pub fn resolve(&self, derive: &Derive) -> Result<Resolved, MacroError> {
         if let Some(qualifier) = &derive.qualifier {
-            let Some(krate) = self.crates.iter().find(|krate| &krate.name == qualifier) else {
-                let known: Vec<&str> = self.crates.iter().map(|krate| krate.name.as_str()).collect();
+            let Some(krate) = self.crates.iter().find(|krate| krate.answers_to(qualifier)) else {
+                let known: Vec<&str> = self.crates.iter().flat_map(CrateInfo::names).collect();
                 return Err(MacroError::new(
                     ErrorCode::NoSuchMacro,
                     format!(
@@ -238,7 +263,11 @@ pub fn host_binary() -> Result<PathBuf, String> {
 /// failing; `BUSTY002` is this build not implementing what the macro asked for.
 pub fn report(diags: &mut Diags, error: &MacroError, span: Span) {
     let code = match error.code {
-        ErrorCode::Panicked | ErrorCode::MacroDiagnostic | ErrorCode::HostExited => Code::MACRO_FAILED,
+        // The macro itself failed, or the host running it was lost because the
+        // macro flooded the pipe its answers share.
+        ErrorCode::Panicked | ErrorCode::MacroDiagnostic | ErrorCode::HostExited | ErrorCode::Flooded => {
+            Code::MACRO_FAILED
+        }
         _ => Code::UNSUPPORTED,
     };
     diags.error(code, span, error.sentence());
@@ -249,8 +278,14 @@ mod tests {
     use super::*;
 
     fn crate_info(name: &str, macros: &[(&str, MacroKind)]) -> CrateInfo {
+        crate_info_as(name, None, macros)
+    }
+
+    /// One crate whose `--extern` name differs from the name inside its dylib.
+    fn crate_info_as(name: &str, extern_name: Option<&str>, macros: &[(&str, MacroKind)]) -> CrateInfo {
         CrateInfo {
             name: name.to_owned(),
+            extern_name: extern_name.map(str::to_owned),
             path: PathBuf::from(format!("/tmp/lib{name}.so")),
             macros: macros
                 .iter()
@@ -311,6 +346,29 @@ mod tests {
         let error = lookup(crates, "Nope").expect_err("unknown");
         assert_eq!(error.code, ErrorCode::NoSuchMacro);
         assert!(error.message.contains("alpha::Greeting"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_renamed_extern_resolves_by_the_name_the_build_wrote_and_by_its_own() {
+        // `--extern other=libbar.so` is how rustc addresses a renamed dependency:
+        // both `other::Greeting` and `bar::Greeting` name the same crate, and one
+        // crate answering to two names is not an ambiguity.
+        let renamed_crate = || vec![crate_info_as("bar", Some("other"), &[("Greeting", MacroKind::Derive)])];
+        let renamed = lookup(renamed_crate(), "other::Greeting").expect("the extern name resolves");
+        assert_eq!(renamed.krate, "bar");
+        assert_eq!(renamed.dylib, PathBuf::from("/tmp/libbar.so"));
+        let own = lookup(renamed_crate(), "bar::Greeting").expect("the crate's own name resolves");
+        assert_eq!(own.krate, "bar");
+        let bare = lookup(renamed_crate(), "Greeting").expect("a bare name is not ambiguous");
+        assert_eq!(bare.krate, "bar");
+    }
+
+    #[test]
+    fn an_unknown_qualifier_lists_both_names_a_crate_answers_to() {
+        let crates = vec![crate_info_as("bar", Some("other"), &[("Greeting", MacroKind::Derive)])];
+        let error = lookup(crates, "nope::Greeting").expect_err("unknown crate");
+        assert_eq!(error.code, ErrorCode::NoSuchMacro);
+        assert!(error.message.contains("bar, other"), "{}", error.message);
     }
 
     #[test]

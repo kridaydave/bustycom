@@ -24,7 +24,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use busty_macro_host::json;
-use busty_macro_host::process::Response;
+use busty_macro_host::process::{Response, RECORD_SEPARATOR};
 use busty_macro_host::{ErrorCode, MacroError, ProcMacroCrate};
 
 fn main() {
@@ -53,6 +53,10 @@ fn main() {
 }
 
 /// Read requests until stdin closes.
+///
+/// Every answer is written behind [`RECORD_SEPARATOR`]: a macro under expansion
+/// shares this process's stdout and may leave a line half-written, and the
+/// separator is what tells the client where the answer starts inside such a line.
 fn serve() {
     let mut host = ServeHost::default();
     let stdin = io::stdin();
@@ -63,7 +67,7 @@ fn serve() {
             continue;
         }
         let answer = host.handle(&line);
-        if writeln!(stdout, "{answer}").and_then(|_| stdout.flush()).is_err() {
+        if writeln!(stdout, "{RECORD_SEPARATOR}{answer}").and_then(|_| stdout.flush()).is_err() {
             break;
         }
     }

@@ -522,7 +522,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     //    sees the items that exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
     let _produced = s.expansion.expand_file(&parsed, &mut s.diags);
-    expand_derives(&mut parsed.items, inv, &mut s.diags);
+    if !expand_derives(&mut parsed.items, inv, &mut s.diags) {
+        // A refusal in expansion is the end of the phase: lowering the items that
+        // exist so far would compile what a macro did not finish answering for, and
+        // bury the refusal under the errors that follow from it.
+        s.stamps.stamp(Phase::Expand, &s.store);
+        return finish(s, inv, input_path.as_deref());
+    }
     {
         let mut expanded = Vec::with_capacity(parsed.items.len());
         let mut failed = false;
@@ -836,38 +842,62 @@ fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
     })
 }
 
-/// How many derive expansions one compilation may run before the fixpoint is
-/// treated as non-terminating. A derive that emits a struct carrying the same
-/// derive is legal and expands to a fixpoint; one that does it forever is refused
-/// here rather than expanded without a bound.
-const DERIVE_EXPANSION_BOUND: usize = 64;
+/// How deep a chain of derives may nest before its fixpoint is treated as
+/// non-terminating. A derive that emits a struct carrying the same derive is legal
+/// and expands to a fixpoint; one that does it forever is refused here rather than
+/// expanded unrolled. This is a *depth*, not a budget: a file with a hundred structs
+/// that each derive something is ordinary code, and every one of those chains is
+/// one level deep.
+const DERIVE_DEPTH_BOUND: usize = 64;
+
+/// How many expansions one compilation may run in total. Generous, and refused
+/// under its own message: a derive that emits several deriving items multiplies per
+/// level, so a depth bound alone would let one crate ask for an unbounded amount of
+/// work before it was reached.
+const DERIVE_EXPANSION_LIMIT: usize = 4096;
+
+/// One queued expansion: the derives on one item, the item's tokens, and how many
+/// levels of expansion produced it.
+struct Pending {
+    derives: Vec<Derive>,
+    input: String,
+    depth: usize,
+}
 
 /// Expand every `#[derive(…)]` in the item list, appending the items the derives
 /// produce — and expanding those too, because a derive may return an item that
 /// itself carries a derive. Each produced item that carries derives joins the
-/// worklist, so the pass runs to a fixpoint rather than reading the source once;
-/// `DERIVE_EXPANSION_BOUND` caps it, and a run that reaches the cap is refused
-/// (`BUSTY003`, naming the macro and its crate) instead of expanding unrolled.
-/// A failing derive is a diagnostic, never a dropped item: the run stops at the
-/// first phase that refused, so nothing is compiled around a macro that did not
-/// answer.
-fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) {
+/// worklist one level deeper, so the pass runs to a fixpoint rather than reading
+/// the source once; `DERIVE_DEPTH_BOUND` caps one chain and
+/// `DERIVE_EXPANSION_LIMIT` caps the whole crate, each refused under its own
+/// message (`BUSTY003`, naming the macro and its crate) instead of expanding
+/// unrolled.
+///
+/// Returns whether the phase finished. A refusal — the bound, a derive that
+/// failed — is a diagnostic and a `false`: the caller stops the phase, so the run
+/// does not lower the items that were produced up to the moment of the refusal and
+/// bury the cause under the errors that follow from compiling them.
+fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) -> bool {
     let carried = |item: &ItemTree| match &item.data {
         ItemData::Struct(structure) if !structure.derives.is_empty() => {
             Some((structure.derives.clone(), structure.input.clone()))
         }
         _ => None,
     };
-    let mut worklist: std::collections::VecDeque<(Vec<Derive>, String)> =
-        items.iter().filter_map(carried).collect();
+    let mut worklist: std::collections::VecDeque<Pending> = items
+        .iter()
+        .filter_map(carried)
+        .map(|(derives, input)| Pending { derives, input, depth: 0 })
+        .collect();
     if worklist.is_empty() {
-        return;
+        return true;
     }
+    let errors_before = diags.errors();
     // A derive with no proc-macro crate linked is a missing dependency, not a
     // macro that answered nothing: refused by name rather than dropped.
     if !inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) {
-        for (derives, _) in &worklist {
-            for derive in derives {
+        for pending in &worklist {
+            for derive in &pending.derives {
                 diags.error(
                     Code::UNSUPPORTED,
                     derive.span,
@@ -878,35 +908,48 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 );
             }
         }
-        return;
+        return false;
     }
-    let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return };
+    let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return false };
     let mut expanded = 0usize;
-    while let Some((derives, input)) = worklist.pop_front() {
+    while let Some(Pending { derives, input, depth }) = worklist.pop_front() {
         for derive in derives {
-            if expanded == DERIVE_EXPANSION_BOUND {
+            if depth >= DERIVE_DEPTH_BOUND {
                 diags.error(
                     Code::MACRO_FAILED,
                     derive.span,
                     format!(
-                        "the derive `{}` from crate `{}` was still producing items that carry derives after {DERIVE_EXPANSION_BOUND} expansions: refusing rather than expanding without a bound",
+                        "the derive `{}` from crate `{}` produced an item that carries a derive {DERIVE_DEPTH_BOUND} levels deep: refusing rather than expanding without a bound",
                         derive.path,
                         deriver_crate(&mut macros, &derive)
                     ),
                 );
-                return;
+                return false;
+            }
+            if expanded == DERIVE_EXPANSION_LIMIT {
+                diags.error(
+                    Code::MACRO_FAILED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` from crate `{}` ran {DERIVE_EXPANSION_LIMIT} expansions in one crate and was still producing items that carry derives: refusing rather than expanding without a bound",
+                        derive.path,
+                        deriver_crate(&mut macros, &derive)
+                    ),
+                );
+                return false;
             }
             expanded += 1;
             if let Some(made) = expand_one(&mut macros, &derive, &input, diags) {
                 for item in &made {
-                    if let Some(again) = carried(item) {
-                        worklist.push_back(again);
+                    if let Some((derives, input)) = carried(item) {
+                        worklist.push_back(Pending { derives, input, depth: depth + 1 });
                     }
                 }
                 items.extend(made);
             }
         }
     }
+    diags.errors() == errors_before
 }
 
 /// The crate that declares `derive`, for a diagnostic that must name it even

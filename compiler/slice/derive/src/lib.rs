@@ -7,11 +7,26 @@
 //! named failure modes requirement 4 lists — a panic, an unimplemented API, output
 //! that does not parse, and output the compiler cannot compile. None of them is a
 //! mock: each is a real `#[proc_macro_derive]` dylib built by rustc. `Chain`,
-//! `Loop`, `Chatty` and `Noisy` are the expansion-phase ones: a derive that emits
-//! a derive (a fixpoint, and one with none), and a macro that writes to stdout or
-//! to a lot of stderr while it runs.
+//! `Loop`, `Fan`, `Chatty`, `Partial` and `Noisy` are the expansion-phase ones: a
+//! derive that emits a derive (a fixpoint, and one with none), and macros that
+//! write to stdout — with and without a newline — or a lot of stderr while they
+//! run.
+//!
+//! `Literals` and `Quoted` cover the literal path of the bridge: the first reads
+//! every literal in its *input* and prints their text, the second parses a literal
+//! of every kind from source text through `proc_macro::Literal::from_str`. The
+//! compiler has no item shape that carries a literal *and* compiles — a unit struct
+//! with an attribute is refused, by design — so the input path is exercised over
+//! the host's own pipe, and the compiled one goes through `from_str`.
+//!
+//! `Yeller` emits an error diagnostic, which needs `proc_macro::Diagnostic` and
+//! therefore the `proc_macro_diagnostic` feature: the four places that build this
+//! fixture pass `RUSTC_BOOTSTRAP=<this crate's name>`, a hatch scoped to the
+//! fixture's own rustc invocation.
 
-use proc_macro::{Ident, Span, TokenStream, TokenTree};
+#![feature(proc_macro_diagnostic)]
+
+use proc_macro::{Ident, Literal, Span, TokenStream, TokenTree};
 
 /// `#[derive(Greeting)] struct Greeter;` expands to a `main` that prints the
 /// struct's name. The name is parsed from the input token stream, so a printed
@@ -80,6 +95,17 @@ pub fn looping(_input: TokenStream) -> TokenStream {
     "#[derive(Loop)] struct Inner;".parse().expect("an item with a derive is tokens")
 }
 
+/// Prints more lines than the client will skip before answering: the host is alive
+/// when the client gives up, so the refusal has to say that rather than report a
+/// death.
+#[proc_macro_derive(Flood)]
+pub fn flood(_input: TokenStream) -> TokenStream {
+    for i in 0..5000 {
+        println!("flood line {i}");
+    }
+    "fn main() { println!(\"hello from Flood\"); }".parse().expect("the derive's own output parses")
+}
+
 /// Prints to stdout while expanding. The host answers on the same pipe, so a
 /// client that reads a line as its answer is reading the macro's own output.
 #[proc_macro_derive(Chatty)]
@@ -97,6 +123,92 @@ pub fn noisy(_input: TokenStream) -> TokenStream {
         eprintln!("noisy line {i} of a derive that will not stop talking");
     }
     "fn main() { println!(\"hello from Noisy\"); }".parse().expect("the derive's own output parses")
+}
+
+/// Reads every literal in its input and prints their text: the host has to splice
+/// a `proc_macro::Literal` of each kind into the bridge for the macro to see them.
+#[proc_macro_derive(Literals)]
+pub fn literals(input: TokenStream) -> TokenStream {
+    fn collect(stream: TokenStream, into: &mut Vec<String>) {
+        for tree in stream {
+            match tree {
+                TokenTree::Literal(literal) => into.push(literal.to_string()),
+                TokenTree::Group(group) => collect(group.stream(), into),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(input, &mut found);
+    let text = found.join(" | ");
+    format!("fn main() {{ println!({text:?}); }}").parse().expect("the derive's own output parses")
+}
+
+/// Parses a literal of every quoted kind from its source text through
+/// `proc_macro::Literal::from_str`, and prints what each one prints: the host's
+/// `literal_from_str` is the same splice table, and a wrong index there makes every
+/// one of these a `LexError`.
+#[proc_macro_derive(Quoted)]
+pub fn quoted(_input: TokenStream) -> TokenStream {
+    let sources = [
+        "\"hi\"",
+        "b\"hi\"",
+        "c\"hi\"",
+        "b'h'",
+        "'h'",
+        "r\"hi\"",
+        "r#\"hi\"#",
+        "br\"hi\"",
+        "br#\"hi\"#",
+        "cr\"hi\"",
+        "cr#\"hi\"#",
+    ];
+    let printed = sources
+        .iter()
+        .map(|source| {
+            let literal: Literal = source.parse().unwrap_or_else(|error| {
+                panic!("`{source}` did not parse as a literal: {error:?}")
+            });
+            literal.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!("fn main() {{ println!({printed:?}); }}").parse().expect("the derive's own output parses")
+}
+
+/// Emits an error-level diagnostic and returns nothing: the host must collect it
+/// and fail the expansion with a coded refusal naming the macro and its crate.
+#[proc_macro_derive(Yeller)]
+pub fn yeller(_input: TokenStream) -> TokenStream {
+    Span::call_site().error("the Yeller derive refuses this struct").emit();
+    TokenStream::new()
+}
+
+/// Flushes a line with no newline to stdout before answering. The host's answers
+/// share that pipe; a client that reads the glued line as its answer waits for one
+/// that will never come.
+#[proc_macro_derive(Partial)]
+pub fn partial(_input: TokenStream) -> TokenStream {
+    use std::io::Write;
+    print!("partial says hi");
+    std::io::stdout().flush().expect("stdout flushes");
+    "fn main() { println!(\"hello from Partial\"); }".parse().expect("the derive's own output parses")
+}
+
+/// Expands to nothing at all, so a file of independent derives can be expanded
+/// without any of them producing a second item.
+#[proc_macro_derive(Nothing)]
+pub fn nothing(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+
+/// Emits three structs that each carry this derive: expansion multiplies per level,
+/// so the whole-crate expansion limit is reached long before any depth bound.
+#[proc_macro_derive(Fan)]
+pub fn fan(_input: TokenStream) -> TokenStream {
+    "#[derive(Fan)] struct FanA; #[derive(Fan)] struct FanB; #[derive(Fan)] struct FanC;"
+        .parse()
+        .expect("three deriving items are tokens")
 }
 
 /// An attribute macro, to prove a wrong kind is refused by kind.

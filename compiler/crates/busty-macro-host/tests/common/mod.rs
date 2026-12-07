@@ -33,6 +33,10 @@ pub fn build_dylib(name: &str, kind: &str, crate_name: &str, source: &Path) -> P
         .arg(&out);
     if kind == "proc-macro" {
         command.arg("--extern").arg("proc_macro");
+        // The fixture's diagnostic derive uses `proc_macro::Diagnostic`, one
+        // unstable API, so the hatch is opened for this rustc invocation and only
+        // for a crate of this name.
+        command.env("RUSTC_BOOTSTRAP", crate_name);
     }
     let output = command.output().expect("rustc runs");
     assert!(

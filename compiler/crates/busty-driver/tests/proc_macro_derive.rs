@@ -299,6 +299,113 @@ fn a_derive_that_never_stops_producing_derives_is_refused_at_the_bound() {
     assert!(stderr.contains("`Loop`"), "{stderr}");
     assert!(stderr.contains("`hello_derive`"), "{stderr}");
     assert!(stderr.contains("without a bound"), "{stderr}");
+    // The refusal is a depth, so it names the depth it reached ...
+    assert!(stderr.contains("64 levels deep"), "{stderr}");
+    // ... and the phase stops there: lowering the items produced before the bound
+    // used to compile them and bury the cause under 64 duplicate-definition errors.
+    assert!(!stderr.contains("E0428"), "the refusal was buried under the cascade it should stop: {stderr}");
+}
+
+#[test]
+fn a_crate_of_independent_derives_is_not_a_recursion() {
+    let dylib = common::fixture();
+    // The bound is a depth, not a budget: a file of independent derives is ordinary
+    // code (serde-shaped crates have hundreds), and none of these chains has a
+    // second level.
+    let mut source = String::new();
+    for index in 0..100 {
+        source.push_str(&format!("#[derive(Nothing)]\nstruct S{index};\n"));
+    }
+    source.push_str("fn main() {}\n");
+    let build = Invocation::new("flat", &source)
+        .with_extern("hello_derive", dylib)
+        .with(&["--emit=metadata"])
+        .run();
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "a hundred independent derives were refused:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
+#[test]
+fn a_derive_that_multiplies_past_the_whole_crate_limit_is_refused_under_its_own_message() {
+    let dylib = common::fixture();
+    // Each expansion asks for three more, so the depth bound is far away when the
+    // crate-wide limit is reached: the refusal must be its own, and must say so.
+    let invocation = Invocation::new(
+        "fan",
+        "#[derive(Fan)]\nstruct Outer;\nfn main() { println!(\"unreachable\"); }\n",
+    )
+    .with_extern("hello_derive", dylib)
+    .with(&["--emit=metadata"]);
+    let output = invocation.run();
+    assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
+    let stderr = invocation.stderr(&output);
+    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("`Fan`"), "{stderr}");
+    assert!(stderr.contains("`hello_derive`"), "{stderr}");
+    assert!(stderr.contains("4096 expansions in one crate"), "{stderr}");
+}
+
+#[test]
+fn a_derive_that_emits_an_error_diagnostic_is_a_coded_refusal() {
+    let dylib = common::fixture();
+    let invocation = Invocation::new(
+        "yeller",
+        "#[derive(Yeller)]\nstruct Greeter;\nfn main() { println!(\"unreachable\"); }\n",
+    )
+    .with_extern("hello_derive", dylib)
+    .with(&["--emit=metadata"]);
+    let output = invocation.run();
+    assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
+    let stderr = invocation.stderr(&output);
+    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("`Yeller`"), "{stderr}");
+    assert!(stderr.contains("`hello_derive`"), "{stderr}");
+    assert!(stderr.contains("the Yeller derive refuses this struct"), "{stderr}");
+}
+
+#[test]
+fn a_derive_that_reads_every_literal_kind_compiles_and_prints_it() {
+    let dylib = common::fixture();
+    // `Quoted` parses one literal of every quoted form through `Literal::from_str`
+    // and prints the text of each. The program's output is the evidence: a wrong
+    // splice index turns every one of these into a `LexError` inside the macro.
+    let build = Invocation::new("quoted", "#[derive(Quoted)]\nstruct Greeter;\n")
+        .with_extern("hello_derive", dylib)
+        .with(&["--emit=link"])
+        .run();
+    let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
+    assert!(build.status.success(), "the build failed:\n{stderr}");
+    let binary = std::env::temp_dir()
+        .join(format!("bustyc-derive-{}-quoted", std::process::id()))
+        .join("out/derive_case-x");
+    let run = Command::new(&binary).output().expect("the built program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "\"hi\" | b\"hi\" | c\"hi\" | b'h' | 'h' | r\"hi\" | r#\"hi\"# | br\"hi\" | br#\"hi\"# | cr\"hi\" | cr#\"hi\"#\n"
+    );
+}
+
+#[test]
+fn a_derive_that_prints_without_a_newline_still_expands() {
+    let dylib = common::fixture();
+    let build = Invocation::new("partial", "#[derive(Partial)]\nstruct Greeter;\n")
+        .with_extern("hello_derive", dylib)
+        .with(&["--emit=link"])
+        .run();
+    let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
+    // The macro flushed "partial says hi" with no newline before the host wrote its
+    // answer on the same pipe. Glued into one line, the client skipped it and then
+    // waited for an answer that had already been written: the build hung.
+    assert!(build.status.success(), "the build failed:\n{stderr}");
+    let binary = std::env::temp_dir()
+        .join(format!("bustyc-derive-{}-partial", std::process::id()))
+        .join("out/derive_case-x");
+    let run = Command::new(&binary).output().expect("the built program runs");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Partial\n");
 }
 
 #[test]
@@ -319,6 +426,27 @@ fn a_derive_that_prints_to_stdout_still_expands() {
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Chatty\n");
+}
+
+#[test]
+fn a_derive_that_floods_the_hosts_stdout_is_refused_under_its_own_code() {
+    let dylib = common::fixture();
+    let invocation = Invocation::new(
+        "flood",
+        "#[derive(Flood)]\nstruct Greeter;\nfn main() { println!(\"unreachable\"); }\n",
+    )
+    .with_extern("hello_derive", dylib)
+    .with(&["--emit=metadata"]);
+    let output = invocation.run();
+    assert_eq!(output.status.code(), Some(1), "a refused build exits 1");
+    let stderr = invocation.stderr(&output);
+    // The host was alive and the client gave up on its output, so the refusal has
+    // its own code rather than `host/host-exited` — and it names the macro, which
+    // the transport alone could not.
+    assert!(stderr.contains("BUSTY003"), "{stderr}");
+    assert!(stderr.contains("host/flooded"), "{stderr}");
+    assert!(stderr.contains("`Flood`"), "{stderr}");
+    assert!(stderr.contains("`hello_derive`"), "{stderr}");
 }
 
 #[test]

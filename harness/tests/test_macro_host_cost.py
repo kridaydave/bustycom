@@ -34,6 +34,12 @@ IN_PROCESS = ["empty", "load", "expand", "expand5"]
 # What each stage's name claims: a row that expanded fewer times is a stage that
 # did not do its work, and it must not be accepted as a reading.
 EXPECTED_EXPANSIONS = {"empty": 0, "load": 0, "expand": 1, "expand5": 5, "process": 1}
+# The derived rows the artifact must carry, by the names the script writes.
+LOAD_ROW = "opening and scanning the proc-macro dylib in a compiler-shaped process"
+EXPANSION_ROW = "one expansion above the loaded and scanned dylib"
+FIVE_ROW = "five expansions above one"
+LOAD_WALL_ROW = "opening and scanning a proc-macro dylib (scan + dlopen), wall"
+EXPANSION_WALL_ROW = "one expansion's stage (open, scan, dlopen, one expansion), wall"
 # A bare number with a unit is a measurement wherever it sits on the page.
 NUMBER_WITH_UNIT = re.compile(r"(?<![\w§.])(\d+(?:\.\d+)?)\s?(kB|MB|GB|ms|\u00b5s|us|ns|%)")
 
@@ -135,6 +141,88 @@ class HostingBlockTest(unittest.TestCase):
             os.unlink(empty)
 
 
+class ArtifactArithmeticTest(unittest.TestCase):
+    """The artifact must re-derive from itself, and a hand-edited cell must fail.
+
+    `--mutate` proves the renderer cannot hide a changed value; these prove the
+    loader refuses one, which is what catches the edit the crew rules name — a cell
+    typed by hand rather than measured.
+    """
+
+    def checked(self, mutate):
+        data = artifact()
+        mutate(data)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(data, f)
+            broken = f.name
+        try:
+            return run("--check", "--out", broken)
+        finally:
+            os.unlink(broken)
+
+    def assert_refused(self, result, needle):
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        body = json.loads(result.stdout)
+        self.assertFalse(body["ok"])
+        self.assertIn(needle, body["reason"])
+        return body
+
+    def test_a_derived_row_that_disagrees_with_its_stages_is_refused(self):
+        def edit(data):
+            for row in data["derived"]:
+                if row["name"] == LOAD_ROW:
+                    row["value"] += 1000
+        self.assert_refused(self.checked(edit), "derived row")
+
+    def test_a_within_spread_flag_that_disagrees_is_refused(self):
+        def edit(data):
+            for row in data["derived"]:
+                if row["name"] == EXPANSION_ROW:
+                    row["within_spread"] = not row["within_spread"]
+        self.assert_refused(self.checked(edit), "within_spread")
+
+    def test_a_spread_that_disagrees_with_the_stages_is_refused(self):
+        def edit(data):
+            data["spread_kb"] += 1
+        self.assert_refused(self.checked(edit), "spread")
+
+    def test_a_reps_that_disagrees_with_the_readings_is_refused(self):
+        def edit(data):
+            data["reps"] += 1
+        self.assert_refused(self.checked(edit), "readings")
+
+    def test_a_recommendation_that_disagrees_with_the_stages_is_refused(self):
+        def edit(data):
+            data["recommendation"]["compiler_peak_delta_kb"] += 1
+        self.assert_refused(self.checked(edit), "recommendation")
+
+    def test_an_artifact_measured_by_another_release_is_refused(self):
+        # Finding 9's repro: the artifact and its block agree with each other about
+        # 1.95.0 while the workspace pins another release. `--check` has to compare
+        # against `compiler/rust-toolchain.toml`, not only against itself.
+        def edit(data):
+            for key in ("pin", "rustc", "host_rustc"):
+                data["host"][key] = "1.95.0"
+            data["subject"]["built_by_rustc"] = "1.95.0"
+        body = self.assert_refused(self.checked(edit), "pinned")
+        self.assertIn("1.95.0", body["reason"])
+
+    def test_a_structurally_broken_artifact_exits_with_json_not_a_traceback(self):
+        def edit(data):
+            del data["spread_kb"]
+        result = self.checked(edit)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr, "a broken artifact raised instead of refusing")
+        body = json.loads(result.stdout)
+        self.assertFalse(body["ok"])
+        self.assertTrue(body["reason"])
+
+    def test_an_artifact_whose_derived_rows_are_not_the_published_set_is_refused(self):
+        def edit(data):
+            data["derived"] = []
+        self.assert_refused(self.checked(edit), "derived row")
+
+
 class MeasureStepTest(unittest.TestCase):
     def test_the_measure_command_writes_the_artifact_it_uploads(self):
         # The CI step uploads `macro-host-cost.json`; a `--measure --out` that only
@@ -176,6 +264,7 @@ class ArtifactIntentTest(unittest.TestCase):
     def test_each_derived_row_is_arithmetic_on_the_stages(self):
         data = artifact()
         medians = {stage["stage"]: int(statistics.median(stage["vm_hwm_kb"])) for stage in data["stages"]}
+        walls = {stage["stage"]: int(round(statistics.median(stage["wall_ms"]))) for stage in data["stages"]}
         # The bound is the in-process population's, not the child-process stage's:
         # that stage is one population away from the deltas it would bound.
         spread = max(max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
@@ -183,19 +272,27 @@ class ArtifactIntentTest(unittest.TestCase):
         self.assertEqual(data["spread_kb"], spread)
         self.assertIn("in-process stages", data["spread_basis"])
         rows = {row["name"]: row for row in data["derived"]}
+        self.assertEqual(sorted(rows), sorted([LOAD_ROW, EXPANSION_ROW, FIVE_ROW, LOAD_WALL_ROW, EXPANSION_WALL_ROW]))
 
         def expected(delta):
             return spread if abs(delta) <= spread else delta
 
-        dylib = rows["loading the dylib into a compiler-shaped process"]
+        dylib = rows[LOAD_ROW]
         self.assertEqual(dylib["value"], expected(medians["load"] - medians["empty"]))
-        one = rows["one expansion above the loaded dylib"]
+        self.assertEqual(dylib["within_spread"], abs(medians["load"] - medians["empty"]) <= spread)
+        one = rows[EXPANSION_ROW]
         self.assertEqual(one["value"], expected(medians["expand"] - medians["load"]))
-        five = rows["five expansions above one"]
+        five = rows[FIVE_ROW]
         self.assertEqual(five["value"], expected(medians["expand5"] - medians["expand"]))
+        self.assertEqual(rows[LOAD_WALL_ROW]["value"], walls["load"])
+        self.assertEqual(rows[EXPANSION_WALL_ROW]["value"], walls["expand"])
         for row in data["derived"]:
             self.assertIn(row["unit"], ("kB", "ms"))
             self.assertTrue(row["from"], "a derived row must say what it is derived from")
+        # The recommendation quotes the same two numbers the block prints.
+        self.assertEqual(data["recommendation"]["host_peak_kb"], medians["process"])
+        self.assertEqual(data["recommendation"]["compiler_peak_delta_kb"], dylib["value"])
+        self.assertEqual(data["recommendation"]["compiler_peak_delta_within_spread"], dylib["within_spread"])
 
     def test_the_artifact_was_measured_with_the_pinned_toolchain(self):
         data = artifact()
@@ -224,6 +321,29 @@ class ArtifactIntentTest(unittest.TestCase):
         # ... and the detector is real: a bare reading put outside the block fails.
         for needle in ("5.4 MB", "724 kB", "13 ms", "3%"):
             self.assertTrue(measured_numbers(outside + "\n" + needle), "the check cannot see %r" % needle)
+
+
+class LimitsTest(unittest.TestCase):
+    """The page names the expansion bounds, and the code holds those numbers.
+
+    A limit an operator reads on the page is a published number; when the constant
+    moves, the sentence has to move with it or say something that was never true.
+    """
+
+    def test_the_documented_expansion_bounds_are_the_ones_the_code_holds(self):
+        pipeline = os.path.join(ROOT, "compiler", "crates", "busty-driver", "src", "pipeline.rs")
+        with open(pipeline) as f:
+            source = f.read()
+        depth = re.search(r"const DERIVE_DEPTH_BOUND: usize = (\d+);", source)
+        total = re.search(r"const DERIVE_EXPANSION_LIMIT: usize = (\d+);", source)
+        self.assertIsNotNone(depth, "the driver names no derive depth bound")
+        self.assertIsNotNone(total, "the driver names no whole-crate expansion limit")
+        with open(PAGE) as f:
+            page = f.read()
+        self.assertIn("a depth of %s" % depth.group(1), page,
+                      "the page's depth bound is not the one the driver holds")
+        self.assertIn("%s expansions in total" % total.group(1), page,
+                      "the page's whole-crate limit is not the one the driver holds")
 
 
 if __name__ == "__main__":

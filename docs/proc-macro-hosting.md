@@ -4,7 +4,8 @@
 concern: it is a dylib linked against the sysroot's `proc_macro`, and expanding one
 means speaking rustc's bridge. This page records the decision that work landed on —
 the mechanism, the one derive the compiler expands end to end, the hosting choice
-with its number, and the refusals that stand where the implementation stops.
+with its measured cost, and the refusals that stand where the implementation
+stops.
 
 ## The decision
 
@@ -29,51 +30,58 @@ gates every number in it.
 ### Hosting cost, measured on `poopmachine`
 
 One `#[derive(Greeting)]` expansion of a proc-macro dylib built by rustc 1.96.1
-(`compiler/slice/derive/src/lib.rs`, 5430992 bytes). Each row is a fresh process's peak resident set
-(`VmHWM`, kB): `empty` is the host binary with nothing loaded, `load` is it after `dlopen`ing the
-dylib, `expand` and `expand5` are it after one and five expansions, and `process` is a child host
-answering one request over its pipe. Medians of 7 runs each; `poopmachine` reports `noise.level:
-busy` and `can_claim_differences: false`, so these are resident-byte readings, not wall-time claims.
+(`compiler/slice/derive/src/lib.rs`, 5552784 bytes). Each stage is a fresh process's peak resident
+set (`VmHWM`, kB): `empty` is the host binary with nothing loaded, `load` is it after opening the
+dylib, scanning its string table for the declarations symbol and `dlopen`ing it, `expand` and
+`expand5` are it after one and five expansions, and `process` is a child host answering one request
+over its pipe. Medians of 7 runs each; `poopmachine` reports `noise.level: busy` and
+`can_claim_differences: false`, so these are resident-byte readings, not wall-time claims.
 
 | stage | VmHWM (kB) | VmRSS (kB) |
 |---|---:|---:|
-| empty | 2976 | 2976 |
-| load | 8552 | 3132 |
-| expand | 8520 | 3612 |
-| expand5 | 8540 | 3644 |
-| process (child host, one request) | 8680 | 3676 |
+| empty | 2992 | 2992 |
+| load | 3276 | 3276 |
+| expand | 3852 | 3852 |
+| expand5 | 3848 | 3848 |
+| process (child host, one request) | 3792 | 3792 |
 
 | reading | value | unit | from |
 |---|---:|---|---|
-| loading the dylib into a compiler-shaped process | 5576 | kB | `load` − `empty` |
-| one expansion above the loaded dylib | ≤ 364 | kB | `expand` − `load` |
-| five expansions above one | ≤ 364 | kB | `expand5` − `expand` |
-| one `dlopen`, wall | 5 | ms | `load`, median wall (not claimable) |
-| one expansion, wall | 7 | ms | `expand`, median wall (not claimable) |
-| a child host's peak, one expansion | 8680 | kB | `process` |
+| opening and scanning the proc-macro dylib in a compiler-shaped process | 284 | kB | `load` − `empty` |
+| one expansion above the loaded and scanned dylib | 576 | kB | `expand` − `load` |
+| five expansions above one | ≤ 108 | kB | `expand5` − `expand` |
+| opening and scanning a proc-macro dylib (scan + dlopen), wall | 4 | ms | `load`, median wall (not claimable) |
+| one expansion's stage (open, scan, dlopen, one expansion), wall | 6 | ms | `expand`, median wall (not claimable) |
+| a child host's peak, one expansion | 3792 | kB | `process` |
 
-A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 364 kB,
+A delta at or below the between-run spread prints as the spread with `≤` (the spread here is 108 kB,
 taken from the four in-process stages — `empty`, `load`, `expand`, `expand5` — because they are the
 population those deltas are between; the child-process row is one population away and bounds nothing
 about them): the host reports `noise.level: busy`, and a difference smaller than the instrument's
-own spread is not a measurement. That is why the expansion rows read as a bound and the loading row
-does not.
+own spread is not a measurement. That is why five expansions above one reads as a bound.
 
-The choice follows the two numbers it is a choice between: **in-process**, loading the dylib into a
-compiler-shaped process adds 5576 kB — the *delta* is what transfers to the compiler's peak, not
-this binary's absolute floor — and a macro that aborts takes the compiler with it; **process**, the
-compiler's rows are untouched and a child peaks at 8680 kB, with a compiler that reads a coded
-refusal off the pipe when the child dies. That is the trade this build takes.
+The choice follows the two numbers it is a choice between: **in-process**, opening and scanning the
+dylib in a compiler-shaped process adds 284 kB — the *delta* is what transfers to the compiler's
+peak, not this binary's absolute floor — and a macro that aborts takes the compiler with it;
+**process**, the compiler's rows are untouched and a child peaks at 3792 kB, with a compiler that
+reads a coded refusal off the pipe when the child dies. That is the trade this build takes.
 
 <!-- /macro-host-cost -->
 
-The two costs are not the same kind of number. In-process, the dylib's pages join a
-peak the memory budget is written in — the row the design document composes — and a
-macro that aborts takes the compiler down with it. A host process keeps the
-compiler's rows untouched and turns a hard failure into a coded refusal read off a
-closed pipe, which is the property the fourth requirement asks for. That trade is worth a
-second process's floor here because the peak the programme is defending is the
-compiler's own; the host's floor is not in it, and is stated wherever it applies.
+The two costs are not the same kind of number. In-process, opening the dylib and
+scanning its string table for the declarations symbol joins a peak the memory budget
+is written in — the row the design document composes — and the delta, not this
+host's floor, is what transfers to it; a macro that aborts takes the compiler down
+with it. The dylib's own pages are few enough at this size that the loading row is a
+point measurement the instrument can resolve, though a small one; the row that falls
+inside the spread is printed as a bound rather than as a saving. A host process keeps
+the compiler's rows untouched and turns a hard failure into a coded refusal read off
+a closed pipe, which is the property the fourth requirement asks for. That trade is
+worth a second process's floor here because the peak the programme is defending is
+the compiler's own; the host's floor is not in it, and is stated wherever it
+applies. What the measurement does not support is a claim that in-process loading
+is expensive: it costs the compiler the dylib's resident pages and one bounded scan,
+and the choice this build takes rests on isolation.
 
 ## What runs end to end
 
@@ -91,6 +99,17 @@ main()` that prints it. The name in the program's output is the evidence: the it
 crossed the bridge as tokens, the macro read it, and the compiler compiled what came
 back. `tests/proc_macro_derive.rs` builds the dylib with rustc, invokes `bustyc` with
 rustc's own `--extern name=<dylib>` shape, and runs the executable.
+
+The same fixture carries the literal path, because a literal is where the bridge's
+two conventions meet. `Literals` reads every literal in its input and prints their
+text, which covers the host-to-macro direction for a string, a byte string, a C
+string, a byte, a char and the raw forms; `Quoted` parses one literal of every
+quoted form from source text through `proc_macro::Literal::from_str`, which is the
+same splice table as `literal_from_str`, and the test compiles and runs a program
+that prints what each one produced. The compiler accepts no item shape that carries
+a literal *and* compiles — a unit struct with an attribute is refused, by design —
+so the input direction is exercised over the host's own pipe and the compiled
+direction through `from_str`.
 
 `#[derive(Default)]` would not have been a smaller honest step. `Default` expands to
 an `impl Default for … { fn default() -> Self { … } }`, and this front end has neither
@@ -131,6 +150,7 @@ scripts and a full `proc_macro` API are out of scope, as the brief says.
 | the tokens it returned do not parse as items | `BUSTY004` | the macro, its crate, and the parse error |
 | it returned an item this compiler cannot compile | `BUSTY002` | the macro, its crate, and what it produced |
 | it called a refused `proc_macro` API | `BUSTY002` | the API, the macro and its crate |
+| it printed more lines than the client will skip | `BUSTY003` (`host/flooded`) | the macro, its crate, and that the host was killed rather than left with an answer queued |
 | no linked crate declares the derive, or two do, or the kind is wrong | `BUSTY002` | the derive and the crates that were searched |
 | the dylib is not a proc-macro crate, or the host died | `BUSTY002`/`BUSTY004` | the path, and the host's exit |
 
@@ -152,16 +172,31 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   and the declaration type are not one shape across releases. `ProcMacroCrate::load`'s `# Safety` states
   that the caller owns that precondition, because nothing on the compiler's path
   verifies it — the dylib's protocol carries no release to read. So
-  `scripts/macro_host_cost.py` refuses any artifact whose host or fixture was
-  built by anything but `compiler/rust-toolchain.toml`'s release, and the
-  compiler takes the dylib it is handed.
+  `scripts/macro_host_cost.py` compares, on every `--check` as well as on every
+  measurement, the artifact's `subject.built_by_rustc`, `host.pin`, `host.rustc`
+  and `host.host_rustc` against `compiler/rust-toolchain.toml`, and refuses an
+  artifact that disagrees with the committed pin however consistent it is with
+  itself. The compiler takes the dylib it is handed.
+- **Derive expansion is bounded by depth and, separately, by a crate-wide total.**
+  A derive may return an item that carries a derive, so the pass runs to a fixpoint;
+  a chain that keeps producing derives is refused at a depth of 64, and one crate may
+  run at most 4096 expansions in total, each refusal a `BUSTY003` naming the macro
+  and its crate and saying which bound it reached. The depth is a depth and not a
+  budget: a file of a hundred independent derives expands normally, because each of
+  those chains is one level deep. A refusal stops the expansion phase, so the errors
+  that would follow from compiling the items produced up to it are not printed over
+  the cause.
 - **The host's stdout is shared with the macros it runs.** A macro's `println!`
-  lands on the protocol's pipe, so every request carries a `seq` the answer
-  echoes, and the client skips lines that are not the answer to its own request
-  (bounded, so a macro that never stops printing is a coded refusal rather than a
-  hang). A macro cannot corrupt the protocol by printing; it can still forge an
-  answer if it prints a whole response object with the right id, which no fixture
-  does and which the trust boundary already excludes.
+  lands on the protocol's pipe, and so does a line it flushes with no newline at
+  all. Two frames keep an answer findable: the host writes a record separator
+  (RS, `\u{1e}`) immediately before the answer object, so the answer is what
+  follows the separator inside a line the macro left half-written, and every
+  request carries a `seq` the answer echoes, so a macro's printable output is not
+  an answer. Skipping is bounded: a macro that never stops printing is
+  `host/flooded`, and the client kills the host rather than leave an answer queued
+  behind the text it gave up reading. A macro can still forge an answer if it
+  prints a whole response object with the right id behind a separator, which no
+  fixture does and which the trust boundary already excludes.
 - **The symbol table is one append-only table for the host process's lifetime**,
   not one per expansion: ids are indices into it and are never reused, so two
   expansions in one host never disagree about what an id means. Nothing frees a

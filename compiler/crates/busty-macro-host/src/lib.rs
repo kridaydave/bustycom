@@ -130,6 +130,10 @@ pub enum ErrorCode {
     MacroDiagnostic,
     /// A process-mode host exited without answering.
     HostExited,
+    /// The macro printed so much to the host's stdout that the client could not
+    /// find its answer among the lines. Distinct from [`ErrorCode::HostExited`]:
+    /// the host is alive, and the macro flooded the pipe the answers share.
+    Flooded,
 }
 
 impl ErrorCode {
@@ -146,6 +150,7 @@ impl ErrorCode {
             ErrorCode::ApiNotImplemented => "host/api-not-implemented",
             ErrorCode::MacroDiagnostic => "host/macro-diagnostic",
             ErrorCode::HostExited => "host/host-exited",
+            ErrorCode::Flooded => "host/flooded",
         }
     }
 
@@ -162,6 +167,7 @@ impl ErrorCode {
             "host/api-not-implemented" => ErrorCode::ApiNotImplemented,
             "host/macro-diagnostic" => ErrorCode::MacroDiagnostic,
             "host/host-exited" => ErrorCode::HostExited,
+            "host/flooded" => ErrorCode::Flooded,
             _ => return None,
         })
     }
@@ -253,11 +259,16 @@ impl ProcMacroCrate {
     /// library outlives the slice — this type owns the `Library` and never unloads
     /// it while `decls` is reachable.
     pub unsafe fn load(path: &Path) -> Result<ProcMacroCrate, MacroError> {
-        let bytes = std::fs::read(path).map_err(|e| {
+        // The string table is scanned in bounded windows rather than read into
+        // memory: a whole-file buffer would be charged to the load stage of the
+        // hosting measurement as if it were the dylib's pages. The window is
+        // dropped before `dlopen`, so the peak the measurement reads is the one
+        // this process keeps.
+        let read_error = |e: std::io::Error| {
             MacroError::new(ErrorCode::Io, format!("could not read {}: {e}", path.display()))
-        })?;
-        let name = crate_name(&bytes, path);
-        let symbol = find_prefixed(&bytes, DECLS_SYMBOL_PREFIX).ok_or_else(|| {
+        };
+        let name = crate_name_in_file(path).map_err(read_error)?;
+        let symbol = find_prefixed_in_file(path, DECLS_SYMBOL_PREFIX).map_err(read_error)?.ok_or_else(|| {
             MacroError::new(
                 ErrorCode::NotAProcMacroCrate,
                 format!(
@@ -379,47 +390,121 @@ fn kind_of(decl: &proc_macro::bridge::client::ProcMacro) -> MacroKind {
     }
 }
 
-/// The first NUL-terminated string in `bytes` that starts with `prefix`.
+/// The window a dylib's string table is scanned in. The scan must not hold the
+/// file: a resident cost that scales with the artifact would be measured as the
+/// cost of loading it, which is the row `docs/proc-macro-hosting.md` decides on.
+const SCAN_WINDOW_BYTES: usize = 64 * 1024;
+
+/// The longest string the scan will read forward for a NUL terminator. A symbol
+/// name is far shorter; a longer run of bytes is not one.
+const MAX_SYMBOL_BYTES: usize = 16 * 1024;
+
+/// The first NUL-terminated string in `path` that starts with `prefix`.
 ///
 /// rustc names the declarations symbol with a stable crate id this host cannot
 /// compute, so the name is read out of the dylib's own dynamic string table
-/// rather than guessed. `libloading` resolves by name, so the bytes have to be
-/// scanned once; the file is a few megabytes and this runs once per crate.
-pub fn find_prefixed(bytes: &[u8], prefix: &str) -> Option<String> {
+/// rather than guessed. `libloading` resolves by name, so the file has to be
+/// scanned once — and it is scanned through a fixed window, so what the scan
+/// costs the process does not grow with the dylib.
+pub fn find_prefixed_in_file(path: &Path, prefix: &str) -> std::io::Result<Option<String>> {
+    scan_for_prefix(path, prefix, SCAN_WINDOW_BYTES)
+}
+
+fn scan_for_prefix(path: &Path, prefix: &str, window_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut file = std::fs::File::open(path)?;
     let needle = prefix.as_bytes();
-    let mut at = 0;
-    while at + needle.len() <= bytes.len() {
-        let Some(i) = bytes[at..].windows(needle.len()).position(|w| w == needle) else { break };
-        let start = at + i;
-        let end = bytes[start..].iter().position(|b| *b == 0)? + start;
-        if let Ok(name) = std::str::from_utf8(&bytes[start..end]) {
-            if name.len() > prefix.len() && name.bytes().all(|b| b.is_ascii_graphic()) {
-                return Some(name.to_owned());
-            }
+    // A candidate near a window's end may not have its terminator inside that
+    // window; carrying `MAX_SYMBOL_BYTES` (plus the needle) into the next one
+    // means it is seen again with its terminator, and a run longer than that is
+    // not a symbol either way.
+    let overlap = needle.len().saturating_sub(1) + MAX_SYMBOL_BYTES;
+    let mut window = vec![0u8; window_bytes + overlap];
+    let mut kept = 0usize;
+    loop {
+        let read = read_into(&mut file, &mut window[kept..])?;
+        let filled = kept + read;
+        if filled < needle.len() {
+            return Ok(None);
         }
-        at = end.max(start + 1);
+        let mut at = 0usize;
+        while at + needle.len() <= filled {
+            let Some(found) = window[at..filled].windows(needle.len()).position(|w| w == needle) else {
+                break;
+            };
+            let start = at + found;
+            if let Some(name) = terminated_string(&window[start..filled], prefix.len()) {
+                return Ok(Some(name));
+            }
+            at = start + 1;
+        }
+        // A short read is the end of the file: nothing more can start after it.
+        if read < window.len() - kept {
+            return Ok(None);
+        }
+        kept = overlap;
+        window.copy_within(filled - overlap..filled, 0);
+    }
+}
+
+/// Read until `buffer` is full or the file ends; returns the bytes read.
+fn read_into(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+/// The NUL-terminated, printable-ASCII string at the front of `tail`, longer than
+/// the prefix it starts with.
+fn terminated_string(tail: &[u8], prefix_len: usize) -> Option<String> {
+    let end = tail.iter().position(|b| *b == 0)?;
+    if end <= prefix_len || end > MAX_SYMBOL_BYTES {
+        return None;
+    }
+    let name = std::str::from_utf8(&tail[..end]).ok()?;
+    if !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// The crate's name, read from the metadata symbol rustc embeds
+/// (`rust_metadata_<crate>_<hex>`), or from the file name when that symbol is
+/// absent (a `strip`ped dylib). The name is only used in diagnostics.
+pub fn crate_name_in_file(path: &Path) -> std::io::Result<String> {
+    if let Some(symbol) = find_prefixed_in_file(path, METADATA_SYMBOL_PREFIX)? {
+        let rest = &symbol[METADATA_SYMBOL_PREFIX.len()..];
+        return Ok(name_before_hash(rest).unwrap_or(rest).to_owned());
+    }
+    Ok(file_stem_name(path))
+}
+
+/// `<crate>_<hex>` with the hash read from the right.
+///
+/// rustc's metadata hash is a fixed-width crate id with leading zeros dropped, so
+/// its written length is anywhere from one to sixteen hex digits. Splitting at the
+/// last `_` and requiring exactly sixteen puts a short hash back inside the crate
+/// name; a trailing run of at most sixteen hex digits is the hash.
+fn name_before_hash(rest: &str) -> Option<&str> {
+    let (name, hash) = rest.rsplit_once('_')?;
+    if (1..=16).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(name);
     }
     None
 }
 
-/// The crate's name, read from the metadata symbol rustc embeds
-/// (`rust_metadata_<crate>_<16 hex>`), or from the file name when that symbol is
-/// absent (a `strip`ped dylib). The name is only used in diagnostics.
-pub fn crate_name(bytes: &[u8], path: &Path) -> String {
-    if let Some(symbol) = find_prefixed(bytes, METADATA_SYMBOL_PREFIX) {
-        let rest = &symbol[METADATA_SYMBOL_PREFIX.len()..];
-        // `<crate>_<16 hex>`: the hash is fixed width, the crate name is not.
-        if let Some((name, hash)) = rest.rsplit_once('_') {
-            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return name.to_owned();
-            }
-        }
-        return rest.to_owned();
-    }
+/// A dylib's name when it carries no metadata symbol: the file stem without its
+/// `lib` prefix and its `-<hex>` hash.
+fn file_stem_name(path: &Path) -> String {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let stem = stem.strip_prefix("lib").unwrap_or(&stem);
     match stem.rsplit_once('-') {
-        Some((name, hash)) if hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+        Some((name, hash)) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
         _ => stem.to_owned(),
     }
 }
@@ -429,4 +514,70 @@ pub fn crate_name(bytes: &[u8], path: &Path) -> String {
 /// unknown protocol.
 pub fn rustc_release() -> &'static str {
     option_env!("BUSTY_RUSTC_RELEASE").unwrap_or("unknown")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("busty-macro-host-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("a scratch file");
+        path
+    }
+
+    #[test]
+    fn the_scan_finds_a_symbol_that_straddles_a_window_boundary() {
+        // The needle starts four bytes before a 64-byte window ends, so a scan
+        // that forgot to carry an overlap would miss it: the file is scanned
+        // through a window small enough that the boundary is the interesting case.
+        let mut bytes = vec![b'.'; 60];
+        bytes.extend_from_slice(b"__rustc_proc_macro_decls_0123456789abcdef__\0");
+        bytes.extend_from_slice(&[0u8; 40]);
+        let path = scratch("boundary.bin", &bytes);
+        let found = scan_for_prefix(&path, DECLS_SYMBOL_PREFIX, 64).expect("the scan reads");
+        assert_eq!(found.as_deref(), Some("__rustc_proc_macro_decls_0123456789abcdef__"));
+    }
+
+    #[test]
+    fn the_scan_reads_the_string_it_finds_from_the_file_not_from_the_buffer() {
+        // A string longer than the window still has to be read whole, and the
+        // scan must not accept a run with no terminator.
+        let long = format!("__rustc_proc_macro_decls_{}__", "a".repeat(200));
+        let mut bytes = b"prefix\0".to_vec();
+        bytes.extend_from_slice(long.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(b"__rustc_proc_macro_decls_unterminated");
+        let path = scratch("long.bin", &bytes);
+        let found = scan_for_prefix(&path, DECLS_SYMBOL_PREFIX, 32).expect("the scan reads");
+        assert_eq!(found.as_deref(), Some(long.as_str()), "the unterminated run at the end is not a symbol");
+    }
+
+    #[test]
+    fn a_file_without_the_symbol_is_none() {
+        let path = scratch("plain.bin", b"no declarations symbol here\0");
+        assert_eq!(scan_for_prefix(&path, DECLS_SYMBOL_PREFIX, 64).expect("the scan reads"), None);
+    }
+
+    #[test]
+    fn a_short_metadata_hash_stays_out_of_the_crate_name() {
+        // rustc drops the leading zeros of the metadata hash, so a crate id can be
+        // written with fewer than sixteen hex digits. Split from the right by a
+        // fixed width and the hash becomes part of the name.
+        assert_eq!(name_before_hash("hello_derive_0a1b2c3d4e5f67"), Some("hello_derive"));
+        assert_eq!(name_before_hash("hello_derive_0123456789abcdef"), Some("hello_derive"));
+        assert_eq!(name_before_hash("crate_7"), Some("crate"));
+        assert_eq!(name_before_hash("my_crate_beef_0123456789abcdef"), Some("my_crate_beef"));
+        assert_eq!(name_before_hash("hello_derive"), None, "no hash is not a name split");
+        assert_eq!(name_before_hash("crate_nothex"), None);
+        assert_eq!(name_before_hash("crate_0123456789abcdef0"), None, "a seventeen-digit run is not the hash");
+    }
+
+    #[test]
+    fn a_stripped_dylibs_name_comes_from_its_file() {
+        assert_eq!(file_stem_name(Path::new("/tmp/libhello_derive-0123456789abcdef.so")), "hello_derive");
+        assert_eq!(file_stem_name(Path::new("/tmp/libhello_derive.so")), "hello_derive");
+    }
 }

@@ -377,18 +377,23 @@ struct LiteralParts {
 }
 
 /// Split one literal's source text into the bridge's parts.
+///
+/// `quote_at` is the *index of the opening quote*, so the value is the bytes
+/// between the quote and the closing quote one byte past `value_end`. The index is
+/// zero for `"…"` and `'…'`, one for `b"…"`, `c"…"` and `b'…'`, and past the
+/// prefixes for the raw forms; every one of them has to name the quote itself.
 fn splice_literal(text: &str) -> Option<LiteralParts> {
     let bytes = text.as_bytes();
-    let (kind, open_len, hashes, quote) = if text.starts_with("\"") {
-        (LitKind::Str, 1, 0, b'"')
+    let (kind, quote_at, hashes, quote) = if text.starts_with("\"") {
+        (LitKind::Str, 0, 0, b'"')
     } else if text.starts_with("b\"") {
-        (LitKind::ByteStr, 2, 0, b'"')
+        (LitKind::ByteStr, 1, 0, b'"')
     } else if text.starts_with("c\"") {
-        (LitKind::CStr, 2, 0, b'"')
+        (LitKind::CStr, 1, 0, b'"')
     } else if text.starts_with("b'") {
-        (LitKind::Byte, 2, 0, b'\'')
+        (LitKind::Byte, 1, 0, b'\'')
     } else if text.starts_with('\'') {
-        (LitKind::Char, 1, 0, b'\'')
+        (LitKind::Char, 0, 0, b'\'')
     } else if let Some((base, len)) = raw_prefix(text) {
         let mut hashes = 0;
         while bytes.get(len + hashes) == Some(&b'#') {
@@ -403,13 +408,11 @@ fn splice_literal(text: &str) -> Option<LiteralParts> {
     } else {
         return split_number(text);
     };
-    // `open_len` counts the prefix in front of the opening quote; the quote itself
-    // is at `open_len`, so the value starts one byte later.
-    if bytes.get(open_len) != Some(&quote) {
+    if bytes.get(quote_at) != Some(&quote) {
         return None;
     }
     let close_len = 1 + hashes;
-    if text.len() < open_len + 1 + close_len {
+    if text.len() < quote_at + 1 + close_len {
         return None;
     }
     let value_end = text.len() - close_len;
@@ -417,7 +420,7 @@ fn splice_literal(text: &str) -> Option<LiteralParts> {
         return None;
     }
     // A quoted literal cannot carry a suffix in Rust's grammar.
-    Some(LiteralParts { kind, value: text[open_len + 1..value_end].to_owned(), suffix: None })
+    Some(LiteralParts { kind, value: text[quote_at + 1..value_end].to_owned(), suffix: None })
 }
 
 /// The prefix of a raw literal (`r`, `br`, `cr`) and its length in bytes.
@@ -502,5 +505,53 @@ fn assemble_literal(kind: LitKind, value: &str, suffix: Option<&str>) -> String 
         LitKind::CStr => format!("c\"{value}\"{suffix}"),
         LitKind::CStrRaw(n) => format!("cr{0}\"{value}\"{0}{suffix}", "#".repeat(n as usize)),
         LitKind::Integer | LitKind::Float | LitKind::ErrWithGuar => format!("{value}{suffix}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(text: &str) -> String {
+        let parts = splice_literal(text).unwrap_or_else(|| panic!("`{text}` did not splice"));
+        assemble_literal(parts.kind, &parts.value, parts.suffix.as_deref())
+    }
+
+    #[test]
+    fn every_quoted_literal_form_splices_at_its_own_quote() {
+        // The index of the opening quote is what the off-by-one got wrong, so
+        // every form is named here rather than one from each family.
+        for text in [
+            "\"hi\"",
+            "\"a\\\"b\"",
+            "b\"hi\"",
+            "c\"hi\"",
+            "b'h'",
+            "'h'",
+            "'\\n'",
+            "r\"hi\"",
+            "r#\"hi\"#",
+            "r##\"hi\"##",
+            "br\"hi\"",
+            "br#\"hi\"#",
+            "cr\"hi\"",
+            "cr#\"hi\"#",
+        ] {
+            assert_eq!(round_trip(text), text, "`{text}` did not survive the round trip");
+        }
+    }
+
+    #[test]
+    fn a_numeric_literal_keeps_its_digits_and_suffix() {
+        assert_eq!(round_trip("42"), "42");
+        assert_eq!(round_trip("0xffu8"), "0xffu8");
+        assert_eq!(round_trip("1.5e3"), "1.5e3");
+    }
+
+    #[test]
+    fn a_value_that_is_not_one_literal_is_refused() {
+        assert!(splice_literal("").is_none());
+        assert!(splice_literal("\"unterminated").is_none());
+        assert!(splice_literal("x").is_none());
     }
 }

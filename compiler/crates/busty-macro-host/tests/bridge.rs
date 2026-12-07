@@ -4,7 +4,9 @@
 mod common;
 
 use busty_macro_host::process::{HostProcess, Request};
-use busty_macro_host::{crate_name, find_prefixed, ErrorCode, MacroKind, ProcMacroCrate, DECLS_SYMBOL_PREFIX};
+use busty_macro_host::{
+    crate_name_in_file, find_prefixed_in_file, ErrorCode, MacroKind, ProcMacroCrate, DECLS_SYMBOL_PREFIX,
+};
 
 #[test]
 fn the_fixture_is_built_by_the_same_compiler_as_the_host() {
@@ -19,11 +21,14 @@ fn the_fixture_is_built_by_the_same_compiler_as_the_host() {
 
 #[test]
 fn the_declarations_symbol_is_found_and_names_the_crate() {
-    let bytes = std::fs::read(common::fixture()).expect("the fixture dylib");
-    let symbol = find_prefixed(&bytes, DECLS_SYMBOL_PREFIX).expect("a declarations symbol");
+    // The scan reads the dylib through a fixed window rather than into a buffer,
+    // so this is the same path `load` takes.
+    let symbol = find_prefixed_in_file(common::fixture(), DECLS_SYMBOL_PREFIX)
+        .expect("the fixture dylib reads")
+        .expect("a declarations symbol");
     assert!(symbol.starts_with("__rustc_proc_macro_decls_"), "{symbol}");
     assert!(symbol.ends_with("__"), "{symbol}");
-    assert_eq!(crate_name(&bytes, common::fixture()), "hello_derive");
+    assert_eq!(crate_name_in_file(common::fixture()).expect("the fixture dylib reads"), "hello_derive");
 }
 
 #[test]
@@ -47,6 +52,58 @@ fn the_tree_api_lets_a_derive_count_its_input() {
     // `struct`, `Greeter`, `;` — three token trees, counted by the macro itself
     // through `ts_into_trees`.
     assert!(tokens.contains("3 tokens"), "{tokens}");
+}
+
+#[test]
+fn every_quoted_literal_kind_survives_a_derives_input() {
+    // SAFETY: the fixture is built by this test; expanding it runs this repository's
+    // own code in the test process.
+    let krate = unsafe { ProcMacroCrate::load(common::fixture()) }.expect("the fixture loads");
+    // A literal of each form, in an item the compiler would refuse to *compile* (a
+    // struct with fields) but which the bridge must carry: the macro prints what it
+    // read, so the text is the evidence that every kind was spliced, not dropped.
+    let input = "struct S { a: \"hi\", b: b\"hi\", c: c\"hi\", d: b'h', e: 'h', f: r#\"hi\"#, g: r##\"hi\"## }";
+    let tokens = krate.expand_derive("Literals", input).expect("the derive reads its input");
+    // The derive prints the literals' text *inside* a string literal, so each
+    // quote in the token text is escaped.
+    for expected in ["\\\"hi\\\"", "b\\\"hi\\\"", "c\\\"hi\\\"", "b'h'", "'h'", "r#\\\"hi\\\"#", "r##\\\"hi\\\"##"] {
+        assert!(tokens.contains(expected), "`{expected}` did not survive the input round trip: {tokens}");
+    }
+}
+
+#[test]
+fn every_quoted_literal_kind_parses_from_its_source_text() {
+    // SAFETY: as above.
+    let krate = unsafe { ProcMacroCrate::load(common::fixture()) }.expect("the fixture loads");
+    // `Literal::from_str` crosses the same splice table (`literal_from_str`); a
+    // wrong index there makes each quoted form a `LexError` inside the macro.
+    let tokens = krate.expand_derive("Quoted", "struct Greeter;").expect("every literal parses");
+    for expected in [
+        "\\\"hi\\\"",
+        "b\\\"hi\\\"",
+        "c\\\"hi\\\"",
+        "b'h'",
+        "'h'",
+        "r\\\"hi\\\"",
+        "r#\\\"hi\\\"#",
+        "br\\\"hi\\\"",
+        "br#\\\"hi\\\"#",
+        "cr\\\"hi\\\"",
+        "cr#\\\"hi\\\"#",
+    ] {
+        assert!(tokens.contains(expected), "`{expected}` did not parse from its source text: {tokens}");
+    }
+}
+
+#[test]
+fn an_error_diagnostic_is_a_coded_refusal_naming_the_macro() {
+    // SAFETY: as above.
+    let krate = unsafe { ProcMacroCrate::load(common::fixture()) }.expect("the fixture loads");
+    let error = krate.expand_derive("Yeller", "struct Greeter;").expect_err("the macro emits an error");
+    assert_eq!(error.code, ErrorCode::MacroDiagnostic);
+    assert_eq!(error.macro_name.as_deref(), Some("Yeller"));
+    assert_eq!(error.krate.as_deref(), Some("hello_derive"));
+    assert!(error.message.contains("the Yeller derive refuses this struct"), "{}", error.message);
 }
 
 #[test]
@@ -137,6 +194,35 @@ fn the_process_transport_answers_like_the_library() {
 
     let actual = host.expand_derive(common::fixture(), "Greeting", "struct Greeter;").expect("the host expands");
     assert_eq!(actual, expected, "the two transports answer the same tokens");
+}
+
+#[test]
+fn a_half_written_stdout_line_does_not_eat_the_answer() {
+    // The host frames its answer behind a record separator, so a macro that flushes
+    // a line with no newline cannot glue its text onto the answer: read as one line,
+    // the client used to skip it and then wait for an answer that had already been
+    // written.
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_busty-macro-host"));
+    let mut host = HostProcess::spawn(&binary).expect("the host starts");
+    let tokens = host
+        .expand_derive(common::fixture(), "Partial", "struct Greeter;")
+        .expect("a partial line does not stop the answer");
+    assert!(tokens.contains("hello from Partial"), "{tokens}");
+}
+
+#[test]
+fn a_macro_that_floods_the_pipe_is_refused_under_its_own_code() {
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_busty-macro-host"));
+    let mut host = HostProcess::spawn(&binary).expect("the host starts");
+    let error = host
+        .expand_derive(common::fixture(), "Flood", "struct Greeter;")
+        .expect_err("the client stops reading");
+    assert_eq!(error.code, ErrorCode::Flooded, "{}", error.message);
+    assert!(error.message.contains("wrote more than"), "{}", error.message);
+    // The host was killed rather than left with an answer queued for the request
+    // whose answer the client gave up on: the next request finds a dead pipe.
+    let next = host.expand_derive(common::fixture(), "Greeting", "struct Greeter;");
+    assert!(next.is_err(), "a refused host was reused");
 }
 
 #[test]

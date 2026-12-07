@@ -9,12 +9,21 @@
 //! so it is available for measurement and never the default.
 //!
 //! The pipe is not private to this protocol. A macro under expansion shares the
-//! child's stdout and may print; on stderr it may print a great deal, and a pipe
-//! nobody drains fills and hangs the macro mid-write. So every request carries a
-//! `seq` the host echoes on its answer, and the client skips lines that are not
-//! that answer (bounded, so a macro that never stops printing is still a refusal
-//! rather than a hang); the child's stderr goes to `/dev/null`, because a panic
-//! reaches the compiler through the protocol, not through the macro's stderr.
+//! child's stdout and may print, with or without a newline; on stderr it may print
+//! a great deal, and a pipe nobody drains fills and hangs the macro mid-write.
+//!
+//! An answer is framed twice, because a macro's output can land anywhere:
+//!
+//! - the host writes a record separator (RS, `\u{1e}`) immediately before the
+//!   answer object, so a macro's half-written line cannot become part of the
+//!   answer's own line — the answer is what follows the separator;
+//! - every request carries a `seq` the answer echoes, so output that arrives after
+//!   the separator is skipped rather than read as the next answer.
+//!
+//! Skipping is bounded: a macro that never stops printing is a coded refusal
+//! (`host/flooded`, with the child killed) rather than a compiler that hangs. The
+//! child's stderr goes to `/dev/null`, because a panic reaches the compiler
+//! through the protocol, not through the macro's stderr.
 //!
 //! There is no per-expansion timeout, matching rustc: a macro that loops forever
 //! hangs the compiler that invoked it.
@@ -100,6 +109,10 @@ pub struct Response {
     pub error: Option<MacroError>,
 }
 
+/// The byte the host writes immediately before every answer, so an answer is
+/// findable inside a line a macro left half-written.
+pub const RECORD_SEPARATOR: char = '\u{1e}';
+
 /// How many lines the client reads past before calling the host lost in its own
 /// output. A macro that prints thousands of lines is tolerated; one that prints
 /// without end is a refusal naming the host, not a compiler that hangs.
@@ -108,10 +121,18 @@ const MAX_SKIPPED_LINES: usize = 4096;
 impl Response {
     /// The answer to request `seq`, or `None` when the line is not one: a macro's
     /// own `println!` is on the same pipe, and it is not a protocol message.
+    ///
+    /// The host prefixes its answer with [`RECORD_SEPARATOR`], so anything the
+    /// macro wrote before it — including a line it never finished — is text before
+    /// the separator and is not part of the answer.
     pub fn parse_for(line: &str, seq: u64) -> Option<Response> {
-        let fields = json::parse_object(line)?;
+        let answer = match line.rsplit_once(RECORD_SEPARATOR) {
+            Some((_, answer)) => answer,
+            None => return None,
+        };
+        let fields = json::parse_object(answer)?;
         match json::field(&fields, "seq").and_then(|value| value.parse::<u64>().ok()) {
-            Some(found) if found == seq => Response::parse(line),
+            Some(found) if found == seq => Response::parse(answer),
             _ => None,
         }
     }
@@ -211,11 +232,18 @@ impl HostProcess {
                     }
                     skipped += 1;
                     if skipped > MAX_SKIPPED_LINES {
+                        // The host is alive and still has an answer queued for this
+                        // request; a later request would read that stale line as its
+                        // own. So the child is killed here, and the refusal says what
+                        // happened rather than reporting a death that did not occur.
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
                         return Err(MacroError::new(
-                            ErrorCode::HostExited,
+                            ErrorCode::Flooded,
                             format!(
-                                "the proc-macro host `{}` printed more than {MAX_SKIPPED_LINES} lines without answering request {seq}: \
-                                 a macro on the pipe wrote over the protocol",
+                                "a macro expanded by the proc-macro host `{}` wrote more than {MAX_SKIPPED_LINES} lines \
+                                 to the host's stdout without the host's answer to request {seq} among them: \
+                                 the client stopped reading and killed the host",
                                 self.path.display()
                             ),
                         ));
@@ -287,11 +315,26 @@ mod tests {
 
     #[test]
     fn a_line_without_the_requests_seq_is_not_its_answer() {
-        let answer = "{\"seq\":12,\"ok\":true,\"tokens\":\"fn main () { }\"}";
-        assert!(Response::parse_for(answer, 12).is_some(), "the answer to request 12 was not recognised");
-        assert!(Response::parse_for(answer, 11).is_none(), "an answer to another request was accepted");
+        let answer = format!("{RECORD_SEPARATOR}{{\"seq\":12,\"ok\":true,\"tokens\":\"fn main () {{ }}\"}}");
+        assert!(Response::parse_for(&answer, 12).is_some(), "the answer to request 12 was not recognised");
+        assert!(Response::parse_for(&answer, 11).is_none(), "an answer to another request was accepted");
         assert!(Response::parse_for("chatty says hi", 12).is_none(), "a macro's own println! was read as an answer");
         assert!(Response::parse_for("{\"ok\":true}", 12).is_none(), "an untagged object was read as an answer");
+    }
+
+    #[test]
+    fn a_half_written_macro_line_does_not_eat_the_answer() {
+        // The repro that deadlocked: the macro flushed "chatty says hi" with no
+        // newline, the host's answer landed on the same line, and the client saw
+        // one unrecognisable line and then waited for another that never came.
+        let glued = format!(
+            "chatty says hi{RECORD_SEPARATOR}{{\"seq\":3,\"ok\":true,\"tokens\":\"fn main () {{ }}\"}}"
+        );
+        let answer = Response::parse_for(&glued, 3).expect("the answer after the separator is the answer");
+        assert_eq!(answer.tokens.as_deref(), Some("fn main () { }"));
+        // A macro's own object is still not an answer: it carries no separator,
+        // and its seq would have to be forged on top of that.
+        assert!(Response::parse_for("{\"seq\":3,\"ok\":true}", 3).is_none());
     }
 
     #[test]

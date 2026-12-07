@@ -25,6 +25,10 @@ pub fn fixture() -> &'static Path {
             .arg("--crate-name=hello_derive")
             .arg("--extern")
             .arg("proc_macro")
+            // The fixture's diagnostic derive calls `Span::call_site().error(…)`,
+            // which is `proc_macro_diagnostic`: the hatch is scoped to this one
+            // crate's rustc invocation.
+            .env("RUSTC_BOOTSTRAP", "hello_derive")
             .arg(repo_root().join("compiler/slice/derive/src/lib.rs"))
             .arg("-o")
             .arg(&out)

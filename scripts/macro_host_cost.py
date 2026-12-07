@@ -24,8 +24,9 @@ expansion of a dylib the real rustc built:
   ./scripts/macro_host_cost.py --text
 
 Exit 0 when the page re-derives and no mutation passes, 2 on any disagreement, 4
-when the artifact is missing or empty — a page rendered from nothing is not a page
-that passed.
+when the artifact is missing, empty, structurally broken, or does not re-derive
+from its own stages and the committed pin — a page rendered from nothing, or from a
+figure its own table contradicts, is not a page that passed.
 
 The readings are host ones (`VmHWM`, a peak the kernel may lower under reclaim), so
 they are re-measured rather than compared across machines: `--write` on this device,
@@ -67,6 +68,16 @@ SPREAD_BASIS = "the in-process stages (empty, load, expand, expand5); the child-
 EXPECTED_EXPANSIONS = {"empty": 0, "load": 0, "expand": 1, "expand5": 5, "process": 1}
 REPS = 7
 
+# The derived rows' names, one constant each so the measurement, the renderer and
+# the check cannot disagree about which row is which.
+LOAD_ROW = "opening and scanning the proc-macro dylib in a compiler-shaped process"
+EXPANSION_ROW = "one expansion above the loaded and scanned dylib"
+FIVE_ROW = "five expansions above one"
+LOAD_WALL_ROW = "opening and scanning a proc-macro dylib (scan + dlopen), wall"
+EXPANSION_WALL_ROW = "one expansion's stage (open, scan, dlopen, one expansion), wall"
+DERIVED_ROWS = [LOAD_ROW, EXPANSION_ROW, FIVE_ROW, LOAD_WALL_ROW, EXPANSION_WALL_ROW]
+RECORD_SEPARATOR = "\u001e"
+
 
 class NoSubject(Exception):
     """The artifact a block is rendered from is missing, empty or short: fail."""
@@ -90,6 +101,42 @@ def pinned_toolchain():
     return match.group(1)
 
 
+def derived_rows(stages):
+    """Every derived row, computed from the stage readings alone.
+
+    One function writes the artifact's rows and one checks them, so a row cannot
+    drift from the stages it is derived from: the published value is the delta, or
+    the spread when the delta is inside it, and `within_spread` says which.
+    """
+    medians = {stage["stage"]: int(statistics.median(stage["vm_hwm_kb"])) for stage in stages}
+    walls = {stage["stage"]: int(round(statistics.median(stage["wall_ms"]))) for stage in stages}
+    spread_kb = max(
+        max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
+        for stage in stages if stage["stage"] in IN_PROCESS)
+
+    def bound(delta):
+        inside = abs(delta) <= spread_kb
+        return (spread_kb if inside else delta, inside)
+
+    load_delta, load_inside = bound(medians["load"] - medians["empty"])
+    one_delta, one_inside = bound(medians["expand"] - medians["load"])
+    five_delta, five_inside = bound(medians["expand5"] - medians["expand"])
+    return [
+        {"name": LOAD_ROW, "value": load_delta, "unit": "kB", "from": "`load` − `empty`",
+         "label": "measured", "within_spread": load_inside},
+        {"name": EXPANSION_ROW, "value": one_delta, "unit": "kB", "from": "`expand` − `load`",
+         "label": "measured", "within_spread": one_inside},
+        {"name": FIVE_ROW, "value": five_delta, "unit": "kB", "from": "`expand5` − `expand`",
+         "label": "measured", "within_spread": five_inside},
+        {"name": LOAD_WALL_ROW, "value": walls["load"], "unit": "ms",
+         "from": "`load`, median wall (not claimable)", "label": "measured, not claimable",
+         "within_spread": False},
+        {"name": EXPANSION_WALL_ROW, "value": walls["expand"], "unit": "ms",
+         "from": "`expand`, median wall (not claimable)", "label": "measured, not claimable",
+         "within_spread": False},
+    ]
+
+
 def require_readings(artifact):
     stages = artifact.get("stages") or []
     if not stages:
@@ -109,6 +156,21 @@ def require_readings(artifact):
                 % (name, stage.get("expansions"), expected))
         if stage.get("error"):
             raise NoSubject("stage %r recorded an error: %r" % (name, stage["error"]))
+    seen = [stage["stage"] for stage in stages]
+    if seen != STAGES:
+        raise NoSubject("the artifact records stages %r, not %r" % (seen, STAGES))
+    reps = artifact.get("reps")
+    if not isinstance(reps, int) or reps < 1:
+        raise NoSubject("the artifact records %r repetitions" % (reps,))
+    for stage in stages:
+        for kind in ("vm_hwm_kb", "vm_rss_kb", "wall_ms"):
+            readings = stage.get(kind)
+            if not isinstance(readings, list) or len(readings) != reps:
+                raise NoSubject(
+                    "stage %r carries %r %s readings under `reps: %d`: the artifact's own counts disagree"
+                    % (stage["stage"], len(readings) if isinstance(readings, list) else readings, kind, reps))
+            if not all(isinstance(value, (int, float)) for value in readings):
+                raise NoSubject("stage %r has a %s reading that is not a number" % (stage["stage"], kind))
     if not artifact.get("derived"):
         raise NoSubject("the artifact carries no derived row: nothing to render")
     for row in artifact["derived"]:
@@ -116,15 +178,57 @@ def require_readings(artifact):
             raise NoSubject("derived row %r is not an integer reading" % row.get("name"))
     if not artifact.get("subject", {}).get("fixture_sha256"):
         raise NoSubject("the artifact does not name the fixture it measured")
-    if artifact.get("subject", {}).get("built_by_rustc") != artifact.get("host", {}).get("pin"):
-        raise NoSubject(
-            "the artifact's dylib was built by %r, not by the pinned %r: the reading is of another bridge"
-            % (artifact.get("subject", {}).get("built_by_rustc"), artifact.get("host", {}).get("pin")))
+
+    # The pin is the workspace's, not the artifact's own: an artifact that agrees
+    # with itself about a release the repository no longer pins is a reading of the
+    # wrong bridge, however consistent it is.
+    pin = pinned_toolchain()
+    subject = artifact.get("subject", {})
     host = artifact.get("host", {})
-    if not host.get("host_rustc") or host.get("host_rustc") != host.get("pin"):
+    for label, value in (
+        ("the dylib's compiler", subject.get("built_by_rustc")),
+        ("the artifact's pin", host.get("pin")),
+        ("the host's rustc", host.get("rustc")),
+        ("the measured host's compiler", host.get("host_rustc")),
+    ):
+        if value != pin:
+            raise NoSubject(
+                "%s is %r, not the pinned %r: the reading is of another bridge" % (label, value, pin))
+
+    # The arithmetic, recomputed from the stages: a hand-edited cell is the one edit
+    # the mutation gate cannot see, because the renderer reads the same cell.
+    recorded_spread = artifact.get("spread_kb")
+    if recorded_spread != spread(artifact):
         raise NoSubject(
-            "the artifact's host was built by %r, not by the pinned %r: the reading is of another bridge"
-            % (host.get("host_rustc"), host.get("pin")))
+            "the artifact records a spread of %r kB, but the in-process stages span %d kB"
+            % (recorded_spread, spread(artifact)))
+    expected_rows = derived_rows(stages)
+    recorded = {row.get("name"): row for row in artifact["derived"]}
+    if sorted(recorded) != sorted(DERIVED_ROWS):
+        raise NoSubject("the artifact's derived rows are %r, not %r" % (sorted(recorded), sorted(DERIVED_ROWS)))
+    for expected in expected_rows:
+        row = recorded[expected["name"]]
+        for key in ("value", "within_spread", "unit"):
+            if row.get(key) != expected[key]:
+                raise NoSubject(
+                    "derived row %r records %s %r, but its stages give %r"
+                    % (expected["name"], key, row.get(key), expected[key]))
+        if not row.get("from"):
+            raise NoSubject("derived row %r does not say what it is derived from" % expected["name"])
+
+    recommendation = artifact.get("recommendation") or {}
+    process = int(statistics.median(next(s for s in stages if s["stage"] == "process")["vm_hwm_kb"]))
+    load_row = recorded[LOAD_ROW]
+    if recommendation.get("host_peak_kb") != process:
+        raise NoSubject(
+            "the recommendation quotes a host peak of %r kB, not the child stage's %d kB"
+            % (recommendation.get("host_peak_kb"), process))
+    if recommendation.get("compiler_peak_delta_kb") != load_row["value"]:
+        raise NoSubject(
+            "the recommendation quotes a compiler delta of %r kB, not the loading row's %r kB"
+            % (recommendation.get("compiler_peak_delta_kb"), load_row["value"]))
+    if recommendation.get("compiler_peak_delta_within_spread") != load_row["within_spread"]:
+        raise NoSubject("the recommendation does not agree with the loading row about the spread")
     return artifact
 
 
@@ -134,7 +238,15 @@ def load_artifact(path=ARTIFACT):
             artifact = json.load(f)
     except (OSError, ValueError) as e:
         raise NoSubject("compiler/slice/macro-host-cost.json: %s" % e)
-    return require_readings(artifact)
+    if not isinstance(artifact, dict):
+        raise NoSubject("compiler/slice/macro-host-cost.json is not a JSON object")
+    try:
+        return require_readings(artifact)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        # A structurally broken artifact is a missing subject, not a traceback: a
+        # caller scripts `--check` against the documented exit codes and one JSON
+        # object.
+        raise NoSubject("the artifact is structurally broken: %s: %s" % (type(e).__name__, e))
 
 
 def median(kind, stage, artifact):
@@ -183,21 +295,16 @@ def render(artifact):
     reps = artifact["reps"]
     noise = artifact["noise"]
 
-    empty = median("vm_hwm_kb", "empty", artifact)
-    load = median("vm_hwm_kb", "load", artifact)
-    expand = median("vm_hwm_kb", "expand", artifact)
-    expand5 = median("vm_hwm_kb", "expand5", artifact)
     process = median("vm_hwm_kb", "process", artifact)
-    resident = median("vm_rss_kb", "expand", artifact)
-    load_delta = derived_row(artifact, "loading the dylib into a compiler-shaped process")["value"]
+    load_row = derived_row(artifact, LOAD_ROW)
 
     lines = []
     lines.append("### Hosting cost, measured on `%s`" % host["hostname"])
     lines.append("")
     lines.extend(textwrap.wrap(
         "One `#[derive(Greeting)]` expansion of a proc-macro dylib built by rustc %s "
-        "(`%s`, %d bytes). Each row is a fresh process's peak resident set (`VmHWM`, kB): "
-        "`empty` is the host binary with nothing loaded, `load` is it after `dlopen`ing the dylib, "
+        "(`%s`, %d bytes). Each stage is a fresh process's peak resident set (`VmHWM`, kB): "
+        "`empty` is the host binary with nothing loaded, `load` is it after opening the dylib, scanning its string table for the declarations symbol and `dlopen`ing it, "
         "`expand` and `expand5` are it after one and five expansions, and `process` is a child "
         "host answering one request over its pipe. Medians of %d runs each; `%s` reports "
         "`noise.level: %s` and `can_claim_differences: %s`, so these are resident-byte readings, "
@@ -225,23 +332,41 @@ def render(artifact):
             row["name"], reading(row), row["unit"], row["from"]))
     lines.append("| a child host's peak, one expansion | %d | kB | `process` |" % process)
     lines.append("")
+    bounded = [row["name"] for row in artifact["derived"] if row["within_spread"]]
+    if len(bounded) == 1:
+        bounded_sentence = "That is why %s reads as a bound." % bounded[0]
+    elif bounded:
+        bounded_sentence = "That is why %s and %s read as bounds." % (
+            ", ".join(bounded[:-1]), bounded[-1])
+    else:
+        bounded_sentence = "Every row here is larger than the spread, so none of them prints as a bound."
     lines.extend(textwrap.wrap(
         "A delta at or below the between-run spread prints as the spread with `≤` (the spread here is "
         "%d kB, taken from the four in-process stages — `empty`, `load`, `expand`, `expand5` — because "
         "they are the population those deltas are between; the child-process row is one population "
         "away and bounds nothing about them): the host reports `noise.level: %s`, and a difference "
-        "smaller than the instrument's own spread is not a measurement. That is why the expansion rows "
-        "read as a bound and the loading row does not." % (spread_kb, noise["level"]),
+        "smaller than the instrument's own spread is not a measurement. %s"
+        % (spread_kb, noise["level"], bounded_sentence),
         width=100))
     lines.append("")
-    lines.extend(textwrap.wrap(
-        "The choice follows the two numbers it is a choice between: **in-process**, loading the dylib "
-        "into a compiler-shaped process adds %d kB — the *delta* is what transfers to the compiler's "
-        "peak, not this binary's absolute floor — and a macro that aborts takes the compiler with it; "
-        "**process**, the compiler's rows are untouched and a child peaks at %d kB, with a compiler "
-        "that reads a coded refusal off the pipe when the child dies. That is the trade this build "
-        "takes." % (load_delta, process),
-        width=100))
+    if load_row["within_spread"]:
+        choice = (
+            "The choice cannot be made on bytes: **in-process**, opening and scanning the dylib adds "
+            "at most the spread (`≤ %d kB`), which this instrument cannot resolve into a number, so "
+            "the page prints a bound and not a point measurement — and a macro that aborts takes the "
+            "compiler with it. **process**, the compiler's rows are untouched, a child peaks at %d kB, "
+            "and the compiler reads a coded refusal off the pipe when the child dies. The trade this "
+            "build takes is isolation, and it is not paid for in a difference this host can see."
+            % (load_row["value"], process))
+    else:
+        choice = (
+            "The choice follows the two numbers it is a choice between: **in-process**, opening and "
+            "scanning the dylib in a compiler-shaped process adds %d kB — the *delta* is what transfers "
+            "to the compiler's peak, not this binary's absolute floor — and a macro that aborts takes "
+            "the compiler with it; **process**, the compiler's rows are untouched and a child peaks at "
+            "%d kB, with a compiler that reads a coded refusal off the pipe when the child dies. That "
+            "is the trade this build takes." % (load_row["value"], process))
+    lines.extend(textwrap.wrap(choice, width=100))
     lines.append("")
     return "\n".join(lines)
 
@@ -288,6 +413,16 @@ def artifact_mutations(artifact):
     copy = json.loads(json.dumps(artifact))
     copy["spread_kb"] = artifact["spread_kb"] + 1
     yield "spread_kb +1", copy
+    for key in ("host_peak_kb", "compiler_peak_delta_kb"):
+        copy = json.loads(json.dumps(artifact))
+        copy["recommendation"][key] = copy["recommendation"][key] + 1
+        yield "recommendation %s +1" % key, copy
+    copy = json.loads(json.dumps(artifact))
+    copy["reps"] = copy["reps"] + 1
+    yield "reps +1", copy
+    copy = json.loads(json.dumps(artifact))
+    copy["subject"]["built_by_rustc"] = "1.0.0"
+    yield "subject.built_by_rustc off the pin", copy
     copy = json.loads(json.dumps(artifact))
     copy["noise"]["level"] = "quiet"
     yield "noise.level quiet", copy
@@ -322,12 +457,15 @@ def mutate(artifact):
     artifact_tried = 0
     artifact_caught = 0
     for label, mutated in artifact_mutations(artifact):
+        artifact_tried += 1
         try:
             require_readings(mutated)
-        except NoSubject as e:
-            problems.append("the %s mutation is not a valid artifact: %s" % (label, e))
+        except NoSubject:
+            # The loader recomputed the arithmetic and refused the mutated artifact:
+            # caught, and the gate that caught it is the one that also gates a
+            # hand-edited cell.
+            artifact_caught += 1
             continue
-        artifact_tried += 1
         if check_page(page, mutated) is not None:
             artifact_caught += 1
         else:
@@ -382,7 +520,7 @@ def build_fixture(directory, pin):
     build = run(rustc_for(pin) + [
         "--edition=2024", "--crate-type=proc-macro",
         "--crate-name=hello_derive", "--extern", "proc_macro", FIXTURE, "-o", out,
-    ])
+    ], env=dict(os.environ, RUSTC_BOOTSTRAP="hello_derive"))
     if build.returncode != 0 or not os.path.isfile(out):
         raise SystemExit("building the fixture derive failed:\n%s" % (build.stdout + build.stderr))
     return out
@@ -432,10 +570,18 @@ def process_reading(dylib, reps):
                    "input": "struct Greeter;"}
         answer, _ = child.communicate(json.dumps(request) + "\n")
         wall.append((time.monotonic() - started) * 1e3)
-        # The answer is the line carrying this request's id, whatever else the
-        # expansion printed on the same pipe.
-        row = next((json.loads(line) for line in answer.splitlines()
-                    if line.startswith("{") and '"seq":0' in line), None)
+        # The answer is what follows the record separator on the line carrying this
+        # request's id, whatever else the expansion printed on the same pipe — a
+        # macro's half-written line ends up before the separator, not inside it.
+        row = None
+        for line in answer.splitlines():
+            payload = line.rsplit(RECORD_SEPARATOR, 1)[-1]
+            if '"seq":0' not in payload:
+                continue
+            try:
+                row = json.loads(payload)
+            except ValueError:
+                continue
         if not row or not row.get("ok") or not row.get("peak_vm_hwm_kb"):
             raise SystemExit("the host refused the process measurement: %r" % (row or answer))
         readings.append(row["peak_vm_hwm_kb"])
@@ -473,23 +619,15 @@ def measure(reps=REPS):
         with open(FIXTURE, "rb") as f:
             fixture_sha = hashlib.sha256(f.read()).hexdigest()
 
-    empty = int(statistics.median(stages[0]["vm_hwm_kb"]))
-    load = int(statistics.median(stages[1]["vm_hwm_kb"]))
-    expand = int(statistics.median(stages[2]["vm_hwm_kb"]))
-    expand5 = int(statistics.median(stages[3]["vm_hwm_kb"]))
-    process = int(statistics.median(stages[4]["vm_hwm_kb"]))
-    # Rounded, not truncated: a 4.6 ms median printed as 4 ms is a number the
-    # measurement did not produce.
-    wall_load = int(round(statistics.median(stages[1]["wall_ms"])))
-    wall_expand = int(round(statistics.median(stages[2]["wall_ms"])))
-    # The spread bounds deltas between the in-process stages, so it is taken from
-    # those and never from the child-process stage, one population away.
+    # The rows themselves come from one function the check recomputes with, so a
+    # hand-edited cell is a disagreement and not a value. Rounded, not truncated: a
+    # 4.6 ms median printed as 4 ms is a number the measurement did not produce.
+    rows = derived_rows(stages)
     spread_kb = max(
         max(stage["vm_hwm_kb"]) - min(stage["vm_hwm_kb"])
         for stage in stages if stage["stage"] in IN_PROCESS)
-    within = lambda delta: abs(delta) <= spread_kb
-    expansion_delta = expand - load
-    five_delta = expand5 - expand
+    load_row = next(row for row in rows if row["name"] == LOAD_ROW)
+    process = int(statistics.median(stages[4]["vm_hwm_kb"]))
     info = doctor()
     host = info.get("host", {})
     return {
@@ -514,28 +652,12 @@ def measure(reps=REPS):
         "stages": stages,
         "spread_kb": spread_kb,
         "spread_basis": SPREAD_BASIS,
-        "derived": [
-            {"name": "loading the dylib into a compiler-shaped process", "value": load - empty, "unit": "kB",
-             "from": "`load` − `empty`", "label": "measured", "within_spread": within(load - empty)},
-            {"name": "one expansion above the loaded dylib",
-             "value": spread_kb if within(expansion_delta) else expansion_delta, "unit": "kB",
-             "from": "`expand` − `load`", "label": "measured",
-             "within_spread": within(expansion_delta)},
-            {"name": "five expansions above one",
-             "value": spread_kb if within(five_delta) else five_delta, "unit": "kB",
-             "from": "`expand5` − `expand`", "label": "measured",
-             "within_spread": within(five_delta)},
-            {"name": "one `dlopen`, wall", "value": wall_load, "unit": "ms",
-             "from": "`load`, median wall (not claimable)", "label": "measured, not claimable",
-             "within_spread": False},
-            {"name": "one expansion, wall", "value": wall_expand, "unit": "ms",
-             "from": "`expand`, median wall (not claimable)", "label": "measured, not claimable",
-             "within_spread": False},
-        ],
+        "derived": rows,
         "recommendation": {
             "transport": "process",
             "host_peak_kb": process,
-            "compiler_peak_delta_kb": load - empty,
+            "compiler_peak_delta_kb": load_row["value"],
+            "compiler_peak_delta_within_spread": load_row["within_spread"],
         },
     }
 
