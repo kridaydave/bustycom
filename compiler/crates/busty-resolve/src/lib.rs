@@ -155,6 +155,10 @@ pub struct Method {
     pub def: DefId,
     pub receiver: Option<ReceiverKind>,
     pub sig: FnSig,
+    /// How visible the method is, and the module it is declared in: rustc's
+    /// `E0624` is this check, and a method is not public just because its type is.
+    pub vis: Vis,
+    pub at: ModuleId,
 }
 
 pub struct Resolution {
@@ -286,6 +290,13 @@ impl Resolution {
     /// is one method namespace per type.
     pub fn method(&self, self_def: DefId, name: &str) -> Option<&Method> {
         self.methods.iter().find(|method| method.self_def == self_def && method.name == name)
+    }
+
+    /// Whether a caller in module `from` may name `method`: a private method is
+    /// reachable only from the module that declares it and its descendants, which
+    /// is rustc's `E0624`.
+    pub fn method_visible(&self, method: &Method, from: ModuleId) -> bool {
+        self.visible(&method.vis, method.at, from)
     }
 
     /// How a diagnostic names a method's type in rustc's words: `struct `Point``
@@ -468,6 +479,22 @@ impl Resolution {
     ) -> Result<ModuleId, PathError> {
         let (start, consumed) = self.start(store, from, segments, leading, span)?;
         self.walk_modules(store, start, &segments[consumed..], from)
+    }
+
+    /// What a struct literal's path named instead of a struct, when it named
+    /// something at all: `"module"` or `"function"`, which rustc reports as
+    /// `E0574` rather than as a name that does not exist.
+    pub fn non_struct_kind(&self, store: &Store, from: ModuleId, segments: &[String]) -> Option<&'static str> {
+        let (start, consumed) = self.start(store, from, segments, false, Span::DUMMY).ok()?;
+        if self.walk_modules(store, start, &segments[consumed..], from).is_ok() {
+            return Some("module");
+        }
+        let (last, prefix) = segments[consumed..].split_last()?;
+        let at = self.walk_modules(store, start, prefix, from).ok()?;
+        if self.binding(store, at, last, Namespace::Value).is_some() {
+            return Some("function");
+        }
+        None
     }
 
     /// Whether the reading module `from` may see a field of `owner`, declared with
@@ -658,7 +685,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
 
     // 3. Resolve every field type now that the type namespace is complete, then
     //    compute every layout. A field naming a type that is not declared is
-    //    rustc's E0412, not an "unsupported".
+    //    rustc's E0425 — probed on 1.96, which does not use E0412 for it.
     for (def, adt, module) in &pending {
         if let Some(adt_def) = resolve_adt(store, &res, *module, adt, diags) {
             res.adts.push((*def, adt_def));
@@ -835,11 +862,10 @@ fn register_module(
         );
         return None;
     }
-    // A name an item already holds in either namespace collides with a module of
-    // the same name: rustc's E0428.
-    if res.binding(store, parent, &name, Namespace::Type).is_some()
-        || res.binding(store, parent, &name, Namespace::Value).is_some()
-    {
+    // A module lives in the type namespace, so a type of the same name collides
+    // with it and a function does not: `mod x {} fn x() {}` is a legal crate and
+    // rustc builds it.
+    if res.binding(store, parent, &name, Namespace::Type).is_some() {
         diags.error(
             Code::DUPLICATE_DEFINITION,
             span,
@@ -945,9 +971,31 @@ fn resolve_leaf(
                 message: format!("unresolved import `{}`", segments.join("::")),
             });
         };
-        let module = leaf_modules(res, store, from, path, leaf.leading_colon)?;
+        let scope = export_scope(res, from, vis)?;
+        let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
+        let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
+            code: Code::UNRESOLVED_IMPORT,
+            message: format!("unresolved import `{}`", segments.join("::")),
+        })?;
+        // `{self}` imports the module itself, so it answers to the same rules as
+        // `use path::name;` written out: visible from here and from the importing
+        // module's own reach, and not widened past the crate.
+        if !res.visible(&child.vis, parent, from) || !res.visible(&child.vis, parent, scope) {
+            return Err(PathError {
+                code: Code::PRIVATE_ITEM,
+                message: format!("module `{module_name}` is private"),
+            });
+        }
+        if matches!(vis, Vis::Public) && !matches!(child.vis, Vis::Public) {
+            return Err(PathError {
+                code: Code::RE_EXPORT_MODULE,
+                message: format!(
+                    "`{module_name}` is only public within the crate, and cannot be re-exported outside"
+                ),
+            });
+        }
         let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
-        return Ok((Target::Module(module), name));
+        return Ok((Target::Module(child.module), name));
     }
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
@@ -1026,7 +1074,18 @@ fn leaf_modules(
     path: &[String],
     leading: bool,
 ) -> Result<ModuleId, PathError> {
-    let (start, consumed) = res.start(store, from, path, leading, Span::DUMMY)?;
+    let (start, consumed) = res.start(store, from, path, leading, Span::DUMMY).map_err(|error| {
+        // In a `use`, a leading `::` that names no crate is an unresolved import,
+        // not a path that failed to resolve — rustc keeps those codes apart.
+        if leading && error.code == Code::RESOLVE_FAILED {
+            PathError {
+                code: Code::UNRESOLVED_IMPORT,
+                message: format!("unresolved import `::{}`", path.first().cloned().unwrap_or_default()),
+            }
+        } else {
+            error
+        }
+    })?;
     let mut module = start;
     let mut written: Vec<String> = path[..consumed].to_vec();
     for segment in &path[consumed..] {
@@ -1215,8 +1274,9 @@ fn register_name(
     if name.is_empty() {
         return;
     }
-    let taken = res.binding(store, module, name, Namespace::Value).is_some()
-        || res.child(store, module, name).is_some();
+    // Only a value of the same name collides: a module lives in the type
+    // namespace, so `mod x {} fn x() {}` is legal Rust.
+    let taken = res.binding(store, module, name, Namespace::Value).is_some();
     if taken {
         diags.error(
             Code::DUPLICATE_DEFINITION,
@@ -1275,7 +1335,7 @@ fn register_type_name(
 }
 
 /// One `TySrc` as this compiler's type, or a coded refusal naming it. A `Named`
-/// that no item declares is rustc's E0412.
+/// that no item declares is rustc's E0425.
 fn ty_of(
     res: &Resolution,
     store: &Store,
@@ -1446,7 +1506,13 @@ fn resolve_fields(
         let vis = match &field.visibility {
             Vis::Public => FieldVis::Public,
             Vis::Crate => FieldVis::Crate,
-            Vis::Super => FieldVis::Super,
+            Vis::Super => {
+                if res.module(module).parent.is_none() {
+                    diags.error(Code::RESOLVE_FAILED, field.span, "too many leading `super` keywords");
+                    return None;
+                }
+                FieldVis::Super
+            }
             Vis::Private | Vis::SelfOnly => FieldVis::Private,
             Vis::In(path) => {
                 refusal(diags, field.span, &format!("`pub(in {path})` on a field (this build has `pub`)"));
@@ -1751,6 +1817,8 @@ fn register_impl(
             def,
             receiver: f.receiver.map(|receiver| receiver.kind),
             sig,
+            vis: f.visibility.clone(),
+            at: module,
         });
     }
 }

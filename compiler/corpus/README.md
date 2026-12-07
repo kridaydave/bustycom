@@ -155,7 +155,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
   path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a
   divergence the corpus avoids by keeping to this crate's own items, and it is the
-  shape the metadata reader closes.
+  shape the metadata reader closes. A crate with more than 64 `mod` files below its
+  root (65 files in all) is refused under `BUSTY002` where rustc builds it: the bound
+  keeps one directory tree from being read without end, and
+  `crates/busty-driver/tests/module_depth.rs` pins it — a 65-file crate builds and a
+  66-file one is refused — so the number cannot move silently.
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —

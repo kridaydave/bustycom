@@ -1039,6 +1039,17 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // The path may name something that is not a type at all — a module or a
+        // function — and rustc says which (`E0574`) rather than "cannot find".
+        let written = path.join("::");
+        if let Some(kind) = self.res.non_struct_kind(self.store, self.module, path) {
+            self.diags.error(
+                Code::STRUCT_LIT_NOT_STRUCT,
+                span,
+                format!("expected struct, variant or union type, found {kind} `{written}`"),
+            );
+            return Err(());
+        }
         // Neither reading landed: the path names no type at all, which is rustc's
         // "cannot find struct, variant or union type" — the code a struct literal
         // path gets where the same path in expression position gets E0425 and a
@@ -1255,6 +1266,10 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
+        if !self.res.method_visible(method, self.module) {
+            self.diags.error(Code::PRIVATE_METHOD, callee_span, format!("method `{name}` is private"));
+            return Err(());
+        }
         if method.receiver.is_some() {
             self.diags.error(
                 Code::NO_METHOD,
@@ -1414,6 +1429,10 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
+        if !self.res.method_visible(method, self.module) {
+            self.diags.error(Code::PRIVATE_METHOD, name_span, format!("method `{name}` is private"));
+            return Err(());
+        }
         let Some(kind) = method.receiver else {
             self.diags.error(
                 Code::NO_METHOD,

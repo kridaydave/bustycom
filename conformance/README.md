@@ -46,9 +46,11 @@ nothing else. One directory is one case, whatever it holds.
 
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or
-one directory too deep — is an error, and so is any other file in the tree that is
-not a `README.md`: a case saved as `case.rs.bak` or a stray note is a corpus whose
-contents are only partly counted. An unknown key, a key declared twice, a key the
+one directory too deep — is an error, and so is any other file in the tree except a
+`README.md` at `corpus/` or at a category directory: a case saved as `case.rs.bak` or
+a stray note is a corpus whose contents are only partly counted. A case directory is
+stricter still — it holds the `.rs` files of one crate and the directories its
+modules live in, and nothing else, not even a `README.md`. An unknown key, a key declared twice, a key the
 `kind` cannot use, and a quoted value that is not a JSON string are errors too.
 
 | key | required | what it is |

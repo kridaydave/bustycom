@@ -278,11 +278,18 @@ impl Code {
     pub const AMBIGUOUS_MODULE_FILE: Code = Code("E0761");
     /// A struct literal whose path names no struct, variant or union type.
     pub const STRUCT_NOT_FOUND: Code = Code("E0422");
+    /// A struct literal whose path names something that is not a struct, variant
+    /// or union type — a module or a function. rustc's "expected struct, variant
+    /// or union type, found …".
+    pub const STRUCT_LIT_NOT_STRUCT: Code = Code("E0574");
     /// A field the reading module may not see: rustc's "field `y` of struct `P`
     /// is private".
     pub const PRIVATE_FIELD: Code = Code("E0616");
     /// A struct literal initialising a field the writing module may not see.
     pub const PRIVATE_FIELD_INIT: Code = Code("E0451");
+    /// A method called from outside the module that declares it: rustc's "method
+    /// `f` is private". A method is not public because its type is.
+    pub const PRIVATE_METHOD: Code = Code("E0624");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

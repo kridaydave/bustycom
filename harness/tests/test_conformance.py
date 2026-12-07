@@ -286,6 +286,30 @@ class CorpusTest(unittest.TestCase):
             _, after = conformance.load_corpus(corpus)
         self.assertNotEqual(after, before, "a changed header left the digest alone")
 
+    def test_a_corpus_path_that_is_not_a_directory_is_exit_2_with_json(self):
+        """A `--corpus` that names nothing is a bad argument, not a crash: 450e1c51
+        answered it with exit 2 and a problem line, and a loader that raises
+        `FileNotFoundError` would answer with a traceback."""
+        missing = os.path.join(tempfile.mkdtemp(), "not-a-corpus")
+        result = run("--check", "--corpus", missing)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("is not a directory", json.loads(result.stdout)["problems"][0])
+
+    def test_two_paths_with_one_case_name_are_an_error(self):
+        """`x.rs` and `x/` are two paths for one case name, and every row, gate
+        entry and staged directory is keyed by that name — so the loader refuses the
+        pair rather than letting one of them shadow the other."""
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice", "dup"))
+            header = '// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n'
+            with open(os.path.join(corpus, "slice", "dup.rs"), "w") as f:
+                f.write(header)
+            with open(os.path.join(corpus, "slice", "dup", "main.rs"), "w") as f:
+                f.write(header)
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("two cases with one name", str(caught.exception))
+
     def test_a_broken_case_file_exits_2_with_json_not_a_traceback(self):
         with tempfile.TemporaryDirectory() as corpus:
             os.makedirs(os.path.join(corpus, "slice"))
@@ -423,6 +447,26 @@ class CorpusTest(unittest.TestCase):
             with self.assertRaises(conformance.CaseError) as caught:
                 conformance.load_corpus(corpus)
         self.assertIn("is an empty directory", str(caught.exception))
+
+    def test_a_module_file_named_main_is_a_module_not_the_root(self):
+        """`a.rs` declaring `mod main;` reaches `a/main.rs`, and that file's own
+        `mod leaf;` reaches `a/main/leaf.rs` — the stem rule applies to a module
+        whatever it is called; only the case's root file is the crate root."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "a", "main"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod a;\nfn main() {}\n')
+            with open(os.path.join(case, "a.rs"), "w") as f:
+                f.write("mod main;\n")
+            with open(os.path.join(case, "a", "main.rs"), "w") as f:
+                f.write("mod leaf;\n")
+            with open(os.path.join(case, "a", "main", "leaf.rs"), "w") as f:
+                f.write("pub fn leaf() {}\n")
+            staged = dict(conformance.case_files(case))
+        self.assertEqual(
+            sorted(staged), ["a.rs", "a/main.rs", "a/main/leaf.rs"]
+        )
 
     def test_a_case_directory_holding_a_non_source_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:

@@ -281,7 +281,10 @@ def case_files(directory):
         # `shapes/point.rs` while the root's is beside `main.rs`.
         name = os.path.basename(current)
         base = os.path.dirname(current)
-        if name not in (CASE_ROOT, "mod.rs"):
+        # The case's own root file is the crate root wherever its name says it is;
+        # a module file called `main.rs` deep in the tree is a module like any
+        # other, so the exclusion is the path, not the name.
+        if current != CASE_ROOT and name != "mod.rs":
             base = os.path.join(base, os.path.splitext(name)[0])
         for prefix, name in module_files(strip_comments(found[current])):
             directory = os.path.join(base, *prefix) if prefix else base
@@ -447,6 +450,9 @@ def load_corpus(corpus=CORPUS):
     is the documented way to grow the corpus, so a misplaced one has to fail rather
     than not run.
     """
+    if not os.path.isdir(corpus):
+        raise NoSubject("%s is not a directory: a corpus is a directory of `corpus/<category>/<name>.rs`"
+                        % repo_path(corpus))
     paths = []
     for entry in sorted(os.listdir(corpus)):
         path = os.path.join(corpus, entry)
@@ -482,6 +488,16 @@ def load_corpus(corpus=CORPUS):
                 raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs` or "
                                 "`corpus/<category>/<name>/`" % os.path.relpath(case_path, ROOT))
     cases = [parse_case(path) for path in paths]
+    # Two cases may not share a name: `x.rs` and `x/` are two paths for one name, and
+    # every row, gate entry and staged directory is keyed by it — so the second would
+    # inherit the first's build directory and one of them would never be compared.
+    seen = {}
+    for case in cases:
+        key = (case["category"], case["name"])
+        if key in seen:
+            raise CaseError("%s and %s are two cases with one name: `x.rs` and `x/` are one case, so rename one"
+                            % (seen[key], case["path"]))
+        seen[key] = case["path"]
     # Everything the loader did not take is a file nobody compiles: a case saved as
     # `case.rs.bak`, a stray note, a source beside a case that is not in its
     # directory. A corpus whose contents are only partly visible reports a fraction
@@ -1214,6 +1230,10 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
     if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
         problems.append("the artifact's totals say %s cases and it carries %d rows"
                         % (totals.get("cases"), len(artifact.get("cases") or [])))
+    names = [row.get("case") for row in artifact.get("cases") or []]
+    if len(set(names)) != len(names):
+        problems.append("the artifact carries %d rows but only %d distinct cases: a case name is the key every "
+                        "gate entry and page row is written under" % (len(names), len(set(names))))
     derived = derive_totals(artifact["cases"])
     for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
                   "passed_promoted"):
