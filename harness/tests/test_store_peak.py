@@ -11,6 +11,7 @@ Run with the other self-checks: python3 -m unittest discover -s harness/tests
 
 import json
 import os
+import re
 import sys
 import unittest
 
@@ -112,6 +113,15 @@ class MiBAndDecimalMB(unittest.TestCase):
 
 ROOT_README = os.path.join(ROOT, "README.md")
 
+# A range separator may be a hyphen, an en dash or an em dash: the number is the
+# claim, the punctuation is not, and the page is free to spell it any of the three.
+_DEAD_DASHES = str.maketrans({chr(0x2013): "-", chr(0x2014): "-", chr(0x2212): "-"})
+
+
+def by_value(text):
+    """Whitespace collapsed and every dash normalised, for comparing two writings."""
+    return " ".join(text.translate(_DEAD_DASHES).split())
+
 
 def root_store_peak_problems(text, artifact):
     """The repo README's store-peak rows are a second publication of this artifact.
@@ -133,7 +143,8 @@ def root_store_peak_problems(text, artifact):
         "store-only (%.1f–%.1f× folded" % (fold["peak_basis_ratio"][0],
                                            fold["peak_basis_ratio"][1]),
     ]
-    return [w for w in want if w not in text]
+    seen = by_value(text)
+    return [w for w in want if by_value(w) not in seen]
 
 
 class TheRootReadmeIsChecked(unittest.TestCase):
@@ -163,7 +174,8 @@ class TheRootReadmeIsChecked(unittest.TestCase):
             data = json.load(f)
         with open(ROOT_README) as f:
             text = f.read()
-        moved = text.replace("store-only (53.3–54.6× folded", "store-only (49.3–50.5× folded", 1)
+        moved = re.sub(r"store-only \(53\.3[-\u2013\u2014]54\.6× folded",
+                       "store-only (49.3-50.5× folded", text, count=1)
         self.assertNotEqual(moved, text)
         self.assertTrue(root_store_peak_problems(moved, data))
 
