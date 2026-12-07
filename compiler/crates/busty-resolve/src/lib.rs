@@ -422,8 +422,11 @@ impl Resolution {
         };
         let module = self.walk_modules(store, start, prefix, from)?;
         let Some(entry) = self.binding(store, module, last, ns) else {
+            // A missing type is `E0425`, the same code as a missing value: rustc
+            // reports both from one resolution error (probed on 1.96 for a field
+            // type, a parameter, a return type and a qualified field type).
             let code = match ns {
-                Namespace::Type => Code::TYPE_PATH_NOT_FOUND,
+                Namespace::Type => Code::TYPE_NOT_FOUND,
                 Namespace::Value => Code::NAME_NOT_FOUND,
             };
             let what = match ns {
@@ -1230,7 +1233,7 @@ fn ty_of(
         TySrc::Named(name) => match res.lookup_type(store, module, name) {
             Some(def) => Some(Ty::Adt(def)),
             None => {
-                diags.error(Code::TYPE_PATH_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
+                diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
                 None
             }
         },
@@ -1596,7 +1599,7 @@ fn register_impl(
             Some(def) => def,
             None => {
                 diags.error(
-                    Code::TYPE_PATH_NOT_FOUND,
+                    Code::TYPE_NOT_FOUND,
                     tree.self_ty_span,
                     format!("cannot find type `{name}` in this scope: an `impl` block needs a type this crate declares"),
                 );

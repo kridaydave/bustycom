@@ -1935,10 +1935,17 @@ impl<'a> Checker<'a> {
                         }
                         Some(_) => {}
                         None => {
-                            match self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span) {
-                                Err(error) => self.diags.error(error.code, *path_span, error.message),
-                                Ok(_) => {}
-                            }
+                            // A pattern's qualifier that names no type is rustc's
+                            // `E0433` — "failed to resolve" — not the `E0425` a type
+                            // annotation gets, and the corpus's
+                            // `pattern_unknown_qualifier` row is where that was
+                            // checked against rustc.
+                            let written = qualifier.join("::");
+                            self.diags.error(
+                                Code::RESOLVE_FAILED,
+                                *path_span,
+                                format!("cannot find type `{written}` in this scope"),
+                            );
                             return Err(());
                         }
                     }

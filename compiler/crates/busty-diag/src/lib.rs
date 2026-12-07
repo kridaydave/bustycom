@@ -266,10 +266,6 @@ impl Code {
     /// from [`Code::DUPLICATE_IMPORT`]: rustc reports the import-versus-item
     /// collision under its own code.
     pub const IMPORT_CONFLICT: Code = Code("E0255");
-    /// A qualified type path that names no type. Distinct from
-    /// [`Code::TYPE_NOT_FOUND`] because rustc gives a type path in a signature its
-    /// own code, `E0412`.
-    pub const TYPE_PATH_NOT_FOUND: Code = Code("E0412");
     /// A `mod name;` with no `name.rs` or `name/mod.rs` beside the file that
     /// declared it.
     pub const FILE_NOT_FOUND_FOR_MODULE: Code = Code("E0583");
