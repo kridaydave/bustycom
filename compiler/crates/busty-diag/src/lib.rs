@@ -245,6 +245,8 @@ impl Code {
     /// A path qualifier that names no item: `Nope::A` in a pattern is a path
     /// through something that does not exist.
     pub const RESOLVE_FAILED: Code = Code("E0433");
+    /// An enum's own name where a value is expected.
+    pub const EXPECTED_VALUE_FOUND_ENUM: Code = Code("E0423");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

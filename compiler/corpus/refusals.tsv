@@ -86,3 +86,8 @@ pattern_unknown_qualifier.rs	E0433	cannot find type `Nope` in this scope
 duplicate_method_blocks.rs	E0592	duplicate definitions with name `f`
 unit_variant_called.rs	E0618	expected function, found enum variant `E::A`
 assign_temporary_field.rs	BUSTY002	an assignment to a field of a temporary
+pattern_paren_unit_variant.rs	E0532	found unit variant `E::A`
+pattern_unit_paren_variant.rs	E0532	found tuple variant `E::A`
+enum_type_as_value.rs	E0423	expected value, found enum `E`
+tuple_struct_as_value.rs	BUSTY002	using `P` as a value (a function pointer)
+paren_variant_as_value.rs	BUSTY002	a variant constructor used as a value

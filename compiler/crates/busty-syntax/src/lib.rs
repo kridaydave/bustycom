@@ -429,7 +429,7 @@ pub enum PatTree {
     Binding { name: String, mutable: bool, span: Span },
     /// `0`, `1`, `true`, `false`. Anything else is [`PatTree::Unsupported`].
     Literal(ExprTree),
-    Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree> },
+    Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool },
     /// A pattern this layer does not implement, named, with the span it is at: a
     /// refusal has to point at the pattern a reader can see.
     Unsupported { what: String, span: Span },
@@ -1688,11 +1688,13 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             path: path.path.segments.iter().map(|seg| seg.ident.to_string()).collect(),
             path_span: lines.span_of(path.span(), file),
             args: Vec::new(),
+            parens: false,
         },
         syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => PatTree::Variant {
             path: tuple.path.segments.iter().map(|seg| seg.ident.to_string()).collect(),
             path_span: lines.span_of(tuple.path.span(), file),
             args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
+            parens: true,
         },
         other => {
             let what = match other {
@@ -1974,10 +1976,11 @@ fn expand_expr(expr: &ExprTree, diags: &mut Diags, failed: &mut bool) -> ExprTre
 fn expand_pattern(pat: &PatTree, diags: &mut Diags, failed: &mut bool) -> PatTree {
     match pat {
         PatTree::Literal(expr) => PatTree::Literal(expand_expr(expr, diags, failed)),
-        PatTree::Variant { path, path_span, args } => PatTree::Variant {
+        PatTree::Variant { path, path_span, args, parens } => PatTree::Variant {
             path: path.clone(),
             path_span: *path_span,
             args: args.iter().map(|arg| expand_pattern(arg, diags, failed)).collect(),
+            parens: *parens,
         },
         other => other.clone(),
     }

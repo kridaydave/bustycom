@@ -634,7 +634,10 @@ fall-through. A reference scrutinee is matched through itself, which is what
 `match self` inside an `&self` method needs; a bare name is a binding, and one
 that names a variant of the type being matched is `E0170` rather than an arm
 that swallows the rest. A unit pattern on a variant that carries fields is
-`E0532` and a pattern with the wrong field count is `E0023`; **inherent `impl` blocks** with `self`, `&self` and `&mut self`
+`E0532` (or a pattern that disagrees with that shape) and a pattern with the wrong
+field count is `E0023`; an enum's own name where a value is expected is `E0423`,
+and using a constructor as a value — a function item this build has not built — is
+refused by name; **inherent `impl` blocks** with `self`, `&self` and `&mut self`
 receivers, associated functions, method-call syntax, and the arity and type
 checking a call gets; and **references to a declared type** (`&T`, `&mut T`) in a
 signature, a receiver and a borrow expression, which is the far end of recursion

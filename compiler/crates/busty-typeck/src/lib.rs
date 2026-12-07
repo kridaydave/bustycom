@@ -1681,7 +1681,18 @@ impl<'a> Checker<'a> {
                     }
                 }
                 // A bare name that is a type is a unit struct pattern in rustc's
-                // reading, not a binding: against any other type it is E0308.
+                // reading, not a binding — and against the unit struct it names it
+                // is that value, which is the only one of its type, so it covers
+                // everything the scrutinee can be.
+                if let Some(named) = self.res.lookup_type(self.store, name) {
+                    let unit_struct = self
+                        .res
+                        .adt(named)
+                        .is_some_and(|adt| adt.kind == AdtKind::Struct && !adt.variants[0].tuple && adt.variants[0].fields.is_empty());
+                    if unit_struct && matches!(self.representative(scrutinee_ty), Ty::Adt(def) if def == named) {
+                        return Ok(TPat::Wild);
+                    }
+                }
                 if self.res.lookup_type(self.store, name).is_some() {
                     self.diags.error(
                         Code::TYPE_MISMATCH,
@@ -1748,7 +1759,7 @@ impl<'a> Checker<'a> {
                     Err(())
                 }
             },
-            PatTree::Variant { path, path_span, args } => {
+            PatTree::Variant { path, path_span, args, parens } => {
                 let name = path.last().cloned().unwrap_or_default();
                 let Ty::Adt(def) = scrutinee_ty else {
                     // A variant path against a value that is not an enum: rustc
@@ -1831,6 +1842,30 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let Some(field_tys) = self.variant_field_tys(def, variant) else { return Err(()) };
+                let tuple = self
+                    .res
+                    .adt(def)
+                    .and_then(|adt| adt.variants.get(variant as usize))
+                    .is_some_and(|variant| variant.tuple);
+                // A variant declared without parentheses is a value, and one
+                // declared with them is a constructor of however many fields it
+                // has — zero included. The pattern has to agree, which is what
+                // makes `E::A()` on a unit variant rustc's E0532 rather than a
+                // match on nothing.
+                if *parens != tuple {
+                    let message = match tuple {
+                        true => format!(
+                            "expected unit struct, unit variant or constant, found tuple variant `{}::{name}`",
+                            self.res.adt_name(def).unwrap_or("this enum")
+                        ),
+                        false => format!(
+                            "expected tuple struct or tuple variant, found unit variant `{}::{name}`",
+                            self.res.adt_name(def).unwrap_or("this enum")
+                        ),
+                    };
+                    self.diags.error(Code::PATTERN_MISSING_ARGS, *path_span, message);
+                    return Err(());
+                }
                 if args.len() != field_tys.len() {
                     let plural = |count: usize| if count == 1 { "" } else { "s" };
                     if args.is_empty() {
@@ -2032,11 +2067,19 @@ impl<'a> Checker<'a> {
                         return Err(());
                     };
                     let Some(fields) = self.variant_field_tys(adt_def, variant) else { return Err(()) };
-                    if !fields.is_empty() {
+                    // `E::A` is a value only when `A` was declared without
+                    // parentheses; `A()` is a constructor with zero fields, which is
+                    // a function item.
+                    let tuple = self
+                        .res
+                        .adt(adt_def)
+                        .and_then(|adt| adt.variants.get(variant as usize))
+                        .is_some_and(|variant| variant.tuple);
+                    if !fields.is_empty() || tuple {
                         refusal(
                             self.diags,
                             span,
-                            &format!("a variant constructor with fields used as a value (`{def}::{name}`, a function pointer)"),
+                            &format!("a variant constructor used as a value (`{def}::{name}`, a function pointer)"),
                         );
                         return Err(());
                     }
@@ -2050,13 +2093,22 @@ impl<'a> Checker<'a> {
                         // A unit struct is a value; a tuple struct and an enum are
                         // types, and rustc refuses them in value position.
                         let Some(adt) = self.res.adt(adt_def) else { return Err(()) };
-                        let unit = adt.kind == AdtKind::Struct && adt.variants[0].fields.is_empty() && !adt.variants[0].tuple;
+                        let tuple = adt.variants[0].tuple;
+                        let unit = adt.kind == AdtKind::Struct && adt.variants[0].fields.is_empty() && !tuple;
                         if !unit {
-                            self.diags.error(
-                                Code::NOT_CALLABLE,
-                                span,
-                                format!("expected value, found type `{name}`"),
-                            );
+                            if adt.kind == AdtKind::Enum {
+                                self.diags.error(
+                                    Code::EXPECTED_VALUE_FOUND_ENUM,
+                                    span,
+                                    format!("expected value, found enum `{name}`"),
+                                );
+                            } else {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!("using `{name}` as a value (a function pointer)"),
+                                );
+                            }
                             return Err(());
                         }
                         (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, variant: None, fields: Vec::new() })
