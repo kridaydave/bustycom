@@ -43,7 +43,7 @@ generics-cost page, whose wall ratios are paired and are the only claimable form
 |---|---:|---|
 | The flat store's own process at 1M, folded | **156.0 MiB** | store only: ingest plus a query pass over the 1M tier, `ru_maxrss`, two reps (C2-6) |
 | The same store, a path row per node | **201.8 MiB** | store only, same run and basis (C2-6) |
-| Store peak ÷ rustc's peak | **53.3–54.6×** (folded), **41.2–42.2×** (path row) | peak against peak, MiB on both sides, denominator 8,318.6 to 8,509.6 MiB; store only, no type checking, no codegen (C2-6, PG-6) |
+| Store peak ÷ rustc's peak | **53.3-54.6×** (folded), **41.2-42.2×** (path row) | peak against peak, MiB on both sides, denominator 8,318.6 to 8,509.6 MiB; store only, no type checking, no codegen (C2-6, PG-6) |
 | Composed pipeline at 1M, both halves in one process | **133.1 MiB** (139.60 MB) with a fresh context per item, **159.2 MiB** (166.97 MB) with one reused context | streaming store plus a real LLVM 23.1.3 feed, device, one rep per arm; the IR is a stand-in built from bundle rows, not compiled Rust (C2-7) |
 | Standalone feed against a batch build at 250k | **62.2 vs 325.8 MiB** (5.24×) | real LLVM, one bundle item at a time, device rungs 100k and 250k; no standalone 1M arm (CF-1) |
 | rustc's peak on a real crate, blueline dev build | **1,095.1 MiB** tree PSS | a 202-package crate on the device; tree PSS sums Pss over the process tree (DN-4, DN-6) |
@@ -98,8 +98,8 @@ Peak over the run: **4536 kB**; 11 phases stamped once each, in the driver's ord
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
-`compiler/slice/phase-stamps.json` — which a run writes and no one edits, so no figure above is
-typed.
+`compiler/slice/phase-stamps.json`. A run writes that file and no one edits it, so no figure above
+is typed.
 
 <!-- /compiler-slice:phase-stamps -->
 
@@ -171,7 +171,7 @@ wall time, paired, on a busy host where the ratios are the only claimable form, 
 - **One program end to end, and nothing beyond it.** The slice type-checks one body shape and emits an
   object for it. It emits nothing for anything else: no trait selection, no borrow check over an
   actual borrow, no monomorphisation, no macro engine.
-- **No 10x claim.** The only numbers under the bar are store-only (53.3–54.6× folded, no type
+- **No 10x claim.** The only numbers under the bar are store-only (53.3-54.6× folded, no type
   checking) and the composed pipeline, and the pipeline does not compile Rust. It ingests, lowers and
   feeds a 1M-line tier and drives LLVM once per item, but its IR is a stand-in built from bundle rows,
   so its 133.1 MiB is the memory of that prototype. Neither number becomes a compiler claim until the
