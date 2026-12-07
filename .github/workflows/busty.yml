@@ -196,6 +196,10 @@ jobs:
         with:
           name: conformance-run-${{ github.event.pull_request.head.sha || github.sha }}
           path: conformance-run.json
+          # The record is the thing a reviewer is told to open first, so a job that
+          # measured nothing must not report a successful upload of nothing: at
+          # 710a1d13 this step went green with "No files were found".
+          if-no-files-found: error
           retention-days: 90
 
       - name: Gate the 1M baseline page against its own logs
