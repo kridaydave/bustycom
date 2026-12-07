@@ -39,6 +39,62 @@ impl Level {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Code(pub &'static str);
 
+/// How loudly a lint is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LintLevel {
+    /// A diagnostic that stops the build, rustc's default for these lints.
+    Deny,
+    /// A diagnostic that does not: the program is built as if the lint were off.
+    Warn,
+    /// Nothing at all.
+    Allow,
+}
+
+/// The lint levels this compiler honours, by rustc's names for the three lints
+/// its constant folder stands in for: `arithmetic_overflow` (an operation that
+/// does not fit), `overflowing_literals` (a literal that does not), and
+/// `unconditional_panic` (a division or remainder by a constant zero, and
+/// `MIN / -1`). `-A`, `-W`, `-D`, `-F` and `--cap-lints` set them; a name this
+/// build does not emit is refused rather than swallowed.
+#[derive(Clone, Copy, Debug)]
+pub struct Lints {
+    pub arithmetic_overflow: LintLevel,
+    pub overflowing_literals: LintLevel,
+    pub unconditional_panic: LintLevel,
+}
+
+impl Default for Lints {
+    fn default() -> Self {
+        Lints {
+            arithmetic_overflow: LintLevel::Deny,
+            overflowing_literals: LintLevel::Deny,
+            unconditional_panic: LintLevel::Deny,
+        }
+    }
+}
+
+impl Lints {
+    /// Apply one level to every lint this build emits, which is what `--cap-lints`
+    /// and a name-less `-A`/`-W`/`-D`/`-F` mean.
+    pub fn set_all(&mut self, level: LintLevel) {
+        self.arithmetic_overflow = level;
+        self.overflowing_literals = level;
+        self.unconditional_panic = level;
+    }
+
+    /// `true` if `name` is a lint this build emits, so a caller can refuse a level
+    /// for a lint it does not have instead of accepting it silently.
+    pub fn set(&mut self, name: &str, level: LintLevel) -> bool {
+        match name {
+            "arithmetic_overflow" => self.arithmetic_overflow = level,
+            "overflowing_literals" => self.overflowing_literals = level,
+            "unconditional_panic" => self.unconditional_panic = level,
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl Code {
     pub const CONFLICTING_IMPL: Code = Code("E0119");
     /// A `main` whose return type is not `()`: rustc reports this against

@@ -569,7 +569,12 @@ impl LlvmBackend {
                         // `main` returns `()` and rustc's exits 0.
                         ir.push_str("  ret i32 0\n");
                     }
-                    (false, None) => ir.push_str("  ret void\n"),
+                    // `return;` in a function that returns a value is a path that
+                    // does not come back — `fn f() -> i64 { return 7; … }` reaches
+                    // its end only through code that cannot run — and `ret void` in
+                    // a value-returning function is a module `llc` rejects.
+                    (false, None) if ret_ty == "void" => ir.push_str("  ret void\n"),
+                    (false, None) => ir.push_str("  unreachable\n"),
                     (false, Some(operand)) => {
                         let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
                         match llvm_ty(ty) {

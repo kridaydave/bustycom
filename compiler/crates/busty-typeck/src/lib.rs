@@ -220,6 +220,7 @@ pub fn check_body(
     params: &[ParamName],
     body: BodyId,
     diags: &mut Diags,
+    lints: busty_diag::Lints,
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -313,7 +314,7 @@ pub fn check_body(
     // Everything downstream of here reads concrete types: the inference variables
     // are resolved (with rustc's `i32`/`f64` fallback), every literal is checked
     // against the type it landed in, and each `println!`'s `printf` format is built.
-    if !finalize_body(&mut checked, &vars, diags) {
+    if !finalize_body(&mut checked, &vars, diags, lints) {
         return None;
     }
     Some(checked)
@@ -976,14 +977,14 @@ impl TStmt {
 /// Resolve every inference variable, range-check every literal, and build each
 /// `println!`'s `printf` format. Returns `false` with a diagnostic when a literal
 /// does not fit the type it landed in.
-fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags) -> bool {
+fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, lints: busty_diag::Lints) -> bool {
     // What each binding is known to hold, for the two errors rustc reports at
     // compile time: `let a: i8 = 100; let b: i8 = 100; a + b` is rustc's
     // `arithmetic_overflow`, and `let d = 0; 10 / d` is its `unconditional_panic`.
     // Only an immutable binding is tracked, because only it cannot be reassigned.
     let values = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
-    let mut ctx = Finalize { vars, diags, ok: true, values, mutable };
+    let mut ctx = Finalize { vars, diags, ok: true, values, mutable, reachable: true, lints };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
@@ -1000,6 +1001,14 @@ struct Finalize<'a> {
     /// Which bindings may be reassigned: a `mut` binding's value is not a
     /// constant, however it was initialised.
     mutable: Vec<bool>,
+    /// How loudly each lint this folder stands in for is reported.
+    lints: busty_diag::Lints,
+    /// Whether the code being walked can run. rustc's `arithmetic_overflow` and
+    /// `unconditional_panic` are lints on reachable MIR, so a division behind a
+    /// guard that folds away is not an error; a block whose guard folds to a
+    /// constant that excludes it, and everything after a diverging statement, is
+    /// walked with this false.
+    reachable: bool,
 }
 
 impl Finalize<'_> {
@@ -1020,6 +1029,52 @@ impl Finalize<'_> {
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
             other => other,
+        }
+    }
+
+    /// Report one folded constant problem at the level the lint is set to. A
+    /// `Warn` level means the program still builds (as it does under rustc), and
+    /// the operation then wraps or traps at run time, which is what this build
+    /// does with a value it cannot fold.
+    fn lint(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String) {
+        match level {
+            busty_diag::LintLevel::Deny => {
+                self.diags.error(code, span, message);
+                self.ok = false;
+            }
+            busty_diag::LintLevel::Warn => {
+                self.diags.push(busty_diag::Diagnostic::warning(Some(code), span, message))
+            }
+            busty_diag::LintLevel::Allow => {}
+        }
+    }
+
+    /// The truth of a condition the folder can decide, which is what makes a
+    /// guard's branch unreachable.
+    fn const_bool(&self, expr: &TExpr) -> Option<bool> {
+        match &expr.kind {
+            TExprKind::Bool(value) => Some(*value),
+            TExprKind::Unary(UnOp::Not, inner) => self.const_bool(inner).map(|value| !value),
+            TExprKind::Binary(op, left, right) => match op {
+                BinOp::And => match (self.const_bool(left), self.const_bool(right)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+                BinOp::Or => match (self.const_bool(left), self.const_bool(right)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+                BinOp::Eq => Some(self.const_value(left)? == self.const_value(right)?),
+                BinOp::Ne => Some(self.const_value(left)? != self.const_value(right)?),
+                BinOp::Lt => Some(self.const_value(left)? < self.const_value(right)?),
+                BinOp::Le => Some(self.const_value(left)? <= self.const_value(right)?),
+                BinOp::Gt => Some(self.const_value(left)? > self.const_value(right)?),
+                BinOp::Ge => Some(self.const_value(left)? >= self.const_value(right)?),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1048,6 +1103,7 @@ impl Finalize<'_> {
     }
 
     fn block(&mut self, block: &mut TBlock) {
+        let outer = self.reachable;
         for stmt in &mut block.stmts {
             match stmt {
                 TStmt::Let { local, init } => {
@@ -1057,14 +1113,25 @@ impl Finalize<'_> {
                         false => self.const_value(init),
                     };
                     self.values[*local as usize] = known;
+                    if matches!(self.representative(init.ty), Ty::Never) {
+                        // A statement that diverges (`return`, `break`, a call to
+                        // a diverging tail) ends the run of code that can execute.
+                        self.reachable = false;
+                    }
                 }
-                TStmt::Expr(expr) => self.expr(expr, false),
+                TStmt::Expr(expr) => {
+                    self.expr(expr, false);
+                    if matches!(self.representative(expr.ty), Ty::Never) {
+                        self.reachable = false;
+                    }
+                }
             }
         }
         if let Some(tail) = &mut block.tail {
             self.expr(tail, false);
         }
         block.ty = self.resolve(block.ty);
+        self.reachable = outer;
     }
 
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
@@ -1082,12 +1149,8 @@ impl Finalize<'_> {
                     return;
                 };
                 if *value < int.min() || *value > int.max() {
-                    self.diags.error(
-                        Code::LITERAL_OUT_OF_RANGE,
-                        expr.span,
-                        format!("literal out of range for `{}`: {value}", int.name()),
-                    );
-                    self.ok = false;
+                    let message = format!("literal out of range for `{}`: {value}", int.name());
+                    self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
             TExprKind::Float(value) => {
@@ -1136,6 +1199,22 @@ impl Finalize<'_> {
                     inner.ty = expr.ty;
                     return;
                 }
+                // The same check for a negation whose operand is not written as a
+                // literal: `let a: i8 = -128; -a` is rustc's `arithmetic_overflow`,
+                // and this build folded it and printed `-128`.
+                if self.reachable {
+                    if let (Some(value), Ty::Int(int)) = (self.const_value(inner), expr.ty) {
+                        let negated = value.checked_neg();
+                        let out_of_range = match negated {
+                            None => true,
+                            Some(value) => value < int.min() || value > int.max(),
+                        };
+                        if out_of_range {
+                            let message = format!("this arithmetic operation will overflow `{}`", int.name());
+                            self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                        }
+                    }
+                }
                 self.expr(inner, false);
             }
             TExprKind::Unary(_, inner) => self.expr(inner, false),
@@ -1146,7 +1225,7 @@ impl Finalize<'_> {
                 // reports at compile time and this build would otherwise wrap or
                 // trap at run time: `127i8 + 1` and `1 / 0`. Both are refusals
                 // here, so neither is a program that silently means something else.
-                if matches!(expr.ty, Ty::Int(_)) {
+                if self.reachable && matches!(expr.ty, Ty::Int(_)) {
                     if let (Some(lhs), Some(rhs)) = (self.const_value(left), self.const_value(right)) {
                         match op {
                             BinOp::Add | BinOp::Sub | BinOp::Mul => {
@@ -1161,21 +1240,30 @@ impl Finalize<'_> {
                                     Some(value) => value < int.min() || value > int.max(),
                                 };
                                 if out_of_range {
-                                    self.diags.error(
-                                        Code::LITERAL_OUT_OF_RANGE,
-                                        expr.span,
-                                        format!("this arithmetic operation will overflow `{}`", int.name()),
-                                    );
-                                    self.ok = false;
+                                    let message = format!("this arithmetic operation will overflow `{}`", int.name());
+                                    self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                                 }
                             }
-                            BinOp::Div | BinOp::Rem if rhs == 0 => {
-                                self.diags.error(
-                                    Code::LITERAL_OUT_OF_RANGE,
-                                    expr.span,
-                                    "this operation will panic at runtime: a constant is divided by zero",
-                                );
-                                self.ok = false;
+                            BinOp::Div | BinOp::Rem => {
+                                let Ty::Int(int) = expr.ty else { unreachable!() };
+                                if rhs == 0 {
+                                    self.lint(
+                                        self.lints.unconditional_panic,
+                                        Code::LITERAL_OUT_OF_RANGE,
+                                        expr.span,
+                                        "this operation will panic at runtime: a constant is divided by zero".to_owned(),
+                                    );
+                                } else if lhs == int.min() && rhs == -1 {
+                                    // The one quotient and remainder that do not
+                                    // fit: rustc's `unconditional_panic`, and
+                                    // here the CPU's SIGFPE at run time.
+                                    let message = format!(
+                                        "this operation will panic at runtime: `{}::MIN {} -1` overflows",
+                                        int.name(),
+                                        op.symbol()
+                                    );
+                                    self.lint(self.lints.unconditional_panic, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                }
                             }
                             _ => {}
                         }
@@ -1190,14 +1278,30 @@ impl Finalize<'_> {
             TExprKind::Assign { value, .. } => self.expr(value, false),
             TExprKind::If { cond, then, otherwise } => {
                 self.expr(cond, false);
+                let outer = self.reachable;
+                let guard = self.const_bool(cond);
+                if guard == Some(false) {
+                    // The branch cannot run, so an overflow inside it is not a
+                    // program that would panic: rustc's lints follow reachability.
+                    self.reachable = false;
+                }
                 self.block(then);
                 if let Some(branch) = otherwise {
+                    if guard == Some(true) {
+                        self.reachable = false;
+                    }
                     self.expr(branch, false);
                 }
+                self.reachable = outer;
             }
             TExprKind::While { cond, body } => {
                 self.expr(cond, false);
+                let outer = self.reachable;
+                if self.const_bool(cond) == Some(false) {
+                    self.reachable = false;
+                }
                 self.block(body);
+                self.reachable = outer;
             }
             TExprKind::Loop { body } => self.block(body),
             TExprKind::Block(block) => self.block(block),

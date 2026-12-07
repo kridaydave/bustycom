@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — eighteen programs this compiler must compile **and run like rustc**.
+- `src/bin/` — nineteen programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -39,6 +39,7 @@ comparison. Neither is a discovery.
 | `p16_workload` | all of it in one program |
 | `p17_void` | functions returning `()`, called from a statement, an `if`, a `while` body and recursively |
 | `p18_float_nan` | a `NaN` compared with `==`, `!=` and an ordering: `NaN != NaN` is true, which an ordered `fcmp one` got wrong |
+| `p19_unreachable` | code that cannot run — behind a guard that folds away, and after a `return` — which carries an overflow and a zero divisor both compilers leave alone |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -52,13 +53,24 @@ because they are runtime behaviour this layer deliberately does not implement:
   that asks for overflow checks (which cargo's dev profile does). The corpus
   keeps every expression inside its type's range. What *is* refused, because
   rustc refuses it at compile time, is an overflow or a zero divisor that this
-  build's folder can see: literals in one expression (`let x: i8 = 100 + 100;`,
-  `10 / 0`) and the same through immutable bindings initialised with them (`let
-  a: i8 = 100; let b = a; a + b`, `let d = 0; 10 / d`). Both are `BUSTY003`. What
-  the folder does not follow is a value that a `mut` binding or a parameter
-  carries: `let mut a: i8 = 100; a + 100` compiles here and wraps, which is
-  rustc's release behaviour as well, and a divisor this build cannot fold traps
-  at run time instead of panicking.
+  build's folder can see in code that can run: literals in one expression (`let
+  x: i8 = 100 + 100;`, `10 / 0`), the same through immutable bindings
+  initialised with them (`let a: i8 = 100; let b = a; a + b`, `let d = 0; 10 /
+  d`), a negation of the minimum value, and the one quotient and remainder that
+  do not fit (`i8::MIN / -1`, `i8::MIN % -1`). All are `BUSTY003`, and `p19` holds
+  the other side of the rule: a branch behind a guard that folds away, and a
+  statement after a `return`, are not analysed — rustc's lints follow
+  reachability and so does this. What the folder does not follow is a value a
+  `mut` binding or a parameter carries: `let mut a: i8 = 100; a + 100` compiles
+  here and wraps, which is rustc's release behaviour as well, and a divisor this
+  build cannot fold traps at run time instead of panicking. The three are also
+  lints under rustc's names, so `-A arithmetic_overflow` (or
+  `-A overflowing_literals`, `-A unconditional_panic`) builds and `-W` warns.
+- **Expression depth.** An expression nested more than 256 levels deep is refused
+  (`BUSTY002`, `refusals/deep_expression.rs`) rather than walked: every pass
+  recurses over the tree, and a long enough chain overflowed the stack and aborted
+  the driver with no diagnostic. rustc builds a chain of this shape at 900 terms,
+  so this is a real divergence, named here rather than discovered by a user.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.

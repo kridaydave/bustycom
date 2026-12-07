@@ -629,13 +629,24 @@ executables, and compares stdout and exit status; the same test compiles each
 refusal and requires its code. That test runs in the `selftest` job, so a
 regression is a red check and not a discovery.
 
-Three divergences from rustc are runtime behaviour this layer does not
-implement, and they are named here rather than left to be found: integer
+Four divergences from rustc are named here rather than left to be found: integer
 arithmetic **wraps** where rustc's debug build panics on overflow (the driver
 warns on every build that asks for overflow checks), division by zero traps
-instead of panicking, and `println!` formats integers and booleans only — a
-float argument is refused by name rather than printed with a format that differs
-from Rust's `Display`. The corpus avoids all three, and says so where it does.
+instead of panicking, `println!` formats integers and booleans only — a float
+argument is refused by name rather than printed with a format that differs from
+Rust's `Display` — and an expression nested more than 256 levels deep is refused
+with `BUSTY002` instead of being walked, because every pass recurses over the tree
+and rustc builds chains this build's stack does not. The corpus avoids the first
+two, `p19_unreachable` pins the reachability rule the overflow and division lints
+follow (a branch behind a guard that folds away, and a statement after a `return`,
+are not analysed), and `refusals/deep_expression.rs` is the fourth. The constant
+folder refuses what rustc's own lints refuse — literals, and immutable bindings
+initialised with them, a negated minimum, `MIN / -1` and `MIN % -1` — and leaves a
+`mut` binding or a parameter to run time, where this build wraps or traps. Those
+three refusals are rustc's lints under rustc's names (`arithmetic_overflow`,
+`overflowing_literals`, `unconditional_panic`), so `-A`/`-W`/`-D`/`-F` and
+`--cap-lints` set their level the way rustc sets it: `-A arithmetic_overflow`
+builds, `-W` warns and builds, and the default denies.
 
 ## 13. Risks, each with its earliest signal
 

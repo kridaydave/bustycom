@@ -366,6 +366,47 @@ fn a_span_after_non_ascii_text_is_a_byte_offset() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The constant folder's three refusals are rustc's lints, so their levels are
+/// honoured the way rustc honours them: `-A` builds, `-W` warns and builds, and
+/// the default denies. A build system that passes `-A arithmetic_overflow` for an
+/// older toolchain must not get a hard error from this one.
+#[test]
+fn a_constant_overflow_follows_its_lint_level() {
+    let dir = scratch("lint-levels");
+    std::fs::write(dir.join("over.rs"), "fn main() {\n    let a: i8 = 100;\n    let b: i8 = 100;\n    println!(\"{}\", a + b);\n}\n")
+        .expect("a source file");
+    let build = |flag: &str| {
+        Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg("over")
+            .arg(flag)
+            .arg("over.rs")
+            .output()
+            .expect("bustyc runs")
+    };
+
+    let denied = build("-Aallow_unused");
+    let denied_text = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(denied.status.code(), Some(1), "the default is deny: {denied_text}");
+    assert!(denied_text.contains("error[BUSTY003]"), "{denied_text}");
+
+    let allowed = build("-Aarithmetic_overflow");
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "`-A arithmetic_overflow` must build:\n{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    let warned = build("-Warithmetic_overflow");
+    let warned_text = String::from_utf8_lossy(&warned.stderr);
+    assert_eq!(warned.status.code(), Some(0), "`-W` builds too: {warned_text}");
+    assert!(warned_text.contains("warning[BUSTY003]"), "{warned_text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The invocation `docs/busty-compiler-architecture.md` §12 quotes, verbatim: the
 /// driver's own argv path, `cc` linking an object this compiler emitted.
 #[test]

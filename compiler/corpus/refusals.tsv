@@ -43,3 +43,7 @@ sibling_scope.rs	E0425	cannot find value `b` in this scope
 chained_comparison.rs	BUSTY002	because comparison operators cannot be chained,
 constant_overflow_locals.rs	BUSTY003	this arithmetic operation will overflow `i8`
 constant_division_by_zero_local.rs	BUSTY003	divided by zero
+deep_expression.rs	BUSTY002	an expression nested more than 256 levels deep
+negate_min.rs	BUSTY003	this arithmetic operation will overflow `i8`
+min_division.rs	BUSTY003	`i8::MIN / -1` overflows
+min_remainder.rs	BUSTY003	`i8::MIN % -1` overflows

@@ -657,7 +657,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             return finish(s, inv, input_path.as_deref());
         };
         let Some(checked) =
-            check_body(&s.store, &resolution, &lowered.ast, &lowered.params, body, &mut s.diags)
+            check_body(&s.store, &resolution, &lowered.ast, &lowered.params, body, &mut s.diags, inv.lints)
         else {
             return finish(s, inv, input_path.as_deref());
         };

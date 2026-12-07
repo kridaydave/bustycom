@@ -626,8 +626,43 @@ fn macro_expr(mac: &syn::Macro, lines: &LineIndex<'_>, file: FileId) -> ExprKind
     ExprKind::Macro { path, leading_colon, format, args }
 }
 
+/// How deep an expression may nest before this build refuses it.
+///
+/// rustc's own `recursion_limit` defaults to the same 128, and it exists for the
+/// same reason: every walk of the tree below recurses, and a ~700-term `a + b +
+/// …` overflowed this compiler's stack and aborted with exit 134 and no
+/// diagnostic — after it had already written an object. Refusing by name keeps a
+/// source program from crashing the driver.
+#[cfg(feature = "syn-frontend")]
+const MAX_EXPR_DEPTH: usize = 256;
+
+#[cfg(feature = "syn-frontend")]
+thread_local! {
+    /// The number of `expr_tree` frames open on this thread.
+    static EXPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "syn-frontend")]
 fn expr_tree(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {
+    use syn::spanned::Spanned;
+    let depth = EXPR_DEPTH.with(|open| {
+        let depth = open.get() + 1;
+        open.set(depth);
+        depth
+    });
+    let built = match depth > MAX_EXPR_DEPTH {
+        true => ExprTree {
+            span: lines.span_of(expr.span(), file),
+            kind: ExprKind::Unsupported(format!("an expression nested more than {MAX_EXPR_DEPTH} levels deep")),
+        },
+        false => expr_tree_at(expr, lines, file),
+    };
+    EXPR_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    built
+}
+
+#[cfg(feature = "syn-frontend")]
+fn expr_tree_at(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
     let span = lines.span_of(expr.span(), file);
