@@ -360,12 +360,20 @@ pub struct SynFrontend;
 const MAX_SOURCE_NESTING: usize = 2048;
 
 /// The longest run of prefix-operator characters (`-`, `!`, `&`, `*`) with only
-/// whitespace between them, which is how a recursion written without brackets
-/// nests: `- - - … 1`. A run that reaches an operand ends, so a chain of binary
-/// operators (`a - b - c`) never accumulates, and a run is measured in characters
-/// because one `-` per level is the narrowest such program.
+/// whitespace or a comment between them, which is how a recursion written without
+/// brackets nests: `- - - … 1`. A run that reaches an operand ends, so a chain of
+/// binary operators (`a - b - c`) never accumulates, and a run is measured in
+/// characters because one `-` per level is the narrowest such program.
 #[cfg(feature = "syn-frontend")]
 const MAX_OPERATOR_RUN: usize = 512;
+
+/// The most operator characters one statement may hold. A left-leaning binary
+/// chain (`1 + 1 + …`) nests one level per operator too, but as an operand chain
+/// rather than a run, and the AST it builds is dropped recursively: two hundred
+/// thousand terms abort the driver where fifty thousand are refused later by the
+/// expression bound. This is a margin under the first and far above the second.
+#[cfg(feature = "syn-frontend")]
+const MAX_STATEMENT_OPERATORS: usize = 20_000;
 
 /// What a source looks like before any parser sees it: the deepest run of `(`,
 /// `[` and `{`, and the longest run of prefix operators. Both bounds have to be
@@ -380,12 +388,14 @@ const MAX_OPERATOR_RUN: usize = 512;
 /// escapes, raw strings with any number of `#`, character literals (including
 /// escaped and quote ones) and lifetimes.
 #[cfg(feature = "syn-frontend")]
-fn source_shape(src: &str) -> (usize, usize) {
+fn source_shape(src: &str) -> (usize, usize, usize) {
     let bytes = src.as_bytes();
     let mut depth = 0usize;
     let mut deepest = 0usize;
     let mut run = 0usize;
     let mut longest = 0usize;
+    let mut statement = 0usize;
+    let mut busiest = 0usize;
     let mut i = 0usize;
 
     // The text one literal or comment occupies, or `None` if this byte does not
@@ -482,6 +492,13 @@ fn source_shape(src: &str) -> (usize, usize) {
 
     while i < bytes.len() {
         if let Some(next) = skip_literal(bytes, i) {
+            // A comment is whitespace: `- /*c*/ - 1` nests like `- - 1`, and a
+            // comment between a prefix operator and its operand does not end the
+            // run. A literal is an operand, and does.
+            if bytes[i] == b'/' {
+                i = next;
+                continue;
+            }
             i = next;
             run = 0;
             continue;
@@ -496,23 +513,34 @@ fn source_shape(src: &str) -> (usize, usize) {
                 depth = depth.saturating_sub(1);
                 run = 0;
             }
+            b';' => {
+                run = 0;
+                busiest = busiest.max(statement);
+                statement = 0;
+            }
             b'-' | b'!' | b'&' | b'*' => {
                 run += 1;
                 longest = longest.max(run);
+                statement += 1;
+            }
+            b'+' | b'/' | b'%' | b'<' | b'>' | b'=' | b'|' | b'^' => {
+                run = 0;
+                statement += 1;
             }
             b' ' | b'\t' | b'\r' | b'\n' => {}
             _ => run = 0,
         }
         i += 1;
     }
-    (deepest, longest)
+    busiest = busiest.max(statement);
+    (deepest, longest, busiest)
 }
 
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
         use quote::ToTokens;
         use syn::spanned::Spanned;
-        let (nesting, run) = source_shape(src);
+        let (nesting, run, operators) = source_shape(src);
         if nesting > MAX_SOURCE_NESTING {
             diags.error(
                 busty_diag::Code::UNSUPPORTED,
@@ -529,6 +557,17 @@ impl Frontend for SynFrontend {
                 busty_diag::Code::UNSUPPORTED,
                 Span::new(file, 0, 0),
                 format!("an expression built from a run of more than {MAX_OPERATOR_RUN} prefix operators is not implemented in this build"),
+            );
+            return None;
+        }
+        // The same recursion written as a chain of operands, `1 + 1 + …`, nests
+        // one level per operator in the tree it builds, and that tree is dropped
+        // recursively.
+        if operators > MAX_STATEMENT_OPERATORS {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, 0, 0),
+                format!("a statement built from more than {MAX_STATEMENT_OPERATORS} operators is not implemented in this build"),
             );
             return None;
         }
@@ -1376,6 +1415,19 @@ mod tests {
         assert_eq!(source_shape(&format!("fn main() {{ let s = \"{dashes}\"; }}\n")).1, 0);
         assert_eq!(source_shape(&format!("fn main() {{ /* /* {dashes} */ */ }}\n")).1, 0);
         assert_eq!(source_shape(&format!("fn main() {{ // {dashes}\n}}\n")).1, 0);
+        // Shapes the doc comment promises: a raw string whose close a naive
+        // scanner misses, a lifetime, byte literals.
+        assert_eq!(source_shape("fn main() { let s = r##\"a\"#b\"##; }\n").1, 0);
+        // The `&` of `&'a str` is one prefix operator, and the lifetime after it
+        // is not a character literal.
+        assert_eq!(source_shape("fn f<'a>(x: &'a str) { }\n").1, 1);
+        assert_eq!(source_shape("fn main() { let b = b'x'; let s = b\"ab\"; }\n").1, 0);
+        // A comment between prefix operators is whitespace, not an operand.
+        assert_eq!(source_shape("fn main() { let x = 1 - /*c*/ - /*c*/ - 2; }\n").1, 3);
+        // A chain of operands is bounded per statement, not per file: fifty `+`
+        // and the `=` of the `let`, and the second statement counting from zero.
+        let chain = format!("fn main() {{ let a = {}; let b = {}; }}\n", "1 + ".repeat(50) + "1", "1 + ".repeat(50) + "1");
+        assert_eq!(source_shape(&chain).2, 51);
         // A quote character and an escaped quote stay inside their literals.
         assert_eq!(source_shape("fn main() { let q = '\"'; let d = - - - 1; }\n").1, 3);
         assert_eq!(source_shape("fn main() { let q = '\\''; let d = --1; }\n").1, 2);

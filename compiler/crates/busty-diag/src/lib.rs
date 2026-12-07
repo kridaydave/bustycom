@@ -95,11 +95,13 @@ impl Lints {
 
     /// Lower every lint to at most `cap`, which is what `--cap-lints` means: it is
     /// applied after the other flags, never in the order it appears on the command
-    /// line, and it cannot raise a level.
+    /// line, it cannot raise a level, and it lowers a `-F` as well — rustc builds
+    /// `-F arithmetic_overflow --cap-lints allow`. Only a forced warning is out of
+    /// its reach.
     pub fn cap(&mut self, cap: LintLevel) {
         let slots = [&mut self.arithmetic_overflow, &mut self.overflowing_literals, &mut self.unconditional_panic];
         for (index, slot) in slots.into_iter().enumerate() {
-            if *slot != LintLevel::Forbid && !self.forced[index] {
+            if !self.forced[index] {
                 *slot = std::cmp::min(*slot, cap);
             }
         }
@@ -138,10 +140,11 @@ impl Lints {
             "unconditional_panic" => 2,
             _ => return false,
         };
-        // `-F` cannot be lowered by a later `-A`/`-W`/`-D`, which is rustc's rule,
-        // and a `--force-warn` level is not changed by *any* later level or by the
-        // cap: `--force-warn arithmetic_overflow -D arithmetic_overflow` warns and
-        // builds under rustc, as do `-A` and `-F` after it.
+        // `-F` cannot be lowered by a later `-A`/`-W`/`-D` (only by the cap, which
+        // is applied after every flag), and a `--force-warn` level is not changed by
+        // *any* later level or by the cap: `--force-warn arithmetic_overflow -D
+        // arithmetic_overflow` warns and builds under rustc, as do `-A` and `-F`
+        // after it.
         if self.forced[index] {
             return true;
         }

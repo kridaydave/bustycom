@@ -380,7 +380,7 @@ fn a_constant_overflow_follows_its_lint_level() {
             .current_dir(&dir)
             .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
             .arg("over")
-            .arg(flag)
+            .args(flag.split_whitespace())
             .arg("over.rs")
             .output()
             .expect("bustyc runs")
@@ -410,6 +410,10 @@ fn a_constant_overflow_follows_its_lint_level() {
     assert_eq!(capped.status.code(), Some(0), "`--cap-lints=allow` must build");
     let forbidden = build("-Farithmetic_overflow");
     assert_eq!(forbidden.status.code(), Some(1), "`-F` keeps the refusal");
+    // The cap is applied after every flag and lowers a `-F` too, which is rustc's
+    // rule: `-F arithmetic_overflow --cap-lints allow` is a clean build there.
+    let capped_forbid = build("-Farithmetic_overflow --cap-lints=allow");
+    assert_eq!(capped_forbid.status.code(), Some(0), "the cap lowers `-F`");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
