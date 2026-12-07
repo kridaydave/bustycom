@@ -327,7 +327,7 @@ impl Session {
             )),
             linker: Box::new(CcLinker),
             frontend: Box::new(busty_syntax::SynFrontend),
-            expansion: Box::new(busty_syntax::BuiltinExpansion),
+            expansion: Box::new(busty_syntax::BuiltinExpansion::default()),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
             items_checked: 0,
@@ -521,7 +521,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     //    the derives — a proc macro produces items, and everything after this phase
     //    sees the items that exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
-    let _produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    let produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    // An item-level macro's output is items like any other: they join the file's
+    // list here, before derives are expanded, so a derive on an item a macro
+    // produced is expanded too and a body a macro produced is expanded below.
+    parsed.items.extend(produced);
     if !expand_derives(&mut parsed.items, inv, &mut s.diags) {
         // A refusal in expansion is the end of the phase: lowering the items that
         // exist so far would compile what a macro did not finish answering for, and
@@ -1615,22 +1619,45 @@ mod tests {
         assert!(first.message.contains("`...`"), "{}", first.message);
     }
 
-    /// An item-level macro is refused naming the macro, not "a macro".
+    /// An item-level macro this build has no definition for is refused naming the
+    /// macro, not "a macro".
     #[test]
     fn an_item_level_macro_is_refused_by_its_name() {
-        for source in ["foo!();\nfn main() { println!(\"x\"); }", "macro_rules! m { () => {} }\nfn main() { println!(\"x\"); }"] {
-            let path = write_crate(source);
-            let inv = inv_for(&path, "--emit=metadata");
-            let mut s = session_with(&inv);
-            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = first_error(&s);
-            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
-            assert!(
-                first.message.contains("`foo!`") || first.message.contains("`macro_rules!`"),
-                "{source}: {}",
-                first.message
-            );
-        }
+        let path = write_crate("foo!();\nfn main() { println!(\"x\"); }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("`foo!`"), "{}", first.message);
+    }
+
+    /// A `macro_rules!` definition is registered, not refused, and a call to it in
+    /// a body is expanded before the body is checked — so this program compiles and
+    /// the sum is built by the expander rather than by the checker.
+    #[test]
+    fn a_macro_rules_definition_expands_into_the_items_and_bodies_that_call_it() {
+        let path = write_crate(
+            "macro_rules! sum { () => { 0 }; ($head:expr) => { $head }; ($head:expr, $($tail:expr),+) => { $head + sum!($($tail),+) }; }\nfn main() { println!(\"{}\", sum!(1, 2, 3)); }\n",
+        );
+        let inv = inv_for(&path, "--emit=link");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.objects, 1, "one item, one object");
+    }
+
+    /// A call no arm accepts is a macro failure with its own code, naming the
+    /// macro: not the "not implemented" refusal, because the macro *is*
+    /// implemented and the program is what is wrong.
+    #[test]
+    fn an_invocation_no_arm_accepts_names_the_macro_and_its_matchers() {
+        let path = write_crate("macro_rules! m { () => { 1 } }\nfn main() { println!(\"{}\", m!(2)); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::MACRO_FAILED));
+        assert!(first.message.contains("`m!`") && first.message.contains("no rule matching"), "{}", first.message);
     }
 
     /// The slice's own program: one body, one object, every phase, in order.

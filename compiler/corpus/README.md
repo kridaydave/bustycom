@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-eight programs this compiler must compile **and run like rustc**.
+- `src/bin/` — twenty-nine programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -45,6 +45,7 @@ comparison. Neither is a discovery.
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
 | `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
+| `p29_macros` | `macro_rules!` expansion: a recursive arm with a repetition, an item-level macro writing a function, a statement expansion that is several statements, `$x:pat`, `$x:ty`, `$x:literal`, `$x:ident` and `$x:tt`, a macro that calls another, and two arms told apart by a leading identifier |
 | `p27_self_match` | `match self` in an `&self` method, a match on a receiver field and on a borrow of a local |
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
@@ -92,6 +93,41 @@ because they are runtime behaviour this layer deliberately does not implement:
   blocks, so both bounds are real divergences, named here rather than discovered by
   a user; the driver also runs its work on a worker thread whose stack it sizes for
   the recursion, which is the margin behind the expression budget.
+- **`macro_rules!` expansion, and where it stops.** Definitions are real
+  (`crates/busty-syntax/src/macro_rules.rs`): matchers and transcribers, the
+  `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and `lifetime` fragments,
+  `$( … )*`/`+`/`?` with separators and nesting, and invocations in item,
+  statement and expression position. An expansion is tokens the front end parses
+  again, so an item a macro writes is an ordinary item for every phase after it,
+  and a statement arm may write several statements. What is *not* there is named
+  here rather than left to be found:
+  - **No hygiene.** rustc gives a local written in a transcriber its own syntax
+    context, so a macro's `x` and the caller's `x` are different names. This build
+    resolves by name, so it refuses an expansion whose transcriber binds a local
+    (a `let` name or a `fn` parameter) that the invocation's own tokens also
+    write — `refusals/macro_hygiene.rs`, and `corpus/macros/hygiene.rs` is the
+    angle rustc accepts and this build declines. A transcriber that binds a name
+    the call never writes expands normally, which is every macro in the corpus.
+  - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
+    something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
+    which this build has no crate-relative path for.
+    `refusals/macro_item_fragment.rs` and `refusals/macro_dollar_crate.rs`.
+  - **Matching backtracks** where rustc's matcher commits: a fragment takes the
+    longest token range that parses and still leaves the rest of the matcher a
+    match. The difference is one-directional — this build accepts a few ambiguous
+    matchers rustc answers "no rules expected" for, and never the reverse.
+  - **Scope is the file's order.** A definition is in scope for the items and
+    bodies written after it, which is what rustc's textual scope means, and a call
+    above its definition is refused by name (`refusals/macro_before_definition.rs`).
+    There is no `mod` nesting here to give it a second scope.
+  - **Bounded, and the bound names the macro.** A chain of 128 expansions (rustc's
+    own `recursion_limit`) and 4096 expansions in one file are refused under
+    `BUSTY004`: `refusals/macro_recursion_limit.rs` is a macro that expands to
+    itself. rustc refuses the same program with an uncoded "recursion limit
+    reached while expanding `echo!`", which is why this row carries this build's
+    code and no `E…`. The same holds for a call no arm accepts —
+    `refusals/macro_no_rule.rs`, rustc's uncoded "no rules expected" — and for an
+    arm whose expansion is not what its position needs.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.

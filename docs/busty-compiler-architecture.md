@@ -132,7 +132,16 @@ A crate's macros are expanded one file at a time, on the parse phase's budget. T
 engines:
 
 - **`macro_rules!`** is ours, in-process, operating on token trees. Nothing about
-  it is a memory risk at file granularity.
+  it is a memory risk at file granularity: a definition is its arms' token
+  streams, and an expansion writes the transcriber back out as tokens that the
+  same front end parses again, which is rustc's shape — an item a macro produces is
+  an ordinary item to every later phase, on the file's budget like a written one.
+  Two bounds make a pathological program a refusal rather than unbounded work: a
+  chain of 128 expansions (rustc's own `recursion_limit`) and 4096 expansions in
+  one file, each `BUSTY004` naming the macro. Hygiene is the part this build does
+  not have, and it refuses where it would otherwise have to guess: an expansion
+  whose transcriber binds a local the invocation also writes is refused by name
+  rather than resolved to the wrong `x`.
 - **proc macros** are not. A proc-macro crate is a dylib linked against the
   sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.
   Kriday's ruling allows a **rustc host process**, which is the route

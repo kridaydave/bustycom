@@ -32,6 +32,8 @@ use busty_span::{FileId, Footprint, Span};
 use busty_store::{FieldName, FloatTy, IntTy};
 use proc_macro2::TokenStream;
 
+pub mod macro_rules;
+
 /// What one item contributes before lowering: where it is, what sort of item it
 /// is, its tokens, and the shape the later phases read.
 ///
@@ -474,6 +476,14 @@ pub enum ExprKind {
         leading_colon: bool,
         format: Option<String>,
         args: Vec<ExprTree>,
+        /// The invocation's own tokens, kept because a `macro_rules!` matcher
+        /// matches token trees and the parsed arguments cannot stand in for them:
+        /// `my_macro!(a b)` has no expression list at all.
+        tokens: TokenStream,
+        /// Why the arguments are not a comma-separated list of expressions, when
+        /// they are not: `println!` is the one macro here whose grammar this front
+        /// end reads, and it says so with this text.
+        arguments_error: Option<String>,
     },
     /// `println!` after expansion: the format string with `{}` placeholders and
     /// one argument per placeholder.
@@ -1086,9 +1096,12 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> 
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, spans, file)),
             syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, spans, file)),
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, spans, file)),
-            syn::Item::Macro(m) => ItemData::Macro(
-                m.mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
-            ),
+            syn::Item::Macro(m) => ItemData::Macro(match &m.ident {
+                // A definition carries its name where an invocation carries its
+                // path: `macro_rules! name { … }` names `name`.
+                Some(name) if m.mac.path.is_ident("macro_rules") => name.to_string(),
+                _ => m.mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
+            }),
             _ => ItemData::Other,
         },
         origin: None,
@@ -1478,12 +1491,20 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         // string literal as its format argument" named the wrong problem: a
         // chained comparison in the arguments is a syntax error, and `syn` is
         // rustc's parser, so its own words are rustc's (`comparison operators
-        // cannot be chained`).
+        // cannot be chained`). It is recorded rather than refused here: a
+        // `macro_rules!` macro chooses its own argument grammar, and
+        // `m!(fn f() {})` is a legal invocation whose arguments are not
+        // expressions at all. Expansion refuses with this message when the
+        // builtin `println!` is what the path names.
         Err(err) => {
-            return ExprKind::Unsupported(format!(
-                "a `{}!` whose arguments are not expressions, because {err},",
-                path.join("::")
-            ));
+            return ExprKind::Macro {
+                path,
+                leading_colon,
+                format: None,
+                args: Vec::new(),
+                arguments_error: Some(err.to_string()),
+                tokens: mac.tokens.clone(),
+            };
         }
     };
     let mut items = parsed.into_iter();
@@ -1503,7 +1524,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
             rest
         }
     };
-    ExprKind::Macro { path, leading_colon, format, args }
+    ExprKind::Macro { path, leading_colon, format, args, arguments_error: None, tokens: mac.tokens.clone() }
 }
 
 /// How deep an expression may nest before this build refuses it.
@@ -1981,6 +2002,9 @@ fn kind_of(item: &syn::Item) -> ItemKind {
         syn::Item::Type(_) => ItemKind::Type,
         syn::Item::Const(_) => ItemKind::Const,
         syn::Item::Static(_) => ItemKind::Static,
+        // `macro_rules! name { … }` is a *definition*: it produces nothing
+        // itself, and the expansion phase registers it rather than refusing it.
+        syn::Item::Macro(m) if m.mac.path.is_ident("macro_rules") => ItemKind::MacroDef,
         syn::Item::Macro(_) => ItemKind::MacroCall,
         syn::Item::ExternCrate(_) => ItemKind::ExternCrate,
         _ => ItemKind::Opaque,
@@ -2019,175 +2043,510 @@ impl Expand for NoExpansion {
 /// brace, and a NUL byte are refused rather than printed wrong.
 #[cfg(feature = "syn-frontend")]
 #[derive(Default)]
-pub struct BuiltinExpansion;
+pub struct BuiltinExpansion {
+    /// Every `macro_rules!` definition this file has written so far. A
+    /// definition is in scope for the items and bodies *after* it, which is what
+    /// `macro_rules!`'s textual scope means, so the list is walked in source
+    /// order and a call looks back only.
+    definitions: Vec<macro_rules::Definition>,
+    /// How many invocations one file may expand. The depth bound stops a macro
+    /// that expands to itself; a macro that expands to two copies of itself is
+    /// one level deep and doubles the work at every level, so the count is the
+    /// bound that catches it.
+    expanded: usize,
+}
+
+/// The most invocations one file may expand. A file of ordinary macros expands
+/// each one a handful of times; this is a bound on a pathological program, not a
+/// budget ordinary code approaches.
+#[cfg(feature = "syn-frontend")]
+const EXPANSION_LIMIT: usize = 4096;
+
+#[cfg(feature = "syn-frontend")]
+impl BuiltinExpansion {
+    /// The definition in scope for a call at `at`: the last `macro_rules!` of that
+    /// name written before it in the same file.
+    fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
+        self.definitions.iter().rev().find(|def| def.name == name && def.span.file == at.file && def.span.lo <= at.lo)
+    }
+
+    /// Register one `macro_rules!` item. Its arms are read back out of the item's
+    /// own tokens, because a matcher and a transcriber are token trees and nothing
+    /// else in this front end is.
+    fn define(&mut self, item: &ItemTree, diags: &mut Diags) {
+        let ItemData::Macro(name) = &item.data else {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                item.span,
+                "a `macro_rules!` definition this front end could not name",
+            );
+            return;
+        };
+        match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
+            Ok(parsed) => {
+                self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens))
+            }
+            Err(err) => diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                item.span,
+                format!("the `macro_rules!` definition `{name}` could not be read back from its tokens: {err}"),
+            ),
+        }
+    }
+
+    /// Expand one item-level invocation, appending the items it produced — and
+    /// expanding those in turn, because a macro may write a macro call.
+    fn expand_item(&mut self, item: &ItemTree, diags: &mut Diags, produced: &mut Vec<ItemTree>, depth: usize) {
+        let ItemData::Macro(name) = &item.data else {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                item.span,
+                "an item-level macro invocation this front end could not name",
+            );
+            return;
+        };
+        let Some(definition) = self.definition(name, item.span).cloned() else {
+            self.no_definition(name, item.span, diags, "item");
+            return;
+        };
+        let tokens = match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
+            Ok(parsed) => parsed.mac.tokens,
+            Err(err) => {
+                diags.error(
+                    busty_diag::Code::UNSUPPORTED,
+                    item.span,
+                    format!("the invocation `{name}!` could not be read back from its tokens: {err}"),
+                );
+                return;
+            }
+        };
+        let Some(expanded) = self.expand_tokens(name, &definition, tokens, item.span, depth, diags) else {
+            return;
+        };
+        // An expansion is items at an item-level call site, so it is parsed as a
+        // file: an arm that writes a function writes a function.
+        let items = match parse_items(&expanded.to_string(), item.span) {
+            Ok(items) => items,
+            Err(err) => {
+                diags.error(
+                    busty_diag::Code::MACRO_FAILED,
+                    item.span,
+                    format!(
+                        "the macro `{name}!` expanded to tokens that are not items, because {err}: `{}`",
+                        one_line(&expanded.to_string())
+                    ),
+                );
+                return;
+            }
+        };
+        let origin = format!("`{name}!`, written in this file");
+        for mut made in items {
+            made.origin = Some(origin.clone());
+            match made.kind {
+                ItemKind::MacroDef => self.define(&made, diags),
+                ItemKind::MacroCall => self.expand_item(&made, diags, produced, depth + 1),
+                _ => produced.push(made),
+            }
+        }
+    }
+
+    /// A call whose name no definition before it declares. The message tells the
+    /// two cases apart — a macro written later in the file is a different
+    /// mistake from a macro that does not exist here at all.
+    fn no_definition(&self, name: &str, span: Span, diags: &mut Diags, at: &str) {
+        let written_later = self.definitions.iter().any(|def| def.name == name);
+        let message = match written_later {
+            true => format!(
+                "`{name}!` is used before its `macro_rules!` definition: a macro_rules macro is in scope only for the code after the definition that writes it"
+            ),
+            false => format!("the {at}-level macro `{name}!` is not expanded in this build"),
+        };
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    }
+
+    /// Run one invocation through its definition, with the two bounds every
+    /// expansion needs: a chain this long has expanded to itself, and a file that
+    /// has expanded this many times is doing more work than any program means to.
+    fn expand_tokens(
+        &mut self,
+        name: &str,
+        definition: &macro_rules::Definition,
+        tokens: TokenStream,
+        at: Span,
+        depth: usize,
+        diags: &mut Diags,
+    ) -> Option<TokenStream> {
+        if depth >= macro_rules::RECURSION_LIMIT {
+            diags.error(
+                busty_diag::Code::MACRO_FAILED,
+                at,
+                format!(
+                    "the macro `{name}!` reached this build's expansion depth of {}: refusing rather than expanding without a bound",
+                    macro_rules::RECURSION_LIMIT
+                ),
+            );
+            return None;
+        }
+        if self.expanded >= EXPANSION_LIMIT {
+            diags.error(
+                busty_diag::Code::MACRO_FAILED,
+                at,
+                format!(
+                    "this file reached {EXPANSION_LIMIT} macro expansions and the macro `{name}!` asked for one more: refusing rather than expanding without a bound"
+                ),
+            );
+            return None;
+        }
+        self.expanded += 1;
+        match definition.expand(tokens) {
+            Ok(expanded) => Some(expanded),
+            Err(failure) => {
+                report_expansion(diags, name, at, failure);
+                None
+            }
+        }
+    }
+
+    /// Expand one expression. A macro call whose definition is in scope is
+    /// expanded and the tokens are parsed again as an expression — rustc's shape,
+    /// where expansion is over token trees and the result is parsed as whatever
+    /// the call site stood for.
+    fn expr(&mut self, expr: &ExprTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> ExprTree {
+        let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
+        match &expr.kind {
+            ExprKind::Macro { path, leading_colon, format, args, tokens, arguments_error } => {
+                if !*leading_colon && path.len() == 1 {
+                    if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
+                        return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
+                    }
+                    // A definition exists, below this call: that is a scope
+                    // mistake with its own message, not an unknown macro. The
+                    // builtin `println!` is exempt because a program that defines
+                    // its own `println!` still has std's in scope above it.
+                    if path[0] != "println" && self.definitions.iter().any(|def| def.name == path[0]) {
+                        self.no_definition(&path[0], expr.span, diags, "expression");
+                        *failed = true;
+                        return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
+                    }
+                }
+                // The builtin `println!` takes expressions, and an expression it
+                // takes may be another macro call: `println!("{}", seven!())`.
+                if let Some(why) = arguments_error {
+                    diags.error(
+                        busty_diag::Code::UNSUPPORTED,
+                        expr.span,
+                        format!("a `{}!` whose arguments are not expressions, because {why},", path.join("::")),
+                    );
+                    *failed = true;
+                    return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
+                }
+                let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
+                match expand_macro(path, *leading_colon, format.as_deref(), &args, expr.span, diags) {
+                    Some(kind) => keep(kind),
+                    None => {
+                        *failed = true;
+                        keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                    }
+                }
+            }
+            ExprKind::Unary(op, inner) => keep(ExprKind::Unary(*op, Box::new(self.expr(inner, diags, failed, depth)))),
+            ExprKind::Binary(op, left, right) => keep(ExprKind::Binary(
+                *op,
+                Box::new(self.expr(left, diags, failed, depth)),
+                Box::new(self.expr(right, diags, failed, depth)),
+            )),
+            ExprKind::Call { callee, callee_span, args } => keep(ExprKind::Call {
+                callee: callee.clone(),
+                callee_span: *callee_span,
+                args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
+            }),
+            ExprKind::If { cond, then, otherwise } => keep(ExprKind::If {
+                cond: Box::new(self.expr(cond, diags, failed, depth)),
+                then: self.block(then, diags, failed, depth),
+                otherwise: otherwise.as_ref().map(|branch| Box::new(self.expr(branch, diags, failed, depth))),
+            }),
+            ExprKind::While { cond, body } => keep(ExprKind::While {
+                cond: Box::new(self.expr(cond, diags, failed, depth)),
+                body: self.block(body, diags, failed, depth),
+            }),
+            ExprKind::Loop { body } => keep(ExprKind::Loop { body: self.block(body, diags, failed, depth) }),
+            ExprKind::Block(body) => keep(ExprKind::Block(self.block(body, diags, failed, depth))),
+            ExprKind::Return(value) => {
+                keep(ExprKind::Return(value.as_ref().map(|v| Box::new(self.expr(v, diags, failed, depth)))))
+            }
+            ExprKind::Assign { place, value } => keep(ExprKind::Assign {
+                place: place.clone(),
+                value: Box::new(self.expr(value, diags, failed, depth)),
+            }),
+            ExprKind::Field { base, field, field_span } => keep(ExprKind::Field {
+                base: Box::new(self.expr(base, diags, failed, depth)),
+                field: field.clone(),
+                field_span: *field_span,
+            }),
+            ExprKind::StructLit { path, path_span, fields } => keep(ExprKind::StructLit {
+                path: path.clone(),
+                path_span: *path_span,
+                fields: fields
+                    .iter()
+                    .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
+                    .collect(),
+            }),
+            ExprKind::Ref { mutable, inner } => {
+                keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
+            }
+            ExprKind::MethodCall { receiver, name, name_span, args } => keep(ExprKind::MethodCall {
+                receiver: Box::new(self.expr(receiver, diags, failed, depth)),
+                name: name.clone(),
+                name_span: *name_span,
+                args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
+            }),
+            ExprKind::Match { scrutinee, arms } => keep(ExprKind::Match {
+                scrutinee: Box::new(self.expr(scrutinee, diags, failed, depth)),
+                arms: arms
+                    .iter()
+                    .map(|arm| ArmTree {
+                        pattern: self.pattern(&arm.pattern, diags, failed, depth),
+                        guard: arm.guard.as_ref().map(|guard| self.expr(guard, diags, failed, depth)),
+                        body: self.expr(&arm.body, diags, failed, depth),
+                        span: arm.span,
+                    })
+                    .collect(),
+            }),
+            ExprKind::Print { format, args } => keep(ExprKind::Print {
+                format: format.clone(),
+                args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
+            }),
+            ExprKind::Int { .. }
+            | ExprKind::Float { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::Path { .. }
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Unsupported(_)
+            | ExprKind::NotAValue => keep(expr.kind.clone()),
+        }
+    }
+
+    /// Expand one expression-position invocation and parse the result as an
+    /// expression, then expand whatever that expression itself calls.
+    fn expand_expression(
+        &mut self,
+        name: &str,
+        definition: &macro_rules::Definition,
+        tokens: TokenStream,
+        at: Span,
+        diags: &mut Diags,
+        depth: usize,
+    ) -> Option<ExprTree> {
+        let expanded = self.expand_tokens(name, definition, tokens, at, depth, diags)?;
+        match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
+            Ok(parsed) => {
+                let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+                let mut failed = false;
+                let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
+                match failed {
+                    true => None,
+                    false => Some(expanded),
+                }
+            }
+            Err(err) => {
+                diags.error(
+                    busty_diag::Code::MACRO_FAILED,
+                    at,
+                    format!(
+                        "the macro `{name}!` expanded to tokens that are not an expression, because {err}: `{}`",
+                        one_line(&expanded.to_string())
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// Expand one invocation written as a statement. A statement is the one place
+    /// an expansion may be *several* statements (`let a = 1; let b = 2;` is a
+    /// legal arm), so the tokens are parsed as a block and its statements spliced
+    /// into the body rather than parsed as one expression.
+    fn statement(&mut self, call: &ExprTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> Vec<StmtTree> {
+        let ExprKind::Macro { path, leading_colon, tokens, .. } = &call.kind else {
+            return vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }];
+        };
+        if !*leading_colon && path.len() == 1 {
+            if let Some(definition) = self.definition(&path[0], call.span).cloned() {
+                match self.expand_statements(&path[0], &definition, tokens.clone(), call.span, diags, depth) {
+                    Some(stmts) => return stmts,
+                    None => {
+                        *failed = true;
+                        return vec![StmtTree {
+                            span: call.span,
+                            form: StmtForm::Unsupported(kind_name(&call.kind)),
+                        }];
+                    }
+                }
+            }
+            if path[0] != "println" && self.definitions.iter().any(|def| def.name == path[0]) {
+                self.no_definition(&path[0], call.span, diags, "statement");
+                *failed = true;
+                return vec![StmtTree { span: call.span, form: StmtForm::Unsupported(kind_name(&call.kind)) }];
+            }
+        }
+        vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }]
+    }
+
+    fn expand_statements(
+        &mut self,
+        name: &str,
+        definition: &macro_rules::Definition,
+        tokens: TokenStream,
+        at: Span,
+        diags: &mut Diags,
+        depth: usize,
+    ) -> Option<Vec<StmtTree>> {
+        let expanded = self.expand_tokens(name, definition, tokens, at, depth, diags)?;
+        let wrapped = format!("{{ {} }}", expanded);
+        match syn::parse_str::<syn::Block>(&wrapped) {
+            Ok(block) => {
+                let tree = block_tree(&block, &SpanMap(at), at.file);
+                let mut failed = false;
+                let mut body = self.block(&tree, diags, &mut failed, depth + 1);
+                if failed {
+                    return None;
+                }
+                if let Some(tail) = body.tail.take() {
+                    body.stmts.push(StmtTree { span: at, form: StmtForm::Expr(*tail) });
+                }
+                Some(body.stmts)
+            }
+            Err(err) => {
+                diags.error(
+                    busty_diag::Code::MACRO_FAILED,
+                    at,
+                    format!("the macro `{name}!` expanded to tokens that are not statements, because {err}: `{}`", one_line(&wrapped)),
+                );
+                None
+            }
+        }
+    }
+
+    fn block(&mut self, body: &BodyTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> BodyTree {
+        let mut stmts = Vec::with_capacity(body.stmts.len());
+        for stmt in &body.stmts {
+            match &stmt.form {
+                StmtForm::Let { name, name_span, mutable, ty, init } => stmts.push(StmtTree {
+                    span: stmt.span,
+                    form: StmtForm::Let {
+                        name: name.clone(),
+                        name_span: *name_span,
+                        mutable: *mutable,
+                        ty: ty.clone(),
+                        init: init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
+                    },
+                }),
+                // A macro call that *is* a statement: its expansion may be one
+                // statement or several, so it is spliced rather than kept whole.
+                StmtForm::Expr(call @ ExprTree { kind: ExprKind::Macro { .. }, .. }) => {
+                    stmts.extend(self.statement(call, diags, failed, depth))
+                }
+                StmtForm::Expr(expr) => {
+                    stmts.push(StmtTree { span: stmt.span, form: StmtForm::Expr(self.expr(expr, diags, failed, depth)) })
+                }
+                StmtForm::Unsupported(what) => {
+                    stmts.push(StmtTree { span: stmt.span, form: StmtForm::Unsupported(what.clone()) })
+                }
+            }
+        }
+        BodyTree { stmts, tail: body.tail.as_ref().map(|tail| Box::new(self.expr(tail, diags, failed, depth))) }
+    }
+
+    /// A pattern's literal is an expression, so it is expanded like one. A macro
+    /// in pattern position is still a construct this build does not have.
+    fn pattern(&mut self, pat: &PatTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> PatTree {
+        match pat {
+            PatTree::Literal(expr) => PatTree::Literal(self.expr(expr, diags, failed, depth)),
+            PatTree::Variant { path, path_span, args, parens } => PatTree::Variant {
+                path: path.clone(),
+                path_span: *path_span,
+                args: args.iter().map(|arg| self.pattern(arg, diags, failed, depth)).collect(),
+                parens: *parens,
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+/// Turn a refusal from the matcher into the diagnostic a program reads. Naming
+/// the macro is this function's job because the matcher is only told tokens.
+#[cfg(feature = "syn-frontend")]
+fn report_expansion(diags: &mut Diags, name: &str, at: Span, failure: macro_rules::Failure) {
+    match failure {
+        macro_rules::Failure::Unsupported(message) => diags.error(
+            busty_diag::Code::UNSUPPORTED,
+            at,
+            format!("the macro `{name}!` is not expanded by this build: {message}"),
+        ),
+        macro_rules::Failure::NoRule { expected, found } => {
+            let arms: Vec<String> = expected.iter().map(|arm| format!("`{arm}`")).collect();
+            diags.error(
+                busty_diag::Code::MACRO_FAILED,
+                at,
+                format!("the macro `{name}!` has no rule matching `{found}`; its matchers are {}", arms.join(", ")),
+            )
+        }
+        macro_rules::Failure::Unguarded(variable) => diags.error(
+            busty_diag::Code::MACRO_FAILED,
+            at,
+            format!("the macro `{name}!` writes `${variable}` outside the repetition that binds it"),
+        ),
+        macro_rules::Failure::Hygiene { name: local } => diags.error(
+            busty_diag::Code::UNSUPPORTED,
+            at,
+            format!(
+                "the macro `{name}!` writes a local named `{local}` and this invocation writes that name too; this build has no macro hygiene, so it cannot tell the macro's `{local}` from the call site's and refuses rather than compile the wrong one"
+            ),
+        ),
+    }
+}
+
+/// One line of an expansion for a diagnostic: a macro can produce a page of
+/// tokens, and a message that quotes all of it is a message nobody reads.
+#[cfg(feature = "syn-frontend")]
+fn one_line(tokens: &str) -> String {
+    let flat = tokens.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.chars().count() > 200 {
+        true => format!("{}…", flat.chars().take(200).collect::<String>()),
+        false => flat,
+    }
+}
 
 #[cfg(feature = "syn-frontend")]
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, parsed: &ParsedFile, diags: &mut Diags) -> Vec<ItemTree> {
+        let mut produced = Vec::new();
+        // One pass in source order, so a definition is in scope for exactly the
+        // items after it and an invocation above its definition names nothing.
         for item in &parsed.items {
-            match (&item.kind, &item.data) {
-                (ItemKind::MacroDef, _) => {
-                    diags.error(
-                        busty_diag::Code::UNSUPPORTED,
-                        item.span,
-                        "`macro_rules!` definitions are not implemented in this build",
-                    );
-                }
-                (ItemKind::MacroCall, ItemData::Macro(path)) => {
-                    diags.error(
-                        busty_diag::Code::UNSUPPORTED,
-                        item.span,
-                        format!("the item-level macro `{path}!` is not expanded in this build"),
-                    );
-                }
-                (ItemKind::MacroCall, _) => {
-                    diags.error(
-                        busty_diag::Code::UNSUPPORTED,
-                        item.span,
-                        "item-level macro invocations are not implemented in this build",
-                    );
-                }
+            match item.kind {
+                ItemKind::MacroDef => self.define(item, diags),
+                ItemKind::MacroCall => self.expand_item(item, diags, &mut produced, 0),
                 _ => {}
             }
         }
-        Vec::new()
+        produced
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
         let mut failed = false;
-        let expanded = expand_block(body, diags, &mut failed);
+        let expanded = self.block(body, diags, &mut failed, 0);
         match failed {
             true => None,
             false => Some(expanded),
         }
-    }
-}
-
-#[cfg(feature = "syn-frontend")]
-fn expand_block(body: &BodyTree, diags: &mut Diags, failed: &mut bool) -> BodyTree {
-    let stmts = body
-        .stmts
-        .iter()
-        .map(|stmt| StmtTree {
-            span: stmt.span,
-            form: match &stmt.form {
-                StmtForm::Let { name, name_span, mutable, ty, init } => StmtForm::Let {
-                    name: name.clone(),
-                    name_span: *name_span,
-                    mutable: *mutable,
-                    ty: ty.clone(),
-                    init: init.as_ref().map(|init| expand_expr(init, diags, failed)),
-                },
-                StmtForm::Expr(expr) => StmtForm::Expr(expand_expr(expr, diags, failed)),
-                StmtForm::Unsupported(what) => StmtForm::Unsupported(what.clone()),
-            },
-        })
-        .collect();
-    BodyTree { stmts, tail: body.tail.as_ref().map(|tail| Box::new(expand_expr(tail, diags, failed))) }
-}
-
-#[cfg(feature = "syn-frontend")]
-fn expand_expr(expr: &ExprTree, diags: &mut Diags, failed: &mut bool) -> ExprTree {
-    let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
-    match &expr.kind {
-        ExprKind::Macro { path, leading_colon, format, args } => {
-            match expand_macro(path, *leading_colon, format.as_deref(), args, expr.span, diags) {
-                Some(kind) => keep(kind),
-                None => {
-                    *failed = true;
-                    keep(ExprKind::Unsupported(kind_name(&expr.kind)))
-                }
-            }
-        }
-        ExprKind::Unary(op, inner) => keep(ExprKind::Unary(*op, Box::new(expand_expr(inner, diags, failed)))),
-        ExprKind::Binary(op, left, right) => keep(ExprKind::Binary(
-            *op,
-            Box::new(expand_expr(left, diags, failed)),
-            Box::new(expand_expr(right, diags, failed)),
-        )),
-        ExprKind::Call { callee, callee_span, args } => keep(ExprKind::Call {
-            callee: callee.clone(),
-            callee_span: *callee_span,
-            args: args.iter().map(|arg| expand_expr(arg, diags, failed)).collect(),
-        }),
-        ExprKind::If { cond, then, otherwise } => keep(ExprKind::If {
-            cond: Box::new(expand_expr(cond, diags, failed)),
-            then: expand_block(then, diags, failed),
-            otherwise: otherwise.as_ref().map(|branch| Box::new(expand_expr(branch, diags, failed))),
-        }),
-        ExprKind::While { cond, body } => keep(ExprKind::While {
-            cond: Box::new(expand_expr(cond, diags, failed)),
-            body: expand_block(body, diags, failed),
-        }),
-        ExprKind::Loop { body } => keep(ExprKind::Loop { body: expand_block(body, diags, failed) }),
-        ExprKind::Block(body) => keep(ExprKind::Block(expand_block(body, diags, failed))),
-        ExprKind::Return(value) => keep(ExprKind::Return(value.as_ref().map(|v| Box::new(expand_expr(v, diags, failed))))),
-        ExprKind::Assign { place, value } => keep(ExprKind::Assign {
-            place: place.clone(),
-            value: Box::new(expand_expr(value, diags, failed)),
-        }),
-        ExprKind::Field { base, field, field_span } => keep(ExprKind::Field {
-            base: Box::new(expand_expr(base, diags, failed)),
-            field: field.clone(),
-            field_span: *field_span,
-        }),
-        ExprKind::StructLit { path, path_span, fields } => keep(ExprKind::StructLit {
-            path: path.clone(),
-            path_span: *path_span,
-            fields: fields
-                .iter()
-                .map(|(name, expr, span)| (name.clone(), expand_expr(expr, diags, failed), *span))
-                .collect(),
-        }),
-        ExprKind::Ref { mutable, inner } => {
-            keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(expand_expr(inner, diags, failed)) })
-        }
-        ExprKind::MethodCall { receiver, name, name_span, args } => keep(ExprKind::MethodCall {
-            receiver: Box::new(expand_expr(receiver, diags, failed)),
-            name: name.clone(),
-            name_span: *name_span,
-            args: args.iter().map(|arg| expand_expr(arg, diags, failed)).collect(),
-        }),
-        ExprKind::Match { scrutinee, arms } => keep(ExprKind::Match {
-            scrutinee: Box::new(expand_expr(scrutinee, diags, failed)),
-            arms: arms
-                .iter()
-                .map(|arm| ArmTree {
-                    pattern: expand_pattern(&arm.pattern, diags, failed),
-                    guard: arm.guard.as_ref().map(|guard| expand_expr(guard, diags, failed)),
-                    body: expand_expr(&arm.body, diags, failed),
-                    span: arm.span,
-                })
-                .collect(),
-        }),
-        ExprKind::Print { format, args } => keep(ExprKind::Print {
-            format: format.clone(),
-            args: args.iter().map(|arg| expand_expr(arg, diags, failed)).collect(),
-        }),
-        ExprKind::Int { .. }
-        | ExprKind::Float { .. }
-        | ExprKind::Bool(_)
-        | ExprKind::Path { .. }
-        | ExprKind::Break
-        | ExprKind::Continue
-        | ExprKind::Unsupported(_)
-        | ExprKind::NotAValue => keep(expr.kind.clone()),
-    }
-}
-
-/// A pattern's literal is an expression, so it is expanded like one: a macro in a
-/// pattern is a construct this build does not have, and expansion says so.
-#[cfg(feature = "syn-frontend")]
-fn expand_pattern(pat: &PatTree, diags: &mut Diags, failed: &mut bool) -> PatTree {
-    match pat {
-        PatTree::Literal(expr) => PatTree::Literal(expand_expr(expr, diags, failed)),
-        PatTree::Variant { path, path_span, args, parens } => PatTree::Variant {
-            path: path.clone(),
-            path_span: *path_span,
-            args: args.iter().map(|arg| expand_pattern(arg, diags, failed)).collect(),
-            parens: *parens,
-        },
-        other => other.clone(),
     }
 }
 
@@ -2344,9 +2703,56 @@ mod tests {
         let mut diags = Diags::new();
         let parsed = parsed(src);
         let f = fn_of(&parsed);
-        let mut engine = BuiltinExpansion;
+        let mut engine = BuiltinExpansion::default();
+        engine.expand_file(&parsed, &mut diags);
         let body = engine.expand_body(&f.body, &mut diags);
         (body, diags)
+    }
+
+    /// Expand a whole file: its item-level calls, then every body that exists
+    /// afterwards — the order the driver runs this phase in.
+    fn expand_all(src: &str) -> (Vec<ItemTree>, Diags) {
+        let mut diags = Diags::new();
+        let parsed = parsed(src);
+        let mut engine = BuiltinExpansion::default();
+        let produced = engine.expand_file(&parsed, &mut diags);
+        let mut out = Vec::new();
+        for item in parsed.items.iter().chain(produced.iter()) {
+            match &item.data {
+                ItemData::Fn(f) => {
+                    if let Some(body) = engine.expand_body(&f.body, &mut diags) {
+                        out.push(ItemTree {
+                            span: item.span,
+                            kind: item.kind,
+                            tokens: item.tokens.clone(),
+                            data: ItemData::Fn(FnTree { body, ..f.clone() }),
+                            origin: item.origin.clone(),
+                        });
+                    }
+                }
+                _ => out.push(item.clone()),
+            }
+        }
+        (out, diags)
+    }
+
+    fn body_of<'a>(items: &'a [ItemTree], name: &str) -> &'a BodyTree {
+        for item in items {
+            if let ItemData::Fn(f) = &item.data {
+                if f.name == name {
+                    return &f.body;
+                }
+            }
+        }
+        panic!("no function `{name}` in the expanded file");
+    }
+
+    fn init_int(body: &BodyTree, index: usize) -> i128 {
+        let StmtForm::Let { init: Some(expr), .. } = &body.stmts[index].form else {
+            panic!("statement {index} is not a `let`: {:?}", body.stmts[index]);
+        };
+        let ExprKind::Int { value, .. } = expr.kind else { panic!("the initializer is not an integer: {:?}", expr) };
+        value
     }
 
     #[test]
@@ -2676,4 +3082,106 @@ mod tests {
             assert!(text.contains(named) || named.is_empty(), "{src}: {text}");
         }
     }
+    #[test]
+    fn a_definition_with_no_invocation_is_a_row_and_nothing_else() {
+        let (items, diags) = expand_all("macro_rules! unused { () => { } }\nfn main() { }\n");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(items.len(), 2, "the definition and the function, and nothing the definition produced");
+        assert_eq!(items[0].kind, ItemKind::MacroDef);
+    }
+
+    #[test]
+    fn an_item_level_call_expands_to_the_items_its_arm_writes() {
+        let (items, diags) = expand_all(
+            "macro_rules! one { ($name:ident, $value:expr) => { fn $name() -> i64 { $value } } }\none!(answer, 42);\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let made = items.iter().find(|item| item.origin.is_some()).expect("the produced item carries where it came from");
+        let ItemData::Fn(f) = &made.data else { panic!("an item-level macro produced {:?}", made.kind) };
+        assert_eq!(f.name, "answer");
+        assert!(made.origin.as_deref().unwrap().contains("one!"), "{:?}", made.origin);
+    }
+
+    #[test]
+    fn a_call_in_a_body_expands_before_the_body_is_read_again() {
+        let (items, diags) = expand_all("macro_rules! seven { () => { 7 } }\nfn main() { let x = seven!(); }\n");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(init_int(body_of(&items, "main"), 0), 7);
+    }
+
+    #[test]
+    fn a_statement_expansion_may_be_several_statements() {
+        let (items, diags) =
+            expand_all("macro_rules! two { () => { let a = 1; let b = 2; } }\nfn main() { two!(); }\n");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body_of(&items, "main");
+        assert_eq!(body.stmts.len(), 2, "{:?}", body.stmts);
+        assert_eq!(init_int(body, 0), 1);
+        assert_eq!(init_int(body, 1), 2);
+    }
+
+    #[test]
+    fn a_call_above_its_definition_names_nothing_and_says_so() {
+        let (_, diags) = expand_all("fn main() { seven!(); }\nmacro_rules! seven { () => { 7 } }\n");
+        let written: Vec<String> = diags.items().iter().map(|d| d.message.clone()).collect();
+        assert!(
+            written.iter().any(|m| m.contains("used before its `macro_rules!` definition")),
+            "{written:?}"
+        );
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
+    #[test]
+    fn an_invocation_no_arm_accepts_is_a_coded_diagnostic_naming_the_macro() {
+        let (_, diags) = expand_all("macro_rules! m { () => { 1 } }\nfn main() { m!(2); }\n");
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("the macro `m!` has no rule matching"), "{message}");
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::MACRO_FAILED));
+    }
+
+    #[test]
+    fn a_macro_that_expands_to_itself_stops_at_the_depth_bound_and_names_itself() {
+        let (_, diags) = expand_all(
+            "macro_rules! echo { ($($t:tt)*) => { echo!($($t)*) } }\nfn main() { let x = echo!(); }\n",
+        );
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("the macro `echo!` reached this build's expansion depth"), "{message}");
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::MACRO_FAILED));
+    }
+
+    #[test]
+    fn a_definition_shadows_the_builtin_of_the_same_name() {
+        let (items, diags) = expand_all("macro_rules! println { ($x:expr) => { 42 } }\nfn main() { let x = println!(1); }\n");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(init_int(body_of(&items, "main"), 0), 42);
+    }
+
+    #[test]
+    fn a_local_the_expansion_writes_and_the_call_writes_is_refused_not_confused() {
+        // rustc keeps the two `x`s apart by hygiene and prints 1. This build has
+        // none, so it refuses instead of printing 7.
+        let (_, diags) = expand_all(
+            "macro_rules! with_x { ($e:expr) => {{ let x = 7; $e }} }\nfn main() { let x = 1; println!(\"{}\", with_x!(x)); }\n",
+        );
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("no macro hygiene"), "{message}");
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
+    #[test]
+    fn a_local_the_expansion_writes_that_the_call_never_names_is_a_plain_expansion() {
+        let (items, diags) = expand_all(
+            "macro_rules! with_seven { ($e:expr) => {{ let local = 7; local + $e }} }\nfn main() { let x = with_seven!(1); }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(body_of(&items, "main").stmts.len(), 1);
+    }
+
+    #[test]
+    fn a_macro_this_build_cannot_expand_is_still_refused_by_name() {
+        let (_, diags) = expand_all("fn main() { println!(\"x\"); vec![1, 2]; }\n");
+        assert!(diags.has_errors());
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
 }
