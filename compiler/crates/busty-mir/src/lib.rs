@@ -381,7 +381,7 @@ impl Builder {
                 self.assign(temp, Rvalue::Binary(*op, left, right));
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::Call { callee, args } => {
+            TExprKind::Call { callee, args, .. } => {
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
                     operands.push(self.lower_expr(arg)?);
@@ -433,7 +433,7 @@ impl Builder {
                 self.assign(temp, Rvalue::Aggregate { variant: *variant, fields: operands });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::MethodCall { callee, receiver, autoref, args } => {
+            TExprKind::MethodCall { callee, receiver, autoref, args, .. } => {
                 let receiver = match autoref {
                     // The method takes a reference: borrow the receiver's own
                     // place, so a `&mut self` method writes through the caller's

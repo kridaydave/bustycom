@@ -102,6 +102,7 @@ pub enum ItemData {
     Fn(FnTree),
     Struct(StructTree),
     Enum(EnumTree),
+    Trait(TraitTree),
     Impl(ImplTree),
     /// A `mod` item: its name, its items when it is written inline, and nothing
     /// when it is `mod name;` — that form's items are the file the driver loads,
@@ -267,13 +268,53 @@ pub struct Derive {
     pub span: Span,
 }
 
+/// One trait bound on a generic parameter: `T: Show + Debug`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundTree {
+    /// A trait this crate declares, by the name written.
+    Trait(String),
+    /// A bound this compiler does not implement — a lifetime, a `?Sized`
+    /// relaxation, a higher-ranked bound — carried so the refusal names it.
+    Unsupported(String),
+}
+
+/// One generic parameter as source wrote it: a type parameter's name and bounds.
+#[derive(Clone, Debug)]
+pub struct GenericParamTree {
+    pub name: String,
+    pub span: Span,
+    pub bounds: Vec<BoundTree>,
+}
+
+/// A generic parameter list: its parameters, and a parameter kind this build
+/// does not implement (a lifetime, a const generic), named rather than dropped.
+#[derive(Clone, Debug, Default)]
+pub struct GenericsTree {
+    pub params: Vec<GenericParamTree>,
+    pub unsupported: Option<String>,
+    pub where_clause: bool,
+}
+
+impl GenericsTree {
+    pub fn len(&self) -> usize {
+        self.params.len()
+    }
+
+    /// Whether the parameter list itself is empty: a `where` clause is not a
+    /// parameter, and it constrains the item just as hard, so it is carried and
+    /// reported separately.
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty() && self.unsupported.is_none() && !self.where_clause
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StructTree {
     pub name: String,
     pub name_span: Span,
     pub style: FieldsStyle,
     pub fields: Vec<FieldTree>,
-    pub generics: usize,
+    pub generics: GenericsTree,
     pub where_clause: bool,
     pub attrs: usize,
     /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
@@ -302,13 +343,48 @@ pub struct EnumTree {
     pub name: String,
     pub name_span: Span,
     pub variants: Vec<VariantTree>,
-    pub generics: usize,
+    pub generics: GenericsTree,
     pub where_clause: bool,
     pub attrs: usize,
     /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
     /// access site outside this module.
     pub visibility: Vis,
     pub derives: usize,
+}
+
+/// One associated constant: `const K: i64 = 5;`. A trait declares one without a
+/// value; an impl gives it one.
+#[derive(Clone, Debug)]
+pub struct ConstTree {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TySrc,
+    /// The initialiser, `None` for a declaration inside a `trait`.
+    pub value: Option<ExprTree>,
+    pub span: Span,
+}
+
+/// One method a `trait` declares. A default body is carried as a flag rather
+/// than dropped: a method with one is callable where no impl provides it.
+#[derive(Clone, Debug)]
+pub struct TraitMethodTree {
+    pub f: FnTree,
+    pub has_default: bool,
+}
+
+/// A `trait` declaration: the methods and constants it promises, and its own
+/// generic parameters (`Self` aside).
+#[derive(Clone, Debug)]
+pub struct TraitTree {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: GenericsTree,
+    pub methods: Vec<TraitMethodTree>,
+    pub consts: Vec<ConstTree>,
+    /// Associated types and macro items, counted and refused by name rather than
+    /// dropped: a dropped one makes a use of it an unresolved name.
+    pub other_items: usize,
+    pub attrs: usize,
 }
 
 /// How a method takes its receiver: by value, by `&`, or by `&mut`.
@@ -338,7 +414,9 @@ pub struct ImplTree {
     /// non-empty one is refused by name before any body runs.
     pub trait_path: Option<String>,
     pub methods: Vec<FnTree>,
-    pub generics: usize,
+    /// The associated constants the block declares, with their initialisers.
+    pub consts: Vec<ConstTree>,
+    pub generics: GenericsTree,
     pub attrs: usize,
 }
 
@@ -363,6 +441,9 @@ pub enum TySrc {
     /// A qualified type: `shapes::Point`, `crate::shapes::Point`. Resolution walks
     /// it from the module the item is in.
     Path(Vec<String>),
+    /// A type constructor applied to arguments: `Pair<i32>`, `Wrap<T>`. The
+    /// arguments are types too, so a parameter inside one is a parameter.
+    App { name: String, args: Vec<TySrc> },
     /// `&T` / `&mut T`. Only an ADT pointee is accepted; anything else is carried
     /// as [`TySrc::Unsupported`] with the source's own spelling.
     Ref { mutable: bool, of: Box<TySrc> },
@@ -379,6 +460,10 @@ impl TySrc {
             TySrc::Bool => "the type `bool`".to_owned(),
             TySrc::Named(name) => format!("the type `{name}`"),
             TySrc::Path(segments) => format!("the type `{}`", segments.join("::")),
+            TySrc::App { name, args } => {
+                let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
+                format!("the type `{name}<{}>`", args.join(", "))
+            }
             TySrc::Ref { mutable: false, of } => format!("the type `&{}`", of.describe()),
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.describe()),
             TySrc::Unsupported(text) => text.clone(),
@@ -410,8 +495,8 @@ pub struct FnTree {
     pub params: Vec<ParamTree>,
     /// The return type. `fn main()` has none, and `-> ()` is the same type.
     pub ret: TySrc,
-    /// Generic parameters, lifetimes included. The slice accepts zero.
-    pub generics: usize,
+    /// Generic parameters, lifetimes included.
+    pub generics: GenericsTree,
     /// A `where` clause. It is not a parameter, and it constrains the item just as
     /// hard — the review found `fn main() where Vec<u8>: Copy` compiling and
     /// printing, which rustc rejects with E0277 — so it is carried too.
@@ -1004,7 +1089,7 @@ fn fn_tree_of_sig<S: SpanSource>(
             syn::ReturnType::Default => TySrc::Unit,
             syn::ReturnType::Type(_, ty) => ty_src(ty),
         },
-        generics: sig.generics.params.len(),
+        generics: generics_tree(&sig.generics, lines, file),
         where_clause: sig.generics.where_clause.is_some(),
         attrs: attrs.len(),
         unsafety: sig.unsafety.is_some(),
@@ -1133,6 +1218,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> 
             syn::Item::Fn(f) => ItemData::Fn(fn_tree(f, spans, file)),
             syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, spans, file)),
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, spans, file)),
+            syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, spans, file)),
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, spans, file)),
             syn::Item::Mod(m) => ItemData::Mod(mod_tree(m, spans, file)),
             syn::Item::Use(u) => ItemData::Use(use_tree(u, spans, file)),
@@ -1181,6 +1267,49 @@ fn split_attrs<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId)
     (derives, other)
 }
 
+/// One generic parameter list, mapped. A lifetime parameter, a const-generic
+/// parameter or a bound this build does not resolve is carried as a name for the
+/// refusal rather than dropped: a dropped parameter is a type variable every
+/// later phase would mistake for a missing type.
+#[cfg(feature = "syn-frontend")]
+fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileId) -> GenericsTree {
+    let mut params = Vec::new();
+    let mut unsupported = None;
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Type(ty) => {
+                let bounds = ty
+                    .bounds
+                    .iter()
+                    .map(|bound| match bound {
+                        syn::TypeParamBound::Trait(trait_bound) => BoundTree::Trait(
+                            trait_bound.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
+                        ),
+                        syn::TypeParamBound::Lifetime(lifetime) => {
+                            BoundTree::Unsupported(format!("the lifetime bound `{}`", quote::quote!(#lifetime)))
+                        }
+                        other => BoundTree::Unsupported(quote::quote!(#other).to_string()),
+                    })
+                    .collect();
+                params.push(GenericParamTree {
+                    name: ty.ident.to_string(),
+                    span: lines.span_of(ty.ident.span(), file),
+                    bounds,
+                });
+            }
+            syn::GenericParam::Lifetime(lifetime) => {
+                let text = format!("the lifetime parameter `{}`", quote::quote!(#lifetime));
+                unsupported.get_or_insert(text);
+            }
+            syn::GenericParam::Const(constant) => {
+                let text = format!("the const parameter `{}`", quote::quote!(#constant));
+                unsupported.get_or_insert(text);
+            }
+        }
+    }
+    GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some() }
+}
+
 #[cfg(feature = "syn-frontend")]
 fn struct_tree<S: SpanSource>(s: &syn::ItemStruct, lines: &S, file: FileId) -> StructTree {
     use quote::ToTokens;
@@ -1198,7 +1327,7 @@ fn struct_tree<S: SpanSource>(s: &syn::ItemStruct, lines: &S, file: FileId) -> S
         name_span: lines.span_of(s.ident.span(), file),
         style,
         fields,
-        generics: s.generics.params.len(),
+        generics: generics_tree(&s.generics, lines, file),
         where_clause: s.generics.where_clause.is_some(),
         attrs,
         visibility: vis_of(&s.vis),
@@ -1226,7 +1355,7 @@ fn enum_tree<S: SpanSource>(e: &syn::ItemEnum, lines: &S, file: FileId) -> EnumT
                 }
             })
             .collect(),
-        generics: e.generics.params.len(),
+        generics: generics_tree(&e.generics, lines, file),
         where_clause: e.generics.where_clause.is_some(),
         attrs: e.attrs.len(),
         visibility: vis_of(&e.vis),
@@ -1235,9 +1364,64 @@ fn enum_tree<S: SpanSource>(e: &syn::ItemEnum, lines: &S, file: FileId) -> EnumT
 }
 
 #[cfg(feature = "syn-frontend")]
+fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, lines: &S, file: FileId) -> ConstTree {
+    use syn::spanned::Spanned;
+    ConstTree {
+        name: constant.ident.to_string(),
+        name_span: lines.span_of(constant.ident.span(), file),
+        ty: ty_src(&constant.ty),
+        value: Some(expr_tree(&constant.expr, lines, file)),
+        span: lines.span_of(constant.span(), file),
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn trait_tree<S: SpanSource>(item: &syn::ItemTrait, lines: &S, file: FileId) -> TraitTree {
+    use syn::spanned::Spanned;
+    let mut methods = Vec::new();
+    let mut consts = Vec::new();
+    let mut other_items = 0usize;
+    for member in &item.items {
+        match member {
+            syn::TraitItem::Fn(function) => {
+                let has_default = function.default.is_some();
+                let block = function.default.clone().unwrap_or_else(|| syn::Block {
+                    brace_token: syn::token::Brace::default(),
+                    stmts: Vec::new(),
+                });
+                methods.push(TraitMethodTree {
+                    f: fn_tree_of_sig(&function.sig, &function.attrs, Vis::Public, &block, lines, file),
+                    has_default,
+                });
+            }
+            syn::TraitItem::Const(constant) => consts.push(ConstTree {
+                name: constant.ident.to_string(),
+                name_span: lines.span_of(constant.ident.span(), file),
+                ty: ty_src(&constant.ty),
+                value: None,
+                span: lines.span_of(constant.span(), file),
+            }),
+            // An associated type or a macro in a trait: counted so the refusal
+            // names it, never dropped.
+            _ => other_items += 1,
+        }
+    }
+    TraitTree {
+        name: item.ident.to_string(),
+        name_span: lines.span_of(item.ident.span(), file),
+        generics: generics_tree(&item.generics, lines, file),
+        methods,
+        consts,
+        other_items,
+        attrs: item.attrs.len(),
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
 fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> ImplTree {
     use syn::spanned::Spanned;
     let mut methods = Vec::new();
+    let mut consts = Vec::new();
     let mut other_items = 0usize;
     for item in &block.items {
         match item {
@@ -1247,8 +1431,9 @@ fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> I
                 // resolution never looks a method up by module name.
                 methods.push(fn_tree_of_sig(&function.sig, &function.attrs, vis_of(&function.vis), &function.block, lines, file));
             }
-            // A `const`, a `type` or a macro in an impl block: counted so the
-            // refusal names it, never dropped.
+            syn::ImplItem::Const(constant) => consts.push(const_tree(constant, lines, file)),
+            // A `type` or a macro in an impl block: counted so the refusal names
+            // it, never dropped.
             _ => other_items += 1,
         }
     }
@@ -1260,7 +1445,8 @@ fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> I
             path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::")
         }),
         methods,
-        generics: block.generics.params.len(),
+        consts,
+        generics: generics_tree(&block.generics, lines, file),
         attrs: block.attrs.len(),
     }
 }
@@ -1272,19 +1458,45 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             let Some(segment) = path.path.segments.first() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());
             };
-            // A generic path (`Vec<u8>`) is a type this compiler does not have, and
-            // is carried whole so the refusal quotes what the source wrote rather
-            // than its first segment.
-            if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+            if path.path.segments.iter().skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+                // `a::B<i32>`: an argument list on a segment that is not the name
+                // itself, which no shape here applies.
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
+            let name = segment.ident.to_string();
+            let args = match &segment.arguments {
+                syn::PathArguments::None => None,
+                syn::PathArguments::AngleBracketed(arguments) => {
+                    let mut args = Vec::with_capacity(arguments.args.len());
+                    for argument in &arguments.args {
+                        match argument {
+                            syn::GenericArgument::Type(ty) => args.push(ty_src(ty)),
+                            _other => {
+                                // A lifetime, an associated-type binding or a const
+                                // argument: a type this build does not have, carried
+                                // whole so the refusal quotes it.
+                                return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                            }
+                        }
+                    }
+                    Some(args)
+                }
+                _ => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+            };
+            if let Some(args) = args {
+                // A constructor is one name applied to arguments: a qualified
+                // constructor (`a::B<i32>`) is not a shape this build applies.
+                if path.path.segments.len() != 1 || path.path.leading_colon.is_some() {
+                    return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                }
+                return TySrc::App { name, args };
             }
             // `a::b::c` is a qualified type; resolution walks it from the module
             // the item is declared in. One segment is a bare name, and a leading
-            // `::` makes even one segment a path.
+            // `::` makes even one segment a path this build does not resolve.
             if path.path.segments.len() > 1 || path.path.leading_colon.is_some() {
                 return TySrc::Path(path_segments(&path.path));
             }
-            let name = segment.ident.to_string();
             if let Some(int) = IntTy::from_name(&name) {
                 return TySrc::Int(int);
             }
@@ -1293,29 +1505,20 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             }
             match name.as_str() {
                 "bool" => TySrc::Bool,
-                // A name the crate might declare. Registration decides whether it
-                // does, because a type declared below its use has to resolve too.
+                // A name the crate might declare, or a generic parameter.
+                // Registration decides which, because a type declared below its
+                // use has to resolve too.
                 _ => TySrc::Named(name),
             }
         }
         syn::Type::Tuple(tuple) if tuple.elems.is_empty() => TySrc::Unit,
-        // `&T`: only an ADT pointee is accepted; a reference to anything else is
-        // carried with its source spelling and refused by name.
-        syn::Type::Reference(reference) => {
-            let of = ty_src(&reference.elem);
-            match of {
-                TySrc::Named(name) => TySrc::Ref { mutable: reference.mutability.is_some(), of: Box::new(TySrc::Named(name)) },
-                TySrc::Path(segments) => {
-                    TySrc::Ref { mutable: reference.mutability.is_some(), of: Box::new(TySrc::Path(segments)) }
-                }
-                TySrc::Ref { .. } | TySrc::Unsupported(_) => {
-                    TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)))
-                }
-                // A reference to a primitive: the source's own spelling, which is
-                // what the refusal quotes and what the table asserts.
-                _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-            }
-        }
+        // `&T` / `&mut T`. What the pointee may be is registration's question: a
+        // parameter and an applied type are both refutable there, an unsupported
+        // type is refused by the type itself.
+        syn::Type::Reference(reference) => TySrc::Ref {
+            mutable: reference.mutability.is_some(),
+            of: Box::new(ty_src(&reference.elem)),
+        },
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
     }
 }
@@ -2438,13 +2641,58 @@ mod tests {
 
     #[test]
     fn a_type_this_compiler_lacks_is_carried_by_name() {
-        let parsed = parsed("fn f(a: &i32) -> Vec<u8> { }\n");
+        let parsed = parsed("fn f(a: &i32) -> [u8; 4] { }\n");
         let f = fn_of(&parsed);
-        // A reference is only a type here when its pointee is a struct or an enum
-        // this crate declares; `&i32` keeps the source's own spelling so the
-        // refusal quotes it.
-        assert_eq!(f.params[0].ty, TySrc::Unsupported("the type `& i32`".to_owned()));
-        assert_eq!(f.ret, TySrc::Unsupported("the type `Vec < u8 >`".to_owned()));
+        // A reference is a shape the parser carries whatever its pointee: whether
+        // `&i32` is a type this build has is registration's question, and a
+        // pointee it cannot lay out is refused there by name.
+        assert_eq!(f.params[0].ty, TySrc::Ref { mutable: false, of: Box::new(TySrc::Int(IntTy::I32)) });
+        assert_eq!(f.ret, TySrc::Unsupported("the type `[u8 ; 4]`".to_owned()));
+    }
+
+    #[test]
+    fn an_applied_type_carries_its_arguments() {
+        let parsed = parsed("fn f(a: Pair<i32, T>) -> Wrap<&str> { }\n");
+        let f = fn_of(&parsed);
+        assert_eq!(
+            f.params[0].ty,
+            TySrc::App {
+                name: "Pair".to_owned(),
+                args: vec![TySrc::Int(IntTy::I32), TySrc::Named("T".to_owned())],
+            }
+        );
+        assert_eq!(
+            f.ret,
+            TySrc::App {
+                name: "Wrap".to_owned(),
+                args: vec![TySrc::Ref { mutable: false, of: Box::new(TySrc::Named("str".to_owned())) }],
+            }
+        );
+    }
+
+    #[test]
+    fn a_generic_parameter_carries_its_bounds() {
+        let parsed = parsed("fn f<T: Show + Debug>(x: T) { }\n");
+        let f = fn_of(&parsed);
+        assert_eq!(f.generics.len(), 1);
+        assert_eq!(f.generics.params[0].name, "T");
+        assert_eq!(
+            f.generics.params[0].bounds,
+            vec![BoundTree::Trait("Show".to_owned()), BoundTree::Trait("Debug".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_trait_carries_its_methods_and_its_constants() {
+        let parsed = parsed("trait Show { fn show(&self) -> i64; const N: i64; }\n");
+        let ItemData::Trait(tree) = &parsed.items[0].data else { panic!("a trait item") };
+        assert_eq!(tree.name, "Show");
+        assert_eq!(tree.methods.len(), 1);
+        assert_eq!(tree.methods[0].f.name, "show");
+        assert!(!tree.methods[0].has_default);
+        assert_eq!(tree.consts.len(), 1);
+        assert_eq!(tree.consts[0].name, "N");
+        assert!(tree.consts[0].value.is_none());
     }
 
     #[test]

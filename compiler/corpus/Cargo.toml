@@ -97,3 +97,6 @@ path = "src/bin/p28_modules/main.rs"
 [[bin]]
 name = "p27_self_match"
 path = "src/bin/p27_self_match.rs"
+[[bin]]
+name = "p28_generics"
+path = "src/bin/p28_generics.rs"

@@ -566,7 +566,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
     let externs = busty_resolve::Externs::default();
-    let resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
+    let mut resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
     s.stamps.stamp(Phase::Resolve, &s.store);
 
     // A signature or a declaration this build cannot register is a coded refusal,
@@ -639,7 +639,16 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     //    it is what refuses a conflicting pair the day a trait impl arrives.
     s.trace.push(Phase::Coherence);
     let coherence = build_coherence(&s.store, &resolution, &mut s.diags);
-    debug_assert_eq!(coherence.len(), 0, "this layer declares no trait impl, so the coherence index is empty");
+    // The index is the trait-impl surface: registration refuses an overlapping
+    // pair (E0119), and the key it is built in is the store's type row. What this
+    // asserts is that the index and the store agree on which impls are trait impls
+    // — a disagreement would mean the pass is reading a different crate than
+    // registration wrote.
+    debug_assert_eq!(
+        coherence.entries(),
+        s.store.impls.iter().filter(|row| row.trait_ty != 0).count(),
+        "the coherence index and the store disagree on how many impls are trait impls"
+    );
     s.stamps.stamp(Phase::Coherence, &s.store);
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
@@ -663,28 +672,111 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("could not create {}: {e}", inv.out_dir.display()));
         return finish(s, inv, input_path.as_deref());
     }
-    for (position, body) in bodies.into_iter().enumerate() {
+    // A body made of concrete types is checked once, as it always was. A generic
+    // item is a *template*: it is checked once per instantiation, and each
+    // instantiation is its own def — so the work list starts with every
+    // non-generic body and grows as call sites name the instantiations they need,
+    // which is this pipeline's answer to monomorphisation.
+    // First in, first out: a body's instantiations are checked after the body
+    // that asked for them and before the ones later call sites ask for, which is
+    // the order the source reads and the order a reader fixes errors in.
+    let mut work: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
+    for body in bodies {
+        let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
+        if !resolution.params(owner).is_empty() {
+            continue;
+        }
+        work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
+    }
+    let mut position = 0usize;
+    while let Some(job) = work.pop_front() {
         s.items_checked += 1;
-        // The body is taken out of the session here and dropped when its object
-        // exists: one body resident at a time is the whole residency argument.
-        let Some(lowered) = s.bodies.get_mut(body as usize).and_then(|slot| slot.take()) else {
+        // A non-generic body is taken out of the session and dropped when its
+        // object exists. A *template* is cloned instead, because the next call site
+        // checks it again: its AST is therefore resident for the whole compilation,
+        // which is the one residency cost generics add and is stated in
+        // `docs/busty-compiler-architecture.md` rather than hidden here.
+        // The parameter names lowering carried: read before the body is taken,
+        // because a body taken out of its slot takes them with it.
+        let Some(params) = s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()).map(|lowered| lowered.params.clone()) else {
             s.diags.error(
                 Code::NOT_BUILT,
                 Span::DUMMY,
-                format!("body {body} was lowered and has no statement tree: lowering and the body table disagree"),
+                format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
             );
             return finish(s, inv, input_path.as_deref());
         };
-        let Some(checked) =
-            check_body(&s.store, &resolution, &lowered.ast, &lowered.params, body, &mut s.diags, inv.lints)
-        else {
+        let ast = match job.args.is_empty() {
+            true => match s.bodies.get_mut(job.body as usize).and_then(|slot| slot.take()) {
+                Some(lowered) => lowered.ast,
+                None => {
+                    s.diags.error(
+                        Code::NOT_BUILT,
+                        Span::DUMMY,
+                        format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
+                    );
+                    return finish(s, inv, input_path.as_deref());
+                }
+            },
+            false => match s.bodies.get(job.body as usize).and_then(|slot| slot.as_ref()) {
+                Some(lowered) => lowered.ast.clone(),
+                None => {
+                    s.diags.error(
+                        Code::NOT_BUILT,
+                        Span::DUMMY,
+                        format!("body {} was lowered and has no statement tree: lowering and the body table disagree", job.body),
+                    );
+                    return finish(s, inv, input_path.as_deref());
+                }
+            },
+        };
+        let self_ty = match resolution.self_ty_of_method(job.template) {
+            Some(template_ty) => resolution.subst_ty(&mut s.store, template_ty, &job.args),
+            None => None,
+        };
+        resolution.chain = job.chain.clone();
+        let checked = check_body(
+            &mut s.store,
+            &mut resolution,
+            &ast,
+            &params,
+            job.body,
+            &job.args,
+            self_ty,
+            &mut s.diags,
+            inv.lints,
+        );
+        let Some(checked) = checked else {
             return finish(s, inv, input_path.as_deref());
         };
-        drop(lowered.ast);
+        drop(ast);
         if position == 0 {
             s.stamps.stamp(Phase::Typeck, &s.store);
         }
-        let Some(mut mir) = busty_mir::build(&s.store, &checked, body, &mut s.diags) else {
+        // The instantiations this body asked for join the work list: the checker
+        // created one clone def per (template, arguments) tuple and left its body
+        // for this pass, so a call from a call is monomorphised the same way.
+        for instance in std::mem::take(&mut resolution.pending) {
+            let template = instance.template;
+            let Some(body) = (0..s.store.counts().bodies as busty_store::BodyId)
+                .find(|body| s.store.bodies.get(*body as usize).is_some_and(|row| row.owner == template))
+            else {
+                s.diags.error(
+                    Code::NOT_BUILT,
+                    Span::DUMMY,
+                    format!("the instantiation of def {template} has no body: registration and lowering disagree"),
+                );
+                return finish(s, inv, input_path.as_deref());
+            };
+            work.push_back(Job {
+                instance: instance.def,
+                template,
+                body,
+                args: instance.args,
+                chain: instance.chain,
+            });
+        }
+        let Some(mut mir) = busty_mir::build(&s.store, &checked, job.body, &mut s.diags) else {
             return finish(s, inv, input_path.as_deref());
         };
         if position == 0 {
@@ -700,6 +792,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if position == 0 {
             s.stamps.stamp(Phase::Mono, &s.store);
         }
+        position += 1;
         if !wants_objects {
             drop(mir);
             continue;
@@ -708,19 +801,20 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // emitted `internal` under a name derived from its def id, never from its
         // Rust name: `fn puts()` redefined libc's, `fn café()` is not an LLVM
         // identifier, and a Rust identifier's meaning is not a linker's business.
-        let symbol = match resolution.main == Some(mir.owner) {
+        // An instantiation is a def of its own, so its symbol is its own too.
+        let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
-            false => busty_codegen::item_symbol(&symbol_prefix(inv), mir.owner),
+            false => busty_codegen::item_symbol(&symbol_prefix(inv), job.instance),
         };
         let codegen_item = CodegenItem {
-            def: mir.owner,
+            def: job.instance,
             symbol: &symbol,
             mir: &mir,
             instances: &item_instances,
             sigs: &resolution.sigs,
             layouts: &resolution.layouts,
         };
-        let owner = mir.owner;
+        let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
                 s.objects += 1;
@@ -731,13 +825,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             }
             None => return finish(s, inv, input_path.as_deref()),
         }
-        if position == 0 {
+        if position == 1 {
             s.stamps.stamp(Phase::Codegen, &s.store);
         }
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-    if wants_objects && bodies_without_objects(&s.store, &items_with_objects) {
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -848,14 +942,26 @@ fn symbol_prefix(inv: &Invocation) -> String {
     prefix
 }
 
-fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
+fn bodies_without_objects(store: &Store, res: &busty_resolve::Resolution, emitted: &[DefId]) -> bool {
     (0..store.counts().bodies as DefId).any(|body| {
         store
             .bodies
             .get(body as usize)
-            .map(|row| !emitted.contains(&row.owner))
+            .map(|row| res.params(row.owner).is_empty() && !emitted.contains(&row.owner))
             .unwrap_or(false)
     })
+}
+
+/// One item the item pass still has to check: the def its object is emitted for,
+/// the template its body came from, and the arguments it is instantiated with.
+struct Job {
+    instance: DefId,
+    template: DefId,
+    body: busty_store::BodyId,
+    args: Vec<busty_store::Ty>,
+    /// The templates this instantiation's chain came through, which is what bounds
+    /// a generic that instantiates itself.
+    chain: Vec<DefId>,
 }
 
 /// How deep a chain of derives may nest before its fixpoint is treated as
@@ -1027,6 +1133,7 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
         busty_syntax::ItemKind::Fn
         | busty_syntax::ItemKind::Struct
         | busty_syntax::ItemKind::Enum
+        | busty_syntax::ItemKind::Trait
         | busty_syntax::ItemKind::Impl
         | busty_syntax::ItemKind::Mod
         | busty_syntax::ItemKind::Use
@@ -1079,6 +1186,20 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
                     .collect();
                 lower_body(s, def, Some(f.body.clone()), params);
+            }
+            ItemData::Trait(tree) => {
+                // A trait declares names and promises bodies it has none of: the
+                // def row carries its span, and registration reads the tree.
+                let name = s.store.intern_str(&tree.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::OTHER,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
             }
             ItemData::Impl(tree) => {
                 // One row for the block, then one def and one body per method:
@@ -1400,7 +1521,7 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
     let mut sig = 0;
     for (set, bit) in [
         (!f.params.is_empty(), def_sig::PARAMS),
-        (f.generics > 0 || f.where_clause, def_sig::GENERICS),
+        (!f.generics.params.is_empty() || f.where_clause || f.generics.unsupported.is_some(), def_sig::GENERICS),
         (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
         (f.attrs > 0, def_sig::ATTRS),
         (f.unsafety, def_sig::UNSAFE),
@@ -1899,27 +2020,27 @@ mod tests {
 
     /// A refusal about an item a macro produced names the macro and its crate. The
     /// item's span is the invocation's, so the origin is the only record of who
-    /// wrote it — and a program whose refusal says "a `trait` item" and nothing
-    /// else sends its reader looking for a `trait` in a file that has none.
+    /// wrote it — and a program whose refusal says "a `union` item" and nothing
+    /// else sends its reader looking for a `union` in a file that has none.
     #[test]
     fn a_refused_item_names_the_macro_that_produced_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let produced = ItemTree {
             span: at,
-            kind: busty_syntax::ItemKind::Trait,
+            kind: busty_syntax::ItemKind::Union,
             tokens: Default::default(),
             data: ItemData::Other,
             origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
         };
-        let (span, message) = refuse_item(&produced).expect("a `trait` item is refused");
+        let (span, message) = refuse_item(&produced).expect("a `union` item is refused");
         assert_eq!(span, at);
         assert!(message.contains("`#[derive(Unsupported)]` from crate `mymac`"), "{message}");
-        assert!(message.contains("a `trait` item"), "{message}");
+        assert!(message.contains("a `union` item"), "{message}");
 
         let written = ItemTree { origin: None, ..produced };
-        let (_, message) = refuse_item(&written).expect("a `trait` item is refused");
+        let (_, message) = refuse_item(&written).expect("a `union` item is refused");
         assert!(!message.contains("produced"), "{message}");
-        assert!(message.contains("a `trait` item"), "{message}");
+        assert!(message.contains("a `union` item"), "{message}");
     }
 
     /// An attribute or a signature qualifier is carried from the source and
@@ -1942,7 +2063,6 @@ mod tests {
             // built and printed while rustc rejects it with E0277.
             ("fn main() where Vec<u8>: Copy { println!(\"x\"); }", "`where` clause"),
             ("fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }", "`where` clause"),
-            ("fn main<T>() { println!(\"x\"); }", "generic parameter"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -2014,8 +2134,14 @@ mod tests {
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Success, "{source}: {:?}", s.diags.items());
         }
+        // A generic struct is a shape this layer lays out now: its parameters are
+        // substituted at each instantiation, and a declaration with no use has no
+        // layout to check.
+        let path = write_crate("struct A<T>(T);\nfn main() { println!(\"x\"); }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
         for (source, named) in [
-            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic"),
             ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "attribute"),
         ] {
             let path = write_crate(source);

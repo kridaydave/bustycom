@@ -35,7 +35,7 @@
 use busty_diag::{Code, Diags};
 use busty_resolve::{ModuleId, Namespace, Resolution};
 use busty_span::{Footprint, Span};
-use busty_store::{def_sig, AdtKind, DefId, FieldName, FnSig, IntTy, Store, Ty};
+use busty_store::{def_sig, AdtDef, AdtKind, DefId, FieldName, FnSig, IntTy, Store, Ty};
 use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, PatTree, StmtForm, StmtTree, TySrc, UnOp};
 
 pub use busty_store::BodyId;
@@ -134,14 +134,17 @@ pub enum TExprKind {
     Borrow { place: TPlace, mutable: bool },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
-    Call { callee: DefId, args: Vec<TExpr> },
+    /// A call. `callee` is the template until the body is finalised, when the
+    /// instantiation arguments in `inst` name the concrete clone a symbol is
+    /// emitted for.
+    Call { callee: DefId, inst: Vec<Ty>, args: Vec<TExpr> },
     /// A struct or enum value: `fields` are in the variant's declaration order,
     /// and `variant` is `Some` for an enum constructor and `None` for a struct.
-    Struct { def: DefId, variant: Option<u32>, fields: Vec<TExpr> },
+    Struct { def: DefId, inst: Vec<Ty>, variant: Option<u32>, fields: Vec<TExpr> },
     /// A method call. `autoref` is `Some(mutable)` when the checker borrowed the
     /// receiver to match the method's own receiver (`p.area()` for `&self`), and
     /// `None` when the receiver already had the method's receiver type.
-    MethodCall { callee: DefId, receiver: Box<TExpr>, autoref: Option<bool>, args: Vec<TExpr> },
+    MethodCall { callee: DefId, inst: Vec<Ty>, receiver: Box<TExpr>, autoref: Option<bool>, args: Vec<TExpr> },
     Match { scrutinee: Box<TExpr>, arms: Vec<TArm> },
     Assign { place: TPlace, value: Box<TExpr> },
     If { cond: Box<TExpr>, then: TBlock, otherwise: Option<Box<TExpr>> },
@@ -228,6 +231,13 @@ impl Footprint for CoherenceIndex {
 
 /// One pass, over every impl in the crate. This is the phase that cannot be
 /// per-item, and the reason the pipeline has three passes rather than two.
+impl CoherenceIndex {
+    /// How many impls the index holds.
+    pub fn entries(&self) -> usize {
+        self.keys.len()
+    }
+}
+
 pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> CoherenceIndex {
     let _ = res;
     let mut index = CoherenceIndex::default();
@@ -273,8 +283,8 @@ pub struct ParamName {
 }
 
 struct Checker<'a> {
-    store: &'a Store,
-    res: &'a Resolution,
+    store: &'a mut Store,
+    res: &'a mut Resolution,
     diags: &'a mut Diags,
     /// The module the body was written in: every bare name and every path it
     /// reads resolves from here, and it is the reader whose visibility the
@@ -282,6 +292,20 @@ struct Checker<'a> {
     module: ModuleId,
     owner_name: String,
     ret: Ty,
+    /// The instantiation the body is checked under: the arguments of the clone
+    /// whose def this body belongs to, empty for a non-generic item. Every
+    /// [`Ty::Param`] a signature or an annotation names is read through it.
+    subst: Vec<Ty>,
+    /// `Self`'s type for a method body, which is what `Self::K` and `Self { … }`
+    /// resolve against. `None` in a free function.
+    self_ty: Option<Ty>,
+    /// The clone def whose body this is, which is what names its parameters.
+    owner: DefId,
+    /// The generic arguments a call site left open, and the span that site is at.
+    /// A body finalised with one of these still unbound is rustc's E0282: there is
+    /// no fallback for a type parameter, and guessing one would compile a program
+    /// rustc refuses.
+    generic: Vec<(Option<Ty>, Span)>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
     /// The block nesting depth: 0 is the body itself, every nested block one more.
@@ -298,11 +322,13 @@ struct Checker<'a> {
 /// is not checkable, with a coded diagnostic: a deferral is an error, never an
 /// acceptance.
 pub fn check_body(
-    store: &Store,
-    res: &Resolution,
+    store: &mut Store,
+    res: &mut Resolution,
     ast: &BodyTree,
     params: &[ParamName],
     body: BodyId,
+    subst: &[Ty],
+    self_ty: Option<Ty>,
     diags: &mut Diags,
     lints: busty_diag::Lints,
 ) -> Option<CheckedBody> {
@@ -327,13 +353,10 @@ pub fn check_body(
             return None;
         }
     }
-    if def.sig & def_sig::GENERICS != 0 {
-        // One bit, two spellings: a generic parameter list and a `where` clause
-        // constrain an item the same way.
-        refusal(diags, item_span, "a generic parameter or a `where` clause");
-        return None;
-    }
-    let Some(sig) = res.sig(row.owner).cloned() else {
+    // A template's signature is checked under the instantiation this body is the
+    // clone of: every parameter becomes its argument, and every type that names a
+    // generic struct becomes the instantiation the caller asked for.
+    let Some(template_sig) = res.sig(row.owner).cloned() else {
         diags.error(
             Code::NOT_BUILT,
             item_span,
@@ -341,6 +364,31 @@ pub fn check_body(
         );
         return None;
     };
+    let mut sig = FnSig { params: Vec::with_capacity(template_sig.params.len()), ret: template_sig.ret };
+    for param in &template_sig.params {
+        match res.subst_ty(store, *param, subst) {
+            Some(ty) => sig.params.push(ty),
+            None => {
+                diags.error(
+                    Code::NOT_BUILT,
+                    item_span,
+                    format!("the instantiation of `{owner_name}` could not be built: its signature names a type parameter with no argument"),
+                );
+                return None;
+            }
+        }
+    }
+    match res.subst_ty(store, template_sig.ret, subst) {
+        Some(ty) => sig.ret = ty,
+        None => {
+            diags.error(
+                Code::NOT_BUILT,
+                item_span,
+                format!("the instantiation of `{owner_name}` could not be built: its return type names a type parameter with no argument"),
+            );
+            return None;
+        }
+    }
 
     // `main`'s shape is rustc's, with rustc's codes: parameters are E0580 and a
     // return type that is not `()` is E0277.
@@ -363,13 +411,18 @@ pub fn check_body(
         }
     }
 
+    let module = res.module_of(row.owner);
     let mut checker = Checker {
-        store,
-        res,
-        diags,
-        module: res.module_of(row.owner),
+        store: &mut *store,
+        res: &mut *res,
+        diags: &mut *diags,
+        module,
         owner_name,
         ret: sig.ret,
+        subst: subst.to_vec(),
+        self_ty,
+        owner: row.owner,
+        generic: Vec::new(),
         vars: Vec::new(),
         locals: Vec::new(),
         // The function body's own scope, open for the whole function: parameters
@@ -387,6 +440,7 @@ pub fn check_body(
         return None;
     }
     let vars = checker.vars.clone();
+    let generic = std::mem::take(&mut checker.generic);
     let mut checked = CheckedBody {
         owner: row.owner,
         body,
@@ -399,10 +453,21 @@ pub fn check_body(
     // Everything downstream of here reads concrete types: the inference variables
     // are resolved (with rustc's `i32`/`f64` fallback), every literal is checked
     // against the type it landed in, and each `println!`'s `printf` format is built.
-    if !finalize_body(&mut checked, &vars, diags, lints) {
+    drop(checker);
+    if !finalize_body(&mut checked, &vars, &generic, store, res, diags, lints) {
         return None;
     }
     Some(checked)
+}
+
+/// What a method lookup found: the one that applies, several that could, or none.
+enum Lookup {
+    Found(busty_resolve::Method, Vec<Ty>),
+    /// Several candidates, and whether the written arguments cannot tell them
+    /// apart (`true`): rustc's E0283 when nothing can settle the self type, E0034
+    /// when items differ but the name resolves to more than one.
+    Ambiguous(bool),
+    Missing,
 }
 
 impl<'a> Checker<'a> {
@@ -417,7 +482,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Resolve a path that names a type, printing what failed when nothing does.
-    fn type_path(&mut self, segments: &[String], span: Span) -> Option<DefId> {
+    fn type_path_of(&mut self, segments: &[String], span: Span) -> Option<DefId> {
         match self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span) {
             Ok(def) => Some(def),
             Err(error) => {
@@ -455,11 +520,21 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// One open generic argument, and the span of the call that left it open.
+    fn fresh_generic(&mut self, span: Span) -> Ty {
+        self.generic.push((None, span));
+        Ty::GenVar((self.generic.len() - 1) as u32)
+    }
+
     /// The type a variable stands for right now, following the chain its
     /// unification wrote.
     fn representative(&self, ty: Ty) -> Ty {
         match ty {
             Ty::IntVar(i) | Ty::FloatVar(i) => match self.vars[i as usize].bound {
+                Some(bound) => self.representative(bound),
+                None => ty,
+            },
+            Ty::GenVar(i) => match self.generic[i as usize].0 {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
@@ -476,6 +551,36 @@ impl<'a> Checker<'a> {
             // A diverging expression takes any type: that is what lets
             // `if c { return 1 } else { 2 }` type.
             (Ty::Never, other) | (other, Ty::Never) => Some(other),
+            // An open generic argument unifies with whatever it meets: that is
+            // how `fn id<T>(x: T) -> T` called as `id(1)` settles T on the
+            // argument, and how an expected type settles it on the result.
+            // A reference to an open generic argument settles on the reference it
+            // meets: `&p` against `&T`.
+            (Ty::GenRef { var, mutable }, other) | (other, Ty::GenRef { var, mutable }) => {
+                let pointee = match other {
+                    Ty::Ref { def, mutable: mutability } if mutability == mutable => Ty::Adt(def),
+                    Ty::AppRef { app, mutable: mutability } if mutability == mutable => Ty::App(app),
+                    _ => return None,
+                };
+                match self.generic[var as usize].0 {
+                    // Already settled: the pointee has to agree with what the
+                    // variable holds, and the *reference* is what the two types
+                    // agree on — returning the pointee here typed a borrow as the
+                    // thing it borrowed.
+                    Some(bound) => self.unify(bound, pointee).map(|_| other),
+                    None => {
+                        self.generic[var as usize].0 = Some(pointee);
+                        Some(other)
+                    }
+                }
+            }
+            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic[i as usize].0 {
+                Some(bound) => self.unify(bound, other),
+                None => {
+                    self.generic[i as usize].0 = Some(other);
+                    Some(other)
+                }
+            },
             (Ty::IntVar(i), Ty::IntVar(j)) => match i == j {
                 true => Some(a),
                 false => {
@@ -512,7 +617,65 @@ impl<'a> Checker<'a> {
             (Ty::Unit, Ty::Unit) => Some(Ty::Unit),
             (Ty::Adt(a), Ty::Adt(b)) if a == b => Some(Ty::Adt(a)),
             (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if a == b && m == n => Some(Ty::Ref { def: a, mutable: m }),
-            _ => None,
+            // A reference to an instantiation that is still an application (`&w`
+            // before the body is finalised) and a reference to the clone it names
+            // are one type: the pointee is what has to agree, and it agrees under
+            // the general rule below.
+            (Ty::Ref { def, mutable: m }, Ty::AppRef { app, mutable: n }) if m == n => {
+                self.unify(Ty::Adt(def), Ty::App(app))?;
+                Some(a)
+            }
+            (Ty::AppRef { app, mutable: m }, Ty::Ref { def, mutable: n }) if m == n => {
+                self.unify(Ty::App(app), Ty::Adt(def))?;
+                Some(b)
+            }
+            (Ty::AppRef { app: x, mutable: m }, Ty::AppRef { app: y, mutable: n }) if m == n => {
+                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
+                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                if dx != dy || ax.len() != ay.len() {
+                    return None;
+                }
+                for (left, right) in ax.iter().zip(ay.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(a)
+            }
+            (Ty::App(x), Ty::AppRef { app: y, mutable: _ }) => {
+                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
+                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                if dx != dy || ax.len() != ay.len() {
+                    return None;
+                }
+                for (left, right) in ax.iter().zip(ay.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(b)
+            }
+            (Ty::AppRef { app: y, mutable: _ }, Ty::App(x)) => {
+                let (dx, ax) = self.res.apps.get(x as usize).cloned()?;
+                let (dy, ay) = self.res.apps.get(y as usize).cloned()?;
+                if dx != dy || ax.len() != ay.len() {
+                    return None;
+                }
+                for (left, right) in ax.iter().zip(ay.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(a)
+            }
+            // Two applications of one template agree when their arguments agree:
+            // `Pair<?0>` against `Pair<i64>` is what lets an expected type settle
+            // the open arguments of a literal.
+            (one, other) => {
+                let (def, args) = self.decompose(one)?;
+                let (other_def, other_args) = self.decompose(other)?;
+                if def != other_def || args.len() != other_args.len() {
+                    return None;
+                }
+                for (left, right) in args.iter().zip(other_args.iter()) {
+                    self.unify(*left, *right)?;
+                }
+                Some(one)
+            }
         }
     }
 
@@ -522,6 +685,7 @@ impl<'a> Checker<'a> {
         match self.representative(ty) {
             Ty::IntVar(_) => IntTy::I32.name().to_owned(),
             Ty::FloatVar(_) => "f64".to_owned(),
+            Ty::GenVar(_) => "{generic}".to_owned(),
             other => self.res.ty_name(other),
         }
     }
@@ -582,7 +746,9 @@ impl<'a> Checker<'a> {
     fn move_out(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
-            Ty::Adt(_) => {
+            // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
+            // moves the wrapper exactly as a plain struct's method does.
+            Ty::Adt(_) | Ty::App(_) => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -610,9 +776,91 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    /// One named or indexed field of a struct: its LLVM slot and its type.
-    fn field_slot(&mut self, def: DefId, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
-        let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
+    /// The instantiation a template and a tuple of arguments name, or `None` with
+    /// the reason reported: an infinite type (`E0072`), a chain that never ends, or
+    /// an argument that breaks one of the template's bounds (`E0277`).
+    fn instantiate_checked(&mut self, template: DefId, args: &[Ty], span: Span) -> Option<DefId> {
+        for (arg, bound) in self.res.broken_bounds(template, args) {
+            let trait_name = self.res.trait_name(self.store, bound);
+            let arg_name = self.res.ty_name(arg);
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+            );
+            return None;
+        }
+        match self.res.instantiate(self.store, template, args) {
+            Some(clone) => Some(clone),
+            None => {
+                busty_resolve::report_instantiation_failure(self.store, self.res, template, span, self.diags);
+                None
+            }
+        }
+    }
+
+    /// The type a name in type position stands for: `Self` in a method body, a
+    /// parameter of the body's own item, or a type this crate declares.
+    fn type_path(&mut self, name: &str, span: Span) -> Result<Ty, ()> {
+        if name == "Self" {
+            return match self.self_ty {
+                Some(self_ty) => Ok(self_ty),
+                None => {
+                    self.diags.error(Code::SELF_OUTSIDE_IMPL, span, "can't use `Self` outside of an impl or trait");
+                    Err(())
+                }
+            };
+        }
+        if let Some(ty) = self.param_ty(name) {
+            return Ok(ty);
+        }
+        match self.res.lookup_type(self.store, self.module, name) {
+            Some(def) => Ok(Ty::Adt(def)),
+            None => {
+                self.diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope"));
+                Err(())
+            }
+        }
+    }
+
+    /// The template a type names and the arguments its fields are written in:
+    /// `('Pair', [i32])` for `Pair<i32>`, and no arguments for a primitive.
+    fn decompose(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
+        self.res.decompose(ty)
+    }
+
+
+    fn adt(&self, def: DefId) -> Option<AdtDef> {
+        self.res.adt(def).cloned()
+    }
+
+    fn sig_of(&self, def: DefId) -> Option<FnSig> {
+        self.res.sig(def).cloned()
+    }
+
+    fn layout_index(&self, def: DefId, variant: u32, field: u32) -> Option<u32> {
+        self.res.layout(def).and_then(|layout| layout.llvm_index(variant, field))
+    }
+
+    /// The type a generic parameter of the *body's own item* stands for under
+    /// this instantiation.
+    fn param_ty(&self, name: &str) -> Option<Ty> {
+        let index = self.res.params(self.owner).iter().position(|param| param.name == name)?;
+        self.subst.get(index).copied()
+    }
+
+    /// One field of a type this crate declares: its LLVM slot and its type, with
+    /// the type's own instantiation substituted in.
+    fn field_of(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
+        let Some((def, args)) = self.decompose(ty) else {
+            self.diags.error(
+                Code::NO_FIELD,
+                span,
+                format!("no field `{}` on type `{}`", field.describe(), self.shown(ty)),
+            );
+            return Err(());
+        };
+        let Some(adt) = self.adt(def) else { return Err(()) };
         if adt.kind != AdtKind::Struct {
             self.diags.error(
                 Code::NO_FIELD,
@@ -637,10 +885,9 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
-        let Some(llvm) = self.res.layout(def).and_then(|layout| layout.llvm_index(0, index)) else {
-            return Err(());
-        };
-        Ok((llvm, adt.variants[0].fields[index as usize].ty))
+        let Some(llvm) = self.layout_index(def, 0, index) else { return Err(()) };
+        let ty = self.res.subst_shape(adt.variants[0].fields[index as usize].ty, &args);
+        Ok((llvm, ty))
     }
 
     /// Whether an expression names a place a reference or a write can start from.
@@ -844,21 +1091,78 @@ impl<'a> Checker<'a> {
             TySrc::Int(int) => Some(Ty::Int(*int)),
             TySrc::Float(float) => Some(Ty::Float(*float)),
             TySrc::Bool => Some(Ty::Bool),
-            TySrc::Named(name) => match self.lookup_type(name) {
-                Some(def) => Some(Ty::Adt(def)),
+            TySrc::Named(name) if name == "Self" => match self.self_ty {
+                Some(self_ty) => Some(self_ty),
                 None => {
+                    self.diags.error(
+                        Code::SELF_OUTSIDE_IMPL,
+                        span,
+                        "can't use `Self` outside of an impl or trait",
+                    );
+                    None
+                }
+            },
+            TySrc::Path(segments) => match self.type_path_of(segments, span) {
+                Some(def) => Some(Ty::Adt(def)),
+                None => None,
+            },
+            TySrc::Named(name) => {
+                // A parameter of the item this body belongs to stands for the
+                // instantiation's argument, which is what makes a generic body
+                // check as the concrete program it becomes.
+                if let Some(ty) = self.param_ty(name) {
+                    return Some(ty);
+                }
+                match self.res.lookup_type(self.store, self.module, name) {
+                    Some(def) => {
+                        let expected = self.res.params(def).len();
+                        if expected > 0 {
+                            self.diags.error(
+                                Code::GENERIC_ARGS,
+                                span,
+                                format!("missing generics for struct `{name}`: expected {expected} generic argument, found 0"),
+                            );
+                            return None;
+                        }
+                        Some(Ty::Adt(def))
+                    }
+                    None => {
+                        self.diags.error(
+                            Code::TYPE_NOT_FOUND,
+                            span,
+                            format!("cannot find type `{name}` in this scope"),
+                        );
+                        None
+                    }
+                }
+            }
+            TySrc::App { name, args } => {
+                let Some(def) = self.res.lookup_type(self.store, self.module, name) else {
                     self.diags.error(
                         Code::TYPE_NOT_FOUND,
                         span,
                         format!("cannot find type `{name}` in this scope"),
                     );
-                    None
+                    return None;
+                };
+                let expected = self.res.params(def).len();
+                if expected != args.len() {
+                    self.diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!(
+                            "wrong number of type arguments for `{name}`: expected {expected}, found {}",
+                            args.len()
+                        ),
+                    );
+                    return None;
                 }
-            },
-            TySrc::Path(segments) => match self.type_path(segments, span) {
-                Some(def) => Some(Ty::Adt(def)),
-                None => None,
-            },
+                let mut concrete = Vec::with_capacity(args.len());
+                for arg in args {
+                    concrete.push(self.ty_of(arg, span)?);
+                }
+                self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+            }
             TySrc::Ref { mutable, of } => match self.ty_of_ref(of, span) {
                 Some(def) => Some(Ty::Ref { def, mutable: *mutable }),
                 None => None,
@@ -1024,6 +1328,18 @@ impl<'a> Checker<'a> {
                 None => Err(()),
             };
         }
+        // `Self { … }` is a literal of the type the block is implementing for.
+        if path.len() == 1 && path[0] == "Self" {
+            let Some((def, _inst)) = self.self_ty.and_then(|ty| self.decompose(ty)) else {
+                self.diags.error(
+                    Code::SELF_OUTSIDE_IMPL,
+                    span,
+                    "can't use `Self` outside of an impl or trait",
+                );
+                return Err(());
+            };
+            return Ok((def, 0));
+        }
         if let Some((name, qualifier)) = path.split_last() {
             if let Some(def) = self.try_type_path(qualifier, span) {
                 match self.variant_of(def, name) {
@@ -1032,7 +1348,7 @@ impl<'a> Checker<'a> {
                         self.diags.error(
                             Code::NO_METHOD,
                             span,
-                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(def)),
+                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(Ty::Adt(def))),
                         );
                         return Err(());
                     }
@@ -1096,11 +1412,30 @@ impl<'a> Checker<'a> {
             // `Shape::Circle(…)` is a constructor and `Point::new(…)` an
             // associated function; both are reached through a type, wherever the
             // type's path starts.
+            if qualifier.len() == 1 && qualifier[0] == "Self" {
+                let Some(self_ty) = self.self_ty else {
+                    self.diags.error(
+                        Code::SELF_OUTSIDE_IMPL,
+                        callee_span,
+                        "can't use `Self` outside of an impl or trait",
+                    );
+                    return Err(());
+                };
+                return self.check_assoc_on(self_ty, "Self", item, callee_span, args, span);
+            }
+            // `T::method(…)` where `T` is a generic parameter: the parameter stands
+            // for one concrete type at this instantiation, and the call resolves
+            // through it like any other type's.
+            if qualifier.len() == 1 {
+                if let Some(ty) = self.param_ty(&qualifier[0]) {
+                    return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, span);
+                }
+            }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
                 if let Some(variant) = self.variant_of(def, item) {
-                    return self.check_variant_ctor(def, variant, args, span);
+                    return self.check_variant_ctor(def, Vec::new(), variant, args, span);
                 }
-                return self.check_assoc_call(def, item, callee_span, args, span);
+                return self.check_assoc_on(Ty::Adt(def), &qualifier.join("::"), item, callee_span, args, span);
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
             // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
@@ -1114,7 +1449,7 @@ impl<'a> Checker<'a> {
                     // where a function of that name exists, the call is that
                     // function's, exactly as the bare spelling does it.
                     Some((AdtKind::Struct, true)) => {
-                        return self.check_variant_ctor(def, 0, args, span);
+                        return self.check_variant_ctor(def, Vec::new(), 0, args, span);
                     }
                     Some((AdtKind::Struct, false)) => {
                         // A value of that path decides: a function of the same name
@@ -1160,7 +1495,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 };
                 let checked = self.check_args(&sig, args, span)?;
-                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, args: checked } });
+                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst: Vec::new(), args: checked } });
             }
             // A path that names a private type is that type's privacy error, not
             // "cannot find value": rustc reports the constructor of a private tuple
@@ -1200,7 +1535,7 @@ impl<'a> Checker<'a> {
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
             if adt.kind == AdtKind::Struct && adt.variants[0].tuple {
-                return self.check_variant_ctor(def, 0, args, span);
+                return self.check_variant_ctor(def, Vec::new(), 0, args, span);
             }
             // A braced struct or an enum is not a constructor, so `x()` may still be
             // a call of a function of that name — a type and a function may share
@@ -1243,12 +1578,38 @@ impl<'a> Checker<'a> {
             self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
             return Err(());
         };
-        let Some(sig) = self.res.sig(def).cloned() else {
+        let Some(sig) = self.sig_of(def) else {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
         };
-        let checked = self.check_args(&sig, args, span)?;
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, args: checked } })
+        let (sig, checked, inst) = self.bind_generics(&sig, def, args, span)?;
+        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
+    }
+
+    /// Check a call's arguments and settle its generic arguments: one open generic
+    /// per parameter, substituted into the signature the arguments are checked
+    /// against, so `fn twice<T>(x: T) -> T` unifies T with the argument's type — and
+    /// with the type the caller's expectation asks of the result.
+    fn bind_generics(
+        &mut self,
+        sig: &FnSig,
+        def: DefId,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
+        let params = self.res.params(def).to_vec();
+        if params.is_empty() {
+            let checked = self.check_args(sig, args, span)?;
+            return Ok((sig.clone(), checked, Vec::new()));
+        }
+        let inst: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
+        let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
+        for param in &sig.params {
+            shape.params.push(self.res.subst_shape(*param, &inst));
+        }
+        shape.ret = self.res.subst_shape(sig.ret, &inst);
+        let checked = self.check_args(&shape, args, span)?;
+        Ok((shape, checked, inst))
     }
 
     /// A call's arguments against a signature: arity first (rustc's E0061), then
@@ -1298,29 +1659,95 @@ impl<'a> Checker<'a> {
         adt.variants.iter().position(|variant| variant.name == name).map(|i| i as u32)
     }
 
-    /// `Point::new(…)`: an associated function, which is a function in this
-    /// build's tables with a self type and no receiver.
-    fn check_assoc_call(
+    /// `Point::new(…)` or `Shape::Circle(…)`: an associated item reached through a
+    /// type. `self_ty` is the type the path names, which may be a template with its
+    /// arguments still open — that is what makes `Pair::new(1, 2)` an inference.
+    fn check_assoc_on(
         &mut self,
-        self_def: DefId,
-        name: &str,
+        self_ty: Ty,
+        type_name: &str,
+        item: &str,
         callee_span: Span,
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
-        let Some(method) = self.res.method(self_def, name) else {
+        let (def, inst) = match self.decompose(self_ty) {
+            Some((def, inst)) => (def, inst),
+            None => {
+                self.diags.error(
+                    Code::NO_METHOD,
+                    callee_span,
+                    format!("no function or associated item named `{item}` found for `{type_name}` in the current scope"),
+                );
+                return Err(());
+            }
+        };
+        if let Some(variant) = self.variant_of(def, item) {
+            return self.check_variant_ctor(def, inst, variant, args, span);
+        }
+        // An associated function is a candidate with no receiver; a method reached
+        // through `::` is rustc's "it is a method and needs a receiver".
+        let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
+            Lookup::Found(method, inst) => (method, inst),
+            Lookup::Ambiguous(undetermined) => {
+                // The written arguments can still pick one: rustc resolves the call
+                // by the impl whose signature they satisfy.
+                let fitting = self.candidates_by_args(self_ty, item, args, callee_span, false);
+                // More than one trait provides this name to this type, and rustc
+                // says so whatever the arguments fit: the item is ambiguous before
+                // the call is even checked.
+                let mut traits: Vec<Option<DefId>> = self
+                    .res
+                    .candidates(self_ty, item)
+                    .iter()
+                    .filter(|method| method.receiver.is_none())
+                    .map(|method| method.trait_def)
+                    .collect();
+                traits.sort_unstable();
+                traits.dedup();
+                match (traits.len(), fitting.len()) {
+                    (1, 1) => (fitting.into_iter().next().expect("one fitting candidate"), Vec::new()),
+                    _ => {
+                        let (code, message) = if undetermined && traits.len() <= 1 && traits.first().is_some_and(|t| t.is_some()) {
+                            (
+                                Code::AMBIGUOUS_SELF_TYPE,
+                                format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
+                            )
+                        } else {
+                            (
+                                Code::MULTIPLE_APPLICABLE,
+                                format!("multiple applicable items in scope: `{item}` is defined by more than one impl of `{type_name}`"),
+                            )
+                        };
+                        self.diags.error(code, callee_span, message);
+                        return Err(());
+                    }
+                }
+            }
+            Lookup::Missing => {
+            // An associated constant used as a call is not callable, and a name
+            // that is not there is rustc's E0599 either way.
+            if self.res.const_by_name(self_ty, item).is_some() {
+                self.diags.error(
+                    Code::NOT_CALLABLE,
+                    callee_span,
+                    format!("expected function, found associated constant `{type_name}::{item}`"),
+                );
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_METHOD,
                 callee_span,
                 format!(
-                    "no function or associated item named `{name}` found for {} in the current scope",
-                    self.res.type_kind_name(self_def)
+                    "no function or associated item named `{item}` found for {} in the current scope",
+                    self.res.type_kind_name(self_ty)
                 ),
             );
             return Err(());
+            }
         };
-        if !self.res.method_visible(method, self.module) {
-            self.diags.error(Code::PRIVATE_METHOD, callee_span, format!("method `{name}` is private"));
+        if !self.res.method_visible(&method, self.module) {
+            self.diags.error(Code::PRIVATE_METHOD, callee_span, format!("method `{item}` is private"));
             return Err(());
         }
         if method.receiver.is_some() {
@@ -1328,27 +1755,243 @@ impl<'a> Checker<'a> {
                 Code::NO_METHOD,
                 callee_span,
                 format!(
-                    "no function or associated item named `{name}` found for {} in the current scope: it is a method and needs a receiver",
-                    self.res.type_kind_name(self_def)
+                    "no function or associated item named `{item}` found for {} in the current scope: it is a method and needs a receiver",
+                    self.res.type_kind_name(self_ty)
                 ),
             );
             return Err(());
         }
-        let sig = method.sig.clone();
+        let inst = self.instance_of(&method, self_ty, span);
+        let sig = self.shape_of_sig(&method.sig, &inst);
         let checked = self.check_args(&sig, args, span)?;
-        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, args: checked } })
+        Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
+    }
+
+    /// The method `name` on `ty` that applies, with the instantiation it is called
+    /// at. A candidate applies when its self type unifies with the receiver *and*
+    /// its own parameters' bounds hold for what they bound to — a blanket
+    /// `impl<T: Show> Show for Wrap<T>` covers `Wrap<A>` and not `Wrap<i64>`, which
+    /// is the same question coherence asks and the one rustc's selection asks.
+    fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
+        let mut candidates: Vec<busty_resolve::Method> = self
+            .res
+            .candidates(ty, name)
+            .into_iter()
+            .filter(|method| method.receiver.is_some() == needs_receiver)
+            .collect();
+        if candidates.is_empty() {
+            return Lookup::Missing;
+        }
+        if self.is_bare_template(ty) {
+            // A bare template name carries no arguments to settle an impl's
+            // parameters with: `Outer::pick(0)` names `Outer`, and two impls of one
+            // trait on two instantiations of it are then two answers. rustc refuses
+            // that rather than choosing by declaration order.
+            let inherent: Vec<busty_resolve::Method> = candidates.iter().filter(|m| m.trait_def.is_none()).cloned().collect();
+            match inherent.len() {
+                1 => {
+                    let method = inherent.into_iter().next().expect("one inherent candidate");
+                    let inst = self.instance_of(&method, ty, span);
+                    return Lookup::Found(method, inst);
+                }
+                0 if candidates.len() == 1 => {
+                    let method = candidates.remove(0);
+                    let inst = self.instance_of(&method, ty, span);
+                    return Lookup::Found(method, inst);
+                }
+                _ => {
+                    // Whether the written arguments could have picked one: with one
+                    // signature they cannot, and the self type is what is missing.
+                    let same = candidates.iter().all(|method| {
+                        method.sig.params == candidates[0].sig.params && method.receiver == candidates[0].receiver
+                    });
+                    return Lookup::Ambiguous(same);
+                }
+            }
+        }
+        let mut applies: Vec<busty_resolve::Method> = Vec::new();
+        for method in candidates.drain(..) {
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let fits = self.candidate_fits(&method, ty, span);
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+            if fits {
+                applies.push(method);
+            }
+        }
+        // An inherent method wins over a trait method of the same name. Two trait
+        // methods of different traits on one type are rustc's E0034, not a choice.
+        let chosen = match applies.iter().find(|method| method.trait_def.is_none()) {
+            Some(method) => method.clone(),
+            None => match applies.len() {
+                0 => return Lookup::Missing,
+                1 => applies[0].clone(),
+                _ => return Lookup::Ambiguous(false),
+            },
+        };
+        // The winner's bindings are kept: unifying an impl's self type against the
+        // receiver is also what settles an open receiver argument, so `Pair::new(3,
+        // 4).sum()` dispatches at `Pair<i64>` rather than at whatever a fresh open
+        // argument defaults to.
+        let fits = self.candidate_fits(&chosen, ty, span);
+        debug_assert!(fits, "the chosen candidate applies");
+        let inst = self.instance_of(&chosen, ty, span);
+        Lookup::Found(chosen, inst)
+    }
+
+    /// The candidates whose parameters the written arguments fit, checked
+    /// speculatively: rustc resolves `S::join(S { v: 1i64 }, …)` to the impl whose
+    /// signature those arguments satisfy, so a bare type name with two impls is not
+    /// automatically ambiguous. Each attempt's diagnostics and inference state are
+    /// taken back, so only the winners survive.
+    fn candidates_by_args(&mut self, ty: Ty, name: &str, args: &[ExprTree], span: Span, needs_receiver: bool) -> Vec<busty_resolve::Method> {
+        let mut fitting = Vec::new();
+        for method in self.res.candidates(ty, name) {
+            if method.receiver.is_some() != needs_receiver {
+                continue;
+            }
+            // Only a trait impl's item is reachable this way: rustc resolves a bare
+            // type name through the arguments to pick a *trait* impl, and treats two
+            // inherent impls of one name as E0034 whatever the arguments say.
+            if method.trait_def.is_none() {
+                continue;
+            }
+            let mark = self.diags.checkpoint();
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let saved_locals = self.locals.clone();
+            let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+            let shape = self.shape_of_sig(&method.sig, &vars);
+            let mut ok = shape.params.len() == args.len();
+            if ok {
+                for (arg, param) in args.iter().zip(shape.params.iter()) {
+                    if self.check_expr(arg, Some(*param)).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            self.diags.rewind(mark);
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+            self.locals = saved_locals;
+            if ok {
+                fitting.push(method);
+            }
+        }
+        fitting
+    }
+
+    /// A type with every variable inside it followed: `Cell<?0>` where `?0` is
+    /// `Wrap<i64>` reads as `Cell<Wrap<i64>>`, so a bound over it is a question
+    /// about that type rather than about a variable.
+    fn settled(&mut self, ty: Ty) -> Ty {
+        match self.representative(ty) {
+            Ty::App(id) => match self.res.apps.get(id as usize).cloned() {
+                Some((def, args)) => {
+                    let args: Vec<Ty> = args.into_iter().map(|arg| self.settled(arg)).collect();
+                    self.res.app(def, args)
+                }
+                None => ty,
+            },
+            Ty::Adt(def) => match self.res.instance(def).cloned() {
+                Some(row) => {
+                    let args: Vec<Ty> = row.args.iter().map(|arg| self.settled(*arg)).collect();
+                    self.res.app(row.template, args)
+                }
+                None => ty,
+            },
+            Ty::Ref { def, mutable } => match self.res.instance(def).cloned() {
+                Some(row) => {
+                    let args: Vec<Ty> = row.args.iter().map(|arg| self.settled(*arg)).collect();
+                    match self.res.app(row.template, args) {
+                        Ty::App(app) => Ty::AppRef { app, mutable },
+                        other => other,
+                    }
+                }
+                None => ty,
+            },
+            other => other,
+        }
+    }
+
+    /// Whether a candidate applies to `ty`: its self type unifies with the receiver
+    /// and its own parameters' bounds hold for the types they took.
+    fn candidate_fits(&mut self, method: &busty_resolve::Method, ty: Ty, span: Span) -> bool {
+        if method.impl_params.is_empty() {
+            // An impl with no parameters is one type, and it applies to that type
+            // and no other: `impl Show for Wrap<bool>` is not a candidate for a
+            // `Wrap<i64>` receiver.
+            return self.unify(ty, method.self_ty).is_some();
+        }
+        let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        let expected = self.res.subst_shape(method.self_ty, &vars);
+        if self.unify(ty, expected).is_none() {
+            return false;
+        }
+        let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
+        self.res.bounds_hold(&method.impl_params, &resolved)
+    }
+
+    /// Whether this type is a template named without its arguments — `Outer` rather
+    /// than `Outer<i64>`. A concrete struct is an `Adt` too, and must not be read as
+    /// something with no arguments to settle.
+    fn is_bare_template(&self, ty: Ty) -> bool {
+        match self.res.decompose(self.representative(ty)) {
+            Some((def, args)) => args.is_empty() && !self.res.params(def).is_empty(),
+            None => false,
+        }
+    }
+
+    /// The instantiation arguments a call uses: one open generic per impl parameter,
+    /// settled by unifying the impl's self type against the receiver. A body that
+    /// names a bare template (`Outer::wrap(7)`) has nothing to settle them with, so
+    /// they stay open and the written arguments settle them.
+    fn instance_of(&mut self, method: &busty_resolve::Method, self_ty: Ty, span: Span) -> Vec<Ty> {
+        if method.impl_params.is_empty() {
+            return Vec::new();
+        }
+        let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        if self.is_bare_template(self_ty) {
+            return vars;
+        }
+        let expected = self.res.subst_shape(method.self_ty, &vars);
+        let _ = self.unify(self_ty, expected);
+        vars
+    }
+
+    /// A signature with its impl parameters substituted: the shape a call's
+    /// arguments are checked against.
+    fn shape_of_sig(&mut self, sig: &FnSig, inst: &[Ty]) -> FnSig {
+        let mut params = Vec::with_capacity(sig.params.len());
+        for param in &sig.params {
+            params.push(self.res.subst_shape(*param, inst));
+        }
+        let ret = self.res.subst_shape(sig.ret, inst);
+        FnSig { params, ret }
     }
 
     /// A struct literal or an enum-variant constructor's arguments, positionally
-    /// against the variant's fields.
+    /// against the variant's fields. `inst` is the instantiation the type is being
+    /// built at, open generics included.
     fn check_variant_ctor(
         &mut self,
         def: DefId,
+        mut inst: Vec<Ty>,
         variant: u32,
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
-        let Some(field_tys) = self.variant_field_tys(def, variant) else {
+        // A construction with nothing to infer from starts one open generic per
+        // parameter: `Pair { a: 1, b: 2 }` settles them on the fields.
+        let expected = self.res.params(def).len();
+        if expected == 0 {
+            inst.clear();
+        } else if inst.len() != expected {
+            inst = (0..expected).map(|_| self.fresh_generic(span)).collect();
+        }
+        let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else {
             refusal(self.diags, span, "constructing this type");
             return Err(());
         };
@@ -1419,15 +2062,20 @@ impl<'a> Checker<'a> {
         for (arg, ty) in args.iter().zip(field_tys) {
             fields.push(self.check_expr(arg, Some(ty))?);
         }
-        Ok(TExpr { ty: Ty::Adt(def), span, kind: TExprKind::Struct { def, variant: Some(variant), fields } })
+        Ok(TExpr {
+            ty: self.res.app(def, inst.clone()),
+            span,
+            kind: TExprKind::Struct { def, inst, variant: Some(variant), fields },
+        })
     }
 
     fn variant_name(&self, def: DefId, variant: u32) -> Option<String> {
         self.res.adt(def)?.variants.get(variant as usize).map(|v| v.name.clone())
     }
 
-    fn variant_field_tys(&self, def: DefId, variant: u32) -> Option<Vec<Ty>> {
-        self.res.adt(def)?.variants.get(variant as usize).map(|v| v.fields.iter().map(|f| f.ty).collect())
+    fn variant_field_tys(&mut self, def: DefId, inst: &[Ty], variant: u32) -> Option<Vec<Ty>> {
+        let fields: Vec<Ty> = self.res.adt(def)?.variants.get(variant as usize)?.fields.iter().map(|f| f.ty).collect();
+        Some(fields.into_iter().map(|ty| self.res.subst_shape(ty, inst)).collect())
     }
 
     /// A method call: resolve through the receiver's type, check the receiver
@@ -1456,33 +2104,49 @@ impl<'a> Checker<'a> {
             _ => (self.check_expr(receiver, None)?, None),
         };
         let receiver_ty = self.representative(receiver_expr.ty);
-        let self_def = match receiver_ty {
-            Ty::Adt(def) => def,
-            Ty::Ref { def, .. } => def,
-            other => {
+        // The receiver's own type is what the method is looked up on: a reference
+        // receiver is the pointee's type, an applied type its template.
+        let base_ty = match receiver_ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            other => other,
+        };
+        let (method, inst) = match self.applicable_method(base_ty, name, span, true) {
+            Lookup::Found(method, inst) => (method, inst),
+            Lookup::Ambiguous(undetermined) => {
+                let (code, message) = if undetermined {
+                    (
+                        Code::AMBIGUOUS_SELF_TYPE,
+                        format!(
+                            "type annotations needed: `{name}` on {} names more than one impl and nothing here picks one",
+                            self.res.type_kind_name(base_ty)
+                        ),
+                    )
+                } else {
+                    (
+                        Code::MULTIPLE_APPLICABLE,
+                        format!(
+                            "multiple applicable items in scope: `{name}` is defined by more than one impl of {}",
+                            self.res.type_kind_name(base_ty)
+                        ),
+                    )
+                };
+                self.diags.error(code, name_span, message);
+                return Err(());
+            }
+            Lookup::Missing => {
                 self.diags.error(
                     Code::NO_METHOD,
                     name_span,
                     format!(
-                        "no method named `{name}` found for type `{}` in the current scope",
-                        self.shown(other)
+                        "no method named `{name}` found for {} in the current scope",
+                        self.res.type_kind_name(base_ty)
                     ),
                 );
                 return Err(());
             }
         };
-        let Some(method) = self.res.method(self_def, name) else {
-            self.diags.error(
-                Code::NO_METHOD,
-                name_span,
-                format!(
-                    "no method named `{name}` found for {} in the current scope",
-                    self.res.type_kind_name(self_def)
-                ),
-            );
-            return Err(());
-        };
-        if !self.res.method_visible(method, self.module) {
+        if !self.res.method_visible(&method, self.module) {
             self.diags.error(Code::PRIVATE_METHOD, name_span, format!("method `{name}` is private"));
             return Err(());
         }
@@ -1492,21 +2156,22 @@ impl<'a> Checker<'a> {
                 name_span,
                 format!(
                     "no method named `{name}` found for {} in the current scope: it is an associated function and needs `::`",
-                    self.res.type_kind_name(self_def)
+                    self.res.type_kind_name(base_ty)
                 ),
             );
             return Err(());
         };
+        let shape = self.shape_of_sig(&method.sig, &inst);
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
         // arguments are checked against.
-        let args_sig = FnSig { params: method.sig.params.iter().skip(1).copied().collect(), ret: method.sig.ret };
+        let args_sig = FnSig { params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
         let callee = method.def;
         let (receiver_expr, autoref) = match receiver_ty {
             // A reference receiver passes straight through when the method takes
             // one; a by-value method reached through a reference would move the
             // referent out, which rustc refuses (E0507) and this build cannot emit.
-            Ty::Ref { mutable, .. } => match kind {
+            Ty::Ref { mutable, .. } | Ty::AppRef { mutable, .. } => match kind {
                 busty_syntax::ReceiverKind::Value => {
                     self.diags.error(
                         Code::MOVE_OUT_OF_REF,
@@ -1559,7 +2224,11 @@ impl<'a> Checker<'a> {
             },
         };
         let checked = self.check_args(&args_sig, args, span)?;
-        Ok(TExpr { ty: args_sig.ret, span, kind: TExprKind::MethodCall { callee, receiver: Box::new(receiver_expr), autoref, args: checked } })
+        Ok(TExpr {
+            ty: args_sig.ret,
+            span,
+            kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver_expr), autoref, args: checked },
+        })
     }
 
     /// A place, with its projections and its type. `write` says whether the use
@@ -1576,23 +2245,18 @@ impl<'a> Checker<'a> {
             ExprKind::Field { base, field, field_span } => {
                 let (mut place, base_ty) = self.check_place(base)?;
                 let mut base_ty = self.representative(base_ty);
-                if let Ty::Ref { def, .. } = base_ty {
-                    place.projections.push(TProjection::Deref);
-                    base_ty = Ty::Adt(def);
-                }
-                let Ty::Adt(def) = base_ty else {
-                    self.diags.error(
-                        Code::NO_FIELD,
-                        *field_span,
-                        format!(
-                            "no field `{}` on type `{}`",
-                            field.describe(),
-                            self.shown(base_ty)
-                        ),
-                    );
-                    return Err(());
+                base_ty = match base_ty {
+                    Ty::Ref { def, .. } => {
+                        place.projections.push(TProjection::Deref);
+                        Ty::Adt(def)
+                    }
+                    Ty::AppRef { app, .. } => {
+                        place.projections.push(TProjection::Deref);
+                        Ty::App(app)
+                    }
+                    other => other,
                 };
-                let (llvm, ty) = self.field_slot(def, field, *field_span)?;
+                let (llvm, ty) = self.field_of(base_ty, field, *field_span)?;
                 place.projections.push(TProjection::Field(llvm));
                 Ok((place, ty))
             }
@@ -1627,31 +2291,32 @@ impl<'a> Checker<'a> {
         let mut through_shared = false;
         let mut projections = Vec::new();
         for field in &place.fields {
-            if let Ty::Ref { def, mutable } = self.representative(ty) {
-                writable = mutable;
-                if !mutable {
-                    through_shared = true;
+            // A dereference is one projection whether the pointee is an
+            // instantiation that is still an application or the clone it names.
+            match self.representative(ty) {
+                Ty::Ref { def, mutable } => {
+                    writable = mutable;
+                    if !mutable {
+                        through_shared = true;
+                    }
+                    projections.push(TProjection::Deref);
+                    ty = Ty::Adt(def);
                 }
-                projections.push(TProjection::Deref);
-                ty = Ty::Adt(def);
+                Ty::AppRef { app, mutable } => {
+                    writable = mutable;
+                    if !mutable {
+                        through_shared = true;
+                    }
+                    projections.push(TProjection::Deref);
+                    ty = Ty::App(app);
+                }
+                _ => {}
             }
-            let Ty::Adt(def) = self.representative(ty) else {
-                self.diags.error(
-                    Code::NO_FIELD,
-                    place.span,
-                    format!("no field `{}` on type `{}`", field.describe(), self.shown(ty)),
-                );
+            let Some((def, _inst)) = self.decompose(self.representative(ty)) else {
+                refusal(self.diags, place.span, "a field read on a type this build cannot decompose");
                 return Err(());
             };
-            let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
-            if adt.kind != AdtKind::Struct {
-                self.diags.error(
-                    Code::NO_FIELD,
-                    place.span,
-                    format!("no field `{}` on type `{}`", field.describe(), adt.name),
-                );
-                return Err(());
-            }
+            let Some(adt) = self.adt(def) else { return Err(()) };
             let Some(index) = adt.field_index(0, field) else {
                 self.diags.error(
                     Code::NO_FIELD,
@@ -1668,10 +2333,8 @@ impl<'a> Checker<'a> {
                 );
                 return Err(());
             }
-            let Some(llvm) = self.res.layout(def).and_then(|layout| layout.llvm_index(0, index)) else {
-                return Err(());
-            };
-            ty = adt.variants[0].fields[index as usize].ty;
+            let (llvm, field_ty) = self.field_of(self.representative(ty), field, place.span)?;
+            ty = field_ty;
             projections.push(TProjection::Field(llvm));
         }
         let written = write_text(place);
@@ -1754,8 +2417,12 @@ impl<'a> Checker<'a> {
         // rustc's default binding mode derefs a reference scrutinee, so the
         // patterns see the type behind it and a scalar payload still copies.
         let whole_ty = self.representative(scrutinee.ty);
+        // A reference scrutinee is read through, whether it points at the clone an
+        // instantiation names or at the template an open application is: the
+        // patterns match the variants of the declaration either way.
         let (scrutinee_ty, deref) = match whole_ty {
             Ty::Ref { def, .. } => (Ty::Adt(def), true),
+            Ty::AppRef { app, .. } => (Ty::App(app), true),
             other => (other, false),
         };
         if arms.is_empty() {
@@ -1900,7 +2567,7 @@ impl<'a> Checker<'a> {
     fn is_copy(&self, local: LocalId) -> bool {
         matches!(
             self.representative(self.locals[local as usize].ty),
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Ref { .. }
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::GenRef { .. }
         )
     }
 
@@ -2053,7 +2720,8 @@ impl<'a> Checker<'a> {
             },
             PatTree::Variant { path, path_span, args, parens } => {
                 let name = path.last().cloned().unwrap_or_default();
-                let Ty::Adt(def) = scrutinee_ty else {
+                let decomposed = self.decompose(scrutinee_ty);
+                let Some((def, inst)) = decomposed else {
                     // A variant path against a value that is not an enum: rustc
                     // reads the path as naming the enum and reports the mismatch —
                     // unless the path names nothing, in which case that is the error
@@ -2181,13 +2849,17 @@ impl<'a> Checker<'a> {
                         None => self.diags.error(
                             Code::NO_METHOD,
                             *path_span,
-                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(def)),
+                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(Ty::Adt(def))),
                         ),
                     }
                     return Err(());
                 };
-                let Some(field_tys) = self.variant_field_tys(def, variant) else { return Err(()) };
-                let declared = self.res.adt(def).and_then(|adt| adt.variants.get(variant as usize)).cloned();
+                if path.len() > 2 {
+                    refusal(self.diags, *path_span, "a qualified variant path");
+                    return Err(());
+                }
+                let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else { return Err(()) };
+                let declared = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).cloned());
                 let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
                 let named = declared.as_ref().is_some_and(|variant| variant.named);
                 if named {
@@ -2286,6 +2958,12 @@ impl<'a> Checker<'a> {
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
         let all = covered.iter().any(|cover| matches!(cover, Cover::All));
+        // An instantiation that is still an application names the declaration its
+        // variants come from, the same way the clone does.
+        let scrutinee_ty = match self.decompose(scrutinee_ty) {
+            Some((def, _)) => Ty::Adt(def),
+            None => scrutinee_ty,
+        };
         match scrutinee_ty {
             _ if all => Ok(()),
             Ty::Adt(def) => {
@@ -2392,7 +3070,14 @@ impl<'a> Checker<'a> {
                     // refused by name rather than read as a type.
                     let (name, qualifier) = segments.split_last().expect("a path has a segment");
                     let (def, name) = (qualifier.join("::"), name.clone());
-                    if self.try_type_path(qualifier, span).is_none() {
+                    // `Self::K` is a path qualified by the impl's own type: the
+                    // constant lives on the type the block is implementing for.
+                    let qualified = if qualifier.len() == 1 && qualifier[0] == "Self" {
+                        self.self_ty.and_then(|ty| self.decompose(ty).map(|(def, _)| def))
+                    } else {
+                        self.try_type_path(qualifier, span)
+                    };
+                    if qualified.is_none() {
                         let written = segments.join("::");
                         if let Some(value) = self.try_value_path(segments, span) {
                             // A unit struct is a value under any spelling; a function
@@ -2406,7 +3091,7 @@ impl<'a> Checker<'a> {
                                         .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
                                 if unit {
                                     let ty = Ty::Adt(value);
-                                    let kind = TExprKind::Struct { def: value, variant: Some(0), fields: Vec::new() };
+                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst: Vec::new(), fields: Vec::new() };
                                     return Ok(TExpr { ty, span, kind });
                                 }
                             }
@@ -2432,26 +3117,71 @@ impl<'a> Checker<'a> {
                         }
                         // Nothing at all: the qualifier's own error is the one to
                         // print, with the code the resolver gave it.
-                        self.type_path(qualifier, span);
+                        self.type_path_of(qualifier, span);
                         return Err(());
                     }
-                    let Some(adt_def) = self.try_type_path(qualifier, span) else {
+                    let Some(adt_def) = qualified else {
                         return Err(());
                     };
+                    let path_ty = Ty::Adt(adt_def);
                     let Some(variant) = self.variant_of(adt_def, &name) else {
+                        // An associated constant is a value: `Point::N` is the
+                        // folded initialiser, at the constant's own type.
+                        let candidates = self.res.const_candidates(path_ty, &name);
+                        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|constant| constant.trait_def).collect();
+                        owners.sort_unstable();
+                        owners.dedup();
+                        if candidates.len() > 1 && owners.len() > 1 {
+                            self.diags.error(
+                                Code::MULTIPLE_APPLICABLE,
+                                span,
+                                format!("multiple applicable items in scope: `{def}::{name}` is defined by more than one trait"),
+                            );
+                            return Err(());
+                        }
+                        if candidates.len() > 1 {
+                            // Two impls provide this constant and the path names
+                            // neither: that is rustc's E0283, not the first one
+                            // written.
+                            self.diags.error(
+                                Code::AMBIGUOUS_SELF_TYPE,
+                                span,
+                                format!("type annotations needed: `{def}::{name}` is defined by more than one impl"),
+                            );
+                            return Err(());
+                        }
+                        if let Some(constant) = self.res.const_by_name(path_ty, &name).cloned() {
+                            let (ty, kind) = match constant.value {
+                                busty_resolve::ConstVal::Int(value) => (constant.ty, TExprKind::Int(value)),
+                                busty_resolve::ConstVal::Float(value) => (constant.ty, TExprKind::Float(value)),
+                                busty_resolve::ConstVal::Bool(value) => (constant.ty, TExprKind::Bool(value)),
+                            };
+                            return Ok(TExpr { ty, span, kind });
+                        }
                         // `Point::new` used as a value is a function pointer.
-                        if self.res.method(adt_def, &name).is_some() {
+                        if self.res.any_named(path_ty, &name) {
                             refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
                             return Err(());
                         }
                         self.diags.error(
                             Code::NO_METHOD,
                             span,
-                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(adt_def)),
+                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(path_ty)),
                         );
                         return Err(());
                     };
-                    let Some(fields) = self.variant_field_tys(adt_def, variant) else { return Err(()) };
+                    // A generic enum's unit variant says nothing about its
+                    // arguments, so one open generic per parameter is what the
+                    // expected type or the fallback settles.
+                    let params = self.res.params(adt_def).len();
+                    let mut inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+                        Some(Some((want, args))) if want == adt_def && args.len() == params => args,
+                        _ => (0..params).map(|_| self.fresh_generic(span)).collect(),
+                    };
+                    if inst.len() != params {
+                        inst = (0..params).map(|_| self.fresh_generic(span)).collect();
+                    }
+                    let Some(fields) = self.variant_field_tys(adt_def, &inst, variant) else { return Err(()) };
                     // `E::A` is a value only when `A` was declared without
                     // parentheses; `A()` is a constructor with zero fields, which is
                     // a function item.
@@ -2473,7 +3203,7 @@ impl<'a> Checker<'a> {
                         );
                         return Err(());
                     }
-                    (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, variant: Some(variant), fields: Vec::new() })
+                    (self.res.app(adt_def, inst.clone()), TExprKind::Struct { def: adt_def, inst, variant: Some(variant), fields: Vec::new() })
                 } else {
                     let name = segments.first().cloned().unwrap_or_default();
                     if let Some(local) = self.lookup_local(&name) {
@@ -2506,7 +3236,7 @@ impl<'a> Checker<'a> {
                             );
                             return Err(());
                         }
-                        (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, variant: None, fields: Vec::new() })
+                        (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, inst: Vec::new(), variant: None, fields: Vec::new() })
                     } else {
                         let _ = self.local_of(&name, span)?;
                         return Err(());
@@ -2522,19 +3252,12 @@ impl<'a> Checker<'a> {
                     // base's value is read once and the field out of that.
                     let base = self.check_expr(base, None)?;
                     let base_ty = self.representative(base.ty);
-                    let (def, deref) = match base_ty {
-                        Ty::Adt(def) => (def, false),
-                        Ty::Ref { def, .. } => (def, true),
-                        other => {
-                            self.diags.error(
-                                Code::NO_FIELD,
-                                *field_span,
-                                format!("no field `{}` on type `{}`", field.describe(), self.shown(other)),
-                            );
-                            return Err(());
-                        }
+                    let (base_ty, deref) = match base_ty {
+                        Ty::Ref { def, .. } => (Ty::Adt(def), true),
+                        Ty::AppRef { app, .. } => (Ty::App(app), true),
+                        other => (other, false),
                     };
-                    let (index, ty) = self.field_slot(def, field, *field_span)?;
+                    let (index, ty) = self.field_of(base_ty, field, *field_span)?;
                     (ty, TExprKind::ReadField { base: Box::new(base), deref, index })
                 }
             }
@@ -2547,15 +3270,23 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let (place, ty) = self.check_place(inner)?;
-                let Ty::Adt(def) = self.representative(ty) else {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!("a reference to `{}` (only a `&T` to a struct or an enum is a type here)", self.shown(ty)),
-                    );
-                    return Err(());
+                let referent = self.representative(ty);
+                let borrowed = match referent {
+                    Ty::Adt(def) => Ty::Ref { def, mutable: *mutable },
+                    // A place whose instantiation is still open: the borrow's type
+                    // is settled when the body is finalised and the arguments are
+                    // known, which is why it is carried as an applied reference.
+                    Ty::App(app) => Ty::AppRef { app, mutable: *mutable },
+                    other => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("a reference to `{}` (only a `&T` to a struct or an enum is a type here)", self.shown(other)),
+                        );
+                        return Err(());
+                    }
                 };
-                if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                if matches!(borrowed_pointee(borrowed), Some(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
                     refusal(
                         self.diags,
                         span,
@@ -2566,12 +3297,27 @@ impl<'a> Checker<'a> {
                 if *mutable {
                     self.check_place_can_write(&place, inner.span)?;
                 }
-                (Ty::Ref { def, mutable: *mutable }, TExprKind::Borrow { place, mutable: *mutable })
+                (borrowed, TExprKind::Borrow { place, mutable: *mutable })
             }
             ExprKind::StructLit { path, fields, .. } => {
                 let (def, variant) = self.struct_lit_target(path, span)?;
                 let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
                 let Some(variant_def) = adt.variants.get(variant as usize).cloned() else { return Err(()) };
+                // The instantiation this literal builds: the expected type's
+                // arguments when it names this same template, and one open generic
+                // per parameter otherwise.
+                let param_count = self.res.params(def).len();
+                let mut inst = match expected.map(|ty| self.decompose(self.representative(ty))) {
+                    Some(Some((want, args))) if want == def && args.len() == param_count => args,
+                    _ => (0..param_count).map(|_| self.fresh_generic(span)).collect(),
+                };
+                if inst.len() != param_count {
+                    inst = (0..param_count).map(|_| self.fresh_generic(span)).collect();
+                }
+                let mut variant_def = variant_def;
+                for field in &mut variant_def.fields {
+                    field.ty = self.res.subst_shape(field.ty, &inst);
+                }
                 // Every initialiser against the variant's own fields, in
                 // declaration order: a missing field is E0063, an unknown one
                 // E0560, a repeated one E0062 — rustc's three.
@@ -2636,7 +3382,7 @@ impl<'a> Checker<'a> {
                     AdtKind::Struct => None,
                     AdtKind::Enum => Some(variant),
                 };
-                (Ty::Adt(def), TExprKind::Struct { def, variant: variant_kind, fields: checked })
+                (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
             }
             ExprKind::Unary(op, inner) => {
                 let inner = self.check_expr(inner, None)?;
@@ -2892,7 +3638,15 @@ impl<'a> Checker<'a> {
 /// Resolve every inference variable, range-check every literal, and build each
 /// `println!`'s `printf` format. Returns `false` with a diagnostic when a literal
 /// does not fit the type it landed in.
-fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, lints: busty_diag::Lints) -> bool {
+fn finalize_body(
+    body: &mut CheckedBody,
+    vars: &[VarCell],
+    generic: &[(Option<Ty>, Span)],
+    store: &mut Store,
+    res: &mut Resolution,
+    diags: &mut Diags,
+    lints: busty_diag::Lints,
+) -> bool {
     // What each binding is known to hold, for the two errors rustc reports at
     // compile time: `let a: i8 = 100; let b: i8 = 100; a + b` is rustc's
     // `arithmetic_overflow`, and `let d = 0; 10 / d` is its `unconditional_panic`.
@@ -2900,16 +3654,45 @@ fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, li
     let values = vec![None; body.locals.len()];
     let bools = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
-    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints };
+    let mut ctx = Finalize {
+        vars,
+        generic,
+        store,
+        res,
+        diags,
+        ok: true,
+        values,
+        bools,
+        mutable,
+        reachable: true,
+        lints,
+        reported: Vec::new(),
+        span: Span::DUMMY,
+    };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
+    for param in &mut body.sig.params {
+        *param = ctx.resolve(*param);
+    }
+    body.sig.ret = ctx.resolve(body.sig.ret);
     ctx.block(&mut body.block);
+    body.ty = ctx.resolve(body.ty);
     ctx.ok
 }
 
 struct Finalize<'a> {
     vars: &'a [VarCell],
+    /// The generic arguments each call site left open, and where it left them.
+    generic: &'a [(Option<Ty>, Span)],
+    store: &'a mut Store,
+    res: &'a mut Resolution,
+    /// The generic variables already reported, so one unresolved call is one
+    /// E0282 rather than one per place its type was read.
+    reported: Vec<u32>,
+    /// The expression being walked, which is the span a materialisation that
+    /// cannot be built is reported at.
+    span: Span,
     diags: &'a mut Diags,
     ok: bool,
     /// The value of each binding the folder knows, by `LocalId`.
@@ -2940,17 +3723,131 @@ impl Finalize<'_> {
                 Some(bound) => self.representative(bound),
                 None => ty,
             },
+            Ty::GenVar(i) => match self.generic[i as usize].0 {
+                Some(bound) => self.representative(bound),
+                None => ty,
+            },
             other => other,
         }
     }
 
     /// The concrete type a variable stands for: rustc's fallback is `i32` for an
-    /// unconstrained integer and `f64` for an unconstrained float.
-    fn resolve(&self, ty: Ty) -> Ty {
+    /// unconstrained integer and `f64` for an unconstrained float, and a generic
+    /// argument still open at the end of its body has no fallback at all — that is
+    /// E0282, and guessing would compile a program rustc refuses.
+    ///
+    /// An applied type whose arguments are now settled becomes the instantiation
+    /// it names: this is the step where `Pair<?0>` turns into the clone codegen has
+    /// a layout for.
+    fn resolve(&mut self, ty: Ty) -> Ty {
         match self.representative(ty) {
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
+            Ty::GenVar(index) => {
+                if !self.reported.contains(&index) {
+                    self.reported.push(index);
+                    let span = self.generic.get(index as usize).map(|(_, span)| *span).unwrap_or(Span::DUMMY);
+                    self.diags.error(
+                        Code::TYPE_ANNOTATION_NEEDED,
+                        span,
+                        "type annotations needed: a generic argument is not determined by this call's arguments or its expected type",
+                    );
+                    self.ok = false;
+                }
+                Ty::Int(IntTy::I32)
+            }
+            Ty::App(id) => {
+                let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+                let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
+                for (arg, bound) in self.res.broken_bounds(def, &args) {
+                    let trait_name = self.res.trait_name(self.store, bound);
+                    let arg_name = self.res.ty_name(arg);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        self.span,
+                        format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+                    );
+                    self.ok = false;
+                    return ty;
+                }
+                match self.res.instantiate(self.store, def, &args) {
+                    Some(clone) => Ty::Adt(clone),
+                    None => {
+                        busty_resolve::report_instantiation_failure(self.store, self.res, def, self.span, self.diags);
+                        self.ok = false;
+                        ty
+                    }
+                }
+            }
+            Ty::GenRef { var, mutable } => match self.resolve(Ty::GenVar(var)) {
+                Ty::Adt(def) => Ty::Ref { def, mutable },
+                // The parameter settled on an instantiation that is still an
+                // application: build it, and the reference is to the clone.
+                Ty::App(id) => {
+                    let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+                    let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
+                    match self.res.instantiate(self.store, def, &args) {
+                        Some(clone) => Ty::Ref { def: clone, mutable },
+                        None => ty,
+                    }
+                }
+                other => {
+                    if self.ok {
+                        let name = self.res.ty_name(other);
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            Span::DUMMY,
+                            format!("a reference to `{name}` is not a type this build has"),
+                        );
+                        self.ok = false;
+                    }
+                    ty
+                }
+            },
+            Ty::AppRef { app, mutable } => {
+                let Some((def, args)) = self.res.apps.get(app as usize).cloned() else { return ty };
+                let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
+                match self.res.instantiate(self.store, def, &args) {
+                    Some(clone) => Ty::Ref { def: clone, mutable },
+                    None => ty,
+                }
+            }
             other => other,
+        }
+    }
+
+    /// Settle one call site's generic arguments and rewrite its callee to the
+    /// instantiation they name, checking every bound on the way. A call whose
+    /// argument does not satisfy a bound is rustc's E0277 at that call.
+    fn instantiate_callee(&mut self, callee: &mut DefId, inst: &mut Vec<Ty>, span: Span) {
+        if inst.is_empty() {
+            return;
+        }
+        let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
+        let params = self.res.params(*callee).to_vec();
+        for (param, arg) in params.iter().zip(args.iter()) {
+            for bound in &param.bounds {
+                if !self.res.implements(*arg, *bound) {
+                    let trait_name = self.res.trait_name(self.store, *bound);
+                    let arg_name = self.res.ty_name(*arg);
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!("the trait bound `{arg_name}: {trait_name}` is not satisfied"),
+                    );
+                    self.ok = false;
+                }
+            }
+        }
+        match self.res.instantiate(self.store, *callee, &args) {
+            Some(def) => {
+                *callee = def;
+                inst.clear();
+            }
+            None => {
+                busty_resolve::report_instantiation_failure(self.store, self.res, *callee, span, self.diags);
+                self.ok = false;
+            }
         }
     }
 
@@ -3168,6 +4065,7 @@ impl Finalize<'_> {
     }
 
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
+        self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
         match &mut expr.kind {
             TExprKind::Int(value) => {
@@ -3297,7 +4195,8 @@ impl Finalize<'_> {
                     }
                 }
             }
-            TExprKind::Call { args, .. } => {
+            TExprKind::Call { callee, inst, args } => {
+                self.instantiate_callee(callee, inst, expr.span);
                 for arg in args {
                     self.expr(arg, false);
                 }
@@ -3305,12 +4204,24 @@ impl Finalize<'_> {
             TExprKind::Assign { value, .. } => self.expr(value, false),
             TExprKind::Read { .. } | TExprKind::Borrow { .. } => {}
             TExprKind::ReadField { base, .. } => self.expr(base, false),
-            TExprKind::Struct { fields, .. } => {
+            TExprKind::Struct { def, inst, fields, .. } => {
+                if !inst.is_empty() {
+                    let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
+                    match self.res.instantiate(self.store, *def, &args) {
+                        Some(clone) => *def = clone,
+                        None => {
+                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, expr.span, self.diags);
+                            self.ok = false;
+                        }
+                    }
+                    inst.clear();
+                }
                 for field in fields {
                     self.expr(field, false);
                 }
             }
-            TExprKind::MethodCall { receiver, args, .. } => {
+            TExprKind::MethodCall { callee, inst, receiver, args, .. } => {
+                self.instantiate_callee(callee, inst, expr.span);
                 self.expr(receiver, false);
                 for arg in args {
                     self.expr(arg, false);
@@ -3426,6 +4337,14 @@ impl Finalize<'_> {
 
 
 /// A place as the source wrote it, for a diagnostic.
+/// The def a reference points at, when it points at one.
+fn borrowed_pointee(ty: Ty) -> Option<DefId> {
+    match ty {
+        Ty::Ref { def, .. } => Some(def),
+        _ => None,
+    }
+}
+
 fn write_text(place: &busty_syntax::PlaceTree) -> String {
     let mut text = place.base.clone();
     for field in &place.fields {
