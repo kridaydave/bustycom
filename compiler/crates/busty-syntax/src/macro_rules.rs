@@ -210,20 +210,28 @@ impl Definition {
 
     /// Expand one invocation whose tokens are already stripped of the delimiter
     /// the program wrote around them.
-    pub fn expand(&self, tokens: TokenStream) -> Result<TokenStream, Failure> {
+    /// Expand one invocation. `invocation` is this expansion's serial number in
+    /// the crate: it is what makes the names a transcriber binds unique per
+    /// expansion, so two expansions in one function cannot capture each other.
+    pub fn expand(&self, tokens: TokenStream, invocation: u64) -> Result<TokenStream, Failure> {
         let arms = self.arms.as_ref().map_err(|message| Failure::Unsupported(message.clone()))?;
         let found: Vec<TokenTree> = tokens.into_iter().collect();
         let mut expected = Vec::new();
         for arm in arms {
             expected.push(arm.written.clone());
             let Some(bindings) = match_sequence(&arm.matcher, &found) else { continue };
-            // Hygiene first: a local this arm writes and a name the invocation
-            // writes would be one name here and two in rustc.
-            if let Some(name) = hygiene_clash(&arm.transcriber, &bindings) {
+            // A binding this arm writes in a *pattern* is resolved by name here, so
+            // a call whose tokens write the same name would capture it: refused
+            // rather than compiled wrong. A `let` or a parameter is renamed below,
+            // which is what rustc's hygiene does for the same names.
+            if let Some(name) = pattern_clash(&arm.transcriber, &bindings) {
                 return Err(Failure::Hygiene { name });
             }
+            let mut renamed = Renamer::new(invocation);
+            let mut scope = Vec::new();
+            let transcriber = renamed.rewrite(&arm.transcriber, &mut scope);
             let mut out = Vec::new();
-            transcribe(&arm.transcriber, &bindings, &mut out)?;
+            transcribe(&transcriber, &bindings, &mut out)?;
             return Ok(out.into_iter().collect());
         }
         Err(Failure::NoRule { expected, found: found.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ") })
@@ -405,8 +413,42 @@ fn is_repeat_delimiter(delimiter: Delimiter) -> bool {
 /// Match a matcher sequence against tokens, first arm first, and return what its
 /// metavariables bound.
 fn match_sequence(items: &[Matcher], tokens: &[TokenTree]) -> Option<Bindings> {
-    let (bindings, end) = match_from(items, tokens, 0, &Bindings::new())?;
+    let (bindings, end) = match_from(items, tokens, 0, &Bindings::new(), None)?;
     (end == tokens.len()).then_some(bindings)
+}
+
+/// Where a fragment may end, given what has to match after it: only a position
+/// where the token that follows *can* be the one the rest of the matcher wants is
+/// worth asking `syn` about. Without this a repetition of `expr` fragments asks for
+/// every shorter range at every element — cubic in the element count, measured at
+/// 192 s for 2,000 arguments.
+fn candidate_ends(rest: &[Matcher], tokens: &[TokenTree], pos: usize, follow: Option<&TokenTree>) -> Vec<usize> {
+    let mut ends = Vec::new();
+    match rest.first() {
+        Some(Matcher::Token(wanted)) => {
+            for end in pos + 1..=tokens.len() {
+                if end == tokens.len() || token_matches(wanted, &tokens[end]) {
+                    ends.push(end);
+                }
+            }
+        }
+        Some(_) => {
+            // A fragment, a group or a repetition after this fragment: any
+            // boundary could be where it starts, so every length is a candidate.
+            ends.extend((pos + 1..=tokens.len()).rev());
+        }
+        None => match follow {
+            Some(wanted) => {
+                for end in pos + 1..=tokens.len() {
+                    if end == tokens.len() || token_matches(wanted, &tokens[end]) {
+                        ends.push(end);
+                    }
+                }
+            }
+            None => ends.push(tokens.len()),
+        },
+    }
+    ends
 }
 
 /// Match `items` against `tokens[pos..]`, returning the bindings and where the
@@ -414,13 +456,19 @@ fn match_sequence(items: &[Matcher], tokens: &[TokenTree]) -> Option<Bindings> {
 /// iterations a repetition took: a fragment takes the longest range that parses
 /// and still leaves the rest of the matcher with a match, and a repetition takes
 /// the most iterations that do.
-fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bindings) -> Option<(Bindings, usize)> {
+fn match_from(
+    items: &[Matcher],
+    tokens: &[TokenTree],
+    pos: usize,
+    bindings: &Bindings,
+    follow: Option<&TokenTree>,
+) -> Option<(Bindings, usize)> {
     let Some((head, rest)) = items.split_first() else { return Some((bindings.clone(), pos)) };
     match head {
         Matcher::Token(pattern) => {
             let found = tokens.get(pos)?;
             token_matches(pattern, found).then(|| ())?;
-            match_from(rest, tokens, pos + 1, bindings)
+            match_from(rest, tokens, pos + 1, bindings, follow)
         }
         Matcher::Group { delim, items } => {
             let Some(TokenTree::Group(found)) = tokens.get(pos) else { return None };
@@ -428,28 +476,28 @@ fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bi
                 return None;
             }
             let inside: Vec<TokenTree> = found.stream().into_iter().collect();
-            let (bound, end) = match_from(items, &inside, 0, bindings)?;
+            let (bound, end) = match_from(items, &inside, 0, bindings, None)?;
             (end == inside.len()).then(|| ())?;
-            match_from(rest, tokens, pos + 1, &bound)
+            match_from(rest, tokens, pos + 1, &bound, follow)
         }
         Matcher::Fragment { name, kind } => {
             // A `tt`, `ident` or `lifetime` is one token tree and a `literal` is
-            // one or two, so their candidate lengths are known; asking `syn` for
-            // every shorter range as well would make matching quadratic in the
-            // number of tokens a repetition carries.
-            let lengths: Vec<usize> = match kind {
-                Fragment::Tt | Fragment::Ident | Fragment::Lifetime => vec![1],
-                Fragment::Literal => vec![2, 1],
-                _ => (1..=tokens.len() - pos).rev().collect(),
+            // one or two, so their candidate lengths are known. A parsed fragment
+            // takes any range, but only a range that ends where the rest of the
+            // matcher can pick up is worth asking `syn` about: without that filter
+            // a repetition of `expr` fragments is cubic in its element count.
+            let ends: Vec<usize> = match kind {
+                Fragment::Tt | Fragment::Ident | Fragment::Lifetime => vec![pos + 1],
+                Fragment::Literal => vec![pos + 2, pos + 1],
+                _ => candidate_ends(rest, tokens, pos, follow),
             };
-            for length in lengths {
-                let end = pos + length;
-                if end > tokens.len() || !kind.accepts(&tokens[pos..end]) {
+            for end in ends {
+                if end > tokens.len() || end <= pos || !kind.accepts(&tokens[pos..end]) {
                     continue;
                 }
                 let mut bound = bindings.clone();
                 bound.insert(name.clone(), Binding::Tokens(tokens[pos..end].to_vec()));
-                if let Some(found) = match_from(rest, tokens, end, &bound) {
+                if let Some(found) = match_from(rest, tokens, end, &bound, follow) {
                     return Some(found);
                 }
             }
@@ -468,7 +516,10 @@ fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bi
             let mut ends: Vec<usize> = vec![pos];
             let mut at = pos;
             loop {
-                let Some((bound, end)) = match_from(inner, tokens, at, &Bindings::new()) else { break };
+                // Inside a repetition the element is followed by the repetition's
+                // separator, or by whatever follows the repetition itself.
+                let element_follow = sep.as_ref().or(follow);
+                let Some((bound, end)) = match_from(inner, tokens, at, &Bindings::new(), element_follow) else { break };
                 if end == at {
                     break;
                 }
@@ -494,68 +545,11 @@ fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bi
                 for (name, taken) in &iterations {
                     bound.insert(name.clone(), Binding::Seq(taken[..count].to_vec()));
                 }
-                if let Some(found) = match_from(rest, tokens, ends[count], &bound) {
+                if let Some(found) = match_from(rest, tokens, ends[count], &bound, follow) {
                     return Some(found);
                 }
             }
             None
-        }
-    }
-}
-
-/// The names a transcriber binds as locals: a `let` pattern's names, a `fn`'s
-/// parameters, and the pattern side of every `match` arm. These are the names
-/// rustc's hygiene keeps apart from the call site's, so one of them written in a
-/// transcriber and the same name written by the invocation is a case this build
-/// cannot expand correctly. Item names, paths and operators are not in the set:
-/// rustc does not separate those either.
-fn transcriber_bindings(items: &[Transcriber], names: &mut Vec<String>) {
-    let mut at = 0usize;
-    while at < items.len() {
-        match &items[at] {
-            Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
-                // `let [mut] <pattern> [: ty] = …`: the pattern runs to the type
-                // annotation or the initializer.
-                let run = (at + 1..items.len())
-                    .find(|index| matches!(items.get(*index), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' || p.as_char() == '=' || p.as_char() == ';'))
-                    .unwrap_or(items.len());
-                pattern_names(&items[at + 1..run], names);
-                at = run.max(at + 1);
-            }
-            Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
-                // `fn name[<generics>](params)`: the first parenthesis group after
-                // the name is the parameter list.
-                let params = (at + 1..items.len())
-                    .find(|index| matches!(items.get(*index), Some(Transcriber::Group { delim: Delimiter::Parenthesis, .. })));
-                if let Some(index) = params {
-                    if let Some(Transcriber::Group { items: inside, .. }) = items.get(index) {
-                        let mut start = 0usize;
-                        while start < inside.len() {
-                            let end = (start..inside.len())
-                                .find(|cursor| matches!(inside.get(*cursor), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ','))
-                                .unwrap_or(inside.len());
-                            let colon = (start..end)
-                                .find(|cursor| matches!(inside.get(*cursor), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':'))
-                                .unwrap_or(end);
-                            pattern_names(&inside[start..colon], names);
-                            start = end + 1;
-                        }
-                    }
-                    at = index + 1;
-                } else {
-                    at += 1;
-                }
-            }
-            Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
-                arm_patterns(inside, names);
-                transcriber_bindings(inside, names);
-                at += 1;
-            }
-            Transcriber::Group { items, .. } | Transcriber::Repeat { items, .. } => {
-                transcriber_bindings(items, names);
-                at += 1;
-            }
-            _ => at += 1,
         }
     }
 }
@@ -674,16 +668,36 @@ fn collect_idents(tokens: &[TokenTree], names: &mut Vec<String>) {
     }
 }
 
-/// The first name this expansion would have to be hygienic about, if there is one.
-fn hygiene_clash(items: &[Transcriber], bindings: &Bindings) -> Option<String> {
+/// The first name a transcriber binds in a *pattern* that the invocation's own
+/// tokens also write, if there is one. `let` names and parameters are renamed
+/// instead (see [`Renamer`]); a pattern binding cannot be renamed here without
+/// rewriting the arm it belongs to, so that one shape is refused rather than
+/// resolved to the wrong name.
+fn pattern_clash(items: &[Transcriber], bindings: &Bindings) -> Option<String> {
     let mut written = Vec::new();
-    transcriber_bindings(items, &mut written);
+    arm_pattern_names(items, &mut written);
     if written.is_empty() {
         return None;
     }
     let mut invoked = Vec::new();
     bound_identifiers(bindings, &mut invoked);
     written.into_iter().find(|name| invoked.contains(name))
+}
+
+/// The names every `match` arm in this transcriber binds in its pattern.
+fn arm_pattern_names(items: &[Transcriber], names: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
+                arm_patterns(inside, names);
+                arm_pattern_names(inside, names);
+            }
+            Transcriber::Group { items: inside, .. } | Transcriber::Repeat { items: inside, .. } => {
+                arm_pattern_names(inside, names)
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Every metavariable a matcher sequence binds, repetitions included.
@@ -796,6 +810,132 @@ fn token_matches(pattern: &TokenTree, found: &TokenTree) -> bool {
     }
 }
 
+/// The names a transcriber writes are def-site names in rustc: a `let` binding or
+/// a parameter it introduces is a *different* name from the caller's `x`, so the
+/// two do not shadow each other. This build resolves by name, so the names a
+/// transcriber binds are renamed per expansion — `x` becomes `x` plus this
+/// expansion's serial number — which keeps the two apart for the resolver that
+/// comes after. A name from a metavariable is never touched: those are the
+/// caller's tokens and must resolve where the call was written.
+struct Renamer {
+    invocation: u64,
+    fresh: usize,
+}
+
+impl Renamer {
+    fn new(invocation: u64) -> Renamer {
+        Renamer { invocation, fresh: 0 }
+    }
+
+    fn name(&mut self, written: &proc_macro2::Ident) -> proc_macro2::Ident {
+        self.fresh += 1;
+        let fresh = format!("{written}__macro{}_{}", self.invocation, self.fresh);
+        proc_macro2::Ident::new(&fresh, written.span())
+    }
+
+    /// Rewrite a transcriber, renaming every name it binds and every use of one,
+    /// scope by scope: a brace group is a scope, and a repetition is transparent
+    /// because it splices into the scope around it.
+    fn rewrite(&mut self, items: &[Transcriber], scope: &mut Vec<(String, String)>) -> Vec<Transcriber> {
+        let depth = scope.len();
+        let mut out = Vec::with_capacity(items.len());
+        let mut at = 0usize;
+        while at < items.len() {
+            match &items[at] {
+                Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
+                    out.push(items[at].clone());
+                    at += 1;
+                    if let Some(Transcriber::Token(TokenTree::Ident(word))) = items.get(at) {
+                        if word == "mut" {
+                            out.push(items[at].clone());
+                            at += 1;
+                        }
+                    }
+                    if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(at) {
+                        let fresh = self.name(name);
+                        scope.push((name.to_string(), fresh.to_string()));
+                        out.push(Transcriber::Token(TokenTree::Ident(fresh)));
+                        at += 1;
+                    }
+                }
+                Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
+                    out.push(items[at].clone());
+                    at += 1;
+                    if let Some(item @ Transcriber::Token(TokenTree::Ident(_))) = items.get(at) {
+                        out.push(item.clone());
+                        at += 1;
+                    }
+                    // The parameter list is the first parenthesis group after the
+                    // name; the body follows it in this same sequence, so a
+                    // parameter stays in scope for the rest of the walk.
+                    if let Some(index) = (at..items.len())
+                        .find(|index| matches!(items.get(*index), Some(Transcriber::Group { delim: Delimiter::Parenthesis, .. })))
+                    {
+                        if let Some(Transcriber::Group { delim, items: inside }) = items.get(index) {
+                            let mut params = Vec::with_capacity(inside.len());
+                            let mut cursor = 0usize;
+                            while cursor < inside.len() {
+                                let item = &inside[cursor];
+                                if let Transcriber::Token(TokenTree::Ident(word)) = item {
+                                    let colon = matches!(inside.get(cursor + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':');
+                                    if colon && word != "mut" && word != "self" {
+                                        let fresh = self.name(word);
+                                        scope.push((word.to_string(), fresh.to_string()));
+                                        params.push(Transcriber::Token(TokenTree::Ident(fresh)));
+                                        cursor += 1;
+                                        continue;
+                                    }
+                                }
+                                params.push(item.clone());
+                                cursor += 1;
+                            }
+                            while at < index {
+                                out.push(items[at].clone());
+                                at += 1;
+                            }
+                            out.push(Transcriber::Group { delim: *delim, items: params });
+                            at = index + 1;
+                        }
+                    }
+                }
+                Transcriber::Token(TokenTree::Ident(word)) => {
+                    let renamed =
+                        scope.iter().rev().find(|(written, _)| written == &word.to_string()).map(|(_, fresh)| fresh.clone());
+                    match renamed {
+                        Some(fresh) => {
+                            out.push(Transcriber::Token(TokenTree::Ident(proc_macro2::Ident::new(&fresh, word.span()))))
+                        }
+                        None => out.push(items[at].clone()),
+                    }
+                    at += 1;
+                }
+                Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
+                    let mut inner = scope.clone();
+                    let rewritten = self.rewrite(inside, &mut inner);
+                    out.push(Transcriber::Group { delim: Delimiter::Brace, items: rewritten });
+                    at += 1;
+                }
+                Transcriber::Group { delim, items: inside } => {
+                    let rewritten = self.rewrite(inside, scope);
+                    out.push(Transcriber::Group { delim: *delim, items: rewritten });
+                    at += 1;
+                }
+                Transcriber::Repeat { items: inside, sep, op } => {
+                    let rewritten = self.rewrite(inside, scope);
+                    out.push(Transcriber::Repeat { items: rewritten, sep: sep.clone(), op: *op });
+                    at += 1;
+                }
+                other => {
+                    out.push(other.clone());
+                    at += 1;
+                }
+            }
+        }
+        scope.truncate(depth);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,7 +949,7 @@ mod tests {
     fn expand(src: &str, invocation: &str) -> Result<String, Failure> {
         let definition = definition(src);
         let tokens: TokenStream = invocation.parse().expect("the invocation tokenizes");
-        definition.expand(tokens).map(|out| out.to_string())
+        definition.expand(tokens, 0).map(|out| out.to_string())
     }
 
     #[test]
@@ -882,7 +1022,9 @@ mod tests {
             expand("macro_rules! m { ($p:pat) => { match v { $p => 1, _ => 0 } } }", "Some(x)").unwrap(),
             "match v { Some (x) => 1 , _ => 0 }"
         );
-        assert_eq!(expand("macro_rules! m { ($t:ty) => { let v: $t = 1; } }", "u8").unwrap(), "let v : u8 = 1 ;");
+        // The transcriber's own `v` is renamed per expansion: rustc's hygiene keeps
+        // it away from a `v` at the call site, and so does this.
+        assert_eq!(expand("macro_rules! m { ($t:ty) => { let v: $t = 1; } }", "u8").unwrap(), "let v__macro0_1 : u8 = 1 ;");
     }
 
     #[test]
@@ -900,7 +1042,7 @@ mod tests {
     #[test]
     fn a_fragment_specifier_this_build_lacks_is_named_rather_than_matched_wrongly() {
         let definition = definition("macro_rules! m { ($i:item) => { $i } }");
-        match definition.expand(TokenStream::new()) {
+        match definition.expand(TokenStream::new(), 0) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("`item`"), "{message}"),
             other => panic!("{other:?}"),
         }
@@ -915,7 +1057,7 @@ mod tests {
     #[test]
     fn dollar_crate_is_refused_by_name() {
         let definition = definition("macro_rules! m { () => { $crate::f() } }");
-        match definition.expand(TokenStream::new()) {
+        match definition.expand(TokenStream::new(), 0) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("$crate"), "{message}"),
             other => panic!("{other:?}"),
         }

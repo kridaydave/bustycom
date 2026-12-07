@@ -104,13 +104,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   again, so an item a macro writes is an ordinary item for every phase after it,
   and a statement arm may write several statements. What is *not* there is named
   here rather than left to be found:
-  - **No hygiene.** rustc gives a local written in a transcriber its own syntax
-    context, so a macro's `x` and the caller's `x` are different names. This build
-    resolves by name, so it refuses an expansion whose transcriber binds a local
-    (a `let` name or a `fn` parameter) that the invocation's own tokens also
-    write — `refusals/macro_hygiene.rs`, and `corpus/macros/hygiene.rs` is the
-    angle rustc accepts and this build declines. A transcriber that binds a name
-    the call never writes expands normally, which is every macro in the corpus.
+  - **Hygiene is a rename, and one shape is a refusal.** rustc gives a local
+    written in a transcriber its own syntax context, so a macro's `x` and the
+    caller's `x` are different names. This build renames the names a transcriber
+    binds — a `let` binding and a `fn` parameter — per expansion
+    (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
+    resolver that follows: `corpus/macros/hygiene` and `corpus/macros/shadow` are
+    the two programs that need it, and both print what rustc prints. What is not
+    renamed is a name bound in a *pattern* a transcriber writes, because renaming
+    it means rewriting the arm it belongs to; a call whose own tokens write that
+    name is refused by name instead (`refusals/macro_hygiene.rs`). The corpus
+    exercises both halves.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.

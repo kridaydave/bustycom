@@ -2439,7 +2439,7 @@ impl BuiltinExpansion {
                     // name rather than left as a module with no items.
                     match &mut item.data {
                         ItemData::Mod(tree) => match &mut tree.items {
-                            Some(nested) => self.expand_file(nested, diags),
+                            Some(nested) => self.expand_items(nested, diags, depth + 1),
                             None => diags.error(
                                 busty_diag::Code::UNSUPPORTED,
                                 item.span,
@@ -2520,7 +2520,7 @@ impl BuiltinExpansion {
             return None;
         }
         self.expanded += 1;
-        let expanded = match definition.expand(tokens) {
+        let expanded = match definition.expand(tokens, self.expanded as u64) {
             Ok(expanded) => expanded,
             Err(failure) => {
                 report_expansion(diags, name, at, failure);
@@ -2875,10 +2875,10 @@ fn one_line(tokens: &str) -> String {
 }
 
 #[cfg(feature = "syn-frontend")]
-impl Expand for BuiltinExpansion {
-    fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
-        // One pass in source order, so a definition is in scope for exactly the
-        // items after it and an invocation above its definition names nothing.
+impl BuiltinExpansion {
+    /// The item walk itself, with the chain of expansions that produced these
+    /// items: a module a macro wrote continues the chain rather than restarting it.
+    fn expand_items(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags, depth: usize) {
         let mut at = 0usize;
         while at < items.len() {
             match items[at].kind {
@@ -2889,7 +2889,7 @@ impl Expand for BuiltinExpansion {
                 }
                 ItemKind::MacroCall => {
                     let item = items[at].clone();
-                    let made = self.expand_item(&item, diags, 0);
+                    let made = self.expand_item(&item, diags, depth);
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
@@ -2900,7 +2900,7 @@ impl Expand for BuiltinExpansion {
                 ItemKind::Mod => {
                     if let ItemData::Mod(tree) = &mut items[at].data {
                         if let Some(nested) = &mut tree.items {
-                            self.expand_file(nested, diags);
+                            self.expand_items(nested, diags, depth);
                         }
                     }
                     at += 1;
@@ -2908,6 +2908,13 @@ impl Expand for BuiltinExpansion {
                 _ => at += 1,
             }
         }
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+impl Expand for BuiltinExpansion {
+    fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
+        self.expand_items(items, diags, 0)
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
@@ -3569,27 +3576,30 @@ mod tests {
     }
 
     #[test]
-    fn a_local_the_expansion_writes_and_the_call_writes_is_refused_not_confused() {
-        // rustc keeps the two `x`s apart by hygiene and prints 1. This build has
-        // none, so it refuses instead of printing 7.
-        let (_, diags) = expand_all(
-            "macro_rules! with_x { ($e:expr) => {{ let x = 7; $e }} }\nfn main() { let x = 1; println!(\"{}\", with_x!(x)); }\n",
+    fn a_local_the_expansion_writes_is_renamed_so_it_cannot_shadow_the_caller() {
+        // rustc keeps the two `x`s apart by hygiene and prints 1. This build
+        // renames the transcriber's `x` per expansion, so the caller's `x` is
+        // still 1 after the call.
+        let (items, diags) = expand_all(
+            "macro_rules! own { () => { let x = 100; } }\nfn main() { let x = 1; own!(); println!(\"{}\", x); }\n",
         );
-        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
-        assert!(message.contains("no macro hygiene"), "{message}");
-        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body_of(&items, "main");
+        let StmtForm::Let { name: shadowed, .. } = &body.stmts[1].form else { panic!("the expansion's `let`: {:?}", body.stmts[1]) };
+        assert_ne!(shadowed, "x", "the transcriber's binding is renamed, not the caller's name");
+        let StmtForm::Let { name: caller, .. } = &body.stmts[0].form else { panic!("the caller's `let`") };
+        assert_eq!(caller, "x", "the caller's own binding keeps its name");
     }
 
     #[test]
-    fn a_binding_the_expansion_writes_in_a_pattern_counts_as_a_local() {
-        // The arm binds `value`; the caller's expression names `value` too, and
-        // rustc's hygiene would resolve it at the call site. Refused, not resolved
-        // to the arm's binding.
-        let (_, diags) = expand_all(
-            "macro_rules! peek { ($e:expr, $body:expr) => { match $e { Slot::Filled(value) => $body, Slot::Empty => 0 } }; }\nfn main() { let value = 3; println!(\"{}\", peek!(Slot::Filled(1), value)); }\n",
+    fn a_transcriber_local_and_the_call_site_name_no_longer_collide() {
+        // The caller's `$e` is `x`; rustc resolves it at the call site (1), and so
+        // does this build now that the transcriber's `x` is renamed.
+        let (items, diags) = expand_all(
+            "macro_rules! with_x { ($e:expr) => {{ let x = 7; $e }} }\nfn main() { let x = 1; println!(\"{}\", with_x!(x)); }\n",
         );
-        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
-        assert!(message.contains("no macro hygiene") && message.contains("`value`"), "{message}");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        assert_eq!(body_of(&items, "main").stmts.len(), 2);
     }
 
     #[test]
