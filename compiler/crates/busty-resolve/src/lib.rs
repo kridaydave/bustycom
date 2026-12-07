@@ -1003,7 +1003,7 @@ fn resolve_leaf(
                 message: format!("module `{module_name}` is private"),
             });
         }
-        if vis_rank(vis) > vis_rank(&child.vis) {
+        if wider_than(res, vis, from, &child.vis, parent) {
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!(
@@ -1018,8 +1018,10 @@ fn resolve_leaf(
             });
         }
         let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
-        let defs = holders(res, store, parent, module_name, from);
-        return Ok((Target { module: Some(child.module), defs }, name));
+        // `{self}` names the module and nothing else: where a function shares the
+        // module's name, rustc still binds only the module, and `b()` is then
+        // "expected function, found module `b`".
+        return Ok((Target { module: Some(child.module), defs: Vec::new() }, name));
     }
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
@@ -1034,10 +1036,11 @@ fn resolve_leaf(
         if !res.visible(&child.vis, module, from) {
             return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
         }
-        // A re-export may not reach wider than the thing it re-exports: rustc's
-        // `E0365`, for any `use` visibility above the module's own — not only `pub`,
-        // because `pub(crate) use self::hidden as g` widens a private module too.
-        if vis_rank(vis) > vis_rank(&child.vis) {
+        // A re-export may not reach wider than the module it re-exports: rustc's
+        // `E0365`, decided by what the two visibilities reach rather than by the
+        // keyword — `pub(super)` on a module of a top-level module reaches the whole
+        // crate, so `pub(crate) use` of it widens nothing.
+        if wider_than(res, vis, from, &child.vis, module) {
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
@@ -1046,26 +1049,14 @@ fn resolve_leaf(
         if !res.visible(&child.vis, module, scope) {
             return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
         }
-        // A module may share its name with a function or a type, and one `use`
-        // binds both: returning only the module would make `x::f()` resolve and
-        // `x()` fail.
-        let defs = holders(res, store, module, last, from);
-        for def in &defs {
-            if let Some(entry) = binding_of(res, store, module, last, *def) {
-                if !res.visible(&entry.vis, module, from) {
-                    return Err(PathError {
-                        code: Code::PRIVATE_ITEM,
-                        message: format!("{} `{last}` is private", noun_of(store, entry.def)),
-                    });
-                }
-                if wider_than(res, vis, from, &entry.vis, module) {
-                    return Err(widening_error(store, entry.def, last));
-                }
-            }
-        }
+        // A module may share its name with a function or a type, and one `use` binds
+        // both: returning only the module would make `x::f()` resolve and `x()` fail.
+        // The twins carry their *own* visibility — rustc neither widens nor refuses
+        // them here, it binds them as they are declared.
+        let defs = holders(res, store, module, last);
         return Ok((Target { module: Some(child.module), defs }, name));
     }
-    let defs = holders(res, store, module, last, from);
+    let defs = holders(res, store, module, last);
     if !defs.is_empty() {
         for def in &defs {
             let Some(entry) = binding_of(res, store, module, last, *def) else { continue };
@@ -1210,8 +1201,11 @@ fn bind(
             diags.error(code, span, format!("the name `{name}` is defined multiple times"));
             return;
         }
-        if res.binding(store, module, name, Namespace::Type).is_some() {
-            diags.error(Code::IMPORT_CONFLICT, span, format!("the name `{name}` is defined multiple times"));
+        if let Some(existing) = res.binding(store, module, name, Namespace::Type) {
+            // Two imports of one name are E0252 whichever of them names the module;
+            // an item declared here holding the name is E0255.
+            let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+            diags.error(code, span, format!("the name `{name}` is defined multiple times"));
             return;
         }
         res.modules.modules[module as usize].children.push(Child {
@@ -1228,11 +1222,10 @@ fn bind(
 
 /// Every item of one name that a `use` reaching `module` binds: the type and the
 /// value of that name, which `struct x` beside `fn x` makes two declarations.
-fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str, from: ModuleId) -> Vec<DefId> {
+fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> Vec<DefId> {
     let mut defs: Vec<DefId> = Vec::new();
     for ns in [Namespace::Type, Namespace::Value] {
         if let Some(entry) = res.binding(store, module, name, ns) {
-            let _ = from;
             if !defs.contains(&entry.def) {
                 defs.push(entry.def);
             }
@@ -1335,6 +1328,14 @@ fn bind_item(
             let mut collides: Option<Code> = None;
             for ns in &namespaces {
                 if let Some(existing) = res.binding(store, module, name, *ns) {
+                    let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+                    collides = Some(code);
+                }
+            }
+            // A module of that name holds it too, in the type namespace, and two
+            // imports of one name are E0252 whichever of them is the module.
+            if namespaces.contains(&Namespace::Type) {
+                if let Some(existing) = res.child(store, module, name) {
                     let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
                     collides = Some(code);
                 }

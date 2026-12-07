@@ -1182,17 +1182,41 @@ impl<'a> Checker<'a> {
             // A braced struct or an enum is not a constructor, so `x()` may still be
             // a call of a function of that name — a type and a function may share
             // one — and only when there is none is it rustc's E0618.
-            let called = self.lookup_value(callee).and_then(|value| self.res.sig(value).map(|_| value));
-            if called.is_none() {
-                self.diags.error(
-                    Code::NOT_A_FUNCTION,
-                    callee_span,
-                    format!("expected function, found `{callee}`"),
-                );
-                return Err(());
+            match self.lookup_value(callee) {
+                // A function of that name: the call is its call.
+                Some(value) if self.res.sig(value).is_some() => {}
+                // A value of that name that is not a function — a unit struct's own
+                // value binding is one — is rustc's E0618.
+                Some(_) => {
+                    self.diags.error(
+                        Code::NOT_CALLABLE,
+                        callee_span,
+                        format!("expected function, found `{callee}`"),
+                    );
+                    return Err(());
+                }
+                None => {
+                    self.diags.error(
+                        Code::NOT_A_FUNCTION,
+                        callee_span,
+                        format!("expected function, found `{callee}`"),
+                    );
+                    return Err(());
+                }
             }
         }
         let Some(def) = self.lookup_value(callee) else {
+            // A module of that name is not a function either, and rustc says which
+            // it found: `expected function, found module `b``.
+            let segments = vec![callee.to_owned()];
+            if self.res.module_path(self.store, self.module, &segments, false, callee_span).is_ok() {
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!("expected function, found module `{callee}`"),
+                );
+                return Err(());
+            }
             self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
             return Err(());
         };
@@ -2013,6 +2037,30 @@ impl<'a> Checker<'a> {
                     // it reports first.
                     let qualifier = &path[..path.len().saturating_sub(1)];
                     if !qualifier.is_empty() {
+                        // What the qualifier names decides the code: a module with no
+                        // such constant is E0531, a type with no such associated item
+                        // is E0599, and a name that resolves to nothing is E0433 —
+                        // before the scrutinee's type is even considered.
+                        if let Ok(module) = self.res.module_path(self.store, self.module, qualifier, false, *path_span)
+                        {
+                            self.diags.error(
+                                Code::NO_CONSTANT_PATTERN,
+                                *path_span,
+                                format!(
+                                    "cannot find unit struct, unit variant or constant `{name}` in module `{}`",
+                                    self.res.module_name(module)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        if self.try_type_path(qualifier, *path_span).is_some() {
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                *path_span,
+                                format!("no associated function or constant named `{name}` found for this type"),
+                            );
+                            return Err(());
+                        }
                         if let Err(error) =
                             self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span)
                         {
@@ -2021,6 +2069,12 @@ impl<'a> Checker<'a> {
                                 return Err(());
                             }
                         }
+                        self.diags.error(
+                            Code::RESOLVE_FAILED,
+                            *path_span,
+                            format!("cannot find module or crate `{}` in this scope", qualifier.join("::")),
+                        );
+                        return Err(());
                     }
                     let named = (!qualifier.is_empty())
                         .then(|| self.try_type_path(qualifier, *path_span))

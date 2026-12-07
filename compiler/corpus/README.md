@@ -147,13 +147,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   any module file's stem directory), and `use`, `crate::`, `super::` and `self::`
   resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
   enforced wherever an item is *named* — a path, a field access, a struct literal,
-  a method call or a re-export. A private type reached by *inference* is a
-  divergence: `mod a { enum E { V } pub fn mk() -> E { E::V } }` with
-  `let e = a::mk();` outside `a` is "type `E` is private" in rustc and accepted
-  here, because this build checks the paths a source writes and not the type every
-  expression carries; rustc's diagnostic carries no code, so the corpus cannot hold
-  it as a row. The enum must be *private* for this: `pub enum E` is a type rustc
-  hands out happily. The *order* of two errors can differ as well: a private field that a
+  a method call or a re-export. This build has no lints: rustc's
+  `private_interfaces` (a `pub fn` returning a private type) is a warning there and
+  silence here, and a warning is not conformance. The *order* of two errors can differ as well: a private field that a
   literal initialises and a later statement reads is `E0451` first here and
   `E0616` first in rustc, so the corpus pins the pure-initialising shape
   (`crate/private_field_init`) where rustc's first code is `E0451`, and a program

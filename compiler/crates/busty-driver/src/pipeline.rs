@@ -1268,6 +1268,19 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
         let name = tree.name.clone();
+        if tree.attrs > 0 {
+            // `#[path]` moves the file this `mod` names and `#[cfg]` decides whether
+            // it exists, so neither can be read before the attribute is understood:
+            // refused here, where the loader would otherwise look in the wrong place
+            // and report a missing file rustc would have found.
+            s.diags.error(
+                Code::UNSUPPORTED,
+                item.span,
+                "an attribute on a `mod` item is not implemented in this build",
+            );
+            ok = false;
+            continue;
+        }
         if tree.items.is_none() && load_module(s, inv, tree, item.span, dir, depth).is_none() {
             ok = false;
             continue;
