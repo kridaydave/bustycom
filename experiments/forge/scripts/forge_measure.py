@@ -304,6 +304,8 @@ def cmd_run(args):
             # tuple, from which it derives the fingerprint). Ours goes beside it.
             rung["arm_identity"] = identity
             rung["measured_in_this_run"] = True
+            if os.environ.get("GITHUB_RUN_ID"):
+                rung["run_id"] = os.environ["GITHUB_RUN_ID"]
             row["arms"][rec["arm"]] = rung
             row["lines"] = rung.get("lines") or row.get("lines")
     rows = sorted(held.values(), key=lambda r: (r["host"] != "device", r.get("lines") or 0))
@@ -319,12 +321,17 @@ def cmd_run(args):
                  "instrument": "experiments/denominator/scripts/measure.py"},
         "rungs": rows,
     })
-    write_json(ARTIFACT, artifact)
-    render(artifact, read_phases(), README, write=True)
+    # The published ladder is the CI runner's: the page grades every row, and a
+    # device row has no grade beside it. A device run keeps its own file and does
+    # not re-render the page it cannot stand behind.
+    out = ARTIFACT if base == "ci" else os.path.join(HERE, "results", f"{base}-ladder.json")
+    write_json(out, artifact)
+    if base == "ci":
+        render(artifact, read_phases(), README, write=True)
     fresh = sum(1 for row in rows for arm in arms if (row["arms"].get(arm) or {}).get("measured_in_this_run"))
     payload = {"ok": not errors, "host": base, "arms": arms, "rungs": len(rows),
                "rungs_measured_this_run": fresh,
-               "artifact": os.path.relpath(ARTIFACT, ROOT),
+               "artifact": os.path.relpath(out, ROOT), "rendered": base == "ci",
                "runs": [{"arm": r["arm"], "exit": r["exit"], "wall_s": r["wall_s"]} for r in runs],
                "errors": errors, "budget_exhausted": budget_out}
     emit(payload, args)
@@ -473,8 +480,10 @@ def render_repeats(artifact, prior):
     row's spread is not a claim this instrument can make.
     """
     was_by = prior_index(prior)
-    out = ["| rung | host | arm | this reading (MiB) | prior reading (MiB) | spread |",
-           "|---|---|---|---:|---:|---:|"]
+    noise, was_noise = noise_of(artifact), noise_of(prior)
+    out = ["| rung | host | arm | grade, this reading | grade, prior reading | this reading (MiB) "
+           "| prior reading (MiB) | spread |",
+           "|---|---|---|---|---|---:|---:|---:|"]
     for r in sorted(artifact.get("rungs") or [], key=lambda r: (r["host"], r.get("lines") or 0)):
         for arm in ARMS:
             rec = (r["arms"] or {}).get(arm) or {}
@@ -486,8 +495,10 @@ def render_repeats(artifact, prior):
             spread = 100.0 * (now - was) / was
             if abs(spread) < 0.05:
                 spread = 0.0
-            out.append(f"| `{r['id']}` | {r['host']} | {arm} | {fmt(now)} | {fmt(was)} | "
-                       f"{fmt(spread)} % |")
+            out.append(f"| `{r['id']}` | {r['host']} | {arm} | "
+                       f"{grade_text(noise, r['host'], arm)} | "
+                       f"{grade_text(was_noise, r['host'], arm)} | "
+                       f"{fmt(now)} | {fmt(was)} | {fmt(spread)} % |")
     return "\n".join(out)
 
 
@@ -1148,11 +1159,18 @@ def cmd_check(args):
     readme = None if args.no_readme else args.readme
     problems = problems_for(artifact, phases, readme)
     if args.require_new:
-        fresh = [r for r in artifact.get("rungs") or []
-                 if all((r.get("arms") or {}).get(a, {}).get("measured_in_this_run") for a in ARMS)]
-        if not fresh:
-            problems.append("artifact: this run measured no rung on both arms "
-                            "(every row came from a merge)")
+        rid = os.environ.get("GITHUB_RUN_ID")
+        if not rid:
+            problems.append("artifact: --require-new needs GITHUB_RUN_ID, which only the job "
+                            "that measured has; a committed artifact proves nothing")
+        else:
+            fresh = [r for r in artifact.get("rungs") or []
+                     if all((r.get("arms") or {}).get(a, {}).get("run_id") == rid for a in ARMS)]
+            if not fresh:
+                stale = sorted({(r.get("arms") or {}).get("forge", {}).get("run_id")
+                                for r in artifact.get("rungs") or []})
+                problems.append("artifact: this run measured no rung on both arms "
+                                f"(every row came from a merge; run ids on file: {stale})")
     emit({"ok": not problems, "problems": problems,
           "rungs": len(artifact.get("rungs") or []),
           "phase_runs": len(phases.get("runs") or [])}, args)

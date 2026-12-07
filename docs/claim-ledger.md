@@ -720,7 +720,9 @@ backend and keeps rustc's front end. Both arms run **rustc 1.99.1**: the referen
 forge arm is the same binary exec'd by `experiments/forge/scripts/forge_rustc.sh` with
 `-Zcodegen-backend=<plugin>`. Peaks come from the denominator instrument unchanged; the codegen split
 from `-Zno-codegen` (medians of three reps) and `-Ztime-passes`. Artifacts:
-`experiments/forge/results/forge.json`, `results/phases.json`, `results/hello.json`. Every row below is
+`experiments/forge/results/forge.json` (run 47876622587), `results/forge-prior.json` (run 47870840442,
+the reading its repeat table's second operand comes from), `results/phases.json`, `results/hello.json`.
+Every row below is
 rendered from them by `scripts/forge_measure.py`, which `harness/tests/test_forge.py` runs inside
 `./busty selftest`, so a cell here cannot drift from the page it mirrors.
 

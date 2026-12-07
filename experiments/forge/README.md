@@ -102,20 +102,20 @@ on top of, saved by the merge before it touched anything. The spread column is t
 reader can check both rows against both files.
 
 <!-- forge:repeats (rendered from the artifacts by scripts/forge_measure.py; re-derived by check) -->
-| rung | host | arm | this reading (MiB) | prior reading (MiB) | spread |
-|---|---|---|---:|---:|---:|
-| `tier-10k` | ci | rustc | 294.1 | 292.2 | 0.7 % |
-| `tier-10k` | ci | forge | 274.3 | 274.6 | -0.1 % |
-| `tier-50k` | ci | rustc | 625.3 | 610.3 | 2.5 % |
-| `tier-50k` | ci | forge | 589.9 | 591.2 | -0.2 % |
-| `tier-100k` | ci | rustc | 1,026.6 | 1,001.6 | 2.5 % |
-| `tier-100k` | ci | forge | 982.0 | 982.3 | 0.0 % |
-| `tier-250k` | ci | rustc | 2,152.8 | 2,220.4 | -3.0 % |
-| `tier-250k` | ci | forge | 2,139.5 | 2,149.4 | -0.5 % |
-| `tier-500k` | ci | rustc | 4,062.7 | 4,173.2 | -2.6 % |
-| `tier-500k` | ci | forge | 4,062.9 | 4,055.9 | 0.2 % |
-| `tier-1m` | ci | rustc | 7,895.0 | 8,035.5 | -1.7 % |
-| `tier-1m` | ci | forge | 7,903.4 | 7,915.1 | -0.1 % |
+| rung | host | arm | grade, this reading | grade, prior reading | this reading (MiB) | prior reading (MiB) | spread |
+|---|---|---|---|---|---:|---:|---:|
+| `tier-10k` | ci | rustc | quiet (load 0.17×) | quiet (load 0.14×) | 294.1 | 292.2 | 0.7 % |
+| `tier-10k` | ci | forge | busy, unpaired (load 0.52×) | busy, unpaired (load 0.70×) | 274.3 | 274.6 | -0.1 % |
+| `tier-50k` | ci | rustc | quiet (load 0.17×) | quiet (load 0.14×) | 625.3 | 610.3 | 2.5 % |
+| `tier-50k` | ci | forge | busy, unpaired (load 0.52×) | busy, unpaired (load 0.70×) | 589.9 | 591.2 | -0.2 % |
+| `tier-100k` | ci | rustc | quiet (load 0.17×) | quiet (load 0.14×) | 1,026.6 | 1,001.6 | 2.5 % |
+| `tier-100k` | ci | forge | busy, unpaired (load 0.52×) | busy, unpaired (load 0.70×) | 982.0 | 982.3 | 0.0 % |
+| `tier-250k` | ci | rustc | quiet (load 0.17×) | quiet (load 0.14×) | 2,152.8 | 2,220.4 | -3.0 % |
+| `tier-250k` | ci | forge | busy, unpaired (load 0.52×) | busy, unpaired (load 0.70×) | 2,139.5 | 2,149.4 | -0.5 % |
+| `tier-500k` | ci | rustc | quiet (load 0.17×) | quiet (load 0.14×) | 4,062.7 | 4,173.2 | -2.6 % |
+| `tier-500k` | ci | forge | busy, unpaired (load 0.52×) | busy, unpaired (load 0.70×) | 4,062.9 | 4,055.9 | 0.2 % |
+| `tier-1m` | ci | rustc | quiet (load 0.17×) | quiet (load 0.14×) | 7,895.0 | 8,035.5 | -1.7 % |
+| `tier-1m` | ci | forge | busy, unpaired (load 0.52×) | busy, unpaired (load 0.70×) | 7,903.4 | 7,915.1 | -0.1 % |
 <!-- /forge:repeats -->
 
 <!-- forge:phases (rendered from the artifacts by scripts/forge_measure.py; re-derived by check) -->
@@ -178,7 +178,7 @@ the same runner. So the rungs where the difference is larger than that spread �
 at all rather than the direction of one run.
 
 What is stable, at every rung and in both readings, is the shape: the front half reads the same on
-both arms — 0.9993× at 250k and 0.9994× at 1m, which is the ladder's own ratio — codegen's own
+both arms — 0.9993× at 250k and 0.9994× at 1m, the ratio the front-half column prints — codegen's own
 share of the peak is 20.8 % to 22.4 % of it, and the codegen increment at 250k falls from 569.8 MiB
 to 518.4 MiB on the arm with the smaller backend. The
 CPU and byte columns move the same way in both readings, but a CPU second on a host this run graded
@@ -205,7 +205,7 @@ or pass table whose sha256 moved, an install that is not `pin.json`'s, a pass ta
 not say how many rows it dropped, a prose figure no block holds whether it is written as a
 decimal, a whole percentage or in words, a count of rungs the artifact does not carry, a
 repeat row with no prior reading in `results/forge-prior.json`, a repeat row this run did not
-measure, two readings identical to the kilobyte, or a row that carries its own prior, a phase
-run on a rustc that is not the pin, and a block whose text differs from the artifact by one
-character. `harness/tests/test_forge.py` runs it inside
+measure, two readings identical to the kilobyte, or a row that carries its own prior, a prior
+measured on a rustc that is not the pin or that compiled a different source, a phase run on a
+rustc that is not the pin, and a block whose text differs from the artifact by one character. `harness/tests/test_forge.py` runs it inside
 `./busty selftest`, and edits one published figure at a time to require that it fails.

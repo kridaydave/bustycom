@@ -233,16 +233,28 @@ class Gates(unittest.TestCase):
             for rec in rung["arms"].values():
                 rec.pop("measured_in_this_run", None)
         tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        env = dict(os.environ, GITHUB_RUN_ID="424242")
         try:
             json.dump(art, tmp)
             tmp.close()
             out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "forge_measure.py"),
                                   "check", "--artifact", tmp.name, "--no-readme", "--require-new"],
-                                 capture_output=True, text=True, cwd=ROOT)
+                                 capture_output=True, text=True, cwd=ROOT, env=env)
+            # A committed artifact carries the flags of the run that wrote it, so a
+            # flag alone proves nothing: without the run id the gate has no way to
+            # tell this job's rows from the last one's, and it says so.
+            envless = subprocess.run([sys.executable, os.path.join(SCRIPTS, "forge_measure.py"),
+                                      "check", "--artifact", tmp.name, "--no-readme",
+                                      "--require-new"],
+                                     capture_output=True, text=True, cwd=ROOT,
+                                     env={k: v for k, v in os.environ.items()
+                                          if k != "GITHUB_RUN_ID"})
         finally:
             os.unlink(tmp.name)
         self.assertEqual(out.returncode, 2, out.stdout)
         self.assertIn("measured no rung", out.stdout)
+        self.assertEqual(envless.returncode, 2, envless.stdout)
+        self.assertIn("needs GITHUB_RUN_ID", envless.stdout)
 
     def test_the_prior_is_a_saved_artifact_and_not_a_field(self):
         """The reading a run replaces is a file, and a row cannot carry its own prior."""
