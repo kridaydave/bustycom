@@ -63,6 +63,15 @@ def spread_kb(cell, key):
     return (max(vals) - min(vals)) if len(vals) > 1 else 0
 
 
+def shown(path):
+    """The path as the reader can find it: tree-relative inside the repo, verbatim outside.
+
+    `os.path.relpath` turns a fresh-run artifact in `/tmp` into a run of `../` and hides
+    which directory the lookup actually missed."""
+    rel = os.path.relpath(path, ROOT)
+    return path if rel.startswith("..") else rel
+
+
 def load(path):
     """A missing or unreadable artifact is a failure, never a skip."""
     try:
@@ -70,7 +79,7 @@ def load(path):
             return json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
         print(json.dumps({"error": "cannot read %s: %s"
-                          % (os.path.relpath(path, ROOT), exc)}), file=sys.stderr)
+                          % (shown(path), exc)}), file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -106,8 +115,8 @@ def by_label(rows, label):
     raise SystemExit(json.dumps({"error": "no sweep cell %r" % label}))
 
 
-def tier_row(lines):
-    data = load(os.path.join(EXP, "cells-tier-%d.json" % lines))
+def tier_row(lines, cells=None):
+    data = load(os.path.join(EXP if cells is None else cells, "cells-tier-%d.json" % lines))
     arms = data["arms"]
     missing = [a for a in ("generic", "tiny", "nongen") if a not in arms]
     out = {"lines": lines, "arms": {}, "instances": {}, "window_mb": {},
@@ -130,8 +139,8 @@ def tier_row(lines):
     return out
 
 
-def build():
-    sweeps = sweep_rows([os.path.join(EXP, p) for p in SWEEPS])
+def build(cells=None):
+    sweeps = sweep_rows([os.path.join(EXP if cells is None else cells, p) for p in SWEEPS])
     control = by_label(sweeps, "n0-p12000-d1-s2")
     inst3 = by_label(sweeps, "n3000-p9000-d1-s2")
     inst6 = by_label(sweeps, "n6000-p6000-d1-s2")
@@ -172,7 +181,7 @@ def build():
 
     tiers = {}
     for lines in TIERS:
-        t = tier_row(lines)
+        t = tier_row(lines, cells)
         arms = t["arms"]
         if t["missing_arms"] and lines != 1000000:
             raise SystemExit(json.dumps({"error": "tier %d is missing arms %s"
@@ -512,9 +521,8 @@ def agree(fresh_dir, record, rungs, rel_tol=0.01):
         if key not in record.get("tiers", {}):
             out["failed"].append({"tier": key, "error": "not in the record"})
             continue
-        globals()["EXP"] = fresh_dir
         try:
-            fresh = tier_row(lines)
+            fresh = tier_row(lines, fresh_dir)
         except SystemExit:
             out["failed"].append({"tier": key, "error": "no fresh artifact"})
             continue
@@ -550,17 +558,26 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=EXP,
                     help="where split.json and README.md are read from and written to")
-    ap.add_argument("--cells", help="where the cell artifacts are read from (default: --out)")
+    ap.add_argument("--cells", help="where the cell artifacts are read from (default: the "
+                    "committed experiments/mono-window; required with --agrees)")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--agrees", metavar="RECORD",
-                    help="compare the cells in --cells with a recorded split.json, within "
-                         "each value's own noise; needs --rungs")
+                    help="compare the cells in --cells with a recorded split.json, within each "
+                         "value's own noise; needs --cells and --rungs, and a --cells naming the "
+                         "record's own directory compares it with itself")
     ap.add_argument("--rungs", help="comma separated tiers for --agrees")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
+    if args.cells is not None and not args.cells.strip():
+        print(json.dumps({"error": "--cells needs a directory"}))
+        return 2
     if args.agrees:
         if not args.rungs:
             print(json.dumps({"error": "--agrees needs --rungs"}))
+            return 2
+        if not args.cells:
+            print(json.dumps({"error": "--agrees needs --cells: a fresh run to compare "
+                                       "with the record, not the record again"}))
             return 2
         rungs = [int(r) for r in args.rungs.split(",") if r.strip()]
         with open(args.agrees) as f:
@@ -573,10 +590,7 @@ def main(argv=None):
             return 2
         return 0
 
-    if args.cells:
-        globals()["EXP"] = args.cells
-
-    split = build()
+    split = build(args.cells or EXP)
     rendered = page(split)
     if args.check:
         committed_path = os.path.join(args.out, "split.json")
