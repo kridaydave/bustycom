@@ -591,6 +591,34 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(seen, [None, "/build/bustyc"])
 
 
+class RenderTest(unittest.TestCase):
+    """The published sentences have to add up on their own, whatever the rows say."""
+
+    def artifact(self, behaviour, diagnostic, promoted):
+        totals = {"cases": 11, "passed": behaviour + diagnostic + promoted, "refused": 0, "failed": 0,
+                  "passed_behaviour": behaviour, "passed_diagnostic": diagnostic, "passed_promoted": promoted}
+        rows = [{"case": "c%d" % i, "category": "slice", "kind": "pass", "verdict": "passed"}
+                for i in range(totals["passed"])]
+        return {"subject": {"corpus": "conformance/corpus", "sha256": "a" * 64, "cases": 11},
+                "compilers": {"rustc": "rustc test", "bustyc": "rustc test"},
+                "totals": totals, "categories": [{"category": "slice", "cases": 11,
+                                                  "passed": totals["passed"], "refused": 0, "failed": 0}],
+                "cases": rows, "gate": {"min_cases": 11, "min_passed": 10, "failed_exempt": [], "ok": True}}
+
+    def test_a_promoted_pass_is_not_counted_as_one_of_the_two_kinds(self):
+        """A promoted row used to render "11 passes are of two kinds: 8 … and 2 …"."""
+        text = " ".join(conformance.render(self.artifact(8, 2, 1)).split())
+        self.assertIn("Of the 11 passes, 10 are of the two kinds that count", text)
+        self.assertIn("and 1 is a refusal the compiler has outgrown", text)
+        self.assertNotIn("are of two kinds: 8", text)
+
+    def test_one_failure_reads_as_one_failure(self):
+        artifact = self.artifact(0, 0, 0)
+        artifact["totals"].update(cases=1, passed=0, refused=0, failed=1)
+        artifact["cases"] = []
+        self.assertIn("and 1 fail.", conformance.render(artifact))
+
+
 class WriteTest(unittest.TestCase):
     """`persist()` replaces the artifact and the page together or leaves both alone.
 

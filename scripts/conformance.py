@@ -49,9 +49,10 @@ Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreemen
 an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
 tell "regenerate the artifact" from "the gate failed".
 
-No build, no link, no measurement of the host: the observable behaviour of a
-program is deterministic, so a run here is comparable across machines and the
-committed artifact is a record rather than a reading.
+No build, no link, no measurement of the host's speed or memory: the observable
+behaviour of a program is deterministic, so a run here is comparable across machines.
+The artifact is a record of one run — `run_s` and `host` say how long the host took
+and on which machine, and neither is compared by the gate.
 """
 
 import argparse
@@ -159,7 +160,12 @@ def parse_case(path):
         # A filename a glob can see and a reader cannot is a corpus problem with a
         # message, not a traceback: `--check`, `--gate` and CI all exit 2 on it.
         raise CaseError("%s cannot be read: %s" % (os.path.relpath(path, ROOT), e))
-    text = raw.decode("utf-8", "replace")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        # `replace` would measure a source the author did not write, and the failure
+        # would then read as the case's expectation being wrong.
+        raise CaseError("%s is not valid UTF-8 (%s): a case is a UTF-8 source" % (os.path.relpath(path, ROOT), e))
     lines = text.splitlines()
     header = {}
     body_start = None
@@ -778,6 +784,26 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
 # --- the page ---------------------------------------------------------------
 
 
+def _passes_sentence(totals):
+    """The passes, split, and the arithmetic that has to add up.
+
+    A promoted refusal is a pass the gate refuses to accept, so it is neither of the
+    two kinds that count; saying "the passes are of two kinds" and then printing two
+    numbers that do not add to the total was what a promoted row rendered.
+    """
+    counted = totals["passed_behaviour"] + totals["passed_diagnostic"]
+    promoted = totals.get("passed_promoted") or 0
+    if not promoted:
+        return ("The %d passes are of two kinds: %d are programs that wrote the bytes rustc's binary wrote, "
+                "and %d are invalid programs both compilers refused with the same code — a refusal is never "
+                "counted as a pass of a program that must run."
+                % (totals["passed"], totals["passed_behaviour"], totals["passed_diagnostic"]))
+    return ("Of the %d passes, %d are of the two kinds that count — %d programs that wrote the bytes rustc's "
+            "binary wrote and %d invalid programs both compilers refused with the same code — and %d is a "
+            "refusal the compiler has outgrown, which counts as a pass and fails the gate until it is promoted."
+            % (totals["passed"], counted, totals["passed_behaviour"], totals["passed_diagnostic"], promoted))
+
+
 def render(artifact):
     """The block, character for character, from the artifact alone."""
     totals = artifact["totals"]
@@ -792,15 +818,12 @@ def render(artifact):
         "`refused`: a result, not a failure. A case that busty compiles into a different program, crashes on, "
         "or refuses under any other code — `BUSTY001` and a compiler error code included — is `failed`, a bug. "
         "Of %d cases, %d pass, %d are refusals "
-        "and %d fail. The %d passes are of two kinds: %d are programs that wrote the bytes rustc's binary "
-        "wrote, and %d are invalid programs both compilers refused with the same code — a refusal is never "
-        "counted as a pass of a program that must run.%s The floor is %d cases passing and %d cases in the "
+        "and %d %s. %s The floor is %d cases passing and %d cases in the "
         "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
         "language."
-        % (totals["cases"], totals["passed"], totals["refused"], totals["failed"], totals["passed"],
-           totals["passed_behaviour"], totals["passed_diagnostic"],
-           (" %d more at this head is a refusal the compiler has outgrown, which counts as a pass and fails "
-            "the gate until it is promoted." % totals["passed_promoted"]) if totals.get("passed_promoted") else "",
+        % (totals["cases"], totals["passed"], totals["refused"],
+           totals["failed"], "fails" if totals["failed"] != 1 else "fail",
+           _passes_sentence(totals),
            artifact["gate"]["min_passed"], artifact["gate"]["min_cases"]), width=100))
     lines.append("")
     lines.append("| category | cases | passed | refused | failed |")
