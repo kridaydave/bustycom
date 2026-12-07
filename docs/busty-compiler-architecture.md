@@ -54,6 +54,17 @@ checker cannot drop (`docs/typeck-per-item.md`). Everything else crate-wide is
 single-digit megabytes, and everything else large is per item and freed. That is
 the design's whole bet.
 
+Generics add two costs to that bet and they are stated here rather than priced
+away. First, the resolver holds one **instantiation row** per concrete argument
+tuple (its template and its arguments) and one clone def per row: an instantiation
+*is* a def, which is what keeps MIR and codegen free of generics, and the row is
+the trade. Second, a generic item is a **template**: its body has no concrete types
+until a call site names them, so the item pass checks it once per instantiation and
+keeps the template's statement tree for the whole compilation instead of freeing it
+with the first body — the one place this layer gives up "one body resident at a
+time", and it applies only to templates (`Resolution::pending` and the `Job` list
+in `busty-driver`).
+
 ### Where the store's arenas sit
 
 One `Store`, six arenas, all of them `Vec`-backed rows addressed by `u32` ids:
@@ -647,10 +658,30 @@ this build can carry: a type that contains itself with no indirection has no siz
 and is `E0072`, and a reference *field* needs a lifetime parameter, which is a
 generics feature above this layer and is `E0106` by name.
 
+**Generics and traits** are inside that list as of this layer: generic parameters
+on items and impls with bounds in the parameter list, `trait` declarations, trait
+impls and dispatch by receiver with inherent methods first, associated functions
+and constants, and `Self`. A generic item is checked once per concrete argument
+tuple (an instantiation is a def, see above). A bound is an obligation at every
+place one can be written — a call site, an instantiation of a declaration that
+carries it, an impl header — and is rustc's `E0277` at each. Coherence asks the
+same question dispatch does: two impls of one trait overlap when their self types
+unify in either direction and the reading impl's bounds can hold for the arguments
+it took, so `impl<T: Show> Show for Wrap<T>` conflicts with `impl Show for Wrap<A>`
+(`E0119`) and is legal beside `impl Show for Wrap<i64>`, which is then the impl a
+`Wrap<i64>` receiver dispatches to. Two traits with one method name on one type is
+`E0034`; a bare type name naming more than one impl is `E0283`; and an
+instantiation chain that *repeats* a template is refused with `BUSTY005` after 16
+repeats, while a long chain of distinct templates — ordinary code, and well-formed
+in both compilers — is not a recursion and is not refused. Out of scope, and
+refused by name:
+lifetimes and const generics, a `where` clause, a generic `trait`, a blanket
+`impl<T> Trait for T`, and `dyn Trait` (a trait object needs a vtable and a data
+pointer — a second object layout this build has no other pass to agree with).
+
 A construct outside that list is a **coded refusal naming it** — `BUSTY002` for
-something this compiler does not implement (a generic parameter or `where`
-clause, a trait implementation, a struct or tuple-struct pattern, a `match`
-guard, a `Box` field),
+something this compiler does not implement (a `where` clause, a struct or
+tuple-struct pattern, a `match` guard, a `Box` field, a `dyn Trait`),
 and rustc's own code where the error is rustc's (a mismatch, a wrong arity, an
 unknown name, a missing or unknown field, a field a type does not have, a method
 a type does not have, a non-exhaustive match, a duplicate method, a write through

@@ -131,7 +131,7 @@ pub enum TyKind {
 /// An integer's width and signedness. Rust spells these as ten primitive types
 /// and this compiler implements all ten: the width is what the arithmetic's
 /// overflow behaviour and the codegen's register class both turn on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum IntTy {
     I8,
     I16,
@@ -206,7 +206,7 @@ impl IntTy {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FloatTy {
     F32,
     F64,
@@ -237,7 +237,7 @@ impl FloatTy {
 /// `let` with no annotation, and they never leave the type checker: a body whose
 /// check succeeds has every one of them resolved (rustc's fallback is `i32` and
 /// `f64`, and so is this compiler's).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Bool,
     Int(IntTy),
@@ -252,11 +252,36 @@ pub enum Ty {
     /// its fields, its variants, its layout — is [`AdtDef`], which registration
     /// builds and every later phase reads.
     Adt(DefId),
-    /// `&T` / `&mut T`. Only a reference to a struct or an enum this crate
-    /// declares: `&i64` needs no layout a reference could not carry, but nothing
-    /// in this layer's contract tests it, and the type a program writes is a
-    /// refusal by name rather than an acceptance this build has not checked.
+    /// `&T` / `&mut T`, by the pointee's def: a struct or an enum this crate
+    /// declares, which is what `&self` and `&place` in this layer can be.
     Ref { def: DefId, mutable: bool },
+    /// A generic parameter, by its position in the enclosing item's parameter
+    /// list. It exists only in a *template* — a declared signature or a body
+    /// before an instantiation — and monomorphisation replaces it with a
+    /// concrete type before MIR is built, so nothing downstream of the type
+    /// checker ever sees one.
+    Param(u32),
+    /// An applied type whose argument types are not settled yet: `Pair<?0>` for
+    /// a literal whose fields the checker is still inferring. It indexes the
+    /// resolver's application table and is readable only while a body is being
+    /// checked; the check's last step materialises every one of them into a
+    /// concrete instantiation, so no `App` reaches MIR or codegen.
+    App(u32),
+    /// `&T` where `T` is an [`Ty::App`], for the same reason and with the same
+    /// lifetime: a borrow of a place whose instantiation is still open.
+    AppRef { app: u32, mutable: bool },
+    /// `&T` / `&mut T` where `T` is a generic parameter: a reference whose pointee
+    /// is only known at an instantiation. It exists in a template and is replaced
+    /// by the reference its argument names, so nothing downstream sees one.
+    ParamRef { index: u32, mutable: bool },
+    /// `&T` where `T` is an open generic argument: a reference whose pointee the
+    /// checker settles when it meets one. Checker-only, like [`Ty::GenVar`].
+    GenRef { var: u32, mutable: bool },
+    /// A generic argument the checker has not settled yet: what `T` stands for at
+    /// a call site whose arguments and expected type have not both been seen. It
+    /// unifies with any type, and a body finalised with one still open is rustc's
+    /// E0282 rather than a fallback.
+    GenVar(u32),
 }
 
 impl Ty {
@@ -275,6 +300,15 @@ impl Ty {
             Ty::Adt(_) => "{struct}".to_owned(),
             Ty::Ref { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::Ref { mutable: true, .. } => "&mut {struct}".to_owned(),
+            Ty::Param(_) => "{type parameter}".to_owned(),
+            Ty::App(_) => "{struct}".to_owned(),
+            Ty::GenVar(_) => "{generic}".to_owned(),
+            Ty::ParamRef { mutable: false, .. } => "&{type parameter}".to_owned(),
+            Ty::GenRef { mutable: false, .. } => "&{generic}".to_owned(),
+            Ty::GenRef { mutable: true, .. } => "&mut {generic}".to_owned(),
+            Ty::ParamRef { mutable: true, .. } => "&mut {type parameter}".to_owned(),
+            Ty::AppRef { mutable: false, .. } => "&{struct}".to_owned(),
+            Ty::AppRef { mutable: true, .. } => "&mut {struct}".to_owned(),
         }
     }
 

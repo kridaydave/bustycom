@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-seven programs this compiler must compile **and run like rustc**.
+- `src/bin/` — twenty-eight programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -44,6 +44,7 @@ comparison. Neither is a discovery.
 | `p21_enums` | unit and payload variants, construction, `match` over a known set with bindings, `_`, integer literals and `bool` |
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
+| `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
 | `p27_self_match` | `match self` in an `&self` method, a match on a receiver field and on a borrow of a local |
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
@@ -138,6 +139,70 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/ref_field.rs`). So the recursive shapes here are a recursive
   *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
   lifetime-annotated `&`, and both sit above this layer.
+
+- **Generic items, traits and instantiations.** A generic item is a template and is
+  checked once per concrete argument tuple (`p28_generics`), each instantiation its
+  own def and symbol. A bound is an obligation everywhere one can be written: at a
+  call site (`E0277`), at an instantiation of a declaration that carries it
+  (`conformance/corpus/errors/declared_bound.rs`), and on an impl header
+  (`refusals/impl_header_bound.rs`), which is where rustc reports `T: Show` for an
+  `impl<T>` of a type that requires it.
+- **Coherence and dispatch on generic impls.** Two impls of one trait overlap when
+  their self types unify in either direction *and* the reading impl's own bounds
+  can hold for what they took: `impl<T: Show> Show for Wrap<T>` beside
+  `impl Show for Wrap<A>` is `E0119` (`refusals/blanket_overlap.rs`) while the same
+  blanket beside `impl Show for Wrap<i64>` is legal in both compilers and
+  dispatches to the concrete impl, because no `i64: Show` exists or can appear in
+  this crate. Two traits with one method name on one type is `E0034`
+  (`refusals/two_traits_one_method.rs`), and a bare type name that names more than one
+  impl is `E0283` when the written arguments cannot tell them apart
+  (`refusals/ambiguous_bare_type.rs`). An instantiation chain that repeats one
+  template is `BUSTY005` (`refusals/instantiation_limit.rs`); a *long* chain of
+  distinct templates is ordinary code and is not refused, which is the difference
+  between a repeat count and a depth count — up to a ceiling of 512 distinct
+  templates in one chain, which no hand-written program reaches and which is
+  refused under its own message rather than as a repeat. A bare type name that
+  names two impls is resolved by the written arguments when the item belongs to a
+  *trait* impl (`S::join(S { v: 1 }, …)`), which is rustc's rule, and is `E0034`
+  when it does not (`conformance/corpus/errors/inherent_assoc_ambiguous.rs`); the same name on two
+  impls' associated constants is `E0283` (`conformance/corpus/errors/const_two_impls.rs`).
+- **One diagnostic a reviewer can name as a divergence**: a method call whose
+  receiver type is still open where the impl it dispatches to declares a bound
+  reports `E0277` at the call rather than the `E0599` rustc reports for the same
+  program (both refuse it; only the code differs). The same split makes a call
+  whose arguments fit no impl report `E0034` where rustc reports `E0308`.
+- **What is *not* checked is a template as a template.** This build checks a body
+  once per instantiation rather than once generically, so a program is accepted
+  here wherever the tuples it actually asks for type-check even though the template
+  taken generically does not. The shapes that follow, each verified against rustc:
+  a body with a type error that nothing calls; a method not found on a component
+  whose bound appears at every instantiation the program does reach (`E0599` in
+  rustc); a move out of `&self` (`E0507`); a field of type `T` written with an
+  `i64` (`E0308`); and a bounded call that only an unreached tuple makes wrong.
+  Refusing these needs the generic check this design does not have, and the two
+  named diagnostic-code divergences beside it are the same trade seen from the
+  other side. The same hole covers an
+  associated constant read through a turbofish path (`Pair::<i64>::N`), which this
+  build refuses by name (`BUSTY002`) rather than resolving. Lifetimes and const
+  generics are refused by name; a `where` clause is refused by name; a generic
+  method with parameters of its own (`fn map<U>`) is refused by name. A reference
+  to a type parameter (`&T`) is supported in a *parameter* position — it is
+  resolved at the instantiation — but not as a return type, which is refused by
+  name like any other function returning a reference (`refusals/ref_return.rs`),
+  and a reference to a *primitive* is refused (`refusals/reference_type.rs`): there
+  is no `*r` dereference in this build, so nothing a `&i64` allows could be
+  written.
+- **No prelude.** Only the traits a crate declares exist, and only the types it
+  declares: `Box`, `Vec`, `Option`, `String` and `Drop` resolve to nothing, so a
+  program naming one is refused (`E0425` for the type, `E0405` for the trait) where
+  rustc's prelude would have supplied it. A tree therefore still needs an
+  indirection this layer does not have. **This divergence has no case in either
+  rig**: a `refuse` case may only carry `BUSTY002`, an `error` case must match a
+  code rustc emits, and rustc accepts these programs — so it is named here and
+  asserted nowhere, which is the debt this line is.
+- **Trait objects.** `dyn Trait` is refused by name (`BUSTY002`): it needs a vtable
+  and a data pointer, a new object layout no other pass in this build agrees with.
+  Dispatch here is static — one instantiation per concrete type.
 
 ## Adding a case
 

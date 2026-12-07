@@ -1,5 +1,4 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "x\n"
 // exit = 0
 // ---

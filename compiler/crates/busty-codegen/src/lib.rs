@@ -85,8 +85,12 @@ impl<'a> CodegenItem<'a> {
                 _ => format!("%adt{def}"),
             },
             // An inference variable here would be a body that left the checker
-            // unresolved; the checker finalizes every type before MIR exists.
+            // unresolved; the checker finalizes every type before MIR exists. So
+            // does a parameter or an open application: monomorphisation replaces
+            // every one of them with the instantiation it names, and reaching
+            // codegen with one is this compiler's own bug.
             Ty::IntVar(_) | Ty::FloatVar(_) => "i32".to_owned(),
+            Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => "i32".to_owned(),
         }
     }
 
@@ -97,6 +101,20 @@ impl<'a> CodegenItem<'a> {
         let mut order: Vec<DefId> = Vec::new();
         for ty in &self.mir.locals {
             self.collect_adts(*ty, &mut order);
+        }
+        // A callee's declaration names its own parameter and return types, and a
+        // generic instantiation is a type this module may only meet there: a
+        // method called with a by-value receiver names a struct no local of this
+        // body holds.
+        for block in &self.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, Rvalue::Call { callee: Callee::Func(def), .. }) = statement else { continue };
+                let Some(sig) = self.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else { continue };
+                for ty in &sig.params {
+                    self.collect_adts(*ty, &mut order);
+                }
+                self.collect_adts(sig.ret, &mut order);
+            }
         }
         order
     }
@@ -121,6 +139,21 @@ impl<'a> CodegenItem<'a> {
         }
         order.push(def);
     }
+}
+
+/// Whether a type is one monomorphisation was supposed to have replaced.
+fn is_open(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Param(_)
+            | Ty::ParamRef { .. }
+            | Ty::App(_)
+            | Ty::AppRef { .. }
+            | Ty::GenVar(_)
+            | Ty::GenRef { .. }
+            | Ty::IntVar(_)
+            | Ty::FloatVar(_)
+    )
 }
 
 /// One emitted object file's bytes.
@@ -408,6 +441,16 @@ impl LlvmBackend {
     /// context: it exists between the call and the assembler, and nothing of it
     /// survives the object.
     fn module_text(&self, item: &CodegenItem<'_>) -> Result<String, String> {
+        // Monomorphisation replaces every parameter and every open application
+        // with the instantiation it names, so a body the checker finished holds no
+        // open type. One that does is this compiler's own bug, and it is refused
+        // here rather than emitted as the `i32` the type-name fallback would give:
+        // a wrong type is a wrong program, and a listener is worth more than it.
+        for ty in &item.mir.locals {
+            if is_open(*ty) {
+                return Err(format!("a body reached codegen with the open type `{}`, which no instantiation replaced", ty.name()));
+            }
+        }
         let mut ir = String::new();
         ir.push_str(&format!("; item {}\n", item.symbol));
         ir.push_str(&format!("source_filename = \"busty/{}\"\n", item.symbol));

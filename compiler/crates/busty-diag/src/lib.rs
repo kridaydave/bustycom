@@ -218,6 +218,30 @@ impl Code {
     /// A method or associated function defined twice for one type. rustc reports
     /// an inherent duplicate under `E0592` (`E0201` is the trait-impl case).
     pub const DUPLICATE_METHOD: Code = Code("E0592");
+    /// A trait a bound or an `impl` names, which this crate does not declare.
+    pub const TRAIT_NOT_FOUND: Code = Code("E0405");
+    /// An applied type whose argument count is not the declaration's.
+    pub const GENERIC_ARGS: Code = Code("E0107");
+    /// `Self` written where there is no impl or trait to resolve it against.
+    pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
+    /// An `impl` that does not provide every item its trait declares.
+    pub const MISSING_TRAIT_ITEM: Code = Code("E0046");
+    /// An instantiation chain that never ends: a generic that asks for a new
+    /// instantiation of itself at every step. rustc reports the same condition
+    /// uncoded ("reached the recursion limit while instantiating"); a build system
+    /// classifies on a code, so this build has one.
+    pub const INSTANTIATION_LIMIT: Code = Code("BUSTY005");
+    /// A bare type name that names more than one impl, with nothing in the call to
+    /// pick between them: rustc's E0283, "type annotations needed".
+    pub const AMBIGUOUS_SELF_TYPE: Code = Code("E0283");
+    /// More than one method or associated item applies to a bare type name, so the
+    /// call names no single one: rustc's E0034.
+    pub const MULTIPLE_APPLICABLE: Code = Code("E0034");
+    /// A generic argument nothing determines.
+    pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
+    /// A trait bound a call site does not satisfy. rustc's code, and the one a
+    /// bound is checked under at the instantiation that needs it.
+    pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");
     /// An assignment to a place that is not mutable: a field of a frozen binding,
     /// or a write through a shared reference.
     pub const ASSIGN_TO_FROZEN: Code = Code("E0594");
@@ -322,6 +346,20 @@ impl Diags {
 
     pub fn not_built(&mut self, span: Span, what: &str) {
         self.error(Code::NOT_BUILT, span, format!("{what} is not implemented in this build"));
+    }
+
+    /// A mark taken before a speculative check, so the diagnostics it invented
+    /// can be taken back: a length and the two counters.
+    pub fn checkpoint(&self) -> (usize, u32, u32) {
+        (self.items.len(), self.errors, self.warnings)
+    }
+
+    /// Take back everything pushed since `mark`: a candidate that turned out not
+    /// to be the one a call reaches has not made the program ill-typed.
+    pub fn rewind(&mut self, mark: (usize, u32, u32)) {
+        self.items.truncate(mark.0);
+        self.errors = mark.1;
+        self.warnings = mark.2;
     }
 
     pub fn has_errors(&self) -> bool {
