@@ -344,6 +344,9 @@ pub struct VariantDef {
     /// constructor of zero fields, `A` is a value — which is what decides whether
     /// `A()` in an expression is a call or an error.
     pub tuple: bool,
+    /// Whether the variant was written with braces. A struct variant has no name in
+    /// the value namespace at all, and only `V { … }` patterns it.
+    pub named: bool,
 }
 
 /// One struct or enum declaration, after registration resolved its field types.

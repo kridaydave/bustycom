@@ -484,7 +484,12 @@ fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt
             Some(AdtDef {
                 name: s.name.clone(),
                 kind: AdtKind::Struct,
-                variants: vec![VariantDef { name: s.name.clone(), fields, tuple: s.style == FieldsStyle::Tuple }],
+                variants: vec![VariantDef {
+                    name: s.name.clone(),
+                    fields,
+                    tuple: s.style == FieldsStyle::Tuple,
+                    named: s.style == FieldsStyle::Named,
+                }],
             })
         }
         PendingAdt::Enum(e) => {
@@ -520,6 +525,7 @@ fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt
                     name: variant.name.clone(),
                     fields,
                     tuple: variant.style == FieldsStyle::Tuple,
+                    named: variant.style == FieldsStyle::Named,
                 });
             }
             if duplicate {

@@ -1680,28 +1680,43 @@ impl<'a> Checker<'a> {
                         return Err(());
                     }
                 }
-                // A bare name that is a type is a unit struct pattern in rustc's
-                // reading, not a binding — and against the unit struct it names it
-                // is that value, which is the only one of its type, so it covers
-                // everything the scrutinee can be.
+                // A bare name that is a unit struct is that value, not a binding:
+                // against the unit struct it names it covers everything the
+                // scrutinee can be, and against any other type it is a mismatch.
+                // A tuple struct holds the same name in the value namespace, so a
+                // binding may not take it (rustc's E0530); an enum and a
+                // named-field struct keep no value name and a binding with that
+                // name is just a binding.
                 if let Some(named) = self.res.lookup_type(self.store, name) {
-                    let unit_struct = self
-                        .res
-                        .adt(named)
-                        .is_some_and(|adt| adt.kind == AdtKind::Struct && !adt.variants[0].tuple && adt.variants[0].fields.is_empty());
-                    if unit_struct && matches!(self.representative(scrutinee_ty), Ty::Adt(def) if def == named) {
-                        return Ok(TPat::Wild);
+                    let adt = self.res.adt(named);
+                    // Only a tuple struct holds its name in the value namespace
+                    // (`struct P;` and an enum are types alone, and a binding may
+                    // take their name), which is what rustc's E0530 is about.
+                    let tuple_struct = adt.as_ref().is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants[0].tuple);
+                    if tuple_struct {
+                        self.diags.error(
+                            Code::SHADOWED_STRUCT,
+                            *span,
+                            format!("match bindings cannot shadow tuple structs: `{name}` already names one"),
+                        );
+                        return Err(());
                     }
-                }
-                if self.res.lookup_type(self.store, name).is_some() {
-                    self.diags.error(
-                        Code::TYPE_MISMATCH,
-                        *span,
-                        format!(
-                            "mismatched types: `{name}` is interpreted as a unit struct, not a new binding"
-                        ),
-                    );
-                    return Err(());
+                    let unit_struct = adt.as_ref().is_some_and(|adt| {
+                        adt.kind == AdtKind::Struct && !adt.variants[0].tuple && adt.variants[0].fields.is_empty()
+                    });
+                    if unit_struct {
+                        if matches!(self.representative(scrutinee_ty), Ty::Adt(def) if def == named) {
+                            return Ok(TPat::Wild);
+                        }
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            *span,
+                            format!(
+                                "mismatched types: `{name}` is interpreted as a unit struct, not a new binding"
+                            ),
+                        );
+                        return Err(());
+                    }
                 }
                 self.locals.push(LocalDecl {
                     name: name.clone(),
@@ -1842,11 +1857,20 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let Some(field_tys) = self.variant_field_tys(def, variant) else { return Err(()) };
-                let tuple = self
-                    .res
-                    .adt(def)
-                    .and_then(|adt| adt.variants.get(variant as usize))
-                    .is_some_and(|variant| variant.tuple);
+                let declared = self.res.adt(def).and_then(|adt| adt.variants.get(variant as usize)).cloned();
+                let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
+                let named = declared.as_ref().is_some_and(|variant| variant.named);
+                if named {
+                    self.diags.error(
+                        Code::STRUCT_VARIANT,
+                        *path_span,
+                        format!(
+                            "expected unit struct, unit variant or constant, found struct variant `{}::{name}`",
+                            self.res.adt_name(def).unwrap_or("this enum")
+                        ),
+                    );
+                    return Err(());
+                }
                 // A variant declared without parentheses is a value, and one
                 // declared with them is a constructor of however many fields it
                 // has — zero included. The pattern has to agree, which is what
@@ -1868,28 +1892,17 @@ impl<'a> Checker<'a> {
                 }
                 if args.len() != field_tys.len() {
                     let plural = |count: usize| if count == 1 { "" } else { "s" };
-                    if args.is_empty() {
-                        self.diags.error(
-                            Code::PATTERN_MISSING_ARGS,
-                            *path_span,
-                            format!(
-                                "expected unit struct, unit variant or constant, found tuple variant `{}::{name}`",
-                                self.res.adt_name(def).unwrap_or("this enum")
-                            ),
-                        );
-                    } else {
-                        self.diags.error(
-                            Code::PATTERN_FIELD_COUNT,
-                            *path_span,
-                            format!(
-                                "this pattern has {} field{}, but the corresponding tuple variant has {} field{}",
-                                args.len(),
-                                plural(args.len()),
-                                field_tys.len(),
-                                plural(field_tys.len())
-                            ),
-                        );
-                    }
+                    self.diags.error(
+                        Code::PATTERN_FIELD_COUNT,
+                        *path_span,
+                        format!(
+                            "this pattern has {} field{}, but the corresponding tuple variant has {} field{}",
+                            args.len(),
+                            plural(args.len()),
+                            field_tys.len(),
+                            plural(field_tys.len())
+                        ),
+                    );
                     return Err(());
                 }
                 let layout = self.res.layout(def).ok_or(())?.clone();
@@ -2070,11 +2083,16 @@ impl<'a> Checker<'a> {
                     // `E::A` is a value only when `A` was declared without
                     // parentheses; `A()` is a constructor with zero fields, which is
                     // a function item.
-                    let tuple = self
-                        .res
-                        .adt(adt_def)
-                        .and_then(|adt| adt.variants.get(variant as usize))
-                        .is_some_and(|variant| variant.tuple);
+                    let declared = self.res.adt(adt_def).and_then(|adt| adt.variants.get(variant as usize)).cloned();
+                    let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
+                    if declared.as_ref().is_some_and(|variant| variant.named) {
+                        self.diags.error(
+                            Code::STRUCT_VARIANT,
+                            span,
+                            format!("expected value, found struct variant `{def}::{name}`"),
+                        );
+                        return Err(());
+                    }
                     if !fields.is_empty() || tuple {
                         refusal(
                             self.diags,
