@@ -22,12 +22,13 @@
 //!   so `$x:expr` before a `,` binds `a + b` and not `a`. rustc matches with an
 //!   opaque parser and no backtracking; this module backtracks, which accepts
 //!   some ambiguous matchers rustc rejects and never rejects one it accepts.
-//! - **Hygiene**: none beyond what this build's resolution has. An identifier
-//!   written in a transcriber and one written at the call site are the same
-//!   name, so a macro that binds a local named `x` and code at the call site
-//!   named `x` interfere exactly as if the transcriber had been typed there.
-//!   `compiler/corpus/README.md` names this as a divergence rather than leaving
-//!   it to be found.
+//! - **Hygiene**: a rename rather than a syntax context. The names a transcriber
+//!   *binds* (a `let` binding, a `fn` parameter) are made unique per expansion, so
+//!   they cannot be shadowed by — or shadow — a name at the call site, which is
+//!   what rustc's mixed-site hygiene gives those same names. Field, method and
+//!   path names are not renamed (they are not bindings), and a name bound in a
+//!   *pattern* is refused by name rather than renamed, because renaming it means
+//!   rewriting the arm it belongs to. `compiler/corpus/README.md` says which.
 //! - **`$crate`** is refused by name: this build has no crate-relative path.
 
 use std::collections::BTreeMap;
@@ -413,16 +414,28 @@ fn is_repeat_delimiter(delimiter: Delimiter) -> bool {
 /// Match a matcher sequence against tokens, first arm first, and return what its
 /// metavariables bound.
 fn match_sequence(items: &[Matcher], tokens: &[TokenTree]) -> Option<Bindings> {
-    let (bindings, end) = match_from(items, tokens, 0, &Bindings::new(), None)?;
+    let (bindings, end) = match_from(items, tokens, 0, &Bindings::new(), &Follow::End)?;
     (end == tokens.len()).then_some(bindings)
+}
+
+/// What may follow the sequence being matched.
+#[derive(Clone)]
+enum Follow<'a> {
+    /// Nothing: the sequence has to take the rest of the input.
+    End,
+    /// One of these tokens, and only one of these.
+    Tokens(Vec<&'a TokenTree>),
+    /// Anything: the element of a repetition that has no separator, where the next
+    /// element (or whatever follows the repetition) can begin at any boundary.
+    Any,
 }
 
 /// Where a fragment may end, given what has to match after it: only a position
 /// where the token that follows *can* be the one the rest of the matcher wants is
-/// worth asking `syn` about. Without this a repetition of `expr` fragments asks for
-/// every shorter range at every element — cubic in the element count, measured at
-/// 192 s for 2,000 arguments.
-fn candidate_ends(rest: &[Matcher], tokens: &[TokenTree], pos: usize, follow: Option<&TokenTree>) -> Vec<usize> {
+/// worth asking `syn` about. Without this a repetition of `expr` fragments asks
+/// for every shorter range at every element — cubic in the element count,
+/// measured at 192 s for 2,000 arguments.
+fn candidate_ends(rest: &[Matcher], tokens: &[TokenTree], pos: usize, follow: Follow<'_>) -> Vec<usize> {
     let mut ends = Vec::new();
     match rest.first() {
         Some(Matcher::Token(wanted)) => {
@@ -438,14 +451,15 @@ fn candidate_ends(rest: &[Matcher], tokens: &[TokenTree], pos: usize, follow: Op
             ends.extend((pos + 1..=tokens.len()).rev());
         }
         None => match follow {
-            Some(wanted) => {
+            Follow::Tokens(wanted) => {
                 for end in pos + 1..=tokens.len() {
-                    if end == tokens.len() || token_matches(wanted, &tokens[end]) {
+                    if end == tokens.len() || wanted.iter().any(|token| token_matches(token, &tokens[end])) {
                         ends.push(end);
                     }
                 }
             }
-            None => ends.push(tokens.len()),
+            Follow::End => ends.push(tokens.len()),
+            Follow::Any => ends.extend((pos + 1..=tokens.len()).rev()),
         },
     }
     ends
@@ -461,7 +475,7 @@ fn match_from(
     tokens: &[TokenTree],
     pos: usize,
     bindings: &Bindings,
-    follow: Option<&TokenTree>,
+    follow: &Follow<'_>,
 ) -> Option<(Bindings, usize)> {
     let Some((head, rest)) = items.split_first() else { return Some((bindings.clone(), pos)) };
     match head {
@@ -476,7 +490,7 @@ fn match_from(
                 return None;
             }
             let inside: Vec<TokenTree> = found.stream().into_iter().collect();
-            let (bound, end) = match_from(items, &inside, 0, bindings, None)?;
+            let (bound, end) = match_from(items, &inside, 0, bindings, &Follow::End)?;
             (end == inside.len()).then(|| ())?;
             match_from(rest, tokens, pos + 1, &bound, follow)
         }
@@ -489,7 +503,7 @@ fn match_from(
             let ends: Vec<usize> = match kind {
                 Fragment::Tt | Fragment::Ident | Fragment::Lifetime => vec![pos + 1],
                 Fragment::Literal => vec![pos + 2, pos + 1],
-                _ => candidate_ends(rest, tokens, pos, follow),
+                _ => candidate_ends(rest, tokens, pos, follow.clone()),
             };
             for end in ends {
                 if end > tokens.len() || end <= pos || !kind.accepts(&tokens[pos..end]) {
@@ -516,10 +530,18 @@ fn match_from(
             let mut ends: Vec<usize> = vec![pos];
             let mut at = pos;
             loop {
-                // Inside a repetition the element is followed by the repetition's
-                // separator, or by whatever follows the repetition itself.
-                let element_follow = sep.as_ref().or(follow);
-                let Some((bound, end)) = match_from(inner, tokens, at, &Bindings::new(), element_follow) else { break };
+                // Inside a repetition the last element is followed by the
+                // repetition's separator *or* by whatever follows the repetition
+                // itself (`$( $e:expr ),* ;` ends an element at `;`), and with
+                // neither it may end anywhere: `$( $e:expr )*` over `1 2 3` is
+                // three elements, and only asking `syn` about every boundary finds
+                // them.
+                // What an element can be followed by: the repetition's separator,
+                // the tokens the rest of *this* matcher starts with, and whatever
+                // follows the whole sequence. A `$( $e:expr ),* ;` ends an element
+                // at the `;` as well as at a `,`.
+                let element_follow = element_followers(sep, rest, follow);
+                let Some((bound, end)) = match_from(inner, tokens, at, &Bindings::new(), &element_follow) else { break };
                 if end == at {
                     break;
                 }
@@ -793,6 +815,32 @@ fn repetition_count(items: &[Transcriber], bindings: &Bindings) -> Option<usize>
     None
 }
 
+/// What may follow one element of a repetition: its separator, the first token of
+/// the rest of the matcher, and whatever follows the sequence — `Any` once any of
+/// those is not a literal token, because then only trying every boundary is sound.
+fn element_followers<'a>(sep: &'a Option<TokenTree>, rest: &'a [Matcher], follow: &'a Follow<'a>) -> Follow<'a> {
+    let mut written: Vec<&TokenTree> = Vec::new();
+    if let Some(separator) = sep {
+        written.push(separator);
+    }
+    match rest.first() {
+        Some(Matcher::Token(token)) => written.push(token),
+        Some(_) => return Follow::Any,
+        None => {}
+    }
+    match follow {
+        Follow::End => {}
+        Follow::Tokens(also) => written.extend(also.iter().copied()),
+        Follow::Any => return Follow::Any,
+    }
+    match sep {
+        // Without a separator the next element can start anywhere, so no set of
+        // follower tokens describes the boundary.
+        None => Follow::Any,
+        Some(_) => Follow::Tokens(written),
+    }
+}
+
 /// Whether a matcher's literal token is the token found. Punctuation compares by
 /// character and not by spacing: the `,` of a `$( … ),*` matcher is written joined to
 /// the `*` and the `,` a program writes is not, and rustc matches the two. The
@@ -845,10 +893,12 @@ impl Renamer {
                 Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
                     out.push(items[at].clone());
                     at += 1;
-                    if let Some(Transcriber::Token(TokenTree::Ident(word))) = items.get(at) {
-                        if word == "mut" {
+                    while let Some(Transcriber::Token(TokenTree::Ident(word))) = items.get(at) {
+                        if word == "mut" || word == "ref" {
                             out.push(items[at].clone());
                             at += 1;
+                        } else {
+                            break;
                         }
                     }
                     if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(at) {
@@ -899,8 +949,18 @@ impl Renamer {
                     }
                 }
                 Transcriber::Token(TokenTree::Ident(word)) => {
-                    let renamed =
-                        scope.iter().rev().find(|(written, _)| written == &word.to_string()).map(|(_, fresh)| fresh.clone());
+                    // A name after `.` or `::` is a field, a method or a path
+                    // segment, and one before `:` is a field label or a type: none
+                    // of them is the binding, so none of them is renamed.
+                    let member = match at.checked_sub(1).and_then(|index| items.get(index)) {
+                        Some(Transcriber::Token(TokenTree::Punct(p))) => p.as_char() == '.' || p.as_char() == ':',
+                        _ => false,
+                    };
+                    let labelled = matches!(items.get(at + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' || p.as_char() == '.');
+                    let renamed = match member || labelled {
+                        true => None,
+                        false => scope.iter().rev().find(|(written, _)| written == &word.to_string()).map(|(_, fresh)| fresh.clone()),
+                    };
                     match renamed {
                         Some(fresh) => {
                             out.push(Transcriber::Token(TokenTree::Ident(proc_macro2::Ident::new(&fresh, word.span()))))
@@ -986,6 +1046,37 @@ mod tests {
         assert!(expand(src, "").is_err());
         assert!(expand(src, "a b").is_err(), "one name and no separator is not two iterations");
         assert_eq!(expand(src, "a, b").unwrap(), "a b");
+    }
+
+    #[test]
+    fn a_repetition_with_no_separator_takes_every_element() {
+        // The follow-set filter must not collapse to "end of input" here: without a
+        // separator and without anything after the repetition, an element may end
+        // at any boundary, and only trying them finds the three elements.
+        assert_eq!(expand("macro_rules! m { ($($e:expr)*) => { f($($e)*) } }", "1 2 3").unwrap(), "f (1 2 3)");
+        assert_eq!(expand("macro_rules! m { ($($e:expr)+) => { f($($e)+) } }", "1 2").unwrap(), "f (1 2)");
+        assert_eq!(expand("macro_rules! m { ($($t:ty)*) => { g($($t)*) } }", "u8 u16").unwrap(), "g (u8 u16)");
+        assert_eq!(expand("macro_rules! m { ($($p:pat)*) => { h($($p)*) } }", "a b").unwrap(), "h (a b)");
+        // A separator, then a literal token after the repetition.
+        assert_eq!(expand("macro_rules! m { ($($e:expr),* ;) => { f($($e),*) } }", "1, 2;").unwrap(), "f (1 , 2)");
+    }
+
+    #[test]
+    fn a_rename_leaves_fields_methods_and_labels_alone() {
+        // A name after `.` or before `:` is a member, not the binding: renaming it
+        // would produce `s . x__macro…` and a program rustc accepts would fail.
+        assert_eq!(
+            expand("macro_rules! m { ($s:expr) => {{ let x = $s.x; x }} }", "s").unwrap(),
+            "{ let x__macro0_1 = s . x ; x__macro0_1 }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { ($v:expr) => { P { x: $v } } }", "2").unwrap(),
+            "P { x : 2 }"
+        );
+        assert_eq!(
+            expand("macro_rules! m { ($s:expr) => {{ let go = $s.go(); go }} }", "s").unwrap(),
+            "{ let go__macro0_1 = s . go () ; go__macro0_1 }"
+        );
     }
 
     #[test]

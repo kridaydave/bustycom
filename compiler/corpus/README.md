@@ -109,8 +109,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     caller's `x` are different names. This build renames the names a transcriber
     binds — a `let` binding and a `fn` parameter — per expansion
     (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
-    resolver that follows: `corpus/macros/hygiene` and `corpus/macros/shadow` are
-    the two programs that need it, and both print what rustc prints. What is not
+    resolver that follows: `conformance/corpus/macros/hygiene.rs` and
+    `conformance/corpus/macros/shadow.rs` are the two programs that need it, and
+    both print what rustc prints. A field, a method or a path segment is not a
+    binding and is never renamed; the cost of the scheme is that a program of its
+    own named `x__macro<serial>_<n>` would be shadowed by a rename. What is not
     renamed is a name bound in a *pattern* a transcriber writes, because renaming
     it means rewriting the arm it belongs to; a call whose own tokens write that
     name is refused by name instead (`refusals/macro_hygiene.rs`). The corpus
@@ -147,12 +150,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     `#[macro_export]` (so a program rustc rejects compiles here); and a definition
     written in *another* file is not visible at all, so a call to one is refused
     under `BUSTY002` rather than expanded without its `use` path being understood.
-    `corpus/bin/p29_macros` covers the case that does work: a macro defined in a
-    module and called in that module.
+    `compiler/corpus/src/bin/p29_macros.rs` covers the case that does work: a
+    macro defined in a module and called in that module.
   - **Bounded, and the bound names the macro.** A chain of expansions bounded at
     rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
     token-volume budget are refused under `BUSTY004`, and the numbers live in
-    `crates/busty-syntax/src/lib.rs` rather than in this page:
+    `compiler/crates/busty-syntax/src/lib.rs` rather than in this page:
     `refusals/macro_recursion_limit.rs` is a macro that expands to itself, and the
     token budget is the bound a macro that *duplicates* its arguments meets. rustc refuses the same program with an uncoded "recursion limit
     reached while expanding `echo!`", which is why this row carries this build's
