@@ -10,11 +10,11 @@
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "8e0a0d98c7b5404f"
+    "bustyc_sha256": "da190d73fe378fb7"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-06T13:18:20Z",
-  "run_s": 26.9,
+  "measured_at": "2026-12-07T15:33:54Z",
+  "run_s": 17.1,
   "totals": {
     "cases": 31,
     "passed": 10,

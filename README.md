@@ -176,9 +176,9 @@ shrink, and the floor rises on the commit that implements more of the language.
 | slice | 8 | 8 | 0 | 0 |
 | **total** | **31** | **10** | **20** | **1** |
 
-The floor exempts 1 named failure, and only while it fails:
+The floor exempts 1 named failure, and only while it fails *for the reason named with it*:
 `conformance/corpus/errors/main_returns_value.rs`. Every other failure fails the gate, and so does
-an exemption whose case starts passing.
+an exemption whose case stops failing or starts failing another way.
 
 The corpus is `conformance/corpus` at sha256 `87ed48c379036c4e`, 31 cases, each one file: a header
 naming the behaviour the case demands, then the source. The two compilers are `bustyc` (which

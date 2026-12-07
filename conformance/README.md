@@ -55,7 +55,10 @@ line here, not an override buried in the runner.
   that stops with no code — is a `failed`.
 - **`refuse`** — the angle rustc accepts and busty does not implement yet. busty
   must stop with the coded diagnostic in `code` and emit nothing. That is a
-  `refused`: a result, not a failure, and never counted as a pass.
+  `refused`: a result, not a failure, and never counted as a pass. Every refusal
+  this compiler can emit today is `BUSTY002`, so that is what all twenty `refuse`
+  cases declare; the `code` is pinned per case so that the first refusal with a
+  code of its own is a change the corpus has to be told about, not one it absorbs.
 - **`error`** — the program is invalid and rustc rejects it with `rustc_code`
   (`code` when not written). busty must reject it with `code`. A refusal that agrees
   with rustc is a conformance pass — the one place a refusal can be one, because the

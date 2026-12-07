@@ -187,6 +187,7 @@ class CorpusTest(unittest.TestCase):
 
     def test_a_header_key_its_kind_cannot_use_is_an_error(self):
         for body in [
+            '// kind = "error"\n// code = "E0601"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n',
             '// kind = "refuse"\n// code = "BUSTY002"\n// rustc_code = "E0999"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
             '// kind = "pass"\n// code = "BUSTY001"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n',
         ]:
@@ -282,10 +283,13 @@ class GateTest(unittest.TestCase):
     left the suite green.
     """
 
+    compilers = {"rustc": "rustc 1.96.1 (test)", "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)"}
+
     def artifact(self, rows):
         return {"subject": {"sha256": "abc", "cases": len(rows)},
                 "totals": conformance.derive_totals(rows),
-                "categories": conformance.derive_categories(rows), "cases": rows}
+                "categories": conformance.derive_categories(rows), "cases": rows,
+                "compilers": dict(self.compilers)}
 
     def row(self, case, stdout="x\n", verdict="passed"):
         record = {"status": "ran", "code": None, "stdout": stdout,
@@ -349,6 +353,21 @@ class GateTest(unittest.TestCase):
         committed["cases"][0]["kind"] = "error"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
+    def test_a_compiler_the_committed_scoreboard_did_not_use_fails_the_gate(self):
+        """The block publishes the compilers, and nothing else re-derives that line."""
+        live = self.artifact([self.row("a")])
+        live["compilers"] = {"rustc": "rustc 1.96.1 (real)", "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)"}
+        committed = self.artifact([self.row("a")])
+        committed["compilers"] = {"rustc": "rustc 1.0.0 (FAKE)", "bustyc": "rustc 9.9.9"}
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "rustc", "bustyc")
+
+    def test_a_rung_the_committed_scoreboard_does_not_hold_fails_the_gate(self):
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["gate"] = {"min_cases": 1, "min_passed": 0, "failed_exempt": [], "ok": True}
+        live["gate"] = {"min_cases": 1, "min_passed": 1, "failed_exempt": [], "ok": True}
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "`gate` block")
+
     def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
         rows = [self.row("a"), {"case": "b", "category": "errors", "kind": "error",
                                 "verdict": "failed", "reason": "corpus-invalid",
@@ -377,10 +396,17 @@ class ArtifactTest(unittest.TestCase):
             return json.load(f)
 
     def test_a_published_rung_that_moves_fails_the_check(self):
+        for field in ("min_passed", "min_cases"):
+            artifact = self.artifact()
+            artifact["gate"][field] -= 1
+            problems = conformance.check(self.page(), artifact, floor=self.floor())
+            self.assertTrue(any(field in problem for problem in problems), (field, problems))
+
+    def test_a_published_floor_verdict_that_moves_fails_the_check(self):
         artifact = self.artifact()
-        artifact["gate"]["min_passed"] -= 1
+        artifact["gate"]["ok"] = not artifact["gate"]["ok"]
         problems = conformance.check(self.page(), artifact, floor=self.floor())
-        self.assertTrue(any("min_passed" in problem for problem in problems), problems)
+        self.assertTrue(any("floor is" in problem for problem in problems), problems)
 
     def test_a_published_exemption_that_moves_fails_the_check(self):
         """The list the page prints is the floor's, not a field of the artifact."""
@@ -423,20 +449,23 @@ class ArtifactTest(unittest.TestCase):
                 os.unlink(path)
             self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
 
-    def test_a_gate_block_that_is_not_a_gate_block_is_exit_4(self):
-        """`--gate` reads the committed scoreboard too, and must reject a broken one the same way."""
+    def test_a_gate_block_that_is_not_a_gate_block_is_not_an_artifact(self):
         artifact = self.artifact()
         artifact["gate"].pop("min_cases")
-        with tempfile.TemporaryDirectory() as corpus:
-            os.makedirs(os.path.join(corpus, "slice"))
-            shutil.copy(os.path.join(CORPUS, "slice", "hello.rs"), os.path.join(corpus, "slice", "hello.rs"))
-            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-                json.dump(artifact, f)
-                path = f.name
-            try:
-                result = run("--gate", "--artifact", path, "--corpus", corpus)
-            finally:
-                os.unlink(path)
+        with self.assertRaises(conformance.NoArtifact):
+            conformance.require_artifact(artifact)
+
+    def test_gate_rejects_a_broken_committed_scoreboard_before_it_measures(self):
+        """`--gate` validates the committed scoreboard first, so this holds with nothing built."""
+        artifact = self.artifact()
+        artifact["gate"].pop("min_cases")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(artifact, f)
+            path = f.name
+        try:
+            result = run("--gate", "--artifact", path, "--corpus", CORPUS)
+        finally:
+            os.unlink(path)
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
 
 
@@ -579,6 +608,7 @@ class FloorTest(unittest.TestCase):
                  "failed_exempt": [{"case": "a", "why": "test"}]}
         gate = conformance.gate_of(floor, self.totals(passed=0, refused=31, failed=31), [self.failed("a")])
         self.assertFalse(gate["ok"])
+        self.assertTrue(any("no reason" in reason for reason in gate["reasons"]), gate["reasons"])
 
     def test_a_floor_without_a_rung_is_not_a_floor(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:

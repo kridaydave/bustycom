@@ -196,6 +196,9 @@ def parse_case(path):
     if kind != "error" and "rustc_code" in header:
         raise CaseError("%s: `rustc_code` belongs to an `error` case, and this one is %r"
                         % (os.path.relpath(path, ROOT), kind))
+    if kind == "error" and ("stdout" in header or "exit" in header):
+        raise CaseError("%s: an `error` case is rejected and never runs, so `stdout` and `exit` have nothing to "
+                        "say here" % os.path.relpath(path, ROOT))
     if kind == "pass" and "code" in header:
         raise CaseError("%s: `code` belongs to a `refuse` or `error` case, and a `pass` case is compared on "
                         "stdout and exit" % os.path.relpath(path, ROOT))
@@ -265,6 +268,9 @@ def base_env(target_dir):
     return env
 
 
+# Every case is built as edition 2024, in the dev profile, with no other flags; that
+# is part of the contract a case's recorded stdout and exit were taken under, and
+# conformance/README.md says so.
 MANIFEST = """[package]
 name = "%(name)s"
 version = "0.0.0"
@@ -594,6 +600,21 @@ def require_artifact(artifact):
                          "and an exemption list: %r" % (gate,))
     if not isinstance(artifact.get("cases"), list) or not artifact["cases"]:
         raise NoArtifact("conformance/scoreboard.json carries no case row: a scoreboard of nothing is not a result")
+    subject, compilers, categories = artifact.get("subject"), artifact.get("compilers"), artifact.get("categories")
+    if not isinstance(subject, dict) or not isinstance(subject.get("cases"), int) \
+            or not isinstance(subject.get("sha256"), str):
+        raise NoArtifact("conformance/scoreboard.json carries no `subject` with a case count and a digest: %r"
+                         % (subject,))
+    if not isinstance(compilers, dict) or not isinstance(compilers.get("rustc"), str) \
+            or not isinstance(compilers.get("bustyc"), str):
+        raise NoArtifact("conformance/scoreboard.json carries no `compilers` block naming rustc and bustyc: %r"
+                         % (compilers,))
+    if not isinstance(categories, list) or not categories:
+        raise NoArtifact("conformance/scoreboard.json carries no `categories` table: %r" % (categories,))
+    for row in categories:
+        if not isinstance(row, dict) or not isinstance(row.get("category"), str) \
+                or not all(isinstance(row.get(field), int) for field in ("cases",) + VERDICTS):
+            raise NoArtifact("conformance/scoreboard.json carries a category row that is not one: %r" % (row,))
     for row in artifact["cases"]:
         if not isinstance(row, dict) or not all(row.get(key) for key in ("case", "verdict", "kind", "category")):
             raise NoArtifact("conformance/scoreboard.json carries a row that is not a case row: %r" % (row,))
@@ -721,8 +742,9 @@ def render(artifact):
     exempt = artifact["gate"].get("failed_exempt") or []
     if exempt:
         lines.extend(textwrap.wrap(
-            "The floor exempts %d named failure%s, and only while %s fails: %s. Every other failure fails the "
-            "gate, and so does an exemption whose case starts passing."
+            "The floor exempts %d named failure%s, and only while %s fails *for the reason named with it*: %s. "
+            "Every other failure fails the gate, and so does an exemption whose case stops failing or starts "
+            "failing another way."
             % (len(exempt), "" if len(exempt) == 1 else "s", "it" if len(exempt) == 1 else "they",
                ", ".join("`%s`" % case for case in exempt)), width=100))
         lines.append("")
@@ -851,6 +873,19 @@ def gate(artifact, committed, floor):
         elif _row_fingerprint(live[case]) != _row_fingerprint(recorded[case]):
             problems.append("%s reads %s in this run and %r in the committed scoreboard: re-run `--write`"
                             % (case, _row_fingerprint(live[case]), _row_fingerprint(recorded[case])))
+    # What the block publishes and nothing else re-derives: the corpus digest, its
+    # case count, and the two compilers. A committed scoreboard may not claim a
+    # compiler the run did not use.
+    if artifact["subject"].get("cases") != (committed.get("subject") or {}).get("cases"):
+        problems.append("this run's subject is %s cases and the committed scoreboard's is %s: re-run `--write`"
+                        % (artifact["subject"].get("cases"), (committed.get("subject") or {}).get("cases")))
+    for field in ("rustc", "bustyc"):
+        if (artifact["compilers"] or {}).get(field) != (committed.get("compilers") or {}).get(field):
+            problems.append("this run used %s %r and the committed scoreboard records %r: re-run `--write`"
+                            % (field, (artifact["compilers"] or {}).get(field),
+                               (committed.get("compilers") or {}).get(field)))
+    if (artifact.get("gate") or {}) != (committed.get("gate") or {}):
+        problems.append("the committed scoreboard's `gate` block does not match this run's floor: re-run `--write`")
     for verdict in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
                     "passed_promoted"):
         if artifact["totals"].get(verdict) != (committed.get("totals") or {}).get(verdict):
@@ -932,9 +967,15 @@ def load_floor(path=FLOOR):
     for key in ("min_cases", "min_passed"):
         if not isinstance(floor.get(key), int):
             raise NoSubject("conformance/floor.json declares no integer `%s`: a floor with no rung is not a floor" % key)
+    seen = set()
     for entry in floor.get("failed_exempt") or []:
-        if not isinstance(entry, dict) or not entry.get("case") or not entry.get("why"):
-            raise NoSubject("conformance/floor.json exempts %r: every exemption must name its case and its reason" % (entry,))
+        if not isinstance(entry, dict) or not entry.get("case") or not entry.get("reason"):
+            raise NoSubject("conformance/floor.json exempts %r: every exemption must name its case and its reason"
+                            % (entry,))
+        if entry["case"] in seen:
+            raise NoSubject("conformance/floor.json exempts %s twice: the second entry would win silently"
+                            % entry["case"])
+        seen.add(entry["case"])
         # A reason is what keeps the exemption from covering the whole file.
         if not isinstance(entry.get("reason"), str) or not entry["reason"]:
             raise NoSubject("conformance/floor.json exempts %s with no `reason`: an exemption without one covers "
@@ -961,6 +1002,12 @@ def main(argv=None):
 
     try:
         if args.run or args.write or args.gate:
+            # `--gate` reads the committed scoreboard first: a broken one costs a
+            # second rather than a corpus run, and the read is testable on a machine
+            # with nothing built.
+            committed = None
+            if args.gate:
+                committed = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
             artifact = measure(args.corpus, args.bustyc)
             floor = load_floor(args.floor)
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"])
@@ -982,7 +1029,6 @@ def main(argv=None):
                 # rows, the subject digest and the compiler block, not only the verdict.
                 # A reviewer is told to open it before the code, and a verdict with no
                 # rows is a claim nothing in it can be checked against.
-                committed = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
                 problems = gate(artifact, committed, floor)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems
@@ -1021,7 +1067,7 @@ def main(argv=None):
             escaped = []
             for old, new, mutated_page in mutations(page):
                 tried += 1
-                if check(mutated_page, artifact, args.corpus):
+                if check(mutated_page, artifact, args.corpus, floor):
                     caught += 1
                 else:
                     escaped.append("%s -> %s" % (old, new))
