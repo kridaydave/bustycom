@@ -215,12 +215,14 @@ impl Code {
     pub const NO_METHOD: Code = Code("E0599");
     /// A `match` whose patterns do not cover every value.
     pub const NON_EXHAUSTIVE_MATCH: Code = Code("E0004");
-    /// A method or associated function defined twice for one type.
-    pub const DUPLICATE_METHOD: Code = Code("E0201");
+    /// A method or associated function defined twice for one type. rustc reports
+    /// an inherent duplicate under `E0592` (`E0201` is the trait-impl case).
+    pub const DUPLICATE_METHOD: Code = Code("E0592");
     /// An assignment to a place that is not mutable: a field of a frozen binding,
     /// or a write through a shared reference.
     pub const ASSIGN_TO_FROZEN: Code = Code("E0594");
-    /// A write through a `&` reference.
+    /// A write through a `&` reference, and a `&mut` borrow of a binding that was
+    /// not declared `mut`: rustc reports both under E0596.
     pub const ASSIGN_THROUGH_SHARED_REF: Code = Code("E0596");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");

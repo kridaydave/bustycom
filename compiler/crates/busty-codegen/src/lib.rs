@@ -735,9 +735,13 @@ impl LlvmBackend {
                     (false, Some(operand)) => {
                         let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
                         match item.llvm(ty).as_str() {
-                            // A return of a value the function does not have is a
-                            // path that never returns — `fn f() -> i32 { loop {} }`
-                            // — and `ret void 0` is not an instruction.
+                            // A zero-sized value returned from a function that
+                            // returns one: there is nothing to hand back, and
+                            // `ret void` is what the ABI carries. A returned
+                            // value the function does *not* have is a path that
+                            // never returns — `fn f() -> i32 { loop {} }` — and
+                            // `ret void 0` is not an instruction.
+                            "void" if ret_ty == "void" => ir.push_str("  ret void\n"),
                             "void" => ir.push_str("  unreachable\n"),
                             ret => ir.push_str(&format!("  ret {ret} {value}\n")),
                         }

@@ -655,7 +655,9 @@ struct or an enum **moves** it and a second use is `E0382`; the borrow checker
 proper is still the stub §5 describes, so a partial move, an aliased `&mut` and a
 reference outliving its referent inside one body are accepted where rustc refuses.
 That gap is named, with the programs it accepts, in `compiler/corpus/README.md`
-rather than left to be found.
+rather than left to be found: a partial move, an aliased `&mut`, a move while a
+borrow is live and a reference outliving its referent inside one body are the
+programs rustc refuses and this build accepts.
 
 The evidence is a differential corpus rather than an assertion:
 `compiler/corpus` holds programs covering exactly that list, and

@@ -82,19 +82,19 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 5196 | 5196 | 0 | 0 | 0 |
-| expand | 5196 | 5196 | 0 | 0 | 0 |
-| lower | 5200 | 5200 | 1 | 2 | 1 |
-| resolve | 5212 | 5212 | 1 | 2 | 1 |
-| coherence | 5212 | 5212 | 1 | 2 | 1 |
-| typeck | 5276 | 5276 | 1 | 2 | 1 |
-| mir | 5276 | 5276 | 1 | 2 | 1 |
-| borrowck | 5276 | 5276 | 1 | 2 | 1 |
-| mono | 5276 | 5276 | 1 | 2 | 1 |
-| codegen | 5340 | 5340 | 1 | 2 | 1 |
-| link | 5344 | 5344 | 1 | 2 | 1 |
+| parse | 5288 | 5288 | 0 | 0 | 0 |
+| expand | 5288 | 5288 | 0 | 0 | 0 |
+| lower | 5292 | 5292 | 1 | 2 | 1 |
+| resolve | 5304 | 5304 | 1 | 2 | 1 |
+| coherence | 5304 | 5304 | 1 | 2 | 1 |
+| typeck | 5368 | 5368 | 1 | 2 | 1 |
+| mir | 5368 | 5368 | 1 | 2 | 1 |
+| borrowck | 5368 | 5368 | 1 | 2 | 1 |
+| mono | 5368 | 5368 | 1 | 2 | 1 |
+| codegen | 5432 | 5432 | 1 | 2 | 1 |
+| link | 5436 | 5436 | 1 | 2 | 1 |
 
-Peak over the run: **5344 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **5436 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -132,19 +132,19 @@ floor readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 5548 | 5548 | 0 | 0 | 0 |
-| expand | 5548 | 5548 | 0 | 0 | 0 |
-| lower | 5548 | 5548 | 12 | 44 | 8 |
-| resolve | 5560 | 5560 | 12 | 44 | 8 |
-| coherence | 5560 | 5560 | 12 | 44 | 8 |
-| typeck | 5624 | 5624 | 12 | 44 | 8 |
-| mir | 5624 | 5624 | 12 | 44 | 8 |
-| borrowck | 5624 | 5624 | 12 | 44 | 8 |
-| mono | 5624 | 5624 | 12 | 44 | 8 |
-| codegen | 5752 | 5752 | 12 | 44 | 8 |
-| link | 5752 | 5752 | 12 | 44 | 8 |
+| parse | 5600 | 5600 | 0 | 0 | 0 |
+| expand | 5600 | 5600 | 0 | 0 | 0 |
+| lower | 5600 | 5600 | 12 | 44 | 8 |
+| resolve | 5612 | 5612 | 12 | 44 | 8 |
+| coherence | 5612 | 5612 | 12 | 44 | 8 |
+| typeck | 5676 | 5676 | 12 | 44 | 8 |
+| mir | 5676 | 5676 | 12 | 44 | 8 |
+| borrowck | 5676 | 5676 | 12 | 44 | 8 |
+| mono | 5676 | 5676 | 12 | 44 | 8 |
+| codegen | 5740 | 5740 | 12 | 44 | 8 |
+| link | 5740 | 5740 | 12 | 44 | 8 |
 
-Peak over the run: **5752 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **5740 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from

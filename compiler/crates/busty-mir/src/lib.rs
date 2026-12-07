@@ -411,6 +411,19 @@ impl Builder {
                 self.assign(temp, Rvalue::Borrow(self.place(place)));
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::ReadField { base, deref, index } => {
+                let value = self.lower_expr(base)?;
+                let temp = self.temp(base.ty);
+                self.assign(temp, Rvalue::Use(value));
+                let mut projections = Vec::new();
+                if *deref {
+                    projections.push(Projection::Deref);
+                }
+                projections.push(Projection::Field(*index));
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::Struct { variant, fields, .. } => {
                 let mut operands = Vec::with_capacity(fields.len());
                 for field in fields {

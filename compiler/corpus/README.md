@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-four programs this compiler must compile **and run like rustc**.
+- `src/bin/` — twenty-five programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -44,6 +44,7 @@ comparison. Neither is a discovery.
 | `p21_enums` | unit and payload variants, construction, `match` over a known set with bindings, `_`, integer literals and `bool` |
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
+| `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
@@ -104,13 +105,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   provenance) cannot arise: this language has no pointers beyond a `&T` to a
   declared type.
 - **Moves and the borrow checker.** A whole-value use of a struct or an enum moves
-  it, and a second use is rustc's `E0382` (`refusals/use_after_move.rs`); a
-  reassignment puts a value back, and a move that happens in both arms of one `if`
-  is not a second use. What is *not* checked is the rest of rustc's borrow checker:
-  a field read does not move the field, so `let a = p.inner;` leaves `p` usable; a
-  `&mut` that aliases another live reference is accepted; and a reference that
-  outlives its referent inside one body — `let r = { let q = p; &q };` — is
-  accepted. Those are programs rustc rejects and this build compiles, so the
+  it, and a second use is rustc's `E0382` (`refusals/use_after_move.rs`): including
+  a borrowed method receiver (`p.get()` after `p` moved), a write into a moved
+  value, and a value moved again on the next turn of a loop, which rustc reports as
+  a move "in a previous iteration". A reassignment puts a value back, a move in a
+  branch that cannot complete does not reach the join, and a move in both arms of
+  one `if` is not a second use. What is *not* checked is the rest of rustc's borrow
+  checker: a field read does not move the field, so `let a = p.inner;` leaves `p`
+  usable; a `&mut` that aliases another live reference is accepted; a move while a
+  borrow is live (`let r = &p; let q = p;`, rustc's `E0505`) is accepted; and a
+  reference that outlives its referent inside one body — `let r = { let q = p; &q };`
+  — is accepted. Those are programs rustc rejects and this build compiles, so the
   corpus keeps to shapes both accept, and a value is never read twice in one body.
 - **Recursion by value.** A type that contains itself with no indirection is
   rustc's `E0072` here too (`refusals/recursive_type.rs`), and a reference field

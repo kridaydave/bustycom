@@ -340,7 +340,6 @@ pub struct FieldDef {
 pub struct VariantDef {
     pub name: String,
     pub fields: Vec<FieldDef>,
-    pub span: Span,
 }
 
 /// One struct or enum declaration, after registration resolved its field types.
@@ -349,7 +348,6 @@ pub struct AdtDef {
     pub name: String,
     pub kind: AdtKind,
     pub variants: Vec<VariantDef>,
-    pub span: Span,
 }
 
 impl AdtDef {

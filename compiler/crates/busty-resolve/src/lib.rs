@@ -69,7 +69,6 @@ pub struct Method {
     pub def: DefId,
     pub receiver: Option<ReceiverKind>,
     pub sig: FnSig,
-    pub span: Span,
 }
 
 pub struct Resolution {
@@ -334,7 +333,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for (def, adt) in &pending {
         if let PendingAdt::Fn(f) = adt {
             let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
-            if let Some(sig) = signature_of(&res, store, f, None, span, diags) {
+            if let Some(sig) = signature_of(&res, store, f, None, span, diags, None) {
                 sigs.push((*def, sig));
             }
         }
@@ -422,12 +421,23 @@ fn register_type_name(store: &Store, res: &mut Resolution, def: DefId, name: &st
 
 /// One `TySrc` as this compiler's type, or a coded refusal naming it. A `Named`
 /// that no item declares is rustc's E0412.
-fn ty_of(res: &Resolution, store: &Store, ty: &TySrc, what: &str, diags: &mut Diags, span: Span) -> Option<Ty> {
+fn ty_of(
+    res: &Resolution,
+    store: &Store,
+    ty: &TySrc,
+    what: &str,
+    diags: &mut Diags,
+    span: Span,
+    self_ty: Option<DefId>,
+) -> Option<Ty> {
     match ty {
         TySrc::Unit => Some(Ty::Unit),
         TySrc::Int(int) => Some(Ty::Int(*int)),
         TySrc::Float(float) => Some(Ty::Float(*float)),
         TySrc::Bool => Some(Ty::Bool),
+        // `Self` inside an `impl` block is that block's type, exactly as rustc
+        // resolves it.
+        TySrc::Named(name) if name == "Self" && self_ty.is_some() => Some(Ty::Adt(self_ty?)),
         TySrc::Named(name) => match res.lookup_type(store, name) {
             Some(def) => Some(Ty::Adt(def)),
             None => {
@@ -435,7 +445,7 @@ fn ty_of(res: &Resolution, store: &Store, ty: &TySrc, what: &str, diags: &mut Di
                 None
             }
         },
-        TySrc::Ref { mutable, of } => match ty_of(res, store, of, what, diags, span) {
+        TySrc::Ref { mutable, of } => match ty_of(res, store, of, what, diags, span, self_ty) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
             Some(other) => {
                 refusal(
@@ -460,17 +470,12 @@ fn ty_of(res: &Resolution, store: &Store, ty: &TySrc, what: &str, diags: &mut Di
 
 /// One struct or enum, with its fields resolved.
 fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt<'_>, diags: &mut Diags) -> Option<AdtDef> {
-    let span = store.defs.get(def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+    let _ = def;
     match pending {
         PendingAdt::Fn(_) => None,
         PendingAdt::Struct(s) => {
             let fields = resolve_fields(store, res, &s.fields, &format!("a field of `{}`", s.name), diags)?;
-            Some(AdtDef {
-                name: s.name.clone(),
-                kind: AdtKind::Struct,
-                variants: vec![VariantDef { name: s.name.clone(), fields, span: s.name_span }],
-                span,
-            })
+            Some(AdtDef { name: s.name.clone(), kind: AdtKind::Struct, variants: vec![VariantDef { name: s.name.clone(), fields }] })
         }
         PendingAdt::Enum(e) => {
             let mut variants = Vec::with_capacity(e.variants.len());
@@ -484,9 +489,9 @@ fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt
                 }
                 if variants.iter().any(|seen: &VariantDef| seen.name == variant.name) {
                     diags.error(
-                        Code::TYPE_NOT_FOUND,
+                        Code::DUPLICATE_DEFINITION,
                         variant.name_span,
-                        format!("variant `{}` is not unique in enum `{}`", variant.name, e.name),
+                        format!("the name `{}` is defined multiple times in enum `{}`", variant.name, e.name),
                     );
                     duplicate = true;
                     continue;
@@ -501,12 +506,12 @@ fn resolve_adt(store: &Store, res: &Resolution, def: DefId, pending: &PendingAdt
                     Some(fields) => fields,
                     None => return None,
                 };
-                variants.push(VariantDef { name: variant.name.clone(), fields, span: variant.name_span });
+                variants.push(VariantDef { name: variant.name.clone(), fields });
             }
             if duplicate {
                 return None;
             }
-            Some(AdtDef { name: e.name.clone(), kind: AdtKind::Enum, variants, span })
+            Some(AdtDef { name: e.name.clone(), kind: AdtKind::Enum, variants })
         }
     }
 }
@@ -520,7 +525,7 @@ fn resolve_fields(
 ) -> Option<Vec<FieldDef>> {
     let mut resolved: Vec<FieldDef> = Vec::with_capacity(fields.len());
     for field in fields {
-        let ty = ty_of(res, store, &field.ty, &format!("{what} `{}`", field.describe()), diags, field.span)?;
+        let ty = ty_of(res, store, &field.ty, &format!("{what} `{}`", field.describe()), diags, field.span, None)?;
         if matches!(ty, Ty::Ref { .. }) {
             // A struct or an enum field of reference type needs a lifetime
             // parameter in Rust, and this build has no lifetimes. Accepting it
@@ -676,6 +681,7 @@ fn signature_of(
     receiver: Option<Ty>,
     item_span: Span,
     diags: &mut Diags,
+    self_ty: Option<DefId>,
 ) -> Option<FnSig> {
     // Generics are refused before any type is resolved: a parameter of type `T`
     // would otherwise be reported as an unknown type, and the truth is that this
@@ -689,10 +695,18 @@ fn signature_of(
         params.push(receiver);
     }
     for param in &f.params {
-        let ty = ty_of(res, store, &param.ty, &format!("the type of parameter `{}` of `{}`", param.name, f.name), diags, param.span)?;
+        let ty = ty_of(
+            res,
+            store,
+            &param.ty,
+            &format!("the type of parameter `{}` of `{}`", param.name, f.name),
+            diags,
+            param.span,
+            self_ty,
+        )?;
         params.push(ty);
     }
-    let ret = ty_of(res, store, &f.ret, &format!("the return type of `{}`", f.name), diags, f.name_span)?;
+    let ret = ty_of(res, store, &f.ret, &format!("the return type of `{}`", f.name), diags, f.name_span, self_ty)?;
     if matches!(ret, Ty::Ref { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
         // this build checks none: a `&local` returned from a body would dangle and
@@ -720,6 +734,13 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
     }
     if tree.attrs > 0 {
         refusal(diags, span, "an attribute on an `impl` block");
+        return;
+    }
+    if tree.other_items > 0 {
+        // A `const` or a `type` in an `impl` is a different item shape, and this
+        // build has neither at item level: dropping it would make `P::K` a missing
+        // name and leave an unused one silently gone.
+        refusal(diags, span, "a `const`, `type` or macro item inside an `impl` block");
         return;
     }
     let self_def = match &tree.self_ty {
@@ -795,7 +816,7 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
                 Some(ty)
             }
         };
-        let Some(sig) = signature_of(res, store, f, receiver_ty, span, diags) else { continue };
+        let Some(sig) = signature_of(res, store, f, receiver_ty, span, diags, Some(self_def)) else { continue };
         res.sigs.push((def, sig.clone()));
         res.methods.push(Method {
             self_def,
@@ -803,7 +824,6 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
             def,
             receiver: f.receiver.map(|receiver| receiver.kind),
             sig,
-            span: f.name_span,
         });
     }
 }

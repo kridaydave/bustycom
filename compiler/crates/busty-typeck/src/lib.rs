@@ -80,6 +80,11 @@ pub struct TBlock {
     pub stmts: Vec<TStmt>,
     pub tail: Option<Box<TExpr>>,
     pub ty: Ty,
+    /// Whether every path through the block leaves before its end. The block's
+    /// type does not carry this: an arm's `!` is unified with the type it fills,
+    /// so `{ return; }` in an arm reads as `()`. The move-flag join needs the
+    /// shape, so the block keeps what the check read before unification.
+    pub diverges: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +126,10 @@ pub enum TExprKind {
     Local(LocalId),
     /// A place read through at least one projection (`p.x`, `self.inner.n`).
     Read { place: TPlace },
+    /// A field read whose base is a value rather than a place: `P { x: 1 }.x`,
+    /// `make().x`. The base is materialised into a temporary and the field read
+    /// out of it.
+    ReadField { base: Box<TExpr>, deref: bool, index: u32 },
     /// `&place` / `&mut place`.
     Borrow { place: TPlace, mutable: bool },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
@@ -549,6 +558,59 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// One named or indexed field of a struct: its LLVM slot and its type.
+    fn field_slot(&mut self, def: DefId, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
+        let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
+        if adt.kind != AdtKind::Struct {
+            self.diags.error(
+                Code::NO_FIELD,
+                span,
+                format!("no field `{}` on type `{}`", field.describe(), adt.name),
+            );
+            return Err(());
+        }
+        let Some(index) = adt.field_index(0, field) else {
+            self.diags.error(
+                Code::NO_FIELD,
+                span,
+                format!("no field `{}` on type `{}`", field.describe(), adt.name),
+            );
+            return Err(());
+        };
+        let Some(llvm) = self.res.layout(def).and_then(|layout| layout.llvm_index(0, index)) else {
+            return Err(());
+        };
+        Ok((llvm, adt.variants[0].fields[index as usize].ty))
+    }
+
+    /// Whether an expression names a place a reference or a write can start from.
+    fn is_place(&self, expr: &ExprTree) -> bool {
+        match &expr.kind {
+            ExprKind::Path { segments, .. } if segments.len() == 1 => self.lookup_local(&segments[0]).is_some(),
+            ExprKind::Field { base, .. } => self.is_place(base),
+            _ => false,
+        }
+    }
+
+    /// A value moved inside a loop body is moved again on the next iteration:
+    /// rustc's "use of moved value … in a previous iteration of this loop". Only a
+    /// local declared before the loop can be carried across the back edge — one
+    /// declared inside the body is fresh each time round.
+    fn moved_across_back_edge(&mut self, before: &[bool], span: Span) -> Result<(), ()> {
+        for (index, local) in self.locals.iter().enumerate().take(before.len()) {
+            if local.moved && !before[index] {
+                let name = local.name.clone();
+                self.diags.error(
+                    Code::USE_OF_MOVED,
+                    span,
+                    format!("use of moved value: `{name}`: the value is moved in a previous iteration of this loop"),
+                );
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
     fn move_flags(&self) -> Vec<bool> {
         self.locals.iter().map(|local| local.moved).collect()
     }
@@ -587,6 +649,10 @@ impl<'a> Checker<'a> {
     }
 
     fn check_block(&mut self, block: &BodyTree, expected: Option<Ty>, span: Span) -> Result<TBlock, ()> {
+        // What a block that cannot complete does to a value does not reach the code
+        // after it: `if c { return take(p); } p.x` uses `p` on the one path that
+        // runs. The flags are restored at the end when the block diverges.
+        let entry_moves = self.move_flags();
         let scope = self.next_scope;
         self.next_scope += 1;
         self.scopes.push(scope);
@@ -600,7 +666,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
             };
-            if matches!(self.representative(stmt.ty()), Ty::Never) {
+            if self.stmt_diverges(&stmt) {
                 diverged = true;
             }
             stmts.push(stmt);
@@ -616,7 +682,7 @@ impl<'a> Checker<'a> {
             },
         };
         self.scopes.pop();
-        if tail.as_ref().is_some_and(|tail| matches!(self.representative(tail.ty), Ty::Never)) {
+        if tail.as_ref().is_some_and(|tail| self.expr_diverges(tail)) {
             diverged = true;
         }
         // A block whose statements diverge has the type `!`, which is rustc's rule
@@ -626,8 +692,40 @@ impl<'a> Checker<'a> {
             (false, Some(tail)) => tail.ty,
             (false, None) => Ty::Unit,
         };
+        // `expect` unifies `!` with the expected type, so the restore reads the
+        // block's own divergence rather than the unified type: a `break` in a
+        // statement position types `()` there and would otherwise keep the moves
+        // of a path that never reaches the join.
         let ty = self.expect(span, ty, expected)?;
-        Ok(TBlock { stmts, tail, ty })
+        if diverged {
+            self.restore_move_flags(&entry_moves);
+        }
+        Ok(TBlock { stmts, tail, ty, diverges: diverged })
+    }
+
+    /// Whether a checked statement cannot complete, read from its shape: the
+    /// check's own type for a diverging expression is unified with the type the
+    /// position expects, so only `Break`, `Continue`, `Return`, and the shapes
+    /// built from them still say `!` after checking.
+    fn stmt_diverges(&self, stmt: &TStmt) -> bool {
+        match stmt {
+            TStmt::Expr(expr) => self.expr_diverges(expr),
+            TStmt::Let { init, .. } => self.expr_diverges(init),
+        }
+    }
+
+    fn expr_diverges(&self, expr: &TExpr) -> bool {
+        match &expr.kind {
+            TExprKind::Return(_) | TExprKind::Break | TExprKind::Continue => true,
+            TExprKind::Block(block) => block.diverges,
+            TExprKind::If { then, otherwise, .. } => {
+                then.diverges && otherwise.as_ref().is_some_and(|branch| self.expr_diverges(branch))
+            }
+            TExprKind::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|arm| self.expr_diverges(&arm.body))
+            }
+            _ => matches!(self.representative(expr.ty), Ty::Never),
+        }
     }
 
     fn check_stmt(&mut self, stmt: &StmtTree) -> Result<TStmt, ()> {
@@ -1138,26 +1236,21 @@ impl<'a> Checker<'a> {
                     }
                     (receiver_expr, None)
                 }
-                busty_syntax::ReceiverKind::Ref => (receiver_expr, Some(false)),
+                // An autoref is a *borrow* of the receiver, so a value already moved
+                // out cannot be borrowed: rustc's E0382, the same as any other use.
+                busty_syntax::ReceiverKind::Ref => {
+                    if let Some(local) = receiver_local {
+                        self.use_place(local, span)?;
+                    }
+                    (receiver_expr, Some(false))
+                }
                 busty_syntax::ReceiverKind::MutRef => {
-                    // A `&mut` borrow of a place needs the place to be writable; of
-                    // a value, rustc gives a mutable temporary.
-                    if let ExprKind::Path { segments, span: path_span } = &receiver.kind {
-                        if segments.len() == 1 {
-                            if let Some(local) = self.lookup_local(&segments[0]) {
-                                if !self.locals[local as usize].mutable {
-                                    self.diags.error(
-                                        Code::ASSIGN_TO_FROZEN,
-                                        *path_span,
-                                        format!(
-                                            "cannot borrow `{}` as mutable, as it is not declared as mutable",
-                                            segments[0]
-                                        ),
-                                    );
-                                    return Err(());
-                                }
-                            }
-                        }
+                    // A `&mut` borrow needs a place that may be written: a frozen
+                    // binding is E0594, a field of one is named by the place, and a
+                    // temporary gets rustc's mutable temporary.
+                    if self.is_place(receiver) {
+                        let (place, _) = self.check_place(receiver)?;
+                        self.check_place_can_write(&place, span)?;
                     }
                     (receiver_expr, Some(true))
                 }
@@ -1197,26 +1290,7 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 };
-                let adt = self.res.adt(def).ok_or(())?.clone();
-                if adt.kind != AdtKind::Struct {
-                    self.diags.error(
-                        Code::NO_FIELD,
-                        *field_span,
-                        format!("no field `{}` on type `{}`", field.describe(), adt.name),
-                    );
-                    return Err(());
-                }
-                let Some(index) = adt.field_index(0, field) else {
-                    self.diags.error(
-                        Code::NO_FIELD,
-                        *field_span,
-                        format!("no field `{}` on type `{}`", field.describe(), adt.name),
-                    );
-                    return Err(());
-                };
-                let layout = self.res.layout(def).ok_or(())?;
-                let llvm = layout.llvm_index(0, index).ok_or(())?;
-                let ty = adt.variants[0].fields[index as usize].ty;
+                let (llvm, ty) = self.field_slot(def, field, *field_span)?;
                 place.projections.push(TProjection::Field(llvm));
                 Ok((place, ty))
             }
@@ -1292,8 +1366,9 @@ impl<'a> Checker<'a> {
         }
         let written = write_text(place);
         if through_shared {
+            // An assignment, not a borrow: rustc's E0594.
             self.diags.error(
-                Code::ASSIGN_THROUGH_SHARED_REF,
+                Code::ASSIGN_TO_FROZEN,
                 place.span,
                 format!("cannot assign to `{written}`, which is behind a `&` reference"),
             );
@@ -1344,8 +1419,9 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         if !writable {
+            // A borrow, not an assignment: rustc's E0596.
             self.diags.error(
-                Code::ASSIGN_TO_FROZEN,
+                Code::ASSIGN_THROUGH_SHARED_REF,
                 span,
                 format!("cannot borrow `{}` as mutable, as it is not declared as mutable", local.name),
             );
@@ -1366,6 +1442,15 @@ impl<'a> Checker<'a> {
         let scrutinee = self.check_expr(scrutinee, None)?;
         let scrutinee_ty = self.representative(scrutinee.ty);
         if arms.is_empty() {
+            // A type with no values has nothing to cover: `match x {}` over an
+            // uninhabited enum is exhaustive and diverges.
+            let uninhabited = match scrutinee_ty {
+                Ty::Adt(def) => self.res.adt(def).is_some_and(|adt| adt.variants.is_empty()),
+                _ => false,
+            };
+            if uninhabited {
+                return Ok((Ty::Never, TExprKind::Match { scrutinee: Box::new(scrutinee), arms: Vec::new() }));
+            }
             self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
             return Err(());
         }
@@ -1410,6 +1495,7 @@ impl<'a> Checker<'a> {
             };
             self.scopes.pop();
             let body_ty = self.representative(body.ty);
+            let completes = !self.expr_diverges(&body);
             result_ty = Some(match result_ty {
                 None => body_ty,
                 Some(previous) if matches!(previous, Ty::Never) => body_ty,
@@ -1431,18 +1517,28 @@ impl<'a> Checker<'a> {
                 },
             });
             checked_arms.push(TArm { pattern, body });
-            arm_moves.push(self.move_flags());
+            if completes {
+                arm_moves.push(self.move_flags());
+            }
         }
-        self.restore_move_flags(&before_arms);
-        for flags in &arm_moves {
-            self.merge_move_flags(flags);
+        // After the match, a local is moved when *every arm that can reach the
+        // join* left it moved — the arms' own flags, OR'd together. Restoring the
+        // pre-match baseline first would keep the scrutinee's own move (which an
+        // arm may have undone by reassigning it) in the result.
+        match arm_moves.split_first() {
+            Some((first, rest)) => {
+                self.restore_move_flags(first);
+                for flags in rest {
+                    self.merge_move_flags(flags);
+                }
+            }
+            None => self.restore_move_flags(&before_arms),
         }
         self.check_exhaustive(&covered, scrutinee_ty, span)?;
-        let ty = result_ty.unwrap_or(Ty::Unit);
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
-        let ty = match ty {
-            Ty::Never => Ty::Never,
-            other => other,
+        let ty = match arm_moves.first() {
+            Some(_) => result_ty.unwrap_or(Ty::Unit),
+            None => Ty::Never,
         };
         Ok((ty, TExprKind::Match { scrutinee: Box::new(scrutinee), arms: checked_arms }))
     }
@@ -1544,11 +1640,28 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let Some(variant) = self.variant_of(def, &name) else {
-                    self.diags.error(
-                        Code::NO_METHOD,
-                        *path_span,
-                        format!("cannot find variant `{name}` in {}", self.res.type_kind_name(def)),
-                    );
+                    // A variant of a *different* enum is a type mismatch; a name
+                    // that no enum declares is a missing variant.
+                    let named_elsewhere = path
+                        .first()
+                        .and_then(|first| self.res.lookup_type(self.store, first))
+                        .filter(|other| self.variant_of(*other, &name).is_some());
+                    match named_elsewhere {
+                        Some(other) => self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            *path_span,
+                            format!(
+                                "mismatched types: expected `{}`, found `{}`",
+                                self.res.adt_name(def).unwrap_or("this enum"),
+                                self.res.adt_name(other).unwrap_or("that enum")
+                            ),
+                        ),
+                        None => self.diags.error(
+                            Code::NO_METHOD,
+                            *path_span,
+                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(def)),
+                        ),
+                    }
                     return Err(());
                 };
                 if path.len() > 2 {
@@ -1734,10 +1847,10 @@ impl<'a> Checker<'a> {
                     };
                     let Some(fields) = self.variant_field_tys(adt_def, variant) else { return Err(()) };
                     if !fields.is_empty() {
-                        self.diags.error(
-                            Code::NOT_CALLABLE,
+                        refusal(
+                            self.diags,
                             span,
-                            format!("expected unit variant, found tuple variant `{name}`"),
+                            &format!("a variant constructor with fields used as a value (`{def}::{name}`, a function pointer)"),
                         );
                         return Err(());
                     }
@@ -1767,11 +1880,39 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::Field { .. } => {
-                let (place, ty) = self.check_place(expr)?;
-                (ty, TExprKind::Read { place })
+            ExprKind::Field { base, field, field_span } => {
+                if self.is_place(expr) {
+                    let (place, ty) = self.check_place(expr)?;
+                    (ty, TExprKind::Read { place })
+                } else {
+                    // A field of a temporary: rustc allows `P { x: 1 }.x`, so the
+                    // base's value is read once and the field out of that.
+                    let base = self.check_expr(base, None)?;
+                    let base_ty = self.representative(base.ty);
+                    let (def, deref) = match base_ty {
+                        Ty::Adt(def) => (def, false),
+                        Ty::Ref { def, .. } => (def, true),
+                        other => {
+                            self.diags.error(
+                                Code::NO_FIELD,
+                                *field_span,
+                                format!("no field `{}` on type `{}`", field.describe(), self.shown(other)),
+                            );
+                            return Err(());
+                        }
+                    };
+                    let (index, ty) = self.field_slot(def, field, *field_span)?;
+                    (ty, TExprKind::ReadField { base: Box::new(base), deref, index })
+                }
             }
             ExprKind::Ref { mutable, inner } => {
+                // A borrow needs a place: rustc extends a temporary's life for
+                // `&make()`, and that rule is part of the borrow checker this build
+                // does not have, so the shape is refused by name.
+                if !self.is_place(inner) {
+                    refusal(self.diags, span, "a borrow of a temporary (the temporary-lifetime rule)");
+                    return Err(());
+                }
                 let (place, ty) = self.check_place(inner)?;
                 let Ty::Adt(def) = self.representative(ty) else {
                     refusal(
@@ -1951,6 +2092,10 @@ impl<'a> Checker<'a> {
                 // the two arms' flags are both taken and merged.
                 let before = self.move_flags();
                 let then_block = self.check_block(then, expected, span)?;
+                // A `then` arm that cannot complete never reaches the join, so its
+                // moves are not the join's business (the block already restored
+                // them; this is the belt to that braces).
+                let then_completes = !then_block.diverges;
                 let after_then = self.move_flags();
                 self.restore_move_flags(&before);
                 let else_expr = match otherwise {
@@ -1973,10 +2118,14 @@ impl<'a> Checker<'a> {
                     }
                     Some(branch) => Some(self.check_expr(branch, expected.or(Some(then_block.ty)))?),
                 };
-                // The `else` arm's flags are now current; merge the `then` arm's.
-                if otherwise.is_some() {
-                    self.merge_move_flags(&after_then);
-                } else {
+                // The `else` arm's flags are now current (an arm that diverges
+                // restored them at its own block's end); merge the `then` arm's if
+                // both paths can reach the join.
+                let else_completes = match &else_expr {
+                    Some(branch) => !self.expr_diverges(branch),
+                    None => true,
+                };
+                if then_completes && else_completes {
                     self.merge_move_flags(&after_then);
                 }
                 let ty = match &else_expr {
@@ -2001,15 +2150,33 @@ impl<'a> Checker<'a> {
             }
             ExprKind::While { cond, body } => {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
+                let before = self.move_flags();
                 self.loops.push(LoopInfo { broken: false });
-                let body = self.check_block(body, Some(Ty::Unit), span)?;
+                let body = match self.check_block(body, Some(Ty::Unit), span) {
+                    Ok(body) => body,
+                    Err(()) => {
+                        self.loops.pop();
+                        return Err(());
+                    }
+                };
                 self.loops.pop();
+                self.moved_across_back_edge(&before, span)?;
+                self.restore_move_flags(&before);
                 (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
             }
             ExprKind::Loop { body } => {
+                let before = self.move_flags();
                 self.loops.push(LoopInfo { broken: false });
-                let body = self.check_block(body, Some(Ty::Unit), span)?;
+                let body = match self.check_block(body, Some(Ty::Unit), span) {
+                    Ok(body) => body,
+                    Err(()) => {
+                        self.loops.pop();
+                        return Err(());
+                    }
+                };
                 let broken = self.loops.pop().map(|info| info.broken).unwrap_or(false);
+                self.moved_across_back_edge(&before, span)?;
+                self.restore_move_flags(&before);
                 // `loop` with a `break` has the type `()`; without one it diverges.
                 let ty = match broken {
                     true => Ty::Unit,
@@ -2528,6 +2695,7 @@ impl Finalize<'_> {
             }
             TExprKind::Assign { value, .. } => self.expr(value, false),
             TExprKind::Read { .. } | TExprKind::Borrow { .. } => {}
+            TExprKind::ReadField { base, .. } => self.expr(base, false),
             TExprKind::Struct { fields, .. } => {
                 for field in fields {
                     self.expr(field, false);

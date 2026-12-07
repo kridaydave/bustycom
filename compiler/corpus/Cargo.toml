@@ -61,3 +61,28 @@ path = "src/bin/p16_workload.rs"
 [[bin]]
 name = "p17_void"
 path = "src/bin/p17_void.rs"
+[[bin]]
+name = "p18_float_nan"
+path = "src/bin/p18_float_nan.rs"
+[[bin]]
+name = "p19_unreachable"
+path = "src/bin/p19_unreachable.rs"
+[[bin]]
+name = "p20_structs"
+path = "src/bin/p20_structs.rs"
+[[bin]]
+name = "p21_enums"
+path = "src/bin/p21_enums.rs"
+[[bin]]
+name = "p22_methods"
+path = "src/bin/p22_methods.rs"
+[[bin]]
+name = "p23_nested"
+path = "src/bin/p23_nested.rs"
+[[bin]]
+name = "p24_refs"
+path = "src/bin/p24_refs.rs"
+
+[[bin]]
+name = "p25_enum_loop"
+path = "src/bin/p25_enum_loop.rs"

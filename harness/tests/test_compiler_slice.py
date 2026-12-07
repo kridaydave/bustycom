@@ -129,7 +129,7 @@ class SliceBlockTest(unittest.TestCase):
         self.assertEqual(
             (lowered["defs"], lowered["bodies"]),
             (12, 8),
-            "the core fixture is nine items, three of them methods, and eight bodies",
+            "twelve defs over nine items and three methods, and eight bodies",
         )
         self.assertGreater(lowered["hir"], 4, "its statements are HIR rows too")
 

@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds twenty-four programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds twenty-five programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -82,7 +82,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 24, "the corpus is twenty-four programs: {names:?}");
+    assert_eq!(names.len(), 25, "the corpus is twenty-five programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -134,11 +134,21 @@ fn first_error_code(output: &str) -> Option<(String, String)> {
         if !line.starts_with('{') || !line.contains("\"level\":\"error\"") {
             continue;
         }
-        let code_at = line.find("\"code\":{\"code\":\"")? + "\"code\":{\"code\":\"".len();
-        let code = line.get(code_at..)?.split('"').next()?.to_owned();
-        let message_at = line.find("\"message\":\"")? + "\"message\":\"".len();
-        let message = line.get(message_at..)?.split('"').next()?.to_owned();
-        return Some((code, message));
+        // The summary line ("aborting due to N previous error(s)") is an error with
+        // no code, and it is written last; a `?` on the search turned the first real
+        // error into "no error-level diagnostic" instead of reporting its code.
+        let Some(code_at) = line.find("\"code\":{\"code\":\"").map(|at| at + "\"code\":{\"code\":\"".len()) else {
+            continue;
+        };
+        let code = line.get(code_at..).and_then(|rest| rest.split('"').next());
+        let message = line
+            .find("\"message\":\"")
+            .map(|at| at + "\"message\":\"".len())
+            .and_then(|at| line.get(at..))
+            .and_then(|rest| rest.split('"').next());
+        if let (Some(code), Some(message)) = (code, message) {
+            return Some((code.to_owned(), message.to_owned()));
+        }
     }
     None
 }
@@ -161,7 +171,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 59, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 68, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -231,7 +241,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
     // `BUSTY…` code would keep the total and silently lose its check.
-    assert_eq!(rows.len(), 29, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 35, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();

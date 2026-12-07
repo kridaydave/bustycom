@@ -65,3 +65,12 @@ unknown_method.rs	E0599	no method named `nope` found
 nonexhaustive.rs	E0004	non-exhaustive patterns
 method_arity.rs	E0061	this function takes 1 argument but 0 were supplied
 use_after_move.rs	E0382	borrow of moved value: `p`
+duplicate_method.rs	E0592	duplicate definitions with name `f`
+duplicate_field.rs	E0124	field `x` is already declared
+move_out_of_ref.rs	E0507	cannot move out of a reference
+assign_behind_shared.rs	E0594	which is behind a `&` reference
+receiver_not_mut.rs	E0596	as it is not declared as mutable
+duplicate_variant.rs	E0428	the name `A` is defined multiple times
+zst_slot.rs	BUSTY002	a field of the zero-sized type
+borrow_temporary.rs	BUSTY002	a borrow of a temporary
+impl_const.rs	BUSTY002	inside an `impl` block
