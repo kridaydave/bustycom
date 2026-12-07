@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "scripts", "macro_host_cost.py")
@@ -329,6 +330,23 @@ class ArtifactArithmeticTest(unittest.TestCase):
         def edit(data):
             data["ci"] = {"head_sha": "a" * 40, "repository": "kridaydave/bustycom"}
         self.assert_refused(self.checked(edit), "ci")
+
+    def test_an_environment_carrying_both_shas_records_the_head_one(self):
+        # On a `pull_request` event `GITHUB_SHA` is the merge commit the run built,
+        # not the head it measured. Provenance naming the merge commit is the
+        # misreading it exists to prevent, so the explicit head wins when both are
+        # set, and `GITHUB_SHA` still serves when it is the only sha there is.
+        module = load_script()
+        head = "4b0cf49f734d9a4660317430df8905867aaa8abb"
+        merge = "e626571d47df485008a22407fe2a1496de34cefb"
+        env = {"BUSTY_HEAD_SHA": head, "GITHUB_SHA": merge, "GITHUB_RUN_ID": "47877680463",
+               "GITHUB_REPOSITORY": "kridaydave/bustycom"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(module.ci_provenance(),
+                             {"head_sha": head, "run_id": "47877680463",
+                              "repository": "kridaydave/bustycom"})
+            del os.environ["BUSTY_HEAD_SHA"]
+            self.assertEqual(module.ci_provenance()["head_sha"], merge)
 
     def test_a_wall_row_in_whole_milliseconds_is_refused_by_the_committed_artifact(self):
         # Whole milliseconds round a 0.39 ms reading to `0` and the reading is gone.

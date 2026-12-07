@@ -116,6 +116,11 @@ jobs:
         # options on the runner and uploads what it read, so a reviewer reads a run
         # of their own on this head. It is not compared to the committed artifact:
         # two hosts do not have one floor.
+        # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
+        # into base, not the head the run measured, so the head is passed
+        # explicitly and the artifact names it rather than the merge.
+        env:
+          BUSTY_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ./scripts/macro_host_cost.py --measure --out macro-host-cost.json
 
       - name: Gate the hosting artifact this run uploads

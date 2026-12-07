@@ -819,11 +819,15 @@ def ci_provenance():
 
     A reading taken on the device has no run behind it; one taken by the workflow
     does, and the artifact should carry it so a reader can open the run rather than
-    take the file's word for which head it measured. Recorded only when the
-    environment provides all three — a partial record is provenance with a hole.
+    take the file's word for which commit it measured. On a `pull_request` event
+    `GITHUB_SHA` names the merge commit the run built, not the head it measured, so
+    the workflow passes the head in `BUSTY_HEAD_SHA` and that wins when present.
+    Recorded only when the environment provides all three — a partial record is
+    provenance with a hole.
     """
     fields = {
-        "head_sha": os.environ.get("GITHUB_SHA", "").strip(),
+        "head_sha": (os.environ.get("BUSTY_HEAD_SHA") or
+                     os.environ.get("GITHUB_SHA", "")).strip(),
         "run_id": os.environ.get("GITHUB_RUN_ID", "").strip(),
         "repository": os.environ.get("GITHUB_REPOSITORY", "").strip(),
     }

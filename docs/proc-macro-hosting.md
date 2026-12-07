@@ -218,8 +218,10 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
   expansions in one host never disagree about what an id means. Nothing frees a
   string while the process lives, which is what ident equality by id requires.
 - **The artifact records the run that produced it.** An artifact written inside the
-  workflow carries a `ci` object naming the head sha (`ci.head_sha`), the workflow
-  run (`ci.run_id`) and the repository (`ci.repository`); the block above is
+  workflow carries a `ci` object naming the pull request's head commit
+  (`ci.head_sha`) — the commit the run measured, not the merge commit `GITHUB_SHA`
+  names on a pull request — the workflow run (`ci.run_id`) and the repository
+  (`ci.repository`); the block above is
   rendered from a reading taken on this device, which was not taken in a run and
   carries no `ci` object, and `--check` accepts both shapes while refusing a `ci`
   object that names only part of its run. The workflow uploads a run's artifact
