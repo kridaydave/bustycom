@@ -633,7 +633,8 @@ variants the enum declares, so a missing one is rustc's `E0004` and not a
 fall-through. A reference scrutinee is matched through itself, which is what
 `match self` inside an `&self` method needs; a bare name is a binding, and one
 that names a variant of the type being matched is `E0170` rather than an arm
-that swallows the rest. A unit pattern on a variant that carries fields is
+that swallows the rest, and a bare name that is a *unit struct* is that value: the
+one value of its type, so it is the pattern for it. A unit pattern on a variant that carries fields is
 `E0532` (or a pattern that disagrees with that shape) and a pattern with the wrong
 field count is `E0023`; an enum's own name where a value is expected is `E0423`,
 a struct variant written without braces is `E0533`, a pattern that binds a tuple

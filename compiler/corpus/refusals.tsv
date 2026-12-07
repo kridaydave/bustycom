@@ -95,3 +95,4 @@ move_in_loop.rs	E0382	the value is moved in a previous iteration of this loop
 pattern_shadow_tuple_struct.rs	E0530	match bindings cannot shadow tuple structs
 struct_variant_as_value.rs	E0533	expected value, found struct variant `E::V`
 pattern_struct_variant.rs	E0533	found struct variant `E::V`
+enum_void_as_value.rs	E0423	expected value, found enum `Void`

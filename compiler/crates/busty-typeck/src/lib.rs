@@ -2111,22 +2111,26 @@ impl<'a> Checker<'a> {
                         // A unit struct is a value; a tuple struct and an enum are
                         // types, and rustc refuses them in value position.
                         let Some(adt) = self.res.adt(adt_def) else { return Err(()) };
-                        let tuple = adt.variants[0].tuple;
-                        let unit = adt.kind == AdtKind::Struct && adt.variants[0].fields.is_empty() && !tuple;
+                        // The kind decides first: an enum has no value name at all,
+                        // whatever its variants are — and an enum with no variants
+                        // has no first one to read a shape from.
+                        if adt.kind == AdtKind::Enum {
+                            self.diags.error(
+                                Code::EXPECTED_VALUE_FOUND_ENUM,
+                                span,
+                                format!("expected value, found enum `{name}`"),
+                            );
+                            return Err(());
+                        }
+                        let shape = adt.variants.first();
+                        let tuple = shape.is_some_and(|variant| variant.tuple);
+                        let unit = shape.is_some_and(|variant| variant.fields.is_empty() && !variant.tuple);
                         if !unit {
-                            if adt.kind == AdtKind::Enum {
-                                self.diags.error(
-                                    Code::EXPECTED_VALUE_FOUND_ENUM,
-                                    span,
-                                    format!("expected value, found enum `{name}`"),
-                                );
-                            } else {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!("using `{name}` as a value (a function pointer)"),
-                                );
-                            }
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("using `{name}` as a value (a function pointer)"),
+                            );
                             return Err(());
                         }
                         (Ty::Adt(adt_def), TExprKind::Struct { def: adt_def, variant: None, fields: Vec::new() })
