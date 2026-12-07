@@ -442,9 +442,9 @@ def stage(case, root):
     crate_dir = os.path.join(root, "__".join([case["category"], case["name"]]))
     os.makedirs(os.path.join(crate_dir, "src"), exist_ok=True)
     name = crate_name(case)
-    with open(os.path.join(crate_dir, "Cargo.toml"), "w") as f:
+    with open(os.path.join(crate_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
         f.write(MANIFEST % {"name": name})
-    with open(os.path.join(crate_dir, "src", "main.rs"), "w") as f:
+    with open(os.path.join(crate_dir, "src", "main.rs"), "w", encoding="utf-8") as f:
         f.write(case["source"])
     return crate_dir
 
@@ -798,10 +798,15 @@ def _passes_sentence(totals):
                 "and %d are invalid programs both compilers refused with the same code — a refusal is never "
                 "counted as a pass of a program that must run."
                 % (totals["passed"], totals["passed_behaviour"], totals["passed_diagnostic"]))
+    if promoted == 1:
+        tail = ("and 1 is a refusal the compiler has outgrown, which counts as a pass and fails the gate until "
+                "it is promoted.")
+    else:
+        tail = ("and %d are refusals the compiler has outgrown, which count as passes and fail the gate until "
+                "they are promoted." % promoted)
     return ("Of the %d passes, %d are of the two kinds that count — %d programs that wrote the bytes rustc's "
-            "binary wrote and %d invalid programs both compilers refused with the same code — and %d is a "
-            "refusal the compiler has outgrown, which counts as a pass and fails the gate until it is promoted."
-            % (totals["passed"], counted, totals["passed_behaviour"], totals["passed_diagnostic"], promoted))
+            "binary wrote and %d invalid programs both compilers refused with the same code — %s"
+            % (totals["passed"], counted, totals["passed_behaviour"], totals["passed_diagnostic"], tail))
 
 
 def render(artifact):
@@ -822,7 +827,7 @@ def render(artifact):
         "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
         "language."
         % (totals["cases"], totals["passed"], totals["refused"],
-           totals["failed"], "fails" if totals["failed"] != 1 else "fail",
+           totals["failed"], "fail" if totals["failed"] != 1 else "fails",
            _passes_sentence(totals),
            artifact["gate"]["min_passed"], artifact["gate"]["min_cases"]), width=100))
     lines.append("")
@@ -836,11 +841,13 @@ def render(artifact):
     lines.append("")
     exempt = artifact["gate"].get("failed_exempt") or []
     if exempt:
+        one = len(exempt) == 1
         lines.extend(textwrap.wrap(
-            "The floor exempts %d named failure%s, and only while %s fails *for the reason named with it*: %s. "
+            "The floor exempts %d named failure%s, and only while %s %s *for the reason named with %s*: %s. "
             "Every other failure fails the gate, and so does an exemption whose case stops failing or starts "
             "failing another way."
-            % (len(exempt), "" if len(exempt) == 1 else "s", "it" if len(exempt) == 1 else "they",
+            % (len(exempt), "" if one else "s", "it" if one else "they", "fails" if one else "fail",
+               "it" if one else "them",
                ", ".join("`%s`" % case for case in exempt)), width=100))
         lines.append("")
     lines.extend(textwrap.wrap(
@@ -862,8 +869,11 @@ def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
     must not cost the committed scoreboard its rows, which is the state a `--write`
     over a moved renderer used to leave behind.
     """
-    with open(page_path) as f:
-        page = f.read()
+    try:
+        with open(page_path, encoding="utf-8") as f:
+            page = f.read()
+    except OSError as e:
+        return ["%s cannot be read: %s" % (_label(page_path, "README.md"), e)]
     rendered = page_with(page, render(artifact))
     if rendered is None:
         return ["%s has no conformance block to write into" % _label(page_path, "README.md")]
@@ -872,7 +882,7 @@ def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
         return problems
     os.makedirs(os.path.dirname(artifact_path) or ".", exist_ok=True)
     write_artifact(artifact, artifact_path)
-    with open(page_path, "w") as f:
+    with open(page_path, "w", encoding="utf-8") as f:
         f.write(rendered)
     return None
 
@@ -1017,8 +1027,20 @@ def gate(artifact, committed, floor):
         problems.append("this run used bustyc %r and the committed scoreboard records %r: re-run `--write`"
                         % ((artifact["compilers"] or {}).get("bustyc"),
                            (committed.get("compilers") or {}).get("bustyc")))
-    if (artifact.get("gate") or {}) != (committed.get("gate") or {}):
-        problems.append("the committed scoreboard's `gate` block does not match this run's floor: re-run `--write`")
+    live_gate, recorded_gate = artifact.get("gate") or {}, committed.get("gate") or {}
+    if live_gate != recorded_gate:
+        floor_moved = (live_gate.get("min_cases"), live_gate.get("min_passed")) != (
+            recorded_gate.get("min_cases"), recorded_gate.get("min_passed"))
+        if floor_moved:
+            problems.append("this run's floor rungs are %r/%r and the committed scoreboard's are %r/%r: "
+                            "re-run `--write` after the floor moved"
+                            % (live_gate.get("min_passed"), live_gate.get("min_cases"),
+                               recorded_gate.get("min_passed"), recorded_gate.get("min_cases")))
+        else:
+            problems.append("this run's `gate` block says ok=%r and the committed scoreboard's says ok=%r for "
+                            "the same rungs, so the run stopped meeting `floor.json` rather than the floor "
+                            "moving: `--write` records that and does not fix it"
+                            % (live_gate.get("ok"), recorded_gate.get("ok")))
     for verdict in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
                     "passed_promoted"):
         if artifact["totals"].get(verdict) != (committed.get("totals") or {}).get(verdict):
@@ -1082,15 +1104,20 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
 
 
 def write_artifact(artifact, path):
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(artifact, f, indent=2)
         f.write("\n")
 
 
 def _label(path, fallback):
-    """A file named the way the reader can find it, in a message about that file."""
+    """A file named the way the reader can find it, in a message about that file.
+
+    Inside the repository that is its relative path; outside it, the path as given —
+    naming the default instead would point a reader at a file that is not the one the
+    message is about.
+    """
     rel = os.path.relpath(path, ROOT)
-    return fallback if rel.startswith("..") else rel
+    return fallback if rel == "." else (path if rel.startswith("..") else rel)
 
 
 def load_json(path, what, missing=NoArtifact):

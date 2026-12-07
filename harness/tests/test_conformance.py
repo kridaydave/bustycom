@@ -372,6 +372,17 @@ class GateTest(unittest.TestCase):
         committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
+    def test_a_live_regression_is_not_reported_as_a_moved_floor(self):
+        """'re-run `--write`' is the one instruction that would commit a regression."""
+        live = self.artifact([self.row("a"), self.row("b", verdict="failed")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        floor = self.floor(committed)
+        live["gate"] = conformance.gate_of(floor, live["totals"], live["cases"])
+        committed["gate"] = conformance.gate_of(floor, committed["totals"], committed["cases"])
+        problems = conformance.gate(live, committed, floor)
+        self.assertTrue(any("stopped meeting `floor.json`" in problem for problem in problems), problems)
+        self.assertFalse(any("after the floor moved" in problem for problem in problems), problems)
+
     def test_a_tampered_rustc_exit_fails_the_gate(self):
         """`_row_fingerprint` covers the rustc half too, and the sha alone would not see this."""
         live = self.artifact([self.row("a")])
@@ -431,7 +442,7 @@ class GateTest(unittest.TestCase):
         committed = self.artifact([self.row("a")])
         committed["gate"] = {"min_cases": 1, "min_passed": 0, "failed_exempt": [], "ok": True}
         live["gate"] = {"min_cases": 1, "min_passed": 1, "failed_exempt": [], "ok": True}
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "`gate` block")
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "floor rungs are")
 
     def test_the_gate_applies_the_floor_it_is_given(self):
         """Delete the `gate_of` call in `gate()` and this fails while the rest stays green."""
@@ -612,11 +623,26 @@ class RenderTest(unittest.TestCase):
         self.assertIn("and 1 is a refusal the compiler has outgrown", text)
         self.assertNotIn("are of two kinds: 8", text)
 
-    def test_one_failure_reads_as_one_failure(self):
+    def test_the_failure_count_agrees_with_its_verb(self):
         artifact = self.artifact(0, 0, 0)
         artifact["totals"].update(cases=1, passed=0, refused=0, failed=1)
         artifact["cases"] = []
-        self.assertIn("and 1 fail.", conformance.render(artifact))
+        self.assertIn("and 1 fails.", conformance.render(artifact))
+        artifact["totals"].update(cases=2, failed=2)
+        self.assertIn("and 2 fail.", conformance.render(artifact))
+
+    def test_two_promoted_rows_are_two_refusals(self):
+        """The first sweep that promotes two cases at once must not read "2 is a refusal"."""
+        text = " ".join(conformance.render(self.artifact(8, 2, 2)).split())
+        self.assertIn("and 2 are refusals the compiler has outgrown", text)
+        self.assertIn("which count as passes and fail the gate until they are promoted", text)
+
+    def test_two_exemptions_read_as_two(self):
+        artifact = self.artifact(8, 2, 0)
+        artifact["gate"]["failed_exempt"] = ["a.rs", "b.rs"]
+        artifact["gate"]["ok"] = False
+        text = " ".join(conformance.render(artifact).split())
+        self.assertIn("The floor exempts 2 named failures, and only while they fail", text)
 
 
 class WriteTest(unittest.TestCase):
@@ -647,6 +673,12 @@ class WriteTest(unittest.TestCase):
         self.assertTrue(problems)
         with open(self.artifact_path) as f:
             self.assertEqual(f.read(), "committed\n")
+
+    def test_a_page_that_cannot_be_read_is_a_report_not_a_traceback(self):
+        problems = conformance.persist(self.artifact, os.path.join(self.dir, "nope.md"),
+                                       self.artifact_path, CORPUS, conformance.load_floor())
+        self.assertTrue(problems)
+        self.assertIn("cannot be read", problems[0])
 
     def test_a_page_that_rederives_is_written_with_the_artifact(self):
         problems = conformance.persist(self.artifact, self.page, self.artifact_path, CORPUS,

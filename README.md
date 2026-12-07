@@ -161,7 +161,7 @@ Each case is one crate, built twice — once with the system rustc and once with
 case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted
 `refused`: a result, not a failure. A case that busty compiles into a different program, crashes on,
 or refuses under any other code — `BUSTY001` and a compiler error code included — is `failed`, a
-bug. Of 31 cases, 10 pass, 20 are refusals and 1 fail. The 10 passes are of two kinds: 8 are
+bug. Of 31 cases, 10 pass, 20 are refusals and 1 fails. The 10 passes are of two kinds: 8 are
 programs that wrote the bytes rustc's binary wrote, and 2 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
 floor is 10 cases passing and 31 cases in the corpus; the corpus cannot shrink, and the floor rises
