@@ -131,7 +131,7 @@ duplication is 53.1% of the one-worker IR increment, 1,955.8 MB of 3,685.5 MB (C
 A competitor already ships the smaller half of this: [Forge](https://github.com/0xtlt/forge) replaces
 rustc's codegen backend and keeps rustc's front end, which is the half that holds most of the peak.
 We measured it on our own ladder instead of their benchmarks — [experiments/forge](experiments/forge),
-both arms on one rustc, the denominator's instrument unchanged — and both readings of each arm say the
+both arms on one rustc, the denominator's instrument unchanged — and two readings of each arm say the
 same thing: a backend makes codegen cheaper and does not move what the front end already holds. That
 front half is what this rebuild exists to remove.
 

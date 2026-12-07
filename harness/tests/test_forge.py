@@ -273,6 +273,26 @@ class Gates(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_require_new_reports_a_mixed_artifact_without_crashing(self):
+        """A merge leaves some rows with a run id and some without; the message survives it."""
+        art = json.loads(json.dumps(artifact()))
+        # One arm of one rung at this run's id, six rows at None: enough for `fresh`
+        # to be empty and for the diagnostic to see both a string and a null.
+        art["rungs"][0]["arms"]["forge"]["run_id"] = "424242"
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        try:
+            json.dump(art, tmp)
+            tmp.close()
+            out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "forge_measure.py"),
+                                  "check", "--artifact", tmp.name, "--no-readme", "--require-new",
+                                  "--compact"],
+                                 capture_output=True, text=True, cwd=ROOT,
+                                 env=dict(os.environ, GITHUB_RUN_ID="424242"))
+        finally:
+            os.unlink(tmp.name)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("measured no rung", out.stdout)
+
     def test_the_prior_is_a_saved_artifact_and_not_a_field(self):
         """The reading a run replaces is a file, and a row cannot carry its own prior."""
         src = open(os.path.join(SCRIPTS, "forge_measure.py")).read()

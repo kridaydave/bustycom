@@ -206,6 +206,10 @@ not say how many rows it dropped, a prose figure no block holds whether it is wr
 decimal, a whole percentage or in words, a count of rungs the artifact does not carry, a
 repeat row with no prior reading in `results/forge-prior.json`, a repeat row this run did not
 measure, two readings identical to the kilobyte, or a row that carries its own prior, a prior
-measured on a rustc that is not the pin or that compiled a different source, a phase run on a
-rustc that is not the pin, and a block whose text differs from the artifact by one character. `harness/tests/test_forge.py` runs it inside
+measured on a rustc that is not the pin or that compiled a different source, an arm whose recorded
+identity is not the pin's commit, plugin or wrapper, a hello row that built nothing, exited non-zero
+or ran on a rustc or backend that is not the pin, a phase run on a rustc that is not the pin or two
+phase arms whose codegen-skipped peaks differ by more than 0.5 %, which is the tolerance the gate on
+the decomposition uses, and a block whose text differs from the artifact by one character. `harness/tests/test_forge.py`
+runs it inside
 `./busty selftest`, and edits one published figure at a time to require that it fails.

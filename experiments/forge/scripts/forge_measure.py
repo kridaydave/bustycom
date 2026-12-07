@@ -1176,8 +1176,8 @@ def cmd_check(args):
             fresh = [r for r in artifact.get("rungs") or []
                      if all((r.get("arms") or {}).get(a, {}).get("run_id") == rid for a in ARMS)]
             if not fresh:
-                stale = sorted({(r.get("arms") or {}).get("forge", {}).get("run_id")
-                                for r in artifact.get("rungs") or []})
+                stale = sorted({str((r.get("arms") or {}).get(a, {}).get("run_id"))
+                                for r in artifact.get("rungs") or [] for a in ARMS})
                 problems.append("artifact: this run measured no rung on both arms "
                                 "(every row came from a merge or an earlier run; "
                                 f"run ids on file: {stale})")

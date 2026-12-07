@@ -720,9 +720,10 @@ backend and keeps rustc's front end. Both arms run **rustc 1.99.1**: the referen
 forge arm is the same binary exec'd by `experiments/forge/scripts/forge_rustc.sh` with
 `-Zcodegen-backend=<plugin>`. Peaks come from the denominator instrument unchanged; the codegen split
 from `-Zno-codegen` (medians of three reps) and `-Ztime-passes`. Artifacts:
-`experiments/forge/results/forge.json` (run 47876622587), `results/forge-prior.json` (run 47870840442,
-the reading its repeat table's second operand comes from), `results/phases.json`, `results/hello.json`.
-Every row below is
+`experiments/forge/results/forge.json`, `experiments/forge/results/forge-prior.json` (the artifact the
+last run measured on top of, saved by the merge before it writes, and the repeat table's second
+operand), `experiments/forge/results/phases.json`, `experiments/forge/results/hello.json`. Every row
+below is
 rendered from them by `scripts/forge_measure.py`, which `harness/tests/test_forge.py` runs inside
 `./busty selftest`, so a cell here cannot drift from the page it mirrors.
 
@@ -779,7 +780,7 @@ and byte columns, which are not peaks.
 | the packed HIR node (§12, 10 rows) | 9 (C2-1…4, 6, 7, 8, 9, 10) | 1 (C2-5) | 0 | 0 |
 | denominator (§6, 11 rows) | 11 (DN-1…11) | 0 | 0 | 0 |
 | the compiler's first slice (§13, 7 rows) | 7 (HS-1…7) | 0 | 0 | 0 |
-| the backend swap (§14, 16 rows) | 15 (FG-1…FG-16) | 0 | 1 (FG-16) | 0 |
+| the backend swap (§14, 16 rows) | 15 (FG-1…FG-15) | 0 | 1 (FG-16) | 0 |
 | **total (276 rows)** | **239** | **27** | **7** | **3** |
 
 **What the §6 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
