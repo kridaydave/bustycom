@@ -467,6 +467,14 @@ class GateTest(unittest.TestCase):
         floor["min_passed"] = 3
         self.assert_fails_with(conformance.gate(live, live, floor), "the floor is 3")
 
+    def test_a_host_that_could_not_run_the_reference_is_not_a_write(self):
+        rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed", "reason": "timeout",
+                 "detail": "the reference rustc timeout: 180 s",
+                 "rustc": {"status": "timeout"}, "busty": {"status": "refused", "code": "BUSTY002"}}]
+        live = self.artifact(rows)
+        problems = conformance.gate(live, live, self.floor(live, ["a"]))
+        self.assert_fails_with(problems, "measured the host and not the case")
+
     def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
         rows = [self.row("a"), {"case": "b", "category": "errors", "kind": "error",
                                 "verdict": "failed", "reason": "corpus-invalid",
@@ -536,6 +544,13 @@ class ArtifactTest(unittest.TestCase):
         artifact["categories"][0]["passed"] += 1
         problems = conformance.check(self.page(), artifact, floor=self.floor())
         self.assertTrue(any("category table" in problem for problem in problems), problems)
+
+    def test_a_row_whose_fields_are_not_strings_is_not_an_artifact(self):
+        """A hand-resolved conflict in the scoreboard must not crash the check."""
+        artifact = self.artifact()
+        artifact["cases"][0]["category"] = 1
+        with self.assertRaises(conformance.NoArtifact):
+            conformance.require_artifact(artifact)
 
     def test_an_artifact_row_that_is_not_a_row_is_exit_4(self):
         for mutator in (lambda a: a["totals"].pop("passed"),
@@ -726,6 +741,30 @@ class WriteTest(unittest.TestCase):
         with open(self.artifact_path) as f:
             self.assertEqual(f.read(), "committed\n")
 
+    def test_an_artifact_that_cannot_be_replaced_puts_the_page_back(self):
+        """Two renames cannot be atomic, so the second one failing restores the first."""
+        with open(self.artifact_path, "w") as f:
+            f.write("committed\n")
+        before = open(self.page, encoding="utf-8").read()
+        real = conformance.os.replace
+
+        def replace(src, dst):
+            if dst == self.artifact_path:
+                raise OSError(28, "No space left on device")
+            return real(src, dst)
+
+        conformance.os.replace = replace
+        try:
+            problems = conformance.persist(self.artifact, self.page, self.artifact_path, CORPUS,
+                                           conformance.load_floor())
+        finally:
+            conformance.os.replace = real
+        self.assertTrue(problems)
+        self.assertIn("put back", problems[0])
+        self.assertEqual(open(self.page, encoding="utf-8").read(), before)
+        with open(self.artifact_path) as f:
+            self.assertEqual(f.read(), "committed\n")
+
     def test_a_page_that_cannot_be_read_is_a_report_not_a_traceback(self):
         problems = conformance.persist(self.artifact, os.path.join(self.dir, "nope.md"),
                                        self.artifact_path, CORPUS, conformance.load_floor())
@@ -801,6 +840,13 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict, "failed")
         self.assertEqual(extra["reason"], "mismatch")
 
+    def test_a_reference_that_could_not_run_is_not_the_corpus_and_not_busty(self):
+        """A broken host is nobody's defect; blaming the case is how `--write` rebases onto it."""
+        for status in ("timeout", "unavailable", "unrunnable"):
+            verdict, extra = self.verdict("pass", failed_with(status, "no cargo"), refused("BUSTY002"))
+            self.assertEqual(verdict, "failed")
+            self.assertEqual(extra["reason"], status)
+
     def test_a_case_rustc_rejects_is_the_corpus_failing_not_busty(self):
         verdict, extra = self.verdict("pass", refused("E0601"), refused("BUSTY002"))
         self.assertEqual(verdict, "failed")
@@ -825,6 +871,11 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict, "failed")
         self.assertEqual(extra["reason"], "corpus-invalid")
         self.assertIn("not valid UTF-8", extra["detail"])
+
+    def test_an_error_case_with_no_reference_run_is_not_corpus_invalid(self):
+        verdict, extra = self.verdict("error", failed_with("timeout", "180 s"), refused("E0601"), code="E0601")
+        self.assertEqual(extra["reason"], "timeout")
+        self.assertNotIn("rejected with None", extra["detail"])
 
     def test_an_error_case_rustc_compiles_is_corpus_invalid(self):
         """The detail names the case's own fault, not a code mismatch it does not have."""

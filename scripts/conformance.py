@@ -459,11 +459,18 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
     """
     if kind in ("pass", "refuse"):
         # The corpus's own ground truth is checked first: a case that rustc no
-        # longer accepts is a stale case, not a busty defect.
+        # longer accepts is a stale case, not a busty defect. A reference that was
+        # never run — no cargo, a timeout, an unrunnable binary — is not a stale case
+        # and not a busty defect either; blaming the corpus is how `--write` on a
+        # broken host rebases the whole scoreboard onto that host.
         if rustc_obs["status"] != "ran":
-            return "failed", {"reason": "corpus-invalid",
-                              "detail": "rustc did not build and run a program this case expects it to accept (%s)"
-                                        % (rustc_obs.get("code") or rustc_obs["status"])}
+            if rustc_obs["status"] == "refused":
+                return "failed", {"reason": "corpus-invalid",
+                                  "detail": "rustc did not build and run a program this case expects it to accept (%s)"
+                                            % (rustc_obs.get("code") or rustc_obs["status"])}
+            return "failed", {"reason": rustc_obs["status"],
+                              "detail": "the reference rustc %s: %s"
+                                        % (rustc_obs["status"], rustc_obs.get("detail") or "no detail")}
         if rustc_obs.get("stdout_bytes") != expect_stdout.encode() or rustc_obs["exit"] != expect_exit:
             # A program that writes bytes no string can hold cannot be declared: the
             # format has no `stdout` that is not UTF-8. Saying so is the difference
@@ -477,9 +484,13 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                            % printed)
             return "failed", {"reason": "corpus-invalid", "detail": detail}
     else:
-        if rustc_obs["status"] == "ran":
-            return "failed", {"reason": "corpus-invalid",
-                              "detail": "rustc built a program this case declares invalid"}
+        if rustc_obs["status"] != "refused":
+            if rustc_obs["status"] == "ran":
+                return "failed", {"reason": "corpus-invalid",
+                                  "detail": "rustc built a program this case declares invalid"}
+            return "failed", {"reason": rustc_obs["status"],
+                              "detail": "the reference rustc %s: %s"
+                                        % (rustc_obs["status"], rustc_obs.get("detail") or "no detail")}
         if rustc_obs.get("code") != (rustc_code or expect_code):
             return "failed", {"reason": "corpus-invalid",
                               "detail": "rustc rejected with %r; the case declares %r"
@@ -692,7 +703,8 @@ def require_artifact(artifact):
                 or not all(isinstance(row.get(field), int) for field in ("cases",) + VERDICTS):
             raise NoArtifact("conformance/scoreboard.json carries a category row that is not one: %r" % (row,))
     for row in artifact["cases"]:
-        if not isinstance(row, dict) or not all(row.get(key) for key in ("case", "verdict", "kind", "category")):
+        if not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row.get(key)
+                                                for key in ("case", "verdict", "kind", "category")):
             raise NoArtifact("conformance/scoreboard.json carries a row that is not a case row: %r" % (row,))
         if row["verdict"] not in VERDICTS:
             raise NoArtifact("conformance/scoreboard.json carries a row with verdict %r" % (row["verdict"],))
@@ -894,20 +906,35 @@ def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
     # page does not show.
     page_tmp = "%s.tmp-%d" % (page_path, os.getpid())
     artifact_tmp = "%s.tmp-%d" % (artifact_path, os.getpid())
+    restored = ""
     try:
         with open(page_tmp, "w", encoding="utf-8") as f:
             f.write(rendered)
         write_artifact(artifact, artifact_tmp)
-        os.replace(artifact_tmp, artifact_path)
+        # The page moves first: if the artifact's rename then fails, the page is put
+        # back from the text that was in hand, so the pair is the old pair rather than
+        # a run's artifact beside a stale page.
         os.replace(page_tmp, page_path)
+        try:
+            os.replace(artifact_tmp, artifact_path)
+        except OSError:
+            try:
+                with open(page_tmp, "w", encoding="utf-8") as f:
+                    f.write(page)
+                os.replace(page_tmp, page_path)
+                restored = " and %s was put back" % _label(page_path, "README.md")
+            except OSError:
+                restored = " and %s could not be put back" % _label(page_path, "README.md")
+            raise
     except OSError as e:
         for leftover in (page_tmp, artifact_tmp):
             try:
                 os.unlink(leftover)
             except OSError:
                 pass
-        return ["cannot write %s and %s as a pair: %s" % (_label(page_path, "README.md"),
-                                                          _label(artifact_path, "conformance/scoreboard.json"), e)]
+        return ["cannot write %s and %s as a pair%s: %s" % (_label(page_path, "README.md"),
+                                                            _label(artifact_path, "conformance/scoreboard.json"),
+                                                            restored, e)]
     return None
 
 
@@ -1084,6 +1111,10 @@ def gate(artifact, committed, floor):
         if row.get("reason") == "corpus-invalid":
             problems.append("%s: the reference compiler no longer does what this case records (%s) — this is a "
                             "corpus decision, not a `--write`" % (row["case"], row.get("detail", "")))
+        elif row.get("reason") in ("timeout", "unavailable", "unrunnable"):
+            problems.append("%s: the reference rustc %s here (%s), so this run measured the host and not the "
+                            "case — this is not a `--write`, and the committed scoreboard must not be replaced"
+                            % (row["case"], row.get("reason"), row.get("detail", "")))
     problems.extend(gate_of(floor, artifact["totals"], artifact["cases"])["reasons"])
     return problems
 
