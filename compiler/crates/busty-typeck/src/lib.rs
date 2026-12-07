@@ -985,7 +985,7 @@ fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, li
     let values = vec![None; body.locals.len()];
     let bools = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
-    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints, divergences: 0 };
+    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints, breaks: 0 };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
@@ -1007,11 +1007,10 @@ struct Finalize<'a> {
     mutable: Vec<bool>,
     /// How loudly each lint this folder stands in for is reported.
     lints: busty_diag::Lints,
-    /// How many `return`/`break`/`continue` statements have been walked. A block
-    /// that contains one diverges, and its type does not say so: `{ return; }` is
-    /// typed `()` by unification with the arm it fills, so the count is what tells
-    /// the reachability model which branch never returns.
-    divergences: u32,
+    /// How many `break` statements have been walked inside the loop body being
+    /// analysed: a `while` with a constant-true guard and no `break` never
+    /// completes, and neither does a `loop` with no `break`.
+    breaks: u32,
     /// Whether the code being walked can run. rustc's `arithmetic_overflow` and
     /// `unconditional_panic` are lints on reachable MIR, so a division behind a
     /// guard that folds away is not an error; a block whose guard folds to a
@@ -1047,7 +1046,7 @@ impl Finalize<'_> {
     /// does with a value it cannot fold.
     fn lint(&mut self, level: busty_diag::LintLevel, code: Code, span: Span, message: String) {
         match level {
-            busty_diag::LintLevel::Deny => {
+            busty_diag::LintLevel::Deny | busty_diag::LintLevel::Forbid => {
                 self.diags.error(code, span, message);
                 self.ok = false;
             }
@@ -1055,6 +1054,25 @@ impl Finalize<'_> {
                 self.diags.push(busty_diag::Diagnostic::warning(Some(code), span, message))
             }
             busty_diag::LintLevel::Allow => {}
+        }
+    }
+
+    /// Whether a block cannot complete: one of its statements is `!`-typed, or its
+    /// tail cannot complete. The *block's own* type does not say this — an arm's
+    /// `!` is unified with the type it fills, which is why `{ return; }` reads as
+    /// `()` — so the statements are read instead. A `break` inside a nested loop is
+    /// not the enclosing arm diverging, and it is typed inside that loop.
+    fn block_diverges(&self, block: &TBlock) -> bool {
+        block.stmts.iter().any(|stmt| match stmt {
+            TStmt::Expr(expr) => matches!(self.representative(expr.ty), Ty::Never),
+            TStmt::Let { init, .. } => matches!(self.representative(init.ty), Ty::Never),
+        }) || block.tail.as_ref().is_some_and(|tail| matches!(self.representative(tail.ty), Ty::Never))
+    }
+
+    fn diverges(&self, expr: &TExpr) -> bool {
+        match &expr.kind {
+            TExprKind::Block(block) => self.block_diverges(block),
+            _ => matches!(self.representative(expr.ty), Ty::Never),
         }
     }
 
@@ -1188,7 +1206,8 @@ impl Finalize<'_> {
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
-            TExprKind::Break | TExprKind::Continue => self.divergences += 1,
+            TExprKind::Break => self.breaks += 1,
+            TExprKind::Continue => {}
             TExprKind::Bool(_) | TExprKind::Local(_) => {}
             TExprKind::Unary(UnOp::Neg, inner) => {
                 if let TExprKind::Int(value) = &inner.kind {
@@ -1304,18 +1323,14 @@ impl Finalize<'_> {
                 // reachability. Reachability is restored before each branch, or a
                 // guard that excluded the `then` arm would silence the `else` too.
                 self.reachable = outer && guard != Some(false);
-                let before_then = self.divergences;
                 self.block(then);
-                let then_diverges =
-                    matches!(self.representative(then.ty), Ty::Never) || self.divergences > before_then;
+                let then_diverges = self.block_diverges(then);
                 let has_else = otherwise.is_some();
                 let mut else_diverges = false;
                 if let Some(branch) = otherwise {
                     self.reachable = outer && guard != Some(true);
-                    let before_else = self.divergences;
                     self.expr(branch, false);
-                    else_diverges =
-                        matches!(self.representative(branch.ty), Ty::Never) || self.divergences > before_else;
+                    else_diverges = self.diverges(branch);
                 }
                 // What can run after the `if` is decided by the branch that runs,
                 // never by the guard alone: a constant-true guard whose `then` arm
@@ -1334,16 +1349,32 @@ impl Finalize<'_> {
             TExprKind::While { cond, body } => {
                 self.expr(cond, false);
                 let outer = self.reachable;
-                if self.const_bool(cond) == Some(false) {
+                let guard = self.const_bool(cond);
+                if guard == Some(false) {
                     self.reachable = false;
                 }
+                let before = self.breaks;
                 self.block(body);
+                let leaves = self.breaks > before;
                 self.reachable = outer;
+                if guard == Some(true) && !leaves {
+                    // `while true { }` with no `break` never completes, so what
+                    // follows it cannot run and rustc's lints do not fire there.
+                    self.reachable = false;
+                }
             }
-            TExprKind::Loop { body } => self.block(body),
+            TExprKind::Loop { body } => {
+                let outer = self.reachable;
+                let before = self.breaks;
+                self.block(body);
+                if self.breaks == before {
+                    self.reachable = false;
+                } else {
+                    self.reachable = outer;
+                }
+            }
             TExprKind::Block(block) => self.block(block),
             TExprKind::Return(value) => {
-                self.divergences += 1;
                 if let Some(value) = value {
                     self.expr(value, false);
                 }

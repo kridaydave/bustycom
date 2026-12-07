@@ -636,9 +636,8 @@ instead of panicking, `println!` formats integers and booleans only — a float
 argument is refused by name rather than printed with a format that differs from
 Rust's `Display` — an expression nested more than 256 levels deep and a block nested more than 12
 are refused with `BUSTY002` instead of being walked, because every pass recurses
-over the tree, nested blocks cost this build about three times as much per level
-as the level inside them, and rustc builds trees this build's stack and its
-measured cost do not (the driver runs its work on a worker thread whose stack it
+over the tree, what nested blocks cost this build grows superlinearly with depth,
+and rustc builds trees this build's stack and its measured cost do not (the driver runs its work on a worker thread whose stack it
 sizes for this recursion, which is the margin behind the expression bound). The corpus avoids the first
 two, `p19_unreachable` pins the reachability rule the overflow and division lints
 follow (a branch behind a guard that folds away, a statement after a `return`, and

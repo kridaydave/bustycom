@@ -206,6 +206,8 @@ pub struct Invocation {
     /// The lint levels this build honours, by rustc's names: the constant folder's
     /// three refusals are lints there, so `-A arithmetic_overflow` has to reach it.
     pub lints: busty_diag::Lints,
+    /// The `--cap-lints` cap, applied once the whole command line is read.
+    pub lint_cap: Option<busty_diag::LintLevel>,
     pub prints: Vec<Print>,
     pub verbose_version: bool,
     pub version: bool,
@@ -240,6 +242,7 @@ impl Default for Invocation {
             target: HOST.to_owned(),
             cap_lints: None,
             lints: busty_diag::Lints::default(),
+            lint_cap: None,
             prints: Vec::new(),
             version: false,
             verbose_version: false,
@@ -433,6 +436,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             let level = match arg.as_bytes()[1] {
                 b'A' => busty_diag::LintLevel::Allow,
                 b'W' => busty_diag::LintLevel::Warn,
+                b'F' => busty_diag::LintLevel::Forbid,
                 _ => busty_diag::LintLevel::Deny,
             };
             // The glued form carries its lint name (`-Wwarnings`, which cargo's
@@ -524,12 +528,21 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             }
             "--cap-lints" => {
                 let level = value("--cap-lints")?;
-                inv.cap_lints = Some(level.clone());
-                match level.as_str() {
-                    "allow" => inv.lints.set_all(busty_diag::LintLevel::Allow),
-                    "warn" => inv.lints.set_all(busty_diag::LintLevel::Warn),
-                    _ => inv.lints.set_all(busty_diag::LintLevel::Deny),
-                }
+                // A cap is applied after every other level flag, not where it is
+                // written: parsing it here and applying it at the end is what keeps
+                // `--cap-lints allow -A arithmetic_overflow` mean "allow".
+                let cap = match level.as_str() {
+                    "allow" => busty_diag::LintLevel::Allow,
+                    "warn" => busty_diag::LintLevel::Warn,
+                    "deny" => busty_diag::LintLevel::Deny,
+                    other => {
+                        return Err(usage(format!(
+                            "`--cap-lints {other}`: the level is one of allow, warn or deny"
+                        )))
+                    }
+                };
+                inv.cap_lints = Some(level);
+                inv.lint_cap = Some(cap);
             }
             "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid"
             | "--force-warn" => {
@@ -541,8 +554,12 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
                 let level = match flag.as_str() {
                     "-A" | "--allow" => busty_diag::LintLevel::Allow,
                     "-W" | "--warn" | "--force-warn" => busty_diag::LintLevel::Warn,
+                    "-F" | "--forbid" => busty_diag::LintLevel::Forbid,
                     _ => busty_diag::LintLevel::Deny,
                 };
+                // A name this build does not emit is accepted and ignored, as rustc
+                // accepts `-A unused` for a crate with nothing to warn about; the
+                // three names it does emit are the ones applied.
                 let _ = inv.lints.set(&name, level);
             }
             "--print" => {
@@ -592,6 +609,11 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
     }
     if !saw_emit && !inv.prints.is_empty() {
         inv.emit = EmitSet::default();
+    }
+    // The lint cap applies after every other level flag, whatever order they were
+    // written in.
+    if let Some(cap) = inv.lint_cap {
+        inv.lints.cap(cap);
     }
     Ok(inv)
 }

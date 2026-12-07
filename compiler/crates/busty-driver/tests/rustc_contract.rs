@@ -404,6 +404,13 @@ fn a_constant_overflow_follows_its_lint_level() {
     assert_eq!(warned.status.code(), Some(0), "`-W` builds too: {warned_text}");
     assert!(warned_text.contains("warning[BUSTY003]"), "{warned_text}");
 
+    // `--cap-lints` is a cap applied after every other flag, and `-F` cannot be
+    // lowered again, which are rustc's two rules for the same surface.
+    let capped = build("--cap-lints=allow");
+    assert_eq!(capped.status.code(), Some(0), "`--cap-lints=allow` must build");
+    let forbidden = build("-Farithmetic_overflow");
+    assert_eq!(forbidden.status.code(), Some(1), "`-F` keeps the refusal");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

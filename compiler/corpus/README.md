@@ -71,13 +71,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   more than 12 levels deep is refused the same way (`refusals/deep_blocks.rs`).
   Every pass recurses over these trees: a long chain or 700 nested parentheses
   overflowed the stack and aborted the driver with no diagnostic before the
-  expression budget existed, and nested blocks cost this build about three times
-  as much per level as the level inside them (fourteen nested `if`s take three
-  seconds, sixteen take eight), so the block budget is where a refusal still
-  returns promptly. rustc builds a 900-term chain and three hundred nested blocks,
-  so both bounds are real divergences, named here rather than discovered by a
-  user; the driver also runs its work on a 64 MiB stack, which is the margin behind
-  the expression budget.
+  expression budget existed, and what nested blocks cost this build grows
+  superlinearly with depth — the same fourteen levels were measured at 0.4 s and at
+  3 s on this box depending on what else it was running, which is why the bound is
+  a count and not a time. rustc builds a 900-term chain and three hundred nested
+  blocks, so both bounds are real divergences, named here rather than discovered by
+  a user; the driver also runs its work on a worker thread whose stack it sizes for
+  the recursion, which is the margin behind the expression budget.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.

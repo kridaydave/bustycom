@@ -31,6 +31,18 @@ fn after_a_false_guard() -> i64 {
     0
 }
 
+// Never called: it exists so the compiler checks a body that cannot finish. A
+// `while true` with no `break` never completes, so an overflow after it is not a
+// program that would panic, and rustc's lints skip it.
+fn after_a_loop_that_cannot_end() {
+    while true {
+        println!("never");
+    }
+    let a: i8 = 100;
+    let b: i8 = 100;
+    println!("{}", a + b);
+}
+
 fn main() {
     println!("{}", guarded());
     println!("{}", after_return());

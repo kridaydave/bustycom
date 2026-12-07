@@ -336,6 +336,25 @@ fn llvm_ty(ty: Ty) -> &'static str {
 /// correctly. (`llc` rejects the 8-digit hex form for a `float`, and the exponent
 /// form is what both types accept.)
 fn float_literal(value: f64, ty: Ty) -> String {
+    // An infinity or a `NaN` has no decimal spelling LLVM's parser accepts
+    // (`store double inf` is rejected), so it is written as the bit pattern of the
+    // value, which LLVM reads as the exact constant. A program that reaches here
+    // with one asked for it: `-A overflowing_literals` on `let x = 1e400;` builds
+    // under rustc, and rustc stores an infinity.
+    if !value.is_finite() {
+        let bits = match ty {
+            Ty::Float(busty_store::FloatTy::F32) => (value as f32).to_bits() as u64,
+            _ => value.to_bits(),
+        };
+        // LLVM's hex form for both float types is the 64-bit pattern of the double
+        // the constant was written as, so an `f32` is widened before its bits are
+        // taken: `0x` + the 16 hex digits.
+        let widened = match ty {
+            Ty::Float(busty_store::FloatTy::F32) => f64::from_bits(bits),
+            _ => f64::from_bits(bits),
+        };
+        return format!("0x{:016X}", widened.to_bits());
+    }
     match ty {
         Ty::Float(busty_store::FloatTy::F32) => format!("{:.9e}", value as f32),
         _ => format!("{:.17e}", value),

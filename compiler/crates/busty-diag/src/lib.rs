@@ -39,15 +39,19 @@ impl Level {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Code(pub &'static str);
 
-/// How loudly a lint is reported.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How loudly a lint is reported. The order is rustc's: a cap lowers a level and
+/// never raises it, and nothing lowers `Forbid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LintLevel {
-    /// A diagnostic that stops the build, rustc's default for these lints.
-    Deny,
-    /// A diagnostic that does not: the program is built as if the lint were off.
-    Warn,
     /// Nothing at all.
     Allow,
+    /// A diagnostic that does not stop the build: the program is built as if the
+    /// lint were off.
+    Warn,
+    /// A diagnostic that stops the build, rustc's default for these lints.
+    Deny,
+    /// A diagnostic that stops the build and cannot be lowered again.
+    Forbid,
 }
 
 /// The lint levels this compiler honours, by rustc's names for the three lints
@@ -75,21 +79,38 @@ impl Default for Lints {
 
 impl Lints {
     /// Apply one level to every lint this build emits, which is what `--cap-lints`
-    /// and a name-less `-A`/`-W`/`-D`/`-F` mean.
+    /// and a name-less `-A`/`-W`/`-D`/`-F` mean. A lint set to `Forbid` stays.
     pub fn set_all(&mut self, level: LintLevel) {
-        self.arithmetic_overflow = level;
-        self.overflowing_literals = level;
-        self.unconditional_panic = level;
+        for slot in [&mut self.arithmetic_overflow, &mut self.overflowing_literals, &mut self.unconditional_panic] {
+            if *slot != LintLevel::Forbid {
+                *slot = level;
+            }
+        }
+    }
+
+    /// Lower every lint to at most `cap`, which is what `--cap-lints` means: it is
+    /// applied after the other flags, never in the order it appears on the command
+    /// line, and it cannot raise a level.
+    pub fn cap(&mut self, cap: LintLevel) {
+        for slot in [&mut self.arithmetic_overflow, &mut self.overflowing_literals, &mut self.unconditional_panic] {
+            if *slot != LintLevel::Forbid {
+                *slot = std::cmp::min(*slot, cap);
+            }
+        }
     }
 
     /// `true` if `name` is a lint this build emits, so a caller can refuse a level
     /// for a lint it does not have instead of accepting it silently.
     pub fn set(&mut self, name: &str, level: LintLevel) -> bool {
-        match name {
-            "arithmetic_overflow" => self.arithmetic_overflow = level,
-            "overflowing_literals" => self.overflowing_literals = level,
-            "unconditional_panic" => self.unconditional_panic = level,
+        let slot = match name {
+            "arithmetic_overflow" => &mut self.arithmetic_overflow,
+            "overflowing_literals" => &mut self.overflowing_literals,
+            "unconditional_panic" => &mut self.unconditional_panic,
             _ => return false,
+        };
+        // `-F` cannot be lowered by a later `-A`/`-W`/`-D`, which is rustc's rule.
+        if *slot != LintLevel::Forbid {
+            *slot = level;
         }
         true
     }
