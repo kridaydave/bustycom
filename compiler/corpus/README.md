@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — twenty-seven programs this compiler must compile **and run like rustc**.
+- `src/bin/` — twenty-eight programs this compiler must compile **and run like rustc**.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -48,6 +48,7 @@ comparison. Neither is a discovery.
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
+| `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -138,6 +139,25 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/ref_field.rs`). So the recursive shapes here are a recursive
   *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
   lifetime-annotated `&`, and both sit above this layer.
+
+- **Generic items, traits and instantiations.** A generic item is a template and is
+  checked once per concrete argument tuple (`p28_generics`), each instantiation its
+  own def and symbol; a bound is checked where the instantiation happens, with
+  rustc's `E0277`. What is *not* checked is a template no program instantiates: a
+  generic function with a type error in its body that nothing calls compiles here
+  where rustc refuses it, because this build checks templates at their call sites
+  rather than once generically. Lifetimes and const generics are refused by name;
+  a `where` clause is refused by name. A reference to a type parameter (`&T`) is
+  supported in a signature — it is resolved at the instantiation — but a reference
+  to a *primitive* is refused (`refusals/reference_type.rs`): there is no `*r`
+  dereference in this build, so nothing a `&i64` allows could be written.
+- **No prelude.** Only the traits a crate declares exist, and only the types it
+  declares: `Box`, `Vec`, `Option`, `String` and `Drop` resolve to nothing, so a
+  program naming one is refused where rustc's prelude would have supplied it. A
+  tree therefore still needs an indirection this layer does not have.
+- **Trait objects.** `dyn Trait` is refused by name (`BUSTY002`): it needs a vtable
+  and a data pointer, a new object layout no other pass in this build agrees with.
+  Dispatch here is static — one instantiation per concrete type.
 
 ## Adding a case
 

@@ -218,6 +218,19 @@ impl Code {
     /// A method or associated function defined twice for one type. rustc reports
     /// an inherent duplicate under `E0592` (`E0201` is the trait-impl case).
     pub const DUPLICATE_METHOD: Code = Code("E0592");
+    /// A trait a bound or an `impl` names, which this crate does not declare.
+    pub const TRAIT_NOT_FOUND: Code = Code("E0405");
+    /// An applied type whose argument count is not the declaration's.
+    pub const GENERIC_ARGS: Code = Code("E0107");
+    /// `Self` written where there is no impl or trait to resolve it against.
+    pub const SELF_OUTSIDE_IMPL: Code = Code("E0411");
+    /// An `impl` that does not provide every item its trait declares.
+    pub const MISSING_TRAIT_ITEM: Code = Code("E0046");
+    /// A generic argument nothing determines.
+    pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
+    /// A trait bound a call site does not satisfy. rustc's code, and the one a
+    /// bound is checked under at the instantiation that needs it.
+    pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");
     /// An assignment to a place that is not mutable: a field of a frozen binding,
     /// or a write through a shared reference.
     pub const ASSIGN_TO_FROZEN: Code = Code("E0594");
@@ -235,6 +248,8 @@ impl Code {
     pub const MISSING_LIFETIME: Code = Code("E0106");
     /// One field name declared twice in a struct or a variant.
     pub const DUPLICATE_FIELD_DECL: Code = Code("E0124");
+    /// Two associated items of one type with one name.
+    pub const DUPLICATE_ITEM: Code = Code("E0592");
     /// A pattern that gives the wrong number of fields for the variant it names.
     pub const PATTERN_FIELD_COUNT: Code = Code("E0023");
     /// A unit pattern (`E::A`) naming a variant that carries fields.

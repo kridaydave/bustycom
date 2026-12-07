@@ -173,23 +173,23 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 31 cases, 15 pass, 16 are refusals and 0 fail. The 15 passes are of two kinds: 12 are
-programs that wrote the bytes rustc's binary wrote, and 3 are invalid programs both compilers
+asks for. Of 40 cases, 26 pass, 14 are refusals and 0 fail. The 26 passes are of two kinds: 21 are
+programs that wrote the bytes rustc's binary wrote, and 5 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 15 cases passing and 31 cases in the corpus; the corpus cannot shrink, and the floor rises
+floor is 26 cases passing and 40 cases in the corpus; the corpus cannot shrink, and the floor rises
 on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
 | crate | 2 | 0 | 2 | 0 |
-| errors | 3 | 3 | 0 | 0 |
+| errors | 5 | 5 | 0 | 0 |
 | expr | 4 | 3 | 1 | 0 |
-| items | 9 | 1 | 8 | 0 |
+| items | 16 | 10 | 6 | 0 |
 | macros | 5 | 1 | 4 | 0 |
 | slice | 8 | 7 | 1 | 0 |
-| **total** | **31** | **15** | **16** | **0** |
+| **total** | **40** | **26** | **14** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `91c93533b2b82cc8`, 31 cases, each one file: a header
+The corpus is `conformance/corpus` at sha256 `8d5b50d73755df0f`, 40 cases, each one file: a header
 naming the behaviour the case demands, then the source. This scoreboard was written with `bustyc`
 (which answers `rustc 1.99.0 (busty compiler 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`;
 the gate re-derives every case against whichever rustc it runs on and names a different reference in

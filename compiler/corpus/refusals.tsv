@@ -7,8 +7,7 @@
 #
 # file<TAB>code<TAB>phrase in the refusal
 for_loop.rs	BUSTY002	a `for` loop
-generic_param.rs	BUSTY002	a generic parameter or a `where` clause
-reference_type.rs	BUSTY002	the type `& i64`
+reference_type.rs	BUSTY002	a reference to `i64`
 cast.rs	BUSTY002	a cast (`as`)
 tuple.rs	BUSTY002	a tuple expression
 nested_item.rs	BUSTY002	a nested item
@@ -51,9 +50,6 @@ deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
 deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators
 match_guard.rs	BUSTY002	a `match` arm with a guard
 struct_pattern.rs	BUSTY002	a struct pattern
-trait_impl.rs	BUSTY002	a trait implementation
-generic_struct.rs	BUSTY002	a generic `struct`/`enum` declaration
-box_field.rs	BUSTY002	the type `Box < N >`
 recursive_type.rs	E0072	recursive type `Node` has infinite size
 ref_field.rs	E0106	missing lifetime specifier
 ref_return.rs	BUSTY002	a function that returns a reference
@@ -73,7 +69,6 @@ receiver_not_mut.rs	E0596	as it is not declared as mutable
 duplicate_variant.rs	E0428	the name `A` is defined multiple times
 zst_slot.rs	BUSTY002	a field of the zero-sized type
 borrow_temporary.rs	BUSTY002	a borrow of a temporary
-impl_const.rs	BUSTY002	inside an `impl` block
 move_before_break.rs	E0382	borrow of moved value: `a`
 pattern_shadows_variant.rs	E0170	is named the same as one of the variants
 pattern_field_count.rs	E0023	but the corresponding tuple variant has
