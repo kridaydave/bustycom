@@ -150,14 +150,16 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustyc_and_runs() {
 #[test]
 fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     let dir = scratch("refusal");
-    write_crate(&dir, "refusal", "fn main() {\n    let x = 1;\n}\n");
+    // One construct above this compiler's surface: `match` is the next layer, and
+    // the refusal has to name it.
+    write_crate(&dir, "refusal", "fn main() {\n    let x = 1;\n    match x {\n        _ => {}\n    }\n}\n");
 
     let build = cargo_build(&dir, None);
     let stderr = String::from_utf8_lossy(&build.stderr);
     assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal carries its code; cargo prints it as error[BUSTY002]:\n{stderr}");
     assert!(
-        stderr.contains("`let` binding"),
+        stderr.contains("a `match` expression"),
         "the refusal names the construct it met, not a generic message:\n{stderr}"
     );
     assert!(!dir.join("target/debug/refusal").exists(), "a refused crate produces no executable");
@@ -235,7 +237,10 @@ fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
 #[test]
 fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     let dir = scratch("json-location");
-    std::fs::write(dir.join("bad.rs"), "fn main() {\n    let x = 1;\n}\n").expect("a source file");
+    // `let x = 1;` was the refusal this test used to write, and the language core
+    // compiles it: the statement refused here is one this build still does not
+    // lower, so the test keeps testing the stream rather than the language.
+    std::fs::write(dir.join("bad.rs"), "fn main() {\n    for i in 0..2 { }\n}\n").expect("a source file");
 
     let output = Command::new(bustyc())
         .current_dir(&dir)
@@ -255,13 +260,22 @@ fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     // rustc writes this stream to stderr, and so does this.
     let text = String::from_utf8_lossy(&output.stderr);
     let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 2, "every line of the JSON stream is one object:\n{text}");
+    // Every line of the stream is one object, warnings included: a build that asks
+    // for overflow checks warns, and that warning is an object like the rest.
     for line in &lines {
         assert!(line.starts_with('{') && line.ends_with('}'), "not a JSON object: {line}");
     }
-    assert!(lines[0].contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {}", lines[0]);
-    assert!(lines[0].contains("bad.rs:2:5"), "the rendered text has no location: {}", lines[0]);
-    assert!(lines[1].contains("\"message\":\"aborting due to 1 previous error(s)\""), "{}", lines[1]);
+    let refusal = lines
+        .iter()
+        .find(|line| line.contains("\"level\":\"error\"") && !line.contains("aborting"))
+        .unwrap_or_else(|| panic!("no refusal in the stream:\n{text}"));
+    assert!(refusal.contains("\"rendered\":\"error[BUSTY002]"), "the rendered text is gone: {refusal}");
+    assert!(refusal.contains("bad.rs:2:5"), "the rendered text has no location: {refusal}");
+    let summary = lines
+        .iter()
+        .find(|line| line.contains("\"message\":\"aborting due to 1 previous error(s)\""))
+        .unwrap_or_else(|| panic!("no summary in the stream:\n{text}"));
+    assert!(summary.starts_with('{'), "{summary}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -328,19 +342,81 @@ fn two_functions_of_one_name_are_refused_with_e0428() {
 #[test]
 fn a_span_after_non_ascii_text_is_a_byte_offset() {
     let dir = scratch("utf8-span");
-    let source = "fn main() { println!(\"café\"); let x = 1; }\n";
+    // The refused statement has to be one this build refuses: `let x = 1;` is now
+    // compiled. A `for` after the multi-byte text exercises the same conversion.
+    let source = "fn main() { println!(\"café\"); for i in 0..2 { } }\n";
     std::fs::write(dir.join("u.rs"), source).expect("a source file");
-    let expected = source.rfind("let").expect("the refused statement");
+    let expected = source.rfind("for").expect("the refused statement");
 
     let output = Command::new(bustyc())
         .current_dir(&dir)
         .args(["--crate-name", "u", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "u.rs"])
         .output()
         .expect("bustyc runs");
-    let first = String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or_default().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr
+        .lines()
+        .find(|line| line.contains("\"level\":\"error\""))
+        .unwrap_or_else(|| panic!("no diagnostic in the stream:\n{stderr}"))
+        .to_owned();
     let at = first.find("\"byte_start\":").expect("a span") + "\"byte_start\":".len();
     let printed: u32 = first[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("a number");
     assert_eq!(printed as usize, expected, "byte_start is not a byte offset: {first}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The constant folder's three refusals are rustc's lints, so their levels are
+/// honoured the way rustc honours them: `-A` builds, `-W` warns and builds, and
+/// the default denies. A build system that passes `-A arithmetic_overflow` for an
+/// older toolchain must not get a hard error from this one.
+#[test]
+fn a_constant_overflow_follows_its_lint_level() {
+    let dir = scratch("lint-levels");
+    std::fs::write(dir.join("over.rs"), "fn main() {\n    let a: i8 = 100;\n    let b: i8 = 100;\n    println!(\"{}\", a + b);\n}\n")
+        .expect("a source file");
+    let build = |flag: &str| {
+        Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg("over")
+            .args(flag.split_whitespace())
+            .arg("over.rs")
+            .output()
+            .expect("bustyc runs")
+    };
+
+    let denied = build("-Aallow_unused");
+    let denied_text = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(denied.status.code(), Some(1), "the default is deny: {denied_text}");
+    assert!(denied_text.contains("error[BUSTY003]"), "{denied_text}");
+
+    let allowed = build("-Aarithmetic_overflow");
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "`-A arithmetic_overflow` must build:\n{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    let warned = build("-Warithmetic_overflow");
+    let warned_text = String::from_utf8_lossy(&warned.stderr);
+    assert_eq!(warned.status.code(), Some(0), "`-W` builds too: {warned_text}");
+    assert!(warned_text.contains("warning[BUSTY003]"), "{warned_text}");
+
+    // `--cap-lints` is a cap applied after every other flag, and `-F` cannot be
+    // lowered again, which are rustc's two rules for the same surface.
+    let capped = build("--cap-lints=allow");
+    assert_eq!(capped.status.code(), Some(0), "`--cap-lints=allow` must build");
+    let forbidden = build("-Farithmetic_overflow");
+    assert_eq!(forbidden.status.code(), Some(1), "`-F` keeps the refusal");
+    // The cap is applied after every flag and lowers a `-F` too, which is rustc's
+    // rule: `-F arithmetic_overflow --cap-lints allow` is a clean build there.
+    let capped_forbid = build("-Farithmetic_overflow --cap-lints=allow");
+    assert_eq!(capped_forbid.status.code(), Some(0), "the cap lowers `-F`");
+    // `forbid` is a cap value rustc accepts, and as a cap it lowers nothing.
+    let capped_at_forbid = build("-Farithmetic_overflow --cap-lints=forbid");
+    assert_eq!(capped_at_forbid.status.code(), Some(1), "`--cap-lints forbid` caps nothing");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -379,6 +455,111 @@ fn the_slice_invocation_from_the_architecture_document_compiles_and_runs() {
     let executed = run(&dir.join("hello"));
     assert_eq!(executed.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&executed.stdout), "hello\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What counts as reachable, checked the way rustc's own folding lints check it:
+/// code after a construct that cannot finish is not analysed, so an overflow that
+/// rustc never reaches here is not refused either. Each expectation below was read
+/// off a real rustc build of the same program, not off the language reference.
+#[test]
+fn reachability_decides_whether_a_folded_overflow_is_refused() {
+    let dir = scratch("reachability");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustyc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    // `if true { return; }` is not `!`-typed, but the branch it takes cannot
+    // finish, so nothing after it runs and rustc builds this.
+    let (code, text) = build("if_true", "fn main() {\n    if true { return; }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this:\n{text}");
+    // The same when the `if` is inside a block, whose type is `()`.
+    let (code, text) = build("blocked", "fn main() {\n    { if true { return; } }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this:\n{text}");
+    // A `break` behind a guard that folds away never runs, so the loop never ends.
+    let (code, text) = build("dead_break", "fn main() {\n    loop { if false { break; } }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this:\n{text}");
+    // A `break` that can run leaves the code after it reachable, so the overflow
+    // is reached and refused — rustc refuses it too.
+    let (code, text) = build("live_break", "fn main() {\n    let mut n = 0;\n    loop { if n > 2 { break; } n = n + 1; }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(1), "the overflow is reachable: {text}");
+    assert!(text.contains("error[BUSTY003]"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A forced warning is a warning whatever comes after it, which is rustc's rule:
+/// a real rustc build warns and exits 0 under `--force-warn arithmetic_overflow`
+/// with `-A`, `-D`, `-F` or `--cap-lints allow` after it, so none of those may
+/// lower or raise it here.
+#[test]
+fn a_forced_warning_survives_every_later_level() {
+    let dir = scratch("force-warn");
+    std::fs::write(dir.join("over.rs"), "fn main() {\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n")
+        .expect("a source file");
+    for later in [
+        ["-A", "arithmetic_overflow"],
+        ["-D", "arithmetic_overflow"],
+        ["-F", "arithmetic_overflow"],
+    ] {
+        let output = Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
+            .args(["--force-warn", "arithmetic_overflow"])
+            .args(later)
+            .arg("over.rs")
+            .output()
+            .expect("bustyc runs");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "after {later:?}:\n{text}");
+        assert!(text.contains("warning[BUSTY003]"), "the forced warning is missing after {later:?}:\n{text}");
+    }
+    let capped = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
+        .args(["--force-warn=arithmetic_overflow", "--cap-lints", "allow", "over.rs"])
+        .output()
+        .expect("bustyc runs");
+    let text = String::from_utf8_lossy(&capped.stderr);
+    assert_eq!(capped.status.code(), Some(0), "{text}");
+    assert!(text.contains("warning[BUSTY003]"), "the cap lowered a forced warning:\n{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recursion does not need a bracket: `- - - … 1` nests one level per operator,
+/// and the guard has to refuse it before the parser recurses over it. Without the
+/// guard this program aborted the driver with no diagnostic at all.
+#[test]
+fn a_bracket_free_recursion_is_refused_rather_than_aborting() {
+    let dir = scratch("bracket-free");
+    // A `'"'` character literal is here because it is what defeated the first
+    // version of this guard: a byte scanner that treated the quote as a string
+    // opener desynchronized and let the recursion through to crash the parser.
+    let mut source = String::from("fn main() {\n    let q = '\"';\n    let deep: i64 = ");
+    source.push_str(&"- ".repeat(20_000));
+    source.push_str("1;\n    println!(\"{}\", deep);\n}\n");
+    std::fs::write(dir.join("deep.rs"), source).expect("a source file");
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "deep", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "deep"])
+        .arg("--error-format=json")
+        .arg("deep.rs")
+        .output()
+        .expect("bustyc runs");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "a refusal, not an abort:\n{text}");
+    assert!(text.contains("BUSTY002"), "{text}");
+    assert!(text.contains("prefix operators"), "{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

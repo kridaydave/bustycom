@@ -32,6 +32,8 @@ busty-typeck = { path = "crates/busty-typeck" }
 busty-mir = { path = "crates/busty-mir" }
 busty-mono = { path = "crates/busty-mono" }
 busty-codegen = { path = "crates/busty-codegen" }
+busty-macro-host = { path = "crates/busty-macro-host" }
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
+libloading = "=0.8.9"
 quote = "=1.0.47"
 syn = { version = "=2.0.119", features = ["full", "parsing"] }

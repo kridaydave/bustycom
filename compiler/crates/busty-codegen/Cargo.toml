@@ -11,6 +11,7 @@ busty-diag.workspace = true
 busty-mono.workspace = true
 busty-span.workspace = true
 busty-store.workspace = true
+busty-syntax.workspace = true
 busty-mir.workspace = true
 
 [features]

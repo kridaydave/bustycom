@@ -21,6 +21,7 @@
 //! only something the document claims.
 
 pub mod cli;
+pub mod macros;
 pub mod pipeline;
 
 pub use cli::{CrateType, Edition, EmitSet, Invocation, Print};

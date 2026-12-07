@@ -1,0 +1,54 @@
+# The refusals the differential corpus asserts: one construct per file, the code
+# it must carry, and the words that must name it. The test in
+# crates/busty-driver/tests/corpus_diff.rs reads this table, compiles each file
+# with `bustyc` directly, and requires exit 1, that code, that phrase, and no
+# artifact. A construct this compiler starts accepting breaks this table on
+# purpose: a language surface that grew has to say so.
+#
+# file<TAB>code<TAB>phrase in the refusal
+match.rs	BUSTY002	a `match` expression
+for_loop.rs	BUSTY002	a `for` loop
+method_call.rs	BUSTY002	a method call
+reference_type.rs	BUSTY002	the type `& i64`
+struct_item.rs	BUSTY002	a `struct` item
+generic_param.rs	BUSTY002	the type `T`
+cast.rs	BUSTY002	a cast (`as`)
+tuple.rs	BUSTY002	a tuple expression
+nested_item.rs	BUSTY002	a nested item
+print_float.rs	BUSTY002	`println!` of a `f64`
+type_mismatch.rs	E0308	mismatched types
+wrong_arity.rs	E0061	this function takes 1 argument but 2 were supplied
+unknown_name.rs	E0425	cannot find value `y` in this scope
+assign_immutable.rs	E0384	cannot assign twice to immutable variable `x`
+break_outside_loop.rs	E0268	`break` outside of a loop
+if_missing_else.rs	E0317	`if` may be missing an `else` clause
+literal_out_of_range.rs	BUSTY003	literal out of range for `i8`
+main_with_parameter.rs	E0580	`main` function has wrong type
+main_with_return_type.rs	E0277	`main` has invalid return type `i32`
+arithmetic_on_bool.rs	E0369	cannot add `i32` to `bool`
+unary_on_bool.rs	E0600	cannot apply unary operator `-` to type `bool`
+missing_main.rs	E0601	`main` function not found in crate
+duplicate_name.rs	E0428	the name `shared` is defined multiple times
+labelled_break.rs	BUSTY002	a labelled loop
+assign_parameter.rs	E0384	cannot assign to immutable argument `x`
+negate_unsigned.rs	E0600	cannot apply unary operator `-` to type `u8`
+constant_overflow.rs	BUSTY003	this arithmetic operation will overflow
+constant_division_by_zero.rs	BUSTY003	divided by zero
+duplicate_parameter.rs	E0415	is bound more than once in this parameter list
+local_as_callee.rs	E0618	expected function, found
+mixed_widths.rs	E0308	mismatched types
+negated_unsigned_literal.rs	E0600	cannot apply unary operator `-` to type `u8`
+float_out_of_range.rs	BUSTY003	literal out of range for `f64`
+sibling_scope.rs	E0425	cannot find value `b` in this scope
+chained_comparison.rs	BUSTY002	because comparison operators cannot be chained,
+constant_overflow_locals.rs	BUSTY003	this arithmetic operation will overflow `i8`
+constant_division_by_zero_local.rs	BUSTY003	divided by zero
+deep_expression.rs	BUSTY002	an expression nested more than 256 levels deep
+negate_min.rs	BUSTY003	this arithmetic operation will overflow `i8`
+min_division.rs	BUSTY003	`i8::MIN / -1` overflows
+min_remainder.rs	BUSTY003	`i8::MIN % -1` overflows
+deep_parens.rs	BUSTY002	an expression nested more than 256 levels deep
+deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
+overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
+deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
+deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators

@@ -9,6 +9,7 @@ description = "the rustc-compatible driver cargo calls: argv, phase order, and t
 [dependencies]
 busty-codegen.workspace = true
 busty-diag.workspace = true
+busty-macro-host.workspace = true
 busty-meta.workspace = true
 busty-mir.workspace = true
 busty-mono.workspace = true

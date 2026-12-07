@@ -38,6 +38,13 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install the rustc release `compiler/rust-toolchain.toml` pins
+        # The proc-macro bridge is version-locked, and both `./busty selftest`
+        # (whose Python tests measure the host) and `(cd compiler && cargo test)`
+        # build against that release. Installed here, once, at the top of the job,
+        # so neither relies on rustup downloading it mid-run; the version is read
+        # from the pin rather than named here.
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' compiler/rust-toolchain.toml)" --profile minimal
       - run: ./busty selftest --json
 
       - name: Gate the compatibility inventory page against its artifact
@@ -71,24 +78,83 @@ jobs:
         # compile, the documented phase order runs, rustc's own cargo argv parses,
         # the exit statuses are rustc's, and `cargo build` with RUSTC naming
         # `bustyc` produces an executable that prints what the program prints.
-        # An IR assembler is installed here because the backend emits LLVM IR text
-        # and hands each module to the system one (`llc`, or `clang -x ir`, which is
-        # what this runner has); without it the slice's end-to-end test fails rather
-        # than skipping, which is what a gate is.
+        # The proc-macro host's tests build a real `--crate-type proc-macro` dylib
+        # with rustc and expand a derive from it end to end. An IR assembler is
+        # installed here because the backend emits LLVM IR text and hands each
+        # module to the system one (`llc`, or `clang -x ir`, which is what this
+        # runner has); without it the slice's end-to-end test fails rather than
+        # skipping, which is what a gate is.
+        #
+        # Run from `compiler/`: its `.cargo/config.toml` scopes
+        # `RUSTC_BOOTSTRAP=busty_macro_host` to the one crate that speaks the
+        # unstable `proc_macro` bridge, and cargo only reads the config beside the
+        # directory it runs in. Every other crate in the workspace stays stable.
+        # `compiler/rust-toolchain.toml` pins the rustc release whose bridge the host
+        # speaks; the selftest job installs that pin before anything runs, so both
+        # this step and `./busty selftest` use it.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
           clang --version | head -1
-          cargo test --manifest-path compiler/Cargo.toml
+          (cd compiler && cargo test)
           ./experiments/syn-cost/scripts/check_render.py --mutate
 
-      - name: Measure the first slice on the runner, and keep its stamps
-        # The README's phase-stamp block is rendered from the device's artifact,
-        # because a `VmHWM` reading is a property of the host. This builds the
-        # same fixture through the same `RUSTC=` interface on the runner and
-        # uploads what it stamped, so a reviewer reads a run of their own on this
-        # head instead of trusting a number from someone's laptop. It is not
-        # compared to the committed artifact: two hosts do not have one floor.
+      - name: Gate the proc-macro hosting decision against its artifact
+        # `docs/proc-macro-hosting.md` states what hosting one expansion costs, and
+        # every number in its block is rendered from
+        # `compiler/slice/macro-host-cost.json`. `--mutate` edits each published
+        # number in turn and requires the re-derivation to catch it, so no figure in
+        # the decision is typed by hand. The block is the only place the page states
+        # a measurement; `harness/tests/test_macro_host_cost.py` checks that too, and
+        # runs in `./busty selftest` above.
+        run: ./scripts/macro_host_cost.py --check --mutate
+
+      - name: Measure proc-macro hosting on the runner, and keep it
+        id: measure-proc-macro-hosting
+        # The committed block is rendered from the device's artifact, because a
+        # `VmHWM` reading is a property of the host. This measures the same two
+        # options on the runner and uploads what it read, so a reviewer reads a run
+        # of their own on this head. It is not compared to the committed artifact:
+        # two hosts do not have one floor.
+        # On a `pull_request` event `GITHUB_SHA` is the merge commit of the head
+        # into base, not the head the run measured, so the head is passed
+        # explicitly and the artifact names it rather than the merge.
+        env:
+          BUSTY_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/macro_host_cost.py --measure --out macro-host-cost.json
+
+      - name: Gate the hosting artifact this run uploads
+        # The page is not compared — it is rendered from the device's artifact, a
+        # reading of another host. What this job publishes must re-derive from its
+        # own stages and the committed pin, so the artifact a reviewer opens is one
+        # the run checked rather than only wrote.
+        run: ./scripts/macro_host_cost.py --check --out macro-host-cost.json
+
+      - name: Keep the hosting measurement
+        # Only a run whose measurement step succeeded publishes a reading. Under
+        # `if: always()` a cancelled or failed run uploaded whatever was there —
+        # nothing, or a stale file — and the artifact was indistinguishable from a
+        # green run's. The gate step is deliberately not in this condition: if the
+        # artifact fails its own check, a reviewer should still be able to open the
+        # file that failed rather than take the log's word for it.
+        if: steps.measure-proc-macro-hosting.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: proc-macro-host-cost-${{ github.event.pull_request.head.sha || github.sha }}
+          path: macro-host-cost.json
+          # A measurement step that writes no file must fail here, not pass as an
+          # empty artifact: the run's numbers are what a reviewer opens first.
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Measure both slices on the runner, and keep their stamps
+        # The README's phase-stamp blocks are rendered from the device's
+        # artifacts, because a `VmHWM` reading is a property of the host. This
+        # builds both fixtures — the hello slice and the language core's program —
+        # through the same `RUSTC=` interface on the runner and uploads what they
+        # stamped, so a reviewer reads a run of their own on this head instead of
+        # trusting a number from someone's laptop. It is not compared to the
+        # committed artifacts: two hosts do not have one floor.
         run: ./scripts/compiler_slice.py --measure --out slice-stamps.json --json
 
       - name: Keep the slice stamps

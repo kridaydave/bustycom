@@ -49,10 +49,12 @@ pub struct DefRow {
 const _: () = assert!(std::mem::size_of::<DefRow>() == 16, "the def index row is 16 B/def");
 const _: () = assert!(std::mem::size_of::<BodyData>() == 16, "a body row grew: the 87.3 B/body budget is the prototype's whole-body row");
 
-/// The signature facts a def row carries for a function. One byte holds them all,
-/// and every bit is a construct this compiler refuses by name rather than drops:
-/// an `#[cfg]` the front end discarded would decide which items exist, and an
-/// `unsafe`/`extern`/`const`/`async` it discarded would change what a call means.
+/// The signature facts a def row carries for a function. One byte holds them all.
+/// `PARAMS` is a fact any function may have; the other bits are constructs this
+/// compiler refuses by name rather than drops, because an `#[cfg]` the front end
+/// discarded would decide which items exist and an `unsafe`/`extern`/`const`/
+/// `async` it discarded would change what a call means. Generics stay refused:
+/// this build monomorphises nothing.
 pub mod def_sig {
     pub const PARAMS: u8 = 1;
     pub const GENERICS: u8 = 2;
@@ -70,11 +72,17 @@ pub mod hir_kind {
     pub const FN_ITEM: u8 = 1;
     pub const STRUCT_ITEM: u8 = 2;
     pub const OTHER_ITEM: u8 = 3;
-    /// `println!` with one string literal, already expanded: `def` is the literal's `StrId`.
+    /// An expanded `println!`: `def` is the `StrId` of its format string (the text
+    /// with `{}` placeholders, before each argument's specifier is chosen).
     pub const PRINTLN_STMT: u8 = 4;
     /// A statement or item this compiler does not lower yet: `def` is the `StrId`
     /// of what it is (`"let binding"`), so the refusal can name it.
     pub const UNSUPPORTED: u8 = 5;
+    /// A `let` binding: `def` is the `StrId` of the name it introduces.
+    pub const LET_STMT: u8 = 6;
+    /// Any other statement: `def` is `0`. Its shape lives in the body's own
+    /// statement table, which is per item and dropped with the body.
+    pub const STMT: u8 = 7;
 }
 
 /// The `kind` byte of a def row.
@@ -112,6 +120,164 @@ pub enum TyKind {
     FnPtr,
     Param,
     Error,
+}
+
+/// An integer's width and signedness. Rust spells these as ten primitive types
+/// and this compiler implements all ten: the width is what the arithmetic's
+/// overflow behaviour and the codegen's register class both turn on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IntTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+}
+
+impl IntTy {
+    pub fn bits(self) -> u32 {
+        match self {
+            IntTy::I8 | IntTy::U8 => 8,
+            IntTy::I16 | IntTy::U16 => 16,
+            IntTy::I32 | IntTy::U32 => 32,
+            IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => 64,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::Isize)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IntTy::I8 => "i8",
+            IntTy::I16 => "i16",
+            IntTy::I32 => "i32",
+            IntTy::I64 => "i64",
+            IntTy::Isize => "isize",
+            IntTy::U8 => "u8",
+            IntTy::U16 => "u16",
+            IntTy::U32 => "u32",
+            IntTy::U64 => "u64",
+            IntTy::Usize => "usize",
+        }
+    }
+
+    /// The source spelling this type has, or `None` for anything else.
+    pub fn from_name(name: &str) -> Option<IntTy> {
+        Some(match name {
+            "i8" => IntTy::I8,
+            "i16" => IntTy::I16,
+            "i32" => IntTy::I32,
+            "i64" => IntTy::I64,
+            "isize" => IntTy::Isize,
+            "u8" => IntTy::U8,
+            "u16" => IntTy::U16,
+            "u32" => IntTy::U32,
+            "u64" => IntTy::U64,
+            "usize" => IntTy::Usize,
+            _ => return None,
+        })
+    }
+
+    pub fn min(self) -> i128 {
+        match self.signed() {
+            true => -(1i128 << (self.bits() - 1)),
+            false => 0,
+        }
+    }
+
+    pub fn max(self) -> i128 {
+        match self.signed() {
+            true => (1i128 << (self.bits() - 1)) - 1,
+            false => (1i128 << self.bits()) - 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FloatTy {
+    F32,
+    F64,
+}
+
+impl FloatTy {
+    pub fn name(self) -> &'static str {
+        match self {
+            FloatTy::F32 => "f32",
+            FloatTy::F64 => "f64",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<FloatTy> {
+        match name {
+            "f32" => Some(FloatTy::F32),
+            "f64" => Some(FloatTy::F64),
+            _ => None,
+        }
+    }
+}
+
+/// The types this compiler has, as a value rather than as a row in the `types`
+/// arena: a signature's types and a body's locals are per-item data, and the
+/// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.
+///
+/// `IntVar`/`FloatVar` are inference placeholders for an unsuffixed literal or a
+/// `let` with no annotation, and they never leave the type checker: a body whose
+/// check succeeds has every one of them resolved (rustc's fallback is `i32` and
+/// `f64`, and so is this compiler's).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ty {
+    Bool,
+    Int(IntTy),
+    Float(FloatTy),
+    Unit,
+    /// `!`: a diverging expression's type. It coerces to every other type, which
+    /// is what lets `if c { return 1 } else { 2 }` type.
+    Never,
+    IntVar(u32),
+    FloatVar(u32),
+}
+
+impl Ty {
+    /// How a diagnostic names this type: rustc writes `i32`, `f64`, `()`.
+    pub fn name(self) -> String {
+        match self {
+            Ty::Bool => "bool".to_owned(),
+            Ty::Int(int) => int.name().to_owned(),
+            Ty::Float(float) => float.name().to_owned(),
+            Ty::Unit => "()".to_owned(),
+            Ty::Never => "!".to_owned(),
+            Ty::IntVar(_) => "{integer}".to_owned(),
+            Ty::FloatVar(_) => "{float}".to_owned(),
+        }
+    }
+
+    pub fn is_integral(self) -> bool {
+        matches!(self, Ty::Int(_) | Ty::IntVar(_))
+    }
+
+    pub fn is_floating(self) -> bool {
+        matches!(self, Ty::Float(_) | Ty::FloatVar(_))
+    }
+
+    pub fn is_numeric(self) -> bool {
+        self.is_integral() || self.is_floating()
+    }
+}
+
+/// One function's signature: what a call is checked against, and what codegen
+/// declares. Built by registration, before any body is checked, which is what
+/// makes a call to a later item and a recursive call both ordinary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnSig {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
 }
 
 #[derive(Clone, Copy, Debug)]

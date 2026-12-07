@@ -12,75 +12,94 @@
 //! Borrow checking is per body for the same reason: the borrow state is at most
 //! 2.5% of that window and is freed when the body's check ends.
 //!
-//! The MIR here is real — basic blocks with statements and terminators, operands
-//! and a callee — but the *set of constructs* is one: a call that prints a literal,
-//! and a return. What is not real is the rest of Rust's MIR surface, and that is
-//! what stops at the type checker with a code rather than being lowered wrongly.
+//! The MIR here is real: basic blocks with statements and terminators, locals with
+//! their own types, operands, calls and branches. Control flow is structured —
+//! `if`/`while`/`loop`/`break`/`continue` become `Switch`, `Goto` and `Return` —
+//! and every expression is lowered through a temporary local, which is the shape
+//! codegen's `alloca` per local consumes. What is *not* here is a place
+//! projection: this language has no references, no fields and no indexing, so
+//! every operand is a whole local or a constant, and the type checker refuses
+//! anything that would need a projection before a body is built.
 
 use busty_diag::Diags;
 use busty_span::Footprint;
-use busty_store::{BodyId, DefId, Store};
-use busty_typeck::{CheckedBody, CheckedStmt};
+use busty_store::{BodyId, DefId, Store, Ty};
+use busty_syntax::{BinOp, UnOp};
+use busty_typeck::{CheckedBody, TBlock, TExpr, TExprKind, TStmt};
 
-/// One body's MIR: its blocks, and the literal table the operands index.
-#[derive(Default)]
+pub type Bb = u32;
+
+/// One body's MIR: its locals, its blocks, and the string table its operands
+/// index (here, the `printf` formats a `println!` was lowered to).
 pub struct MirBody {
     pub owner: DefId,
-    pub locals: u32,
+    pub ret: Ty,
+    /// One entry per local, parameters first. Index is the [`Local`]'s number.
+    pub locals: Vec<Ty>,
+    pub params: u32,
     pub blocks: Vec<BasicBlock>,
-    /// String literals this body uses, in first-use order.
     pub literals: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct BasicBlock {
     pub statements: Vec<Statement>,
-    pub terminator: Terminator,
+    pub terminator: Option<Terminator>,
 }
 
-/// A MIR statement. A call is a statement here because the only call the slice
-/// builds returns a value that is dropped (`puts`' `i32`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A MIR statement: a value written into a local.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
-    Call { callee: Callee, args: Vec<Operand>, dest: Local, unwind: UnwindAction },
+    Assign(Local, Rvalue),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rvalue {
+    Use(Operand),
+    Binary(BinOp, Operand, Operand),
+    Unary(UnOp, Operand),
+    Call { callee: Callee, args: Vec<Operand> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Callee {
-    /// libc's `puts`: writes one line. The one call the slice emits.
-    Puts,
+    /// A `println!`, lowered to a call to libc's `printf` with the format this
+    /// body's string table holds at the index.
+    Println(u32),
+    /// An ordinary call to another item of this crate.
+    Func(DefId),
 }
 
-impl Callee {
-    pub fn symbol(self) -> &'static str {
-        match self {
-            Callee::Puts => "puts",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Operand {
-    /// An index into [`MirBody::literals`].
-    Str(u32),
+    Copy(Local),
+    Int(i128, Ty),
+    Float(f64, Ty),
+    Bool(bool),
+    /// The unit value: only ever a call's discarded result.
+    Unit,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub struct Local(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum UnwindAction {
-    /// A call that cannot unwind in this build: `puts` never does.
+    /// A call that cannot unwind in this build: libc's `printf` does not, and a
+    /// call to another item of this crate has no unwinding path.
     #[default]
     Unreachable,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Terminator {
-    /// The body's single exit. `fn main()` returns `()`, and the emitted symbol
-    /// returns 0.
-    #[default]
-    Return,
+    Return(Option<Operand>),
+    Goto(Bb),
+    /// A two-way branch: `if`/`while` lower to a comparison into a temporary and
+    /// this.
+    Switch { cond: Operand, then_bb: Bb, else_bb: Bb },
+    /// A block no path reaches, or the terminator a block left open gets.
+    Unreachable,
 }
 
 impl MirBody {
@@ -95,10 +114,15 @@ impl Footprint for MirBody {
         busty_span::vec_capacity_bytes(&self.blocks)
             + self.blocks.iter().map(|b| busty_span::vec_capacity_bytes(&b.statements)).sum::<u64>()
             + self.literals.iter().map(|l| l.len() as u64).sum::<u64>()
+            + busty_span::vec_capacity_bytes(&self.locals)
     }
 }
 
+/// Build one body's MIR from its checked tree. Returns `None` with a coded
+/// diagnostic when the body's own invariants do not hold — never a silently
+/// half-built body.
 pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Diags) -> Option<MirBody> {
+    let _ = store;
     if body != checked.body {
         diags.error(
             busty_diag::Code::NOT_BUILT,
@@ -107,26 +131,323 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         );
         return None;
     }
-    let mut mir = MirBody { owner: checked.owner, locals: 1, ..MirBody::default() };
-    let mut block = BasicBlock::default();
-    for stmt in &checked.stmts {
-        match stmt {
-            CheckedStmt::Println { lit } => {
-                let text = store.get_str(*lit).unwrap_or_default().to_owned();
-                let index = mir.literals.len() as u32;
-                mir.literals.push(text);
-                block.statements.push(Statement::Call {
-                    callee: Callee::Puts,
-                    args: vec![Operand::Str(index)],
-                    dest: Local(0),
-                    unwind: UnwindAction::Unreachable,
-                });
+    let mut builder = Builder {
+        mir: MirBody {
+            owner: checked.owner,
+            ret: checked.sig.ret,
+            locals: checked.locals.iter().map(|local| local.ty).collect(),
+            params: checked.params.len() as u32,
+            blocks: vec![BasicBlock::default()],
+            literals: Vec::new(),
+        },
+        current: 0,
+        open: true,
+        loops: Vec::new(),
+    };
+    let value = builder.lower_block(&checked.block, None).ok().flatten();
+    if builder.open {
+        // A body whose type is `!` never returns: `fn f() -> i32 { loop {} }`
+        // ends in an unreachable terminator rather than returning a value it does
+        // not have.
+        match checked.ty {
+            Ty::Never => builder.terminate(Terminator::Unreachable),
+            // A body of type `()` returns nothing: its last expression's value is
+            // the unit value, and a `return` of that is not a returned value.
+            Ty::Unit => builder.terminate(Terminator::Return(None)),
+            _ => builder.terminate(Terminator::Return(value)),
+        }
+    }
+    let mut mir = builder.mir;
+    for (index, block) in mir.blocks.iter_mut().enumerate() {
+        if block.terminator.is_none() {
+            diags.error(
+                busty_diag::Code::NOT_BUILT,
+                busty_span::Span::DUMMY,
+                format!("MIR block {index} of def {} has no terminator", mir.owner),
+            );
+            return None;
+        }
+    }
+    if mir.blocks.is_empty() {
+        diags.error(
+            busty_diag::Code::NOT_BUILT,
+            busty_span::Span::DUMMY,
+            format!("MIR for def {} has no blocks", mir.owner),
+        );
+        return None;
+    }
+    Some(mir)
+}
+
+/// Where a `break` and a `continue` go, for each enclosing loop.
+struct LoopTarget {
+    head: Bb,
+    exit: Bb,
+}
+
+struct Builder {
+    mir: MirBody,
+    current: Bb,
+    open: bool,
+    loops: Vec<LoopTarget>,
+}
+
+impl Builder {
+    fn new_block(&mut self) -> Bb {
+        self.mir.blocks.push(BasicBlock::default());
+        (self.mir.blocks.len() - 1) as Bb
+    }
+
+    fn switch_to(&mut self, bb: Bb) {
+        self.current = bb;
+        self.open = true;
+    }
+
+    /// Close the current block. A block that is already closed keeps its
+    /// terminator: that only happens on a path the checker has already typed as
+    /// diverging, and overwriting it would make dead code reachable.
+    fn terminate(&mut self, terminator: Terminator) {
+        if !self.open {
+            return;
+        }
+        if let Some(block) = self.mir.blocks.get_mut(self.current as usize) {
+            block.terminator = Some(terminator);
+        }
+        self.open = false;
+    }
+
+    fn emit(&mut self, statement: Statement) {
+        if !self.open {
+            return;
+        }
+        if let Some(block) = self.mir.blocks.get_mut(self.current as usize) {
+            block.statements.push(statement);
+        }
+    }
+
+    /// A fresh temporary of the given type.
+    fn temp(&mut self, ty: Ty) -> Local {
+        self.mir.locals.push(ty);
+        Local((self.mir.locals.len() - 1) as u32)
+    }
+
+    fn assign(&mut self, local: Local, value: Rvalue) {
+        self.emit(Statement::Assign(local, value));
+    }
+
+    /// Lower a block, writing its value into `dest` when it has one. The returned
+    /// operand is the block's own value, for a body's tail.
+    fn lower_block(&mut self, block: &TBlock, dest: Option<Local>) -> Result<Option<Operand>, ()> {
+        for stmt in &block.stmts {
+            if !self.open {
+                // A diverging statement ends its block; the statements after it go
+                // into a block of their own, which is what makes `loop { … }`
+                // type-check-and-lower rather than fall through.
+                let reachable = self.new_block();
+                self.switch_to(reachable);
+            }
+            match stmt {
+                TStmt::Let { local, init } => {
+                    let value = self.lower_expr(init)?;
+                    self.assign(Local(*local), Rvalue::Use(value));
+                }
+                TStmt::Expr(expr) => {
+                    self.lower_expr(expr)?;
+                }
+            }
+        }
+        let value = match &block.tail {
+            None => None,
+            Some(tail) => {
+                if !self.open {
+                    let reachable = self.new_block();
+                    self.switch_to(reachable);
+                }
+                Some(self.lower_expr(tail)?)
+            }
+        };
+        if let (Some(dest), Some(value)) = (dest, value) {
+            self.assign(dest, Rvalue::Use(value));
+        }
+        Ok(value)
+    }
+
+    /// Lower one expression to an operand. Control-flow expressions are lowered
+    /// into a temporary and returned as a copy of it.
+    fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
+        match &expr.kind {
+            TExprKind::Int(value) => Ok(Operand::Int(*value, expr.ty)),
+            TExprKind::Float(value) => Ok(Operand::Float(*value, expr.ty)),
+            TExprKind::Bool(value) => Ok(Operand::Bool(*value)),
+            TExprKind::Local(local) => Ok(Operand::Copy(Local(*local))),
+            TExprKind::Unary(op, inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Unary(*op, value));
+                Ok(Operand::Copy(temp))
+            }
+            // `&&` and `||` are control flow, not instructions: the right-hand
+            // side must not run once the left decides the answer, which is why a
+            // call that prints in `a && b` prints only when `a` is true.
+            TExprKind::Binary(op @ (BinOp::And | BinOp::Or), left, right) => {
+                let dest = self.temp(Ty::Bool);
+                let left = self.lower_expr(left)?;
+                let rhs = self.new_block();
+                let join = self.new_block();
+                // The short-circuit path's answer is the operator's own: `false`
+                // for `&&`, `true` for `||`.
+                let decided = matches!(op, BinOp::Or);
+                self.assign(dest, Rvalue::Use(Operand::Bool(decided)));
+                let (then_bb, else_bb) = match op {
+                    BinOp::And => (rhs, join),
+                    _ => (join, rhs),
+                };
+                self.terminate(Terminator::Switch { cond: left, then_bb, else_bb });
+                self.switch_to(rhs);
+                let right = self.lower_expr(right)?;
+                if self.open {
+                    self.assign(dest, Rvalue::Use(right));
+                    self.terminate(Terminator::Goto(join));
+                }
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::Binary(op, left, right) => {
+                let left = self.lower_expr(left)?;
+                let right = self.lower_expr(right)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Binary(*op, left, right));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Call { callee, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(self.lower_expr(arg)?);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Assign { local, value } => {
+                let value = self.lower_expr(value)?;
+                // The local's own type, not the expression's: an assignment's
+                // value is a copy of what was stored.
+                self.assign(Local(*local), Rvalue::Use(value));
+                Ok(Operand::Unit)
+            }
+            TExprKind::Print { format, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(self.lower_expr(arg)?);
+                }
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(format.clone());
+                let temp = self.temp(Ty::Unit);
+                self.assign(temp, Rvalue::Call { callee: Callee::Println(index), args: operands });
+                Ok(Operand::Unit)
+            }
+            TExprKind::If { cond, then, otherwise } => {
+                let cond = self.lower_expr(cond)?;
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.terminate(Terminator::Switch { cond, then_bb, else_bb });
+                let dest = self.temp(expr.ty);
+
+                self.switch_to(then_bb);
+                let then_value = self.lower_block(then, None)?;
+                if self.open {
+                    let value = self.block_value(then_value);
+                    self.assign(dest, Rvalue::Use(value));
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+
+                self.switch_to(else_bb);
+                match otherwise {
+                    None => {
+                        self.assign(dest, Rvalue::Use(Operand::Unit));
+                        self.terminate(Terminator::Goto(join_bb));
+                    }
+                    Some(branch) => {
+                        let value = self.lower_expr(branch)?;
+                        if self.open {
+                            self.assign(dest, Rvalue::Use(value));
+                            self.terminate(Terminator::Goto(join_bb));
+                        }
+                    }
+                }
+
+                self.switch_to(join_bb);
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::While { cond, body } => {
+                let head = self.new_block();
+                let body_bb = self.new_block();
+                let exit = self.new_block();
+                self.terminate(Terminator::Goto(head));
+                self.switch_to(head);
+                let cond = self.lower_expr(cond)?;
+                self.terminate(Terminator::Switch { cond, then_bb: body_bb, else_bb: exit });
+                self.switch_to(body_bb);
+                self.loops.push(LoopTarget { head, exit });
+                self.lower_block(body, None)?;
+                self.loops.pop();
+                if self.open {
+                    self.terminate(Terminator::Goto(head));
+                }
+                self.switch_to(exit);
+                Ok(Operand::Unit)
+            }
+            TExprKind::Loop { body } => {
+                let head = self.new_block();
+                let exit = self.new_block();
+                self.terminate(Terminator::Goto(head));
+                self.switch_to(head);
+                self.loops.push(LoopTarget { head, exit });
+                self.lower_block(body, None)?;
+                self.loops.pop();
+                if self.open {
+                    self.terminate(Terminator::Goto(head));
+                }
+                self.switch_to(exit);
+                Ok(Operand::Unit)
+            }
+            TExprKind::Block(block) => {
+                let value = self.lower_block(block, None)?;
+                Ok(self.block_value(value))
+            }
+            TExprKind::Return(value) => {
+                let value = match value {
+                    None => None,
+                    Some(value) => Some(self.lower_expr(value)?),
+                };
+                self.terminate(Terminator::Return(value));
+                Ok(Operand::Unit)
+            }
+            TExprKind::Break => {
+                match self.loops.last() {
+                    Some(target) => self.terminate(Terminator::Goto(target.exit)),
+                    None => self.terminate(Terminator::Unreachable),
+                }
+                Ok(Operand::Unit)
+            }
+            TExprKind::Continue => {
+                match self.loops.last() {
+                    Some(target) => self.terminate(Terminator::Goto(target.head)),
+                    None => self.terminate(Terminator::Unreachable),
+                }
+                Ok(Operand::Unit)
             }
         }
     }
-    block.terminator = Terminator::Return;
-    mir.blocks.push(block);
-    Some(mir)
+
+    /// A block's value as an operand: its tail's, or the unit value.
+    fn block_value(&self, tail: Option<Operand>) -> Operand {
+        match tail {
+            Some(value) => value,
+            None => Operand::Unit,
+        }
+    }
 }
 
 /// NLL-style liveness and borrow checking over one body. A check this compiler
@@ -134,16 +455,79 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
 /// a borrow check that misses a conflict compiles a crate rustc rejects.
 ///
 /// The bodies this build produces hold no places, no borrows and no references —
-/// `println!` of one literal is a call and a return — so there is nothing for a
-/// borrow check to reject. What makes that a checked claim rather than an
-/// assumption is the type checker upstream: every construct that could carry a
-/// borrow is refused there, before a body exists to borrow-check.
-pub fn borrow_check(mir: &mut MirBody, _diags: &mut Diags) -> bool {
-    // Every block this build produces is a statement list and a `Return`: there is
-    // no place, no loan and no reference in it to track. The condition is checked
-    // rather than assumed, so a body shape that arrives without its terminator
-    // stops here instead of reaching codegen.
-    mir.blocks.iter().all(|block| matches!(block.terminator, Terminator::Return))
+/// every operand is a whole local or a constant, and `&`/`*`/field/index
+/// projections are refused by the type checker before a body exists — so there is
+/// nothing for a borrow check to reject. What makes that a checked claim rather
+/// than an assumption is the structural audit below: every branch target exists,
+/// every operand's local is declared, and no block falls off the end.
+pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
+    let locals = mir.locals.len() as u32;
+    let blocks = mir.blocks.len() as u32;
+    let mut ok = true;
+    for (index, block) in mir.blocks.iter().enumerate() {
+        let mut targets: Vec<Bb> = Vec::new();
+        match block.terminator {
+            Some(Terminator::Return(_)) | Some(Terminator::Unreachable) => {}
+            Some(Terminator::Goto(target)) => targets.push(target),
+            Some(Terminator::Switch { then_bb, else_bb, .. }) => {
+                targets.push(then_bb);
+                targets.push(else_bb);
+            }
+            None => {
+                diags.error(
+                    busty_diag::Code::NOT_BUILT,
+                    busty_span::Span::DUMMY,
+                    format!("MIR block {index} of def {} has no terminator to check", mir.owner),
+                );
+                ok = false;
+            }
+        }
+        for target in targets {
+            if target >= blocks {
+                diags.error(
+                    busty_diag::Code::NOT_BUILT,
+                    busty_span::Span::DUMMY,
+                    format!("MIR block {index} of def {} branches to block {target}, which does not exist", mir.owner),
+                );
+                ok = false;
+            }
+        }
+        for statement in &block.statements {
+            let Statement::Assign(dest, rvalue) = statement;
+            let mut read: Vec<Option<Local>> = vec![Some(*dest)];
+            match rvalue {
+                Rvalue::Use(operand) | Rvalue::Unary(_, operand) => read.push(operand_local(operand)),
+                Rvalue::Binary(_, left, right) => {
+                    read.push(operand_local(left));
+                    read.push(operand_local(right));
+                }
+                Rvalue::Call { args, .. } => {
+                    read.extend(args.iter().map(operand_local));
+                }
+            }
+            for local in read.into_iter().flatten() {
+                if local.0 >= locals {
+                    diags.error(
+                        busty_diag::Code::NOT_BUILT,
+                        busty_span::Span::DUMMY,
+                        format!(
+                            "MIR for def {} reads local {} of {locals}: a local was never declared",
+                            mir.owner, local.0
+                        ),
+                    );
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+fn operand_local(operand: &Operand) -> Option<Local> {
+    match operand {
+        Operand::Copy(local) => Some(*local),
+        Operand::Int(..) | Operand::Float(..) | Operand::Bool(_) | Operand::Unit => None,
+    }
 }
 
 #[derive(Default)]

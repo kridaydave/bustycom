@@ -1,0 +1,10 @@
+# The proc-macro host speaks `proc_macro::bridge`, the *server* side of the bridge
+# rustc links every proc-macro dylib against, and that module is gated behind the
+# standard library's `proc_macro_internals` feature. The escape hatch is scoped to
+# the one crate that needs it: with a crate name here, `#![feature]` in any other
+# crate in this workspace is still the stable channel's E0554. CI runs this
+# workspace from this directory so the setting applies (`RUSTC_BOOTSTRAP` is the
+# only way to reach an unstable API from a stable toolchain, and cargo refuses to
+# let a build script set it).
+[env]
+RUSTC_BOOTSTRAP = "busty_macro_host"

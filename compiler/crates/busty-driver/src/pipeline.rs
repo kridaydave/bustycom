@@ -37,8 +37,8 @@ use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
-use busty_syntax::{Expand, ExpandedStmt, Frontend, ItemData, ParsedFile};
-use busty_typeck::{build_coherence, check_body};
+use busty_syntax::{BodyTree, Derive, Expand, ExprKind, FieldShape, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
+use busty_typeck::{build_coherence, check_body, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
@@ -253,6 +253,10 @@ impl Linker for CcLinker {
         for arg in &inv.codegen.link_args {
             cmd.arg(arg);
         }
+        // `libm`: a float remainder (`%`) lowers to LLVM's `frem`, which the
+        // backend turns into a call to `fmod`/`fmodf`. rustc links libm for the
+        // same reason.
+        cmd.arg("-lm");
         cmd.arg("-o").arg(out);
         match cmd.output() {
             Ok(output) if output.status.success() => Ok(()),
@@ -290,6 +294,23 @@ pub struct Session {
     pub items_checked: u32,
     /// Objects the backend produced.
     pub objects: u32,
+    /// Every object file this run wrote, so a failed build can take them back:
+    /// a refusal that leaves an object behind hands a later link an artifact for
+    /// a crate that did not compile.
+    pub written: Vec<PathBuf>,
+    /// One lowered body per body row, in `bodies` order. A body is *taken* by the
+    /// item pass and dropped with its object, which is the residency rule the
+    /// measured per-body cost is a statement about; `None` is a body already
+    /// emitted.
+    pub bodies: Vec<Option<LoweredBody>>,
+}
+
+/// One lowered body: the statement tree the item pass reads, and the names its
+/// parameters were declared with.
+#[derive(Clone)]
+pub struct LoweredBody {
+    pub ast: BodyTree,
+    pub params: Vec<ParamName>,
 }
 
 impl Session {
@@ -299,7 +320,11 @@ impl Session {
             trace: Vec::new(),
             store: Store::new(),
             sources: SourceMap::new(),
-            backend: Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level)),
+            backend: Box::new(LlvmBackend::new(
+                inv.target.clone(),
+                inv.codegen.opt_level,
+                symbol_prefix(inv),
+            )),
             linker: Box::new(CcLinker),
             frontend: Box::new(busty_syntax::SynFrontend),
             expansion: Box::new(busty_syntax::BuiltinExpansion),
@@ -307,6 +332,8 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             items_checked: 0,
             objects: 0,
+            written: Vec::new(),
+            bodies: Vec::new(),
         }
     }
 
@@ -387,11 +414,6 @@ fn line_column(text: &str, offset: usize) -> (u32, u32) {
     (line, column)
 }
 
-/// One item's expanded body, indexed in step with the parsed file's items.
-struct ExpandedItem {
-    body: Option<Vec<ExpandedStmt>>,
-}
-
 /// Compile one invocation. Returns rustc's status for it.
 pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.error_format_hint = inv.error_format;
@@ -414,7 +436,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         );
         return finish(s, inv, None);
     }
-    if let Some(extern_crate) = inv.externs.first() {
+    // A proc-macro `--extern` is a dylib this build loads and expands (it reads no
+    // metadata, exactly as rustc reads none for one). Every other extern needs the
+    // metadata reader, which is refused by name rather than resolved against
+    // nothing.
+    if let Some(extern_crate) = inv.externs.iter().find(|extern_crate| !extern_crate.is_proc_macro()) {
         s.diags.error(
             Code::UNSUPPORTED,
             Span::DUMMY,
@@ -431,6 +457,17 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             None,
             Span::DUMMY,
             "incremental compilation is accepted and ignored: this build recompiles the crate",
+        ));
+    }
+    if inv.codegen.overflow_checks {
+        // The divergence is named where it is decided: rustc's debug build panics
+        // on an overflowing `+`, and this build's arithmetic wraps. A warning is
+        // the same shape `-C incremental` and `-C debuginfo` get: accepted, said
+        // out loud, and not pretended to be implemented.
+        s.diags.push(busty_diag::Diagnostic::warning(
+            None,
+            Span::DUMMY,
+            "overflow checks are accepted and not emitted: this build's integer arithmetic wraps on overflow",
         ));
     }
     if inv.codegen.debuginfo > 0 {
@@ -463,7 +500,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // 2. Parse, one file.
     s.trace.push(Phase::Parse);
-    let Some(parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
+    let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     };
@@ -480,22 +517,40 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
 
-    // 3. Expand, one file's token trees: item-level macros, then every body's.
+    // 3. Expand, one file's token trees: item-level macros, then every body's, then
+    //    the derives — a proc macro produces items, and everything after this phase
+    //    sees the items that exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
-    let produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    let _produced = s.expansion.expand_file(&parsed, &mut s.diags);
+    if !expand_derives(&mut parsed.items, inv, &mut s.diags) {
+        // A refusal in expansion is the end of the phase: lowering the items that
+        // exist so far would compile what a macro did not finish answering for, and
+        // bury the refusal under the errors that follow from it.
+        s.stamps.stamp(Phase::Expand, &s.store);
+        return finish(s, inv, input_path.as_deref());
+    }
     {
         let mut expanded = Vec::with_capacity(parsed.items.len());
+        let mut failed = false;
         for item in &parsed.items {
             match &item.data {
-                ItemData::Fn(f) => {
-                    let body = s.expansion.expand_body(&f.body, &mut s.diags);
-                    expanded.push(ExpandedItem { body: Some(body) });
-                }
-                ItemData::Other | ItemData::Macro(_) => expanded.push(ExpandedItem { body: None }),
+                ItemData::Fn(f) => match s.expansion.expand_body(&f.body, &mut s.diags) {
+                    Some(body) => expanded.push(Some(body)),
+                    None => {
+                        failed = true;
+                        expanded.push(None);
+                    }
+                },
+                ItemData::Struct(_) | ItemData::Other | ItemData::Macro(_) => expanded.push(None),
             }
         }
-        let _ = produced;
         s.stamps.stamp(Phase::Expand, &s.store);
+        if failed {
+            // A body with a macro this engine cannot expand must not reach a later
+            // phase half-expanded: expansion has already said which macro, with a
+            // code, and the build stops here.
+            return finish(s, inv, input_path.as_deref());
+        }
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -521,7 +576,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
 
     // A variadic signature is a fact the def row has no bit for, so it is refused
-    // here rather than dropped: `fn main(...)` built and printed before this.
+    // here rather than dropped: `fn main(...)` built and printed before this. The
+    // scan reads the list lowering just consumed, the items a derive produced
+    // included: one a derive made is as variadic as one written in the file.
     let variadic: Vec<Span> = parsed
         .items
         .iter()
@@ -545,35 +602,29 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // before any body runs. Half a crate compiled is worse than none: a `struct`
     // this compiler cannot lay out would make every function that touches it
     // wrong, and the build would say nothing.
+    //
     // Item-level macros are left to expansion, which has already refused them by
-    // name; every other non-function item is refused here, once.
-    let unsupported: Vec<(Span, &'static str)> = parsed
-        .items
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item.kind,
-                busty_syntax::ItemKind::Fn
-                    | busty_syntax::ItemKind::MacroDef
-                    | busty_syntax::ItemKind::MacroCall
-            )
-        })
-        .map(|item| (item.span, item.kind.describe()))
-        .collect();
+    // name. A *unit* struct is the one item kind this build lowers without more:
+    // it is zero-sized, its def row is the whole of it, and nothing can reference
+    // it yet — which is what lets `#[derive(…)]` be demonstrated end to end (the
+    // derive's input item has to exist). Every other struct shape, and every other
+    // item, is refused once, naming the item — and naming the macro that produced
+    // it when a macro did.
+    let unsupported: Vec<(Span, String)> = parsed.items.iter().filter_map(refuse_item).collect();
     if !unsupported.is_empty() {
-        for (span, what) in unsupported {
-            s.diags.error(
-                Code::UNSUPPORTED,
-                span,
-                format!("{what} is not implemented in this build; only a function crate is compiled here"),
-            );
+        for (span, message) in unsupported {
+            s.diags.error(Code::UNSUPPORTED, span, message);
         }
         return finish(s, inv, input_path.as_deref());
     }
 
-    // 6. Coherence: crate-wide, once.
+    // 6. Coherence: crate-wide, once. The language core has no impls, so the index
+    //    is empty and no body consults it — but the pass runs, on the order the
+    //    design document fixes, and it is what refuses a conflicting pair the day
+    //    the first impl arrives.
     s.trace.push(Phase::Coherence);
     let coherence = build_coherence(&s.store, &resolution, &mut s.diags);
+    debug_assert!(coherence.is_empty());
     s.stamps.stamp(Phase::Coherence, &s.store);
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
@@ -599,9 +650,22 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
     for (position, body) in bodies.into_iter().enumerate() {
         s.items_checked += 1;
-        let Some(checked) = check_body(&mut s.store, &resolution, &coherence, body, &mut s.diags) else {
+        // The body is taken out of the session here and dropped when its object
+        // exists: one body resident at a time is the whole residency argument.
+        let Some(lowered) = s.bodies.get_mut(body as usize).and_then(|slot| slot.take()) else {
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!("body {body} was lowered and has no statement tree: lowering and the body table disagree"),
+            );
             return finish(s, inv, input_path.as_deref());
         };
+        let Some(checked) =
+            check_body(&s.store, &resolution, &lowered.ast, &lowered.params, body, &mut s.diags, inv.lints)
+        else {
+            return finish(s, inv, input_path.as_deref());
+        };
+        drop(lowered.ast);
         if position == 0 {
             s.stamps.stamp(Phase::Typeck, &s.store);
         }
@@ -631,14 +695,22 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // identifier, and a Rust identifier's meaning is not a linker's business.
         let symbol = match resolution.main == Some(mir.owner) {
             true => "main".to_owned(),
-            false => format!("busty_fn_{}", mir.owner),
+            false => busty_codegen::item_symbol(&symbol_prefix(inv), mir.owner),
         };
-        let codegen_item = CodegenItem { def: mir.owner, symbol: &symbol, mir: &mir, instances: &item_instances };
+        let codegen_item = CodegenItem {
+            def: mir.owner,
+            symbol: &symbol,
+            mir: &mir,
+            instances: &item_instances,
+            sigs: &resolution.sigs,
+        };
         let owner = mir.owner;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
                 s.objects += 1;
-                objects.push(write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags));
+                let object = write_object(inv, &format!("{}{}", inv.crate_name, inv.codegen.extra_filename), owner, &object, &mut s.diags);
+                let _ = wrote_object(s, &object);
+                objects.push(object);
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
@@ -745,6 +817,21 @@ fn out_path(inv: &Invocation, stem: &str) -> PathBuf {
     Path::new(&inv.out_dir).join(stem)
 }
 
+/// The prefix every item symbol of this crate shares: the crate's own artifact
+/// stem, so two crates linked into one binary never collide on `busty_0`, and
+/// nothing but `[A-Za-z0-9_]` so it is a legal LLVM identifier. `main` is the one
+/// exception, and it is the symbol the linker looks for.
+fn symbol_prefix(inv: &Invocation) -> String {
+    let mut prefix = String::from("busty_");
+    for ch in format!("{}{}", inv.crate_name, inv.codegen.extra_filename).chars() {
+        prefix.push(match ch.is_ascii_alphanumeric() {
+            true => ch,
+            false => '_',
+        });
+    }
+    prefix
+}
+
 fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
     (0..store.counts().bodies as DefId).any(|body| {
         store
@@ -755,17 +842,223 @@ fn bodies_without_objects(store: &Store, emitted: &[DefId]) -> bool {
     })
 }
 
+/// How deep a chain of derives may nest before its fixpoint is treated as
+/// non-terminating. A derive that emits a struct carrying the same derive is legal
+/// and expands to a fixpoint; one that does it forever is refused here rather than
+/// expanded unrolled. This is a *depth*, not a budget: a file with a hundred structs
+/// that each derive something is ordinary code, and every one of those chains is
+/// one level deep.
+const DERIVE_DEPTH_BOUND: usize = 64;
+
+/// How many expansions one compilation may run in total. Generous, and refused
+/// under its own message: a derive that emits several deriving items multiplies per
+/// level, so a depth bound alone would let one crate ask for an unbounded amount of
+/// work before it was reached.
+const DERIVE_EXPANSION_LIMIT: usize = 4096;
+
+/// One queued expansion: the derives on one item, the item's tokens, and how many
+/// levels of expansion produced it.
+struct Pending {
+    derives: Vec<Derive>,
+    input: String,
+    depth: usize,
+}
+
+/// Expand every `#[derive(…)]` in the item list, appending the items the derives
+/// produce — and expanding those too, because a derive may return an item that
+/// itself carries a derive. Each produced item that carries derives joins the
+/// worklist one level deeper, so the pass runs to a fixpoint rather than reading
+/// the source once; `DERIVE_DEPTH_BOUND` caps one chain and
+/// `DERIVE_EXPANSION_LIMIT` caps the whole crate, each refused under its own
+/// message (`BUSTY004`, naming the macro and its crate) instead of expanding
+/// unrolled.
+///
+/// Returns whether the phase finished. A refusal — the bound, a derive that
+/// failed — is a diagnostic and a `false`: the caller stops the phase, so the run
+/// does not lower the items that were produced up to the moment of the refusal and
+/// bury the cause under the errors that follow from compiling them.
+fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) -> bool {
+    let carried = |item: &ItemTree| match &item.data {
+        ItemData::Struct(structure) if !structure.derives.is_empty() => {
+            Some((structure.derives.clone(), structure.input.clone()))
+        }
+        _ => None,
+    };
+    let mut worklist: std::collections::VecDeque<Pending> = items
+        .iter()
+        .filter_map(carried)
+        .map(|(derives, input)| Pending { derives, input, depth: 0 })
+        .collect();
+    if worklist.is_empty() {
+        return true;
+    }
+    let errors_before = diags.errors();
+    // A derive with no proc-macro crate linked is a missing dependency, not a
+    // macro that answered nothing: refused by name rather than dropped.
+    if !inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) {
+        for pending in &worklist {
+            for derive in &pending.derives {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` is not declared by any proc-macro crate this compilation links (none is linked)",
+                        derive.path
+                    ),
+                );
+            }
+        }
+        return false;
+    }
+    let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return false };
+    let mut expanded = 0usize;
+    while let Some(Pending { derives, input, depth }) = worklist.pop_front() {
+        for derive in derives {
+            if depth >= DERIVE_DEPTH_BOUND {
+                diags.error(
+                    Code::MACRO_FAILED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` from crate `{}` produced an item that carries a derive {DERIVE_DEPTH_BOUND} levels deep: refusing rather than expanding without a bound",
+                        derive.path,
+                        deriver_crate(&mut macros, &derive)
+                    ),
+                );
+                return false;
+            }
+            if expanded == DERIVE_EXPANSION_LIMIT {
+                diags.error(
+                    Code::MACRO_FAILED,
+                    derive.span,
+                    format!(
+                        "the derive `{}` from crate `{}` ran {DERIVE_EXPANSION_LIMIT} expansions in one crate and was still producing items that carry derives: refusing rather than expanding without a bound",
+                        derive.path,
+                        deriver_crate(&mut macros, &derive)
+                    ),
+                );
+                return false;
+            }
+            expanded += 1;
+            if let Some(made) = expand_one(&mut macros, &derive, &input, diags) {
+                for item in &made {
+                    if let Some((derives, input)) = carried(item) {
+                        worklist.push_back(Pending { derives, input, depth: depth + 1 });
+                    }
+                }
+                items.extend(made);
+            }
+        }
+    }
+    diags.errors() == errors_before
+}
+
+/// The crate that declares `derive`, for a diagnostic that must name it even
+/// though no expansion happened.
+fn deriver_crate(macros: &mut crate::macros::ProcMacros, derive: &Derive) -> String {
+    macros.resolve(derive).map(|resolved| resolved.krate).unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// One derive: resolve it to its crate, ask the host, parse the tokens.
+fn expand_one(
+    macros: &mut crate::macros::ProcMacros,
+    derive: &Derive,
+    input: &str,
+    diags: &mut Diags,
+) -> Option<Vec<ItemTree>> {
+    let resolved = match macros.resolve(derive) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            crate::macros::report(diags, &error, derive.span);
+            return None;
+        }
+    };
+    let tokens = match macros.expand(&resolved, input) {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            crate::macros::report(diags, &error, derive.span);
+            return None;
+        }
+    };
+    match busty_syntax::parse_items(&tokens, derive.span) {
+        Ok(mut items) => {
+            let origin = format!("`#[derive({})]` from crate `{}`", derive.path, resolved.krate);
+            for item in &mut items {
+                item.origin = Some(origin.clone());
+            }
+            Some(items)
+        }
+        Err(error) => {
+            diags.error(
+                Code::MACRO_FAILED,
+                derive.span,
+                format!(
+                    "the tokens `#[derive({})]` from crate `{}` produced do not parse as items: {error}",
+                    derive.path, resolved.krate
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// Why an item is refused, in the sentence the diagnostic carries: the item's
+/// kind, and the macro that produced it when a macro did.
+fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
+    let (what, detail) = match (&item.kind, &item.data) {
+        (busty_syntax::ItemKind::Fn, _)
+        | (busty_syntax::ItemKind::MacroDef, _)
+        | (busty_syntax::ItemKind::MacroCall, _) => return None,
+        (busty_syntax::ItemKind::Struct, ItemData::Struct(structure)) => {
+            let shape = if structure.generics > 0 || structure.where_clause {
+                "a generic `struct`".to_owned()
+            } else if structure.attrs > 0 {
+                "a `struct` with an attribute".to_owned()
+            } else if structure.fields != FieldShape::Unit {
+                structure.fields.describe()
+            } else {
+                return None;
+            };
+            // The refusal names the item kind first — `a `struct` item` is how the
+            // corpus's refusal table names this row — and the shape second, so a
+            // reader learns both what was met and why it is not compiled.
+            ("a `struct` item", Some(shape))
+        }
+        _ => (item.kind.describe(), None),
+    };
+    let refused = match (&item.origin, detail) {
+        (Some(origin), Some(detail)) => format!(
+            "{origin} produced {what}, which this build does not implement: {detail} is only compiled as a unit struct"
+        ),
+        (None, Some(detail)) => {
+            format!("{what} is not implemented in this build: {detail} is only compiled as a unit struct")
+        }
+        (Some(origin), None) => format!(
+            "{origin} produced {what}, which this build does not implement; only a function crate is compiled here"
+        ),
+        (None, None) => format!("{what} is not implemented in this build; only a function crate is compiled here"),
+    };
+    Some((item.span, refused))
+}
+
 /// Lower one file's items into the store. Every item is a def; a function is also
-/// a body, in the store's body row, whose HIR rows are its statements.
-fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
+/// a body, whose HIR rows are its statements and whose statement tree the item
+/// pass reads and drops.
+///
+/// The store keeps one row per item and one per statement — the spans, the kinds
+/// and the counts the budget and the diagnostics are written in — while the
+/// statement *tree* (the expressions, their types and their control flow) is
+/// per-item state held between lowering and codegen. That is the residency rule
+/// the measured 201.1 kB per body is a statement about: a body's tree exists for
+/// one item, and is dropped when that item's object does.
+fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Option<BodyTree>]) {
     for (index, item) in parsed.items.iter().enumerate() {
         let (name, kind, sig) = match &item.data {
             ItemData::Fn(f) => {
                 let mut sig = 0;
                 for (set, bit) in [
-                    (f.params > 0, def_sig::PARAMS),
+                    (!f.params.is_empty(), def_sig::PARAMS),
                     (f.generics > 0 || f.where_clause, def_sig::GENERICS),
-                    (f.has_ret, def_sig::RET),
+                    (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
                     (f.attrs > 0, def_sig::ATTRS),
                     (f.unsafety, def_sig::UNSAFE),
                     (f.abi, def_sig::ABI),
@@ -778,6 +1071,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
                 }
                 (Some(f.name.as_str()), def_kind::FN, sig)
             }
+            ItemData::Struct(structure) => (Some(structure.name.as_str()), def_kind::STRUCT, 0),
             ItemData::Other | ItemData::Macro(_) => (None, item_kind(item.kind), 0),
         };
         let name = match name {
@@ -793,18 +1087,45 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[ExpandedItem]) {
             parent: 0,
         });
         s.store.push_hir(HirNode { kind: item_hir_kind(item.kind), span: item.span, def });
-        let Some(statements) = expanded.get(index).and_then(|e| e.body.as_ref()) else { continue };
+        let Some(body) = expanded.get(index).and_then(|body| body.clone()) else {
+            // A body whose expansion failed, or an item that is not a function:
+            // no body row, and no entry in the body table. The table is indexed by
+            // `BodyId`, so it grows only where a body row does.
+            continue;
+        };
+        let params = match &item.data {
+            ItemData::Fn(f) => f
+                .params
+                .iter()
+                .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
+                .collect(),
+            _ => Vec::new(),
+        };
         let first_hir = s.store.hir.len() as u32;
-        for statement in statements {
-            let (kind, span, value) = match statement {
-                ExpandedStmt::PrintlnStr { text, span } => (hir_kind::PRINTLN_STMT, *span, text.clone()),
-                ExpandedStmt::Unsupported { what, span } => (hir_kind::UNSUPPORTED, *span, what.clone()),
+        for statement in &body.stmts {
+            let (kind, span, value) = match &statement.form {
+                StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
+                StmtForm::Expr(expr) => match &expr.kind {
+                    ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
+                    _ => (hir_kind::STMT, statement.span, String::new()),
+                },
+                StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
             };
             let value = s.store.intern_str(&value);
             s.store.push_hir(HirNode { kind, span, def: value });
         }
+        if let Some(tail) = &body.tail {
+            // The body's value is a row too, with its own span: a row that carried
+            // the item's span instead would say the whole function is its tail.
+            let value = s.store.intern_str("");
+            s.store.push_hir(HirNode { kind: hir_kind::STMT, span: tail.span, def: value });
+        }
         let end_hir = s.store.hir.len() as u32;
-        s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: statements.len() as u32 });
+        let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: body.stmts.len() as u32 });
+        // The table and the store's body rows are the same length by construction;
+        // a body the item pass cannot find is this compiler's own bug and says so.
+        debug_assert_eq!(body_id as usize, s.bodies.len());
+        s.bodies.push(Some(LoweredBody { ast: body, params }));
     }
 }
 
@@ -846,6 +1167,13 @@ fn write_object(inv: &Invocation, stem: &str, def: DefId, object: &Object, diags
     Object { name: path.display().to_string(), bytes: Vec::new() }
 }
 
+/// What `write_object` returns, recorded so a failed build can remove it.
+fn wrote_object(s: &mut Session, object: &Object) -> PathBuf {
+    let path = PathBuf::from(&object.name);
+    s.written.push(path.clone());
+    path
+}
+
 fn read_input(inv: &Invocation) -> Result<(String, String), String> {
     match &inv.input {
         Some(path) if path.as_os_str() == "-" => {
@@ -861,6 +1189,14 @@ fn read_input(inv: &Invocation) -> Result<(String, String), String> {
 }
 
 fn finish(s: &mut Session, inv: &Invocation, input: Option<&Path>) -> Status {
+    if s.diags.has_errors() {
+        // A build that did not finish leaves nothing of its own behind: the objects
+        // it wrote are this run's, and a later link could otherwise find one for a
+        // crate that never compiled.
+        for path in s.written.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     if s.stamps.wanted() {
         if let Err(e) = s.stamps.write(inv, input) {
             s.diags.push(busty_diag::Diagnostic::warning(
@@ -947,6 +1283,17 @@ mod tests {
         path
     }
 
+    /// The first *error* a session recorded. A build also carries warnings (an
+    /// accepted-and-ignored `-C` flag says so out loud), so a test that is about a
+    /// refusal asks for the refusal rather than for whatever was said first.
+    fn first_error(s: &Session) -> &busty_diag::Diagnostic {
+        s.diags
+            .items()
+            .iter()
+            .find(|d| d.level == busty_diag::Level::Error)
+            .unwrap_or_else(|| panic!("the session recorded no error: {:?}", s.diags.items()))
+    }
+
     fn session_with(inv: &Invocation) -> Session {
         let mut s = Session::new(inv);
         s.linker = Box::new(DryLinker { called: 0, objects: 0 });
@@ -995,8 +1342,8 @@ mod tests {
             let inv = inv_for(&path, extra);
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
-            assert!(s.diags.items()[0].message.contains("main"), "{extra}");
-            assert_eq!(s.diags.items()[0].code, Some(Code::MAIN_NOT_FOUND), "{extra}");
+            assert!(first_error(&s).message.contains("main"), "{extra}");
+            assert_eq!(first_error(&s).code, Some(Code::MAIN_NOT_FOUND), "{extra}");
         }
     }
 
@@ -1048,6 +1395,20 @@ mod tests {
         assert_eq!(s.items_checked, 1);
     }
 
+    /// A variadic parameter list is a fact the def row's signature byte has no
+    /// room for, and it changes what a call means: dropped, `fn main(...)` built
+    /// and printed. It is refused by name instead.
+    #[test]
+    fn a_variadic_function_is_refused_by_name() {
+        let path = write_crate("fn main(...) { println!(\"x\"); }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("`...`"), "{}", first.message);
+    }
+
     /// An item-level macro is refused naming the macro, not "a macro".
     #[test]
     fn an_item_level_macro_is_refused_by_its_name() {
@@ -1056,7 +1417,7 @@ mod tests {
             let inv = inv_for(&path, "--emit=metadata");
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = &s.diags.items()[0];
+            let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(
                 first.message.contains("`foo!`") || first.message.contains("`macro_rules!`"),
@@ -1084,20 +1445,35 @@ mod tests {
         assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
     }
 
+    /// A variadic parameter is refused by name. The gate used to read the item
+    /// list *after* it had been moved out, so it saw nothing and `fn f(...)` built
+    /// the variadic signature rustc rejects; this test is why that cannot return.
+    #[test]
+    fn a_variadic_parameter_is_refused_by_name() {
+        for source in [
+            "fn f(...) {}\nfn main() { println!(\"x\"); }",
+            "fn main(...) { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains("variadic"), "{source}: {}", first.message);
+        }
+    }
+
     /// A construct the slice does not support stops at type checking with a coded
     /// refusal — never with a silently emitted object, and never with a panic.
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            ("fn main() { let x = 1; }", "`let` binding"),
-            ("fn main() { println!(\"a {}\", 1); }", "format placeholder"),
-            // `puts` stops at a NUL: the literal would print a prefix and the rest
-            // would vanish, which is a wrong program and not a refused one.
-            ("fn main() { println!(\"a\\0b\"); }", "NUL byte"),
-            // An escape can hide a brace from a token scan, and can put one in the
-            // token text that is not in the value: both are decided on the value.
-            ("fn main() { println!(\"\\x7d\"); }", "brace"),
-            ("fn main() { println!(\"\\x7b\\x7d\"); }", "brace"),
+            // `let x = 1;` and `println!("{} x", 1)` are constructs this layer
+            // implements now, so the refused cases move one step up, to the next
+            // layer's surface (`match`) and to an operator it does not have.
+            ("fn main() { match 1 { _ => {} } }", "a `match` expression"),
+            ("fn main() { let x = 1; let y = x << 2; }", "the operator `<<`"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
@@ -1107,11 +1483,26 @@ mod tests {
             assert_eq!(s.items_checked, 1, "{body}: the body reached the item pass");
             assert_eq!(s.objects, 0, "{body}: nothing was emitted for it");
             assert!(!s.trace.contains(&Phase::Link), "{body}: no link after a failed check");
-            let first = &s.diags.items()[0];
+            let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{body}");
             assert!(first.message.contains(named), "{body}: {}", first.message);
             assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
         }
+    }
+
+    /// A `println!` whose literal carries a NUL is refused in expansion, before a
+    /// body reaches the checker: `printf` stops at the NUL, so the object would
+    /// hold the bytes and the program would still print the wrong line.
+    #[test]
+    fn a_println_of_a_nul_literal_is_refused_in_expansion() {
+        let path = write_crate("fn main() { println!(\"a\\0b\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(s.items_checked, 0, "the body never reached the item pass");
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("NUL byte"), "{}", first.message);
     }
 
     /// A bad argument is a diagnostic the driver can render, not a bare string:
@@ -1120,7 +1511,7 @@ mod tests {
     #[test]
     fn a_bad_argument_parses_into_a_coded_diagnostic() {
         let err = parse_args(vec![OsString::from("-Zunpretty=hir")]).expect_err("-Z is refused");
-        let first = &err.diags.items()[0];
+        let first = err.diags.items().iter().find(|d| d.level == busty_diag::Level::Error).unwrap();
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
         assert!(first.message.contains("-Z"));
     }
@@ -1151,7 +1542,7 @@ mod tests {
             let inv = inv_for(&path, "--emit=metadata");
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = &s.diags.items()[0];
+            let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
@@ -1178,26 +1569,87 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        assert_eq!(s.diags.items()[0].code, Some(Code::MAIN_WRONG_TYPE));
+        assert_eq!(first_error(&s).code, Some(Code::INVALID_MAIN_RETURN), "a `main` with a return type is rustc's E0277");
 
         let path = write_crate("fn helper() { }\n");
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        assert_eq!(s.diags.items()[0].code, Some(Code::MAIN_NOT_FOUND));
+        assert_eq!(first_error(&s).code, Some(Code::MAIN_NOT_FOUND));
+    }
+
+    /// A unit struct is the one non-function item this build lowers: it is
+    /// zero-sized, its def is the whole of it, and it is what a derive's input has
+    /// to be for the derive path to be demonstrable at all.
+    #[test]
+    fn a_unit_struct_is_lowered_and_the_crate_compiles() {
+        let path = write_crate("struct Marker;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.store.counts().defs, 2, "a def for the struct and one for main");
+        assert_eq!(s.store.counts().bodies, 1, "only the function has a body");
+    }
+
+    /// Every other struct shape is refused by name, so a promise about layout is
+    /// never made by omission.
+    #[test]
+    fn a_struct_this_build_cannot_lay_out_is_refused_by_shape() {
+        for (source, named) in [
+            ("struct A { x: u8 }\nfn main() { println!(\"x\"); }", "1 named field"),
+            ("struct A(u8);\nfn main() { println!(\"x\"); }", "tuple `struct` with 1 field"),
+            ("struct A {}\nfn main() { println!(\"x\"); }", "empty braces"),
+            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic `struct`"),
+            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "`struct` with an attribute"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// Two unit structs with one name are rustc's E0428, not a silent acceptance:
+    /// a name that resolves to two things is not a name.
+    #[test]
+    fn two_unit_structs_with_one_name_collide() {
+        let path = write_crate("struct A;\nstruct A;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(first_error(&s).code, Some(Code::DUPLICATE_DEFINITION));
+    }
+
+    /// A derive with nothing linked to expand it is a missing dependency, refused
+    /// by name: dropping it would compile a program whose items never existed.
+    #[test]
+    fn a_derive_with_no_proc_macro_crate_is_refused_by_name() {
+        let path = write_crate("#[derive(Greeting)]\nstruct Greeter;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED));
+        assert!(first.message.contains("`Greeting`"), "{}", first.message);
+        assert!(first.message.contains("none is linked"), "{}", first.message);
     }
 
     /// An item kind this build does not implement is refused by name rather than
     /// compiled around: half a crate is worse than none.
     #[test]
     fn an_item_the_slice_does_not_lower_is_refused_by_name() {
-        let path = write_crate("struct A;\nfn main() { println!(\"x\"); }\n");
+        // A unit struct is lowered now (it is a derive's input item); every other
+        // non-function item is still refused by name.
+        let path = write_crate("enum E {}\nfn main() { println!(\"x\"); }\n");
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
-        let first = &s.diags.items()[0];
+        let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
-        assert!(first.message.contains("`struct` item"), "{}", first.message);
+        assert!(first.message.contains("`enum` item"), "{}", first.message);
         assert_eq!(s.store.counts().defs, 2, "the item still has its row in the store");
     }
 
@@ -1224,7 +1676,7 @@ mod tests {
             let mut s = session_with(&inv);
             assert_eq!(compile(&inv, &mut s), Status::Failure, "{extra}");
             assert!(s.trace.is_empty(), "{extra} must be refused before a phase runs");
-            assert_eq!(s.diags.items()[0].code, Some(Code::UNSUPPORTED), "{extra}");
+            assert_eq!(first_error(&s).code, Some(Code::UNSUPPORTED), "{extra}");
         }
     }
 
@@ -1244,7 +1696,7 @@ mod tests {
     /// Cargo classifies on `code.code`; a refusal has to carry one.
     #[test]
     fn a_json_refusal_carries_its_code() {
-        let path = write_crate("fn main() { let x = 1; }");
+        let path = write_crate("fn main() { let x: i32 = true; }");
         let mut inv = inv_for(&path, "--emit=metadata --error-format=json");
         inv.error_format = ErrorFormat::Json;
         let mut s = session_with(&inv);
@@ -1252,7 +1704,7 @@ mod tests {
         let mut out = Vec::new();
         s.emit(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("\"code\":{\"code\":\"BUSTY002\""), "got: {text}");
+        assert!(text.contains("\"code\":{\"code\":\"E0308\""), "got: {text}");
         assert!(text.contains("\"level\":\"error\""));
         assert!(text.contains("\"rendered\":"), "cargo prints `rendered` when the compiler sends it");
         // A span is a place a reader can open, not a file id and three zeros.
