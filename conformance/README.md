@@ -1,0 +1,140 @@
+# The conformance corpus
+
+Does busty produce the same program as rustc, on the same source? Every case in
+`corpus/` asks that, and `../scripts/conformance.py` answers it by building the
+case twice — once with the system `rustc`, once with `bustyc` behind `RUSTC=` — and
+running both executables.
+
+Adding a case is adding a file, and raising `min_cases` to the new count in the same
+commit — the floor is exact in both directions. `corpus/<category>/<name>.rs` is one crate source
+with a header of `// key = value` lines above a `// ---` line:
+
+```rust
+// kind = "pass"
+// stdout = "hello\n"
+// exit = 0
+// ---
+fn main() { println!("hello"); }
+```
+
+The directory is the category (`slice`, `items`, `macros`, `expr`, `crate`,
+`errors`), the file name is the case name, and the header is the whole contract.
+
+Nothing under `corpus/` is invisible. A `.rs` file anywhere but
+`corpus/<category>/<name>.rs` — at the root, or one directory too deep — is an error,
+and so is any other file in the tree that is not a `README.md`: a case saved as
+`case.rs.bak` or a stray note is a corpus whose contents are only partly counted.
+An unknown key, a key declared twice, a key the `kind` cannot use, and a quoted
+value that is not a JSON string are errors too.
+
+| key | required | what it is |
+|---|---|---|
+| `kind` | yes | `pass`, `refuse`, or `error` |
+| `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
+| `exit` | `pass`, `refuse` | the exit code rustc's binary returns |
+| `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
+| `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
+| `notes` | no | a sentence for the reader; never read by the rig |
+
+Every value but `exit` is a quoted JSON string — a bare token is an error, not a
+second looser syntax — and `exit` is a bare integer. A quoted value has to be
+UTF-8-encodable: `"\uD800"` is legal JSON and not a string any program can print.
+That also bounds what a case can demand: a program whose output is not valid UTF-8
+(`std::io::stdout().write_all(&[0xff])`) has no `stdout` a header can hold, and such
+a case reads `corpus-invalid` with the bytes named — the format cannot express it yet.
+
+Every case is built as `edition = "2024"`, in the dev profile, with no other flags.
+The corpus cannot say otherwise yet: an `edition` key is not in the format, and the
+edition a case's recorded stdout and exit were taken under is part of the contract
+rather than a detail. When a case needs another edition, that is a new key and a new
+line here, not an override buried in the runner.
+
+## The three kinds
+
+- **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
+  byte for byte, and the same exit code. A refusal under `BUSTY002` — the code that
+  means the surface is not implemented yet — is a `refused`, not a `failed`: a case
+  not asked is a result rather than a bug, and the floor's `min_passed` is what
+  notices when a case that used to pass stops passing. A refusal under any other
+  code is a `failed` (`wrong-code`), because every other code says the compiler broke
+  on a program it must compile — `BUSTY001` is an internal invariant, and counting it
+  as a result would let a compiler bug read as coverage. Anything else — a different
+  program, a crash, a build that stops with no code — is a `failed` too.
+- **`refuse`** — the angle rustc accepts and busty does not implement yet. busty
+  must stop with the coded diagnostic in `code` and emit nothing. That is a
+  `refused`: a result, not a failure, and never counted as a pass. Every refusal
+  the corpus asks for today is `BUSTY002`, so that is what every `refuse` case
+  declares; the `code` is pinned per case so that the first refusal with a
+  code of its own is a change the corpus has to be told about, not one it absorbs.
+- **`error`** — the program is invalid and rustc rejects it with `rustc_code`
+  (`code` when not written). busty must reject it with `code`. A refusal that agrees
+  with rustc is a conformance pass — the one place a refusal can be one, because the
+  case asks for a refusal. A case that has to record two different codes is a
+  `failed` row reading `code-divergence`: both compilers refuse the program, and the
+  diagnostic surface is not conformant yet.
+
+## The three verdicts
+
+| verdict | meaning |
+|---|---|
+| `passed` | the two compilers agreed, byte for byte, or agreed on the invalid program and its code |
+| `refused` | busty stopped with a coded diagnostic and emitted nothing, so nothing was claimed |
+| `failed` | a miscompile, a crash, a wrong output, or a refusal a build system cannot read |
+
+Every `failed` carries a `reason`:
+
+| reason | whose defect it is |
+|---|---|
+| `mismatch`, `wrong-code`, `silent-accept`, `code-divergence` | the compiler's |
+| `nocode` | the compiler's — it stopped with no diagnostic a build system can read; on the *reference* side it is the host's, and `--write` refuses a run whose reference never produced a result |
+| `no-code` | the compiler's — its diagnostic is coded but the code is neither `BUSTY###` nor `E####`, so a build system can read the code but not trust it |
+| `corpus-invalid` | the case's: rustc did not do what the header says |
+| `timeout`, `unavailable`, `unrunnable` | neither: the build or the program did not finish, or cargo was not there |
+
+`corpus-invalid` is checked on every run, so the corpus cannot quietly record a wrong
+expectation, and the gate refuses to treat a `--write` as the fix for it.
+
+## The floor
+
+`floor.json` is the gate. `min_cases` stops the corpus shrinking: deleting a case
+is not a way to pass, and it is exact in both directions, so adding case 32 means
+raising `min_cases` to 32 in the same commit — otherwise the floor is one case
+behind the corpus and deleting that case later is silent. `min_passed` is exact in both directions, so it fails on the
+commit that breaks a pass and on the case that starts passing: a rung below the
+count is slack the next regression eats, so the floor is raised in the same commit
+as the improvement. `failed_exempt` names each known defect by case *and* reason, so a
+different failure of the same file still fails, and an exemption that stops failing
+— or starts failing for another reason — fails the gate until it is retired. A
+`refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
+marks it `promote`, and the gate fails until the case is flipped to `pass` and
+`min_passed` is raised in the same commit.
+
+## Running it
+
+```
+./scripts/conformance.py --write     # run, write conformance/scoreboard.json, render the README
+./scripts/conformance.py --check     # the page re-derives from the artifact
+./scripts/conformance.py --mutate    # ... and every integer the block publishes is gated
+./scripts/conformance.py --gate      # run, then enforce floor.json   (CI)
+```
+
+A case's build gets `CONFORMANCE_BUILD_TIMEOUT_S` seconds (default 180) and its run
+`CONFORMANCE_RUN_TIMEOUT_S` (default 20). A reference that times out is a host failure,
+not a case failure, so `--write` refuses to record it: raise the limit for a case that
+is genuinely slower than the default.
+
+Exit 0 when the check passes and, with `--gate`, the floor is met; 2 on any
+disagreement between the page and the artifact, an unmet floor, or a case file that
+does not parse; 4 when the committed scoreboard is missing or empty, so a caller can
+tell "regenerate the artifact" from "the gate failed".
+
+`--run` is a recording of the corpus, not a verdict: it exits 0 whenever the run finished,
+even with a `failed` row in it, and 2 only when a case file does not parse or the compiler
+is missing.
+
+`--write` records the same run in the artifact and the block. It proves the new page
+re-derives first, so a page that would not check leaves both files untouched (exit 2). With
+the page proved, it writes both and exits 0 when the floor is met, 2 when it is not — the
+artifact still records a red corpus, because that is a fact to keep and the exit says so.
+
+A caller that wants a red corpus to be a red exit code runs `--gate`.

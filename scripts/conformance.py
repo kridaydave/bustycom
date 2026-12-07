@@ -1,0 +1,1471 @@
+#!/usr/bin/env python3
+"""The differential conformance rig: busty against rustc, on a corpus that grows.
+
+Every slice of the compiler past the first one needs the same question answered —
+does busty produce the same observable behaviour as rustc on the same source? This
+script is that question as an instrument. For each case it builds one crate twice,
+once with the system `rustc` and once with `bustyc` through `RUSTC=`, runs both
+executables, and compares stdout and the exit code byte for byte.
+
+A case is one file. Its header is a handful of `// key = value` lines, then a
+`// ---` line, then the crate source:
+
+    // kind = "pass"
+    // stdout = "hello\\n"
+    // exit = 0
+    // ---
+    fn main() { println!("hello"); }
+
+`kind` is what conformance demands:
+
+  pass    busty must reproduce rustc's observable behaviour.
+  refuse  busty must refuse with the coded diagnostic in `code` — the surface is
+          not implemented, and a refusal is a result rather than a failure.
+  error   the program is invalid and rustc rejects it with `code`; busty must
+          reject it with the same code.
+
+Three verdicts, and only three. `passed` means the two compilers agreed: the same
+stdout bytes and the same exit code, or — for an `error` case, whose whole demand
+is that the program be rejected — the same diagnostic code. `refused` means busty
+stopped with `BUSTY002`, the code for a surface this build does not implement,
+having emitted nothing, so there is nothing to compare and nothing was claimed.
+`failed` means something is wrong: a miscompile, a crash, a refusal with no code, a
+coded refusal a build system cannot classify, or a refusal under any other code —
+`BUSTY001` is an internal invariant, and an `E####` code is a diagnostic a build
+system reads as an error rather than as busty declining a case.
+
+A refusal is never counted as a pass of a program that must run, and the artifact
+keeps the two kinds of pass apart (`passed_behaviour`, `passed_diagnostic`) so the
+published sentence cannot blur them. Neither is an empty corpus counted as a pass.
+
+  ./scripts/conformance.py --run              # run the corpus, JSON on stdout
+  ./scripts/conformance.py --write            # run, write the artifact, render the page
+  ./scripts/conformance.py --check            # page re-derives from the artifact (default)
+  ./scripts/conformance.py --mutate           # ... and require every published number to be gated
+  ./scripts/conformance.py --gate             # run, then enforce conformance/floor.json
+  ./scripts/conformance.py --text             # for humans; JSON is the default
+
+Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreement or
+an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
+tell "regenerate the artifact" from "the gate failed".
+
+It builds and links every case twice, once per compiler: what it never measures is
+speed or memory, because the observable behaviour of a program is deterministic and
+that is what makes a run comparable across machines. The artifact is a record of one
+run — `run_s` and `host` say how long the host took and on which machine, and neither
+is compared by the gate.
+"""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+PAGE = os.path.join(ROOT, "README.md")
+CORPUS = os.path.join(ROOT, "conformance", "corpus")
+ARTIFACT = os.path.join(ROOT, "conformance", "scoreboard.json")
+FLOOR = os.path.join(ROOT, "conformance", "floor.json")
+BUSTYC = os.path.join(ROOT, "compiler", "target", "debug", "bustyc")
+
+BEGIN = "<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by scripts/conformance.py) -->"
+END = "<!-- /conformance:scoreboard -->"
+
+KINDS = ("pass", "refuse", "error")
+CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
+VERDICTS = ("passed", "refused", "failed")
+# A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
+CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
+# The one refusal code that means "this surface is not implemented yet". A `pass`
+# case busty stops on is a refusal — a case not asked — only under this code; every
+# other code is a failure of a program that must compile, and counting an internal
+# invariant (`BUSTY001`) as a result would let a compiler bug read as coverage.
+SURFACE_CODE = "BUSTY002"
+# A case that exceeds these lands in `REFERENCE_FAILURES`, which blocks `--write` — so
+# a slow case has to be able to raise its own limit rather than being unrecordable. A
+# limit that does not parse is an error with a message, not a traceback at import:
+# `5m` and an empty export are the two shapes an operator actually types.
+def _seconds(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise NoSubject("%s=%r is not a number of seconds" % (name, raw))
+    if value < 1:
+        raise NoSubject("%s=%r is not a positive number of seconds" % (name, raw))
+    return value
+
+
+class NoSubject(Exception):
+    """The artifact or corpus a verdict is drawn from is missing or empty: fail."""
+
+
+class NoArtifact(NoSubject):
+    """The committed scoreboard is missing or empty: exit 4, so a caller can tell
+    `regenerate the artifact` from `the gate failed`."""
+
+
+class CaseError(Exception):
+    """A case file that does not declare what conformance demands of it."""
+
+
+# Read at use rather than at import, so a bad value reaches the CLI's `NoSubject`
+# handler as exit 2 with a message instead of an import traceback.
+
+
+# --- the corpus -------------------------------------------------------------
+
+
+def parse_value(key, raw):
+    """A header value, typed by its key.
+
+    Every key but `exit` is a quoted JSON string, because the header is the whole
+    contract and a bare token would be a second, looser syntax nobody documents.
+    A quoted string also has to be UTF-8-encodable: the escape for U+D800 is legal JSON and not
+    a byte any program can print.
+    """
+    if not raw.startswith('"'):
+        if key == "exit" and re.fullmatch(r"-?\d+", raw):
+            return int(raw)
+        if key == "exit":
+            raise CaseError("`exit` is a bare integer, not %r" % (raw,))
+        raise CaseError("`%s` must be a quoted JSON string, not %r" % (key, raw))
+    try:
+        value = json.loads(raw)
+    except ValueError as e:
+        raise CaseError("a quoted header value is not a JSON string: %r (%s)" % (raw, e))
+    if not isinstance(value, str):
+        raise CaseError("`%s` must be a JSON string, not %r" % (key, value))
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CaseError("`%s` is not UTF-8-encodable: %r is legal JSON and not a string any program can print"
+                        % (key, value))
+    return value
+
+
+def _is_utf8(raw):
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def repo_path(path):
+    """A path as the repository reads it, or absolute when it is outside."""
+    rel = os.path.relpath(path, ROOT)
+    return path if rel.startswith("..") else rel
+
+
+def parse_case(path):
+    """One case file: its header, and the source below the `// ---` line."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        # A filename a glob can see and a reader cannot is a corpus problem with a
+        # message, not a traceback: `--check`, `--gate` and CI all exit 2 on it.
+        raise CaseError("%s cannot be read: %s" % (os.path.relpath(path, ROOT), e))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        # `replace` would measure a source the author did not write, and the failure
+        # would then read as the case's expectation being wrong.
+        raise CaseError("%s is not valid UTF-8 (%s): a case is a UTF-8 source" % (os.path.relpath(path, ROOT), e))
+    # A leading byte-order mark is what an editor wrote, not what the author wrote:
+    # read through it rather than failing the header at line 1 and blaming a
+    # separator three lines below.
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines()
+    header = {}
+    body_start = None
+    blank_ended_header = 0
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == "// ---":
+            body_start = i + 1
+            break
+        if not stripped.startswith("//"):
+            # A blank line ends the header as surely as an uncommented one, and
+            # saying which line it was keeps the author from hunting for a
+            # separator that may be present a few lines further down.
+            if not stripped:
+                blank_ended_header = i + 1
+            break
+        content = stripped[2:].strip()
+        if "=" not in content:
+            continue
+        key, _, value = content.partition("=")
+        key = key.strip()
+        # A header is the whole contract, so a key it does not know or states
+        # twice is an error rather than the last one winning silently.
+        if key in header:
+            raise CaseError("%s line %d: `%s` is declared twice" % (os.path.relpath(path, ROOT), i + 1, key))
+        if key not in CASE_KEYS:
+            raise CaseError("%s line %d: `%s` is not a case key (%s)"
+                            % (os.path.relpath(path, ROOT), i + 1, key, ", ".join(CASE_KEYS)))
+        try:
+            header[key] = parse_value(key, value.strip())
+        except CaseError as e:
+            raise CaseError("%s line %d: %s" % (os.path.relpath(path, ROOT), i + 1, e))
+    if body_start is None:
+        why = " (a blank line at line %d ends the header)" % blank_ended_header if blank_ended_header else ""
+        raise CaseError("%s: no `// ---` line separating the header from the source%s"
+                        % (os.path.relpath(path, ROOT), why))
+    source = "\n".join(lines[body_start:]).strip("\n") + "\n"
+    if not source.strip():
+        raise CaseError("%s: the case has no source" % os.path.relpath(path, ROOT))
+
+    kind = header.get("kind")
+    if kind not in KINDS:
+        raise CaseError("%s: `kind` must be one of %s, not %r" % (os.path.relpath(path, ROOT), KINDS, kind))
+    if kind in ("pass", "refuse"):
+        for field in ("stdout", "exit"):
+            if field not in header:
+                raise CaseError("%s: a `%s` case must declare `%s`, the behaviour rustc produces" % (
+                    os.path.relpath(path, ROOT), kind, field))
+        if not isinstance(header["exit"], int):
+            raise CaseError("%s: `exit` must be an integer" % os.path.relpath(path, ROOT))
+        if not isinstance(header["stdout"], str):
+            raise CaseError("%s: `stdout` must be a quoted string" % os.path.relpath(path, ROOT))
+    if kind in ("refuse", "error"):
+        code = header.get("code")
+        if not isinstance(code, str) or not CODED.match(code):
+            raise CaseError("%s: a `%s` case must declare `code`, the diagnostic code expected (e.g. %r)" % (
+                os.path.relpath(path, ROOT), kind, "BUSTY002"))
+        # A `refuse` case is a surface the compiler does not implement yet, so the
+        # code it names is the surface code. Naming `BUSTY001` would make an internal
+        # invariant a result the floor counts, which is the hole `classify()` closed.
+        if kind == "refuse" and code != SURFACE_CODE:
+            raise CaseError("%s: a `refuse` case declares %r; only %r means the surface is not implemented, "
+                            "and an `error` case is how another code is demanded"
+                            % (os.path.relpath(path, ROOT), code, SURFACE_CODE))
+    rustc_code = header.get("rustc_code", header.get("code"))
+    if kind == "error" and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
+        raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r" % (
+            os.path.relpath(path, ROOT), "E0277"))
+    # A key that cannot mean anything for this kind is an error: it is a case that
+    # says one thing in its header and another in its kind, and a header is the
+    # whole contract.
+    if kind != "error" and "rustc_code" in header:
+        raise CaseError("%s: `rustc_code` belongs to an `error` case, and this one is %r"
+                        % (os.path.relpath(path, ROOT), kind))
+    if kind == "error" and ("stdout" in header or "exit" in header):
+        raise CaseError("%s: an `error` case is rejected and never runs, so `stdout` and `exit` have nothing to "
+                        "say here" % os.path.relpath(path, ROOT))
+    if kind == "pass" and "code" in header:
+        raise CaseError("%s: `code` belongs to a `refuse` or `error` case, and a `pass` case is compared on "
+                        "stdout and exit" % os.path.relpath(path, ROOT))
+    return {
+        "path": repo_path(path),
+        "category": os.path.basename(os.path.dirname(path)),
+        "name": os.path.splitext(os.path.basename(path))[0],
+        "kind": kind,
+        "expect_code": header.get("code"),
+        "rustc_code": rustc_code if kind == "error" else header.get("code"),
+        "expect_stdout": header.get("stdout"),
+        "expect_exit": header.get("exit"),
+        "notes": header.get("notes", ""),
+        "source": source,
+        # The header is part of the contract too: a case whose declared code moved
+        # is a changed case, even when the source under it did not.
+        "file_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def _walk_error(error):
+    raise CaseError("%s cannot be read: %s" % (os.path.relpath(error.filename or ".", ROOT), error))
+
+
+def load_corpus(corpus=CORPUS):
+    """Every case, sorted, with a digest over the set — so a deleted case shows.
+
+    The glob is recursive and a file anywhere under the corpus that is not
+    `corpus/<category>/<name>.rs` is an error: adding a file is the documented way
+    to grow the corpus, so a misplaced file has to fail rather than not run.
+    """
+    paths = sorted(glob.glob(os.path.join(corpus, "**", "*.rs"), recursive=True))
+    for path in paths:
+        parts = os.path.relpath(path, corpus).split(os.sep)
+        if len(parts) != 2:
+            raise CaseError("%s: a case is `corpus/<category>/<name>.rs`, and this is %s"
+                            % (os.path.relpath(path, ROOT),
+                               "at the corpus root" if len(parts) == 1 else "%d levels deep" % (len(parts) - 1)))
+    loaded = {os.path.abspath(path) for path in paths}
+    # Everything else in the tree is a file nobody compiles: a case saved as
+    # `case.rs.bak`, a `.RS`, a stray note. A corpus whose contents are only partly
+    # visible is a corpus that reports a fraction and calls it the whole.
+    # The glob does not see a name beginning with `.`, and `os.walk` does: a case
+    # saved as `.name.rs` or under a `.hidden/` directory would otherwise be a file
+    # the corpus counts as absent, which is the "invisible case" the README promises
+    # cannot exist.
+    for root, _, names in os.walk(corpus, onerror=_walk_error):
+        for name in names:
+            path = os.path.join(root, name)
+            if name.endswith(".rs"):
+                if os.path.abspath(path) in loaded:
+                    continue
+                raise CaseError("%s is a case the corpus does not load: a name beginning with `.` is skipped, so "
+                                "rename it to `corpus/<category>/<name>.rs`" % os.path.relpath(path, ROOT))
+            if name == "README.md":
+                continue
+            raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs`"
+                            % os.path.relpath(path, ROOT))
+    for path in paths:
+        if os.path.isdir(path):
+            raise CaseError("%s is a directory whose name ends in `.rs`: a case is a file"
+                            % os.path.relpath(path, ROOT))
+    cases = [parse_case(path) for path in paths]
+    digest = hashlib.sha256()
+    for case in sorted(cases, key=lambda c: c["path"]):
+        digest.update(case["path"].encode("utf-8") + b"\0" + case["file_sha256"].encode("ascii") + b"\n")
+    return cases, digest.hexdigest()
+
+
+def crate_name(case):
+    stem = "%s_%s" % (case["category"], case["name"])
+    return re.sub(r"[^a-z0-9_]", "_", stem.lower())
+
+
+# --- building and running ---------------------------------------------------
+
+
+def base_env(target_dir):
+    env = {k: v for k, v in os.environ.items() if k not in ("RUSTC", "RUSTC_WRAPPER", "RUSTFLAGS", "RUSTC_BOOTSTRAP")}
+    env.update({
+        "CARGO_TARGET_DIR": target_dir,
+        "CARGO_NET_OFFLINE": "true",
+        "CARGO_TERM_COLOR": "never",
+        "LC_ALL": "C",
+    })
+    return env
+
+
+# Every case is built as edition 2024, in the dev profile, with no other flags; that
+# is part of the contract a case's recorded stdout and exit were taken under, and
+# conformance/README.md says so.
+MANIFEST = """[package]
+name = "%(name)s"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "%(name)s"
+path = "src/main.rs"
+
+[workspace]
+"""
+
+
+def build(crate_dir, name, rustc=None, timeout=None):
+    """`cargo build` one staged crate, with rustc or with bustyc behind RUSTC=.
+
+    The diagnostics are read from `--message-format=json` and never from the human
+    text cargo writes to stderr: cargo classifies on `code.code`, and so must we.
+    """
+    if timeout is None:
+        timeout = _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
+    env = base_env(os.path.join(crate_dir, "target-" + ("busty" if rustc else "rustc")))
+    if rustc:
+        env["RUSTC"] = rustc
+    try:
+        proc = subprocess.run(
+            ["cargo", "build", "--message-format=json", "--offline",
+             "--manifest-path", os.path.join(crate_dir, "Cargo.toml")],
+            cwd=crate_dir, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "code": None, "executable": None, "detail": "cargo build did not finish in %ds" % timeout}
+    except OSError as e:
+        return {"status": "unavailable", "code": None, "executable": None, "detail": str(e)}
+
+    codes, first_line, executable = [], "", None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if record.get("reason") == "compiler-artifact" and record.get("executable"):
+            executable = record["executable"]
+            continue
+        if record.get("reason") != "compiler-message":
+            continue
+        message = record.get("message") or {}
+        if message.get("level") != "error":
+            continue
+        code = (message.get("code") or {}).get("code")
+        if code:
+            codes.append(code)
+        if not first_line:
+            first_line = (message.get("message") or "").strip().splitlines()[:1]
+            first_line = first_line[0] if first_line else ""
+
+    if executable:
+        return {"status": "built", "code": None, "executable": executable, "detail": ""}
+    if codes:
+        return {"status": "refused", "code": codes[0], "executable": None, "detail": ""}
+    # No code is not a refusal: a build system classifies on `code.code`, and an
+    # uncoded failure (a panic, a missing linker) is one it cannot read.
+    return {
+        "status": "nocode",
+        "code": None,
+        "executable": None,
+        "detail": "the build failed with no coded diagnostic (cargo exit %d): %s"
+                  % (proc.returncode, first_line or "the compiler emitted no error message"),
+    }
+
+
+def run_executable(path, cwd, timeout=None):
+    """Run the built binary: its stdout bytes and its exit code, nothing else."""
+    if timeout is None:
+        timeout = _seconds("CONFORMANCE_RUN_TIMEOUT_S", 20)
+    try:
+        proc = subprocess.run([path], cwd=cwd, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "stdout_bytes": None, "exit": None, "detail": "the program did not finish"}
+    except OSError as e:
+        return {"status": "unrunnable", "stdout_bytes": None, "exit": None, "detail": str(e)}
+    return {"status": "ran", "stdout_bytes": proc.stdout, "exit": proc.returncode, "detail": ""}
+
+
+def observe(crate_dir, name, instead_of_rustc):
+    """Build one side and run what it produced.
+
+    `instead_of_rustc=None` means the system rustc; anything else names the
+    compiler that replaces it through `RUSTC=`. The name is the whole instrument:
+    both sides built with `bustyc` would compare the compiler to itself and every
+    verdict would still read right.
+    """
+    build_obs = build(crate_dir, name, rustc=instead_of_rustc)
+    if build_obs["status"] != "built":
+        return build_obs
+    ran = run_executable(build_obs["executable"], crate_dir)
+    return {
+        "status": "ran" if ran["status"] == "ran" else ran["status"],
+        "code": None,
+        # The bytes are what is compared and what the hash is taken of; `stdout` is
+        # the same bytes decoded for a reader, and decoding is not injective, so it
+        # is a rendering and never the comparison.
+        "stdout_bytes": ran["stdout_bytes"],
+        "stdout": ran["stdout_bytes"].decode("utf-8", "backslashreplace") if ran["stdout_bytes"] is not None else None,
+        "stdout_sha256": hashlib.sha256(ran["stdout_bytes"]).hexdigest() if ran["stdout_bytes"] is not None else None,
+        "exit": ran["exit"],
+        "detail": ran["detail"],
+        "executable": build_obs["executable"],
+    }
+
+
+def same_output(one, other):
+    """Byte-for-byte equality of two runs' stdout, plus their exit codes."""
+    return one.get("stdout_bytes") == other.get("stdout_bytes") and one.get("exit") == other.get("exit")
+
+
+def stage(case, root):
+    crate_dir = os.path.join(root, "__".join([case["category"], case["name"]]))
+    os.makedirs(os.path.join(crate_dir, "src"), exist_ok=True)
+    name = crate_name(case)
+    with open(os.path.join(crate_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
+        f.write(MANIFEST % {"name": name})
+    with open(os.path.join(crate_dir, "src", "main.rs"), "w", encoding="utf-8") as f:
+        f.write(case["source"])
+    return crate_dir
+
+
+# --- the verdict ------------------------------------------------------------
+
+
+def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs, rustc_code=None):
+    """What conformance says about one case, from the two observations alone.
+
+    Pure and total: every path returns one of the three verdicts with a reason, so
+    the rules can be tested against synthetic observations without a compiler.
+    """
+    if kind in ("pass", "refuse"):
+        # The corpus's own ground truth is checked first: a case that rustc no
+        # longer accepts is a stale case, not a busty defect. A reference that was
+        # never run — no cargo, a timeout, an unrunnable binary — is not a stale case
+        # and not a busty defect either; blaming the corpus is how `--write` on a
+        # broken host rebases the whole scoreboard onto that host.
+        if rustc_obs["status"] != "ran":
+            if rustc_obs["status"] == "refused":
+                return "failed", {"reason": "corpus-invalid",
+                                  "detail": "rustc did not build and run a program this case expects it to accept (%s)"
+                                            % (rustc_obs.get("code") or rustc_obs["status"])}
+            return "failed", {"reason": rustc_obs["status"],
+                              "detail": "the reference rustc %s: %s"
+                                        % (rustc_obs["status"], rustc_obs.get("detail") or "no detail")}
+        if rustc_obs.get("stdout_bytes") != expect_stdout.encode() or rustc_obs["exit"] != expect_exit:
+            # A program that writes bytes no string can hold cannot be declared: the
+            # format has no `stdout` that is not UTF-8. Saying so is the difference
+            # between a case the format cannot express and a case that is wrong.
+            printed = rustc_obs.get("stdout_bytes") or b""
+            detail = ("rustc printed %r and exited %r; the case declares %r and %r"
+                      % (rustc_obs["stdout"], rustc_obs["exit"], expect_stdout, expect_exit))
+            if not _is_utf8(printed):
+                detail += (" — and rustc's output is not valid UTF-8 (%r), which this format cannot declare: "
+                           "a case that writes raw bytes has no `stdout` a header can hold yet"
+                           % printed)
+            return "failed", {"reason": "corpus-invalid", "detail": detail}
+    else:
+        if rustc_obs["status"] != "refused":
+            if rustc_obs["status"] == "ran":
+                return "failed", {"reason": "corpus-invalid",
+                                  "detail": "rustc built a program this case declares invalid"}
+            return "failed", {"reason": rustc_obs["status"],
+                              "detail": "the reference rustc %s: %s"
+                                        % (rustc_obs["status"], rustc_obs.get("detail") or "no detail")}
+        if rustc_obs.get("code") != (rustc_code or expect_code):
+            return "failed", {"reason": "corpus-invalid",
+                              "detail": "rustc rejected with %r; the case declares %r"
+                                        % (rustc_obs.get("code"), rustc_code or expect_code)}
+
+    if kind == "pass":
+        if busty_obs["status"] == "ran":
+            if same_output(busty_obs, rustc_obs):
+                return "passed", {}
+            return "failed", {"reason": "mismatch",
+                              "detail": "busty printed %r and exited %r; rustc printed %r and exited %r"
+                                        % (busty_obs["stdout"], busty_obs["exit"], rustc_obs["stdout"], rustc_obs["exit"])}
+        if busty_obs["status"] == "refused":
+            code = busty_obs.get("code") or ""
+            if not CODED.match(code):
+                return "failed", {"reason": "no-code", "detail": "busty refused with no diagnostic code"}
+            if code != SURFACE_CODE:
+                return "failed", {"reason": "wrong-code",
+                                  "detail": "busty refused a program it must compile with %r; only %r means "
+                                            "the surface is not implemented, so this is a compiler defect"
+                                            % (code, SURFACE_CODE)}
+            return "refused", {"code": code}
+        return "failed", {"reason": busty_obs["status"], "detail": busty_obs.get("detail", "")}
+
+    if kind == "refuse":
+        if busty_obs["status"] == "refused":
+            if busty_obs.get("code") != expect_code:
+                return "failed", {"reason": "wrong-code",
+                                  "detail": "busty refused with %r; the corpus expects %r"
+                                            % (busty_obs.get("code"), expect_code)}
+            return "refused", {"code": busty_obs["code"]}
+        if busty_obs["status"] == "ran":
+            # A refusal the compiler has outgrown. Not a pass — the corpus is stale
+            # and the case wants promoting — but not a failure either.
+            if same_output(busty_obs, rustc_obs):
+                return "passed", {"promote": True}
+            return "failed", {"reason": "mismatch",
+                              "detail": "busty now compiles this case and prints %r; rustc prints %r"
+                                        % (busty_obs["stdout"], rustc_obs["stdout"])}
+        return "failed", {"reason": busty_obs["status"], "detail": busty_obs.get("detail", "")}
+
+    # kind == "error": rustc rejected it with a code, and busty must agree.
+    if busty_obs["status"] == "refused":
+        if busty_obs.get("code") != expect_code:
+            return "failed", {"reason": "wrong-code",
+                              "detail": "busty refused with %r; this case expects %r"
+                                        % (busty_obs.get("code"), expect_code)}
+        # Both compilers refused the program. Where the case records that rustc's
+        # code differs, that divergence is the finding: a build that switches
+        # compilers still gets refused, so it is not a miscompile, but the codes
+        # are not yet conformant and the exemption that carries it must be retired
+        # once they are.
+        if rustc_code and rustc_code != expect_code:
+            return "failed", {"reason": "code-divergence",
+                              "detail": "busty refuses with %r and rustc refuses with %r; both reject the "
+                                        "program and neither compiles it, but the codes differ"
+                                        % (expect_code, rustc_code)}
+        return "passed", {}
+    if busty_obs["status"] == "ran":
+        return "failed", {"reason": "silent-accept",
+                          "detail": "busty compiled and ran a program rustc rejects with %r" % expect_code}
+    return "failed", {"reason": busty_obs["status"], "detail": busty_obs.get("detail", "")}
+
+
+def run_case(case, work, bustyc):
+    crate_dir = stage(case, work)
+    rustc_obs = observe(crate_dir, crate_name(case), None)
+    busty_obs = observe(crate_dir, crate_name(case), bustyc)
+    verdict, extra = classify(case["kind"], case["expect_code"], case["expect_stdout"],
+                              case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"])
+    row = {
+        "case": case["path"],
+        "category": case["category"],
+        "kind": case["kind"],
+        "verdict": verdict,
+        "rustc": {"status": rustc_obs["status"], "code": rustc_obs.get("code"),
+                  "stdout": rustc_obs.get("stdout"), "stdout_sha256": rustc_obs.get("stdout_sha256"),
+                  "exit": rustc_obs.get("exit")},
+        "busty": {"status": busty_obs["status"], "code": busty_obs.get("code"),
+                  "stdout": busty_obs.get("stdout"), "stdout_sha256": busty_obs.get("stdout_sha256"),
+                  "exit": busty_obs.get("exit")},
+    }
+    if extra.get("reason"):
+        row["reason"] = extra["reason"]
+        row["detail"] = extra.get("detail", "")
+    if extra.get("promote"):
+        row["promote"] = True
+    if extra.get("code"):
+        row["refusal"] = extra["code"]
+    return row
+
+
+# --- the artifact -----------------------------------------------------------
+
+
+def version(cmd):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:
+        return "absent"
+    lines = (out.stdout or out.stderr).strip().splitlines()
+    return lines[0].strip() if lines else "absent"
+
+
+def digest_of(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def gate_of(floor, totals, rows=(), floor_path=FLOOR):
+    """The floor, applied to one run's totals and to the rows behind them.
+
+    `failed_exempt` names a case *and the reason it fails for*, so the exemption
+    covers the defect it was written for and nothing else: a miscompile, a crash or
+    a stale case that lands on the same file still fails the gate. An exemption
+    whose case stops failing — or starts failing for another reason — fails the gate
+    too, so the bug budget can only be paid down. A `refuse` case the compiler has
+    outgrown is the same kind of debt: it passes now, so the corpus must promote it
+    and the floor must rise.
+    """
+    reasons = []
+    what = _label(floor_path, "conformance/floor.json")
+    min_cases, min_passed = floor.get("min_cases"), floor.get("min_passed")
+    # A floor that does not state its rungs is not a floor: it would pass whatever
+    # ran, including nothing.
+    if not isinstance(min_cases, int):
+        reasons.append("%s declares no integer `min_cases`, so a shrunken corpus would pass" % what)
+    elif totals["cases"] < min_cases:
+        reasons.append("the corpus holds %d cases and the floor is %d: it shrank" % (totals["cases"], min_cases))
+    elif totals["cases"] > min_cases:
+        reasons.append("the corpus holds %d cases and the floor is %d: raise `min_cases` to %d in the same commit, "
+                       "or deleting the new case later is silent" % (totals["cases"], min_cases, totals["cases"]))
+    if not isinstance(min_passed, int):
+        reasons.append("%s declares no integer `min_passed`, so a regression would pass" % what)
+    elif totals["passed"] < min_passed:
+        reasons.append("%d cases pass and the floor is %d" % (totals["passed"], min_passed))
+    elif totals["passed"] > min_passed:
+        # A floor below the count is slack: the next regression eats it silently.
+        reasons.append("%d cases pass and the floor is %d: raise `min_passed` to %d in the same commit, so the "
+                       "floor rises with the compiler" % (totals["passed"], min_passed, totals["passed"]))
+
+    normalized = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            row = {"case": row, "verdict": "failed", "reason": None}
+        elif "verdict" not in row:
+            row = dict(row, verdict="failed")
+        normalized.append(row)
+    rows = normalized
+    exempt = {}
+    for entry in floor.get("failed_exempt") or []:
+        if isinstance(entry, dict):
+            exempt[entry["case"]] = entry.get("reason")
+        else:
+            exempt[entry] = False
+    failed = {row["case"]: row.get("reason") for row in rows if row.get("verdict") == "failed"}
+    for case in sorted(failed):
+        if case not in exempt:
+            reasons.append("%s fails (%s) and the floor exempts no failure of that case" % (case, failed[case]))
+        elif not exempt[case]:
+            reasons.append("%s is exempted with no reason, so the exemption covers every failure of it: name the "
+                           "reason it may fail for" % case)
+        elif failed[case] != exempt[case]:
+            reasons.append("%s fails as %r and the exemption covers only %r" % (case, failed[case], exempt[case]))
+    for case in sorted(set(exempt) - set(failed)):
+        reasons.append("the exemption for %s is stale: it does not fail as %r now, so remove the entry and "
+                       "either raise `min_passed` or fix the record" % (case, exempt[case]))
+    for row in rows:
+        if row.get("promote"):
+            reasons.append("%s now compiles and matches rustc: a refusal the compiler outgrew must be promoted "
+                           "to `pass` and `min_passed` raised in the same commit" % row["case"])
+    return {"min_cases": min_cases, "min_passed": min_passed,
+            "failed_exempt": sorted(exempt), "ok": not reasons, "reasons": reasons}
+
+
+def require_artifact(artifact, artifact_path=ARTIFACT):
+    """The committed scoreboard has to hold rows before anything reads them."""
+    label = _label(artifact_path, "conformance/scoreboard.json")
+    totals = artifact.get("totals")
+    if not isinstance(totals, dict) or not isinstance(totals.get("cases"), int) or totals["cases"] < 1:
+        raise NoArtifact("%s records no case: a scoreboard of nothing is not a result" % label)
+    for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
+                  "passed_promoted"):
+        if not isinstance(totals.get(field), int) or totals[field] < 0:
+            raise NoArtifact("%s's totals carry no integer `%s`: %r" % (label, field, totals.get(field)))
+    gate = artifact.get("gate")
+    if not isinstance(gate, dict) or not isinstance(gate.get("min_cases"), int) \
+            or not isinstance(gate.get("min_passed"), int) or not isinstance(gate.get("ok"), bool) \
+            or not isinstance(gate.get("failed_exempt"), list) \
+            or not all(isinstance(case, str) and case for case in gate.get("failed_exempt")):
+        raise NoArtifact("%s carries no `gate` block with two integer rungs, an `ok` "
+                         "and an exemption list: %r" % (label, gate))
+    if not isinstance(artifact.get("cases"), list) or not artifact["cases"]:
+        raise NoArtifact("%s carries no case row: a scoreboard of nothing is not a result" % label)
+    subject, compilers, categories = artifact.get("subject"), artifact.get("compilers"), artifact.get("categories")
+    if not isinstance(subject, dict) or not isinstance(subject.get("cases"), int) \
+            or not isinstance(subject.get("sha256"), str) or not isinstance(subject.get("corpus"), str) \
+            or not subject.get("corpus"):
+        raise NoArtifact("%s carries no `subject` with a corpus path, a case count and a "
+                         "digest: %r" % (label, subject))
+    if not isinstance(compilers, dict) or not isinstance(compilers.get("rustc"), str) \
+            or not isinstance(compilers.get("bustyc"), str):
+        raise NoArtifact("%s carries no `compilers` block naming rustc and bustyc: %r"
+                         % (label, compilers))
+    if not isinstance(categories, list) or not categories:
+        raise NoArtifact("%s carries no `categories` table: %r" % (label, categories))
+    for row in categories:
+        if not isinstance(row, dict) or not isinstance(row.get("category"), str) \
+                or not all(isinstance(row.get(field), int) for field in ("cases",) + VERDICTS):
+            raise NoArtifact("%s carries a category row that is not one: %r" % (label, row))
+    for row in artifact["cases"]:
+        if not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row.get(key)
+                                                for key in ("case", "verdict", "kind", "category")):
+            raise NoArtifact("%s carries a row that is not a case row: %r" % (label, row))
+        if row["verdict"] not in VERDICTS:
+            raise NoArtifact("%s carries a row with verdict %r" % (label, row["verdict"]))
+        if row["kind"] not in KINDS:
+            raise NoArtifact("%s carries a row with kind %r" % (label, row["kind"]))
+        for side in ("rustc", "busty"):
+            if not isinstance(row.get(side), dict) or not isinstance((row.get(side) or {}).get("status"), str):
+                raise NoArtifact("%s carries a row whose `%s` is not an observation: %r"
+                                 % (label, side, row.get(side)))
+    return artifact
+
+
+def failing_cases(artifact):
+    return [row for row in artifact.get("cases") or [] if row["verdict"] == "failed"]
+
+
+def derive_totals(rows):
+    """The totals a set of rows implies, including the two kinds of pass."""
+    totals = {"cases": len(rows)}
+    for verdict in VERDICTS:
+        totals[verdict] = sum(1 for row in rows if row["verdict"] == verdict)
+    totals["passed_behaviour"] = sum(1 for row in rows
+                                     if row["verdict"] == "passed" and row["kind"] == "pass")
+    totals["passed_diagnostic"] = sum(1 for row in rows
+                                      if row["verdict"] == "passed" and row["kind"] == "error")
+    totals["passed_promoted"] = sum(1 for row in rows
+                                    if row["verdict"] == "passed" and row["kind"] == "refuse")
+    return totals
+
+
+def derive_categories(rows):
+    categories = []
+    for category in sorted({row["category"] for row in rows}):
+        members = [row for row in rows if row["category"] == category]
+        categories.append({"category": category, "cases": len(members), **{
+            verdict: sum(1 for row in members if row["verdict"] == verdict) for verdict in VERDICTS}})
+    return categories
+
+
+def measure(corpus=CORPUS, bustyc=BUSTYC):
+    # Both limits are read before anything is staged, so a typo in one costs nothing
+    # rather than 62 cargo invocations before the message arrives.
+    _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
+    _seconds("CONFORMANCE_RUN_TIMEOUT_S", 20)
+    # The corpus is read before the compiler is looked for: an empty corpus is the
+    # failure the rules name first, and it must be reported as that even on a
+    # machine where nothing has been built yet.
+    cases, corpus_digest = load_corpus(corpus)
+    if not cases:
+        raise NoSubject("%s holds no case: an empty corpus is not a corpus that passed"
+                        % repo_path(corpus))
+    if not os.path.exists(bustyc):
+        raise NoSubject("no bustyc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
+                        "-p busty-driver --bin bustyc` — a gate that skips is not a gate"
+                        % _label(bustyc, "compiler/target/debug/bustyc"))
+    with tempfile.TemporaryDirectory(prefix="conformance-") as work:
+        started = time.time()
+        rows = [run_case(case, work, bustyc) for case in cases]
+        elapsed = time.time() - started
+
+    # Two ways to pass, and the prose has to say which: a `pass` case agrees on the
+    # bytes its binary writes, an `error` case agrees on refusing the program with
+    # rustc's own code. Only the first is a program that runs.
+    rows = sorted(rows, key=lambda row: row["case"])
+    totals = derive_totals(rows)
+    categories = derive_categories(rows)
+    probe = version([bustyc, "-vV"]).splitlines()
+    return {
+        "tool": "scripts/conformance.py",
+        "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
+        "subject": {
+            "corpus": repo_path(corpus),
+            "cases": len(cases),
+            "sha256": corpus_digest,
+        },
+        "compilers": {
+            "rustc": version(["rustc", "--version"]),
+            "cargo": version(["cargo", "--version"]),
+            "bustyc": probe[0] if probe else "absent",
+            "bustyc_sha256": (digest_of(bustyc) or "absent")[:16],
+        },
+        "host": platform.node(),
+        "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "run_s": round(elapsed, 1),
+        "totals": totals,
+        "categories": categories,
+        "cases": rows,
+        "notes": NOTES,
+    }
+
+
+# The artifact's own sentence about how to read it. A published field, so `check()`
+# compares it to this rather than trusting whatever the file carries.
+NOTES = (
+    "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit "
+    "code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, "
+    "so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, "
+    "while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two "
+    "compilers or a stale case — `reason` says which, and `corpus-invalid` is a defect in this corpus rather "
+    "than in busty.")
+
+
+# --- the page ---------------------------------------------------------------
+
+
+def _plural(count, singular, plural=None):
+    """`n singular` or `n plural`, so a count of one does not read `1 cases`."""
+    return singular if count == 1 else (plural or singular + "s")
+
+
+def _passes_sentence(totals):
+    """The passes, split, and the arithmetic that has to add up.
+
+    A promoted refusal is a pass the gate refuses to accept, so it is neither of the
+    two kinds that count; saying "the passes are of two kinds" and then printing two
+    numbers that do not add to the total was what a promoted row rendered.
+    """
+    counted = totals["passed_behaviour"] + totals["passed_diagnostic"]
+    promoted = totals.get("passed_promoted") or 0
+    if not promoted:
+        return ("The %d passes are of two kinds: %d are programs that wrote the bytes rustc's binary wrote, "
+                "and %d are invalid programs both compilers refused with the same code — a refusal is never "
+                "counted as a pass of a program that must run."
+                % (totals["passed"], totals["passed_behaviour"], totals["passed_diagnostic"]))
+    if promoted == 1:
+        tail = ("and 1 is a refusal the compiler has outgrown, which counts as a pass and fails the gate until "
+                "it is promoted.")
+    else:
+        tail = ("and %d are refusals the compiler has outgrown, which count as passes and fail the gate until "
+                "they are promoted." % promoted)
+    return ("Of the %d passes, %d are of the two kinds that count — %d programs that wrote the bytes rustc's "
+            "binary wrote and %d invalid programs both compilers refused with the same code — %s"
+            % (totals["passed"], counted, totals["passed_behaviour"], totals["passed_diagnostic"], tail))
+
+
+def render(artifact):
+    """The block, character for character, from the artifact alone."""
+    totals = artifact["totals"]
+    subject = artifact["subject"]
+    lines = []
+    lines.append("### Conformance: does busty produce the program rustc does?")
+    lines.append("")
+    lines.extend(textwrap.wrap(
+        "Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind "
+        "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. "
+        "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
+        "`refused`: a result, not a failure. A `pass` case that busty compiles into a different program, "
+        "crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is "
+        "`failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it "
+        "asks for. "
+        "Of %d %s, %d %s, %d %s and %d %s. %s The floor is %d %s passing and %d %s in the "
+        "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
+        "language."
+        % (totals["cases"], _plural(totals["cases"], "case"),
+           totals["passed"], _plural(totals["passed"], "passes", "pass"),
+           totals["refused"], "is a refusal" if totals["refused"] == 1 else "are refusals",
+           totals["failed"], _plural(totals["failed"], "fails", "fail"),
+           _passes_sentence(totals),
+           artifact["gate"]["min_passed"], _plural(artifact["gate"]["min_passed"], "case"),
+           artifact["gate"]["min_cases"], _plural(artifact["gate"]["min_cases"], "case")),
+        width=100))
+    lines.append("")
+    lines.append("| category | cases | passed | refused | failed |")
+    lines.append("|---|---:|---:|---:|---:|")
+    for row in artifact["categories"]:
+        lines.append("| %s | %d | %d | %d | %d |" % (
+            row["category"], row["cases"], row["passed"], row["refused"], row["failed"]))
+    lines.append("| **total** | **%d** | **%d** | **%d** | **%d** |" % (
+        totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
+    lines.append("")
+    exempt = artifact["gate"].get("failed_exempt") or []
+    if exempt:
+        one = len(exempt) == 1
+        lines.extend(textwrap.wrap(
+            "The floor exempts %d named failure%s, and only while %s %s *for the reason named with %s*: %s. "
+            "Every other failure fails the gate, and so does an exemption whose case stops failing or starts "
+            "failing another way."
+            % (len(exempt), "" if one else "s", "it" if one else "they", "fails" if one else "fail",
+               "it" if one else "them",
+               ", ".join("`%s`" % case for case in exempt)), width=100))
+        lines.append("")
+    lines.extend(textwrap.wrap(
+        "The corpus is `%s` at sha256 `%s`, %d cases, each one file: a header naming the behaviour the case "
+        "demands, then the source. This scoreboard was written with `bustyc` (which answers `%s`) against `%s`; "
+        "the gate re-derives every case against whichever rustc it runs on and names a different reference in "
+        "its own output rather than trusting the one recorded here. Re-derived by "
+        "`./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one edits, so "
+        "no figure above is typed."
+        % (subject["corpus"], subject["sha256"][:16], subject["cases"],
+           artifact["compilers"]["bustyc"], artifact["compilers"]["rustc"]), width=100))
+    return "\n".join(lines)
+
+
+def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
+    """Write the artifact and the block, and only once the page is proved to re-derive.
+
+    Both files are replaced together or neither is: a page the check would reject
+    must not cost the committed scoreboard its rows, which is the state a `--write`
+    over a moved renderer used to leave behind.
+    """
+    try:
+        with open(page_path, encoding="utf-8") as f:
+            page = f.read()
+    except OSError as e:
+        return ["%s cannot be read: %s" % (_label(page_path, "README.md"), e)]
+    rendered = page_with(page, render(artifact))
+    if rendered is None:
+        return ["%s has no conformance block to write into" % _label(page_path, "README.md")]
+    problems = check(rendered, artifact, corpus, floor, page_path)
+    if problems:
+        return problems
+    os.makedirs(os.path.dirname(artifact_path) or ".", exist_ok=True)
+    # Both files are written beside their targets and moved into place together, so
+    # a page that cannot be replaced cannot leave the artifact describing a block the
+    # page does not show.
+    page_tmp = "%s.tmp-%d" % (page_path, os.getpid())
+    artifact_tmp = "%s.tmp-%d" % (artifact_path, os.getpid())
+    restored = ""
+    try:
+        with open(page_tmp, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        write_artifact(artifact, artifact_tmp)
+        # The page moves first: if the artifact's rename then fails, the page is put
+        # back from the text that was in hand, so the pair is the old pair rather than
+        # a run's artifact beside a stale page.
+        os.replace(page_tmp, page_path)
+        try:
+            os.replace(artifact_tmp, artifact_path)
+        except OSError:
+            try:
+                with open(page_tmp, "w", encoding="utf-8") as f:
+                    f.write(page)
+                os.replace(page_tmp, page_path)
+                restored = " and %s was put back" % _label(page_path, "README.md")
+            except OSError:
+                restored = " and %s could not be put back" % _label(page_path, "README.md")
+            raise
+    except OSError as e:
+        for leftover in (page_tmp, artifact_tmp):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+        return ["cannot write %s and %s as a pair%s: %s" % (_label(page_path, "README.md"),
+                                                            _label(artifact_path, "conformance/scoreboard.json"),
+                                                            restored, e)]
+    return None
+
+
+def page_with(page, block):
+    start = page.find(BEGIN)
+    if start < 0:
+        return None
+    start += len(BEGIN)
+    end = page.find(END, start)
+    if end < 0:
+        return None
+    return page[:start] + "\n\n" + block + "\n\n" + page[end:]
+
+
+def block_of(page_text, page_path=PAGE):
+    start = page_text.find(BEGIN)
+    end = page_text.find(END, start)
+    if start < 0 or end < 0:
+        raise NoSubject("%s has no conformance block" % _label(page_path, "README.md"))
+    return start + len(BEGIN), end
+
+
+def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_path=FLOOR):
+    """Every property the published block claims, against the artifact and the disk."""
+    problems = []
+    require_artifact(artifact)
+    floor = floor if floor is not None else load_floor()
+    totals = artifact.get("totals") or {}
+    if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
+        problems.append("the artifact's totals say %s cases and it carries %d rows"
+                        % (totals.get("cases"), len(artifact.get("cases") or [])))
+    derived = derive_totals(artifact["cases"])
+    for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
+                  "passed_promoted"):
+        if totals.get(field) != derived[field]:
+            problems.append("the artifact's totals say %s %s and its rows say %d"
+                            % (totals.get(field), field, derived[field]))
+    if totals.get("passed") != (derived["passed_behaviour"] + derived["passed_diagnostic"]
+                                + derived["passed_promoted"]):
+        problems.append("the artifact's %s passes are not its %d behaviour + %d diagnostic + %d promoted"
+                        % (totals.get("passed"), derived["passed_behaviour"], derived["passed_diagnostic"],
+                           derived["passed_promoted"]))
+    derived_categories = derive_categories(artifact["cases"])
+    if artifact.get("categories") != derived_categories:
+        problems.append("the artifact's category table does not re-derive from its rows")
+    # The corpus on disk must be the corpus the scoreboard describes, or a case
+    # could be deleted and the published fraction would survive it.
+    try:
+        cases, digest = load_corpus(corpus)
+    except CaseError as e:
+        raise NoSubject(str(e))
+    if not cases:
+        raise NoSubject("the corpus on disk holds no case")
+    if artifact.get("notes") != NOTES:
+        problems.append("the artifact's `notes` is not the sentence this script publishes: re-run `--write`")
+    published = artifact.get("subject") or {}
+    if published.get("corpus") != _label(corpus, "conformance/corpus"):
+        problems.append("the artifact names its corpus %r and this check read %r"
+                        % (published.get("corpus"), _label(corpus, "conformance/corpus")))
+    if published.get("sha256") != digest:
+        problems.append("the corpus on disk is sha256 %s and the artifact describes %s: a case was added, "
+                        "edited or removed without `--write`" % (digest[:16], str(published.get("sha256"))[:16]))
+    if published.get("cases") != len(cases):
+        problems.append("the corpus on disk holds %d cases and the artifact describes %s"
+                        % (len(cases), published.get("cases")))
+    # The row's `kind` is the case file's demand, so a re-render that flips it is a
+    # block claiming a program runs when the case asks it to be refused. `--gate`
+    # measures this, and `--check` reads it off the disk: neither trusts the artifact
+    # about what a case is.
+    by_case = {case["path"]: case for case in cases}
+    for row in artifact.get("cases") or []:
+        case = by_case.get(row.get("case"))
+        if case is not None and row.get("kind") != case["kind"]:
+            problems.append("%s reads `%s` and its case file declares `%s`"
+                            % (row.get("case"), row.get("kind"), case["kind"]))
+    if page_text.count(BEGIN) != 1 or page_text.count(END) != 1:
+        problems.append("%s carries %d conformance blocks and %d ends: the block is re-derived once, and a "
+                        "second copy is a stale copy that nothing checks"
+                        % (_label(page_path, "README.md"), page_text.count(BEGIN), page_text.count(END)))
+    block_start, block_end = block_of(page_text, page_path)
+    rendered = render(artifact)
+    if page_text[block_start:block_end].strip("\n") != rendered:
+        problems.append("the conformance block does not re-derive from conformance/scoreboard.json")
+    # The floor the block publishes is the floor conformance/floor.json holds: the
+    # artifact's own copy of it is compared, not trusted, or a page could print a
+    # rung the repository does not have.
+    published_gate = artifact.get("gate") or {}
+    expected_gate = gate_of(floor, totals, artifact["cases"], floor_path)
+    for field in ("min_cases", "min_passed"):
+        if published_gate.get(field) != floor.get(field):
+            problems.append("the artifact publishes `%s` = %r and %s says %r"
+                            % (field, published_gate.get(field), _label(floor_path, "conformance/floor.json"),
+                               floor.get(field)))
+    if sorted(published_gate.get("failed_exempt") or []) != expected_gate["failed_exempt"]:
+        problems.append("the artifact publishes the exemptions %r and %s holds %r"
+                        % (sorted(published_gate.get("failed_exempt") or []),
+                           _label(floor_path, "conformance/floor.json"), expected_gate["failed_exempt"]))
+    if published_gate.get("ok") != expected_gate["ok"]:
+        problems.append("the artifact says the floor is %s and re-deriving it from the rows says %s"
+                        % ("met" if published_gate.get("ok") else "unmet",
+                           "met" if expected_gate["ok"] else "unmet"))
+    return problems
+
+
+def mutations(page_text):
+    """Every integer the block publishes, one at a time, moved by one."""
+    block_start, block_end = block_of(page_text)
+    block = page_text[block_start:block_end]
+    out = []
+    for match in re.finditer(r"(?<![\w.])\d+(?![\w.])", block):
+        moved = str(int(match.group(0)) + 1)
+        mutated = page_text[:block_start] + block[:match.start()] + moved + block[match.end():] + page_text[block_end:]
+        out.append((match.group(0), moved, mutated))
+    return out
+
+
+# --- the gate ---------------------------------------------------------------
+
+
+def gate(artifact, committed, floor, floor_path=FLOOR):
+    """The live run against the committed scoreboard and the floor."""
+    problems = []
+    if artifact["subject"]["sha256"] != committed.get("subject", {}).get("sha256"):
+        problems.append("the corpus is sha256 %s and the committed scoreboard describes %s: re-run `--write`"
+                        % (artifact["subject"]["sha256"][:16],
+                           str(committed.get("subject", {}).get("sha256"))[:16]))
+    # Row by row, not totals: two cases can swap verdicts with the totals unmoved,
+    # and a row that says the binary printed something it did not is exactly the
+    # record a reviewer is told to trust over the code.
+    live = {row["case"]: row for row in artifact["cases"]}
+    recorded = {row["case"]: row for row in committed.get("cases") or []}
+    for case in sorted(set(live) | set(recorded)):
+        if case not in recorded:
+            problems.append("%s is not in the committed scoreboard: re-run `--write`" % case)
+        elif case not in live:
+            problems.append("%s is in the committed scoreboard and not in the corpus: re-run `--write`" % case)
+        elif _row_fingerprint(live[case]) != _row_fingerprint(recorded[case]):
+            # Naming the fields, because two 17-field tuples are not a diagnosis, and
+            # naming the next step per field, because a row that differs on the
+            # reference side is a corpus decision and never a `--write`.
+            fields = _row_differences(live[case], recorded[case])
+            names = ", ".join("`%s`" % name for name, _, _ in fields)
+            if any(name.startswith("rustc.") for name, _, _ in fields):
+                problems.append("%s differs from the committed scoreboard on %s: the reference compiler decides "
+                                "this case differently here, so the case needs a corpus decision — this is not a "
+                                "`--write` decision" % (case, names))
+            elif live[case].get("promote"):
+                problems.append("%s differs from the committed scoreboard on %s: the compiler compiles this case "
+                                "now, so promote it to `pass` and raise `min_passed` in the same commit — "
+                                "`--write` cannot clear this" % (case, names))
+            else:
+                problems.append("%s differs from the committed scoreboard on %s: re-run `--write`" % (case, names))
+    # What the block publishes and nothing else re-derives: the corpus digest, its
+    # case count, and the two compilers. A committed scoreboard may not claim a
+    # compiler the run did not use.
+    if artifact["subject"].get("cases") != (committed.get("subject") or {}).get("cases"):
+        problems.append("this run's subject is %s cases and the committed scoreboard's is %s: re-run `--write`"
+                        % (artifact["subject"].get("cases"), (committed.get("subject") or {}).get("cases")))
+    # The compiler under test is built from this commit, so its identity must agree:
+    # `RUSTC_COMPAT` and the package version, which move when the compiler does. The
+    # binary's sha256 is recorded in `compilers.bustyc_sha256` and deliberately not
+    # compared — a rebuild on another host is different bytes for the same commit, so
+    # comparing it would fail every gate on a runner and demand a `--write` per host,
+    # which is the defect the reference rustc string had before round 5.
+    # The reference rustc is a record, not a condition: every case's rustc-side
+    # expectation is re-derived on every run, and a case where the local rustc no
+    # longer does what the corpus says is `corpus-invalid`. A runner whose rustc
+    # differs is named in the gate's `reference` output instead of failing here,
+    # because the scoreboard is written on one machine and gated on another.
+    if (artifact["compilers"] or {}).get("bustyc") != (committed.get("compilers") or {}).get("bustyc"):
+        problems.append("this run used bustyc %r and the committed scoreboard records %r: re-run `--write`"
+                        % ((artifact["compilers"] or {}).get("bustyc"),
+                           (committed.get("compilers") or {}).get("bustyc")))
+    live_gate, recorded_gate = artifact.get("gate") or {}, committed.get("gate") or {}
+    if live_gate != recorded_gate:
+        floor_moved = ((live_gate.get("min_cases"), live_gate.get("min_passed"),
+                        sorted(map(str, live_gate.get("failed_exempt") or [])))
+                       != (recorded_gate.get("min_cases"), recorded_gate.get("min_passed"),
+                           sorted(map(str, recorded_gate.get("failed_exempt") or []))))
+        if floor_moved:
+            problems.append("this run's floor is %r/%r with %d exemption(s) and the committed scoreboard's is "
+                            "%r/%r with %d: re-run `--write` after the floor moved"
+                            % (live_gate.get("min_passed"), live_gate.get("min_cases"),
+                               len(live_gate.get("failed_exempt") or []),
+                               recorded_gate.get("min_passed"), recorded_gate.get("min_cases"),
+                               len(recorded_gate.get("failed_exempt") or [])))
+        else:
+            problems.append("this run's `gate` block says ok=%r and the committed scoreboard's says ok=%r for "
+                            "the same rungs, so the run stopped meeting `floor.json` rather than the floor "
+                            "moving: `--write` records that and does not fix it"
+                            % (live_gate.get("ok"), recorded_gate.get("ok")))
+    for verdict in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
+                    "passed_promoted"):
+        if artifact["totals"].get(verdict) != (committed.get("totals") or {}).get(verdict):
+            problems.append("this run has %s %s and the committed scoreboard says %s: re-run `--write`"
+                            % (artifact["totals"].get(verdict), verdict,
+                               (committed.get("totals") or {}).get(verdict)))
+    if artifact["categories"] != (committed.get("categories") or []):
+        problems.append("the committed scoreboard's category table does not match this run: re-run `--write`")
+    # A case whose recorded expectation rustc itself no longer meets is a corpus
+    # decision, not a numerical drift, and `--write` must not silently rebase the
+    # corpus onto whatever compiler the runner happens to have.
+    for row in artifact["cases"]:
+        if row.get("reason") == "corpus-invalid":
+            problems.append("%s: the reference compiler no longer does what this case records (%s) — this is a "
+                            "corpus decision, not a `--write`" % (row["case"], row.get("detail", "")))
+    problems.extend(host_failures(artifact))
+    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"], floor_path)["reasons"])
+    return problems
+
+
+REFERENCE_FAILURES = ("timeout", "unavailable", "unrunnable", "nocode")
+
+
+def host_failures(artifact):
+    """The rows where the reference compiler never produced a result.
+
+    Keyed on the reference's own status, not the row's reason: a `bustyc` hang is
+    this toolchain's defect and the row says so, while a reference that timed out or
+    stopped with no coded diagnostic (a host without a linker) measured the host. In
+    neither case is the answer `--write`, which would record the host as the corpus.
+    """
+    problems = []
+    rows = artifact.get("cases") or []
+    for row in rows:
+        reference = (row.get("rustc") or {}).get("status")
+        if reference in REFERENCE_FAILURES:
+            problems.append("%s: the reference rustc %s here (%s), so this run measured the host and not the "
+                            "case — this is not a `--write`, and the committed scoreboard must not be replaced"
+                            % (row["case"], reference, (row.get("rustc") or {}).get("detail")
+                               or row.get("detail") or "no detail"))
+    # The other side of the same doctrine: a host that cannot generate code with `bustyc`
+    # (no `llc`, no `clang`, an unwritable temp dir) makes every program this corpus
+    # expects to run fail, and the rows blame the compiler. If not one program that must
+    # run did run while the reference built it, the run measured the host.
+    ran = [row for row in rows if row.get("verdict") == "passed" and row.get("kind") == "pass"]
+    # A case that must run and did not, on a host where the reference ran it: refused
+    # (`BUSTY002`, which is what a link failure reports and what an unimplemented
+    # surface reports) or failed (`nocode`, a panic). Either way, if not one program
+    # that must run did run, this is not a corpus.
+    broken = [row for row in rows if row.get("kind") == "pass" and row.get("verdict") != "passed"
+              and (row.get("rustc") or {}).get("status") == "ran"
+              and (row.get("busty") or {}).get("status") in ("refused", "nocode")]
+    if not ran and broken:
+        problems.append("%s: every program this corpus expects to run failed while the reference built and ran it "
+                        "(%s) — the compiler under test cannot produce one here, so this run measured the host or "
+                        "a broken build rather than the corpus, and `--write` must not record it"
+                        % (broken[0]["case"], broken[0].get("detail") or broken[0].get("reason") or "no detail"))
+    return problems
+
+
+ROW_FIELDS = ("kind", "category", "verdict", "reason", "refusal", "promote", "detail",
+              "rustc.status", "rustc.code", "rustc.stdout", "rustc.stdout_sha256", "rustc.exit",
+              "busty.status", "busty.code", "busty.stdout", "busty.stdout_sha256", "busty.exit")
+
+
+def _row_differences(live, recorded):
+    """The fields of two rows that disagree, named — a bare tuple is not a diagnosis."""
+    return [(name, left, right) for name, left, right in zip(ROW_FIELDS, _row_fingerprint(live), _row_fingerprint(recorded))
+            if left != right]
+
+
+def _row_fingerprint(row):
+    """Everything a row claims about one case, both compilers included.
+
+    The first version of this compared the busty half only, and a committed
+    scoreboard could say rustc printed anything at all and the gate stayed green.
+    """
+    busty = row.get("busty") or {}
+    rustc = row.get("rustc") or {}
+    return (row.get("kind"), row.get("category"), row.get("verdict"), row.get("reason"),
+            row.get("refusal"), row.get("promote"), row.get("detail"),
+            rustc.get("status"), rustc.get("code"), rustc.get("stdout"), rustc.get("stdout_sha256"),
+            rustc.get("exit"),
+            busty.get("status"), busty.get("code"), busty.get("stdout"), busty.get("stdout_sha256"),
+            busty.get("exit"))
+
+
+def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra=None, code=2):
+    out = {"ok": ok, "problems": problems}
+    if artifact is not None:
+        out["totals"] = artifact["totals"]
+        out["gate"] = artifact.get("gate")
+    if extra:
+        out.update(extra)
+    if mutations_caught is not None:
+        out["mutations_caught"] = mutations_caught
+    if text:
+        # The summary names the first problem; the loop below prints it with the rest,
+        # so a failure reads once.
+        print(("ok" if ok else "FAILED") + (" — " + problems[0] if problems else ""))
+        if artifact is not None:
+            totals = artifact["totals"]
+            print("%d cases: %d passed, %d refused, %d failed" % (
+                totals["cases"], totals["passed"], totals["refused"], totals["failed"]))
+        if mutations_caught is not None:
+            print("%d mutations, %d caught" % mutations_caught)
+        if (extra or {}).get("reference"):
+            reference = extra["reference"]
+            print("reference: recorded %s, live %s — %s"
+                  % (reference["recorded"], reference["live"],
+                     "the same" if reference["same"] else "a different rustc, which the row comparison accounts for"))
+        if not ok:
+            # The summary names `problems[0]` and printed it; repeating it here read as
+            # two problems where there was one.
+            for problem in problems[1:40]:
+                print(problem)
+    else:
+        print(json.dumps(out, indent=2))
+    return 0 if ok else code
+
+
+def write_artifact(artifact, path):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(artifact, f, indent=2)
+        f.write("\n")
+
+
+def _label(path, fallback):
+    """A file named the way the reader can find it, in a message about that file.
+
+    Inside the repository that is its relative path; outside it, the path as given —
+    naming the default instead would point a reader at a file that is not the one the
+    message is about.
+    """
+    rel = os.path.relpath(path, ROOT)
+    return fallback if rel == "." else (path if rel.startswith("..") else rel)
+
+
+def load_json(path, what, missing=NoArtifact):
+    """Read one JSON object, and refuse anything that is not an object.
+
+    `[]`, `null` and `"x"` all parse, and every reader here starts with `.get`, so
+    the container is validated where it is read rather than at each use.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise missing("%s: %s" % (what, e))
+    if not isinstance(data, dict):
+        raise missing("%s holds a %s, and this file is one JSON object" % (what, type(data).__name__))
+    return data
+
+
+def load_floor(path=FLOOR):
+    what = _label(path, "conformance/floor.json")
+    floor = load_json(path, what, missing=NoSubject)
+    for key in ("min_cases", "min_passed"):
+        if type(floor.get(key)) is not int:
+            raise NoSubject("%s declares no integer `%s`: a floor with no rung is not a floor" % (what, key))
+        if floor[key] < 1:
+            # A rung of zero requires nothing, and a run where every case is refused
+            # would meet it: the empty-plan failure this gate exists to prevent.
+            raise NoSubject("%s declares `%s` = %d: a rung of zero requires nothing, and a corpus that "
+                            "measures nothing would meet it" % (what, key, floor[key]))
+    if floor["min_passed"] > floor["min_cases"]:
+        raise NoSubject("%s declares `min_passed` = %d above `min_cases` = %d: no corpus can meet it"
+                        % (what, floor["min_passed"], floor["min_cases"]))
+    seen = set()
+    for entry in floor.get("failed_exempt") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
+                or not isinstance(entry.get("reason"), str) or not entry["reason"]:
+            raise NoSubject("%s exempts %r: every exemption must name its case and its reason" % (what, entry))
+        if entry["case"] in seen:
+            raise NoSubject("%s exempts %s twice: the second entry would win silently" % (what, entry["case"]))
+        seen.add(entry["case"])
+    return floor
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--run", action="store_true", help="run the corpus and print the artifact")
+    mode.add_argument("--write", action="store_true", help="run, write the artifact, render the page")
+    mode.add_argument("--check", action="store_true", help="check the committed page against the artifact (default)")
+    mode.add_argument("--mutate", action="store_true", help="check, then require every published number to be gated")
+    mode.add_argument("--gate", action="store_true", help="run, then enforce conformance/floor.json")
+    ap.add_argument("--corpus", default=CORPUS)
+    ap.add_argument("--artifact", default=ARTIFACT)
+    ap.add_argument("--floor", default=FLOOR)
+    ap.add_argument("--page", default=PAGE)
+    ap.add_argument("--bustyc", default=BUSTYC)
+    ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
+    ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.run or args.write or args.gate:
+            # `--gate` reads the committed scoreboard first: a broken one costs a
+            # second rather than a corpus run, and the read is testable on a machine
+            # with nothing built.
+            committed = None
+            if args.gate:
+                committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
+                                             args.artifact)
+            artifact = measure(args.corpus, args.bustyc)
+            floor = load_floor(args.floor)
+            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor)
+            if args.write:
+                problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
+                if problems:
+                    return report(False, problems, artifact, text=args.text)
+                # The artifact records reality whether or not the floor is met; the
+                # exit says which, so a run that lost a case cannot look green.
+                return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text)
+            if args.gate:
+                # The artifact this job uploads is the record the gate decided on: the
+                # rows, the subject digest and the compiler block, not only the verdict.
+                # A reviewer is told to open it before the code, and a verdict with no
+                # rows is a claim nothing in it can be checked against.
+                problems = gate(artifact, committed, floor, args.floor)
+                artifact["ok"] = not problems
+                artifact["problems"] = problems
+                reference = (committed.get("compilers") or {}).get("rustc")
+                live = (artifact["compilers"] or {}).get("rustc")
+                artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
+                if args.text:
+                    return report(not problems, problems, artifact, text=True,
+                                  extra={"reference": artifact["reference"]})
+                print(json.dumps(artifact, indent=2))
+                return 0 if not problems else 2
+            if args.text:
+                # `--run` is a recording of the corpus, not a verdict: `--text` is a
+                # rendering of the same recording and exits the same way.
+                totals = artifact["totals"]
+                print("%d cases: %d passed (%d byte-for-byte, %d diagnostic, %d promoted), %d refused, %d failed"
+                      % (totals["cases"], totals["passed"], totals["passed_behaviour"],
+                         totals["passed_diagnostic"], totals["passed_promoted"],
+                         totals["refused"], totals["failed"]))
+                for row in artifact["cases"]:
+                    if row["verdict"] != "passed":
+                        print("  %-8s %s %s" % (row["verdict"], row["case"], row.get("reason") or row.get("refusal") or ""))
+                return 0
+            print(json.dumps(artifact, indent=2))
+            return 0
+
+        artifact = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
+                                    args.artifact)
+        floor = load_floor(args.floor)
+        artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"], args.floor))
+        try:
+            with open(args.page, encoding="utf-8") as f:
+                page = f.read()
+        except OSError as e:
+            return report(False, ["%s: %s" % (args.page, e)], text=args.text)
+        problems = check(page, artifact, args.corpus, floor, args.page, args.floor)
+        if problems:
+            return report(False, problems, artifact, text=args.text)
+        if args.mutate:
+            tried = 0
+            caught = 0
+            escaped = []
+            for old, new, mutated_page in mutations(page):
+                tried += 1
+                if check(mutated_page, artifact, args.corpus, floor):
+                    caught += 1
+                else:
+                    escaped.append("%s -> %s" % (old, new))
+            if escaped:
+                return report(False, ["a mutation of the block passed the check: %s" % ", ".join(escaped[:10])],
+                              artifact, (tried, caught), text=args.text)
+            if tried == 0:
+                return report(False, ["the block publishes no number, so the check proves nothing"],
+                              artifact, (0, 0), text=args.text)
+            return report(True, [], artifact, (tried, caught), text=args.text)
+        return report(True, [], artifact, text=args.text)
+    except NoArtifact as e:
+        return report(False, [str(e)], text=args.text, code=4)
+    except NoSubject as e:
+        return report(False, [str(e)], text=args.text)
+    except CaseError as e:
+        return report(False, [str(e)], text=args.text)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

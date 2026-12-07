@@ -14,9 +14,14 @@ over borrows, no monomorphiser and no macro engine. The 10x claim is not made, a
 until the equivalence gate passes on a real compiler: same diagnostics, same object output.
 
 Every number on this page is a row in [docs/claim-ledger.md](docs/claim-ledger.md), which names the
-artifact, the commit and the command behind it. Each row here carries its scope on the same line. The
-one exception is the slice's phase-stamp block, rendered from `compiler/slice/phase-stamps.json` by
-`scripts/compiler_slice.py` and gated in `./busty selftest`.
+artifact, the commit and the command behind it. Each row here carries its scope on the same line. Three
+blocks are exceptions in kind rather than in discipline — tables rather than prose, each re-derived from
+its own artifact by its own check, which is a stronger tie than a row about a number. The compiler's
+first-slice phase stamps (`compiler/slice/phase-stamps.json`, also ledger §13 rows HS-1 to HS-7, checked
+by `scripts/compiler_slice.py --check --mutate`), the language-core phase stamps
+(`compiler/slice/phase-stamps-core.json`, same check), and the conformance scoreboard
+(`conformance/scoreboard.json`, `./scripts/conformance.py --check` and `--mutate`, plus row by row
+against a live run in the `--gate` step `./busty selftest` runs in CI).
 
 ## Why memory
 
@@ -155,6 +160,44 @@ above is typed.
 
 The budget those rows are measured against is on the architecture page, not here. It allots resident
 bytes per phase at one million lines and says which rows are measured and which are judgement.
+
+## Conformance: busty against rustc
+
+<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by scripts/conformance.py) -->
+
+### Conformance: does busty produce the program rustc does?
+
+Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind
+`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. A
+case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted
+`refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
+crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
+`failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
+asks for. Of 31 cases, 15 pass, 16 are refusals and 0 fail. The 15 passes are of two kinds: 12 are
+programs that wrote the bytes rustc's binary wrote, and 3 are invalid programs both compilers
+refused with the same code — a refusal is never counted as a pass of a program that must run. The
+floor is 15 cases passing and 31 cases in the corpus; the corpus cannot shrink, and the floor rises
+on the commit that implements more of the language.
+
+| category | cases | passed | refused | failed |
+|---|---:|---:|---:|---:|
+| crate | 2 | 0 | 2 | 0 |
+| errors | 3 | 3 | 0 | 0 |
+| expr | 4 | 3 | 1 | 0 |
+| items | 9 | 1 | 8 | 0 |
+| macros | 5 | 1 | 4 | 0 |
+| slice | 8 | 7 | 1 | 0 |
+| **total** | **31** | **15** | **16** | **0** |
+
+The corpus is `conformance/corpus` at sha256 `91c93533b2b82cc8`, 31 cases, each one file: a header
+naming the behaviour the case demands, then the source. This scoreboard was written with `bustyc`
+(which answers `rustc 1.99.0 (busty compiler 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`;
+the gate re-derives every case against whichever rustc it runs on and names a different reference in
+its own output rather than trusting the one recorded here. Re-derived by `./scripts/conformance.py`
+from `conformance/scoreboard.json` — which a run writes and no one edits, so no figure above is
+typed.
+
+<!-- /conformance:scoreboard -->
 
 ## What rustc holds, window by window
 
@@ -304,6 +347,8 @@ python3 scripts/check_compiler_budget.py --mutate                    # the archi
 python3 scripts/check_compat_claims.py --mutate                      # the compatibility inventory
 python3 scripts/check_1m_baseline.py --mutate --json                 # the 1M baseline page
 python3 experiments/forge/scripts/forge_measure.py check             # the backend-swap comparison
+./scripts/conformance.py --check --text        # the conformance block, from its artifact
+./scripts/conformance.py --mutate --text       # every integer in that block, flipped one at a time
 ```
 
 Each of those exits 0 and reports `ok`. The `--mutate` checks flip published numbers one at a time and
@@ -327,6 +372,11 @@ Each experiment's page names the host and the rung it was measured on.
 [docs/claim-ledger.md](docs/claim-ledger.md) is the manifest. Every number stated anywhere in this
 repository is mapped to the artifact behind it and graded measured, extrapolated or unverified, with
 the command that re-derives it. If a number is not in the ledger, this page does not quote it.
+
+Of those three, the conformance scoreboard is the one that states a result rather than a cost: it is a
+rendering of `conformance/scoreboard.json`, re-derived character for character by `./scripts/conformance.py
+--check` and flipped one integer at a time by `--mutate`, and its rows are the artifact, so the block and
+the file behind it cannot disagree without the check failing.
 
 [results/report.md](results/report.md) and its [HTML version](results/report.html) are the original
 measurement study: `rustc` 1.97.1, cargo, clippy, rustdoc and rustfmt on one laptop, 354 samples, 67
