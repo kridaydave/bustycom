@@ -25,8 +25,10 @@ live run is judged by, against synthetic observations.
 Run with the other self-checks: ./busty selftest
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -477,6 +479,22 @@ class GateTest(unittest.TestCase):
             problems = conformance.gate(live, live, self.floor(live, ["a"]))
             self.assert_fails_with(problems, "measured the host and not the case")
 
+    def test_a_host_that_cannot_build_anything_is_not_a_write(self):
+        """A missing `llc` makes every run-expected program fail and the rows blame the compiler."""
+        rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed", "reason": "wrong-code",
+                 "detail": "busty refused a program it must compile with 'BUSTY001'",
+                 "rustc": {"status": "ran", "detail": ""}, "busty": {"status": "refused", "code": "BUSTY001"}},
+                {"case": "b", "category": "items", "kind": "refuse", "verdict": "refused",
+                 "rustc": {"status": "refused", "code": "E0601"}, "busty": {"status": "refused", "code": "BUSTY002"}}]
+        live = self.artifact(rows)
+        self.assertTrue(any("measured the host" in problem for problem in conformance.host_failures(live)))
+        healthy = self.artifact([{"case": "a", "category": "slice", "kind": "pass", "verdict": "passed",
+                                  "rustc": {"status": "ran"}, "busty": {"status": "ran"}},
+                                 {"case": "b", "category": "slice", "kind": "pass", "verdict": "failed",
+                                  "reason": "wrong-code", "rustc": {"status": "ran"},
+                                  "busty": {"status": "refused", "code": "BUSTY001"}}])
+        self.assertEqual(conformance.host_failures(healthy), [])
+
     def test_a_busty_hang_is_not_reported_as_a_reference_failure(self):
         """The refusal keys on the reference's status, so this toolchain's hang stays its own finding."""
         rows = [{"case": "a", "category": "slice", "kind": "pass", "verdict": "failed", "reason": "timeout",
@@ -744,16 +762,25 @@ class LimitTest(unittest.TestCase):
             self.assertIn("not a", str(caught.exception))
 
     def test_a_bad_limit_through_the_cli_is_exit_2_with_json(self):
+        """With a stub compiler present, so the exit comes from the limit and not from "no bustyc"."""
         os.environ["CONFORMANCE_RUN_TIMEOUT_S"] = "5m"
         try:
-            with tempfile.TemporaryDirectory() as corpus:
+            with tempfile.TemporaryDirectory() as tmp:
+                corpus = os.path.join(tmp, "corpus")
                 os.makedirs(os.path.join(corpus, "slice"))
                 with open(os.path.join(corpus, "slice", "a.rs"), "w") as f:
                     f.write('// kind = "pass"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n')
-                code = conformance.main(["--run", "--corpus", corpus])
+                stub = os.path.join(tmp, "bustyc")
+                with open(stub, "w") as f:
+                    f.write("#!/bin/sh\nexit 1\n")
+                os.chmod(stub, 0o755)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--run", "--corpus", corpus, "--bustyc", stub])
         finally:
             del os.environ["CONFORMANCE_RUN_TIMEOUT_S"]
         self.assertEqual(code, 2)
+        self.assertIn("CONFORMANCE_RUN_TIMEOUT_S", out.getvalue())
 
     def test_an_unset_limit_is_the_default_and_a_number_is_taken(self):
         self.assertEqual(conformance._seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180), 180)

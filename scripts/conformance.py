@@ -766,6 +766,10 @@ def derive_categories(rows):
 
 
 def measure(corpus=CORPUS, bustyc=BUSTYC):
+    # Both limits are read before anything is staged, so a typo in one costs nothing
+    # rather than 62 cargo invocations before the message arrives.
+    _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
+    _seconds("CONFORMANCE_RUN_TIMEOUT_S", 20)
     # The corpus is read before the compiler is looked for: an empty corpus is the
     # failure the rules name first, and it must be reported as that even on a
     # machine where nothing has been built yet.
@@ -1166,13 +1170,27 @@ def host_failures(artifact):
     neither case is the answer `--write`, which would record the host as the corpus.
     """
     problems = []
-    for row in artifact.get("cases") or []:
+    rows = artifact.get("cases") or []
+    for row in rows:
         reference = (row.get("rustc") or {}).get("status")
         if reference in REFERENCE_FAILURES:
             problems.append("%s: the reference rustc %s here (%s), so this run measured the host and not the "
                             "case — this is not a `--write`, and the committed scoreboard must not be replaced"
                             % (row["case"], reference, (row.get("rustc") or {}).get("detail")
                                or row.get("detail") or "no detail"))
+    # The other side of the same doctrine: a host that cannot generate code with `bustyc`
+    # (no `llc`, no `clang`, an unwritable temp dir) makes every program this corpus
+    # expects to run fail, and the rows blame the compiler. If not one program that must
+    # run did run while the reference built it, the run measured the host.
+    ran = [row for row in rows if row.get("verdict") == "passed" and row.get("kind") == "pass"]
+    broken = [row for row in rows if row.get("kind") == "pass" and row.get("verdict") == "failed"
+              and (row.get("rustc") or {}).get("status") == "ran"
+              and (row.get("busty") or {}).get("status") == "refused"]
+    if not ran and broken:
+        problems.append("%s: every program this corpus expects to run failed while the reference built and ran it "
+                        "(%s) — the compiler under test cannot produce one here, so this run measured the host or "
+                        "a broken build rather than the corpus, and `--write` must not record it"
+                        % (broken[0]["case"], broken[0].get("detail") or broken[0].get("reason") or "no detail"))
     return problems
 
 
