@@ -336,9 +336,14 @@ impl Resolution {
         }
         if leading {
             // `::name` is an external crate's name and nothing else, and this
-            // build loads no crate but its own.
-            if segments[0] == "crate" {
-                return Ok((CRATE_ROOT, 1));
+            // build loads no crate but its own. The keywords are not crate names:
+            // rustc refuses a global path that starts with one, and it is a
+            // resolve failure rather than an unresolved import.
+            if matches!(segments[0].as_str(), "crate" | "self" | "super") {
+                return Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!("global paths cannot start with `{}`", segments[0]),
+                });
             }
             return Err(PathError {
                 code: Code::RESOLVE_FAILED,
@@ -1041,6 +1046,14 @@ fn resolve_leaf(
         // keyword — `pub(super)` on a module of a top-level module reaches the whole
         // crate, so `pub(crate) use` of it widens nothing.
         if wider_than(res, vis, from, &child.vis, module) {
+            // A name this module already holds is a conflict first: rustc reports the
+            // collision before the widening it would also cause.
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
             return Err(PathError {
                 code: Code::RE_EXPORT_MODULE,
                 message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
@@ -1127,7 +1140,7 @@ fn leaf_modules(
     let (start, consumed) = res.start(store, from, path, leading, Span::DUMMY).map_err(|error| {
         // In a `use`, a leading `::` that names no crate is an unresolved import,
         // not a path that failed to resolve — rustc keeps those codes apart.
-        if leading && error.code == Code::RESOLVE_FAILED {
+        if leading && error.code == Code::RESOLVE_FAILED && !error.message.starts_with("global paths") {
             PathError {
                 code: Code::UNRESOLVED_IMPORT,
                 message: format!("unresolved import `::{}`", path.first().cloned().unwrap_or_default()),
@@ -1353,17 +1366,6 @@ fn bind_item(
                 }
             }
         }
-    }
-}
-
-/// How wide a visibility reaches, so a re-export can be compared with the thing it
-/// re-exports: private < `pub(super)` < `pub(crate)` < `pub`.
-fn vis_rank(vis: &Vis) -> u8 {
-    match vis {
-        Vis::Private | Vis::SelfOnly => 0,
-        Vis::Super => 1,
-        Vis::Crate | Vis::In(_) => 2,
-        Vis::Public => 3,
     }
 }
 

@@ -147,9 +147,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   any module file's stem directory), and `use`, `crate::`, `super::` and `self::`
   resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
   enforced wherever an item is *named* — a path, a field access, a struct literal,
-  a method call or a re-export. This build has no lints: rustc's
-  `private_interfaces` (a `pub fn` returning a private type) is a warning there and
-  silence here, and a warning is not conformance. The *order* of two errors can differ as well: a private field that a
+  a method call or a re-export. Where a private type has to be *named* the two
+  compilers agree (`E0603` for the enum, `E0616` for the field); the difference is
+  the lint: rustc warns `private_interfaces` when a `pub fn` hands out a private
+  type and this build has no lints at all, so a warning is not conformance and not a
+  row. The *order* of two errors can differ as well: a private field that a
   literal initialises and a later statement reads is `E0451` first here and
   `E0616` first in rustc, so the corpus pins the pure-initialising shape
   (`crate/private_field_init`) where rustc's first code is `E0451`, and a program
@@ -158,9 +160,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
   importing an enum variant (`use E::V`), a name imported from another crate
   (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
-  `#[path]`/`#[cfg]` on a `mod`, an inner attribute in a module file, and a macro
-  path that starts with `::` (`::println!("x")`, which rustc answers with `E0433`
-  because it names an external crate). A path
+  `#[path]`/`#[cfg]` on a `mod` — any attribute on a `mod` or on a `use`, and any
+  non-doc inner attribute of a crate root — an inner attribute in a module file, and
+  a macro path that starts with `::` (`::println!("x")`, which rustc answers with
+  `E0433` because it names an external crate). An import from another crate is
+  refused by name when it is written `use std::fmt;`; written as a global path
+  (`use ::std::fmt;`) it is an unresolved import, `E0432`, because the global path
+  names a crate this build does not read. A path
   *through* a crate — in expression position (`std::process::exit(0)`) or in a type
   (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
   path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a

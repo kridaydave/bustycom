@@ -1108,19 +1108,42 @@ impl<'a> Checker<'a> {
             // (`shapes::area(…)`). When none reads, the path error is worth
             // printing.
             if let Some(def) = self.try_type_path(callee, callee_span) {
-                match self.res.adt(def).map(|adt| (adt.kind, adt.variants[0].tuple, adt.variants[0].fields.len())) {
-                    Some((AdtKind::Struct, tuple, fields)) if tuple || fields > 0 => {
+                match self.res.adt(def).map(|adt| (adt.kind, adt.variants[0].tuple)) {
+                    // Only a *tuple* struct is a constructor: a braced struct's
+                    // fields are named, so `m::P()` is not its construction — and
+                    // where a function of that name exists, the call is that
+                    // function's, exactly as the bare spelling does it.
+                    Some((AdtKind::Struct, true)) => {
                         return self.check_variant_ctor(def, 0, args, span);
                     }
-                    Some((AdtKind::Struct, _, _)) => {
-                        self.diags.error(
-                            Code::NOT_CALLABLE,
-                            callee_span,
-                            format!("expected function, found `{}`", callee.join("::")),
-                        );
-                        return Err(());
+                    Some((AdtKind::Struct, false)) => {
+                        // A value of that path decides: a function of the same name
+                        // is the call (fall through to the path lookup below), the
+                        // unit struct's own value is rustc's E0618, and no value at
+                        // all is E0423.
+                        let value =
+                            self.res.item_path(self.store, self.module, callee, false, Namespace::Value, callee_span).ok();
+                        match value {
+                            Some(value) if self.res.sig(value).is_some() => {}
+                            Some(_) => {
+                                self.diags.error(
+                                    Code::NOT_CALLABLE,
+                                    callee_span,
+                                    format!("expected function, found `{}`", callee.join("::")),
+                                );
+                                return Err(());
+                            }
+                            None => {
+                                self.diags.error(
+                                    Code::NOT_A_FUNCTION,
+                                    callee_span,
+                                    format!("expected function, found `{}`", callee.join("::")),
+                                );
+                                return Err(());
+                            }
+                        }
                     }
-                    Some((AdtKind::Enum, _, _)) => {
+                    Some((AdtKind::Enum, _)) => {
                         self.diags.error(
                             Code::EXPECTED_VALUE_FOUND_ENUM,
                             callee_span,
