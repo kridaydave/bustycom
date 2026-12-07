@@ -256,6 +256,23 @@ class Gates(unittest.TestCase):
         self.assertEqual(envless.returncode, 2, envless.stdout)
         self.assertIn("needs GITHUB_RUN_ID", envless.stdout)
 
+    def test_a_device_merge_does_not_overwrite_the_published_prior(self):
+        """The prior file is the CI reading; a device run keeps its own artifact."""
+        tmp = tempfile.mkdtemp(prefix="forge-prior-")
+        try:
+            art = os.path.join(tmp, "forge.json")
+            pri = os.path.join(tmp, "forge-prior.json")
+            open(art, "w").write('{"rungs": [{"id": "tier-10k"}]}')
+            open(pri, "w").write("published")
+            with mock.patch.object(forge, "ARTIFACT", art), \
+                    mock.patch.object(forge, "PRIOR", pri):
+                forge.save_prior("device", True, {"rungs": [{"id": "tier-10k"}]})
+                self.assertEqual(open(pri).read(), "published")
+                forge.save_prior("ci", True, {"rungs": [{"id": "tier-10k"}]})
+                self.assertEqual(open(pri).read(), '{"rungs": [{"id": "tier-10k"}]}')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_the_prior_is_a_saved_artifact_and_not_a_field(self):
         """The reading a run replaces is a file, and a row cannot carry its own prior."""
         src = open(os.path.join(SCRIPTS, "forge_measure.py")).read()

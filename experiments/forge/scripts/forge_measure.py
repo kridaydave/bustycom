@@ -268,9 +268,8 @@ def cmd_run(args):
     # instrument's own spread, and a single reading cannot. The reading this run
     # replaces stays a file of its own — the artifact this run measured on top of,
     # byte for byte — so the repeat table names a run and not a field.
-    if args.merge and artifact.get("rungs") and os.path.exists(ARTIFACT):
-        copyfile(ARTIFACT, PRIOR)
     base = host_base()
+    save_prior(base, args.merge, artifact)
     held = {(r["host"], r["id"]): r for r in artifact.get("rungs") or []}
     # `measured_in_this_run` is a property of the process, not of the artifact, but
     # it is carried inside it so a CI gate can read it after the merge. Clear it
@@ -444,6 +443,16 @@ def inc_of(rec):
     codegen = rec.get("codegen") or {}
     start, end = codegen.get("rss_start_kb"), codegen.get("rss_end_kb")
     return None if start is None or end is None else mib(end) - mib(start)
+
+
+def save_prior(base, merge, artifact):
+    """Keep the reading this run replaces, for the published ladder only.
+
+    A device run writes its own artifact; saving a prior there would overwrite the
+    CI reading the page's repeat rows rest on with a file that is not a repeat.
+    """
+    if base == "ci" and merge and artifact.get("rungs") and os.path.exists(ARTIFACT):
+        copyfile(ARTIFACT, PRIOR)
 
 
 def rustc_commit_of(rec):
@@ -1170,7 +1179,8 @@ def cmd_check(args):
                 stale = sorted({(r.get("arms") or {}).get("forge", {}).get("run_id")
                                 for r in artifact.get("rungs") or []})
                 problems.append("artifact: this run measured no rung on both arms "
-                                f"(every row came from a merge; run ids on file: {stale})")
+                                "(every row came from a merge or an earlier run; "
+                                f"run ids on file: {stale})")
     emit({"ok": not problems, "problems": problems,
           "rungs": len(artifact.get("rungs") or []),
           "phase_runs": len(phases.get("runs") or [])}, args)
