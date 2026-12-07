@@ -54,7 +54,7 @@ Both arms ran the same rustc, so the backend's version lock is not a difference 
 columns are the byte counts the two backends produced for the same source.
 
 Every row here is a clean compile on the CI runner, which holds all six rungs in one session. The
-measurement device cannot: a re-measure of the rungs it can hold was OOM-killed at load 7 while
+measurement device cannot: a re-measure of the rungs it can hold was OOM-killed at load 7 while another
 build ran, so its earlier rows are kept in `results/device-*.json` and are not published here until
 they can be re-taken beside the pin. That is the host's answer, not the competitor's.
 
@@ -157,7 +157,7 @@ than inferred from another basis.
 <!-- /forge:claims -->
 
 <!-- forge:cold (rendered from the artifacts by scripts/forge_measure.py; re-derived by check) -->
-| rung | host | grades (rustc / forge) | rustc CPU (s) | forge CPU (s) | rustc rlib (B) | forge rlib (B) | forge ÷ rustc bytes |
+| rung | host | grades (rustc / forge) | rustc CPU (s) | forge CPU (s) | rustc bytes (B) | forge bytes (B) | forge ÷ rustc bytes |
 |---|---|---|---:|---:|---:|---:|---:|
 | `tier-10k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 0.57 | 0.40 | 6,944,148 | 6,545,028 | 0.943× |
 | `tier-50k` | ci | quiet (load 0.17×) / busy, unpaired (load 0.52×) | 3.20 | 2.27 | 36,096,712 | 34,222,752 | 0.948× |
@@ -174,8 +174,9 @@ Two readings of the same arm decide what can be said here, and they change the a
 repeats to within 0.5 % of itself; the reference arm moved by up to 3.0 % between two runs of
 the same runner. So the rungs where the difference is larger than that spread —
 10k, 50k and 100k, at −6.8%, −5.7% and −4.3% — are the ones this page calls reductions, and from
-250k up the two arms sit inside the reference arm's own spread, where the page claims no difference
-at all rather than the direction of one run.
+250k up the difference between the arms is smaller than the reference arm's own spread on the same
+row — 0.6 % against 3.0 % at 250k, 0.0 % against 2.6 % at 500k, +0.1 % against -1.7 % at 1m — so the
+page claims no difference rather than the direction of one run.
 
 What is stable, at every rung and in both readings, is the shape: the front half reads the same on
 both arms — 0.9993× at 250k and 0.9994× at 1m, the ratio the front-half column prints — codegen's own
@@ -186,9 +187,9 @@ busy is an observation, and the tables print the grade beside it for exactly tha
 
 The conclusion the numbers support is narrower than a headline and it is the whole point for us: a
 swapped backend moves the part of the peak it owns, and the part it owns is the smaller part. It
-makes rustc cheaper to run, if the CPU column is to be believed — the second half of that sentence the
-ladder cannot settle, because a CPU second on an unpaired host is an observation and the tables print
-the grade for exactly that reason. It does not make rustc smaller, and that is what this rebuild exists
+makes rustc cheaper to run, if the CPU column is to be believed — and that clause is the one the ladder
+cannot settle, because a CPU second on an unpaired host is an observation, which is why the tables
+print the grade on every row. It does not make rustc smaller, and that is what this rebuild exists
 to do.
 
 ## Reproducing

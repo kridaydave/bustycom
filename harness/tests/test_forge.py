@@ -293,6 +293,15 @@ class Gates(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertIn("measured no rung", out.stdout)
 
+    def test_a_phase_run_on_a_host_the_ladder_never_measured_is_refused(self):
+        ph = json.loads(json.dumps(phases()))
+        ph["runs"].append(json.loads(json.dumps(ph["runs"][0])))
+        ph["runs"][-1]["host"] = "device"
+        problems = forge.problems_for(artifact(), ph, None)
+        self.assertTrue(any("device" in p and "no grade" in p for p in problems), problems)
+        rendered = forge.render_phases(ph, artifact())
+        self.assertNotIn("| device |", rendered)
+
     def test_the_prior_is_a_saved_artifact_and_not_a_field(self):
         """The reading a run replaces is a file, and a row cannot carry its own prior."""
         src = open(os.path.join(SCRIPTS, "forge_measure.py")).read()

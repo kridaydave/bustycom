@@ -520,7 +520,10 @@ def render_phases(phases, artifact):
     `-Ztime-passes` run, whose peaks are inflated by its own rows and are quoted
     for shape only.
     """
-    runs = phases.get("runs") or []
+    # One row per host the ladder measured: a phase run has no grade of its own when
+    # the ladder has no row beside it, and the page promises a grade on every row.
+    hosts = {r.get("host") for r in artifact.get("rungs") or []}
+    runs = [r for r in phases.get("runs") or [] if r.get("host") in hosts]
     peaks = by_key(artifact)
     front = front_half(phases, artifact)
     noise = noise_of(artifact)
@@ -636,7 +639,7 @@ def render_cold(artifact, hello):
     """The claims that are not memory, measured the same way they are: CPU and bytes."""
     noise = noise_of(artifact)
     out = ["| rung | host | grades (rustc / forge) | rustc CPU (s) | forge CPU (s) | "
-           "rustc rlib (B) | forge rlib (B) | forge ÷ rustc bytes |",
+           "rustc bytes (B) | forge bytes (B) | forge ÷ rustc bytes |",
            "|---|---|---|---:|---:|---:|---:|---:|"]
     for r in sorted(artifact.get("rungs") or [], key=lambda r: (r["host"], r.get("lines") or 0)):
         a, b = r["arms"].get("rustc"), r["arms"].get("forge")
@@ -1018,6 +1021,11 @@ def problems_for(artifact, phases, readme_path, hello=None):
     # `-Zno-codegen` runs no backend, so the two arms' skipped peaks are one
     # measurement of the front half twice. A gap is the arms not being
     # like-with-like, which is the thing this whole experiment rests on.
+    ladder_hosts = {r.get("host") for r in artifact.get("rungs") or []}
+    for run in runs:
+        if run.get("host") not in ladder_hosts:
+            problems.append(f"phases: {run.get('host')}/{run.get('tier')}/{run.get('arm')}: the "
+                            "ladder has no row on that host, so the page has no grade for this run")
     index = {(r["host"], r["tier"], r["arm"]): r for r in runs}
     for (host, tier, arm) in list(index):
         if arm != "rustc":

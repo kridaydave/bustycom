@@ -193,11 +193,17 @@ def cmd_run(args):
             else:
                 artifact["runs"][idx] = rec
     artifact["runs"].sort(key=lambda r: (r["host"], r["lines"], r["arm"]))
-    fm.write_json(args.out, artifact)
-    fm.render(fm.read_json(fm.ARTIFACT) if os.path.exists(fm.ARTIFACT) else {"rungs": []},
-              artifact, fm.README, write=True)
-    payload = {"ok": not errors, "runs": len(artifact["runs"]),
-               "artifact": os.path.relpath(args.out, ROOT), "errors": errors}
+    # The published decomposition is the CI runner's, for the same reason the ladder
+    # is: the page grades one host's rows and a device row has no grade beside it.
+    host = fm.host_base()
+    out = args.out if host == "ci" else os.path.join(HERE, "results", f"{host}-phases.json")
+    fm.write_json(out, artifact)
+    if host == "ci":
+        fm.render(fm.read_json(fm.ARTIFACT) if os.path.exists(fm.ARTIFACT) else {"rungs": []},
+                  artifact, fm.README, write=True)
+    payload = {"ok": not errors, "runs": len(artifact["runs"]), "host": host,
+               "rendered": host == "ci",
+               "artifact": os.path.relpath(out, ROOT), "errors": errors}
     fm.emit(payload, args)
     return 0 if not errors else 2
 
