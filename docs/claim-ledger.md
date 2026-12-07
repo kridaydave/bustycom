@@ -746,7 +746,7 @@ rendered from them by `scripts/forge_measure.py`, which `harness/tests/test_forg
 <!-- /forge:ledger -->
 
 **What the page's conclusion rests on.** Two readings of each arm: the reference arm moved by up to
-three percent between runs of the same runner while the forge arm repeated to a fifth of a percent, so
+three percent between runs of the same runner while the forge arm repeated to half a percent, so
 a between-arm difference smaller than that spread is not claimed — which is every rung from 250k up.
 The stable facts are the shape of the peak (the front half reads the same on both arms) and the CPU
 and byte columns, which are not peaks.
@@ -776,8 +776,8 @@ and byte columns, which are not peaks.
 | the packed HIR node (§12, 10 rows) | 9 (C2-1…4, 6, 7, 8, 9, 10) | 1 (C2-5) | 0 | 0 |
 | denominator (§6, 11 rows) | 11 (DN-1…11) | 0 | 0 | 0 |
 | the compiler's first slice (§13, 7 rows) | 7 (HS-1…7) | 0 | 0 | 0 |
-| the backend swap (§14, 12 rows) | 11 (FG-1…11) | 0 | 1 (FG-12) | 0 |
-| **total (272 rows)** | **235** | **27** | **7** | **3** |
+| the backend swap (§14, 16 rows) | 15 (FG-1…FG-16) | 0 | 1 (FG-16) | 0 |
+| **total (276 rows)** | **239** | **27** | **7** | **3** |
 
 **What the §6 audit established.** The two front-end windows and the composed shape were audited against their own artifacts, and
 their own checkers settle the point: `ast-window/scripts/split.py --check` re-derives `split.json` and

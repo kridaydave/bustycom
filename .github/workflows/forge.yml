@@ -69,6 +69,26 @@ jobs:
           sudo cpupower frequency-set -g performance 2>/dev/null || true
           ./busty doctor --json | tee doctor.json
 
+      - name: Clear the previous run's "measured this run" flags
+        # The merge carries the rows an earlier run wrote, including the flag that
+        # says they were measured then. Clearing it up front means a run that dies
+        # before measuring leaves no flags behind, so the gate below cannot pass and
+        # the summary cannot name rows this run did not measure.
+        run: |
+          python3 - <<'PY'
+          import json
+          p = "experiments/forge/results/forge.json"
+          try:
+              a = json.load(open(p))
+          except FileNotFoundError:
+              raise SystemExit(0)
+          for rung in a.get("rungs") or []:
+              for rec in (rung.get("arms") or {}).values():
+                  rec.pop("measured_in_this_run", None)
+          json.dump(a, open(p, "w"), indent=2)
+          open(p, "a").write("\n")
+          PY
+
       - name: Measure both arms on every rung, clean, under the tree sampler
         env:
           RUNGS: ${{ github.event.inputs.rungs || 'all' }}
@@ -109,9 +129,10 @@ jobs:
           a = json.load(open(p))
           print("| rung | lines | rustc tree PSS (MiB) | forge tree PSS (MiB) | rustc CPU (s) | forge CPU (s) |")
           print("|---|---:|---:|---:|---:|---:|")
+          print("(rows this run measured on both arms)")
           for r in a["rungs"]:
               arms = r.get("arms") or {}
-              if not any((x or {}).get("measured_in_this_run") for x in arms.values()):
+              if not all((arms.get(a) or {}).get("measured_in_this_run") for a in ("rustc", "forge")):
                   continue
               if "rustc" not in arms or "forge" not in arms:
                   continue
@@ -123,10 +144,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         # Even when the gate above fails: the artifact is the evidence, and a
-        # failing gate with no artifact is a claim nobody can open.
+        # failing gate with no artifact is a claim nobody can open. The name carries
+        # the head, so a checkout copy of an earlier run's rows cannot be mistaken
+        # for this run's measurement.
         if: always()
         with:
-          name: forge-${{ github.run_id }}
+          name: forge-${{ github.run_id }}-${{ github.sha }}
           path: |
             experiments/forge/results/*.json
             experiments/forge/curves/

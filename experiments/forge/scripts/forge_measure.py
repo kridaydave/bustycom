@@ -877,6 +877,8 @@ def problems_for(artifact, phases, readme_path, hello=None):
 
     if readme_path is None:
         return problems
+    if readme_path is None:
+        return problems
     hello_path = os.path.join(HERE, "results", "hello.json")
     if os.path.exists(hello_path):
         hello = read_json(hello_path)
@@ -964,9 +966,10 @@ def cmd_check(args):
     problems = problems_for(artifact, phases, readme)
     if args.require_new:
         fresh = [r for r in artifact.get("rungs") or []
-                 if any((a or {}).get("measured_in_this_run") for a in (r.get("arms") or {}).values())]
+                 if all((r.get("arms") or {}).get(a, {}).get("measured_in_this_run") for a in ARMS)]
         if not fresh:
-            problems.append("artifact: this run measured no rung (every row came from a merge)")
+            problems.append("artifact: this run measured no rung on both arms "
+                            "(every row came from a merge)")
     emit({"ok": not problems, "problems": problems,
           "rungs": len(artifact.get("rungs") or []),
           "phase_runs": len(phases.get("runs") or [])}, args)
