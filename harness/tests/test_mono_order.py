@@ -79,13 +79,15 @@ class CellsRootLifetimeTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     mod.build(missing)
         message = err.getvalue()
-        self.assertIn(missing, message)
+        self.assertIn("cannot read " + missing, message,
+                      "the message must be the lookup's, not the OSError's own path echo")
         self.assertNotIn("..", message)
 
     def test_an_empty_cells_argument_is_bad_input_not_a_default(self):
         mod = _module()
-        self.assertEqual(mod.main(["--cells", ""]), 2)
-        self.assertEqual(mod.main(["--agrees", os.path.join(EXP, "split.json"), "--rungs", "250000"]), 2)
+        self.assertEqual(mod.main(["--cells", ""]), 2, "an empty --cells fell through to the default")
+        self.assertEqual(mod.main(["--agrees", os.path.join(EXP, "split.json"), "--rungs", "250000"]), 2,
+                         "--agrees without --cells compared the record with itself")
 
 
 class MonoOrderTest(unittest.TestCase):
