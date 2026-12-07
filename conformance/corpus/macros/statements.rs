@@ -11,6 +11,6 @@ macro_rules! bind_pair {
     ($($name:ident = $value:expr),* $(,)?) => { $(let $name = $value;)* };
 }
 fn main() {
-    bind_pair!(a = 2, b = 3);
+    bind_pair!(a = 2, b = 3,);
     println!("{}", a * b);
 }

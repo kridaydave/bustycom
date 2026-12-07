@@ -751,8 +751,10 @@ pub trait Expand {
     /// program wrote it in. Nested modules are walked, so a macro invoked inside
     /// one produces items inside it.
     ///
-    /// A call this engine cannot expand is left as the invocation it was and has
-    /// a diagnostic; the phase stops because of that diagnostic, never silently.
+    /// A call this engine cannot expand has a coded diagnostic and produces no
+    /// items, so lowering never sees a half-expanded invocation; the driver stops
+    /// the phase on that diagnostic rather than compiling what the macro did not
+    /// finish answering for.
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags);
 
     /// Expand one body's macro invocations, refusing the ones this engine does not
@@ -2313,12 +2315,12 @@ pub struct BuiltinExpansion {
     /// `macro_rules!`'s textual scope means, so the list is walked in source
     /// order and a call looks back only.
     definitions: Vec<macro_rules::Definition>,
-    /// How many invocations one file may expand. The depth bound stops a macro
+    /// How many invocations one crate may expand. The depth bound stops a macro
     /// that expands to itself; a macro that expands to two copies of itself is
     /// one level deep and doubles the work at every level, so the count is the
     /// bound that catches it.
     expanded: usize,
-    /// How many tokens this file's expansions have produced so far. The two
+    /// How many tokens this crate's expansions have produced so far. The two
     /// counts above bound *invocations*; a macro that doubles its own arguments
     /// (`grow!($($t)* $($t)*)`) doubles the token stream per level while the
     /// invocation count rises by one, so volume is the quantity that has to be
@@ -2332,17 +2334,17 @@ pub struct BuiltinExpansion {
     halted: bool,
 }
 
-/// The most invocations one file may expand. A file of ordinary macros expands
-/// each one a handful of times; this is a bound on a pathological program, not a
-/// budget ordinary code approaches.
+/// The most invocations one *crate* may expand. One engine serves the whole item
+/// tree, modules included, so the budget is the crate's; a crate of ordinary
+/// macros expands each one a handful of times, and this is a bound on a
+/// pathological program rather than a budget ordinary code approaches.
 #[cfg(feature = "syn-frontend")]
 const EXPANSION_LIMIT: usize = 4096;
 
-/// The most tokens one file's expansions may produce. A macro expansion writes a
-/// body's worth of tokens, not a page: the whole of blueline's `macro_rules!`
-/// usage is a few thousand tokens per file, and this is two orders of magnitude
-/// above that. It is a bound on a program that multiplies itself, not a budget
-/// ordinary code approaches.
+/// The most tokens one crate's expansions may produce. A macro expansion writes a
+/// body's worth of tokens, not a page, and this is two orders of magnitude above
+/// what a file of macro-heavy code produces. It is a bound on a program that
+/// multiplies itself, not a budget ordinary code approaches.
 #[cfg(feature = "syn-frontend")]
 const EXPANDED_TOKENS_LIMIT: usize = 250_000;
 
@@ -2430,6 +2432,27 @@ impl BuiltinExpansion {
             match item.kind {
                 ItemKind::MacroDef => self.define(&item, diags),
                 ItemKind::MacroCall => made.extend(self.expand_item(&item, diags, depth + 1)),
+                ItemKind::Mod => {
+                    // An inline module a macro wrote is expanded like a written
+                    // one; a `mod name;` declaration is a *file* the parse phase
+                    // loads, and expansion runs after that, so it is refused by
+                    // name rather than left as a module with no items.
+                    match &mut item.data {
+                        ItemData::Mod(tree) => match &mut tree.items {
+                            Some(nested) => self.expand_file(nested, diags),
+                            None => diags.error(
+                                busty_diag::Code::UNSUPPORTED,
+                                item.span,
+                                format!(
+                                    "the macro `{name}!` produced `mod {};`, and modules are loaded from their files before expansion in this build",
+                                    tree.name
+                                ),
+                            ),
+                        },
+                        _ => {}
+                    }
+                    made.push(item);
+                }
                 _ => made.push(item),
             }
         }
@@ -2440,12 +2463,20 @@ impl BuiltinExpansion {
     /// two cases apart — a macro written later in the file is a different
     /// mistake from a macro that does not exist here at all.
     fn no_definition(&self, name: &str, span: Span, diags: &mut Diags, at: &str) {
-        let written_later = self.definitions.iter().any(|def| def.name == name);
-        let message = match written_later {
-            true => format!(
+        let elsewhere = self.definitions.iter().any(|def| def.name == name && def.span.file != span.file);
+        let written_later = self.definitions.iter().any(|def| def.name == name && def.span.file == span.file);
+        let message = match (elsewhere, written_later) {
+            // The definition exists, in another file. rustc reaches it through
+            // `use`/`#[macro_export]` and path-based macro resolution, which this
+            // build does not read: refused by name rather than as a macro that
+            // does not exist at all.
+            (true, _) => format!(
+                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it: a `use` path or `#[macro_export]` that would reach it is not read"
+            ),
+            (false, true) => format!(
                 "`{name}!` is used before its `macro_rules!` definition: a macro_rules macro is in scope only for the code after the definition that writes it"
             ),
-            false => format!("the {at}-level macro `{name}!` is not expanded in this build"),
+            (false, false) => format!("the {at}-level macro `{name}!` is not expanded in this build"),
         };
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     }
@@ -2483,7 +2514,7 @@ impl BuiltinExpansion {
                 busty_diag::Code::MACRO_FAILED,
                 at,
                 format!(
-                    "this file reached {EXPANSION_LIMIT} macro expansions and the macro `{name}!` asked for one more: refusing rather than expanding without a bound"
+                    "this crate reached {EXPANSION_LIMIT} macro expansions and the macro `{name}!` asked for one more: refusing rather than expanding without a bound"
                 ),
             );
             return None;
@@ -2503,7 +2534,7 @@ impl BuiltinExpansion {
                 busty_diag::Code::MACRO_FAILED,
                 at,
                 format!(
-                    "this file's macro expansions produced more than {EXPANDED_TOKENS_LIMIT} tokens and the macro `{name}!` produced another: refusing rather than expanding without a bound"
+                    "this crate's macro expansions produced more than {EXPANDED_TOKENS_LIMIT} tokens and the macro `{name}!` produced another: refusing rather than expanding without a bound"
                 ),
             );
             return None;
@@ -3578,6 +3609,55 @@ mod tests {
         );
         assert!(!diags.has_errors(), "{:?}", diags.items());
         assert_eq!(body_of(&items, "main").stmts.len(), 1);
+    }
+
+    #[test]
+    fn a_module_a_macro_writes_is_expanded_like_a_written_one() {
+        let (items, diags) = expand_all(
+            "macro_rules! def_fn { ($name:ident, $v:expr) => { fn $name() -> i64 { $v } }; }\nmacro_rules! gen_mod { () => { mod generated { def_fn!(seven, 7); } }; }\ngen_mod!();\nfn main() { }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let module = items.iter().find(|item| item.kind == ItemKind::Mod).expect("the produced module");
+        let ItemData::Mod(tree) = &module.data else { panic!() };
+        let nested = tree.items.as_ref().expect("an inline module");
+        assert!(
+            nested.iter().any(|item| matches!(&item.data, ItemData::Fn(f) if f.name == "seven")),
+            "the call inside the produced module expanded: {nested:?}"
+        );
+    }
+
+    #[test]
+    fn a_module_declaration_a_macro_writes_is_refused_by_name() {
+        let (_, diags) = expand_all(
+            "macro_rules! decl { ($name:ident) => { mod $name; }; }\ndecl!(generated);\nfn main() { }\n",
+        );
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("produced `mod generated;`"), "{message}");
+        assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
+    #[test]
+    fn a_definition_in_another_file_is_named_as_such() {
+        // Two files of one crate: the definition is in file 1, the call in file 0.
+        let mut engine = BuiltinExpansion::default();
+        let mut diags = Diags::new();
+        let mut files = parsed("macro_rules! across { () => { 1 }; }\nfn other() { }\n");
+        engine.expand_file(&mut files.items, &mut diags);
+        // A second file of the same crate: a different `FileId`, which is what
+        // makes the definition out of the caller's reach.
+        let mut caller = SynFrontend
+            .parse_file(FileId(1), "fn main() { let x = across!(); }\n", &mut diags)
+            .expect("the caller parses");
+        engine.expand_file(&mut caller.items, &mut diags);
+        let _ = engine.expand_body(
+            match &caller.items[0].data {
+                ItemData::Fn(f) => &f.body,
+                _ => panic!("the function"),
+            },
+            &mut diags,
+        );
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("defined in another file"), "{message}");
     }
 
     #[test]

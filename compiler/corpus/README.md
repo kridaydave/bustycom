@@ -119,6 +119,21 @@ because they are runtime behaviour this layer deliberately does not implement:
     longest token range that parses and still leaves the rest of the matcher a
     match. The difference is one-directional — this build accepts a few ambiguous
     matchers rustc answers "no rules expected" for, and never the reverse.
+  - **A definition's follow set is not checked.** rustc refuses a matcher that
+    puts an `expr` fragment before a token an expression cannot be followed by
+    (`($x:expr + 1)` is a definition error there); this build accepts the
+    definition and matches it. Accepting more, the same direction as above.
+  - **A transcriber's free identifier resolves at the call site.** rustc's
+    def-site hygiene makes `macro_rules! pick { () => { x } }` an `E0425` unless
+    `x` exists where the macro is *written*; here it finds the caller's `x`. This
+    is the mirror of the refusal above: the build refuses where a *binding* in a
+    transcriber could capture a caller name, and does not refuse where a
+    transcriber *reads* a name only the caller has.
+  - **Produced code carries the invocation's span and names the macro only in its
+    origin.** Every token an arm writes is positioned at the call, so a
+    type error inside an expansion points at the macro call rather than at the
+    line the arm wrote, and a later phase's diagnostic says "did not implement"
+    about the invocation rather than the macro's name.
   - **Scope is the file's order, and the file is the crate.** A definition is in
     scope for the items and bodies written after it, which is what rustc's textual
     scope means, and a call above its definition is refused by name
@@ -130,10 +145,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     under `BUSTY002` rather than expanded without its `use` path being understood.
     `corpus/bin/p29_macros` covers the case that does work: a macro defined in a
     module and called in that module.
-  - **Bounded, and the bound names the macro.** A chain of 128 expansions (rustc's
-    own `recursion_limit`) and 4096 expansions in one file are refused under
-    `BUSTY004`: `refusals/macro_recursion_limit.rs` is a macro that expands to
-    itself. rustc refuses the same program with an uncoded "recursion limit
+  - **Bounded, and the bound names the macro.** A chain of expansions bounded at
+    rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
+    token-volume budget are refused under `BUSTY004`, and the numbers live in
+    `crates/busty-syntax/src/lib.rs` rather than in this page:
+    `refusals/macro_recursion_limit.rs` is a macro that expands to itself, and the
+    token budget is the bound a macro that *duplicates* its arguments meets. rustc refuses the same program with an uncoded "recursion limit
     reached while expanding `echo!`", which is why this row carries this build's
     code and no `E…`. The same holds for a call no arm accepts —
     `refusals/macro_no_rule.rs`, rustc's uncoded "no rules expected" — and for an

@@ -536,6 +536,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     //    exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
     s.expansion.expand_file(&mut parsed.items, &mut s.diags);
+    // A call the expander could not honour is the end of the phase: the items it
+    // would have written do not exist, so lowering what is there would report the
+    // consequences (a missing function, a missing type) under a second code and
+    // bury the one diagnostic the program needs.
+    if s.diags.has_errors() {
+        s.stamps.stamp(Phase::Expand, &s.store);
+        return finish(s, inv, input_path.as_deref());
+    }
     // An item-level macro's output is items like any other: expansion put them in
     // the file's list in the place the call was written (a module included),
     // before derives are expanded, so a derive on an item a macro produced is
