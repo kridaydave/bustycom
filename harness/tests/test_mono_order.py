@@ -9,15 +9,18 @@ directory as an argument, and the first test here runs the in-process sequence
 that used to fail: compare against a fresh copy, delete the copy, build again.
 
 The second pair runs `test_mono_per_item` and `test_mono_window` in one process,
-in both orders — the shape the report described, pinned so a future test that
-hands one module's cells root to another cannot hide behind per-file isolation.
-The expected count is derived from the loaded suites, not typed, so adding a test
-does not red this with the wrong diagnosis.
+in both orders — the co-residence shape the report described. A fresh module per
+test means these two cases cannot catch the leak on their own; the lifetime tests
+above are what red on the old shape. The expected count is derived from the loaded
+suites, and each file must collect something, so an emptied file cannot pass by
+shrinking the total.
 
 Run with the other self-checks: ./busty selftest
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -60,20 +63,38 @@ class CellsRootLifetimeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as fresh:
             _fresh(fresh)
             result = mod.agree(fresh, committed, [250000])
+            self.assertTrue(result["checked"], "the comparison checked nothing, so nothing was pinned")
             self.assertEqual(result["failed"], [], "a faithful copy must agree with the record")
         self.assertEqual(mod.build(), committed,
                          "a build after the fresh directory was removed read the cells from "
                          "the directory the comparison handed in — D-30")
 
+    def test_a_missing_directory_outside_the_tree_names_itself(self):
+        """The D-30 message has to say which directory it missed, not eight `../`."""
+        mod = _module()
+        with tempfile.TemporaryDirectory() as gone:
+            missing = os.path.join(gone, "not-a-run")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit):
+                    mod.build(missing)
+        message = err.getvalue()
+        self.assertIn(missing, message)
+        self.assertNotIn("..", message)
+
     def test_an_empty_cells_argument_is_bad_input_not_a_default(self):
         mod = _module()
         self.assertEqual(mod.main(["--cells", ""]), 2)
+        self.assertEqual(mod.main(["--agrees", os.path.join(EXP, "split.json"), "--rungs", "250000"]), 2)
 
 
 class MonoOrderTest(unittest.TestCase):
     def _expected(self):
         loader = unittest.TestLoader()
-        return sum(loader.loadTestsFromName(name).countTestCases() for name in FILES)
+        counts = {name: loader.loadTestsFromName(name).countTestCases() for name in FILES}
+        for name, ran in counts.items():
+            self.assertGreater(ran, 0, "%s collected no tests, so the total would shrink" % name)
+        return sum(counts.values())
 
     def _run(self, modules):
         run = subprocess.run([sys.executable, "-m", "unittest", *modules],

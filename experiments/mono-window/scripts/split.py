@@ -116,7 +116,7 @@ def by_label(rows, label):
 
 
 def tier_row(lines, cells=None):
-    data = load(os.path.join(cells or EXP, "cells-tier-%d.json" % lines))
+    data = load(os.path.join(EXP if cells is None else cells, "cells-tier-%d.json" % lines))
     arms = data["arms"]
     missing = [a for a in ("generic", "tiny", "nongen") if a not in arms]
     out = {"lines": lines, "arms": {}, "instances": {}, "window_mb": {},
@@ -140,7 +140,7 @@ def tier_row(lines, cells=None):
 
 
 def build(cells=None):
-    sweeps = sweep_rows([os.path.join(cells or EXP, p) for p in SWEEPS])
+    sweeps = sweep_rows([os.path.join(EXP if cells is None else cells, p) for p in SWEEPS])
     control = by_label(sweeps, "n0-p12000-d1-s2")
     inst3 = by_label(sweeps, "n3000-p9000-d1-s2")
     inst6 = by_label(sweeps, "n6000-p6000-d1-s2")
@@ -573,6 +573,10 @@ def main(argv=None):
     if args.agrees:
         if not args.rungs:
             print(json.dumps({"error": "--agrees needs --rungs"}))
+            return 2
+        if not args.cells:
+            print(json.dumps({"error": "--agrees needs --cells: a fresh run to compare "
+                                       "with the record, not the record again"}))
             return 2
         rungs = [int(r) for r in args.rungs.split(",") if r.strip()]
         with open(args.agrees) as f:

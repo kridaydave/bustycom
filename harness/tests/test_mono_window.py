@@ -97,15 +97,13 @@ class MonoSplitTest(unittest.TestCase):
     def test_a_cleaned_up_cells_dir_is_not_left_on_the_module(self):
         """D-30: a cells dir passed to one build must not outlive that build.
 
-        Four tests here build against a temporary copy of the cells. While the
-        cells root was a module constant (`EXP`) those builds left it pointing at
+        Six tests here build against a temporary copy of the cells, and four of
+        them used to point the module's `EXP` at it. That left the constant naming
         a directory `tempfile` had just deleted, so the next build on that module
-        resolved its lookup against a path the earlier test had removed and died
-        with `cannot read .../cells-tier-1000000.json`. The suite only saw it once
-        the order put a second build after one of those cleanups. The cells dir is
-        now an argument, so the module carries no lifetime at all: the temp build
-        must move the split, and a default build after the cleanup must still read
-        the committed artifacts.
+        resolved its lookup there and died with `cannot read .../cells-*.json` —
+        D-30's shape. The cells dir is now an argument, so the module carries no
+        lifetime at all: the temp build must move the split, and a default build
+        after the cleanup must still read the committed artifacts.
         """
         mod = _module()
         committed = _committed()
