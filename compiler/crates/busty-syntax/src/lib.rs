@@ -3169,6 +3169,28 @@ mod tests {
     }
 
     #[test]
+    fn a_binding_the_expansion_writes_in_a_pattern_counts_as_a_local() {
+        // The arm binds `value`; the caller's expression names `value` too, and
+        // rustc's hygiene would resolve it at the call site. Refused, not resolved
+        // to the arm's binding.
+        let (_, diags) = expand_all(
+            "macro_rules! peek { ($e:expr, $body:expr) => { match $e { Slot::Filled(value) => $body, Slot::Empty => 0 } }; }\nfn main() { let value = 3; println!(\"{}\", peek!(Slot::Filled(1), value)); }\n",
+        );
+        let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+        assert!(message.contains("no macro hygiene") && message.contains("`value`"), "{message}");
+    }
+
+    #[test]
+    fn a_pattern_variant_path_is_not_a_binding() {
+        // `Slot::Filled` is a path, and `2` a literal: neither is a local, so the
+        // call expands even though the caller writes `2` as well.
+        let (_, diags) = expand_all(
+            "macro_rules! classify { ($p:pat) => { match 2 { $p => 1, _ => 0 } }; }\nfn main() { println!(\"{}\", classify!(2)); }\n",
+        );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+    }
+
+    #[test]
     fn a_local_the_expansion_writes_that_the_call_never_names_is_a_plain_expansion() {
         let (items, diags) = expand_all(
             "macro_rules! with_seven { ($e:expr) => {{ let local = 7; local + $e }} }\nfn main() { let x = with_seven!(1); }\n",

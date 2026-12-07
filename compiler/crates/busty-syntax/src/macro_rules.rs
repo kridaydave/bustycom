@@ -482,41 +482,138 @@ fn match_from(items: &[Matcher], tokens: &[TokenTree], pos: usize, bindings: &Bi
     }
 }
 
-/// The names a transcriber binds as locals: a `let` binding's name, and a `fn`'s
-/// parameters. Everything else a transcriber writes is an item name, a path or an
-/// operator, and macro_rules hygiene does not separate those either.
+/// The names a transcriber binds as locals: a `let` pattern's names, a `fn`'s
+/// parameters, and the pattern side of every `match` arm. These are the names
+/// rustc's hygiene keeps apart from the call site's, so one of them written in a
+/// transcriber and the same name written by the invocation is a case this build
+/// cannot expand correctly. Item names, paths and operators are not in the set:
+/// rustc does not separate those either.
 fn transcriber_bindings(items: &[Transcriber], names: &mut Vec<String>) {
-    for (at, item) in items.iter().enumerate() {
-        match item {
-            Transcriber::Token(TokenTree::Ident(ident)) if ident == "let" => {
-                let mut next = at + 1;
-                if let Some(Transcriber::Token(TokenTree::Ident(word))) = items.get(next) {
-                    if word == "mut" {
-                        next += 1;
+    let mut at = 0usize;
+    while at < items.len() {
+        match &items[at] {
+            Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
+                // `let [mut] <pattern> [: ty] = …`: the pattern runs to the type
+                // annotation or the initializer.
+                let run = (at + 1..items.len())
+                    .find(|index| matches!(items.get(*index), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' || p.as_char() == '=' || p.as_char() == ';'))
+                    .unwrap_or(items.len());
+                pattern_names(&items[at + 1..run], names);
+                at = run.max(at + 1);
+            }
+            Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
+                // `fn name[<generics>](params)`: the first parenthesis group after
+                // the name is the parameter list.
+                let params = (at + 1..items.len())
+                    .find(|index| matches!(items.get(*index), Some(Transcriber::Group { delim: Delimiter::Parenthesis, .. })));
+                if let Some(index) = params {
+                    if let Some(Transcriber::Group { items: inside, .. }) = items.get(index) {
+                        let mut start = 0usize;
+                        while start < inside.len() {
+                            let end = (start..inside.len())
+                                .find(|cursor| matches!(inside.get(*cursor), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ','))
+                                .unwrap_or(inside.len());
+                            let colon = (start..end)
+                                .find(|cursor| matches!(inside.get(*cursor), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':'))
+                                .unwrap_or(end);
+                            pattern_names(&inside[start..colon], names);
+                            start = end + 1;
+                        }
                     }
-                }
-                if let Some(Transcriber::Token(TokenTree::Ident(bound))) = items.get(next) {
-                    names.push(bound.to_string());
+                    at = index + 1;
+                } else {
+                    at += 1;
                 }
             }
-            Transcriber::Token(TokenTree::Ident(ident)) if ident == "fn" => {
-                // `fn name(<ident>: ty, …)`: a parameter is a local like any other.
-                if let Some(Transcriber::Group { delim: Delimiter::Parenthesis, items: params }) = items.get(at + 2) {
-                    for (index, param) in params.iter().enumerate() {
-                        let Transcriber::Token(TokenTree::Ident(name)) = param else { continue };
-                        if name == "mut" || name == "self" || name == "&" {
-                            continue;
-                        }
-                        let colon = matches!(params.get(index + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':');
-                        if colon {
-                            names.push(name.to_string());
-                        }
-                    }
-                }
+            Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
+                arm_patterns(inside, names);
+                transcriber_bindings(inside, names);
+                at += 1;
             }
-            Transcriber::Group { items, .. } | Transcriber::Repeat { items, .. } => transcriber_bindings(items, names),
-            _ => {}
+            Transcriber::Group { items, .. } | Transcriber::Repeat { items, .. } => {
+                transcriber_bindings(items, names);
+                at += 1;
+            }
+            _ => at += 1,
         }
+    }
+}
+
+/// The names bound by the pattern of each `match` arm in one transcriber brace
+/// group: what is before a `=>`, and for every arm after the first, what follows
+/// the last top-level `,` (the arm body is the part before it).
+fn arm_patterns(items: &[Transcriber], names: &mut Vec<String>) {
+    let mut segment: Vec<Transcriber> = Vec::new();
+    let mut arrows = 0usize;
+    let mut at = 0usize;
+    while at < items.len() {
+        let arrow = matches!(
+            (items.get(at), items.get(at + 1)),
+            (Some(Transcriber::Token(TokenTree::Punct(eq))), Some(Transcriber::Token(TokenTree::Punct(gt))))
+                if eq.as_char() == '=' && gt.as_char() == '>'
+        );
+        if arrow {
+            let pattern = match arrows {
+                0 => &segment[..],
+                _ => match segment.iter().rposition(|item| matches!(item, Transcriber::Token(TokenTree::Punct(p)) if p.as_char() == ',')) {
+                    Some(comma) => &segment[comma + 1..],
+                    None => &segment[..],
+                },
+            };
+            pattern_names(pattern, names);
+            arrows += 1;
+            segment.clear();
+            at += 2;
+            continue;
+        }
+        segment.push(items[at].clone());
+        at += 1;
+    }
+}
+
+/// Every name a pattern binds: an identifier that no path, variant or type
+/// position claims, inside groups as well as at the top level.
+fn pattern_names(items: &[Transcriber], names: &mut Vec<String>) {
+    let mut at = 0usize;
+    while at < items.len() {
+        match &items[at] {
+            Transcriber::Token(TokenTree::Ident(name)) => {
+                if binds_a_name(name, items, at) {
+                    names.push(name.to_string());
+                }
+                at += 1;
+            }
+            Transcriber::Group { items: inside, .. } | Transcriber::Repeat { items: inside, .. } => {
+                pattern_names(inside, names);
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+}
+
+/// Whether the identifier at `at` is in a binding position.
+fn binds_a_name(name: &proc_macro2::Ident, items: &[Transcriber], at: usize) -> bool {
+    let word = name.to_string();
+    if matches!(
+        word.as_str(),
+        "mut" | "self" | "ref" | "true" | "false" | "let" | "match" | "if" | "else" | "fn" | "return" | "in" | "as"
+            | "const" | "static" | "move" | "while" | "loop"
+    ) || word.starts_with('_')
+    {
+        return false;
+    }
+    // A path segment: `::name`, `name::`, `name(…)` or `name{…}` (a variant), and
+    // a field after a dot.
+    if let Some(Transcriber::Token(TokenTree::Punct(previous))) = at.checked_sub(1).and_then(|index| items.get(index)) {
+        if previous.as_char() == ':' || previous.as_char() == '.' {
+            return false;
+        }
+    }
+    match items.get(at + 1) {
+        Some(Transcriber::Token(TokenTree::Punct(next))) if next.as_char() == ':' || next.as_char() == '<' || next.as_char() == '.' => false,
+        Some(Transcriber::Group { .. }) => false,
+        _ => true,
     }
 }
 

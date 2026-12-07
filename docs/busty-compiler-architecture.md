@@ -136,12 +136,15 @@ engines:
   streams, and an expansion writes the transcriber back out as tokens that the
   same front end parses again, which is rustc's shape — an item a macro produces is
   an ordinary item to every later phase, on the file's budget like a written one.
-  Two bounds make a pathological program a refusal rather than unbounded work: a
-  chain of 128 expansions (rustc's own `recursion_limit`) and 4096 expansions in
-  one file, each `BUSTY004` naming the macro. Hygiene is the part this build does
-  not have, and it refuses where it would otherwise have to guess: an expansion
-  whose transcriber binds a local the invocation also writes is refused by name
-  rather than resolved to the wrong `x`.
+  Two bounds make a pathological program a refusal rather than unbounded work —
+  rustc's own `recursion_limit` for a chain of expansions, and a per-file
+  expansion budget for a macro that multiplies instead of recursing — each
+  `BUSTY004` naming the macro; the numbers are in
+  `crates/busty-syntax/src/macro_rules.rs` and `BuiltinExpansion`, where a change
+  to one is a change to the other. Hygiene is the part this build does not have,
+  and it refuses where it would otherwise have to guess: an expansion whose
+  transcriber binds a local the invocation also writes is refused by name rather
+  than resolved to the wrong `x`.
 - **proc macros** are not. A proc-macro crate is a dylib linked against the
   sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.
   Kriday's ruling allows a **rustc host process**, which is the route
