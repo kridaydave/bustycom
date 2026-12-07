@@ -564,9 +564,9 @@ impl LlvmBackend {
         for block in &item.mir.blocks {
             for statement in &block.statements {
                 match statement {
-                    Statement::Assign(_, Rvalue::Index { .. }) | Statement::StoreIndex { .. } => {
-                        panics.push("index")
-                    }
+                    Statement::Assign(_, Rvalue::Index { .. })
+                    | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::StoreIndex { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
                         panics.push("end");
                         panics.push("order");
@@ -805,6 +805,10 @@ impl LlvmBackend {
                             "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 %{length}, 1\n"
                         ));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::ElementRef { base, index } => {
+                        let (element, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store ptr {element}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Index { base, index } => {
                         let (element, elem) = checked_element(item, base, index, &mut temps, &mut ir)?;

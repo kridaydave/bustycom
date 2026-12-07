@@ -153,8 +153,10 @@ pub enum TExprKind {
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it.
     ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, body: TBlock },
-    /// `for var in slice { body }`: `var` is a copy of each element.
-    ForSlice { var: LocalId, slice: Box<TExpr>, body: TBlock },
+    /// `for var in slice { body }`. `by_ref` says `var` is a pointer to each
+    /// element (a struct's binding, as rustc's is) rather than a copy of it (a
+    /// scalar's, which a copy reads the same and which this build has no `&T` for).
+    ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
     /// A call. `callee` is the template until the body is finalised, when the
@@ -2136,7 +2138,7 @@ impl<'a> Checker<'a> {
 
     /// Declare a `for` loop's binding in a scope of its own, so it is invisible
     /// after the loop, and push that scope while the body is checked.
-    fn open_loop_binding(&mut self, binding: &Option<(String, Span, bool)>, ty: Ty, span: Span) -> LocalId {
+    fn open_loop_binding(&mut self, binding: &Option<(String, Span, bool)>, ty: Ty, span: Span, honour_mut: bool) -> LocalId {
         let scope = self.next_scope;
         self.next_scope += 1;
         let local = match binding {
@@ -2144,7 +2146,7 @@ impl<'a> Checker<'a> {
                 self.locals.push(LocalDecl {
                     name: name.clone(),
                     ty,
-                    mutable: *mutable,
+                    mutable: honour_mut && *mutable,
                     param: false,
                     span,
                     scope,
@@ -2188,7 +2190,7 @@ impl<'a> Checker<'a> {
                 }
                 let start_ty = start.ty;
                 let end = self.coerce(span, start_ty, end)?;
-                let var = self.open_loop_binding(binding, var_ty, span);
+                let var = self.open_loop_binding(binding, var_ty, span, true);
                 TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
             _ => {
@@ -2215,8 +2217,18 @@ impl<'a> Checker<'a> {
                         return Err(());
                     }
                 };
-                let var = self.open_loop_binding(binding, elem.ty(), span);
-                TExprKind::ForSlice { var, slice: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                // rustc binds `&T`, not `T`: a struct's element is bound by
+                // reference so a write through the binding is refused exactly where
+                // rustc refuses it rather than landing in a copy of the element. A
+                // scalar element has no `&T` type in this build, and a copy of one
+                // reads the same; the binding is made immutable so an assignment to
+                // it cannot land in a copy and disappear.
+                let (var_ty, by_ref) = match elem {
+                    ElemTy::Adt(def) => (Ty::Ref { def, mutable: false }, true),
+                    other => (other.ty(), false),
+                };
+                let var = self.open_loop_binding(binding, var_ty, span, by_ref);
+                TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
         };
         self.loops.push(LoopInfo { broken: false, break_flags: None });

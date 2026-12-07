@@ -100,6 +100,8 @@ pub enum Rvalue {
     /// (a constant for an array, the fat pointer's second word for a slice) and
     /// is where the failure block and the panic call are emitted.
     Index { base: Place, index: Operand },
+    /// The address of `base[index]`, after the same bounds check a read makes.
+    ElementRef { base: Place, index: Operand },
     /// `&arr` as a slice: the array's address and its length.
     MakeSlice { place: Place, elem: ElemTy, len: u64 },
     /// `&arr[start..end]`: a subslice of an array or of another slice.
@@ -478,7 +480,7 @@ impl Builder {
             TExprKind::ForRange { var, start, end, inclusive, body } => {
                 self.lower_for_range(*var, start, end, *inclusive, body)
             }
-            TExprKind::ForSlice { var, slice, body } => self.lower_for_slice(*var, slice, body),
+            TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(self.place(place)));
@@ -687,7 +689,7 @@ impl Builder {
     /// `for x in slice`. The index is the loop's counter and each element is read
     /// into the binding; the read carries the same bounds check an `s[i]` would,
     /// so a loop cannot walk off the end even if the length changed underneath it.
-    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+    fn lower_for_slice(&mut self, var: busty_typeck::LocalId, slice: &TExpr, by_ref: bool, body: &TBlock) -> Result<Operand, ()> {
         let value = self.lower_expr(slice)?;
         let slice_local = self.temp(slice.ty);
         self.assign(slice_local, Rvalue::Use(value));
@@ -707,7 +709,12 @@ impl Builder {
         self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
         self.switch_to(body_bb);
         let element = self.temp(self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit));
-        self.assign(element, Rvalue::Index { base: slice_place, index: Operand::Copy(index) });
+        let value = match by_ref {
+            // The element's address, checked exactly as an index read is.
+            true => Rvalue::ElementRef { base: slice_place, index: Operand::Copy(index) },
+            false => Rvalue::Index { base: slice_place, index: Operand::Copy(index) },
+        };
+        self.assign(element, value);
         self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
         self.loops.push(LoopTarget { head: step, exit });
         self.lower_block(body, None)?;
@@ -902,7 +909,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place) => {
                             read.push(place.local)
                         }
-                        Rvalue::Index { base, index } => {
+                        Rvalue::Index { base, index } | Rvalue::ElementRef { base, index } => {
                             read.push(base.local);
                             read.extend(operand_local(index));
                         }
