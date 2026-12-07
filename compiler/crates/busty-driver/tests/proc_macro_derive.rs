@@ -186,7 +186,11 @@ fn an_expansion_that_does_not_parse_is_refused_with_the_parse_error() {
 }
 
 #[test]
-fn an_item_the_compiler_cannot_compile_names_the_macro_that_produced_it() {
+fn an_item_a_macro_produced_is_compiled_like_any_other() {
+    // The `Fields` derive answers with `struct Inner { x: u8 }`. The data layer
+    // compiles a named-field struct now, so the output is a real item the rest of
+    // the pipeline lowers — and `main` is the derive's own, which proves the
+    // derived item did not stop at being parseable.
     let dylib = common::fixture();
     let invocation = Invocation::new(
         "fields",
@@ -195,11 +199,7 @@ fn an_item_the_compiler_cannot_compile_names_the_macro_that_produced_it() {
     .with_extern("hello_derive", dylib)
     .with(&["--emit=metadata"]);
     let output = invocation.run();
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = invocation.stderr(&output);
-    assert!(stderr.contains("BUSTY002"), "{stderr}");
-    assert!(stderr.contains("`#[derive(Fields)]` from crate `hello_derive`"), "{stderr}");
-    assert!(stderr.contains("1 named field"), "{stderr}");
+    assert_eq!(output.status.code(), Some(0), "{}", invocation.stderr(&output));
 }
 
 #[test]

@@ -37,7 +37,7 @@ use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
-use busty_syntax::{BodyTree, Derive, Expand, ExprKind, FieldShape, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
+use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
 use busty_typeck::{build_coherence, check_body, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
@@ -1036,38 +1036,26 @@ fn expand_one(
 /// Why an item is refused, in the sentence the diagnostic carries: the item's
 /// kind, and the macro that produced it when a macro did.
 fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
-    let (what, detail) = match (&item.kind, &item.data) {
-        (busty_syntax::ItemKind::Fn, _)
-        | (busty_syntax::ItemKind::MacroDef, _)
-        | (busty_syntax::ItemKind::MacroCall, _) => return None,
-        (busty_syntax::ItemKind::Struct, ItemData::Struct(structure)) => {
-            let shape = if structure.generics > 0 || structure.where_clause {
-                "a generic `struct`".to_owned()
-            } else if structure.attrs > 0 {
-                "a `struct` with an attribute".to_owned()
-            } else if structure.fields != FieldShape::Unit {
-                structure.fields.describe()
-            } else {
-                return None;
-            };
-            // The refusal names the item kind first — `a `struct` item` is how the
-            // corpus's refusal table names this row — and the shape second, so a
-            // reader learns both what was met and why it is not compiled.
-            ("a `struct` item", Some(shape))
-        }
-        _ => (item.kind.describe(), None),
-    };
-    let refused = match (&item.origin, detail) {
-        (Some(origin), Some(detail)) => format!(
-            "{origin} produced {what}, which this build does not implement: {detail} is only compiled as a unit struct"
+    // The kinds this layer compiles: a function, a struct or enum in the shapes
+    // registration accepts, an inherent `impl`, and the macro items expansion has
+    // already answered for.
+    match item.kind {
+        busty_syntax::ItemKind::Fn
+        | busty_syntax::ItemKind::Struct
+        | busty_syntax::ItemKind::Enum
+        | busty_syntax::ItemKind::Impl
+        | busty_syntax::ItemKind::MacroDef
+        | busty_syntax::ItemKind::MacroCall => return None,
+        _ => {}
+    }
+    let what = item.kind.describe();
+    let refused = match &item.origin {
+        Some(origin) => format!(
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums and inherent impls"
         ),
-        (None, Some(detail)) => {
-            format!("{what} is not implemented in this build: {detail} is only compiled as a unit struct")
-        }
-        (Some(origin), None) => format!(
-            "{origin} produced {what}, which this build does not implement; only a function crate is compiled here"
+        None => format!(
+            "{what} is not implemented in this build; a crate here holds functions, structs, enums and inherent impls"
         ),
-        (None, None) => format!("{what} is not implemented in this build; only a function crate is compiled here"),
     };
     Some((item.span, refused))
 }
@@ -1709,12 +1697,22 @@ mod tests {
     /// never made by omission.
     #[test]
     fn a_struct_this_build_cannot_lay_out_is_refused_by_shape() {
+        // Every shape this layer compiles now: a named, tuple and unit struct all
+        // reach the item pass, and what is left for a refusal is a `struct` that
+        // cannot be laid out at all.
+        for source in [
+            "struct A { x: u8 }\nfn main() { println!(\"x\"); }",
+            "struct A(u8);\nfn main() { println!(\"x\"); }",
+            "struct A {}\nfn main() { println!(\"x\"); }",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Success, "{source}: {:?}", s.diags.items());
+        }
         for (source, named) in [
-            ("struct A { x: u8 }\nfn main() { println!(\"x\"); }", "1 named field"),
-            ("struct A(u8);\nfn main() { println!(\"x\"); }", "tuple `struct` with 1 field"),
-            ("struct A {}\nfn main() { println!(\"x\"); }", "empty braces"),
-            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic `struct`"),
-            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "`struct` with an attribute"),
+            ("struct A<T>(T);\nfn main() { println!(\"x\"); }", "generic"),
+            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "attribute"),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
@@ -1747,8 +1745,9 @@ mod tests {
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED));
-        assert!(first.message.contains("`trait` item"), "{}", first.message);
-        assert_eq!(s.store.counts().defs, 2, "the item still has its row in the store");
+        assert!(first.message.contains("`Greeting`"), "{}", first.message);
+        assert!(first.message.contains("none is linked"), "{}", first.message);
+        assert_eq!(s.store.counts().defs, 0, "the refusal lands in expansion, before any item is lowered");
     }
 
     /// A struct, an enum and an `impl` block go through every phase: each is a
