@@ -353,13 +353,19 @@ class GateTest(unittest.TestCase):
         committed["cases"][0]["kind"] = "error"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
-    def test_a_compiler_the_committed_scoreboard_did_not_use_fails_the_gate(self):
-        """The block publishes the compilers, and nothing else re-derives that line."""
+    def test_a_bustyc_the_committed_scoreboard_did_not_use_fails_the_gate(self):
+        """The compiler under test is built from this commit, so its identity must agree."""
         live = self.artifact([self.row("a")])
-        live["compilers"] = {"rustc": "rustc 1.96.1 (real)", "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)"}
         committed = self.artifact([self.row("a")])
-        committed["compilers"] = {"rustc": "rustc 1.0.0 (FAKE)", "bustyc": "rustc 9.9.9"}
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "rustc", "bustyc")
+        committed["compilers"]["bustyc"] = "rustc 9.9.9 (some other compiler)"
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "bustyc")
+
+    def test_a_different_reference_rustc_is_recorded_and_not_fatal(self):
+        """The scoreboard is written on one machine and gated on another; each case is re-derived."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["compilers"]["rustc"] = "rustc 1.100.1 (a newer reference)"
+        self.assertEqual(conformance.gate(live, committed, self.floor(live)), [])
 
     def test_a_rung_the_committed_scoreboard_does_not_hold_fails_the_gate(self):
         live = self.artifact([self.row("a")])

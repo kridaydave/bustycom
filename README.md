@@ -181,10 +181,12 @@ The floor exempts 1 named failure, and only while it fails *for the reason named
 an exemption whose case stops failing or starts failing another way.
 
 The corpus is `conformance/corpus` at sha256 `87ed48c379036c4e`, 31 cases, each one file: a header
-naming the behaviour the case demands, then the source. The two compilers are `bustyc` (which
-answers `rustc 1.99.0 (busty compiler 0.1.0)`) and `rustc 1.96.1 (31fca3adb 2026-06-26)`. Re-derived
-by `./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one
-edits, so no figure above is typed.
+naming the behaviour the case demands, then the source. This scoreboard was written with `bustyc`
+(which answers `rustc 1.99.0 (busty compiler 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`;
+the gate re-derives every case against whichever rustc it runs on and names a different reference in
+its own output rather than trusting the one recorded here. Re-derived by `./scripts/conformance.py`
+from `conformance/scoreboard.json` — which a run writes and no one edits, so no figure above is
+typed.
 
 <!-- /conformance:scoreboard -->
 

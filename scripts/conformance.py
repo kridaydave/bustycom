@@ -750,7 +750,9 @@ def render(artifact):
         lines.append("")
     lines.extend(textwrap.wrap(
         "The corpus is `%s` at sha256 `%s`, %d cases, each one file: a header naming the behaviour the case "
-        "demands, then the source. The two compilers are `bustyc` (which answers `%s`) and `%s`. Re-derived by "
+        "demands, then the source. This scoreboard was written with `bustyc` (which answers `%s`) against `%s`; "
+        "the gate re-derives every case against whichever rustc it runs on and names a different reference in "
+        "its own output rather than trusting the one recorded here. Re-derived by "
         "`./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one edits, so "
         "no figure above is typed."
         % (subject["corpus"], subject["sha256"][:16], subject["cases"],
@@ -879,11 +881,16 @@ def gate(artifact, committed, floor):
     if artifact["subject"].get("cases") != (committed.get("subject") or {}).get("cases"):
         problems.append("this run's subject is %s cases and the committed scoreboard's is %s: re-run `--write`"
                         % (artifact["subject"].get("cases"), (committed.get("subject") or {}).get("cases")))
-    for field in ("rustc", "bustyc"):
-        if (artifact["compilers"] or {}).get(field) != (committed.get("compilers") or {}).get(field):
-            problems.append("this run used %s %r and the committed scoreboard records %r: re-run `--write`"
-                            % (field, (artifact["compilers"] or {}).get(field),
-                               (committed.get("compilers") or {}).get(field)))
+    # The compiler under test is built from this commit, so its identity must agree.
+    # The reference rustc is a record, not a condition: every case's rustc-side
+    # expectation is re-derived on every run, and a case where the local rustc no
+    # longer does what the corpus says is `corpus-invalid`. A runner whose rustc
+    # differs is named in the gate's `reference` output instead of failing here,
+    # because the scoreboard is written on one machine and gated on another.
+    if (artifact["compilers"] or {}).get("bustyc") != (committed.get("compilers") or {}).get("bustyc"):
+        problems.append("this run used bustyc %r and the committed scoreboard records %r: re-run `--write`"
+                        % ((artifact["compilers"] or {}).get("bustyc"),
+                           (committed.get("compilers") or {}).get("bustyc")))
     if (artifact.get("gate") or {}) != (committed.get("gate") or {}):
         problems.append("the committed scoreboard's `gate` block does not match this run's floor: re-run `--write`")
     for verdict in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
@@ -1032,6 +1039,9 @@ def main(argv=None):
                 problems = gate(artifact, committed, floor)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems
+                reference = (committed.get("compilers") or {}).get("rustc")
+                live = (artifact["compilers"] or {}).get("rustc")
+                artifact["reference"] = {"recorded": reference, "live": live, "same": reference == live}
                 if args.text:
                     return report(not problems, problems, artifact, text=True)
                 print(json.dumps(artifact, indent=2))
