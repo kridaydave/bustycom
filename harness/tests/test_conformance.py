@@ -205,8 +205,10 @@ class CorpusTest(unittest.TestCase):
                 relative = case["path"].split("conformance/corpus/")[1]
                 target = os.path.join(corpus, os.path.dirname(relative))
                 os.makedirs(target, exist_ok=True)
+                with open(os.path.join(ROOT, case["path"]), "rb") as source:
+                    body = source.read()
                 with open(os.path.join(corpus, relative), "wb") as f:
-                    f.write(open(os.path.join(ROOT, case["path"]), "rb").read())
+                    f.write(body)
             _, before = conformance.load_corpus(corpus)
             victim = os.path.join(corpus, "items", "struct.rs")
             with open(victim) as f:
@@ -271,7 +273,14 @@ class CorpusTest(unittest.TestCase):
 
 
 class GateTest(unittest.TestCase):
-    """The live run against the committed scoreboard, row by row."""
+    """The live run against the committed scoreboard, row by row.
+
+    Every test here states the reason it expects, and derives its floor from the
+    rows it builds. A hard-coded floor was round 4's orange: with `min_passed: 2`
+    over one-row artifacts, `assertTrue(gate(...))` was satisfied by "1 cases pass
+    and the floor is 2", so the rule under test was never reached and deleting it
+    left the suite green.
+    """
 
     def artifact(self, rows):
         return {"subject": {"sha256": "abc", "cases": len(rows)},
@@ -284,24 +293,40 @@ class GateTest(unittest.TestCase):
         return {"case": case, "category": "slice", "kind": "pass", "verdict": verdict,
                 "rustc": dict(record), "busty": dict(record)}
 
-    def floor(self, min_passed=2):
-        return {"min_cases": 1, "min_passed": min_passed, "failed_exempt": []}
+    def floor(self, artifact, exempt=()):
+        """The floor a given artifact meets exactly, so nothing but the rule under test can fail."""
+        return {"min_cases": artifact["totals"]["cases"],
+                "min_passed": artifact["totals"]["passed"],
+                "failed_exempt": list(exempt)}
+
+    def assert_fails_with(self, problems, *fragments):
+        self.assertTrue(problems, "the gate passed a difference it is supposed to catch")
+        joined = "\n".join(problems)
+        for fragment in fragments:
+            self.assertIn(fragment, joined, problems)
 
     def test_a_matching_run_passes(self):
         live = self.artifact([self.row("a"), self.row("b")])
-        self.assertEqual(conformance.gate(live, live, self.floor()), [])
+        self.assertEqual(conformance.gate(live, live, self.floor(live)), [])
 
     def test_a_tampered_row_fails_even_with_the_totals_unmoved(self):
         live = self.artifact([self.row("a"), self.row("b")])
         committed = self.artifact([self.row("a", stdout="TAMPERED\n"), self.row("b")])
-        problems = conformance.gate(live, committed, self.floor())
-        self.assertTrue(any("a reads" in problem and "re-run `--write`" in problem for problem in problems), problems)
+        self.assertEqual(live["totals"], committed["totals"])
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads", "re-run `--write`")
+
+    def test_a_tampered_rendering_fails_even_when_its_hash_agrees(self):
+        """The published sentence is a column too: rewrite it and leave the sha alone."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
     def test_two_cases_swapping_verdicts_fails_with_the_totals_unmoved(self):
         live = self.artifact([self.row("a"), self.row("b", verdict="refused")])
         committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
         self.assertEqual(live["totals"], committed["totals"])
-        self.assertTrue(conformance.gate(live, committed, self.floor()))
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads", "b reads")
 
     def test_a_false_rustc_column_fails_the_gate(self):
         """The row is both compilers: the first fingerprint compared the busty half only."""
@@ -309,14 +334,20 @@ class GateTest(unittest.TestCase):
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["rustc"]["stdout_sha256"] = hashlib.sha256(b"TAMPERED-RUSTC\n").hexdigest()
         committed["cases"][0]["rustc"]["exit"] = 42
-        self.assertTrue(conformance.gate(live, committed, self.floor()))
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
-    def test_a_category_or_kind_that_moved_fails_the_gate(self):
+    def test_a_category_that_moved_fails_the_gate(self):
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
         committed["cases"][0]["category"] = "items"
         committed["categories"] = conformance.derive_categories(committed["cases"])
-        self.assertTrue(conformance.gate(live, committed, self.floor()))
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "category table")
+
+    def test_a_kind_that_moved_fails_the_gate(self):
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["kind"] = "error"
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
     def test_a_case_the_reference_compiler_no_longer_meets_is_not_a_write(self):
         rows = [self.row("a"), {"case": "b", "category": "errors", "kind": "error",
@@ -325,8 +356,88 @@ class GateTest(unittest.TestCase):
                                 "rustc": {"status": "refused", "code": "E0277", "stdout": None, "exit": None},
                                 "busty": {"status": "refused", "code": "E0580", "stdout": None, "exit": None}}]
         live = self.artifact(rows)
-        problems = conformance.gate(live, live, {"min_cases": 1, "min_passed": 1, "failed_exempt": []})
-        self.assertTrue(any("corpus decision" in problem for problem in problems), problems)
+        problems = conformance.gate(live, live, self.floor(live, [{"case": "b", "reason": "corpus-invalid",
+                                                                  "why": "test"}]))
+        self.assert_fails_with(problems, "corpus decision")
+
+
+class ArtifactTest(unittest.TestCase):
+    """The artifact re-derives from its rows and from floor.json, not from itself."""
+
+    def artifact(self):
+        with open(ARTIFACT) as f:
+            return json.load(f)
+
+    def page(self):
+        with open(PAGE) as f:
+            return f.read()
+
+    def floor(self):
+        with open(os.path.join(ROOT, "conformance", "floor.json")) as f:
+            return json.load(f)
+
+    def test_a_published_rung_that_moves_fails_the_check(self):
+        artifact = self.artifact()
+        artifact["gate"]["min_passed"] -= 1
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("min_passed" in problem for problem in problems), problems)
+
+    def test_a_published_exemption_that_moves_fails_the_check(self):
+        """The list the page prints is the floor's, not a field of the artifact."""
+        artifact = self.artifact()
+        artifact["gate"]["failed_exempt"] = []
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("exemptions" in problem for problem in problems), problems)
+
+    def test_a_pass_split_that_does_not_add_up_fails_the_check(self):
+        artifact = self.artifact()
+        artifact["totals"]["passed_behaviour"] += 1
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("behaviour" in problem for problem in problems), problems)
+
+    def test_a_total_that_moves_fails_the_check(self):
+        artifact = self.artifact()
+        artifact["totals"]["refused"] -= 1
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("refused" in problem for problem in problems), problems)
+
+    def test_a_category_table_that_moves_fails_the_check(self):
+        artifact = self.artifact()
+        artifact["categories"][0]["passed"] += 1
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("category table" in problem for problem in problems), problems)
+
+    def test_an_artifact_row_that_is_not_a_row_is_exit_4(self):
+        for mutator in (lambda a: a["totals"].pop("passed"),
+                        lambda a: a["totals"].__setitem__("passed", "10"),
+                        lambda a: a["cases"][0].__setitem__("kind", "wat"),
+                        lambda a: a["cases"][0].pop("verdict")):
+            artifact = self.artifact()
+            mutator(artifact)
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(artifact, f)
+                path = f.name
+            try:
+                result = run("--check", "--artifact", path)
+            finally:
+                os.unlink(path)
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+
+    def test_a_gate_block_that_is_not_a_gate_block_is_exit_4(self):
+        """`--gate` reads the committed scoreboard too, and must reject a broken one the same way."""
+        artifact = self.artifact()
+        artifact["gate"].pop("min_cases")
+        with tempfile.TemporaryDirectory() as corpus:
+            os.makedirs(os.path.join(corpus, "slice"))
+            shutil.copy(os.path.join(CORPUS, "slice", "hello.rs"), os.path.join(corpus, "slice", "hello.rs"))
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(artifact, f)
+                path = f.name
+            try:
+                result = run("--gate", "--artifact", path, "--corpus", corpus)
+            finally:
+                os.unlink(path)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
 
 
 class VerdictTest(unittest.TestCase):

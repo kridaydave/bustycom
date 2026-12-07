@@ -100,17 +100,30 @@ class CaseError(Exception):
 # --- the corpus -------------------------------------------------------------
 
 
-def parse_value(raw):
-    if raw.startswith('"'):
-        try:
-            return json.loads(raw)
-        except ValueError as e:
-            raise CaseError("a quoted header value is not a JSON string: %r (%s)" % (raw, e))
-    if raw in ("true", "false"):
-        return raw == "true"
-    if re.fullmatch(r"-?\d+", raw):
-        return int(raw)
-    return raw
+def parse_value(key, raw):
+    """A header value, typed by its key.
+
+    Every key but `exit` is a quoted JSON string, because the header is the whole
+    contract and a bare token would be a second, looser syntax nobody documents.
+    A quoted string also has to be UTF-8-encodable: the escape for U+D800 is legal JSON and not
+    a byte any program can print.
+    """
+    if not raw.startswith('"'):
+        if key == "exit" and re.fullmatch(r"-?\d+", raw):
+            return int(raw)
+        raise CaseError("`%s` must be a quoted JSON string, not %r" % (key, raw))
+    try:
+        value = json.loads(raw)
+    except ValueError as e:
+        raise CaseError("a quoted header value is not a JSON string: %r (%s)" % (raw, e))
+    if not isinstance(value, str):
+        raise CaseError("`%s` must be a JSON string, not %r" % (key, value))
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CaseError("`%s` is not UTF-8-encodable: %r is legal JSON and not a string any program can print"
+                        % (key, value))
+    return value
 
 
 def repo_path(path):
@@ -147,7 +160,7 @@ def parse_case(path):
             raise CaseError("%s line %d: `%s` is not a case key (%s)"
                             % (os.path.relpath(path, ROOT), i + 1, key, ", ".join(CASE_KEYS)))
         try:
-            header[key] = parse_value(value.strip())
+            header[key] = parse_value(key, value.strip())
         except CaseError as e:
             raise CaseError("%s line %d: %s" % (os.path.relpath(path, ROOT), i + 1, e))
     if body_start is None:
@@ -569,6 +582,16 @@ def require_artifact(artifact):
     totals = artifact.get("totals")
     if not isinstance(totals, dict) or not isinstance(totals.get("cases"), int) or totals["cases"] < 1:
         raise NoArtifact("conformance/scoreboard.json records no case: a scoreboard of nothing is not a result")
+    for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
+                  "passed_promoted"):
+        if not isinstance(totals.get(field), int) or totals[field] < 0:
+            raise NoArtifact("conformance/scoreboard.json's totals carry no integer `%s`: %r" % (field, totals.get(field)))
+    gate = artifact.get("gate")
+    if not isinstance(gate, dict) or not isinstance(gate.get("min_cases"), int) \
+            or not isinstance(gate.get("min_passed"), int) or not isinstance(gate.get("ok"), bool) \
+            or not isinstance(gate.get("failed_exempt"), list):
+        raise NoArtifact("conformance/scoreboard.json carries no `gate` block with two integer rungs, an `ok` "
+                         "and an exemption list: %r" % (gate,))
     if not isinstance(artifact.get("cases"), list) or not artifact["cases"]:
         raise NoArtifact("conformance/scoreboard.json carries no case row: a scoreboard of nothing is not a result")
     for row in artifact["cases"]:
@@ -576,6 +599,8 @@ def require_artifact(artifact):
             raise NoArtifact("conformance/scoreboard.json carries a row that is not a case row: %r" % (row,))
         if row["verdict"] not in VERDICTS:
             raise NoArtifact("conformance/scoreboard.json carries a row with verdict %r" % (row["verdict"],))
+        if row["kind"] not in KINDS:
+            raise NoArtifact("conformance/scoreboard.json carries a row with kind %r" % (row["kind"],))
     return artifact
 
 
@@ -781,6 +806,9 @@ def check(page_text, artifact, corpus=CORPUS, floor=None):
         if published_gate.get(field) != floor.get(field):
             problems.append("the artifact publishes `%s` = %r and conformance/floor.json says %r"
                             % (field, published_gate.get(field), floor.get(field)))
+    if sorted(published_gate.get("failed_exempt") or []) != expected_gate["failed_exempt"]:
+        problems.append("the artifact publishes the exemptions %r and conformance/floor.json holds %r"
+                        % (sorted(published_gate.get("failed_exempt") or []), expected_gate["failed_exempt"]))
     if published_gate.get("ok") != expected_gate["ok"]:
         problems.append("the artifact says the floor is %s and re-deriving it from the rows says %s"
                         % ("met" if published_gate.get("ok") else "unmet",
@@ -868,7 +896,9 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
     if mutations_caught is not None:
         out["mutations_caught"] = mutations_caught
     if text:
-        print(("ok" if ok else "FAILED") + (" — " + "; ".join(problems[:3]) if problems else ""))
+        # The summary names the first problem; the loop below prints it with the rest,
+        # so a failure reads once.
+        print(("ok" if ok else "FAILED") + (" — " + problems[0] if problems else ""))
         if artifact is not None:
             totals = artifact["totals"]
             print("%d cases: %d passed, %d refused, %d failed" % (
@@ -952,7 +982,7 @@ def main(argv=None):
                 # rows, the subject digest and the compiler block, not only the verdict.
                 # A reviewer is told to open it before the code, and a verdict with no
                 # rows is a claim nothing in it can be checked against.
-                committed = load_json(args.artifact, "conformance/scoreboard.json")
+                committed = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
                 problems = gate(artifact, committed, floor)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems
@@ -977,9 +1007,12 @@ def main(argv=None):
         artifact = require_artifact(load_json(args.artifact, "conformance/scoreboard.json"))
         floor = load_floor(args.floor)
         artifact.setdefault("gate", gate_of(floor, artifact["totals"], artifact["cases"]))
-        with open(args.page) as f:
-            page = f.read()
-        problems = check(page, artifact, args.corpus)
+        try:
+            with open(args.page) as f:
+                page = f.read()
+        except OSError as e:
+            return report(False, ["%s: %s" % (args.page, e)], text=args.text)
+        problems = check(page, artifact, args.corpus, floor)
         if problems:
             return report(False, problems, artifact, text=args.text)
         if args.mutate:

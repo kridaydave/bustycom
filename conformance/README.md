@@ -35,6 +35,16 @@ value that is not a JSON string are errors too.
 | `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
 | `notes` | no | a sentence for the reader; never read by the rig |
 
+Every value but `exit` is a quoted JSON string — a bare token is an error, not a
+second looser syntax — and `exit` is a bare integer. A quoted value has to be
+UTF-8-encodable: `"\uD800"` is legal JSON and not a string any program can print.
+
+Every case is built as `edition = "2024"`, in the dev profile, with no other flags.
+The corpus cannot say otherwise yet: an `edition` key is not in the format, and the
+edition a case's recorded stdout and exit were taken under is part of the contract
+rather than a detail. When a case needs another edition, that is a new key and a new
+line here, not an override buried in the runner.
+
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
@@ -61,10 +71,17 @@ value that is not a JSON string are errors too.
 | `refused` | busty stopped with a coded diagnostic and emitted nothing, so nothing was claimed |
 | `failed` | a miscompile, a crash, a wrong output, or a refusal a build system cannot read |
 
-Every `failed` carries a `reason`. `mismatch`, `wrong-code`, `silent-accept`,
-`code-divergence` and `nocode` are compiler defects. `corpus-invalid` is a defect in
-the case itself — rustc did not do what the header says — and it is checked on every
-run, so the corpus cannot quietly record a wrong expectation.
+Every `failed` carries a `reason`:
+
+| reason | whose defect it is |
+|---|---|
+| `mismatch`, `wrong-code`, `silent-accept`, `code-divergence` | the compiler's |
+| `nocode` | the compiler's — it stopped with no diagnostic a build system can read |
+| `corpus-invalid` | the case's: rustc did not do what the header says |
+| `timeout`, `unavailable`, `unrunnable` | neither: the build or the program did not finish, or cargo was not there |
+
+`corpus-invalid` is checked on every run, so the corpus cannot quietly record a wrong
+expectation, and the gate refuses to treat a `--write` as the fix for it.
 
 ## The floor
 
