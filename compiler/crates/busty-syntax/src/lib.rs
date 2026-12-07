@@ -104,11 +104,122 @@ pub enum ItemData {
     Enum(EnumTree),
     Trait(TraitTree),
     Impl(ImplTree),
+    /// A `mod` item: its name, its items when it is written inline, and nothing
+    /// when it is `mod name;` — that form's items are the file the driver loads,
+    /// which it splices into this tree before resolution sees it, so one walk
+    /// over the items covers both spellings.
+    Mod(ModTree),
+    /// A `use` declaration, flattened to one leaf per path it brings in.
+    Use(UseTree),
     /// An item-level macro invocation, with the path it names: a refusal has to say
     /// which macro it met, not that it met "a macro".
     Macro(String),
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
+}
+
+/// How visible an item or a field is, as written.
+///
+/// `pub(self)` is private and a bare item is private, but the two are kept apart
+/// because a reader of a diagnostic wants the spelling the source used.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Vis {
+    #[default]
+    Private,
+    Public,
+    Crate,
+    Super,
+    SelfOnly,
+    /// `pub(in path)`: carried with its path so the refusal quotes it.
+    In(String),
+}
+
+impl Vis {
+    /// The restriction an item's visibility puts on its own subtree: what
+    /// `pub(self)` and no modifier mean is "this module and its descendants".
+    pub fn is_public(&self) -> bool {
+        matches!(self, Vis::Public)
+    }
+
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Vis::Private | Vis::SelfOnly => "private",
+            Vis::Public => "public",
+            Vis::Crate => "pub(crate)",
+            Vis::Super => "pub(super)",
+            Vis::In(_) => "pub(in …)",
+        }
+    }
+}
+
+/// One `mod` item.
+#[derive(Clone, Debug)]
+pub struct ModTree {
+    pub name: String,
+    pub name_span: Span,
+    /// The items written between its braces, for `mod name { … }`. `None` for
+    /// `mod name;`, whose items are another file's: the driver reads that file
+    /// and fills this in, so the resolver never has to know which spelling it
+    /// came from.
+    pub items: Option<Vec<ItemTree>>,
+    /// The file the items came from, for a `mod name;` the driver loaded: it is
+    /// what a duplicate-file refusal names.
+    pub file: Option<String>,
+    pub visibility: Vis,
+    pub attrs: usize,
+}
+
+/// One `use` declaration, as the leaves it imports. A nested group
+/// (`use a::{b, c::{d, e as f}};`) is the same list as the long spelling: a
+/// prefix and the leaves under it, so the resolver has one shape to walk.
+#[derive(Clone, Debug)]
+pub struct UseTree {
+    pub leaves: Vec<UseLeaf>,
+    pub visibility: Vis,
+    pub attrs: usize,
+}
+
+/// One path a `use` brings into scope: the segments as written (with `crate`,
+/// `self` and `super` as their own segments), an alias when one is written, and
+/// whether the leaf is a glob.
+#[derive(Clone, Debug)]
+pub struct UseLeaf {
+    pub segments: Vec<String>,
+    pub leading_colon: bool,
+    pub alias: Option<String>,
+    pub glob: bool,
+    pub span: Span,
+}
+
+impl UseLeaf {
+    /// How a diagnostic spells this leaf: `crate::shapes::Point as P`.
+    pub fn describe(&self) -> String {
+        let mut text = String::new();
+        if self.leading_colon {
+            text.push_str("::");
+        }
+        text.push_str(&self.segments.join("::"));
+        if self.glob {
+            if !self.segments.is_empty() {
+                text.push_str("::");
+            }
+            text.push('*');
+        }
+        if let Some(alias) = &self.alias {
+            text.push_str(" as ");
+            text.push_str(alias);
+        }
+        text
+    }
+
+    /// The name this leaf binds, when it binds one: its alias, else its last
+    /// segment. `None` for a glob, which binds whatever it finds.
+    pub fn binding(&self) -> Option<&str> {
+        if self.glob {
+            return None;
+        }
+        self.alias.as_deref().or_else(|| self.segments.last().map(String::as_str))
+    }
 }
 
 /// A struct or an enum's shape: named fields, tuple fields, or none.
@@ -127,6 +238,9 @@ pub struct FieldTree {
     pub index: u32,
     pub ty: TySrc,
     pub span: Span,
+    /// `pub x: i32` is readable from another module; a field with no modifier is
+    /// not, and reading one is rustc's E0616.
+    pub visibility: Vis,
 }
 
 impl FieldTree {
@@ -203,8 +317,9 @@ pub struct StructTree {
     pub generics: GenericsTree,
     pub where_clause: bool,
     pub attrs: usize,
-    /// `pub`, unused by this compiler: there is no second crate to see it from.
-    pub visibility: bool,
+    /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
+    /// access site outside this module.
+    pub visibility: Vis,
     /// Every `#[derive(…)]` on the item, in source order.
     pub derives: Vec<Derive>,
     /// The item's tokens with its `#[derive]` attributes removed — the input
@@ -231,9 +346,9 @@ pub struct EnumTree {
     pub generics: GenericsTree,
     pub where_clause: bool,
     pub attrs: usize,
-    /// A variant with fields and an explicit discriminant is refused (rustc's
-    /// E0732); the flag is carried so that is a named refusal.
-    pub visibility: bool,
+    /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
+    /// access site outside this module.
+    pub visibility: Vis,
     pub derives: usize,
 }
 
@@ -318,7 +433,14 @@ pub enum TySrc {
     Bool,
     /// A path this crate might declare: `Point`, `Shape`. Whether it is declared
     /// is registration's question, and a name it does not find is rustc's E0412.
+    ///
+    /// A single segment only: [`TySrc::Named`] is what a bare name is, and a
+    /// qualified type is [`TySrc::Path`], so nothing downstream has to split a
+    /// name on `::` to find out which it read.
     Named(String),
+    /// A qualified type: `shapes::Point`, `crate::shapes::Point`. Resolution walks
+    /// it from the module the item is in.
+    Path(Vec<String>),
     /// A type constructor applied to arguments: `Pair<i32>`, `Wrap<T>`. The
     /// arguments are types too, so a parameter inside one is a parameter.
     App { name: String, args: Vec<TySrc> },
@@ -337,6 +459,7 @@ impl TySrc {
             TySrc::Float(float) => format!("the type `{}`", float.name()),
             TySrc::Bool => "the type `bool`".to_owned(),
             TySrc::Named(name) => format!("the type `{name}`"),
+            TySrc::Path(segments) => format!("the type `{}`", segments.join("::")),
             TySrc::App { name, args } => {
                 let args: Vec<String> = args.iter().map(|arg| arg.describe()).collect();
                 format!("the type `{name}<{}>`", args.join(", "))
@@ -362,6 +485,9 @@ pub struct ParamTree {
 pub struct FnTree {
     pub name: String,
     pub name_span: Span,
+    /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
+    /// access site outside the module it is declared in.
+    pub visibility: Vis,
     /// The receiver, for a method. `self` is a parameter in the body and a
     /// position in the ABI, but it is not one of [`FnTree::params`]: a call
     /// through method syntax never names it.
@@ -850,7 +976,11 @@ impl Frontend for SynFrontend {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
                 let items = ast.items.iter().map(|item| item_tree(item, &lines, file)).collect();
-                Some(ParsedFile { file, items, attrs: ast.attrs.len() })
+                // A doc comment is an inner attribute to `syn` (`#![doc = "…"]`)
+                // and decides nothing: `//!` at the top of a file is documentation,
+                // not a `#![no_std]`. Only the attributes that change what the file
+                // means are counted.
+                Some(ParsedFile { file, items, attrs: ast.attrs.iter().filter(|attr| !attr.path().is_ident("doc")).count() })
             }
             Err(err) => {
                 let start = err.span().start();
@@ -916,7 +1046,7 @@ impl<'a> LineIndex<'a> {
 
 #[cfg(feature = "syn-frontend")]
 fn fn_tree<S: SpanSource>(f: &syn::ItemFn, lines: &S, file: FileId) -> FnTree {
-    fn_tree_of_sig(&f.sig, &f.attrs, &f.block, lines, file)
+    fn_tree_of_sig(&f.sig, &f.attrs, vis_of(&f.vis), &f.block, lines, file)
 }
 
 /// One function's tree, from a signature and a body. It is shared by a free
@@ -926,6 +1056,7 @@ fn fn_tree<S: SpanSource>(f: &syn::ItemFn, lines: &S, file: FileId) -> FnTree {
 fn fn_tree_of_sig<S: SpanSource>(
     sig: &syn::Signature,
     attrs: &[syn::Attribute],
+    visibility: Vis,
     block: &syn::Block,
     lines: &S,
     file: FileId,
@@ -951,6 +1082,7 @@ fn fn_tree_of_sig<S: SpanSource>(
     FnTree {
         name: sig.ident.to_string(),
         name_span: lines.span_of(sig.ident.span(), file),
+        visibility,
         receiver,
         params,
         ret: match &sig.output {
@@ -997,6 +1129,7 @@ fn fields_tree<S: SpanSource>(fields: &syn::Fields, lines: &S, file: FileId) -> 
                     index: index as u32,
                     ty: ty_src(&field.ty),
                     span: lines.span_of(field.span(), file),
+                    visibility: vis_of(&field.vis),
                 })
                 .collect(),
         ),
@@ -1011,6 +1144,7 @@ fn fields_tree<S: SpanSource>(fields: &syn::Fields, lines: &S, file: FileId) -> 
                     index: index as u32,
                     ty: ty_src(&field.ty),
                     span: lines.span_of(field.span(), file),
+                    visibility: vis_of(&field.vis),
                 })
                 .collect(),
         ),
@@ -1086,6 +1220,8 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> 
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, spans, file)),
             syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, spans, file)),
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, spans, file)),
+            syn::Item::Mod(m) => ItemData::Mod(mod_tree(m, spans, file)),
+            syn::Item::Use(u) => ItemData::Use(use_tree(u, spans, file)),
             syn::Item::Macro(m) => ItemData::Macro(
                 m.mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
             ),
@@ -1194,7 +1330,7 @@ fn struct_tree<S: SpanSource>(s: &syn::ItemStruct, lines: &S, file: FileId) -> S
         generics: generics_tree(&s.generics, lines, file),
         where_clause: s.generics.where_clause.is_some(),
         attrs,
-        visibility: matches!(s.vis, syn::Visibility::Public(_) | syn::Visibility::Restricted(_)),
+        visibility: vis_of(&s.vis),
         derives,
         input,
     }
@@ -1222,7 +1358,7 @@ fn enum_tree<S: SpanSource>(e: &syn::ItemEnum, lines: &S, file: FileId) -> EnumT
         generics: generics_tree(&e.generics, lines, file),
         where_clause: e.generics.where_clause.is_some(),
         attrs: e.attrs.len(),
-        visibility: matches!(e.vis, syn::Visibility::Public(_) | syn::Visibility::Restricted(_)),
+        visibility: vis_of(&e.vis),
         derives: derives(&e.attrs),
     }
 }
@@ -1254,7 +1390,7 @@ fn trait_tree<S: SpanSource>(item: &syn::ItemTrait, lines: &S, file: FileId) -> 
                     stmts: Vec::new(),
                 });
                 methods.push(TraitMethodTree {
-                    f: fn_tree_of_sig(&function.sig, &function.attrs, &block, lines, file),
+                    f: fn_tree_of_sig(&function.sig, &function.attrs, Vis::Public, &block, lines, file),
                     has_default,
                 });
             }
@@ -1290,7 +1426,10 @@ fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> I
     for item in &block.items {
         match item {
             syn::ImplItem::Fn(function) => {
-                methods.push(fn_tree_of_sig(&function.sig, &function.attrs, &function.block, lines, file));
+                // A method's visibility is the impl's: rustc reads `pub` on a
+                // method of an inherent impl as legal and meaningless, and
+                // resolution never looks a method up by module name.
+                methods.push(fn_tree_of_sig(&function.sig, &function.attrs, vis_of(&function.vis), &function.block, lines, file));
             }
             syn::ImplItem::Const(constant) => consts.push(const_tree(constant, lines, file)),
             // A `type` or a macro in an impl block: counted so the refusal names
@@ -1319,10 +1458,9 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             let Some(segment) = path.path.segments.first() else {
                 return TySrc::Unsupported("a type of an unnamed path".to_owned());
             };
-            // A qualified path (`std::i32`) is a type this compiler does not have,
-            // and it is carried whole so the refusal quotes what the source wrote
-            // rather than its first segment.
-            if path.path.segments.len() != 1 {
+            if path.path.segments.iter().skip(1).any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+                // `a::B<i32>`: an argument list on a segment that is not the name
+                // itself, which no shape here applies.
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
             let name = segment.ident.to_string();
@@ -1337,10 +1475,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                                 // A lifetime, an associated-type binding or a const
                                 // argument: a type this build does not have, carried
                                 // whole so the refusal quotes it.
-                                return TySrc::Unsupported(format!(
-                                    "the type `{}`",
-                                    quote::quote!(#ty)
-                                ));
+                                return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
                             }
                         }
                     }
@@ -1349,7 +1484,18 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 _ => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             };
             if let Some(args) = args {
+                // A constructor is one name applied to arguments: a qualified
+                // constructor (`a::B<i32>`) is not a shape this build applies.
+                if path.path.segments.len() != 1 || path.path.leading_colon.is_some() {
+                    return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+                }
                 return TySrc::App { name, args };
+            }
+            // `a::b::c` is a qualified type; resolution walks it from the module
+            // the item is declared in. One segment is a bare name, and a leading
+            // `::` makes even one segment a path this build does not resolve.
+            if path.path.segments.len() > 1 || path.path.leading_colon.is_some() {
+                return TySrc::Path(path_segments(&path.path));
             }
             if let Some(int) = IntTy::from_name(&name) {
                 return TySrc::Int(int);
@@ -1374,6 +1520,107 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             of: Box::new(ty_src(&reference.elem)),
         },
         _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+    }
+}
+
+/// How visible an item is, as written. `pub(in path)` keeps its path so the
+/// refusal quotes what the source said rather than "a restricted visibility".
+#[cfg(feature = "syn-frontend")]
+fn vis_of(vis: &syn::Visibility) -> Vis {
+    match vis {
+        syn::Visibility::Inherited => Vis::Private,
+        syn::Visibility::Public(_) => Vis::Public,
+        syn::Visibility::Restricted(restricted) => {
+            let segments: Vec<String> = restricted.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            match segments.as_slice() {
+                [one] if one == "crate" => Vis::Crate,
+                [one] if one == "super" => Vis::Super,
+                [one] if one == "self" => Vis::SelfOnly,
+                _ => Vis::In(segments.join("::")),
+            }
+        }
+    }
+}
+
+/// One `mod` item. An inline body's items are parsed here, recursively, so the
+/// resolver sees one tree whichever spelling the source used.
+#[cfg(feature = "syn-frontend")]
+fn mod_tree<S: SpanSource>(m: &syn::ItemMod, lines: &S, file: FileId) -> ModTree {
+    ModTree {
+        name: m.ident.to_string(),
+        name_span: lines.span_of(m.ident.span(), file),
+        items: m
+            .content
+            .as_ref()
+            .map(|(_, items)| items.iter().map(|item| item_tree(item, lines, file)).collect()),
+        file: None,
+        visibility: vis_of(&m.vis),
+        attrs: m.attrs.len(),
+    }
+}
+
+/// One `use` declaration, flattened to a leaf per path. A nested group is the
+/// same list of full paths, so `use a::{b, c::{d, e as f}};` is four leaves with
+/// the prefixes already joined.
+#[cfg(feature = "syn-frontend")]
+fn use_tree<S: SpanSource>(u: &syn::ItemUse, lines: &S, file: FileId) -> UseTree {
+    let mut leaves = Vec::new();
+    let leading_colon = u.leading_colon.is_some();
+    let mut prefix = Vec::new();
+    flatten_use(&u.tree, leading_colon, &mut prefix, lines, file, &mut leaves);
+    UseTree { leaves, visibility: vis_of(&u.vis), attrs: u.attrs.len() }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn flatten_use<S: SpanSource>(
+    tree: &syn::UseTree,
+    leading_colon: bool,
+    prefix: &mut Vec<String>,
+    lines: &S,
+    file: FileId,
+    out: &mut Vec<UseLeaf>,
+) {
+    use syn::spanned::Spanned;
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            flatten_use(&path.tree, leading_colon, prefix, lines, file, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            prefix.push(name.ident.to_string());
+            out.push(UseLeaf {
+                segments: prefix.clone(),
+                leading_colon,
+                alias: None,
+                glob: false,
+                span: lines.span_of(name.ident.span(), file),
+            });
+            prefix.pop();
+        }
+        syn::UseTree::Rename(rename) => {
+            prefix.push(rename.ident.to_string());
+            out.push(UseLeaf {
+                segments: prefix.clone(),
+                leading_colon,
+                alias: Some(rename.rename.to_string()),
+                glob: false,
+                span: lines.span_of(rename.rename.span(), file),
+            });
+            prefix.pop();
+        }
+        syn::UseTree::Glob(glob) => out.push(UseLeaf {
+            segments: prefix.clone(),
+            leading_colon,
+            alias: None,
+            glob: true,
+            span: lines.span_of(glob.star_token.span(), file),
+        }),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                flatten_use(item, leading_colon, prefix, lines, file, out);
+            }
+        }
     }
 }
 
@@ -1556,6 +1803,20 @@ fn expr_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTr
     built
 }
 
+/// A path's segments as this layer carries them: a leading `::` is kept as a
+/// `"::"` segment, because `::a::f` names an external crate's `a` and never this
+/// crate's own module of that name. Dropping the colon would resolve a path rustc
+/// refuses to resolve.
+#[cfg(feature = "syn-frontend")]
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::with_capacity(path.segments.len() + 1);
+    if path.leading_colon.is_some() {
+        segments.push("::".to_owned());
+    }
+    segments.extend(path.segments.iter().map(|segment| segment.ident.to_string()));
+    segments
+}
+
 #[cfg(feature = "syn-frontend")]
 fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use quote::ToTokens;
@@ -1579,7 +1840,6 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
-            let mut segments = Vec::with_capacity(path.path.segments.len());
             for segment in path.path.segments.iter() {
                 if !matches!(segment.arguments, syn::PathArguments::None) {
                     return ExprTree {
@@ -1587,8 +1847,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                         kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
                     };
                 }
-                segments.push(segment.ident.to_string());
             }
+            let segments = path_segments(&path.path);
             match segments.is_empty() {
                 true => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
                 false => ExprKind::Path { segments, span },
@@ -1607,7 +1867,6 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
         }
         syn::Expr::Struct(literal) => {
-            let mut segments = Vec::with_capacity(literal.path.segments.len());
             for segment in literal.path.segments.iter() {
                 if !matches!(segment.arguments, syn::PathArguments::None) {
                     return ExprTree {
@@ -1615,8 +1874,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                         kind: ExprKind::Unsupported(format!("the type `{}`", quote::quote!(#literal.path))),
                     };
                 }
-                segments.push(segment.ident.to_string());
             }
+            let segments = path_segments(&literal.path);
             if literal.rest.is_some() {
                 return ExprTree {
                     span,
@@ -1701,12 +1960,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         }
         syn::Expr::Call(call) => {
             let callee = match call.func.as_ref() {
+                // A call's callee is any path this layer can resolve: `f`,
+                // `Point::new`, `shapes::area`, `crate::shapes::area`.
                 syn::Expr::Path(path)
                     if path.qself.is_none()
-                        && (1..=2).contains(&path.path.segments.len())
+                        && !path.path.segments.is_empty()
                         && path.path.segments.iter().all(|seg| matches!(seg.arguments, syn::PathArguments::None)) =>
                 {
-                    path.path.segments.iter().map(|seg| seg.ident.to_string()).collect()
+                    path_segments(&path.path)
                 }
                 other => {
                     return ExprTree {
@@ -1890,13 +2151,13 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
         // build does not have. It is read as a variant and refused later if it is
         // not one.
         syn::Pat::Path(path) if path.qself.is_none() => PatTree::Variant {
-            path: path.path.segments.iter().map(|seg| seg.ident.to_string()).collect(),
+            path: path_segments(&path.path),
             path_span: lines.span_of(path.span(), file),
             args: Vec::new(),
             parens: false,
         },
         syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => PatTree::Variant {
-            path: tuple.path.segments.iter().map(|seg| seg.ident.to_string()).collect(),
+            path: path_segments(&tuple.path),
             path_span: lines.span_of(tuple.path.span(), file),
             args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             parens: true,

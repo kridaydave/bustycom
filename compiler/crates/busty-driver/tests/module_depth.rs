@@ -1,0 +1,161 @@
+//! The `mod` file chain bound, pinned so the number cannot move silently.
+//!
+//! `MAX_MODULE_DEPTH` is a divergence from rustc — a 66-file chain is ordinary code
+//! that rustc builds — so the divergence is named in
+//! `compiler/corpus/README.md` and the number itself is a fact here: at the bound
+//! the crate compiles, one file deeper it is refused under `BUSTY002`. A bound that
+//! drifts without this test failing is a bound nobody chose.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bustyc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustyc"))
+}
+
+/// A crate whose `main.rs` declares `mod m0;`, `m0.rs` declares `mod m1;`, … for
+/// `files` files in total. The last file declares nothing.
+fn chain(name: &str, files: usize) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bustyc-module-depth-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    std::fs::write(dir.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n")
+        .expect("the root file");
+    // A module file looks in a directory named after its stem, so each level is one
+    // directory deeper: `m0.rs` declares `mod m1;` and finds `m0/m1.rs`.
+    let mut at = dir.clone();
+    for level in 1..files {
+        let last = level + 1 == files;
+        let body = if last {
+            "pub fn leaf() {}\n".to_owned()
+        } else {
+            format!("mod m{level};\n\npub fn leaf() {{\n    m{level}::leaf();\n}}\n")
+        };
+        std::fs::write(at.join(format!("m{}.rs", level - 1)), body).expect("a file in the chain");
+        at = at.join(format!("m{}", level - 1));
+        std::fs::create_dir_all(&at).expect("a module directory");
+    }
+    dir
+}
+
+fn compile(source: &Path, out: &Path) -> (Option<i32>, String) {
+    let output = Command::new(bustyc())
+        .args(["--crate-name", "chain", "--edition=2024", "--crate-type", "bin", "--emit=link"])
+        .args(["--error-format=json", "--out-dir"])
+        .arg(out)
+        .arg(source)
+        .output()
+        .expect("bustyc runs");
+    (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn a_mod_with_an_attribute_is_refused_by_name() {
+    // `#[path]` moves the file a `mod` names, so the loader cannot honour it by
+    // looking beside the declaring file: refused by name, not reported as a missing
+    // file rustc would have found.
+    let dir = std::env::temp_dir().join(format!("bustyc-mod-attr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    std::fs::write(dir.join("main.rs"), "#[path = \"z.rs\"]\nmod a;\n\nfn main() {}\n").expect("the root file");
+    std::fs::write(dir.join("z.rs"), "pub fn f() {}\n").expect("the file the attribute names");
+    let out = std::env::temp_dir().join(format!("bustyc-mod-attr-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let (code, stderr) = compile(&dir.join("main.rs"), &out);
+    assert_eq!(code, Some(1), "an attributed `mod` must be refused:\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal must be coded:\n{stderr}");
+    assert!(stderr.contains("an attribute on a `mod` item"), "the refusal must name it:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
+    let out = std::env::temp_dir().join(format!("bustyc-module-depth-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("an output directory");
+
+    // The bound counts `mod` files below the root: the root plus 64 of them is a
+    // 65-file crate, and it builds.
+    let at_bound = chain("at", 65);
+    let (code, stderr) = compile(&at_bound.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "a 65-file crate must build:\n{stderr}");
+
+    let over = chain("over", 66);
+    let (code, stderr) = compile(&over.join("main.rs"), &out);
+    assert_eq!(code, Some(1), "a 66-file crate must be refused:\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal must be coded:\n{stderr}");
+    assert!(stderr.contains("more than 64 levels deep"), "the refusal must name the bound:\n{stderr}");
+
+    // It is a depth, not a count: seventy modules beside the root are one level
+    // each and all build.
+    let wide = std::env::temp_dir().join(format!("bustyc-module-depth-{}-wide", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wide);
+    std::fs::create_dir_all(&wide).expect("a scratch directory");
+    let mut root = String::new();
+    for index in 0..70 {
+        root.push_str(&format!("mod m{index};\n"));
+        std::fs::write(wide.join(format!("m{index}.rs")), "pub fn leaf() {}\n").expect("a sibling module");
+    }
+    root.push_str("\nfn main() {\n    m0::leaf();\n}\n");
+    std::fs::write(wide.join("main.rs"), root).expect("the root file");
+    let (code, stderr) = compile(&wide.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "seventy sibling modules are one level each and must build:\n{stderr}");
+
+    // And an inline `mod` is a level too: a chain wrapped in one inline module per
+    // file reaches the bound at 34 files, where 33 build.
+    let wrapped = std::env::temp_dir().join(format!("bustyc-module-depth-{}-wrapped", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wrapped);
+    std::fs::create_dir_all(&wrapped).expect("a scratch directory");
+    std::fs::write(wrapped.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n").expect("the root file");
+    let mut at = wrapped.clone();
+    for level in 1..34 {
+        let last = level + 1 == 34;
+        let body = if last {
+            "pub fn leaf() {}\n".to_owned()
+        } else {
+            format!("mod inner {{\n    mod m{level};\n    pub use self::m{level}::leaf;\n}}\n\npub fn leaf() {{\n    inner::leaf();\n}}\n")
+        };
+        std::fs::write(at.join(format!("m{}.rs", level - 1)), body).expect("a file in the chain");
+        at = at.join(format!("m{}", level - 1));
+        if !last {
+            at = at.join("inner");
+        }
+        std::fs::create_dir_all(&at).expect("a module directory");
+    }
+    let (code, stderr) = compile(&wrapped.join("main.rs"), &out);
+    assert_eq!(code, Some(1), "an inline `mod` is a level, so 34 wrapped files must be refused:\n{stderr}");
+    assert!(stderr.contains("BUSTY002"), "the refusal must be coded:\n{stderr}");
+
+    // The same shape one file shorter builds, which is what makes the count above a
+    // boundary rather than a shape this build never gets through.
+    let under = std::env::temp_dir().join(format!("bustyc-module-depth-{}-under", std::process::id()));
+    let _ = std::fs::remove_dir_all(&under);
+    std::fs::create_dir_all(&under).expect("a scratch directory");
+    std::fs::write(under.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n").expect("the root file");
+    let mut at = under.clone();
+    for level in 1..33 {
+        let last = level + 1 == 33;
+        let body = if last {
+            "pub fn leaf() {}\n".to_owned()
+        } else {
+            format!("mod inner {{\n    mod m{level};\n    pub use self::m{level}::leaf;\n}}\n\npub fn leaf() {{\n    inner::leaf();\n}}\n")
+        };
+        std::fs::write(at.join(format!("m{}.rs", level - 1)), body).expect("a file in the chain");
+        at = at.join(format!("m{}", level - 1));
+        if !last {
+            at = at.join("inner");
+        }
+        std::fs::create_dir_all(&at).expect("a module directory");
+    }
+    let (code, stderr) = compile(&under.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "33 wrapped files are 63 levels and must build:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&under);
+
+    let _ = std::fs::remove_dir_all(&wide);
+    let _ = std::fs::remove_dir_all(&wrapped);
+    let _ = std::fs::remove_dir_all(&at_bound);
+    let _ = std::fs::remove_dir_all(&over);
+    let _ = std::fs::remove_dir_all(&out);
+}
