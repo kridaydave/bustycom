@@ -201,6 +201,13 @@ def parse_case(path):
         if not isinstance(code, str) or not CODED.match(code):
             raise CaseError("%s: a `%s` case must declare `code`, the diagnostic code expected (e.g. %r)" % (
                 os.path.relpath(path, ROOT), kind, "BUSTY002"))
+        # A `refuse` case is a surface the compiler does not implement yet, so the
+        # code it names is the surface code. Naming `BUSTY001` would make an internal
+        # invariant a result the floor counts, which is the hole `classify()` closed.
+        if kind == "refuse" and code != SURFACE_CODE:
+            raise CaseError("%s: a `refuse` case declares %r; only %r means the surface is not implemented, "
+                            "and an `error` case is how another code is demanded"
+                            % (os.path.relpath(path, ROOT), code, SURFACE_CODE))
     rustc_code = header.get("rustc_code", header.get("code"))
     if kind == "error" and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
         raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r" % (
@@ -748,9 +755,10 @@ def render(artifact):
     lines.extend(textwrap.wrap(
         "Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind "
         "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. "
-        "A case that busty refuses with a coded diagnostic is counted `refused`: a result, not a failure, "
-        "until the surface it needs is implemented. A case that busty compiles into a different program, "
-        "crashes on, or refuses without a code is `failed` — a bug. Of %d cases, %d pass, %d are refusals "
+        "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
+        "`refused`: a result, not a failure. A case that busty compiles into a different program, crashes on, "
+        "or refuses under any other code — `BUSTY001` and a compiler error code included — is `failed`, a bug. "
+        "Of %d cases, %d pass, %d are refusals "
         "and %d fail. The %d passes are of two kinds: %d are programs that wrote the bytes rustc's binary "
         "wrote, and %d are invalid programs both compilers refused with the same code — a refusal is never "
         "counted as a pass of a program that must run.%s The floor is %d cases passing and %d cases in the "

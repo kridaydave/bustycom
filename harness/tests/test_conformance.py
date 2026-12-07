@@ -211,9 +211,9 @@ class CorpusTest(unittest.TestCase):
                 with open(os.path.join(corpus, relative), "wb") as f:
                     f.write(body)
             _, before = conformance.load_corpus(corpus)
-            victim = os.path.join(corpus, "items", "struct.rs")
+            victim = os.path.join(corpus, "slice", "hello.rs")
             with open(victim) as f:
-                text = f.read().replace('// code = "BUSTY002"', '// code = "BUSTY999"')
+                text = f.read().replace('// stdout = "hello\\n"', '// stdout = "hello\\n "')
             with open(victim, "w") as f:
                 f.write(text)
             _, after = conformance.load_corpus(corpus)
@@ -263,6 +263,17 @@ class CorpusTest(unittest.TestCase):
         with self.assertRaises(conformance.CaseError) as caught:
             conformance.parse_value("exit", "zero")
         self.assertIn("bare integer", str(caught.exception))
+
+    def test_a_refuse_case_may_only_name_the_surface_code(self):
+        """`BUSTY001` is an internal invariant; a `refuse` case asking for it is a hole."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "invariant.rs")
+            with open(path, "w") as f:
+                f.write('// kind = "refuse"\n// code = "BUSTY001"\n// stdout = "x\\n"\n// exit = 0\n'
+                        '// ---\nstruct S;\n')
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.parse_case(path)
+        self.assertIn("only 'BUSTY002' means the surface is not implemented", str(caught.exception))
 
     def test_a_blank_line_inside_the_header_names_the_line_it_ended_on(self):
         with tempfile.TemporaryDirectory() as tmp:
