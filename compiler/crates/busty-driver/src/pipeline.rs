@@ -685,7 +685,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if !resolution.params(owner).is_empty() {
             continue;
         }
-        work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), depth: 0 });
+        work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
     }
     let mut position = 0usize;
     while let Some(job) = work.pop_front() {
@@ -733,7 +733,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             Some(template_ty) => resolution.subst_ty(&mut s.store, template_ty, &job.args),
             None => None,
         };
-        resolution.depth = job.depth;
+        resolution.chain = job.chain.clone();
         let checked = check_body(
             &mut s.store,
             &mut resolution,
@@ -772,7 +772,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 template,
                 body,
                 args: instance.args,
-                depth: instance.depth,
+                chain: instance.chain,
             });
         }
         let Some(mut mir) = busty_mir::build(&s.store, &checked, job.body, &mut s.diags) else {
@@ -958,9 +958,9 @@ struct Job {
     template: DefId,
     body: busty_store::BodyId,
     args: Vec<busty_store::Ty>,
-    /// How far this instantiation sits from the crate's own call sites, which is
-    /// what bounds a generic that instantiates itself.
-    depth: u32,
+    /// The templates this instantiation's chain came through, which is what bounds
+    /// a generic that instantiates itself.
+    chain: Vec<DefId>,
 }
 
 /// How deep a chain of derives may nest before its fixpoint is treated as

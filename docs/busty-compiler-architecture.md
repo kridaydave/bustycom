@@ -662,9 +662,19 @@ generics feature above this layer and is `E0106` by name.
 on items and impls with bounds in the parameter list, `trait` declarations, trait
 impls and dispatch by receiver with inherent methods first, associated functions
 and constants, and `Self`. A generic item is checked once per concrete argument
-tuple (an instantiation is a def, see above), a bound is checked where the
-instantiation happens (`E0277`), and a chain of instantiations that never ends is
-refused at the recursion limit with `BUSTY005`. Out of scope, and refused by name:
+tuple (an instantiation is a def, see above). A bound is an obligation at every
+place one can be written — a call site, an instantiation of a declaration that
+carries it, an impl header — and is rustc's `E0277` at each. Coherence asks the
+same question dispatch does: two impls of one trait overlap when their self types
+unify in either direction and the reading impl's bounds can hold for the arguments
+it took, so `impl<T: Show> Show for Wrap<T>` conflicts with `impl Show for Wrap<A>`
+(`E0119`) and is legal beside `impl Show for Wrap<i64>`, which is then the impl a
+`Wrap<i64>` receiver dispatches to. Two traits with one method name on one type is
+`E0034`; a bare type name naming more than one impl is `E0283`; and an
+instantiation chain that *repeats* a template is refused with `BUSTY005` after 16
+repeats, while a long chain of distinct templates — ordinary code, and well-formed
+in both compilers — is not a recursion and is not refused. Out of scope, and
+refused by name:
 lifetimes and const generics, a `where` clause, a generic `trait`, a blanket
 `impl<T> Trait for T`, and `dyn Trait` (a trait object needs a vtable and a data
 pointer — a second object layout this build has no other pass to agree with).

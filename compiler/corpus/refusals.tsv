@@ -93,3 +93,7 @@ pattern_struct_variant.rs	E0533	found struct variant `E::V`
 enum_void_as_value.rs	E0423	expected value, found enum `Void`
 generic_recursive_type.rs	E0072	recursive type
 instantiation_limit.rs	BUSTY005	reached the recursion limit
+blanket_overlap.rs	E0119	conflicting implementations
+two_traits_one_method.rs	E0034	multiple applicable items
+ambiguous_bare_type.rs	E0283	type annotations needed
+impl_header_bound.rs	E0277	T: Show` is not satisfied

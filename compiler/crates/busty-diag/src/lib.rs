@@ -231,6 +231,12 @@ impl Code {
     /// uncoded ("reached the recursion limit while instantiating"); a build system
     /// classifies on a code, so this build has one.
     pub const INSTANTIATION_LIMIT: Code = Code("BUSTY005");
+    /// A bare type name that names more than one impl, with nothing in the call to
+    /// pick between them: rustc's E0283, "type annotations needed".
+    pub const AMBIGUOUS_SELF_TYPE: Code = Code("E0283");
+    /// More than one method or associated item applies to a bare type name, so the
+    /// call names no single one: rustc's E0034.
+    pub const MULTIPLE_APPLICABLE: Code = Code("E0034");
     /// A generic argument nothing determines.
     pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
     /// A trait bound a call site does not satisfy. rustc's code, and the one a

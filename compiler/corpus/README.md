@@ -142,15 +142,34 @@ because they are runtime behaviour this layer deliberately does not implement:
 
 - **Generic items, traits and instantiations.** A generic item is a template and is
   checked once per concrete argument tuple (`p28_generics`), each instantiation its
-  own def and symbol; a bound is checked where the instantiation happens, with
-  rustc's `E0277`. What is *not* checked is a template no program instantiates: a
-  generic function with a type error in its body that nothing calls compiles here
-  where rustc refuses it, because this build checks templates at their call sites
-  rather than once generically. Lifetimes and const generics are refused by name;
-  a `where` clause is refused by name. A reference to a type parameter (`&T`) is
-  supported in a signature — it is resolved at the instantiation — but a reference
-  to a *primitive* is refused (`refusals/reference_type.rs`): there is no `*r`
-  dereference in this build, so nothing a `&i64` allows could be written.
+  own def and symbol. A bound is an obligation everywhere one can be written: at a
+  call site (`E0277`), at an instantiation of a declaration that carries it
+  (`conformance/corpus/errors/declared_bound.rs`), and on an impl header
+  (`refusals/impl_header_bound.rs`), which is where rustc reports `T: Show` for an
+  `impl<T>` of a type that requires it.
+- **Coherence and dispatch on generic impls.** Two impls of one trait overlap when
+  their self types unify in either direction *and* the reading impl's own bounds
+  can hold for what they took: `impl<T: Show> Show for Wrap<T>` beside
+  `impl Show for Wrap<A>` is `E0119` (`refusals/blanket_overlap.rs`) while the same
+  blanket beside `impl Show for Wrap<i64>` is legal in both compilers and
+  dispatches to the concrete impl, because no `i64: Show` exists or can appear in
+  this crate. Two traits with one method name on one type is `E0034`
+  (`refusals/two_traits_one_method.rs`), and a bare type name that names more than one
+  impl is `E0283` when the written arguments cannot tell them apart
+  (`refusals/ambiguous_bare_type.rs`). An instantiation chain that repeats one
+  template is `BUSTY005` (`refusals/instantiation_limit.rs`); a *long* chain of
+  distinct templates is ordinary code and is not refused, which is the difference
+  between a repeat count and a depth count.
+- **What is *not* checked** is a template no program instantiates: a generic
+  function with a type error in its body that nothing calls compiles here where
+  rustc refuses it, because this build checks templates at their call sites rather
+  than once generically. The same hole covers an associated constant read through a
+  turbofish path (`Pair::<i64>::N`), which this build refuses by name
+  (`BUSTY002`) rather than resolving. Lifetimes and const generics are refused by
+  name; a `where` clause is refused by name. A reference to a type parameter (`&T`)
+  is supported in a signature — it is resolved at the instantiation — but a
+  reference to a *primitive* is refused (`refusals/reference_type.rs`): there is no
+  `*r` dereference in this build, so nothing a `&i64` allows could be written.
 - **No prelude.** Only the traits a crate declares exist, and only the types it
   declares: `Box`, `Vec`, `Option`, `String` and `Drop` resolve to nothing, so a
   program naming one is refused (`E0425` for the type, `E0405` for the trait) where

@@ -454,6 +454,16 @@ pub fn check_body(
     Some(checked)
 }
 
+/// What a method lookup found: the one that applies, several that could, or none.
+enum Lookup {
+    Found(busty_resolve::Method, Vec<Ty>),
+    /// Several candidates, and whether the written arguments cannot tell them
+    /// apart (`true`): rustc's E0283 when nothing can settle the self type, E0034
+    /// when items differ but the name resolves to more than one.
+    Ambiguous(bool),
+    Missing,
+}
+
 impl<'a> Checker<'a> {
     fn fresh_var(&mut self, float: bool) -> Ty {
         self.vars.push(VarCell { bound: None });
@@ -727,11 +737,6 @@ impl<'a> Checker<'a> {
         self.res.decompose(ty)
     }
 
-    /// The arguments a type carries, which is what its fields are substituted
-    /// with.
-    fn args_of(&self, ty: Ty) -> Vec<Ty> {
-        self.res.decompose(ty).map(|(_, args)| args).unwrap_or_default()
-    }
 
     fn adt(&self, def: DefId) -> Option<AdtDef> {
         self.res.adt(def).cloned()
@@ -1387,7 +1392,24 @@ impl<'a> Checker<'a> {
         }
         // An associated function is a candidate with no receiver; a method reached
         // through `::` is rustc's "it is a method and needs a receiver".
-        let Some((method, _)) = self.applicable_method(self_ty, item, callee_span, false) else {
+        let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
+            Lookup::Found(method, inst) => (method, inst),
+            Lookup::Ambiguous(undetermined) => {
+                let (code, message) = if undetermined {
+                    (
+                        Code::AMBIGUOUS_SELF_TYPE,
+                        format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
+                    )
+                } else {
+                    (
+                        Code::MULTIPLE_APPLICABLE,
+                        format!("multiple applicable items in scope: `{item}` is defined by more than one impl of `{type_name}`"),
+                    )
+                };
+                self.diags.error(code, callee_span, message);
+                return Err(());
+            }
+            Lookup::Missing => {
             // An associated constant used as a call is not callable, and a name
             // that is not there is rustc's E0599 either way.
             if self.res.const_by_name(self_ty, item).is_some() {
@@ -1407,6 +1429,7 @@ impl<'a> Checker<'a> {
                 ),
             );
             return Err(());
+            }
         };
         if method.receiver.is_some() {
             self.diags.error(
@@ -1425,53 +1448,122 @@ impl<'a> Checker<'a> {
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
-    /// The method `name` on `ty` that actually applies, with the instantiation it is
-    /// called at. Two impls of one trait on two instantiations of one type share a
-    /// head, so the first candidate is not necessarily the answer: each one's self
-    /// type is unified against the receiver, and a candidate that does not fit has
-    /// the type variables it touched put back before the next one is tried.
-    fn applicable_method(
-        &mut self,
-        ty: Ty,
-        name: &str,
-        span: Span,
-        needs_receiver: bool,
-    ) -> Option<(busty_resolve::Method, Vec<Ty>)> {
-        for method in self.res.candidates(ty, name) {
-            if method.receiver.is_some() != needs_receiver {
-                continue;
+    /// The method `name` on `ty` that applies, with the instantiation it is called
+    /// at. A candidate applies when its self type unifies with the receiver *and*
+    /// its own parameters' bounds hold for what they bound to — a blanket
+    /// `impl<T: Show> Show for Wrap<T>` covers `Wrap<A>` and not `Wrap<i64>`, which
+    /// is the same question coherence asks and the one rustc's selection asks.
+    fn applicable_method(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool) -> Lookup {
+        let mut candidates: Vec<busty_resolve::Method> = self
+            .res
+            .candidates(ty, name)
+            .into_iter()
+            .filter(|method| method.receiver.is_some() == needs_receiver)
+            .collect();
+        if candidates.is_empty() {
+            return Lookup::Missing;
+        }
+        if self.is_bare_template(ty) {
+            // A bare template name carries no arguments to settle an impl's
+            // parameters with: `Outer::pick(0)` names `Outer`, and two impls of one
+            // trait on two instantiations of it are then two answers. rustc refuses
+            // that rather than choosing by declaration order.
+            let inherent: Vec<busty_resolve::Method> = candidates.iter().filter(|m| m.trait_def.is_none()).cloned().collect();
+            match inherent.len() {
+                1 => {
+                    let method = inherent.into_iter().next().expect("one inherent candidate");
+                    let inst = self.instance_of(&method, ty, span);
+                    return Lookup::Found(method, inst);
+                }
+                0 if candidates.len() == 1 => {
+                    let method = candidates.remove(0);
+                    let inst = self.instance_of(&method, ty, span);
+                    return Lookup::Found(method, inst);
+                }
+                _ => {
+                    // Whether the written arguments could have picked one: with one
+                    // signature they cannot, and the self type is what is missing.
+                    let same = candidates.iter().all(|method| {
+                        method.sig.params == candidates[0].sig.params && method.receiver == candidates[0].receiver
+                    });
+                    return Lookup::Ambiguous(same);
+                }
             }
+        }
+        let mut applies: Vec<busty_resolve::Method> = Vec::new();
+        for method in candidates.drain(..) {
             let saved_generic = self.generic.clone();
             let saved_vars = self.vars.clone();
-            let inst = self.instance_of(&method, ty, span);
-            // A bare template type name carries no arguments to match against
-            // (`Outer::wrap(7)` names `Outer`, not `Outer<i64>`): its head is all
-            // the lookup has, which is what it matched on.
-            if matches!(self.representative(ty), Ty::Adt(_)) {
-                return Some((method, inst));
-            }
-            let expected = self.res.subst_shape(method.self_ty, &inst);
-            if self.unify(ty, expected).is_some() {
-                return Some((method, inst));
-            }
+            let fits = self.candidate_fits(&method, ty, span);
             self.generic = saved_generic;
             self.vars = saved_vars;
+            if fits {
+                applies.push(method);
+            }
         }
-        None
+        // An inherent method wins over a trait method of the same name. Two trait
+        // methods of different traits on one type are rustc's E0034, not a choice.
+        let chosen = match applies.iter().find(|method| method.trait_def.is_none()) {
+            Some(method) => method.clone(),
+            None => match applies.len() {
+                0 => return Lookup::Missing,
+                1 => applies[0].clone(),
+                _ => return Lookup::Ambiguous(false),
+            },
+        };
+        // The winner's bindings are kept: unifying an impl's self type against the
+        // receiver is also what settles an open receiver argument, so `Pair::new(3,
+        // 4).sum()` dispatches at `Pair<i64>` rather than at whatever a fresh open
+        // argument defaults to.
+        let fits = self.candidate_fits(&chosen, ty, span);
+        debug_assert!(fits, "the chosen candidate applies");
+        let inst = self.instance_of(&chosen, ty, span);
+        Lookup::Found(chosen, inst)
     }
 
-    /// The instantiation arguments a call through `self_ty` uses: the arguments the
-    /// type already carries, or one open generic per impl parameter for a call that
-    /// has only a bare type name to go on.
+    /// Whether a candidate applies to `ty`: its self type unifies with the receiver
+    /// and its own parameters' bounds hold for the types they took.
+    fn candidate_fits(&mut self, method: &busty_resolve::Method, ty: Ty, span: Span) -> bool {
+        if method.impl_params.is_empty() {
+            // An impl with no parameters is one type, and it applies to that type
+            // and no other: `impl Show for Wrap<bool>` is not a candidate for a
+            // `Wrap<i64>` receiver.
+            return self.unify(ty, method.self_ty).is_some();
+        }
+        let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        let expected = self.res.subst_shape(method.self_ty, &vars);
+        if self.unify(ty, expected).is_none() {
+            return false;
+        }
+        let resolved: Vec<Ty> = vars.iter().map(|var| self.representative(*var)).collect();
+        self.res.bounds_hold(&method.impl_params, &resolved)
+    }
+
+    /// Whether this type is a template named without its arguments — `Outer` rather
+    /// than `Outer<i64>`. A concrete struct is an `Adt` too, and must not be read as
+    /// something with no arguments to settle.
+    fn is_bare_template(&self, ty: Ty) -> bool {
+        match self.res.decompose(self.representative(ty)) {
+            Some((def, args)) => args.is_empty() && !self.res.params(def).is_empty(),
+            None => false,
+        }
+    }
+
+    /// The instantiation arguments a call uses: one open generic per impl parameter,
+    /// settled by unifying the impl's self type against the receiver. A body that
+    /// names a bare template (`Outer::wrap(7)`) has nothing to settle them with, so
+    /// they stay open and the written arguments settle them.
     fn instance_of(&mut self, method: &busty_resolve::Method, self_ty: Ty, span: Span) -> Vec<Ty> {
         if method.impl_params.is_empty() {
             return Vec::new();
         }
-        let known = self.args_of(self_ty);
-        if !known.is_empty() {
-            return known;
+        let vars: Vec<Ty> = method.impl_params.iter().map(|_| self.fresh_generic(span)).collect();
+        if self.is_bare_template(self_ty) {
+            return vars;
         }
-        method.impl_params.iter().map(|_| self.fresh_generic(span)).collect()
+        let expected = self.res.subst_shape(method.self_ty, &vars);
+        let _ = self.unify(self_ty, expected);
+        vars
     }
 
     /// A signature with its impl parameters substituted: the shape a call's
@@ -1591,16 +1683,40 @@ impl<'a> Checker<'a> {
             Ty::AppRef { app, .. } => Ty::App(app),
             other => other,
         };
-        let Some((method, inst)) = self.applicable_method(base_ty, name, span, true) else {
-            self.diags.error(
-                Code::NO_METHOD,
-                name_span,
-                format!(
-                    "no method named `{name}` found for {} in the current scope",
-                    self.res.type_kind_name(base_ty)
-                ),
-            );
-            return Err(());
+        let (method, inst) = match self.applicable_method(base_ty, name, span, true) {
+            Lookup::Found(method, inst) => (method, inst),
+            Lookup::Ambiguous(undetermined) => {
+                let (code, message) = if undetermined {
+                    (
+                        Code::AMBIGUOUS_SELF_TYPE,
+                        format!(
+                            "type annotations needed: `{name}` on {} names more than one impl and nothing here picks one",
+                            self.res.type_kind_name(base_ty)
+                        ),
+                    )
+                } else {
+                    (
+                        Code::MULTIPLE_APPLICABLE,
+                        format!(
+                            "multiple applicable items in scope: `{name}` is defined by more than one impl of {}",
+                            self.res.type_kind_name(base_ty)
+                        ),
+                    )
+                };
+                self.diags.error(code, name_span, message);
+                return Err(());
+            }
+            Lookup::Missing => {
+                self.diags.error(
+                    Code::NO_METHOD,
+                    name_span,
+                    format!(
+                        "no method named `{name}` found for {} in the current scope",
+                        self.res.type_kind_name(base_ty)
+                    ),
+                );
+                return Err(());
+            }
         };
         let Some(kind) = method.receiver else {
             self.diags.error(
@@ -3532,11 +3648,7 @@ impl Finalize<'_> {
                     match self.res.instantiate(self.store, *def, &args) {
                         Some(clone) => *def = clone,
                         None => {
-                            self.diags.error(
-                                Code::NOT_BUILT,
-                                expr.span,
-                                format!("def {def} could not be instantiated: registration and the checker disagree on its parameters"),
-                            );
+                            busty_resolve::report_instantiation_failure(self.store, self.res, *def, expr.span, self.diags);
                             self.ok = false;
                         }
                     }

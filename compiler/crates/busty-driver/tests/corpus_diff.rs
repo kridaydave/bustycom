@@ -171,7 +171,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 87, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 91, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -189,6 +189,23 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         // rustc's status for a crate that does not compile is 1.
         if output.status.code() != Some(1) {
             failures.push(format!("{file}: exit {:?}, not 1\n{stderr}", output.status.code()));
+            continue;
+        }
+        // One refusal is one diagnostic: a second error at the same site is a
+        // cascade the reader has to sort out, and an internal-invariant code
+        // (`BUSTY001`) among them is a bug wearing the refusal's exit status. Both
+        // were invisible while this test read only the first coded error.
+        let error_lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("\"level\":\"error\""))
+            .filter(|line| line.contains("\"code\":{\"code\":"))
+            .collect();
+        if error_lines.len() != 1 {
+            failures.push(format!("{file}: {} error-level diagnostics, expected 1:\n{stderr}", error_lines.len()));
+            continue;
+        }
+        if error_lines[0].contains("\"BUSTY001\"") {
+            failures.push(format!("{file}: an internal-invariant code reached a user program:\n{stderr}"));
             continue;
         }
         match first_error_code(&stderr) {
@@ -241,7 +258,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
     // `BUSTY…` code would keep the total and silently lose its check.
-    assert_eq!(rows.len(), 54, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 58, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();

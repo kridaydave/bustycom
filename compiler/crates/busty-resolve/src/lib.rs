@@ -162,15 +162,28 @@ pub struct InstanceJob {
     pub def: DefId,
     pub template: DefId,
     pub args: Vec<Ty>,
-    /// How far this body sits from the crate's own call sites.
-    pub depth: u32,
+    /// The templates this body's instantiation chain came through, outermost
+    /// first: the depth of the chain *and* what it repeated.
+    pub chain: Vec<DefId>,
 }
 
-/// How many instantiations one body's chain may nest before the instantiation is
-/// refused: rustc's recursion limit, for the same reason. A generic that
-/// instantiates itself under a fresh type at every step has no last instantiation,
-/// and without a bound the item pass would walk it forever.
-pub const INSTANTIATION_DEPTH_LIMIT: u32 = 128;
+/// How many times one template may appear in a body's instantiation chain before
+/// the instantiation is refused: a generic that instantiates itself under a fresh
+/// type at every step has no last instantiation, and without a bound the item pass
+/// would walk it forever.
+///
+/// A *repeat* is what does not terminate, not a depth. A long finite chain of
+/// distinct generics (`f140` calling `f139` … calling `f0`) is ordinary code —
+/// rustc builds 300 levels of it — so counting depth refused programs both
+/// compilers call well-formed, and named whichever item happened to cross the
+/// bound. Repeating one template with arguments that grow every time is the shape
+/// that has no end, and it is the item the diagnostic should name.
+pub const INSTANTIATION_REPEAT_LIMIT: usize = 16;
+
+/// The hard ceiling on a chain's length, whatever its templates: a chain that
+/// never repeats and never ends would still be caught here, and 512 is far past
+/// anything written by hand.
+pub const INSTANTIATION_DEPTH_LIMIT: usize = 512;
 
 /// One instantiation: the clone a template produced for a tuple of arguments.
 #[derive(Clone, Debug)]
@@ -210,14 +223,20 @@ pub struct Resolution {
     clones: HashMap<(DefId, Vec<Ty>), DefId>,
     /// Instances whose bodies are waiting for the item pass.
     pub pending: Vec<InstanceJob>,
-    /// How deep the body being checked sits in the instantiation chain: 0 for one
-    /// the crate calls directly, one more for each instantiation a body asks for.
-    /// The driver sets it per body; [`instantiate`](Resolution::instantiate) reads
-    /// it to bound a generic that instantiates itself.
-    pub depth: u32,
-    /// Whether the depth bound was reached. `instantiate` returns `None` there
+    /// The template chain the body being checked came through, outermost first:
+    /// empty for a body the crate calls directly, one entry per instantiation
+    /// above it. The driver sets it per body; [`instantiate`](Resolution::instantiate)
+    /// reads it to bound a generic that instantiates itself.
+    pub chain: Vec<DefId>,
+    /// Whether the chain bound was reached. `instantiate` returns `None` there
     /// without a span to report at, so the caller — which has one — says so.
     pub recursion_limit: bool,
+    /// The template a chain repeat was found on: the item the diagnostic names,
+    /// which is the one that instantiates itself rather than the last one to ask.
+    pub recursing: Option<DefId>,
+    /// The template whose instantiation failure has already been reported, so a
+    /// second call site in the same body does not print the recursion twice.
+    pub reported_instantiation: Option<DefId>,
     /// The templates currently being instantiated, so a type that contains itself
     /// with no indirection is caught before its layout is an infinite walk.
     building: Vec<DefId>,
@@ -316,6 +335,34 @@ impl Resolution {
             Ty::App(id) => self.apps.get(id as usize).cloned(),
             _ => None,
         }
+    }
+
+    /// A type's shape for matching: its template and its arguments, with a bare
+    /// template standing for its own parameters. An `impl<T>` block's self type is
+    /// stored as the bare template, and it has to read as `Wrap<T>` when it meets
+    /// `Wrap<i64>` rather than as `Wrap` with no arguments at all.
+    fn shape(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
+        match ty {
+            Ty::Adt(def) => Some(match self.instance(def) {
+                Some(row) => (row.template, row.args.clone()),
+                None => (def, (0..self.params(def).len() as u32).map(Ty::Param).collect()),
+            }),
+            Ty::App(id) => self.apps.get(id as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Whether `args` satisfy the bounds on `params`: the obligations an impl's own
+    /// parameters carry, checked where a candidate is selected. An argument that is
+    /// still open may yet satisfy the bound, so it is not refused here.
+    pub fn bounds_hold(&self, params: &[GenericParam], args: &[Ty]) -> bool {
+        params.iter().enumerate().all(|(index, param)| {
+            let Some(arg) = args.get(index).copied() else { return param.bounds.is_empty() };
+            if !closed(arg) {
+                return true;
+            }
+            param.bounds.iter().all(|bound| self.implements(arg, *bound))
+        })
     }
 
     /// Substitute under an instantiation *without* materialising: a parameter
@@ -570,7 +617,7 @@ impl Resolution {
                 },
                 _ => false,
             },
-            Ty::Adt(def) => match (self.decompose(Ty::Adt(def)), self.decompose(actual)) {
+            Ty::Adt(def) => match (self.shape(Ty::Adt(def)), self.shape(actual)) {
                 (Some((ours, our_args)), Some((theirs, their_args))) => {
                     ours == theirs
                         && our_args.len() == their_args.len()
@@ -592,32 +639,34 @@ impl Resolution {
     /// either side matches anything, which is what makes `Wrap<T>` and `Wrap<i64>`
     /// an overlap while `Wrap<i64>` and `Wrap<bool>` are not.
     pub fn overlaps(&self, one: Ty, other: Ty) -> bool {
-        self.matches_loose(one, other) && self.matches_loose(other, one)
+        self.overlaps_with(one, &[], other, &[])
     }
 
-    fn matches_loose(&self, template: Ty, other: Ty) -> bool {
-        match template {
-            Ty::Param(_) => true,
-            Ty::ParamRef { mutable, .. } => match other {
-                Ty::Ref { mutable: theirs, .. } | Ty::AppRef { mutable: theirs, .. } => theirs == mutable,
-                _ => false,
-            },
-            Ty::Adt(def) => match (self.decompose(Ty::Adt(def)), self.decompose(other)) {
-                (Some((ours, our_args)), Some((theirs, their_args))) => {
-                    ours == theirs
-                        && our_args.len() == their_args.len()
-                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.matches_loose(*left, *right))
-                }
-                _ => false,
-            },
-            Ty::Ref { def, mutable } => match other {
-                Ty::Ref { def: theirs, mutable: mutability } if mutability == mutable => {
-                    self.matches_loose(Ty::Adt(def), Ty::Adt(theirs))
-                }
-                _ => false,
-            },
-            other_self => other_self == other,
+    /// Whether two impl headers can describe the same type. Either direction is
+    /// enough — `Wrap<T>` overlaps `Wrap<i64>` because the parameter matches — but
+    /// only where the reading header's own bounds can hold for the arguments the
+    /// match gave it: `impl<T: Show> Show for Wrap<T>` overlaps `Wrap<A>` when
+    /// `A: Show`, and does not overlap `Wrap<i64>` at all, since no `i64: Show`
+    /// exists in this crate and one cannot appear: that is rustc's coherence, and
+    /// it is why `impl<T: Show> Show for Wrap<T>` beside
+    /// `impl Show for Wrap<i64>` is accepted by both compilers while the same pair
+    /// with a `Show`-implementing `A` is E0119 in both.
+    pub fn overlaps_with(&self, one: Ty, one_params: &[GenericParam], other: Ty, other_params: &[GenericParam]) -> bool {
+        self.overlaps_direction(one, one_params, other) || self.overlaps_direction(other, other_params, one)
+    }
+
+    fn overlaps_direction(&self, template: Ty, params: &[GenericParam], other: Ty) -> bool {
+        let Some((def, _)) = self.shape(template) else {
+            // A primitive has no arguments to bind: two impls for it overlap when
+            // they are the same type.
+            return template == other;
+        };
+        let mut binds: Vec<Option<Ty>> = vec![None; self.params(def).len().max(params.len())];
+        if !self.match_template(template, other, &mut binds) {
+            return false;
         }
+        let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
+        self.bounds_hold(params, &args)
     }
 
     /// The bounds an instantiation breaks: `(argument, trait)` for every parameter
@@ -708,10 +757,12 @@ impl Resolution {
         }
         // A chain of instantiations has to end: `fn f<T>(x: T) { f(Wrap { v: x }) }`
         // asks for a new instantiation at every level, and there is no level that
-        // is not asking for another.
-        let depth = self.depth + 1;
-        if depth > INSTANTIATION_DEPTH_LIMIT {
+        // is not asking for another. A template appearing again in its own chain is
+        // that shape; a chain of distinct templates is not, however long.
+        let repeats = self.chain.iter().filter(|seen| **seen == template).count();
+        if repeats >= INSTANTIATION_REPEAT_LIMIT || self.chain.len() >= INSTANTIATION_DEPTH_LIMIT {
             self.recursion_limit = true;
+            self.recursing = Some(template);
             return None;
         }
         // A type that contains itself with no indirection has no size. The layout
@@ -723,7 +774,9 @@ impl Resolution {
             return None;
         }
         self.building.push(template);
-        let built = self.instantiate_uncached(store, template, args, depth);
+        let mut chain = self.chain.clone();
+        chain.push(template);
+        let built = self.instantiate_uncached(store, template, args, chain);
         self.building.pop();
         let clone = built?;
         self.instances.push(InstRow { def: clone, template, args: args.to_vec() });
@@ -731,7 +784,7 @@ impl Resolution {
         Some(clone)
     }
 
-    fn instantiate_uncached(&mut self, store: &mut Store, template: DefId, args: &[Ty], depth: u32) -> Option<DefId> {
+    fn instantiate_uncached(&mut self, store: &mut Store, template: DefId, args: &[Ty], chain: Vec<DefId>) -> Option<DefId> {
         let row = store.defs.get(template as usize)?.clone();
         let clone = match row.kind {
             def_kind::FN | def_kind::METHOD => {
@@ -749,7 +802,7 @@ impl Resolution {
                     .map(|param| GenericParam { bounds: Vec::new(), ..param.clone() })
                     .collect();
                 self.generics.push((def, params));
-                self.pending.push(InstanceJob { def, template, args: args.to_vec(), depth });
+                self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
                 def
             }
             def_kind::STRUCT | def_kind::ENUM => {
@@ -893,8 +946,10 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         apps: Vec::new(),
         clones: HashMap::new(),
         pending: Vec::new(),
-        depth: 0,
+        chain: Vec::new(),
         recursion_limit: false,
+        recursing: None,
+        reported_instantiation: None,
         building: Vec::new(),
         infinite: None,
     };
@@ -1363,7 +1418,14 @@ fn ty_of(
 /// Why an instantiation could not be built, in rustc's terms: a type that contains
 /// itself (`E0072`), an instantiation chain that never ends, or a bound its
 /// concrete argument does not satisfy (`E0277`).
-pub fn report_instantiation_failure(store: &Store, res: &Resolution, template: DefId, span: Span, diags: &mut Diags) {
+pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
+    // One instantiation failure is one diagnostic: the same failing instantiation
+    // is reached from a call and from the argument that made it, and both would
+    // otherwise print the same recursion twice.
+    if res.reported_instantiation == Some(template) {
+        return;
+    }
+    res.reported_instantiation = Some(template);
     if let Some(inner) = res.infinite {
         let name = res.adt_name(inner).map(str::to_owned).unwrap_or_else(|| {
             store.get_str(store.defs.get(inner as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("this type").to_owned()
@@ -1378,12 +1440,13 @@ pub fn report_instantiation_failure(store: &Store, res: &Resolution, template: D
         return;
     }
     if res.recursion_limit {
+        let repeating = res.recursing.unwrap_or(template);
         diags.error(
             Code::INSTANTIATION_LIMIT,
             span,
             format!(
-                "reached the recursion limit while instantiating `{}`: a generic item that asks for a new instantiation of itself at every step has no last one (this build's limit is {INSTANTIATION_DEPTH_LIMIT})",
-                store.get_str(store.defs.get(template as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("a generic item")
+                "reached the recursion limit while instantiating `{}`: a generic item that asks for a new instantiation of itself at every step has no last one (this build's limit is {INSTANTIATION_REPEAT_LIMIT} instantiations of one item in a chain)",
+                store.get_str(store.defs.get(repeating as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("a generic item")
             ),
         );
         return;
@@ -1814,11 +1877,50 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
         }
         None => return,
     };
+    // A bound on the declaration is an obligation on every instantiation, and an
+    // `impl` header is one: `struct S<T: Show>` makes `impl<T> Show for S<T>` need
+    // `T: Show` at the header, which is rustc's E0277 with the parameter named
+    // rather than reported at a use somewhere else.
+    if let Some((template, args)) = res.decompose(self_ty) {
+        let declared = res.params(template).to_vec();
+        for (param, arg) in declared.iter().zip(args.iter()) {
+            if param.bounds.is_empty() {
+                continue;
+            }
+            let arg_name = match arg {
+                Ty::Param(open) => params.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
+                other => res.ty_name(*other),
+            };
+            for bound in &param.bounds {
+                let satisfied = match arg {
+                    // An open argument is the impl's own parameter, and it satisfies
+                    // the bound only by declaring it.
+                    Ty::Param(open) => {
+                        params.get(*open as usize).is_some_and(|own| own.bounds.contains(bound))
+                    }
+                    concrete => res.implements(*concrete, *bound),
+                };
+                if !satisfied {
+                    diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        tree.self_ty_span,
+                        format!("the trait bound `{arg_name}: {}` is not satisfied", res.trait_name(store, *bound)),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     if let Some(trait_def) = trait_def {
         // Two impls of one trait conflict when their self types can describe the
         // same type: `impl Show for Wrap<T>` and `impl Show for Wrap<i64>` do,
         // `impl Show for Wrap<i64>` and `impl Show for Wrap<bool>` do not.
-        if res.impls.iter().any(|header| header.trait_def == Some(trait_def) && res.overlaps(header.self_ty, self_ty)) {
+        if res
+            .impls
+            .iter()
+            .any(|header| header.trait_def == Some(trait_def) && res.overlaps_with(header.self_ty, &header.params, self_ty, &params))
+        {
             diags.error(
                 Code::CONFLICTING_IMPL,
                 span,
@@ -2013,7 +2115,7 @@ fn register_const(
     if res
         .consts
         .iter()
-        .any(|seen| seen.name == constant.name && seen.trait_def == trait_def && res.head(seen.self_ty) == res.head(self_ty))
+        .any(|seen| seen.name == constant.name && seen.trait_def == trait_def && res.overlaps(seen.self_ty, self_ty))
     {
         diags.error(
             Code::DUPLICATE_METHOD,
