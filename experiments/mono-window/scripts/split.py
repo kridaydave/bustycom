@@ -63,6 +63,15 @@ def spread_kb(cell, key):
     return (max(vals) - min(vals)) if len(vals) > 1 else 0
 
 
+def shown(path):
+    """The path as the reader can find it: tree-relative inside the repo, verbatim outside.
+
+    `os.path.relpath` turns a fresh-run artifact in `/tmp` into eight `../` and hides
+    which directory the lookup actually missed."""
+    rel = os.path.relpath(path, ROOT)
+    return path if rel.startswith("..") else rel
+
+
 def load(path):
     """A missing or unreadable artifact is a failure, never a skip."""
     try:
@@ -70,7 +79,7 @@ def load(path):
             return json.load(f)
     except (OSError, json.JSONDecodeError) as exc:
         print(json.dumps({"error": "cannot read %s: %s"
-                          % (os.path.relpath(path, ROOT), exc)}), file=sys.stderr)
+                          % (shown(path), exc)}), file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -549,7 +558,8 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=EXP,
                     help="where split.json and README.md are read from and written to")
-    ap.add_argument("--cells", help="where the cell artifacts are read from (default: --out)")
+    ap.add_argument("--cells", help="where the cell artifacts are read from "
+                    "(default: the committed experiments/mono-window)")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--agrees", metavar="RECORD",
                     help="compare the cells in --cells with a recorded split.json, within "
@@ -557,6 +567,9 @@ def main(argv=None):
     ap.add_argument("--rungs", help="comma separated tiers for --agrees")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
+    if args.cells is not None and not args.cells.strip():
+        print(json.dumps({"error": "--cells needs a directory"}))
+        return 2
     if args.agrees:
         if not args.rungs:
             print(json.dumps({"error": "--agrees needs --rungs"}))
