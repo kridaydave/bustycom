@@ -1262,12 +1262,21 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
     let mut ok = true;
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
-        if load_module(s, inv, tree, item.span, dir, depth).is_none() {
+        let name = tree.name.clone();
+        if tree.items.is_none() && load_module(s, inv, tree, item.span, dir, depth).is_none() {
             ok = false;
             continue;
         }
+        // The directory a module's own `mod name;` files live in. A module loaded
+        // from a file follows that file's rule (`mod.rs`'s directory, any other
+        // file's stem directory); an inline module adds a directory named after
+        // itself below the file that declares it, which is what makes
+        // `mod inner { pub mod leaf; }` in `src/main.rs` read `src/inner/leaf.rs`.
+        let child_dir = match &tree.file {
+            Some(file) => module_dir_of(Path::new(file)),
+            None => dir.map(|dir| dir.join(&name)),
+        };
         let Some(nested) = &mut tree.items else { continue };
-        let child_dir = tree.file.as_deref().and_then(|file| module_dir_of(Path::new(file)));
         ok &= load_modules(s, inv, nested, child_dir.as_deref(), depth + 1);
     }
     ok

@@ -57,7 +57,6 @@ is compared by the gate.
 """
 
 import argparse
-import glob
 import hashlib
 import json
 import os
@@ -85,9 +84,10 @@ KINDS = ("pass", "refuse", "error")
 # directory's root source — the one the header lives in — is this name, and every
 # other `.rs` file in it has to be reachable from the root through `mod name;`.
 CASE_ROOT = "main.rs"
-# `mod name;` as the reachability scan reads it: a declaration at a line start, with
-# an optional visibility, ending in `;` (an inline `mod name { … }` loads no file).
-MOD_DECL = re.compile(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+# A `mod` declaration as the reachability scan reads it, with an optional visibility.
+MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
+# The same name after `mod`, for the scanner below.
+MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
@@ -186,6 +186,60 @@ def strip_comments(text):
     return re.sub(r"//[^\n]*", "", text)
 
 
+def module_files(text):
+    """Every `mod name;` in a source that loads a file, with the inline modules it
+    sits inside: `mod inner { pub mod leaf; }` is `(("inner",), "leaf")`.
+
+    A single pass over the text: a string or char literal's braces are skipped, an
+    inline `mod name {` pushes a directory level and its closing brace pops it.
+    Good enough for a corpus check that only has to refuse a file nothing declares.
+    """
+    found = []
+    stack = []  # one entry per open brace: the inline module's name, or None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char in "\"'":
+            # A literal: skip to its end, escapes included.
+            quote = char
+            i += 1
+            while i < len(text) and text[i] != quote:
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if char == "{":
+            # A brace opens an inline module only when `mod name` is the token just
+            # before it — the last one written before this brace; anything else
+            # opens a plain block.
+            nearest = None
+            for candidate in MOD_AHEAD.finditer(text, max(0, i - 64), i):
+                nearest = candidate
+            opened = None
+            if nearest and text[nearest.end():i].strip() == "":
+                opened = nearest.group(1)
+            stack.append(opened)
+            i += 1
+            continue
+        if char == "}":
+            if stack:
+                stack.pop()
+            i += 1
+            continue
+        match = MOD_DECL.match(text, i)
+        if match and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            name, terminator = match.group(1), match.group(2)
+            if terminator == ";":
+                found.append((tuple(level for level in stack if level), name))
+                i = match.end(0)
+            else:
+                # Stop just before the brace: the `{` branch opens the level, so the
+                # name is pushed once and its closing brace pops it.
+                i = match.end(0) - 1
+            continue
+        i += 1
+    return found
+
+
 def case_files(directory):
     """Every `.rs` file under a case directory except the root, and the check that
     the crate actually loads them.
@@ -197,6 +251,9 @@ def case_files(directory):
     found = {}
     for root, dirs, names in os.walk(directory, onerror=_walk_error):
         dirs.sort()
+        if not names and not dirs:
+            raise CaseError("%s is an empty directory in a case: a case directory holds `.rs` files and the "
+                            "directories its modules live in" % os.path.relpath(root, ROOT))
         for name in names:
             path = os.path.join(root, name)
             if not name.endswith(".rs"):
@@ -210,14 +267,25 @@ def case_files(directory):
     if CASE_ROOT not in found:
         raise CaseError("%s: a case directory's root source is `%s`" % (os.path.relpath(directory, ROOT), CASE_ROOT))
     # What the crate loads: the root, then every `mod name;` in a file already
-    # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring file.
+    # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
+    # where the declaring place of an inline module is a directory named after it,
+    # because rustc follows the module's own path. One pass reaches a fixpoint
+    # because a file can only be declared once it is read.
     reached = {CASE_ROOT}
     frontier = [CASE_ROOT]
     while frontier:
         current = frontier.pop()
+        # The module's own directory: the crate root uses its own, `mod.rs` its own,
+        # and any other module file a directory named after its stem — the rule the
+        # compiler and rustc share, so `shapes.rs`'s `mod point;` is
+        # `shapes/point.rs` while the root's is beside `main.rs`.
+        name = os.path.basename(current)
         base = os.path.dirname(current)
-        for name in MOD_DECL.findall(strip_comments(found[current])):
-            for candidate in (os.path.join(base, name + ".rs"), os.path.join(base, name, "mod.rs")):
+        if name not in (CASE_ROOT, "mod.rs"):
+            base = os.path.join(base, os.path.splitext(name)[0])
+        for prefix, name in module_files(strip_comments(found[current])):
+            directory = os.path.join(base, *prefix) if prefix else base
+            for candidate in (os.path.join(directory, name + ".rs"), os.path.join(directory, name, "mod.rs")):
                 if candidate in found and candidate not in reached:
                     reached.add(candidate)
                     frontier.append(candidate)

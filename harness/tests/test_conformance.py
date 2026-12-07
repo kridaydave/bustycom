@@ -367,6 +367,39 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(cases[0]["source"], 'mod shapes;\nfn main() { println!("x"); }\n')
         self.assertEqual([name for name, _ in cases[0]["files"]], [os.path.join("shapes", "mod.rs")])
 
+    def test_a_file_an_inline_module_declares_is_reached_under_its_own_directory(self):
+        """`mod outer { pub mod leaf; }` reads `outer/leaf.rs`: an inline module is a
+        directory level of the module path, and the scan has to know that or it would
+        call the file unreachable."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "outer"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\n'
+                        "mod outer {\n    pub mod leaf;\n}\nfn main() {}\n")
+            with open(os.path.join(case, "outer", "leaf.rs"), "w") as f:
+                f.write("pub fn value() -> i32 { 7 }\n")
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual([name for name, _ in cases[0]["files"]], [os.path.join("outer", "leaf.rs")])
+
+    def test_a_module_file_reaches_its_children_under_its_own_directory(self):
+        """`shapes.rs` declaring `mod point;` reads `shapes/point.rs`, not
+        `point.rs` beside the file: the module directory is the file's stem."""
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "shapes"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nmod shapes;\nfn main() {}\n')
+            with open(os.path.join(case, "shapes.rs"), "w") as f:
+                f.write("pub mod point;\n")
+            with open(os.path.join(case, "shapes", "point.rs"), "w") as f:
+                f.write("pub struct Point;\n")
+            cases, _ = conformance.load_corpus(corpus)
+        self.assertEqual(
+            [name for name, _ in cases[0]["files"]],
+            ["shapes.rs", os.path.join("shapes", "point.rs")],
+        )
+
     def test_a_file_no_mod_declaration_reaches_is_an_error(self):
         """Neither compiler would read an unreached file, so a case holding one would
         count a file it never compiled."""
@@ -380,6 +413,16 @@ class CorpusTest(unittest.TestCase):
             with self.assertRaises(conformance.CaseError) as caught:
                 conformance.load_corpus(corpus)
         self.assertIn("not reachable", str(caught.exception))
+
+    def test_an_empty_directory_in_a_case_is_an_error(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            case = os.path.join(corpus, "slice", "multi")
+            os.makedirs(os.path.join(case, "empty"))
+            with open(os.path.join(case, "main.rs"), "w") as f:
+                f.write('// kind = "pass"\n// stdout = ""\n// exit = 0\n// ---\nfn main() {}\n')
+            with self.assertRaises(conformance.CaseError) as caught:
+                conformance.load_corpus(corpus)
+        self.assertIn("is an empty directory", str(caught.exception))
 
     def test_a_case_directory_holding_a_non_source_is_an_error(self):
         with tempfile.TemporaryDirectory() as corpus:

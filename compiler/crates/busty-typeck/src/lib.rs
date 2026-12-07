@@ -1074,9 +1074,35 @@ impl<'a> Checker<'a> {
                 }
                 return self.check_assoc_call(def, item, callee_span, args, span);
             }
-            // Not a type: the whole path may name a function in another module
-            // (`shapes::area(…)`), which is the other thing a qualified call can
-            // be. When neither reads, the path error is the one worth printing.
+            // Not a qualifier over a type: the whole path may name a tuple struct's
+            // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
+            // read through the module path — or a function in another module
+            // (`shapes::area(…)`). When none reads, the path error is worth
+            // printing.
+            if let Some(def) = self.try_type_path(callee, callee_span) {
+                match self.res.adt(def).map(|adt| (adt.kind, adt.variants[0].tuple, adt.variants[0].fields.len())) {
+                    Some((AdtKind::Struct, tuple, fields)) if tuple || fields > 0 => {
+                        return self.check_variant_ctor(def, 0, args, span);
+                    }
+                    Some((AdtKind::Struct, _, _)) => {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            callee_span,
+                            format!("expected function, found `{}`", callee.join("::")),
+                        );
+                        return Err(());
+                    }
+                    Some((AdtKind::Enum, _, _)) => {
+                        self.diags.error(
+                            Code::EXPECTED_VALUE_FOUND_ENUM,
+                            callee_span,
+                            format!("expected value, found enum `{}`", callee.join("::")),
+                        );
+                        return Err(());
+                    }
+                    None => {}
+                }
+            }
             if let Some(def) = self.try_value_path(callee, callee_span) {
                 let Some(sig) = self.res.sig(def).cloned() else {
                     refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
@@ -1084,6 +1110,15 @@ impl<'a> Checker<'a> {
                 };
                 let checked = self.check_args(&sig, args, span)?;
                 return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, args: checked } });
+            }
+            // A path that names a private type is that type's privacy error, not
+            // "cannot find value": rustc reports the constructor of a private tuple
+            // struct under E0603.
+            if let Err(error) = self.res.item_path(self.store, self.module, callee, false, Namespace::Type, callee_span) {
+                if error.code == Code::PRIVATE_ITEM {
+                    self.diags.error(error.code, callee_span, error.message);
+                    return Err(());
+                }
             }
             if let Err(error) = self.res.item_path(self.store, self.module, callee, false, Namespace::Value, callee_span) {
                 self.diags.error(error.code, callee_span, error.message);
@@ -1237,6 +1272,35 @@ impl<'a> Checker<'a> {
             .adt(def)
             .and_then(|adt| adt.variants.get(variant as usize))
             .is_some_and(|variant| variant.tuple);
+        // A constructor writes every field, so a type with one field this module
+        // may not write has a private constructor: rustc's E0603, which it reports
+        // for the constructor rather than the field.
+        let hidden = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.get(variant as usize))
+            .map(|declared| {
+                declared
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| !self.field_readable(def, *index as u32))
+                    .map(|_| declared)
+            })
+            .flatten();
+        if let Some(declared) = hidden {
+            // rustc names the constructor by the type for a struct and by the
+            // variant for an enum, and both are "private" under E0603.
+            let message = match self.res.adt(def).map(|adt| adt.kind) {
+                Some(AdtKind::Enum) => format!("variant constructor `{}` is private", declared.name),
+                _ => format!(
+                    "tuple struct constructor `{}` is private",
+                    self.res.adt_name(def).unwrap_or("this type")
+                ),
+            };
+            self.diags.error(Code::PRIVATE_ITEM, span, message);
+            return Err(());
+        }
         if field_tys.is_empty() && !callable {
             // A unit variant is a value, not a function: `E::A()` has nothing to
             // call, which is rustc's E0618. `E::A()` declared with parentheses is
@@ -1507,6 +1571,14 @@ impl<'a> Checker<'a> {
                 );
                 return Err(());
             };
+            if !self.field_readable(def, index) {
+                self.diags.error(
+                    Code::PRIVATE_FIELD,
+                    place.span,
+                    format!("field `{}` of struct `{}` is private", field.describe(), adt.name),
+                );
+                return Err(());
+            }
             let Some(llvm) = self.res.layout(def).and_then(|layout| layout.llvm_index(0, index)) else {
                 return Err(());
             };
@@ -1937,15 +2009,22 @@ impl<'a> Checker<'a> {
                         None => {
                             // A pattern's qualifier that names no type is rustc's
                             // `E0433` — "failed to resolve" — not the `E0425` a type
-                            // annotation gets, and the corpus's
-                            // `pattern_unknown_qualifier` row is where that was
-                            // checked against rustc.
-                            let written = qualifier.join("::");
-                            self.diags.error(
-                                Code::RESOLVE_FAILED,
-                                *path_span,
-                                format!("cannot find type `{written}` in this scope"),
-                            );
+                            // annotation gets (`pattern_unknown_qualifier` is where
+                            // that was checked against rustc). Every other reason the
+                            // qualifier failed keeps its own code and words: a private
+                            // enum is `E0603`, not "cannot find type".
+                            match self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span) {
+                                Err(error) if error.code == Code::NAME_NOT_FOUND || error.code == Code::TYPE_NOT_FOUND => {
+                                    let written = qualifier.join("::");
+                                    self.diags.error(
+                                        Code::RESOLVE_FAILED,
+                                        *path_span,
+                                        format!("cannot find type `{written}` in this scope"),
+                                    );
+                                }
+                                Err(error) => self.diags.error(error.code, *path_span, error.message),
+                                Ok(_) => {}
+                            }
                             return Err(());
                         }
                     }
@@ -2176,10 +2255,24 @@ impl<'a> Checker<'a> {
             ExprKind::Path { segments, .. } => {
                 if segments.len() > 1 {
                     // `Color::Red`: a unit variant. A variant with fields, or a
-                    // method reached as a value, is not a value here.
+                    // method reached as a value, is not a value here. A path that
+                    // qualifies a *module* (`m::f`) is a function item, which rustc
+                    // accepts and this build has no function pointers for, so it is
+                    // refused by name rather than read as a type.
                     let (name, qualifier) = segments.split_last().expect("a path has a segment");
                     let (def, name) = (qualifier.join("::"), name.clone());
-                    let Some(adt_def) = self.type_path(qualifier, span) else {
+                    if self.try_type_path(qualifier, span).is_none() {
+                        let written = segments.join("::");
+                        if self.try_value_path(segments, span).is_some() {
+                            refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
+                            return Err(());
+                        }
+                        // Nothing at all: the qualifier's own error is the one to
+                        // print, with the code the resolver gave it.
+                        self.type_path(qualifier, span);
+                        return Err(());
+                    }
+                    let Some(adt_def) = self.try_type_path(qualifier, span) else {
                         return Err(());
                     };
                     let Some(variant) = self.variant_of(adt_def, &name) else {

@@ -66,11 +66,19 @@ fn programs(corpus: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(corpus.join("src/bin"))
         .expect("the corpus has src/bin")
         .map(|entry| entry.expect("a directory entry").path())
-        .filter_map(|path| {
+        .map(|path| {
             if path.extension().is_some_and(|ext| ext == "rs") {
-                return Some(path.file_stem().unwrap().to_string_lossy().into_owned());
+                return path.file_stem().unwrap().to_string_lossy().into_owned();
             }
-            path.join("main.rs").is_file().then(|| path.file_name().unwrap().to_string_lossy().into_owned())
+            // A crate with modules is a directory whose root is `main.rs`. Anything
+            // else in `src/bin` is a program nobody would build, so it fails here
+            // rather than being dropped from the count the assertion below makes.
+            assert!(
+                path.join("main.rs").is_file(),
+                "{} is in src/bin and is neither a `.rs` program nor a directory with `main.rs`",
+                path.display()
+            );
+            path.file_name().unwrap().to_string_lossy().into_owned()
         })
         .collect();
     names.sort();

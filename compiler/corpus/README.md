@@ -151,10 +151,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   importing an enum variant (`use E::V`), a name imported from another crate
   (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
   `#[path]`/`#[cfg]` on a `mod`, and an inner attribute in a module file. A path
-  *through* a crate in expression position (`std::process::exit(0)`) is a different
-  case: it fails as an unresolved path with rustc's `E0433`, where rustc resolves
-  the sysroot crate. That is a divergence the corpus avoids by keeping to this
-  crate's own items, and it is the shape the metadata reader closes.
+  *through* a crate — in expression position (`std::process::exit(0)`) or in a type
+  (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
+  path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a
+  divergence the corpus avoids by keeping to this crate's own items, and it is the
+  shape the metadata reader closes.
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —

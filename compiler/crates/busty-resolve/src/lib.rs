@@ -215,6 +215,14 @@ impl Resolution {
         names.iter().find(|entry| store.get_str(entry.name) == Some(name))
     }
 
+    /// A keyword (`crate`/`self`/`super`) used anywhere but at the start of a path.
+    fn keyword_in_step(name: &str) -> Option<PathError> {
+        matches!(name, "crate" | "self" | "super").then(|| PathError {
+            code: Code::RESOLVE_FAILED,
+            message: format!("`{name}` in paths can only be used in start position"),
+        })
+    }
+
     fn child(&self, store: &Store, module: ModuleId, name: &str) -> Option<&Child> {
         self.module(module).children.iter().find(|child| store.get_str(child.name) == Some(name))
     }
@@ -316,35 +324,34 @@ impl Resolution {
         }
         let mut module = from;
         let mut consumed = 0;
-        while consumed < segments.len() {
-            match segments[consumed].as_str() {
-                "crate" => {
-                    module = CRATE_ROOT;
-                    consumed += 1;
+        // A keyword names a start, not a step: `crate::a` is legal and
+        // `crate::crate::a` is rustc's "`crate` in paths can only be used in start
+        // position" — so at most one `crate`/`self`, or a run of `super`s, is
+        // consumed here and anything after that is an ordinary name.
+        match segments[0].as_str() {
+            "crate" => {
+                module = CRATE_ROOT;
+                consumed = 1;
+            }
+            "self" => consumed = 1,
+            "super" => {
+                while consumed < segments.len() && segments[consumed] == "super" {
+                    match self.module(module).parent {
+                        Some(parent) => {
+                            module = parent;
+                            consumed += 1;
+                        }
+                        None => {
+                            return Err(PathError {
+                                code: Code::RESOLVE_FAILED,
+                                message: "too many leading `super` keywords".to_owned(),
+                            })
+                        }
+                    }
                 }
-                "self" => consumed += 1,
-                "super" => match self.module(module).parent {
-                    Some(parent) => {
-                        module = parent;
-                        consumed += 1;
-                    }
-                    None => {
-                        return Err(PathError {
-                            code: Code::RESOLVE_FAILED,
-                            message: "too many leading `super` keywords".to_owned(),
-                        })
-                    }
-                },
-                _ => break,
             }
-            // `crate::` and `super::` are prefixes, never a whole path: a bare
-            // `crate` names a module only through a name that follows it.
-            if consumed == segments.len() {
-                break;
-            }
+            _ => {}
         }
-        // A bare first name that is not a keyword stays for the caller: it may be
-        // a child module or the item itself.
         let _ = store;
         Ok((module, consumed))
     }
@@ -360,6 +367,9 @@ impl Resolution {
         from: ModuleId,
     ) -> Result<ModuleId, PathError> {
         for segment in segments {
+            if let Some(error) = Self::keyword_in_step(segment) {
+                return Err(error);
+            }
             let Some(child) = self.child(store, module, segment) else {
                 return Err(PathError {
                     code: Code::RESOLVE_FAILED,
@@ -797,8 +807,7 @@ fn register_module(
         refusal(diags, span, "an attribute on a `mod` item");
         return None;
     }
-    if let Vis::In(path) = &tree.visibility {
-        refusal(diags, span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
+    if !visibility_is_plain(res, &tree.visibility, parent, span, diags) {
         return None;
     }
     let name = tree.name.clone();
@@ -873,7 +882,7 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
         let mut bound = 0usize;
         for (module, vis, leaf) in pending {
-            match resolve_leaf(res, store, module, &leaf) {
+            match resolve_leaf(res, store, module, &vis, &leaf) {
                 Ok((target, name)) => {
                     bind(store, res, module, &name, target, &vis, leaf.span, diags);
                     bound += 1;
@@ -882,8 +891,8 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             }
         }
         if bound == 0 {
-            for (module, _, leaf) in deferred {
-                if let Err(error) = resolve_leaf(res, store, module, &leaf) {
+            for (module, vis, leaf) in deferred {
+                if let Err(error) = resolve_leaf(res, store, module, &vis, &leaf) {
                     diags.error(error.code, leaf.span, error.message);
                 }
             }
@@ -904,6 +913,7 @@ fn resolve_leaf(
     res: &Resolution,
     store: &Store,
     from: ModuleId,
+    vis: &Vis,
     leaf: &UseLeaf,
 ) -> Result<(Target, String), PathError> {
     let segments = &leaf.segments;
@@ -926,20 +936,38 @@ fn resolve_leaf(
     let Some((last, path)) = segments.split_last() else {
         return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
     };
+    let scope = export_scope(res, from, vis)?;
     let module = leaf_modules(res, store, from, path, leaf.leading_colon)?;
     let name = leaf.alias.clone().unwrap_or_else(|| last.clone());
     if let Some(child) = res.child(store, module, last) {
-        if !res.visible(&child.vis, module, from) {
+        // Readable by the module the `use` is written in *and* by the module its
+        // own visibility names: `pub use` of something the crate root cannot see is
+        // rustc's E0603, not a wider door.
+        if !res.visible(&child.vis, module, from) || !res.visible(&child.vis, module, scope) {
             return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
+        }
+        // And not widened: a module that is only `pub(crate)` cannot be re-exported
+        // outside the crate, which rustc gives its own code.
+        if matches!(vis, Vis::Public) && !matches!(child.vis, Vis::Public) {
+            return Err(PathError {
+                code: Code::RE_EXPORT_MODULE,
+                message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
+            });
         }
         return Ok((Target::Module(child.module), name));
     }
     for ns in [Namespace::Type, Namespace::Value] {
         if let Some(entry) = res.binding(store, module, last, ns) {
-            if !res.visible(&entry.vis, module, from) {
+            if !res.visible(&entry.vis, module, from) || !res.visible(&entry.vis, module, scope) {
                 return Err(PathError {
                     code: Code::PRIVATE_ITEM,
                     message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                });
+            }
+            if matches!(vis, Vis::Public) && !matches!(entry.vis, Vis::Public) {
+                return Err(PathError {
+                    code: Code::RE_EXPORT_ITEM,
+                    message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
                 });
             }
             return Ok((Target::Item(entry.def), name));
@@ -956,6 +984,20 @@ fn resolve_leaf(
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+/// The module a `use`'s own visibility is relative to: `pub` and `pub(crate)` are
+/// the whole crate, `pub(super)` the parent module, and a private or `pub(self)`
+/// import has no reach beyond the module it is written in.
+fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
+    match vis {
+        Vis::Public | Vis::Crate => Ok(CRATE_ROOT),
+        Vis::Super => res.module(from).parent.ok_or_else(|| PathError {
+            code: Code::RESOLVE_FAILED,
+            message: "too many leading `super` keywords".to_owned(),
+        }),
+        Vis::Private | Vis::SelfOnly | Vis::In(_) => Ok(from),
+    }
 }
 
 /// The module a `use` leaf's leading path names, with each step checked for
@@ -1064,27 +1106,20 @@ fn bind(
                 return;
             }
             // A name already bound here: rustc's E0255 when an item holds it and
-            // E0252 when another import does. The same item imported twice under
-            // one name is legal, so that case is not a collision.
-            let mut collides: Option<(Code, bool)> = None;
+            // E0252 when another import does — the same item imported twice under
+            // one name included, which rustc refuses like any other duplicate.
+            let mut collides: Option<Code> = None;
             for ns in &namespaces {
                 if let Some(existing) = res.binding(store, module, name, *ns) {
-                    if existing.def == def {
-                        continue;
-                    }
                     let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
-                    collides = Some((code, true));
+                    collides = Some(code);
                 }
             }
-            if let Some((code, _)) = collides {
+            if let Some(code) = collides {
                 diags.error(code, span, format!("the name `{name}` is defined multiple times"));
                 return;
             }
             for ns in namespaces {
-                if res.binding(store, module, name, ns).is_some() {
-                    // The same item, already imported into this namespace.
-                    continue;
-                }
                 let entry = Name { name: name_id, def, vis: vis.clone(), imported };
                 if ns == Namespace::Type {
                     res.modules.modules[module as usize].types.push(entry);
@@ -1132,6 +1167,23 @@ fn structure_is_plain(
     true
 }
 
+/// Refuse a visibility this build cannot express, and one that points outside the
+/// crate: `pub(super)` in the crate root has no parent, which rustc reports as
+/// "too many leading `super` keywords".
+fn visibility_is_plain(res: &Resolution, vis: &Vis, at: ModuleId, span: Span, diags: &mut Diags) -> bool {
+    match vis {
+        Vis::In(path) => {
+            refusal(diags, span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
+            false
+        }
+        Vis::Super if res.module(at).parent.is_none() => {
+            diags.error(Code::RESOLVE_FAILED, span, "too many leading `super` keywords");
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Key one value name, refusing a second definition of it in the same module
 /// (E0428).
 fn register_name(
@@ -1157,9 +1209,7 @@ fn register_name(
         );
         return;
     }
-    if matches!(vis, Vis::In(_)) {
-        let Vis::In(path) = vis else { unreachable!() };
-        refusal(diags, span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
+    if !visibility_is_plain(res, vis, module, span, diags) {
         return;
     }
     if let Some(row) = store.defs.get(def as usize) {
@@ -1195,9 +1245,7 @@ fn register_type_name(
         );
         return;
     }
-    if matches!(vis, Vis::In(_)) {
-        let Vis::In(path) = vis else { unreachable!() };
-        refusal(diags, span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
+    if !visibility_is_plain(res, vis, module, span, diags) {
         return;
     }
     if let Some(row) = store.defs.get(def as usize) {

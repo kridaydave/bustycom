@@ -262,6 +262,11 @@ impl Code {
     pub const UNRESOLVED_IMPORT: Code = Code("E0432");
     /// Two `use` declarations binding one name in one module.
     pub const DUPLICATE_IMPORT: Code = Code("E0252");
+    /// A `pub use` of an item that is only public within the crate: rustc's
+    /// "cannot be re-exported outside".
+    pub const RE_EXPORT_ITEM: Code = Code("E0364");
+    /// The same, for a module: rustc gives a module its own code.
+    pub const RE_EXPORT_MODULE: Code = Code("E0365");
     /// A `use` binding a name an item of the same module already holds. Distinct
     /// from [`Code::DUPLICATE_IMPORT`]: rustc reports the import-versus-item
     /// collision under its own code.

@@ -36,10 +36,13 @@ corpus/crate/mod_file/
 The files are staged into `src/` at the paths they have in the case directory, so
 `main.rs` becomes `src/main.rs` and `shapes/point.rs` becomes `src/shapes/point.rs`.
 Every other `.rs` file must be reachable from `main.rs` through a `mod name;`
-declaration, resolved as `name.rs` or `name/mod.rs` beside the file that declares it:
-an unreachable file is an error, because neither compiler would compile it and the
-case would count a file it never read. A case directory holds `.rs` files and nothing
-else. One directory is one case, whatever it holds.
+declaration, resolved as `name.rs` or `name/mod.rs` in the module directory of the
+file that declares it — the declaring file's own directory for `mod.rs`, a directory
+named after its stem for any other file, and one more directory level for every
+inline `mod name { … }` above the declaration. An unreachable file is an error,
+because neither compiler would compile it and the case would count a file it never
+read. A case directory holds `.rs` files and the directories its modules live in, and
+nothing else. One directory is one case, whatever it holds.
 
 Nothing under `corpus/` is invisible. A `.rs` file anywhere but
 `corpus/<category>/<name>.rs` or inside `corpus/<category>/<name>/` — at the root, or

@@ -2,8 +2,9 @@
 // stdout = "3\n"
 // exit = 0
 //
-// A nested group, two aliases and a `self` leaf in one `use`: three bindings the
-// resolver has to write into the importing module's namespaces under the names written.
+// A nested group with two aliases and a `self` leaf in one `use`: two bindings the
+// resolver has to write into the importing module's namespaces, under the names
+// written rather than the names they point at.
 // ---
 mod a {
     pub fn f() -> i32 {
