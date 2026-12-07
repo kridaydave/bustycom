@@ -107,3 +107,5 @@ array_second_use.rs	E0382	moved value: `points`
 struct_binding_write.rs	E0594	cannot assign to `p.x`, which is behind a
 mut_borrow_immutable.rs	E0596	cannot borrow `a` as mutable, as it is not declared as mutable
 struct_repeat.rs	E0277	the trait bound `Point: Copy` is not satisfied
+write_through_shared_field.rs	E0594	which is behind a `&` reference
+mut_field_through_shared.rs	E0596	as it is behind a `&` reference

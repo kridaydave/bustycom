@@ -10,5 +10,8 @@ fn main() {
     println!("{}", s[0]);
     let end = 18446744073709551615usize;
     let r = &s[0..=end];
-    println!("{}", r[0]);
+    // The length is printed, not the first element: an end that wrapped would
+    // give an empty slice and panic on the index instead, which looks the same
+    // from outside.
+    println!("{}", r.len());
 }

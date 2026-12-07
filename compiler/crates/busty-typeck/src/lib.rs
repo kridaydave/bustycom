@@ -2292,12 +2292,11 @@ impl<'a> Checker<'a> {
                     (receiver_expr, Some(false))
                 }
                 busty_syntax::ReceiverKind::MutRef => {
-                    // A `&mut` borrow needs a place that may be written: a frozen
-                    // binding is E0594, a field of one is named by the place, and a
-                    // temporary gets rustc's mutable temporary.
+                    // A `&mut self` receiver is a borrow of the place, not an
+                    // assignment to it: rustc's E0596, which is what the flag says.
                     if self.is_place(receiver) {
                         let (place, _) = self.check_place(receiver)?;
-                        self.check_place_can_write(&place, span)?;
+                        self.check_place_can_write(&place, span, false)?;
                     }
                     (receiver_expr, Some(true))
                 }
@@ -2441,7 +2440,7 @@ impl<'a> Checker<'a> {
             }
         };
         if mutable {
-            self.check_place_can_write(&place, span)?;
+            self.check_place_can_write(&place, span, false)?;
         }
         let usize_ty = Ty::Int(IntTy::Usize);
         let start = match start {
@@ -2707,7 +2706,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `&mut place`: the same two mutability rules, with the borrow's own wording.
-    fn check_place_can_write(&mut self, place: &TPlace, span: Span) -> Result<(), ()> {
+    fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
         let local = &self.locals[place.local as usize];
         // Writability follows the projections the place walks, exactly as
         // `check_place_target` follows them for an assignment: a plain binding is
@@ -2749,7 +2748,18 @@ impl<'a> Checker<'a> {
                 TProjection::Field(index) => {
                     // The field's own type decides what the next projection walks
                     // through: `s.data` where `data: &mut [i32]` is writable even
-                    // though `s` is not `mut`.
+                    // though `s` is not `mut`. A place rooted at an instantiation
+                    // that is still an application is materialised first — the arm
+                    // this rule had no case for, which let `w.v[0] = 9` through a
+                    // `W<&[i32]>` write a shared referent.
+                    if let Ty::App(id) = self.representative(ty) {
+                        if let Some((def, args)) = self.res.apps.get(id as usize).cloned() {
+                            let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+                            if let Some(clone) = self.res.instantiate(self.store, def, &args) {
+                                ty = Ty::Adt(clone);
+                            }
+                        }
+                    }
                     let next = match self.representative(ty) {
                         Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.field_ty(*index)),
                         _ => None,
@@ -2765,20 +2775,33 @@ impl<'a> Checker<'a> {
             }
         }
         if through_shared {
-            self.diags.error(
-                Code::BORROW_AS_MUTABLE,
-                span,
-                format!("cannot borrow `{}` as mutable, as it is behind a `&` reference", local.name),
-            );
+            // An assignment behind a `&` is rustc's E0594 and a `&mut` borrow of
+            // one is its E0596: the two codes name the two different things the
+            // program asked for.
+            let (code, message) = match writing {
+                true => (
+                    Code::ASSIGN_TO_FROZEN,
+                    format!("cannot assign to `{}`, which is behind a `&` reference", local.name),
+                ),
+                false => (
+                    Code::BORROW_AS_MUTABLE,
+                    format!("cannot borrow `{}` as mutable, as it is behind a `&` reference", local.name),
+                ),
+            };
+            self.diags.error(code, span, message);
             return Err(());
         }
+        // A borrow is E0596 and an assignment is E0594, as rustc splits them.
         if !writable {
-            // A borrow, not an assignment: rustc's E0596.
-            self.diags.error(
-                Code::BORROW_AS_MUTABLE,
-                span,
-                format!("cannot borrow `{}` as mutable, as it is not declared as mutable", local.name),
-            );
+            let message = match writing {
+                true => format!("cannot assign to `{}`, as it is not declared as mutable", local.name),
+                false => format!("cannot borrow `{}` as mutable, as it is not declared as mutable", local.name),
+            };
+            let code = match writing {
+                true => Code::ASSIGN_TO_FROZEN,
+                false => Code::BORROW_AS_MUTABLE,
+            };
+            self.diags.error(code, span, message);
             return Err(());
         }
         Ok(())
@@ -3681,7 +3704,7 @@ impl<'a> Checker<'a> {
                         // argument's `&arr` left a `T` at the call site open, so
                         // `id(&arr)` typed as `{generic}` at its use.
                         if *mutable {
-                            self.check_place_can_write(&place, inner.span)?;
+                            self.check_place_can_write(&place, inner.span, false)?;
                         }
                         let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
                         return Ok(TExpr {
@@ -3712,7 +3735,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 if *mutable {
-                    self.check_place_can_write(&place, inner.span)?;
+                    self.check_place_can_write(&place, inner.span, false)?;
                 }
                 (borrowed, TExprKind::Borrow { place, mutable: *mutable })
             }
@@ -3777,7 +3800,7 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let (base, elem) = self.check_index_base(base, span)?;
-                self.check_place_can_write(&base, span)?;
+                self.check_place_can_write(&base, span, true)?;
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 let value = self.check_expr(value, Some(elem.ty()))?;
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
