@@ -1279,10 +1279,10 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
             }
             // `a::b::c` is a qualified type; resolution walks it from the module
-            // the item is declared in. One segment is a bare name.
-            if path.path.segments.len() > 1 {
-                let segments: Vec<String> = path.path.segments.iter().map(|s| s.ident.to_string()).collect();
-                return TySrc::Path(segments);
+            // the item is declared in. One segment is a bare name, and a leading
+            // `::` makes even one segment a path.
+            if path.path.segments.len() > 1 || path.path.leading_colon.is_some() {
+                return TySrc::Path(path_segments(&path.path));
             }
             let name = segment.ident.to_string();
             if let Some(int) = IntTy::from_name(&name) {
@@ -1600,6 +1600,20 @@ fn expr_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTr
     built
 }
 
+/// A path's segments as this layer carries them: a leading `::` is kept as a
+/// `"::"` segment, because `::a::f` names an external crate's `a` and never this
+/// crate's own module of that name. Dropping the colon would resolve a path rustc
+/// refuses to resolve.
+#[cfg(feature = "syn-frontend")]
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::with_capacity(path.segments.len() + 1);
+    if path.leading_colon.is_some() {
+        segments.push("::".to_owned());
+    }
+    segments.extend(path.segments.iter().map(|segment| segment.ident.to_string()));
+    segments
+}
+
 #[cfg(feature = "syn-frontend")]
 fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
     use quote::ToTokens;
@@ -1623,7 +1637,6 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
-            let mut segments = Vec::with_capacity(path.path.segments.len());
             for segment in path.path.segments.iter() {
                 if !matches!(segment.arguments, syn::PathArguments::None) {
                     return ExprTree {
@@ -1631,8 +1644,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                         kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
                     };
                 }
-                segments.push(segment.ident.to_string());
             }
+            let segments = path_segments(&path.path);
             match segments.is_empty() {
                 true => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
                 false => ExprKind::Path { segments, span },
@@ -1752,7 +1765,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                         && !path.path.segments.is_empty()
                         && path.path.segments.iter().all(|seg| matches!(seg.arguments, syn::PathArguments::None)) =>
                 {
-                    path.path.segments.iter().map(|seg| seg.ident.to_string()).collect()
+                    path_segments(&path.path)
                 }
                 other => {
                     return ExprTree {
@@ -1936,13 +1949,13 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
         // build does not have. It is read as a variant and refused later if it is
         // not one.
         syn::Pat::Path(path) if path.qself.is_none() => PatTree::Variant {
-            path: path.path.segments.iter().map(|seg| seg.ident.to_string()).collect(),
+            path: path_segments(&path.path),
             path_span: lines.span_of(path.span(), file),
             args: Vec::new(),
             parens: false,
         },
         syn::Pat::TupleStruct(tuple) if tuple.qself.is_none() => PatTree::Variant {
-            path: tuple.path.segments.iter().map(|seg| seg.ident.to_string()).collect(),
+            path: path_segments(&tuple.path),
             path_span: lines.span_of(tuple.path.span(), file),
             args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             parens: true,

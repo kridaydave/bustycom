@@ -319,6 +319,18 @@ impl Resolution {
         if segments.is_empty() {
             return Ok((from, 0));
         }
+        // A leading `::` is carried as its own first segment, so every position —
+        // a type, an expression, a pattern — answers it the same way: it names an
+        // external crate, and this build loads no crate but its own.
+        if segments[0] == "::" {
+            return Err(PathError {
+                code: Code::RESOLVE_FAILED,
+                message: format!(
+                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
+                    segments.get(1).cloned().unwrap_or_default()
+                ),
+            });
+        }
         if leading {
             // `::name` is an external crate's name and nothing else, and this
             // build loads no crate but its own.
