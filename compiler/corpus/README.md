@@ -169,19 +169,29 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **One diagnostic a reviewer can name as a divergence**: a method call whose
   receiver type is still open where the impl it dispatches to declares a bound
   reports `E0277` at the call rather than the `E0599` rustc reports for the same
-  program (both refuse it; only the code differs, and a bound written on the
-  *method* rather than on the impl is `E0277` in both). The same split makes a call
+  program (both refuse it; only the code differs). The same split makes a call
   whose arguments fit no impl report `E0034` where rustc reports `E0308`.
-- **What is *not* checked** is a template no program instantiates: a generic
-  function with a type error in its body that nothing calls compiles here where
-  rustc refuses it, because this build checks templates at their call sites rather
-  than once generically. The same hole covers an associated constant read through a
-  turbofish path (`Pair::<i64>::N`), which this build refuses by name
-  (`BUSTY002`) rather than resolving. Lifetimes and const generics are refused by
-  name; a `where` clause is refused by name. A reference to a type parameter (`&T`)
-  is supported in a signature — it is resolved at the instantiation — but a
-  reference to a *primitive* is refused (`refusals/reference_type.rs`): there is no
-  `*r` dereference in this build, so nothing a `&i64` allows could be written.
+- **What is *not* checked is a template as a template.** This build checks a body
+  once per instantiation rather than once generically, so a program is accepted
+  here wherever the tuples it actually asks for type-check even though the template
+  taken generically does not. The shapes that follow, each verified against rustc:
+  a body with a type error that nothing calls; a method not found on a component
+  whose bound appears at every instantiation the program does reach (`E0599` in
+  rustc); a move out of `&self` (`E0507`); a field of type `T` written with an
+  `i64` (`E0308`); and a bounded call that only an unreached tuple makes wrong.
+  Refusing these needs the generic check this design does not have, and the two
+  named diagnostic-code divergences beside it are the same trade seen from the
+  other side. The same hole covers an
+  associated constant read through a turbofish path (`Pair::<i64>::N`), which this
+  build refuses by name (`BUSTY002`) rather than resolving. Lifetimes and const
+  generics are refused by name; a `where` clause is refused by name; a generic
+  method with parameters of its own (`fn map<U>`) is refused by name. A reference
+  to a type parameter (`&T`) is supported in a *parameter* position — it is
+  resolved at the instantiation — but not as a return type, which is refused by
+  name like any other function returning a reference (`refusals/ref_return.rs`),
+  and a reference to a *primitive* is refused (`refusals/reference_type.rs`): there
+  is no `*r` dereference in this build, so nothing a `&i64` allows could be
+  written.
 - **No prelude.** Only the traits a crate declares exist, and only the types it
   declares: `Box`, `Vec`, `Option`, `String` and `Drop` resolve to nothing, so a
   program naming one is refused (`E0425` for the type, `E0405` for the trait) where

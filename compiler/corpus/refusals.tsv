@@ -97,3 +97,5 @@ blanket_overlap.rs	E0119	conflicting implementations
 two_traits_one_method.rs	E0034	multiple applicable items
 ambiguous_bare_type.rs	E0283	type annotations needed
 impl_header_bound.rs	E0277	T: Show` is not satisfied
+ref_param_return.rs	BUSTY002	a function that returns a reference
+generic_method.rs	BUSTY002	a generic method

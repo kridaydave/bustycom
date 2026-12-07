@@ -14,15 +14,15 @@ struct S<T> {
     v: T,
 }
 
-impl Join for S<i64> {
-    fn join(a: S<i64>, b: S<i64>) -> i64 {
-        a.v + b.v - 2
-    }
-}
-
 impl Join for S<bool> {
     fn join(a: S<bool>, b: S<bool>) -> i64 {
         9
+    }
+}
+
+impl Join for S<i64> {
+    fn join(a: S<i64>, b: S<i64>) -> i64 {
+        a.v + b.v - 2
     }
 }
 

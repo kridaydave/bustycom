@@ -3389,6 +3389,16 @@ impl Finalize<'_> {
             }
             Ty::GenRef { var, mutable } => match self.resolve(Ty::GenVar(var)) {
                 Ty::Adt(def) => Ty::Ref { def, mutable },
+                // The parameter settled on an instantiation that is still an
+                // application: build it, and the reference is to the clone.
+                Ty::App(id) => {
+                    let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+                    let args: Vec<Ty> = args.into_iter().map(|arg| self.resolve(arg)).collect();
+                    match self.res.instantiate(self.store, def, &args) {
+                        Some(clone) => Ty::Ref { def: clone, mutable },
+                        None => ty,
+                    }
+                }
                 other => {
                     if self.ok {
                         let name = self.res.ty_name(other);

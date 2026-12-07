@@ -1206,6 +1206,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         register_impl(store, &mut res, impl_def, tree, span, diags);
     }
 
+    // Coherence, now that every impl exists. It cannot run inside `register_impl`:
+    // whether the reading impl's bound can hold for the arguments it took is a fact
+    // about the whole crate, and reading it as each impl arrived made the answer —
+    // and whether a program was E0119 or accepted — a function of source order.
+    check_coherence(store, &res, diags);
+
     // 7. A zero-sized struct has no LLVM storage, so a parameter or a field of one
     //    has no slot in the ABI or in the layout. Both are refused by name here,
     //    once every field type and every signature exists, rather than emitted as a
@@ -1759,11 +1765,18 @@ fn signature_of(
         params.push(ty);
     }
     let ret = ty_of(store, res, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
-    if matches!(ret, Ty::Ref { .. }) {
+    if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
         // this build checks none: a `&local` returned from a body would dangle and
-        // rustc's borrow checker is what refuses it.
-        refusal(diags, item_span, &format!("a function that returns a reference (`{}`)", res.ty_name(ret)));
+        // rustc's borrow checker is what refuses it. `&T` is the same shape as
+        // `&Wrap<T>`: a reference this build does not carry out of a body, so it is
+        // refused by name rather than left to reach a caller as an unresolved
+        // reference.
+        refusal(
+            diags,
+            item_span,
+            &format!("a function that returns a reference (`{}`)", res.ty_name(ret)),
+        );
         return None;
     }
     Some(FnSig { params, ret })
@@ -1924,41 +1937,6 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
         return;
     }
 
-
-    if let Some(trait_def) = trait_def {
-        // Two impls of one trait conflict when their self types can describe the
-        // same type: `impl Show for Wrap<T>` and `impl Show for Wrap<i64>` do,
-        // `impl Show for Wrap<i64>` and `impl Show for Wrap<bool>` do not.
-        if res
-            .impls
-            .iter()
-            .any(|header| header.trait_def == Some(trait_def) && res.overlaps_with(header.self_ty, &header.params, self_ty, &params))
-        {
-            diags.error(
-                Code::CONFLICTING_IMPL,
-                span,
-                format!(
-                    "conflicting implementations of trait `{}` for type `{}`",
-                    res.trait_name(store, trait_def),
-                    res.ty_name(self_ty)
-                ),
-            );
-            return;
-        }
-    }
-    // A generic impl's parameters must be the type's own, in order: the receiver's
-    // instantiation arguments are what the methods are substituted with, and a
-    // block whose parameters are not the type's cannot be dispatched through them.
-    if !params.is_empty() {
-        let adt_params = match self_ty {
-            Ty::Adt(def) => res.params(res.template_of(def)).len(),
-            _ => 0,
-        };
-        if adt_params != params.len() {
-            refusal(diags, span, "an `impl` whose generic parameters do not match its type's");
-            return;
-        }
-    }
 
     // The method defs lowering wrote, in the order it wrote them, so a signature
     // and a body cannot be paired with the wrong method.
@@ -2155,6 +2133,32 @@ fn self_ty_head(ty: Ty) -> DefId {
     match ty {
         Ty::Adt(def) | Ty::Ref { def, .. } => def,
         _ => 0,
+    }
+}
+
+/// Two impls of one trait conflict when their self types describe the same type and
+/// the reading impl's bounds can hold for the arguments they took: rustc's E0119.
+fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
+    let headers = res.impls.clone();
+    for (index, one) in headers.iter().enumerate() {
+        let Some(trait_def) = one.trait_def else { continue };
+        for other in headers.iter().skip(index + 1) {
+            if other.trait_def != Some(trait_def) {
+                continue;
+            }
+            if res.overlaps_with(one.self_ty, &one.params, other.self_ty, &other.params) {
+                diags.error(
+                    Code::CONFLICTING_IMPL,
+                    other.span,
+                    format!(
+                        "conflicting implementations of trait `{}` for type `{}`",
+                        res.trait_name(store, trait_def),
+                        res.ty_name(one.self_ty)
+                    ),
+                );
+                break;
+            }
+        }
     }
 }
 
