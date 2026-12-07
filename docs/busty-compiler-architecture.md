@@ -56,13 +56,16 @@ the design's whole bet.
 
 Closures add a third crate-wide surface without moving the bet: each closure
 *expression* — per instantiation, since a closure in a generic body is built once
-for each one — is a def, a `BodyData` row, a `ClosureRow`, an environment `AdtDef`
-with its layout in the resolver, and its signature. Those rows are created during
-the item pass and `Store::truncate` does not reach them, so a crate with many
-closures holds them for its whole compilation. They are small (a row per closure,
-not per line), and they are the price of the property that matters: a closure's
-body is an ordinary item body, so nothing downstream of the checker has a
-calling convention for closures to learn.
+for each one — is two defs (the shim its body belongs to and the environment ADT
+its captures live in), a `BodyData` row, a `ClosureRow` naming both defs, the
+environment's layout in the resolver, and the shim's signature. `Store::truncate`
+reaches `hir`, `bodies` and `defs`, so a per-item mark drops the closure's def and
+body row while its `ClosureRow`, its captures and its signature stay: the surface
+is crate-wide even though half of each closure is per item. It is small (rows per
+closure, not per line) and `resident_bytes` counts it, which is what
+`--print=busty-memory` audits against this budget. It is the price of the property
+that matters: a closure's body is an ordinary item body, so nothing downstream of
+the checker has a calling convention for closures to learn.
 
 Generics add two costs to that bet and they are stated here rather than priced
 away. First, the resolver holds one **instantiation row** per concrete argument

@@ -809,6 +809,14 @@ impl Footprint for Store {
             + busty_span::vec_capacity_bytes(&self.bodies)
             + busty_span::vec_capacity_bytes(&self.types)
             + busty_span::vec_capacity_bytes(&self.impls)
+            + busty_span::vec_capacity_bytes(&self.closures)
+            + self
+                .closures
+                .iter()
+                .map(|row| row.name.capacity() as u64 + busty_span::vec_capacity_bytes(&row.captures))
+                .sum::<u64>()
+            + busty_span::vec_capacity_bytes(&self.pointees)
+            + busty_span::vec_capacity_bytes(&self.fn_ptrs)
             + self.strings.bytes.capacity() as u64
             + busty_span::vec_capacity_bytes(&self.strings.table)
     }

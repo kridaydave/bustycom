@@ -3,25 +3,25 @@
   "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 154,
-    "sha256": "244d052288b9543142f1c0fc775d89bd680a4c03808f326fe961cfb2eec81937"
+    "cases": 157,
+    "sha256": "eec52a14880528308eaaf89dfe18f74d391d936a7d25e404e7f02d2feb6469b6"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "07d60efe7ff3e084"
+    "bustyc_sha256": "a59b9828e97e840a"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-07T23:29:42Z",
-  "run_s": 37.8,
+  "measured_at": "2026-12-07T23:41:26Z",
+  "run_s": 38.3,
   "totals": {
-    "cases": 154,
-    "passed": 136,
+    "cases": 157,
+    "passed": 139,
     "refused": 18,
     "failed": 0,
-    "passed_behaviour": 67,
-    "passed_diagnostic": 69,
+    "passed_behaviour": 68,
+    "passed_diagnostic": 71,
     "passed_promoted": 0
   },
   "categories": [
@@ -34,15 +34,15 @@
     },
     {
       "category": "errors",
-      "cases": 20,
-      "passed": 20,
+      "cases": 22,
+      "passed": 22,
       "refused": 0,
       "failed": 0
     },
     {
       "category": "expr",
-      "cases": 19,
-      "passed": 17,
+      "cases": 20,
+      "passed": 18,
       "refused": 2,
       "failed": 0
     },
@@ -1636,6 +1636,46 @@
       }
     },
     {
+      "case": "conformance/corpus/errors/closure_bound_moves_twice.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0382",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0382",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/errors/closure_bound_needs_mut.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0596",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0596",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
       "case": "conformance/corpus/errors/closure_bound_too_weak.rs",
       "category": "errors",
       "kind": "error",
@@ -1992,6 +2032,26 @@
         "code": null,
         "stdout": "6\n6\n10\n10\n13\n",
         "stdout_sha256": "a225d4bdd56dfc3feb762f999f0a47a461b4da7d588873bbf0fe58c941a07bb5",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_bound_fnonce.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1\n1\n1\n",
+        "stdout_sha256": "ccce065269620747ca153e9a430d44b175cdc1f7e0958741b567250a1d6b1d95",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1\n1\n1\n",
+        "stdout_sha256": "ccce065269620747ca153e9a430d44b175cdc1f7e0958741b567250a1d6b1d95",
         "exit": 0
       }
     },
@@ -3170,8 +3230,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 154,
-    "min_passed": 136,
+    "min_cases": 157,
+    "min_passed": 139,
     "failed_exempt": [],
     "ok": true,
     "reasons": []

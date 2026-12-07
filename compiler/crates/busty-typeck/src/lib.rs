@@ -2895,6 +2895,27 @@ impl<'a> Checker<'a> {
         Some((self.locals.len() - 1) as LocalId)
     }
 
+    /// The call kind a binding's own declaration gives it: a closure binding's row,
+    /// and a parameter's bound. A generic body is checked as the concrete program it
+    /// becomes, so a parameter's type has already been substituted with the closure
+    /// passed in — the bound is the only thing left that says what the call may do.
+    fn declared_call_kind(&self, local: Option<LocalId>, instantiated: Option<CallKind>) -> Option<CallKind> {
+        let local = local?;
+        if !self.locals[local as usize].param {
+            return instantiated;
+        }
+        let index = self.locals[..=local as usize].iter().filter(|inner| inner.param).count() - 1;
+        match self.res.sig(self.owner).and_then(|sig| sig.params.get(index).copied()) {
+            Some(Ty::Param(generic)) => self
+                .res
+                .params(self.owner)
+                .get(generic as usize)
+                .and_then(|param| param.call.as_ref())
+                .map(|bound| bound.kind),
+            _ => instantiated,
+        }
+    }
+
     /// `f(…)` where `f` is a binding rather than a name: a closure, a function
     /// pointer, or a function item held in a local.
     fn check_value_call(&mut self, callee: &ExprTree, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
@@ -2904,29 +2925,36 @@ impl<'a> Checker<'a> {
             ExprKind::Path { segments, .. } if segments.len() == 1 => self.lookup_local(&segments[0]),
             _ => None,
         };
-        let kind_of_callee = local.and_then(|local| match self.representative(self.locals[local as usize].ty) {
+        let instantiated = local.and_then(|local| match self.representative(self.locals[local as usize].ty) {
             Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.kind),
             _ => None,
         });
+        // What a call is allowed to do to its callee comes from the callee's own
+        // declaration, not from what it was instantiated as: a parameter is held to
+        // its bound, so `F: FnOnce` is moved out of by the call however `Fn`-like the
+        // closure passed in reads, and `F: FnMut` asks for `mut` even when the
+        // closure passed in only `Fn`s.
+        let declared_kind = self.declared_call_kind(local, instantiated);
+        let moved_before = local.is_some_and(|local| self.locals[local as usize].moved);
         let was = self.no_move;
-        self.no_move = !matches!(kind_of_callee, Some(CallKind::FnOnce));
+        self.no_move = !matches!(declared_kind, Some(CallKind::FnOnce));
         let checked = self.check_expr(callee, None).map_err(|error| {
             self.no_move = was;
             error
         })?;
         self.no_move = was;
         let ty = self.representative(checked.ty);
-        let (sig, kind) = match ty {
+        let sig = match ty {
             Ty::Closure(id) => {
                 let Some(row) = self.store.closures.get(id as usize) else { return Err(()) };
-                (row.sig.clone(), Some(row.kind))
+                row.sig.clone()
             }
             Ty::FnPtr(id) => {
                 let Some(sig) = self.store.fn_ptrs.get(id as usize) else { return Err(()) };
-                (sig.clone(), Some(CallKind::Fn))
+                sig.clone()
             }
             Ty::FnItem(def) => match self.res.sig(def).cloned() {
-                Some(sig) => (sig, Some(CallKind::Fn)),
+                Some(sig) => sig,
                 None => {
                     self.diags.error(Code::NOT_CALLABLE, span, "expected function, found `()`");
                     return Err(());
@@ -2935,13 +2963,10 @@ impl<'a> Checker<'a> {
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.owner).get(index as usize).and_then(|param| param.call.clone()) {
-                Some(bound) => {
-                    let sig = FnSig {
-                        params: bound.sig.params.clone(),
-                        ret: bound.sig.ret,
-                    };
-                    (sig, Some(bound.kind))
-                }
+                Some(bound) => FnSig {
+                    params: bound.sig.params.clone(),
+                    ret: bound.sig.ret,
+                },
                 None => {
                     self.diags.error(
                         Code::NOT_CALLABLE,
@@ -2960,13 +2985,29 @@ impl<'a> Checker<'a> {
                 return Err(());
             }
         };
-        // A `FnMut` closure is called through a mutable borrow of the binding: rustc
-        // says E0596 when the binding is not `mut`. A `FnOnce` closure is consumed
-        // instead, and reading the callee already moved it. A parameter bounded by
-        // `Fn(..)` is neither yet — its kind is the instantiation's, and the bound is
-        // what holds it to `Fn` — so the rule is applied only where the callee's type
-        // is a closure's.
-        if matches!(ty, Ty::Closure(_)) && kind == Some(CallKind::FnMut) {
+        // A `FnOnce` callee is consumed by the call. A parameter's move is recorded
+        // here rather than left to `move_out`: the body is checked as the
+        // instantiation it became, whose closure may be `Copy`, while the bound is
+        // what says this call takes the parameter away. A second call is then
+        // rustc's E0382, whatever the instantiation's type copies.
+        if declared_kind == Some(CallKind::FnOnce) {
+            if let Some(local) = local.filter(|local| self.locals[*local as usize].param) {
+                let decl = &mut self.locals[local as usize];
+                if decl.moved {
+                    if moved_before {
+                        let name = decl.name.clone();
+                        self.diags.error(Code::USE_OF_MOVED, span, format!("use of moved value: `{name}`"));
+                        return Err(());
+                    }
+                } else {
+                    decl.moved = true;
+                }
+            }
+        }
+        // A `FnMut` callee is called through a mutable borrow of the binding: rustc
+        // says E0596 when the binding is not `mut`. A `FnOnce` one is consumed instead,
+        // and reading the callee already moved it.
+        if declared_kind == Some(CallKind::FnMut) {
             if let ExprKind::Path { segments, .. } = &callee.kind {
                 if let Some(name) = segments.first().filter(|_| segments.len() == 1) {
                     if let Some(local) = self.lookup_local(name) {

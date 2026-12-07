@@ -1897,6 +1897,20 @@ mod tests {
         assert_eq!(s.items_checked, 1);
     }
 
+    /// `--emit=metadata` is the mode `cargo check` uses, and a closure's body is a
+    /// body of its own: an error inside one must surface there as well as in a
+    /// linked build, or the closure layer is a hole in every `cargo check`.
+    #[test]
+    fn a_closure_bodys_error_surfaces_in_check_mode() {
+        let path = write_crate(
+            "fn takes(x: i64) {}\n\nfn main() {\n    let f = || {\n        takes(true);\n    };\n    f();\n}\n",
+        );
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{:?}", s.diags.items());
+        assert_eq!(first_error(&s).code, Some(Code::TYPE_MISMATCH));
+    }
+
     /// A variadic parameter list is a fact the def row's signature byte has no
     /// room for, and it changes what a call means: dropped, `fn main(...)` built
     /// and printed. It is refused by name instead.

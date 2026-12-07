@@ -87,6 +87,15 @@ different surface. None of those is exercised here. The divergences that *are* n
   this build refuses it with `E0282` rather than guessing a parameter type from a
   call that may not exist yet. No case leaves a closure's parameter type to its call
   sites.
+- **A closure is not coerced at a join.** `let f = if b { |x: i64| x + 1 } else { |x: i64| x + 2 };`
+  compiles under rustc, which coerces both arms to `fn(i64) -> i64`; this build joins
+  the arms with no expected type and refuses with `E0308`. Annotating the binding
+  (`let f: fn(i64) -> i64 = if b { … } else { … };`) works, and no case leaves a
+  closure at the join of an `if` or a `match`.
+- **A call's callee must be a path.** `f(1)` is a call of a binding; `(f)(1)` and
+  `(|x: i64| x + 1)(1)` are `BUSTY002`, because the syntax layer reads a call's
+  callee from a path rather than from any expression. This is the pre-existing
+  grammar, not something the closure layer narrows.
 - **Capture is per variable, not per place.** rustc captures `p.x` alone; this build
   captures the whole `p`. A program that uses one field through a closure and
   another field directly is fine in both, but a program whose borrow checker result
