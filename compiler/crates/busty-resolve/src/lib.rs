@@ -43,8 +43,8 @@ use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{Footprint, Span};
 use busty_store::{
-    def_kind, AdtDef, AdtKind, AdtLayout, DefId, DefRow, FieldDef, FieldVis, FnSig, ImplRow, Store, StrId, Ty, TyData,
-    TyId, TyKind, VariantDef, VariantLayout,
+    def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, FieldDef, FieldVis, FnSig, ImplRow, Store, StrId, Ty,
+    TyData, TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
     BoundTree, ConstTree, EnumTree, ExprKind, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree, ModTree, ParsedFile,
@@ -160,13 +160,26 @@ pub struct PathError {
     pub message: String,
 }
 
-/// One generic parameter: its name, the traits it must satisfy, and the span a
-/// refusal about it points at.
+/// One generic parameter: its name, the traits it must satisfy, the callable
+/// signature a `Fn`/`FnMut`/`FnOnce` bound gives it, and the span a refusal about
+/// it points at.
 #[derive(Clone, Debug)]
 pub struct GenericParam {
     pub name: String,
     pub bounds: Vec<DefId>,
+    /// `F: Fn(i64) -> i64`: which call trait, and the signature it must have. A
+    /// closure satisfies it when its own kind is at least as strong and its
+    /// signature is the same; nothing else in this build does.
+    pub call: Option<CallBound>,
     pub span: Span,
+}
+
+/// A call-trait bound as a signature: `Fn(u8) -> u8` is `Fn` with
+/// `fn(u8) -> u8`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallBound {
+    pub kind: CallKind,
+    pub sig: FnSig,
 }
 
 /// One method or associated function, as resolution found it: the self type it
@@ -428,6 +441,23 @@ impl Resolution {
     }
 
     /// One ADT's layout.
+    /// Register an ADT and its layout for a def the checker synthesised — a
+    /// closure's environment — replacing whatever an earlier call wrote for it. A
+    /// closure body projects into its environment while the capture list is still
+    /// being discovered, so the row exists empty first and is filled in once the
+    /// body has been checked.
+    pub fn set_adt(&mut self, def: DefId, adt: AdtDef) {
+        let layout = layout_from_adt(&adt);
+        match self.adts.iter_mut().find(|(id, _)| *id == def) {
+            Some(row) => row.1 = adt,
+            None => self.adts.push((def, adt)),
+        }
+        match self.layouts.iter_mut().find(|(id, _)| *id == def) {
+            Some(row) => row.1 = layout,
+            None => self.layouts.push((def, layout)),
+        }
+    }
+
     pub fn layout(&self, def: DefId) -> Option<&AdtLayout> {
         self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
     }
@@ -437,6 +467,9 @@ impl Resolution {
     pub fn ty_name(&self, ty: Ty) -> String {
         match ty {
             Ty::Adt(def) => self.adt_name(def).unwrap_or("{struct}").to_owned(),
+            // A closure, a pointer signature and a function item are named by the
+            // checker, which holds the store their rows live in; here they keep the
+            // spellings `Ty::name` gives them.
             Ty::Ref { def, mutable: false } => format!("&{}", self.adt_name(def).unwrap_or("{struct}")),
             Ty::Ref { def, mutable: true } => format!("&mut {}", self.adt_name(def).unwrap_or("{struct}")),
             other => other.name(),
@@ -770,7 +803,7 @@ impl Resolution {
     /// Whether a type is settled: no parameter and no inference variable anywhere
     /// inside it. `Cell<?0>` is not, however concrete its head is, and a bound over
     /// it has to wait for the argument rather than be judged against the variable.
-    fn is_closed(&self, ty: Ty) -> bool {
+    pub fn is_closed(&self, ty: Ty) -> bool {
         match ty {
             Ty::Bool | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) => true,
             Ty::Ref { def, .. } => self.is_closed(Ty::Adt(def)),
@@ -779,6 +812,9 @@ impl Resolution {
                 Some((_, args)) => args.iter().all(|arg| self.is_closed(*arg)),
                 None => true,
             },
+            // A closure, a function pointer, a function item and a captured
+            // address are concrete types: they hold no parameter and no variable.
+            Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => true,
             _ => false,
         }
     }
@@ -845,6 +881,11 @@ impl Resolution {
                 }
                 None => ty,
             },
+            // A pointer signature is interned, and interning needs the store this
+            // shape pass does not have. A generic *signature* over a parameter is
+            // substituted by `subst_ty` on the closed instantiation, which is the
+            // only place a call through the pointer is checked.
+            Ty::FnPtr(_) => ty,
             other => other,
         }
     }
@@ -1152,6 +1193,18 @@ impl Resolution {
                 Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
                 _ => None,
             },
+            // `fn(T) -> T` under an instantiation is a different signature, so it
+            // is substituted inside and interned as its own row. A closure and a
+            // function item are concrete: an instantiation never renames one.
+            Ty::FnPtr(id) => {
+                let sig = store.fn_ptrs.get(id as usize)?.clone();
+                let mut mapped = FnSig { params: Vec::with_capacity(sig.params.len()), ret: Ty::Unit };
+                for param in &sig.params {
+                    mapped.params.push(self.subst_ty(store, *param, args)?);
+                }
+                mapped.ret = self.subst_ty(store, sig.ret, args)?;
+                Some(Ty::FnPtr(store.intern_fn_ptr(mapped)))
+            }
             other => Some(other),
         }
     }
@@ -2149,12 +2202,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
 
     // 2. Every generic item's parameters, so a field, a signature or an impl
     //    header written below can name one.
-    for (def, item, _module) in &pending {
+    for (def, item, module) in &pending {
         let params = match item {
-            PendingItem::Fn(f) => generic_params(store, &res, &f.generics, diags),
-            PendingItem::Struct(s) => generic_params(store, &res, &s.generics, diags),
-            PendingItem::Enum(e) => generic_params(store, &res, &e.generics, diags),
-            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), span: Span::DUMMY }]),
+            PendingItem::Fn(f) => generic_params(store, &mut res, *module, &f.generics, diags),
+            PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
+            PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
+            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), call: None, span: Span::DUMMY }]),
         };
         if let Some(params) = params {
             if !params.is_empty() {
@@ -2303,8 +2356,9 @@ fn structure_is_plain(
 /// One generic parameter list, with each bound resolved to the trait it names. A
 /// bound on a trait this crate does not declare is rustc's E0405.
 fn generic_params(
-    store: &Store,
-    res: &Resolution,
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
     generics: &busty_syntax::GenericsTree,
     diags: &mut Diags,
 ) -> Option<Vec<GenericParam>> {
@@ -2313,9 +2367,10 @@ fn generic_params(
         refusal(diags, span, text);
         return None;
     }
-    let mut params = Vec::with_capacity(generics.params.len());
+    let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
         let mut bounds = Vec::new();
+        let mut call = None;
         for bound in &param.bounds {
             match bound {
                 BoundTree::Trait(name) => match res.lookup_trait(store, name) {
@@ -2332,13 +2387,39 @@ fn generic_params(
                         );
                     }
                 },
+                // `F: Fn(i64) -> i64`: the trait name is one of the three call
+                // traits and the signature is resolved in the scope of the
+                // parameters before it, which is why the list is built in order.
+                BoundTree::Call { name, params: inputs, ret } => {
+                    let kind = match name.as_str() {
+                        "Fn" => CallKind::Fn,
+                        "FnMut" => CallKind::FnMut,
+                        _ => CallKind::FnOnce,
+                    };
+                    let scope = Scope { params: &params, self_ty: None };
+                    let mut sig = FnSig { params: Vec::with_capacity(inputs.len()), ret: Ty::Unit };
+                    let mut resolved = true;
+                    for input in inputs {
+                        match ty_of(store, res, module, input, &scope, "a call-trait bound", param.span, diags) {
+                            Some(ty) => sig.params.push(ty),
+                            None => resolved = false,
+                        }
+                    }
+                    match ty_of(store, res, module, ret, &scope, "a call-trait bound", param.span, diags) {
+                        Some(ty) => sig.ret = ty,
+                        None => resolved = false,
+                    }
+                    if resolved {
+                        call = Some(CallBound { kind, sig });
+                    }
+                }
                 BoundTree::Unsupported(text) => {
                     refusal(diags, param.span, text);
                     return None;
                 }
             }
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, span: param.span });
+        params.push(GenericParam { name: param.name.clone(), bounds, call, span: param.span });
     }
     Some(params)
 }
@@ -2568,6 +2649,14 @@ fn ty_of(
             }
             None => None,
         },
+        TySrc::Fn { params, ret } => {
+            let mut sig = FnSig { params: Vec::with_capacity(params.len()), ret: Ty::Unit };
+            for param in params {
+                sig.params.push(ty_of(store, res, module, param, scope, what, span, diags)?);
+            }
+            sig.ret = ty_of(store, res, module, ret, scope, what, span, diags)?;
+            Some(Ty::FnPtr(store.intern_fn_ptr(sig)))
+        }
         TySrc::Unsupported(text) => {
             diags.error(
                 Code::UNSUPPORTED,
@@ -3058,7 +3147,7 @@ fn register_impl(
         refusal(diags, span, "an associated `type` or a macro item inside an `impl` block");
         return;
     }
-    let params = match generic_params(store, res, &tree.generics, diags) {
+    let params = match generic_params(store, res, module, &tree.generics, diags) {
         Some(params) => params,
         None => return,
     };

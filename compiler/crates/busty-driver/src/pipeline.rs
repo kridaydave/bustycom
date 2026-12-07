@@ -746,7 +746,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             &mut s.diags,
             inv.lints,
         );
-        let Some(checked) = checked else {
+        let Some(mut checked) = checked else {
             return finish(s, inv, input_path.as_deref());
         };
         drop(ast);
@@ -802,9 +802,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // Rust name: `fn puts()` redefined libc's, `fn café()` is not an LLVM
         // identifier, and a Rust identifier's meaning is not a linker's business.
         // An instantiation is a def of its own, so its symbol is its own too.
+        let prefix = symbol_prefix(inv);
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
-            false => busty_codegen::item_symbol(&symbol_prefix(inv), job.instance),
+            false => busty_codegen::item_symbol(&prefix, job.instance),
         };
         let codegen_item = CodegenItem {
             def: job.instance,
@@ -813,6 +814,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             instances: &item_instances,
             sigs: &resolution.sigs,
             layouts: &resolution.layouts,
+            closures: &s.store.closures,
+            pointees: &s.store.pointees,
+            fn_ptrs: &s.store.fn_ptrs,
+            prefix: &prefix,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -824,6 +829,53 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
+        }
+        // A closure's body is a body of its own, emitted as its own item: the shim
+        // is what a closure value's first word points at, and it is a function like
+        // any other. Its signature is concrete by construction — a closure is only
+        // created inside a body that was already instantiated — so it needs no
+        // monomorphisation of its own.
+        let mut closures: std::collections::VecDeque<busty_typeck::CheckedBody> =
+            std::mem::take(&mut checked.closures).into();
+        while let Some(mut closure) = closures.pop_front() {
+            for inner in std::mem::take(&mut closure.closures) {
+                closures.push_back(inner);
+            }
+            let Some(mut closure_mir) = busty_mir::build(&s.store, &closure, closure.body, &mut s.diags) else {
+                return finish(s, inv, input_path.as_deref());
+            };
+            if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
+                return finish(s, inv, input_path.as_deref());
+            }
+            let symbol = busty_codegen::item_symbol(&prefix, closure.owner);
+            let codegen_item = CodegenItem {
+                def: closure.owner,
+                symbol: &symbol,
+                mir: &closure_mir,
+                instances: &[],
+                sigs: &resolution.sigs,
+                layouts: &resolution.layouts,
+                closures: &s.store.closures,
+                pointees: &s.store.pointees,
+                fn_ptrs: &s.store.fn_ptrs,
+                prefix: &prefix,
+            };
+            match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
+                Some(object) => {
+                    s.objects += 1;
+                    let object = write_object(
+                        inv,
+                        &format!("{}{}", inv.crate_name, inv.codegen.extra_filename),
+                        closure.owner,
+                        &object,
+                        &mut s.diags,
+                    );
+                    let _ = wrote_object(s, &object);
+                    objects.push(object);
+                    items_with_objects.push(closure.owner);
+                }
+                None => return finish(s, inv, input_path.as_deref()),
+            }
         }
         if position == 1 {
             s.stamps.stamp(Phase::Codegen, &s.store);
@@ -1971,10 +2023,14 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs and methods are constructs this layer implements
-            // now, so the refused cases move one step up: a closure, and an
-            // operator this build does not have.
-            ("fn main() { let f = |x: i32| x; }", "a closure"),
+            // `match`, structs, methods and plain closures are constructs this
+            // layer implements now, so the refused cases move one step up: a
+            // closure that captures a capture, and an operator this build does not
+            // have.
+            (
+                "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
+                "a closure that captures",
+            ),
             ("fn main() { let x = 1; let y = x << 2; }", "the operator `<<`"),
         ] {
             let path = write_crate(body);

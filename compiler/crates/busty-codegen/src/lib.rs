@@ -62,6 +62,16 @@ pub struct CodegenItem<'a> {
     /// Every ADT's layout, keyed by def. A struct's LLVM type *is* this layout, so
     /// the module and the type checker cannot disagree about where a field is.
     pub layouts: &'a [(DefId, AdtLayout)],
+    /// Every closure, by [`busty_store::Ty::Closure`]'s index: the shim a value
+    /// points at and the environment it carries.
+    pub closures: &'a [busty_store::ClosureRow],
+    /// The pointee of every captured address, by [`busty_store::Ty::Ptr`]'s index.
+    pub pointees: &'a [Ty],
+    /// Every `fn(..) -> ..` signature, by [`busty_store::Ty::FnPtr`]'s index.
+    pub fn_ptrs: &'a [busty_store::FnSig],
+    /// The prefix every symbol of this crate carries, which is what an address
+    /// taken here is spelled with.
+    pub prefix: &'a str,
 }
 
 impl<'a> CodegenItem<'a> {
@@ -80,6 +90,12 @@ impl<'a> CodegenItem<'a> {
             Ty::Float(busty_store::FloatTy::F64) => "double".to_owned(),
             Ty::Unit | Ty::Never => "void".to_owned(),
             Ty::Ref { .. } => "ptr".to_owned(),
+            // A function pointer and a function item are one word; a captured
+            // address is too.
+            Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => "ptr".to_owned(),
+            // A closure value is its shim's address beside its environment's: two
+            // words, whether or not there is an environment to point at.
+            Ty::Closure(_) => "{ ptr, ptr }".to_owned(),
             Ty::Adt(def) => match self.layout(def) {
                 Some(layout) if layout.is_zst() => "void".to_owned(),
                 _ => format!("%adt{def}"),
@@ -120,6 +136,14 @@ impl<'a> CodegenItem<'a> {
     }
 
     fn collect_adts(&self, ty: Ty, order: &mut Vec<DefId>) {
+        // A captured address's pointee is named by the module too: it is a struct
+        // the environment field points at.
+        if let Ty::Ptr(pointee) = ty {
+            if let Some(target) = self.pointees.get(pointee as usize).copied() {
+                self.collect_adts(target, order);
+            }
+            return;
+        }
         // A reference names its pointee's type in every `getelementptr` through it,
         // so the pointee is a type this module names even though no local holds one.
         let ty = match ty {
@@ -525,8 +549,73 @@ impl LlvmBackend {
                         ));
                     }
                     Callee::Func(_) => {}
+                    // A call through a pointer needs no declaration: the pointer is
+                    // a value, and the signature is written at the call.
+                    Callee::Ptr(_) | Callee::Closure(_) => {}
                 }
             }
+        }
+        // Every function this module takes an address of: a function item used as a
+        // value, and each closure's shim. A reference to a symbol needs its
+        // declaration, and the declaration carries the real signature so LLVM can
+        // check the address against the type it is used at.
+        let mut addressed: Vec<DefId> = Vec::new();
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let rvalue = match statement {
+                    Statement::Assign(_, rvalue) => rvalue,
+                    Statement::Store { value, .. } => {
+                        if let Operand::FnAddr(def) = value {
+                            addressed.push(*def);
+                        }
+                        continue;
+                    }
+                };
+                let operands: Vec<&Operand> = match rvalue {
+                    Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) => vec![operand],
+                    Rvalue::Binary(_, left, right) => vec![left, right],
+                    // An address can also be a call's argument, which is how a
+                    // function item is passed to a `fn(..)` parameter.
+                    Rvalue::Call { args, callee } => {
+                        let mut all: Vec<&Operand> = args.iter().collect();
+                        match callee {
+                            Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
+                            Callee::Println(_) | Callee::Func(_) => {}
+                        }
+                        all
+                    }
+                    Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
+                    Rvalue::Read(_) | Rvalue::Borrow(_) | Rvalue::Discriminant(_) | Rvalue::Closure { .. } => Vec::new(),
+                };
+                for operand in operands {
+                    if let Operand::FnAddr(def) = operand {
+                        addressed.push(*def);
+                    }
+                }
+                match rvalue {
+                    Rvalue::Closure { id, .. } => match item.closures.get(*id as usize) {
+                        Some(row) => addressed.push(row.shim),
+                        None => return Err(format!("a closure value of row {id}, which is not declared")),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        for def in addressed {
+            if def == item.def || declared.contains(&def) {
+                continue;
+            }
+            let Some(sig) = item.sigs.iter().find(|(id, _)| id == &def).map(|(_, sig)| sig) else {
+                return Err(format!("an address taken of def {def}, which has no registered signature"));
+            };
+            declared.push(def);
+            let params: Vec<String> = sig.params.iter().map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
+            declares.push_str(&format!(
+                "declare {} @{}({})\n",
+                item.llvm(sig.ret),
+                item_symbol(item.prefix, def),
+                params.join(", ")
+            ));
         }
         if needs_bool_words {
             ir.push_str("@.bool.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
@@ -641,6 +730,50 @@ impl LlvmBackend {
                             ir.push_str(&format!("  store {adt_ty} {current}, ptr %l{}\n", dest.0));
                         }
                     }
+                    // A closure value is `{ shim, environment }`: the shim's
+                    // address, then the environment's — and none at all when the
+                    // closure captured nothing, which is what makes it usable as a
+                    // plain function pointer.
+                    Rvalue::Closure { id, env } => {
+                        let Some(row) = item.closures.get(*id as usize) else {
+                            return Err(format!("a closure value of row {id}, which is not declared"));
+                        };
+                        // Built with `insertvalue` rather than a composite literal: a
+                        // literal may hold no function-local value, and the
+                        // environment's address is one.
+                        let closure_ty = "{ ptr, ptr }";
+                        let code = temps.next();
+                        ir.push_str(&format!(
+                            "  %{code} = insertvalue {closure_ty} zeroinitializer, ptr @{}, 0\n",
+                            item_symbol(item.prefix, row.shim)
+                        ));
+                        let mut current = format!("%{code}");
+                        if let Some(env) = env {
+                            // The environment's address is the local it was built in:
+                            // a closure captures a copy of the place, which is why
+                            // the environment outlives nothing but the closure.
+                            let slot = temps.next();
+                            ir.push_str(&format!(
+                                "  %{slot} = insertvalue {closure_ty} {current}, ptr %l{}, 1\n",
+                                env.0
+                            ));
+                            current = format!("%{slot}");
+                        }
+                        ir.push_str(&format!("  store {closure_ty} {current}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::ClosureFnPtr(operand) => {
+                        let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let word = match ty {
+                            // A function item is already the address.
+                            Ty::FnItem(_) => value,
+                            _ => {
+                                let first = temps.next();
+                                ir.push_str(&format!("  %{first} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+                                format!("%{first}")
+                            }
+                        };
+                        ir.push_str(&format!("  store ptr {word}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::Discriminant(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         let Ty::Adt(def) = ty else {
@@ -722,6 +855,67 @@ impl LlvmBackend {
                                 all.extend(rendered);
                                 let temp = temps.next();
                                 ir.push_str(&format!("  %{temp} = call i32 @printf({})\n", all.join(", ")));
+                            }
+                            // A call through a value: a function pointer is called
+                            // as it is, and a closure's pair is split into the shim
+                            // it reaches and the environment it is handed.
+                            Callee::Ptr(operand) => {
+                                let (pointer, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                                let sig = match operand_ty(item, operand) {
+                                    Some(Ty::FnPtr(id)) => item.fn_ptrs.get(id as usize).cloned(),
+                                    _ => None,
+                                }
+                                .ok_or_else(|| "a call through a function pointer with no signature".to_owned())?;
+                                for (position, arg) in args.iter().enumerate() {
+                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
+                                    let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
+                                    rendered.push(format!("{} {value}", item.llvm(param_ty)));
+                                }
+                                let ret = item.llvm(sig.ret);
+                                let temp = temps.next();
+                                if ret == "void" {
+                                    ir.push_str(&format!("  call void {pointer}({})\n", rendered.join(", ")));
+                                } else {
+                                    ir.push_str(&format!("  %{temp} = call {ret} {pointer}({})\n", rendered.join(", ")));
+                                    if item.llvm(dest_ty) != "void" {
+                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                                    }
+                                }
+                            }
+                            Callee::Closure(operand) => {
+                                let Some(Ty::Closure(id)) = operand_ty(item, operand) else {
+                                    return Err("a call through a closure that is not one".to_owned());
+                                };
+                                let Some(row) = item.closures.get(id as usize) else {
+                                    return Err(format!("a call through closure {id}, which is not declared"));
+                                };
+                                let sig = row.sig.clone();
+                                let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
+                                let code = temps.next();
+                                ir.push_str(&format!("  %{code} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+                                let env = temps.next();
+                                ir.push_str(&format!("  %{env} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+                                // The shim's first parameter is the environment, and
+                                // a shim has none when the closure captured nothing.
+                                let mut all = Vec::new();
+                                if !item.closures[id as usize].captures.is_empty() {
+                                    all.push(format!("ptr noundef %{env}"));
+                                }
+                                for (position, arg) in args.iter().enumerate() {
+                                    let (value, _) = value_of(item, arg, &mut temps, &mut ir)?;
+                                    let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
+                                    all.push(format!("{} {value}", item.llvm(param_ty)));
+                                }
+                                let ret = item.llvm(sig.ret);
+                                let temp = temps.next();
+                                if ret == "void" {
+                                    ir.push_str(&format!("  call void %{code}({})\n", all.join(", ")));
+                                } else {
+                                    ir.push_str(&format!("  %{temp} = call {ret} %{code}({})\n", all.join(", ")));
+                                    if item.llvm(dest_ty) != "void" {
+                                        ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                                    }
+                                }
                             }
                             Callee::Func(def) => {
                                 let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
@@ -837,6 +1031,18 @@ fn place_address(
     for projection in &place.projections {
         match projection {
             Projection::Deref => {
+                // A captured place is reached through an address the type checker
+                // interned; a `&T` is reached through its own row.
+                if let Ty::Ptr(pointee) = ty {
+                    let Some(target) = item.pointees.get(pointee as usize).copied() else {
+                        return Err(format!("a dereference of pointee {pointee}, which is not declared"));
+                    };
+                    let temp = temps.next();
+                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    pointer = format!("%{temp}");
+                    ty = target;
+                    continue;
+                }
                 let Ty::Ref { def, .. } = ty else {
                     return Err(format!("a dereference of a `{}`", ty.name()));
                 };
@@ -873,6 +1079,7 @@ fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty> {
         Operand::Copy(Local(index)) => item.mir.locals.get(*index as usize).copied(),
         Operand::Int(_, ty) | Operand::Float(_, ty) => Some(*ty),
         Operand::Bool(_) => Some(Ty::Bool),
+        Operand::FnAddr(def) => Some(Ty::FnItem(*def)),
         Operand::Unit => Some(Ty::Unit),
     }
 }
@@ -889,6 +1096,9 @@ fn value_of(
         Operand::Float(value, ty) => Ok((float_literal(*value, *ty), *ty)),
         Operand::Bool(value) => Ok((format!("{}", u8::from(*value)), Ty::Bool)),
         Operand::Unit => Ok(("0".to_owned(), Ty::Unit)),
+        // A function item is its own address: taking it needs no load and no
+        // copy, which is why `let f = helper;` has nothing to move.
+        Operand::FnAddr(def) => Ok((format!("@{}", item_symbol(item.prefix, *def)), Ty::FnItem(*def))),
         Operand::Copy(Local(index)) => {
             let ty = item.mir.locals.get(*index as usize).copied().unwrap_or(Ty::Unit);
             // `()`, `!` and a zero-sized struct have no LLVM type: a load of one
@@ -1137,7 +1347,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -1156,7 +1366,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -1177,7 +1387,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -1205,7 +1415,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_" };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");

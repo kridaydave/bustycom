@@ -75,6 +75,28 @@ edition a case's recorded stdout and exit were taken under is part of the contra
 rather than a detail. When a case needs another edition, that is a new key and a new
 line here, not an override buried in the runner.
 
+## What the closure layer does not do, and why the corpus says so
+
+A `Fn`/`FnMut`/`FnOnce` bound is checked against the closure's own kind and
+signature at the instantiation the call site names; there is no `dyn`, no
+`Box<dyn Fn>`, no iterator adapter and no `async`, and a user `impl Fn for …` is a
+different surface. None of those is exercised here. The divergences that *are* named:
+
+- **Closure parameter types must be annotated, or come from the expected signature.**
+  `let f = |x| x + 1; f(1)` compiles under rustc, which infers `x` from the call;
+  this build refuses it with `E0282` rather than guessing a parameter type from a
+  call that may not exist yet. No case leaves a closure's parameter type to its call
+  sites.
+- **Capture is per variable, not per place.** rustc captures `p.x` alone; this build
+  captures the whole `p`. A program that uses one field through a closure and
+  another field directly is fine in both, but a program whose borrow checker result
+  depends on the narrower capture is not in the corpus.
+- **A closure that captures a variable its enclosing closure captured is refused**
+  (`BUSTY002`, `corpus/expr/closure_nested_capture.rs`): the name lives in the
+  parent's environment and this build has no place to put a reference to it. A
+  closure inside a closure that captures nothing of the parent's is ordinary and
+  passes.
+
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
