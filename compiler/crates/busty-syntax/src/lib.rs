@@ -1571,6 +1571,12 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         },
         syn::Expr::Assign(assign) => match place_tree(&assign.left, lines, file) {
             Some(place) => ExprKind::Assign { place, value: Box::new(expr_tree(&assign.right, lines, file)) },
+            // A field of a temporary is a place rustc writes and discards; this
+            // build has no place for a temporary, so the shape is refused by name
+            // rather than mistaken for an invalid left-hand side.
+            None if matches!(&*assign.left, syn::Expr::Field(_)) => {
+                ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
+            }
             None => ExprKind::NotAValue,
         },
         syn::Expr::Macro(mac) => macro_expr(&mac.mac, lines, file),

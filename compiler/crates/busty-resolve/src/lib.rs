@@ -785,7 +785,11 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
 
     let mut declared: Vec<String> = Vec::new();
     for f in &tree.methods {
-        if declared.iter().any(|name| name == &f.name) {
+        // A name is taken by a method of this type, in this block or in one
+        // written above it: rustc's E0592 is about the type, not the block.
+        let taken = declared.iter().any(|name| name == &f.name)
+            || res.methods.iter().any(|method| method.self_def == self_def && method.name == f.name);
+        if taken {
             diags.error(
                 Code::DUPLICATE_METHOD,
                 f.name_span,

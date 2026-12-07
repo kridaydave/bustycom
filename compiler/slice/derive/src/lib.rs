@@ -73,8 +73,8 @@ pub fn garbage(_input: TokenStream) -> TokenStream {
     "struct".parse().expect("one keyword is one token")
 }
 
-/// Returns a struct with a field, which this compiler cannot compile yet: the
-/// refusal must name the derive that produced it.
+/// Returns a struct with a field: an item the data layer compiles, so the derive's
+/// output is lowered like one written in the file.
 #[proc_macro_derive(Fields)]
 pub fn fields(_input: TokenStream) -> TokenStream {
     "struct Inner { x: u8 }".parse().expect("a struct is tokens")

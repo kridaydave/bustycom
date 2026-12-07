@@ -81,3 +81,8 @@ pattern_unit_variant.rs	E0532	found tuple variant
 duplicate_field_literal.rs	E0062	specified more than once
 assign_to_rvalue.rs	E0070	invalid left-hand side of assignment
 pattern_moves_payload.rs	BUSTY002	a payload bound through a reference
+pattern_foreign_variant.rs	E0308	mismatched types: expected `E1`, found `E2`
+pattern_unknown_qualifier.rs	E0433	cannot find type `Nope` in this scope
+duplicate_method_blocks.rs	E0592	duplicate definitions with name `f`
+unit_variant_called.rs	E0618	expected function, found enum variant `E::A`
+assign_temporary_field.rs	BUSTY002	an assignment to a field of a temporary

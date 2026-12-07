@@ -1113,6 +1113,20 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "constructing this type");
             return Err(());
         };
+        if field_tys.is_empty() {
+            // A unit variant is a value, not a function: `E::A()` has nothing to
+            // call, which is rustc's E0618.
+            self.diags.error(
+                Code::NOT_CALLABLE,
+                span,
+                format!(
+                    "expected function, found enum variant `{}::{}`",
+                    self.res.adt_name(def).unwrap_or("enum"),
+                    self.variant_name(def, variant).unwrap_or_default()
+                ),
+            );
+            return Err(());
+        }
         if args.len() != field_tys.len() {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
@@ -1132,6 +1146,10 @@ impl<'a> Checker<'a> {
             fields.push(self.check_expr(arg, Some(ty))?);
         }
         Ok(TExpr { ty: Ty::Adt(def), span, kind: TExprKind::Struct { def, variant: Some(variant), fields } })
+    }
+
+    fn variant_name(&self, def: DefId, variant: u32) -> Option<String> {
+        self.res.adt(def)?.variants.get(variant as usize).map(|v| v.name.clone())
     }
 
     fn variant_field_tys(&self, def: DefId, variant: u32) -> Option<Vec<Ty>> {
@@ -1744,6 +1762,35 @@ impl<'a> Checker<'a> {
                 if self.res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Struct) {
                     refusal(self.diags, *path_span, "a tuple struct pattern");
                     return Err(());
+                }
+                // The pattern names the enum it is qualified with, and that name
+                // has to be the scrutinee's: `E2::A` against an `E1` is a mismatch,
+                // not a match on `E1::A` because the two variants share a name.
+                if path.len() > 1 {
+                    let qualifier = &path[0];
+                    match self.res.lookup_type(self.store, qualifier) {
+                        Some(named) if named != def => {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                *path_span,
+                                format!(
+                                    "mismatched types: expected `{}`, found `{}`",
+                                    self.res.adt_name(def).unwrap_or("this enum"),
+                                    self.res.adt_name(named).unwrap_or("that enum")
+                                ),
+                            );
+                            return Err(());
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.diags.error(
+                                Code::RESOLVE_FAILED,
+                                *path_span,
+                                format!("cannot find type `{qualifier}` in this scope"),
+                            );
+                            return Err(());
+                        }
+                    }
                 }
                 let Some(variant) = self.variant_of(def, &name) else {
                     // A variant of a *different* enum is a type mismatch; a name
