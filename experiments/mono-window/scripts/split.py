@@ -106,8 +106,8 @@ def by_label(rows, label):
     raise SystemExit(json.dumps({"error": "no sweep cell %r" % label}))
 
 
-def tier_row(lines):
-    data = load(os.path.join(EXP, "cells-tier-%d.json" % lines))
+def tier_row(lines, cells=None):
+    data = load(os.path.join(cells or EXP, "cells-tier-%d.json" % lines))
     arms = data["arms"]
     missing = [a for a in ("generic", "tiny", "nongen") if a not in arms]
     out = {"lines": lines, "arms": {}, "instances": {}, "window_mb": {},
@@ -130,8 +130,8 @@ def tier_row(lines):
     return out
 
 
-def build():
-    sweeps = sweep_rows([os.path.join(EXP, p) for p in SWEEPS])
+def build(cells=None):
+    sweeps = sweep_rows([os.path.join(cells or EXP, p) for p in SWEEPS])
     control = by_label(sweeps, "n0-p12000-d1-s2")
     inst3 = by_label(sweeps, "n3000-p9000-d1-s2")
     inst6 = by_label(sweeps, "n6000-p6000-d1-s2")
@@ -172,7 +172,7 @@ def build():
 
     tiers = {}
     for lines in TIERS:
-        t = tier_row(lines)
+        t = tier_row(lines, cells)
         arms = t["arms"]
         if t["missing_arms"] and lines != 1000000:
             raise SystemExit(json.dumps({"error": "tier %d is missing arms %s"
@@ -512,9 +512,8 @@ def agree(fresh_dir, record, rungs, rel_tol=0.01):
         if key not in record.get("tiers", {}):
             out["failed"].append({"tier": key, "error": "not in the record"})
             continue
-        globals()["EXP"] = fresh_dir
         try:
-            fresh = tier_row(lines)
+            fresh = tier_row(lines, fresh_dir)
         except SystemExit:
             out["failed"].append({"tier": key, "error": "no fresh artifact"})
             continue
@@ -573,10 +572,7 @@ def main(argv=None):
             return 2
         return 0
 
-    if args.cells:
-        globals()["EXP"] = args.cells
-
-    split = build()
+    split = build(args.cells or EXP)
     rendered = page(split)
     if args.check:
         committed_path = os.path.join(args.out, "split.json")
