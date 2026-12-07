@@ -1443,10 +1443,22 @@ impl<'a> Checker<'a> {
                 // The written arguments can still pick one: rustc resolves the call
                 // by the impl whose signature they satisfy.
                 let fitting = self.candidates_by_args(self_ty, item, args, callee_span, false);
-                match fitting.len() {
-                    1 => (fitting.into_iter().next().expect("one fitting candidate"), Vec::new()),
+                // More than one trait provides this name to this type, and rustc
+                // says so whatever the arguments fit: the item is ambiguous before
+                // the call is even checked.
+                let mut traits: Vec<Option<DefId>> = self
+                    .res
+                    .candidates(self_ty, item)
+                    .iter()
+                    .filter(|method| method.receiver.is_none())
+                    .map(|method| method.trait_def)
+                    .collect();
+                traits.sort_unstable();
+                traits.dedup();
+                match (traits.len(), fitting.len()) {
+                    (1, 1) => (fitting.into_iter().next().expect("one fitting candidate"), Vec::new()),
                     _ => {
-                        let (code, message) = if undetermined {
+                        let (code, message) = if undetermined && traits.len() <= 1 && traits.first().is_some_and(|t| t.is_some()) {
                             (
                                 Code::AMBIGUOUS_SELF_TYPE,
                                 format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
@@ -1617,6 +1629,39 @@ impl<'a> Checker<'a> {
         fitting
     }
 
+    /// A type with every variable inside it followed: `Cell<?0>` where `?0` is
+    /// `Wrap<i64>` reads as `Cell<Wrap<i64>>`, so a bound over it is a question
+    /// about that type rather than about a variable.
+    fn settled(&mut self, ty: Ty) -> Ty {
+        match self.representative(ty) {
+            Ty::App(id) => match self.res.apps.get(id as usize).cloned() {
+                Some((def, args)) => {
+                    let args: Vec<Ty> = args.into_iter().map(|arg| self.settled(arg)).collect();
+                    self.res.app(def, args)
+                }
+                None => ty,
+            },
+            Ty::Adt(def) => match self.res.instance(def).cloned() {
+                Some(row) => {
+                    let args: Vec<Ty> = row.args.iter().map(|arg| self.settled(*arg)).collect();
+                    self.res.app(row.template, args)
+                }
+                None => ty,
+            },
+            Ty::Ref { def, mutable } => match self.res.instance(def).cloned() {
+                Some(row) => {
+                    let args: Vec<Ty> = row.args.iter().map(|arg| self.settled(*arg)).collect();
+                    match self.res.app(row.template, args) {
+                        Ty::App(app) => Ty::AppRef { app, mutable },
+                        other => other,
+                    }
+                }
+                None => ty,
+            },
+            other => other,
+        }
+    }
+
     /// Whether a candidate applies to `ty`: its self type unifies with the receiver
     /// and its own parameters' bounds hold for the types they took.
     fn candidate_fits(&mut self, method: &busty_resolve::Method, ty: Ty, span: Span) -> bool {
@@ -1631,7 +1676,7 @@ impl<'a> Checker<'a> {
         if self.unify(ty, expected).is_none() {
             return false;
         }
-        let resolved: Vec<Ty> = vars.iter().map(|var| self.representative(*var)).collect();
+        let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
         self.res.bounds_hold(&method.impl_params, &resolved)
     }
 
@@ -1955,43 +2000,29 @@ impl<'a> Checker<'a> {
         let mut through_shared = false;
         let mut projections = Vec::new();
         for field in &place.fields {
-            if let Ty::Ref { def, mutable } = self.representative(ty) {
-                writable = mutable;
-                if !mutable {
-                    through_shared = true;
+            // A dereference is one projection whether the pointee is an
+            // instantiation that is still an application or the clone it names.
+            match self.representative(ty) {
+                Ty::Ref { def, mutable } => {
+                    writable = mutable;
+                    if !mutable {
+                        through_shared = true;
+                    }
+                    projections.push(TProjection::Deref);
+                    ty = Ty::Adt(def);
                 }
-                projections.push(TProjection::Deref);
-                ty = Ty::Adt(def);
+                Ty::AppRef { app, mutable } => {
+                    writable = mutable;
+                    if !mutable {
+                        through_shared = true;
+                    }
+                    projections.push(TProjection::Deref);
+                    ty = Ty::App(app);
+                }
+                _ => {}
             }
-            let Ty::Adt(def) = self.representative(ty) else {
-                self.diags.error(
-                    Code::NO_FIELD,
-                    place.span,
-                    format!("no field `{}` on type `{}`", field.describe(), self.shown(ty)),
-                );
-                return Err(());
-            };
-            let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
-            if adt.kind != AdtKind::Struct {
-                self.diags.error(
-                    Code::NO_FIELD,
-                    place.span,
-                    format!("no field `{}` on type `{}`", field.describe(), adt.name),
-                );
-                return Err(());
-            }
-            let Some(index) = adt.field_index(0, field) else {
-                self.diags.error(
-                    Code::NO_FIELD,
-                    place.span,
-                    format!("no field `{}` on type `{}`", field.describe(), adt.name),
-                );
-                return Err(());
-            };
-            let Some(llvm) = self.res.layout(def).and_then(|layout| layout.llvm_index(0, index)) else {
-                return Err(());
-            };
-            ty = adt.variants[0].fields[index as usize].ty;
+            let (llvm, field_ty) = self.field_of(self.representative(ty), field, place.span)?;
+            ty = field_ty;
             projections.push(TProjection::Field(llvm));
         }
         let written = write_text(place);
@@ -2074,8 +2105,12 @@ impl<'a> Checker<'a> {
         // rustc's default binding mode derefs a reference scrutinee, so the
         // patterns see the type behind it and a scalar payload still copies.
         let whole_ty = self.representative(scrutinee.ty);
+        // A reference scrutinee is read through, whether it points at the clone an
+        // instantiation names or at the template an open application is: the
+        // patterns match the variants of the declaration either way.
         let (scrutinee_ty, deref) = match whole_ty {
             Ty::Ref { def, .. } => (Ty::Adt(def), true),
+            Ty::AppRef { app, .. } => (Ty::App(app), true),
             other => (other, false),
         };
         if arms.is_empty() {
@@ -2554,6 +2589,12 @@ impl<'a> Checker<'a> {
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
         let all = covered.iter().any(|cover| matches!(cover, Cover::All));
+        // An instantiation that is still an application names the declaration its
+        // variants come from, the same way the clone does.
+        let scrutinee_ty = match self.decompose(scrutinee_ty) {
+            Some((def, _)) => Ty::Adt(def),
+            None => scrutinee_ty,
+        };
         match scrutinee_ty {
             _ if all => Ok(()),
             Ty::Adt(def) => {
@@ -2669,6 +2710,17 @@ impl<'a> Checker<'a> {
                         // An associated constant is a value: `Point::N` is the
                         // folded initialiser, at the constant's own type.
                         let candidates = self.res.const_candidates(path_ty, &name);
+                        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|constant| constant.trait_def).collect();
+                        owners.sort_unstable();
+                        owners.dedup();
+                        if candidates.len() > 1 && owners.len() > 1 {
+                            self.diags.error(
+                                Code::MULTIPLE_APPLICABLE,
+                                span,
+                                format!("multiple applicable items in scope: `{def}::{name}` is defined by more than one trait"),
+                            );
+                            return Err(());
+                        }
                         if candidates.len() > 1 {
                             // Two impls provide this constant and the path names
                             // neither: that is rustc's E0283, not the first one

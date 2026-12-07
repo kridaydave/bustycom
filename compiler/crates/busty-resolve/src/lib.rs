@@ -341,6 +341,10 @@ impl Resolution {
     /// template standing for its own parameters. An `impl<T>` block's self type is
     /// stored as the bare template, and it has to read as `Wrap<T>` when it meets
     /// `Wrap<i64>` rather than as `Wrap` with no arguments at all.
+    pub fn shape_of(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
+        self.shape(ty)
+    }
+
     fn shape(&self, ty: Ty) -> Option<(DefId, Vec<Ty>)> {
         match ty {
             Ty::Adt(def) => Some(match self.instance(def) {
@@ -352,13 +356,29 @@ impl Resolution {
         }
     }
 
+    /// Whether a type is settled: no parameter and no inference variable anywhere
+    /// inside it. `Cell<?0>` is not, however concrete its head is, and a bound over
+    /// it has to wait for the argument rather than be judged against the variable.
+    fn is_closed(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Bool | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) => true,
+            Ty::Ref { def, .. } => self.is_closed(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => self.is_closed(Ty::App(app)),
+            Ty::Adt(_) | Ty::App(_) => match self.shape(ty) {
+                Some((_, args)) => args.iter().all(|arg| self.is_closed(*arg)),
+                None => true,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether `args` satisfy the bounds on `params`: the obligations an impl's own
     /// parameters carry, checked where a candidate is selected. An argument that is
     /// still open may yet satisfy the bound, so it is not refused here.
     pub fn bounds_hold(&self, params: &[GenericParam], args: &[Ty]) -> bool {
         params.iter().enumerate().all(|(index, param)| {
             let Some(arg) = args.get(index).copied() else { return param.bounds.is_empty() };
-            if !closed(arg) {
+            if !self.is_closed(arg) {
                 return true;
             }
             param.bounds.iter().all(|bound| self.implements(arg, *bound))
@@ -687,7 +707,7 @@ impl Resolution {
     pub fn broken_bounds(&self, template: DefId, args: &[Ty]) -> Vec<(Ty, DefId)> {
         let mut broken = Vec::new();
         for (param, arg) in self.params(template).iter().zip(args.iter()) {
-            if !closed(*arg) {
+            if !self.is_closed(*arg) {
                 continue;
             }
             for bound in &param.bounds {
@@ -843,21 +863,6 @@ impl Resolution {
 
 /// Whether a type is closed enough for a bound to be checked against it: no
 /// parameter, no open application and no inference variable.
-fn closed(ty: Ty) -> bool {
-    matches!(
-        ty,
-        Ty::Bool
-            | Ty::Unit
-            | Ty::Never
-            | Ty::Int(_)
-            | Ty::Float(_)
-            | Ty::Adt(_)
-            | Ty::App(_)
-            | Ty::Ref { .. }
-            | Ty::AppRef { .. }
-    )
-}
-
 /// The type a match should compare heads of: a reference is its pointee's type
 /// for the purpose of `implements`, since `&self` is how a trait method is called.
 fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
@@ -1912,37 +1917,13 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
     // A bound on the declaration is an obligation on every instantiation, and an
     // `impl` header is one: `struct S<T: Show>` makes `impl<T> Show for S<T>` need
     // `T: Show` at the header, which is rustc's E0277 with the parameter named
-    // rather than reported at a use somewhere else.
-    if let Some((template, args)) = res.decompose(self_ty) {
-        let declared = res.params(template).to_vec();
-        for (param, arg) in declared.iter().zip(args.iter()) {
-            if param.bounds.is_empty() {
-                continue;
-            }
-            let arg_name = match arg {
-                Ty::Param(open) => params.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
-                other => res.ty_name(*other),
-            };
-            for bound in &param.bounds {
-                let satisfied = match arg {
-                    // An open argument is the impl's own parameter, and it satisfies
-                    // the bound only by declaring it.
-                    Ty::Param(open) => {
-                        params.get(*open as usize).is_some_and(|own| own.bounds.contains(bound))
-                    }
-                    concrete => res.implements(*concrete, *bound),
-                };
-                if !satisfied {
-                    diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        tree.self_ty_span,
-                        format!("the trait bound `{arg_name}: {}` is not satisfied", res.trait_name(store, *bound)),
-                    );
-                    return;
-                }
-            }
-        }
+    // rather than reported at a use somewhere else. A bounded type nested in the
+    // header's arguments is an instantiation of its own, so the obligation is
+    // followed down to it: `impl<T> Wrap<S<T>>` owes `T: Show` through `S`.
+    if !impl_header_bounds(store, res, self_ty, &params, tree.self_ty_span, diags) {
+        return;
     }
+
 
     if let Some(trait_def) = trait_def {
         // Two impls of one trait conflict when their self types can describe the
@@ -2125,6 +2106,48 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
     }
 
     res.impls.push(ImplHeader { def: impl_def, params, trait_def, self_ty, span });
+}
+
+/// Walk the instantiation an `impl` header names, checking every bound the
+/// declarations along it write: the header's own type, then the arguments it
+/// carries, down to the leaves. `false` means a bound failed and a diagnostic was
+/// reported, so the caller drops the impl.
+fn impl_header_bounds(
+    store: &mut Store,
+    res: &Resolution,
+    ty: Ty,
+    own: &[GenericParam],
+    span: Span,
+    diags: &mut Diags,
+) -> bool {
+    let Some((template, args)) = res.shape_of(ty) else { return true };
+    let declared = res.params(template).to_vec();
+    for (param, arg) in declared.iter().zip(args.iter()) {
+        for bound in &param.bounds {
+            let satisfied = match arg {
+                // An open argument is the impl's own parameter, and it satisfies the
+                // bound only by declaring it.
+                Ty::Param(open) => own.get(*open as usize).is_some_and(|mine| mine.bounds.contains(bound)),
+                concrete => res.implements(*concrete, *bound),
+            };
+            if !satisfied {
+                let arg_name = match arg {
+                    Ty::Param(open) => own.get(*open as usize).map(|p| p.name.clone()).unwrap_or_else(|| res.ty_name(*arg)),
+                    other => res.ty_name(*other),
+                };
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `{arg_name}: {}` is not satisfied", res.trait_name(store, *bound)),
+                );
+                return false;
+            }
+        }
+        if !impl_header_bounds(store, res, *arg, own, span, diags) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The head def of a type, for a diagnostic that wants the declaration's name.

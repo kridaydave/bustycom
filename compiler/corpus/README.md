@@ -166,6 +166,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   *trait* impl (`S::join(S { v: 1 }, …)`), which is rustc's rule, and is `E0034`
   when it does not (`conformance/corpus/errors/inherent_assoc_ambiguous.rs`); the same name on two
   impls' associated constants is `E0283` (`conformance/corpus/errors/const_two_impls.rs`).
+- **One diagnostic a reviewer can name as a divergence**: a method call whose
+  receiver type is still open where the impl it dispatches to declares a bound
+  reports `E0277` at the call rather than the `E0599` rustc reports for the same
+  program (both refuse it; only the code differs, and a bound written on the
+  *method* rather than on the impl is `E0277` in both). The same split makes a call
+  whose arguments fit no impl report `E0034` where rustc reports `E0308`.
 - **What is *not* checked** is a template no program instantiates: a generic
   function with a type error in its body that nothing calls compiles here where
   rustc refuses it, because this build checks templates at their call sites rather
