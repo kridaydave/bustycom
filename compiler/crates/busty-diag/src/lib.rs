@@ -126,7 +126,11 @@ impl Lints {
     }
 
     /// `true` if `name` is a lint this build emits. The caller ignores the answer:
-    /// rustc accepts a level for a lint it does not know and says nothing here.
+    /// a level for a name this build does not emit has nothing to apply to. rustc
+    /// additionally reports `unknown lint` (`E0602`) for such a name, which this
+    /// build does not, because cargo passes `--force-warn=unused_crate_dependencies`
+    /// with no dependency checking behind it; the divergence is named in
+    /// `docs/busty-compiler-architecture.md`.
     pub fn set(&mut self, name: &str, level: LintLevel) -> bool {
         let slot = match name {
             "arithmetic_overflow" => &mut self.arithmetic_overflow,
@@ -134,9 +138,16 @@ impl Lints {
             "unconditional_panic" => &mut self.unconditional_panic,
             _ => return false,
         };
-        // `-F` cannot be lowered by a later `-A`/`-W`/`-D`, which is rustc's rule.
+        // `-F` cannot be lowered by a later `-A`/`-W`/`-D`, and `--force-warn`
+        // keeps its warning whatever comes after it, both of which are rustc's
+        // rules: `--force-warn arithmetic_overflow -A arithmetic_overflow` warns.
+        let forced = match name {
+            "arithmetic_overflow" => self.forced[0],
+            "overflowing_literals" => self.forced[1],
+            _ => self.forced[2],
+        };
         if *slot != LintLevel::Forbid {
-            *slot = level;
+            *slot = if forced && level == LintLevel::Allow { LintLevel::Warn } else { level };
         }
         true
     }

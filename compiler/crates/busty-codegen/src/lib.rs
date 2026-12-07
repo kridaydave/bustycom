@@ -482,13 +482,13 @@ impl LlvmBackend {
                 match rvalue {
                     Rvalue::Use(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
-                        if dest_ty != Ty::Unit {
+                        if llvm_ty(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} {value}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
                         }
                     }
                     Rvalue::Binary(op, left, right) => {
                         let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
-                        if dest_ty != Ty::Unit {
+                        if llvm_ty(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} {text}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
                         }
                     }
@@ -511,7 +511,7 @@ impl LlvmBackend {
                                 llvm_ty(ty)
                             )),
                         }
-                        if dest_ty != Ty::Unit {
+                        if llvm_ty(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", llvm_ty(dest_ty), dest.0));
                         }
                     }
@@ -568,7 +568,7 @@ impl LlvmBackend {
                                         "  %{temp} = call {ret} @{callee_symbol}({})\n",
                                         rendered.join(", ")
                                     ));
-                                    if dest_ty != Ty::Unit && llvm_ty(dest_ty) != "void" {
+                                    if llvm_ty(dest_ty) != "void" {
                                         ir.push_str(&format!(
                                             "  store {} %{temp}, ptr %l{}\n",
                                             llvm_ty(dest_ty),
@@ -656,7 +656,10 @@ fn value_of(
         Operand::Unit => Ok(("0".to_owned(), Ty::Unit)),
         Operand::Copy(Local(index)) => {
             let ty = item.mir.locals.get(*index as usize).copied().unwrap_or(Ty::Unit);
-            if ty == Ty::Unit {
+            // `()` and `!` both have no LLVM type: a load of one is not an
+            // instruction, and a nested `if`/`else` whose arms both return leaves
+            // exactly such a read behind.
+            if ty == Ty::Unit || matches!(ty, Ty::Never) {
                 return Ok(("0".to_owned(), Ty::Unit));
             }
             let temp = temps.next();

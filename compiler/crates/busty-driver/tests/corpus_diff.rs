@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds eighteen programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds nineteen programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -14,7 +14,10 @@
 //! `compiler/corpus/refusals` is the other half: one construct per file, each
 //! with the code it must carry in `refusals.tsv`. Those are compiled by `bustyc`
 //! directly (a refusal has no artifact to run) and asserted to exit 1 with that
-//! code and a message naming what it met.
+//! code and a message naming what it met. A row whose code is one of rustc's
+//! (`E…`) is also compiled by rustc, which has to refuse it under that code: a
+//! table that only ever compares this compiler with itself would keep a wrong code
+//! green, which is how `E0580` survived a round here.
 //!
 //! It needs `rustc`, `cc` and an LLVM IR assembler (`llc` or `clang`), which are
 //! the tools the shipped build requires; their absence fails the test rather than
@@ -156,7 +159,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 45, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 46, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -197,6 +200,65 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
             .collect();
         if !ours.is_empty() {
             failures.push(format!("{file}: refused and still wrote {ours:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Every `E…` code in the table is rustc's, so rustc has to refuse each of those
+/// constructs under that code. This is the half a self-comparison cannot check:
+/// `E0580` for a `main` with the wrong return type was wrong for a round because
+/// nothing asked rustc what it says.
+#[test]
+fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
+    let corpus = repo_corpus();
+    let table = std::fs::read_to_string(corpus.join("refusals.tsv")).expect("the refusal table");
+    let rows: Vec<(String, String)> = table
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| {
+            let mut fields = line.split('\t');
+            (
+                fields.next().expect("a file").trim().to_owned(),
+                fields.next().expect("a code").trim().to_owned(),
+            )
+        })
+        .filter(|(_, code)| code.starts_with('E'))
+        .collect();
+    assert!(rows.len() >= 19, "only {} rustc-coded refusals are checked", rows.len());
+
+    let out = scratch("rustc-codes");
+    let mut failures: Vec<String> = Vec::new();
+    for (file, code) in &rows {
+        let source = corpus.join("refusals").join(file);
+        assert!(source.exists(), "the refusal table names {file}, which is not in refusals/");
+        // A real build, not `--emit=metadata`: the passes that carry
+        // `arithmetic_overflow` and `unconditional_panic` do not run for metadata.
+        let output = Command::new("rustc")
+            .args(["--crate-name", "refusal", "--edition=2024", "--crate-type", "bin"])
+            .args(["--error-format=json", "--emit=link", "-o"])
+            .arg(out.join("refusal"))
+            .arg(&source)
+            .output()
+            .expect("rustc runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() != Some(1) {
+            failures.push(format!("{file}: rustc exit {:?}, not 1\n{stderr}", output.status.code()));
+            continue;
+        }
+        let codes: Vec<String> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('{') && line.contains("\"level\":\"error\""))
+            .filter_map(|line| {
+                let at = line.find("\"code\":{\"code\":\"")? + "\"code\":{\"code\":\"".len();
+                Some(line.get(at..)?.split('"').next()?.to_owned())
+            })
+            .collect();
+        if !codes.iter().any(|found| found == code) {
+            failures.push(format!("{file}: rustc reports {codes:?}, the table says {code}"));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

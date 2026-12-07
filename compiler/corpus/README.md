@@ -60,15 +60,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   do not fit (`i8::MIN / -1`, `i8::MIN % -1`). All are `BUSTY003`, and `p19` holds
   the other side of the rule: a branch behind a guard that folds away, and a
   statement after a `return`, are not analysed — rustc's lints follow
-  reachability and so does this. What can run after an `if` is decided by the branch that runs, never by the guard alone: a constant-true guard whose `then` arm finishes leaves the code after it reachable (`refusals/overflow_after_if.rs` is that program), and a constant-false guard leaves it to the `else`. What the folder does not follow is a value a
+  reachability, and this build follows the same rule. What can run after an `if` is decided by the branch that runs, never by the guard alone: a constant-true guard whose `then` arm finishes leaves the code after it reachable (`refusals/overflow_after_if.rs` is that program), and a constant-false guard leaves it to the `else`. What the folder does not follow is a value a
   `mut` binding or a parameter carries: `let mut a: i8 = 100; a + 100` compiles
   here and wraps, which is rustc's release behaviour as well, and a divisor this
   build cannot fold traps at run time instead of panicking. The three are also
   lints under rustc's names, so `-A arithmetic_overflow` (or
   `-A overflowing_literals`, `-A unconditional_panic`) builds and `-W` warns.
 - **Depth.** An expression nested more than 256 levels deep is refused (`BUSTY002`,
-  `refusals/deep_expression.rs`, `refusals/deep_parens.rs`), and a block nested
-  more than 12 levels deep is refused the same way (`refusals/deep_blocks.rs`).
+  `refusals/deep_expression.rs`, `refusals/deep_parens.rs`), a block nested more
+  than 12 levels deep is refused the same way (`refusals/deep_blocks.rs`), a source
+  nested more than 2048 brackets deep is refused before the parser recurses over
+  it (`refusals/deep_source_nesting.rs`), and a run of more than 512 prefix
+  operators is refused before the parser builds it (`refusals/deep_unary_run.rs`) —
+  a recursion without brackets, `- - - … 1`, which the bracket count cannot see.
   Every pass recurses over these trees: a long chain or 700 nested parentheses
   overflowed the stack and aborted the driver with no diagnostic before the
   expression budget existed, and what nested blocks cost this build grows

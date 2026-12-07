@@ -639,8 +639,9 @@ are refused with `BUSTY002` instead of being walked, because every pass recurses
 over the tree, what nested blocks cost this build grows superlinearly with depth,
 and rustc builds trees this build's stack and its measured cost do not (the driver runs its work on a worker thread whose stack it
 sizes for this recursion, which is the margin behind the expression bound, and a
-source nested more than 2048 levels deep is refused before the parser recurses
-over it). The corpus avoids the first
+source nested more than 2048 brackets deep is refused before the parser recurses
+over it, as is a run of more than 512 prefix operators, which is a recursion with
+no bracket in it). The corpus avoids the first
 two, `p19_unreachable` pins the reachability rule the overflow and division lints
 follow (a branch behind a guard that folds away, a statement after a `return`, and
 the code after an `if`, which follows the branch that runs rather than the guard), and `refusals/deep_expression.rs` is the fourth. The constant
@@ -650,7 +651,21 @@ initialised with them, a negated minimum, `MIN / -1` and `MIN % -1` — and leav
 three refusals are rustc's lints under rustc's names (`arithmetic_overflow`,
 `overflowing_literals`, `unconditional_panic`), so `-A`/`-W`/`-D`/`-F` and
 `--cap-lints` set their level the way rustc sets it: `-A arithmetic_overflow`
-builds, `-W` warns and builds, and the default denies.
+builds, `-W` warns and builds, and the default denies. A `--force-warn` level
+survives both a later `-A` and the cap, as it does under rustc, and a name this
+build does not emit is accepted and has nothing to apply to — rustc reports
+`unknown lint` (`E0602`) for such a name where this build is silent, because cargo
+passes `--force-warn=unused_crate_dependencies` with no dependency checking behind
+it.
+
+Reachability is read from the shape of the code, not from a type: `if` unifies its
+arms, so `if a { return; } else { return; }` is `!` while its statement reads `()`.
+The rule is rustc's — an `if` cannot complete only when both arms cannot, a `while`
+is never treated as unconditional (`while true { }` gets no unreachable warning
+under rustc either), and a `loop` cannot complete unless it holds a `break` of its
+own, one inside a nested loop belonging to that loop and one after a statement that
+cannot complete being unreachable. `refusals/deep_unary_run.rs` and
+`p19_unreachable.rs` pin two ends of it.
 
 ## 13. Risks, each with its earliest signal
 

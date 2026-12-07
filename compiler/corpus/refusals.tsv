@@ -51,3 +51,4 @@ deep_parens.rs	BUSTY002	an expression nested more than 256 levels deep
 deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
 overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
 deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
+deep_unary_run.rs	BUSTY002	an expression built from a run of more than 512 prefix operators

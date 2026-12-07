@@ -451,3 +451,87 @@ fn the_slice_invocation_from_the_architecture_document_compiles_and_runs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What counts as reachable, checked the way rustc's own folding lints check it:
+/// code after a construct that cannot finish is not analysed, so an overflow that
+/// rustc never reaches here is not refused either. Each expectation below was read
+/// off a real rustc build of the same program, not off the language reference.
+#[test]
+fn reachability_decides_whether_a_folded_overflow_is_refused() {
+    let dir = scratch("reachability");
+    let build = |name: &str, source: &str| {
+        std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
+        let output = Command::new(bustyc())
+            .current_dir(&dir)
+            .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
+            .arg(name)
+            .arg(format!("{name}.rs"))
+            .output()
+            .expect("bustyc runs");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+
+    // `if true { return; }` is not `!`-typed, but the branch it takes cannot
+    // finish, so nothing after it runs and rustc builds this.
+    let (code, text) = build("if_true", "fn main() {\n    if true { return; }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this:\n{text}");
+    // The same when the `if` is inside a block, whose type is `()`.
+    let (code, text) = build("blocked", "fn main() {\n    { if true { return; } }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this:\n{text}");
+    // A `break` behind a guard that folds away never runs, so the loop never ends.
+    let (code, text) = build("dead_break", "fn main() {\n    loop { if false { break; } }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(0), "rustc builds this:\n{text}");
+    // A `break` that can run leaves the code after it reachable, so the overflow
+    // is reached and refused — rustc refuses it too.
+    let (code, text) = build("live_break", "fn main() {\n    let mut n = 0;\n    loop { if n > 2 { break; } n = n + 1; }\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n");
+    assert_eq!(code, Some(1), "the overflow is reachable: {text}");
+    assert!(text.contains("error[BUSTY003]"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A forced warning is a warning whatever comes after it, which is rustc's rule:
+/// `--force-warn arithmetic_overflow -A arithmetic_overflow` warns in a real rustc
+/// build, and a cap does not lower it either.
+#[test]
+fn a_forced_warning_survives_a_later_allow() {
+    let dir = scratch("force-warn");
+    std::fs::write(dir.join("over.rs"), "fn main() {\n    let x: i8 = 100 + 100;\n    println!(\"{}\", x);\n}\n")
+        .expect("a source file");
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
+        .args(["--force-warn", "arithmetic_overflow", "-A", "arithmetic_overflow", "over.rs"])
+        .output()
+        .expect("bustyc runs");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("warning[BUSTY003]"), "the forced warning is missing:\n{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recursion does not need a bracket: `- - - … 1` nests one level per operator,
+/// and the guard has to refuse it before the parser recurses over it. Without the
+/// guard this program aborted the driver with no diagnostic at all.
+#[test]
+fn a_bracket_free_recursion_is_refused_rather_than_aborting() {
+    let dir = scratch("bracket-free");
+    let mut source = String::from("fn main() {\n    let deep: i64 = ");
+    source.push_str(&"- ".repeat(20_000));
+    source.push_str("1;\n    println!(\"{}\", deep);\n}\n");
+    std::fs::write(dir.join("deep.rs"), source).expect("a source file");
+    let output = Command::new(bustyc())
+        .current_dir(&dir)
+        .args(["--crate-name", "deep", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "deep"])
+        .arg("--error-format=json")
+        .arg("deep.rs")
+        .output()
+        .expect("bustyc runs");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "a refusal, not an abort:\n{text}");
+    assert!(text.contains("BUSTY002"), "{text}");
+    assert!(text.contains("prefix operators"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

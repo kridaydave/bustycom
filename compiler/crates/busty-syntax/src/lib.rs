@@ -359,6 +359,59 @@ pub struct SynFrontend;
 #[cfg(feature = "syn-frontend")]
 const MAX_SOURCE_NESTING: usize = 2048;
 
+/// The longest run of prefix-operator characters (`-`, `!`, `&`, `*`) with only
+/// whitespace between them, which is how a recursion written without brackets
+/// nests: `- - - … 1`. A run that reaches an operand ends, so a chain of binary
+/// operators (`a - b - c`) never accumulates, and a run is measured in characters
+/// because one `-` per level is the narrowest such program.
+#[cfg(feature = "syn-frontend")]
+const MAX_OPERATOR_RUN: usize = 512;
+
+#[cfg(feature = "syn-frontend")]
+fn operator_run(src: &str) -> usize {
+    let bytes = src.as_bytes();
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => break,
+                        _ => i += 1,
+                    }
+                }
+                run = 0;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                run = 0;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+                run = 0;
+            }
+            b'-' | b'!' | b'&' | b'*' => {
+                run += 1;
+                longest = longest.max(run);
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => run = 0,
+        }
+        i += 1;
+    }
+    longest
+}
+
 /// The deepest run of `(`, `[` and `{` in a source file, ignoring the ones inside
 /// strings, characters and comments.
 #[cfg(feature = "syn-frontend")]
@@ -426,6 +479,18 @@ impl Frontend for SynFrontend {
                 busty_diag::Code::UNSUPPORTED,
                 Span::new(file, 0, 0),
                 format!("a source nested more than {MAX_SOURCE_NESTING} levels deep is not implemented in this build"),
+            );
+            return None;
+        }
+        // A recursion does not need brackets: `- - - … 1` nests one level per
+        // operator, and syn's parser and the AST's drop both recurse over it. The
+        // guard has to see it before the parser does, or the driver aborts.
+        let run = operator_run(src);
+        if run > MAX_OPERATOR_RUN {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, 0, 0),
+                format!("an expression built from a run of more than {MAX_OPERATOR_RUN} prefix operators is not implemented in this build"),
             );
             return None;
         }

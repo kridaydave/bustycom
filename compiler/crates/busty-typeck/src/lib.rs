@@ -985,7 +985,7 @@ fn finalize_body(body: &mut CheckedBody, vars: &[VarCell], diags: &mut Diags, li
     let values = vec![None; body.locals.len()];
     let bools = vec![None; body.locals.len()];
     let mutable: Vec<bool> = body.locals.iter().map(|local| local.mutable).collect();
-    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints, breaks: 0 };
+    let mut ctx = Finalize { vars, diags, ok: true, values, bools, mutable, reachable: true, lints };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
     }
@@ -1010,7 +1010,6 @@ struct Finalize<'a> {
     /// How many `break` statements have been walked inside the loop body being
     /// analysed: a `while` with a constant-true guard and no `break` never
     /// completes, and neither does a `loop` with no `break`.
-    breaks: u32,
     /// Whether the code being walked can run. rustc's `arithmetic_overflow` and
     /// `unconditional_panic` are lints on reachable MIR, so a division behind a
     /// guard that folds away is not an error; a block whose guard folds to a
@@ -1057,22 +1056,101 @@ impl Finalize<'_> {
         }
     }
 
-    /// Whether a block cannot complete: one of its statements is `!`-typed, or its
-    /// tail cannot complete. The *block's own* type does not say this — an arm's
-    /// `!` is unified with the type it fills, which is why `{ return; }` reads as
-    /// `()` — so the statements are read instead. A `break` inside a nested loop is
-    /// not the enclosing arm diverging, and it is typed inside that loop.
+    /// Whether a block cannot complete: one of its statements cannot complete, or
+    /// its tail cannot. The *block's own* type does not say this — an arm's `!` is
+    /// unified with the type it fills, which is why `{ return; }` reads as `()` —
+    /// so the shape is read structurally, statement by statement, and a statement
+    /// is only asked about while the ones before it can still complete.
     fn block_diverges(&self, block: &TBlock) -> bool {
-        block.stmts.iter().any(|stmt| match stmt {
-            TStmt::Expr(expr) => matches!(self.representative(expr.ty), Ty::Never),
-            TStmt::Let { init, .. } => matches!(self.representative(init.ty), Ty::Never),
-        }) || block.tail.as_ref().is_some_and(|tail| matches!(self.representative(tail.ty), Ty::Never))
+        for stmt in &block.stmts {
+            let diverges = match stmt {
+                TStmt::Expr(expr) => self.diverges(expr),
+                TStmt::Let { init, .. } => self.diverges(init),
+            };
+            if diverges {
+                return true;
+            }
+        }
+        block.tail.as_ref().is_some_and(|tail| self.diverges(tail))
     }
 
+    /// Whether an expression can still complete, read from the shape rather than
+    /// from the type: `if` unifies its arms, so `if a { return; } else { return; }`
+    /// is `!` while its statement reads `()`. What this decides is whether the
+    /// constant folder reaches a statement at all, so the reading follows the
+    /// *reachability* rustc's own folding lints follow: a guard that folds leaves
+    /// only the branch it takes, `while true` with no reachable `break` never
+    /// finishes, and a `loop` finishes only through a `break` of its own that can
+    /// run. rustc's own `unreachable_code` lint reads the syntax instead and prints
+    /// nothing for `while true { }`; this build has no such diagnostic, so what it
+    /// matches is the folding, and `corpus/src/bin/p19_unreachable.rs` against a
+    /// real rustc build is where the rule is pinned.
     fn diverges(&self, expr: &TExpr) -> bool {
         match &expr.kind {
+            TExprKind::Return(_) | TExprKind::Break | TExprKind::Continue => true,
             TExprKind::Block(block) => self.block_diverges(block),
+            TExprKind::If { cond, then, otherwise } => {
+                let then_diverges = self.block_diverges(then);
+                let else_diverges =
+                    otherwise.as_ref().is_some_and(|branch| self.diverges(branch));
+                match (self.const_bool(cond), otherwise.is_some()) {
+                    (Some(true), _) => then_diverges,
+                    (Some(false), true) => else_diverges,
+                    (Some(false), false) => false,
+                    (None, true) => then_diverges && else_diverges,
+                    (None, false) => false,
+                }
+            }
+            TExprKind::While { cond, body } => {
+                self.const_bool(cond) == Some(true) && !self.block_breaks(body)
+            }
+            TExprKind::Loop { body } => !self.block_breaks(body),
             _ => matches!(self.representative(expr.ty), Ty::Never),
+        }
+    }
+
+    /// Whether a block holds a `break` for the loop around it that can actually
+    /// run. A `break` inside a nested loop belongs to that loop, one behind a guard
+    /// that folds away never runs, and one after a statement that cannot complete
+    /// is unreachable — counting any of them would keep code alive that rustc's
+    /// folding never reaches.
+    fn block_breaks(&self, block: &TBlock) -> bool {
+        for stmt in &block.stmts {
+            let (breaks, diverges) = match stmt {
+                TStmt::Expr(expr) => (self.expr_breaks(expr), self.diverges(expr)),
+                TStmt::Let { init, .. } => (self.expr_breaks(init), self.diverges(init)),
+            };
+            if breaks {
+                return true;
+            }
+            if diverges {
+                return false;
+            }
+        }
+        block.tail.as_ref().is_some_and(|tail| self.expr_breaks(tail))
+    }
+
+    /// Whether an expression holds a `break` for the loop around it. A `break`
+    /// inside a nested `while` or `loop` targets that loop, not this one.
+    fn expr_breaks(&self, expr: &TExpr) -> bool {
+        match &expr.kind {
+            TExprKind::Break => true,
+            TExprKind::While { .. } | TExprKind::Loop { .. } => false,
+            TExprKind::Block(block) => self.block_breaks(block),
+            TExprKind::If { cond, then, otherwise } => {
+                let then_breaks = self.block_breaks(then);
+                let else_breaks = otherwise
+                    .as_ref()
+                    .is_some_and(|branch| self.expr_breaks(branch));
+                match (self.const_bool(cond), otherwise.is_some()) {
+                    (Some(true), _) => then_breaks,
+                    (Some(false), true) => else_breaks,
+                    (Some(false), false) => false,
+                    (None, true) => then_breaks || else_breaks,
+                    (None, false) => then_breaks,
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1153,7 +1231,7 @@ impl Finalize<'_> {
                         false => self.const_bool(init),
                     };
                     self.bools[*local as usize] = truth;
-                    if matches!(self.representative(init.ty), Ty::Never) {
+                    if self.diverges(init) {
                         // A statement that diverges (`return`, `break`, a call to
                         // a diverging tail) ends the run of code that can execute.
                         self.reachable = false;
@@ -1161,7 +1239,7 @@ impl Finalize<'_> {
                 }
                 TStmt::Expr(expr) => {
                     self.expr(expr, false);
-                    if matches!(self.representative(expr.ty), Ty::Never) {
+                    if self.diverges(expr) {
                         self.reachable = false;
                     }
                 }
@@ -1206,7 +1284,7 @@ impl Finalize<'_> {
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
-            TExprKind::Break => self.breaks += 1,
+            TExprKind::Break => {}
             TExprKind::Continue => {}
             TExprKind::Bool(_) | TExprKind::Local(_) => {}
             TExprKind::Unary(UnOp::Neg, inner) => {
@@ -1349,9 +1427,8 @@ impl Finalize<'_> {
                 if guard == Some(false) {
                     self.reachable = false;
                 }
-                let before = self.breaks;
                 self.block(body);
-                let leaves = self.breaks > before;
+                let leaves = self.block_breaks(body);
                 self.reachable = outer;
                 if guard == Some(true) && !leaves {
                     // `while true { }` with no `break` never completes, so what
@@ -1361,9 +1438,8 @@ impl Finalize<'_> {
             }
             TExprKind::Loop { body } => {
                 let outer = self.reachable;
-                let before = self.breaks;
                 self.block(body);
-                if self.breaks == before {
+                if !self.block_breaks(body) {
                     self.reachable = false;
                 } else {
                     self.reachable = outer;
