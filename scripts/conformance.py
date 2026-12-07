@@ -979,7 +979,12 @@ def gate(artifact, committed, floor):
     if artifact["subject"].get("cases") != (committed.get("subject") or {}).get("cases"):
         problems.append("this run's subject is %s cases and the committed scoreboard's is %s: re-run `--write`"
                         % (artifact["subject"].get("cases"), (committed.get("subject") or {}).get("cases")))
-    # The compiler under test is built from this commit, so its identity must agree.
+    # The compiler under test is built from this commit, so its identity must agree:
+    # `RUSTC_COMPAT` and the package version, which move when the compiler does. The
+    # binary's sha256 is recorded in `subject.bustyc_sha256` and deliberately not
+    # compared — a rebuild on another host is different bytes for the same commit, so
+    # comparing it would fail every gate on a runner and demand a `--write` per host,
+    # which is the defect the reference rustc string had before round 5.
     # The reference rustc is a record, not a condition: every case's rustc-side
     # expectation is re-derived on every run, and a case where the local rustc no
     # longer does what the corpus says is `corpus-invalid`. A runner whose rustc
