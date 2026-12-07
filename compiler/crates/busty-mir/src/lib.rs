@@ -647,16 +647,21 @@ impl Builder {
         }
     }
 
-    /// `for i in start..end`. The counter is the loop's own local, the end is
-    /// evaluated once, and `continue` walks to the step block so it still
-    /// increments — the reason this is not a `while` desugaring.
+    /// `for i in start..end`. The binding is a copy of the counter, written at the
+    /// head of each iteration: rustc binds each turn's value afresh, so a body that
+    /// assigns its loop variable must not steer the loop. The counter is the loop's
+    /// own local, the end is evaluated once, and `continue` walks to the step block
+    /// so it still increments.
+    ///
+    /// An inclusive range stops at its end rather than stepping past it: `255u8`
+    /// incremented is `0`, and `0 <= 255` would run the loop forever.
     fn lower_for_range(&mut self, var: busty_typeck::LocalId, start: &TExpr, end: &TExpr, inclusive: bool, body: &TBlock) -> Result<Operand, ()> {
-        let var = Local(var);
         let start_value = self.lower_expr(start)?;
-        self.assign(var, Rvalue::Use(start_value));
         let end_value = self.lower_expr(end)?;
-        let end_ty = end.ty;
-        let end_local = self.temp(end_ty);
+        let ty = start.ty;
+        let counter = self.temp(ty);
+        self.assign(counter, Rvalue::Use(start_value));
+        let end_local = self.temp(end.ty);
         self.assign(end_local, Rvalue::Use(end_value));
         let head = self.new_block();
         let body_bb = self.new_block();
@@ -669,9 +674,12 @@ impl Builder {
             false => BinOp::Lt,
         };
         let cond = self.temp(Ty::Bool);
-        self.assign(cond, Rvalue::Binary(op, Operand::Copy(var), Operand::Copy(end_local)));
+        self.assign(cond, Rvalue::Binary(op, Operand::Copy(counter), Operand::Copy(end_local)));
         self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
         self.switch_to(body_bb);
+        // The binding is this turn's value, not the counter: `i = 100` in the body
+        // writes the binding, as rustc's does.
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(counter)));
         self.loops.push(LoopTarget { head: step, exit });
         self.lower_block(body, None)?;
         self.loops.pop();
@@ -679,8 +687,19 @@ impl Builder {
             self.terminate(Terminator::Goto(step));
         }
         self.switch_to(step);
-        let var_ty = self.mir.locals.get(var.0 as usize).copied().unwrap_or(Ty::Int(IntTy::I32));
-        self.assign(var, Rvalue::Binary(BinOp::Add, Operand::Copy(var), Operand::Int(1, var_ty)));
+        match inclusive {
+            // At the end there is nothing left to count, and stepping past it could
+            // wrap.
+            true => {
+                let at_end = self.temp(Ty::Bool);
+                self.assign(at_end, Rvalue::Binary(BinOp::Eq, Operand::Copy(counter), Operand::Copy(end_local)));
+                let advance = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(at_end), then_bb: exit, else_bb: advance });
+                self.switch_to(advance);
+            }
+            false => {}
+        }
+        self.assign(counter, Rvalue::Binary(BinOp::Add, Operand::Copy(counter), Operand::Int(1, ty)));
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
         Ok(Operand::Unit)

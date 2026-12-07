@@ -33,7 +33,7 @@
 //! checker is never expressed as a pass.
 
 use busty_diag::{Code, Diags};
-use busty_resolve::Resolution;
+use busty_resolve::{ModuleId, Namespace, Resolution};
 use busty_span::{Footprint, Span};
 use busty_store::{def_sig, AdtDef, AdtKind, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty};
 use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, PatTree, StmtForm, StmtTree, TySrc, UnOp};
@@ -311,6 +311,10 @@ struct Checker<'a> {
     store: &'a mut Store,
     res: &'a mut Resolution,
     diags: &'a mut Diags,
+    /// The module the body was written in: every bare name and every path it
+    /// reads resolves from here, and it is the reader whose visibility the
+    /// privacy checks are made against.
+    module: ModuleId,
     owner_name: String,
     ret: Ty,
     /// The instantiation the body is checked under: the arguments of the clone
@@ -432,10 +436,12 @@ pub fn check_body(
         }
     }
 
+    let module = res.module_of(row.owner);
     let mut checker = Checker {
         store: &mut *store,
         res: &mut *res,
         diags: &mut *diags,
+        module,
         owner_name,
         ret: sig.ret,
         subst: subst.to_vec(),
@@ -490,6 +496,47 @@ enum Lookup {
 }
 
 impl<'a> Checker<'a> {
+    /// The item a bare value name names in this body's module.
+    fn lookup_value(&self, name: &str) -> Option<DefId> {
+        self.res.lookup_value(self.store, self.module, name)
+    }
+
+    /// The item a bare type name names in this body's module.
+    fn lookup_type(&self, name: &str) -> Option<DefId> {
+        self.res.lookup_type(self.store, self.module, name)
+    }
+
+    /// Resolve a path that names a type, printing what failed when nothing does.
+    fn type_path_of(&mut self, segments: &[String], span: Span) -> Option<DefId> {
+        match self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span) {
+            Ok(def) => Some(def),
+            Err(error) => {
+                self.diags.error(error.code, span, error.message);
+                None
+            }
+        }
+    }
+
+    /// The same resolution with nothing printed: a path is read one way and then
+    /// another — `m::P` is a module's type, `E::V` an enum's variant — and a
+    /// reading that fails is not an error until both have.
+    fn try_type_path(&self, segments: &[String], span: Span) -> Option<DefId> {
+        self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+    }
+
+    fn try_value_path(&self, segments: &[String], span: Span) -> Option<DefId> {
+        self.res.item_path(self.store, self.module, segments, false, Namespace::Value, span).ok()
+    }
+
+    /// Whether the reading body may see a field declared on `def`.
+    fn field_readable(&self, def: DefId, index: u32) -> bool {
+        let Some(adt) = self.res.adt(def) else { return true };
+        let Some(field) = adt.variants.first().and_then(|variant| variant.fields.get(index as usize)) else {
+            return true;
+        };
+        self.res.can_read_field(self.store, def, field.vis, self.module)
+    }
+
     fn fresh_var(&mut self, float: bool) -> Ty {
         self.vars.push(VarCell { bound: None });
         match float {
@@ -807,7 +854,7 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.param_ty(name) {
             return Ok(ty);
         }
-        match self.res.lookup_type(self.store, name) {
+        match self.res.lookup_type(self.store, self.module, name) {
             Some(def) => Ok(Ty::Adt(def)),
             None => {
                 self.diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope"));
@@ -870,6 +917,14 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
+        if !self.field_readable(def, index) {
+            self.diags.error(
+                Code::PRIVATE_FIELD,
+                span,
+                format!("field `{}` of struct `{}` is private", field.describe(), adt.name),
+            );
+            return Err(());
+        }
         let Some(llvm) = self.layout_index(def, 0, index) else { return Err(()) };
         let ty = self.res.subst_shape(adt.variants[0].fields[index as usize].ty, &args);
         Ok((llvm, ty))
@@ -925,7 +980,7 @@ impl<'a> Checker<'a> {
     fn local_of(&mut self, name: &str, span: Span) -> Result<LocalId, ()> {
         match self.lookup_local(name) {
             Some(local) => Ok(local),
-            None if self.res.lookup(self.store, name).is_some() => {
+            None if self.lookup_value(name).is_some() => {
                 refusal(
                     self.diags,
                     span,
@@ -1087,6 +1142,10 @@ impl<'a> Checker<'a> {
                     None
                 }
             },
+            TySrc::Path(segments) => match self.type_path_of(segments, span) {
+                Some(def) => Some(Ty::Adt(def)),
+                None => None,
+            },
             TySrc::Named(name) => {
                 // A parameter of the item this body belongs to stands for the
                 // instantiation's argument, which is what makes a generic body
@@ -1094,7 +1153,7 @@ impl<'a> Checker<'a> {
                 if let Some(ty) = self.param_ty(name) {
                     return Some(ty);
                 }
-                match self.res.lookup_type(self.store, name) {
+                match self.res.lookup_type(self.store, self.module, name) {
                     Some(def) => {
                         let expected = self.res.params(def).len();
                         if expected > 0 {
@@ -1118,7 +1177,7 @@ impl<'a> Checker<'a> {
                 }
             }
             TySrc::App { name, args } => {
-                let Some(def) = self.res.lookup_type(self.store, name) else {
+                let Some(def) = self.res.lookup_type(self.store, self.module, name) else {
                     self.diags.error(
                         Code::TYPE_NOT_FOUND,
                         span,
@@ -1309,6 +1368,96 @@ impl<'a> Checker<'a> {
         Ok((ty, left, right))
     }
 
+    /// What a struct literal's path names: the struct, or the enum and the variant
+    /// its last segment names. A path may start anywhere — `P`, `shapes::P`,
+    /// `crate::shapes::P`, `shapes::E::V` — so the whole path is read as a type
+    /// first and, failing that, its last segment as a variant of the type before.
+    fn struct_lit_target(&mut self, path: &[String], span: Span) -> Result<(DefId, u32), ()> {
+        if let Some(def) = self.try_type_path(path, span) {
+            return match self.res.adt(def).map(|adt| adt.kind) {
+                Some(AdtKind::Struct) => Ok((def, 0)),
+                Some(AdtKind::Enum) => {
+                    let name = self.res.adt_name(def).unwrap_or("this enum").to_owned();
+                    self.diags.error(
+                        Code::NO_FIELD,
+                        span,
+                        format!("expected struct, variant or union type, found enum `{name}`"),
+                    );
+                    Err(())
+                }
+                None => Err(()),
+            };
+        }
+        // `Self { … }` is a literal of the type the block is implementing for.
+        if path.len() == 1 && path[0] == "Self" {
+            let Some((def, _inst)) = self.self_ty.and_then(|ty| self.decompose(ty)) else {
+                self.diags.error(
+                    Code::SELF_OUTSIDE_IMPL,
+                    span,
+                    "can't use `Self` outside of an impl or trait",
+                );
+                return Err(());
+            };
+            return Ok((def, 0));
+        }
+        if let Some((name, qualifier)) = path.split_last() {
+            if let Some(def) = self.try_type_path(qualifier, span) {
+                match self.variant_of(def, name) {
+                    Some(variant) => return Ok((def, variant)),
+                    None => {
+                        self.diags.error(
+                            Code::NO_METHOD,
+                            span,
+                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(Ty::Adt(def))),
+                        );
+                        return Err(());
+                    }
+                }
+            }
+        }
+        // The path may name something that is not a type at all — a module or a
+        // function — and rustc says which (`E0574`) rather than "cannot find".
+        let written = path.join("::");
+        if let Some(kind) = self.res.non_struct_kind(self.store, self.module, path) {
+            self.diags.error(
+                Code::STRUCT_LIT_NOT_STRUCT,
+                span,
+                format!("expected struct, variant or union type, found {kind} `{written}`"),
+            );
+            return Err(());
+        }
+        // Neither reading landed: the path names no type at all, which is rustc's
+        // "cannot find struct, variant or union type" — the code a struct literal
+        // path gets where the same path in expression position gets E0425 and a
+        // type position gets E0425 or E0433.
+        let name = path.last().cloned().unwrap_or_default();
+        if path.len() == 1 {
+            self.diags.error(
+                Code::STRUCT_NOT_FOUND,
+                span,
+                format!("cannot find struct, variant or union type `{name}` in this scope"),
+            );
+            return Err(());
+        }
+        let qualifier = &path[..path.len() - 1];
+        match self.res.item_path(self.store, self.module, path, false, Namespace::Type, span) {
+            Err(error) if error.code != Code::TYPE_NOT_FOUND => self.diags.error(error.code, span, error.message),
+            _ => match self.res.module_path(self.store, self.module, qualifier, false, span) {
+                Ok(module) => {
+                    let at = self.res.module_name(module);
+                    let where_ = if at == "the crate root" { at } else { format!("module `{at}`") };
+                    self.diags.error(
+                        Code::STRUCT_NOT_FOUND,
+                        span,
+                        format!("cannot find struct, variant or union type `{name}` in {where_}"),
+                    );
+                }
+                Err(error) => self.diags.error(error.code, span, error.message),
+            },
+        }
+        Err(())
+    }
+
     /// One call, as written: a bare name (`f(…)`, `Point(…)`) or a qualified one
     /// (`Point::new(…)`, `Shape::Circle(…)`).
     fn check_call(
@@ -1318,13 +1467,12 @@ impl<'a> Checker<'a> {
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
-        if callee.len() == 2 {
-            let name = &callee[0];
-            let item = &callee[1];
-            // `Shape::Circle(…)` is a constructor, `Point::new(…)` an associated
-            // function; both are reached through the type, never through a bare
-            // name.
-            if name == "Self" {
+        if callee.len() > 1 {
+            let Some((item, qualifier)) = callee.split_last() else { unreachable!("a path has a segment") };
+            // `Shape::Circle(…)` is a constructor and `Point::new(…)` an
+            // associated function; both are reached through a type, wherever the
+            // type's path starts.
+            if qualifier.len() == 1 && qualifier[0] == "Self" {
                 let Some(self_ty) = self.self_ty else {
                     self.diags.error(
                         Code::SELF_OUTSIDE_IMPL,
@@ -1333,22 +1481,94 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 };
-                return self.check_assoc_on(self_ty, name, item, callee_span, args, span);
-            }
-            if let Some(def) = self.res.lookup_type(self.store, name) {
-                return self.check_assoc_on(Ty::Adt(def), name, item, callee_span, args, span);
+                return self.check_assoc_on(self_ty, "Self", item, callee_span, args, span);
             }
             // `T::method(…)` where `T` is a generic parameter: the parameter stands
             // for one concrete type at this instantiation, and the call resolves
             // through it like any other type's.
-            if let Some(ty) = self.param_ty(name) {
-                return self.check_assoc_on(ty, name, item, callee_span, args, span);
+            if qualifier.len() == 1 {
+                if let Some(ty) = self.param_ty(&qualifier[0]) {
+                    return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, span);
+                }
             }
-            self.diags.error(
-                Code::TYPE_NOT_FOUND,
-                callee_span,
-                format!("cannot find type `{name}` in this scope: `{name}::{item}` names a type's item"),
-            );
+            if let Some(def) = self.try_type_path(qualifier, callee_span) {
+                if let Some(variant) = self.variant_of(def, item) {
+                    return self.check_variant_ctor(def, Vec::new(), variant, args, span);
+                }
+                return self.check_assoc_on(Ty::Adt(def), &qualifier.join("::"), item, callee_span, args, span);
+            }
+            // Not a qualifier over a type: the whole path may name a tuple struct's
+            // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
+            // read through the module path — or a function in another module
+            // (`shapes::area(…)`). When none reads, the path error is worth
+            // printing.
+            if let Some(def) = self.try_type_path(callee, callee_span) {
+                match self.res.adt(def).map(|adt| (adt.kind, adt.variants[0].tuple)) {
+                    // Only a *tuple* struct is a constructor: a braced struct's
+                    // fields are named, so `m::P()` is not its construction — and
+                    // where a function of that name exists, the call is that
+                    // function's, exactly as the bare spelling does it.
+                    Some((AdtKind::Struct, true)) => {
+                        return self.check_variant_ctor(def, Vec::new(), 0, args, span);
+                    }
+                    Some((AdtKind::Struct, false)) => {
+                        // A value of that path decides: a function of the same name
+                        // is the call (fall through to the path lookup below), the
+                        // unit struct's own value is rustc's E0618, and no value at
+                        // all is E0423.
+                        let value =
+                            self.res.item_path(self.store, self.module, callee, false, Namespace::Value, callee_span).ok();
+                        match value {
+                            Some(value) if self.res.sig(value).is_some() => {}
+                            Some(_) => {
+                                self.diags.error(
+                                    Code::NOT_CALLABLE,
+                                    callee_span,
+                                    format!("expected function, found `{}`", callee.join("::")),
+                                );
+                                return Err(());
+                            }
+                            None => {
+                                self.diags.error(
+                                    Code::NOT_A_FUNCTION,
+                                    callee_span,
+                                    format!("expected function, found `{}`", callee.join("::")),
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
+                    Some((AdtKind::Enum, _)) => {
+                        self.diags.error(
+                            Code::EXPECTED_VALUE_FOUND_ENUM,
+                            callee_span,
+                            format!("expected value, found enum `{}`", callee.join("::")),
+                        );
+                        return Err(());
+                    }
+                    None => {}
+                }
+            }
+            if let Some(def) = self.try_value_path(callee, callee_span) {
+                let Some(sig) = self.res.sig(def).cloned() else {
+                    refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
+                    return Err(());
+                };
+                let checked = self.check_args(&sig, args, span)?;
+                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst: Vec::new(), args: checked } });
+            }
+            // A path that names a private type is that type's privacy error, not
+            // "cannot find value": rustc reports the constructor of a private tuple
+            // struct under E0603.
+            if let Err(error) = self.res.item_path(self.store, self.module, callee, false, Namespace::Type, callee_span) {
+                if error.code == Code::PRIVATE_ITEM {
+                    self.diags.error(error.code, callee_span, error.message);
+                    return Err(());
+                }
+            }
+            if let Err(error) = self.res.item_path(self.store, self.module, callee, false, Namespace::Value, callee_span) {
+                self.diags.error(error.code, callee_span, error.message);
+            }
             return Err(());
         }
         let callee = callee.first().map(String::as_str).unwrap_or_default();
@@ -1366,25 +1586,55 @@ impl<'a> Checker<'a> {
         }
         // A tuple `struct`'s constructor is named like a function and is not one:
         // its fields are their own types, checked positionally.
-        if let Some(def) = self.res.lookup_type(self.store, callee) {
-            let Some(adt) = self.adt(def) else {
+        if let Some(def) = self.lookup_type(callee) {
+            let Some(adt) = self.res.adt(def) else {
                 refusal(self.diags, callee_span, &format!("calling `{callee}`"));
                 return Err(());
             };
             // A tuple struct written with parentheses is a constructor even with
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
-            if adt.kind == AdtKind::Struct && (adt.variants[0].tuple || !adt.variants[0].fields.is_empty()) {
+            if adt.kind == AdtKind::Struct && adt.variants[0].tuple {
                 return self.check_variant_ctor(def, Vec::new(), 0, args, span);
             }
-            self.diags.error(
-                Code::NOT_CALLABLE,
-                callee_span,
-                format!("expected function, found `{callee}`"),
-            );
-            return Err(());
+            // A braced struct or an enum is not a constructor, so `x()` may still be
+            // a call of a function of that name — a type and a function may share
+            // one — and only when there is none is it rustc's E0618.
+            match self.lookup_value(callee) {
+                // A function of that name: the call is its call.
+                Some(value) if self.res.sig(value).is_some() => {}
+                // A value of that name that is not a function — a unit struct's own
+                // value binding is one — is rustc's E0618.
+                Some(_) => {
+                    self.diags.error(
+                        Code::NOT_CALLABLE,
+                        callee_span,
+                        format!("expected function, found `{callee}`"),
+                    );
+                    return Err(());
+                }
+                None => {
+                    self.diags.error(
+                        Code::NOT_A_FUNCTION,
+                        callee_span,
+                        format!("expected function, found `{callee}`"),
+                    );
+                    return Err(());
+                }
+            }
         }
-        let Some(def) = self.res.lookup(self.store, callee) else {
+        let Some(def) = self.lookup_value(callee) else {
+            // A module of that name is not a function either, and rustc says which
+            // it found: `expected function, found module `b``.
+            let segments = vec![callee.to_owned()];
+            if self.res.module_path(self.store, self.module, &segments, false, callee_span).is_ok() {
+                self.diags.error(
+                    Code::NOT_A_FUNCTION,
+                    callee_span,
+                    format!("expected function, found module `{callee}`"),
+                );
+                return Err(());
+            }
             self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
             return Err(());
         };
@@ -1556,6 +1806,10 @@ impl<'a> Checker<'a> {
             return Err(());
             }
         };
+        if !self.res.method_visible(&method, self.module) {
+            self.diags.error(Code::PRIVATE_METHOD, callee_span, format!("method `{item}` is private"));
+            return Err(());
+        }
         if method.receiver.is_some() {
             self.diags.error(
                 Code::NO_METHOD,
@@ -1801,7 +2055,40 @@ impl<'a> Checker<'a> {
             refusal(self.diags, span, "constructing this type");
             return Err(());
         };
-        let callable = self.adt(def).and_then(|adt| adt.variants.get(variant as usize).map(|variant| variant.tuple)).unwrap_or(false);
+        let callable = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.get(variant as usize))
+            .is_some_and(|variant| variant.tuple);
+        // A constructor writes every field, so a type with one field this module
+        // may not write has a private constructor: rustc's E0603, which it reports
+        // for the constructor rather than the field.
+        let hidden = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.get(variant as usize))
+            .map(|declared| {
+                declared
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| !self.field_readable(def, *index as u32))
+                    .map(|_| declared)
+            })
+            .flatten();
+        if let Some(declared) = hidden {
+            // rustc names the constructor by the type for a struct and by the
+            // variant for an enum, and both are "private" under E0603.
+            let message = match self.res.adt(def).map(|adt| adt.kind) {
+                Some(AdtKind::Enum) => format!("variant constructor `{}` is private", declared.name),
+                _ => format!(
+                    "tuple struct constructor `{}` is private",
+                    self.res.adt_name(def).unwrap_or("this type")
+                ),
+            };
+            self.diags.error(Code::PRIVATE_ITEM, span, message);
+            return Err(());
+        }
         if field_tys.is_empty() && !callable {
             // A unit variant is a value, not a function: `E::A()` has nothing to
             // call, which is rustc's E0618. `E::A()` declared with parentheses is
@@ -1927,6 +2214,10 @@ impl<'a> Checker<'a> {
                 return Err(());
             }
         };
+        if !self.res.method_visible(&method, self.module) {
+            self.diags.error(Code::PRIVATE_METHOD, name_span, format!("method `{name}` is private"));
+            return Err(());
+        }
         let Some(kind) = method.receiver else {
             self.diags.error(
                 Code::NO_METHOD,
@@ -2016,8 +2307,27 @@ impl<'a> Checker<'a> {
     /// open: `let mut buf = [0; 4]; buf[i] = i * 3;` settles the element on `usize`
     /// from the write, and a fallback applied at the literal would have made it
     /// `i32` and refused that program.
+    /// Why an expression cannot be an array's element, for a refusal that names
+    /// the actual problem rather than every element rule at once.
+    fn element_refusal(&mut self, ty: Ty) -> &'static str {
+        match self.representative(ty) {
+            Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                "an array whose element is a zero-sized struct"
+            }
+            _ => "an array whose element is not a number, a bool, a struct or an enum",
+        }
+    }
+
     fn element_of(&mut self, ty: Ty) -> Option<ElemTy> {
-        ElemTy::of(self.representative(ty))
+        let elem = ElemTy::of(self.representative(ty))?;
+        // A zero-sized struct has no byte for an element to occupy, and `[3 x
+        // void]` is not a type any backend lays out.
+        if let ElemTy::Adt(def) = elem {
+            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                return None;
+            }
+        }
+        Some(elem)
     }
 
     /// Unify two array or slice elements, binding an open one to what it meets.
@@ -2078,7 +2388,8 @@ impl<'a> Checker<'a> {
             }
             Ok((Ty::Array { elem, len: checked.len() as u64 }, TExprKind::Array(checked)))
         } else {
-            refusal(self.diags, span, "an array whose element is not a number, a bool, a struct or an enum");
+            let what = self.element_refusal(checked[0].ty);
+            refusal(self.diags, span, what);
             Err(())
         }
     }
@@ -2325,6 +2636,27 @@ impl<'a> Checker<'a> {
                     ty = Ty::App(app);
                 }
                 _ => {}
+            }
+            let Some((def, _inst)) = self.decompose(self.representative(ty)) else {
+                refusal(self.diags, place.span, "a field read on a type this build cannot decompose");
+                return Err(());
+            };
+            let Some(adt) = self.adt(def) else { return Err(()) };
+            let Some(index) = adt.field_index(0, field) else {
+                self.diags.error(
+                    Code::NO_FIELD,
+                    place.span,
+                    format!("no field `{}` on type `{}`", field.describe(), adt.name),
+                );
+                return Err(());
+            };
+            if !self.field_readable(def, index) {
+                self.diags.error(
+                    Code::PRIVATE_FIELD,
+                    place.span,
+                    format!("field `{}` of struct `{}` is private", field.describe(), adt.name),
+                );
+                return Err(());
             }
             let (llvm, field_ty) = self.field_of(self.representative(ty), field, place.span)?;
             ty = field_ty;
@@ -2639,7 +2971,7 @@ impl<'a> Checker<'a> {
                 // binding may not take it (rustc's E0530); an enum and a
                 // named-field struct keep no value name and a binding with that
                 // name is just a binding.
-                if let Some(named) = self.res.lookup_type(self.store, name) {
+                if let Some(named) = self.lookup_type(name) {
                     let adt = self.res.adt(named);
                     // Only a tuple struct holds its name in the value namespace
                     // (`struct P;` and an enum are types alone, and a binding may
@@ -2731,10 +3063,53 @@ impl<'a> Checker<'a> {
                 let decomposed = self.decompose(scrutinee_ty);
                 let Some((def, inst)) = decomposed else {
                     // A variant path against a value that is not an enum: rustc
-                    // reads the path as naming the enum and reports the mismatch.
-                    let named = path
-                        .first()
-                        .and_then(|first| self.res.lookup_type(self.store, first))
+                    // reads the path as naming the enum and reports the mismatch —
+                    // unless the path names nothing, in which case that is the error
+                    // it reports first.
+                    let qualifier = &path[..path.len().saturating_sub(1)];
+                    if !qualifier.is_empty() {
+                        // What the qualifier names decides the code: a module with no
+                        // such constant is E0531, a type with no such associated item
+                        // is E0599, and a name that resolves to nothing is E0433 —
+                        // before the scrutinee's type is even considered.
+                        if let Ok(module) = self.res.module_path(self.store, self.module, qualifier, false, *path_span)
+                        {
+                            self.diags.error(
+                                Code::NO_CONSTANT_PATTERN,
+                                *path_span,
+                                format!(
+                                    "cannot find unit struct, unit variant or constant `{name}` in module `{}`",
+                                    self.res.module_name(module)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        if self.try_type_path(qualifier, *path_span).is_some() {
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                *path_span,
+                                format!("no associated function or constant named `{name}` found for this type"),
+                            );
+                            return Err(());
+                        }
+                        if let Err(error) =
+                            self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span)
+                        {
+                            if error.code != Code::TYPE_NOT_FOUND {
+                                self.diags.error(error.code, *path_span, error.message);
+                                return Err(());
+                            }
+                        }
+                        self.diags.error(
+                            Code::RESOLVE_FAILED,
+                            *path_span,
+                            format!("cannot find module or crate `{}` in this scope", qualifier.join("::")),
+                        );
+                        return Err(());
+                    }
+                    let named = (!qualifier.is_empty())
+                        .then(|| self.try_type_path(qualifier, *path_span))
+                        .flatten()
                         .and_then(|other| self.res.adt_name(other));
                     let found = match named {
                         Some(other) => format!("`{other}`"),
@@ -2755,8 +3130,8 @@ impl<'a> Checker<'a> {
                 // has to be the scrutinee's: `E2::A` against an `E1` is a mismatch,
                 // not a match on `E1::A` because the two variants share a name.
                 if path.len() > 1 {
-                    let qualifier = &path[0];
-                    match self.res.lookup_type(self.store, qualifier) {
+                    let qualifier = &path[..path.len() - 1];
+                    match self.try_type_path(qualifier, *path_span) {
                         Some(named) if named != def => {
                             self.diags.error(
                                 Code::TYPE_MISMATCH,
@@ -2771,11 +3146,24 @@ impl<'a> Checker<'a> {
                         }
                         Some(_) => {}
                         None => {
-                            self.diags.error(
-                                Code::RESOLVE_FAILED,
-                                *path_span,
-                                format!("cannot find type `{qualifier}` in this scope"),
-                            );
+                            // A pattern's qualifier that names no type is rustc's
+                            // `E0433` — "failed to resolve" — not the `E0425` a type
+                            // annotation gets (`pattern_unknown_qualifier` is where
+                            // that was checked against rustc). Every other reason the
+                            // qualifier failed keeps its own code and words: a private
+                            // enum is `E0603`, not "cannot find type".
+                            match self.res.item_path(self.store, self.module, qualifier, false, Namespace::Type, *path_span) {
+                                Err(error) if error.code == Code::NAME_NOT_FOUND || error.code == Code::TYPE_NOT_FOUND => {
+                                    let written = qualifier.join("::");
+                                    self.diags.error(
+                                        Code::RESOLVE_FAILED,
+                                        *path_span,
+                                        format!("cannot find type `{written}` in this scope"),
+                                    );
+                                }
+                                Err(error) => self.diags.error(error.code, *path_span, error.message),
+                                Ok(_) => {}
+                            }
                             return Err(());
                         }
                     }
@@ -2783,9 +3171,10 @@ impl<'a> Checker<'a> {
                 let Some(variant) = self.variant_of(def, &name) else {
                     // A variant of a *different* enum is a type mismatch; a name
                     // that no enum declares is a missing variant.
-                    let named_elsewhere = path
-                        .first()
-                        .and_then(|first| self.res.lookup_type(self.store, first))
+                    let qualifier = &path[..path.len().saturating_sub(1)];
+                    let named_elsewhere = (!qualifier.is_empty())
+                        .then(|| self.try_type_path(qualifier, *path_span))
+                        .flatten()
                         .filter(|other| self.variant_of(*other, &name).is_some());
                     match named_elsewhere {
                         Some(other) => self.diags.error(
@@ -3013,19 +3402,68 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
             ExprKind::Path { segments, .. } => {
-                if segments.len() == 2 {
+                if segments.len() > 1 {
                     // `Color::Red`: a unit variant. A variant with fields, or a
-                    // method reached as a value, is not a value here.
-                    let (def, name) = (segments[0].clone(), segments[1].clone());
-                    let path_ty = self.type_path(&def, span)?;
-                    let Some((adt_def, _)) = self.decompose(path_ty) else {
-                        self.diags.error(
-                            Code::NO_METHOD,
-                            span,
-                            format!("no function or associated item named `{name}` found for `{def}` in the current scope"),
-                        );
+                    // method reached as a value, is not a value here. A path that
+                    // qualifies a *module* (`m::f`) is a function item, which rustc
+                    // accepts and this build has no function pointers for, so it is
+                    // refused by name rather than read as a type.
+                    let (name, qualifier) = segments.split_last().expect("a path has a segment");
+                    let (def, name) = (qualifier.join("::"), name.clone());
+                    // `Self::K` is a path qualified by the impl's own type: the
+                    // constant lives on the type the block is implementing for.
+                    let qualified = if qualifier.len() == 1 && qualifier[0] == "Self" {
+                        self.self_ty.and_then(|ty| self.decompose(ty).map(|(def, _)| def))
+                    } else {
+                        self.try_type_path(qualifier, span)
+                    };
+                    if qualified.is_none() {
+                        let written = segments.join("::");
+                        if let Some(value) = self.try_value_path(segments, span) {
+                            // A unit struct is a value under any spelling; a function
+                            // item is a function pointer, which this build refuses by
+                            // name. `m::S` and `S` therefore answer the same thing.
+                            if let Some(adt) = self.res.adt(value) {
+                                let unit = adt.kind == AdtKind::Struct
+                                    && adt
+                                        .variants
+                                        .first()
+                                        .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
+                                if unit {
+                                    let ty = Ty::Adt(value);
+                                    let kind = TExprKind::Struct { def: value, variant: Some(0), inst: Vec::new(), fields: Vec::new() };
+                                    return Ok(TExpr { ty, span, kind });
+                                }
+                            }
+                            refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
+                            return Err(());
+                        }
+                        // A tuple struct's constructor is a function item too, and the
+                        // resolver names it in the type namespace only, so the
+                        // qualified spelling refuses the way the bare one does.
+                        let ctor = self
+                            .res
+                            .item_path(self.store, self.module, segments, false, Namespace::Type, span)
+                            .ok()
+                            .filter(|def| {
+                                self.res.adt(*def).is_some_and(|adt| {
+                                    adt.kind == AdtKind::Struct
+                                        && adt.variants.first().is_some_and(|variant| variant.tuple)
+                                })
+                            });
+                        if ctor.is_some() {
+                            refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
+                            return Err(());
+                        }
+                        // Nothing at all: the qualifier's own error is the one to
+                        // print, with the code the resolver gave it.
+                        self.type_path_of(qualifier, span);
+                        return Err(());
+                    }
+                    let Some(adt_def) = qualified else {
                         return Err(());
                     };
+                    let path_ty = Ty::Adt(adt_def);
                     let Some(variant) = self.variant_of(adt_def, &name) else {
                         // An associated constant is a value: `Point::N` is the
                         // folded initialiser, at the constant's own type.
@@ -3066,7 +3504,7 @@ impl<'a> Checker<'a> {
                             return Err(());
                         }
                         self.diags.error(
-                            Code::NO_FIELD,
+                            Code::NO_METHOD,
                             span,
                             format!("cannot find variant `{name}` in {}", self.res.type_kind_name(path_ty)),
                         );
@@ -3111,7 +3549,7 @@ impl<'a> Checker<'a> {
                     if let Some(local) = self.lookup_local(&name) {
                         self.move_out(local, span)?;
                         (self.locals[local as usize].ty, TExprKind::Local(local))
-                    } else if let Some(adt_def) = self.res.lookup_type(self.store, &name) {
+                    } else if let Some(adt_def) = self.lookup_type(&name) {
                         // A unit struct is a value; a tuple struct and an enum are
                         // types, and rustc refuses them in value position.
                         let Some(adt) = self.res.adt(adt_def) else { return Err(()) };
@@ -3242,9 +3680,21 @@ impl<'a> Checker<'a> {
                 };
                 let value = self.check_expr(value, element)?;
                 let Some(elem) = self.element_of(value.ty) else {
-                    refusal(self.diags, span, "a repeat expression whose element is not a number, a bool, a struct or an enum");
+                    let what = self.element_refusal(value.ty);
+                    refusal(self.diags, span, what);
                     return Err(());
                 };
+                // `[v; N]` needs `Copy`, and no struct in this build derives it —
+                // rustc's E0277 for the same program, at the same place.
+                if matches!(elem, ElemTy::Adt(_)) {
+                    let name = self.shown(elem.ty());
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!("the trait bound `{name}: Copy` is not satisfied: a repeat expression copies its value, and no struct in this build derives `Copy`"),
+                    );
+                    return Err(());
+                }
                 (Ty::Array { elem, len: *count as u64 }, TExprKind::Repeat { value: Box::new(value), len: *count as u64 })
             }
             ExprKind::Index { base, index } => {
@@ -3273,43 +3723,7 @@ impl<'a> Checker<'a> {
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
             ExprKind::StructLit { path, fields, .. } => {
-                let (def, variant) = match path.len() {
-                    1 => {
-                        let name = path[0].clone();
-                        let ty = self.type_path(&name, span)?;
-                        let Some((def, _)) = self.decompose(ty) else { return Err(()) };
-                        match self.adt(def) {
-                            Some(adt) if adt.kind == AdtKind::Struct => (def, 0),
-                            Some(adt) => {
-                                self.diags.error(
-                                    Code::NO_FIELD,
-                                    span,
-                                    format!("expected struct, variant or union type, found enum `{}`", adt.name),
-                                );
-                                return Err(());
-                            }
-                            None => return Err(()),
-                        }
-                    }
-                    2 => {
-                        let name = path[0].clone();
-                        let ty = self.type_path(&name, span)?;
-                        let Some((def, _)) = self.decompose(ty) else { return Err(()) };
-                        let Some(variant) = self.variant_of(def, &path[1]) else {
-                            self.diags.error(
-                                Code::NO_FIELD,
-                                span,
-                                format!("cannot find variant `{}` in {}", path[1], self.res.type_kind_name(Ty::Adt(def))),
-                            );
-                            return Err(());
-                        };
-                        (def, variant)
-                    }
-                    _ => {
-                        refusal(self.diags, span, "a qualified struct path");
-                        return Err(());
-                    }
-                };
+                let (def, variant) = self.struct_lit_target(path, span)?;
                 let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
                 let Some(variant_def) = adt.variants.get(variant as usize).cloned() else { return Err(()) };
                 // The instantiation this literal builds: the expected type's
@@ -3353,6 +3767,16 @@ impl<'a> Checker<'a> {
                             Code::DUPLICATE_FIELD,
                             *field_span,
                             format!("field `{}` specified more than once", field.describe()),
+                        );
+                        return Err(());
+                    }
+                    // A field the reading module may not see cannot be
+                    // initialised from it either: rustc's E0451.
+                    if !self.field_readable(def, index as u32) {
+                        self.diags.error(
+                            Code::PRIVATE_FIELD_INIT,
+                            *field_span,
+                            format!("field `{}` of struct `{}` is private", field.describe(), adt.name),
                         );
                         return Err(());
                     }

@@ -277,6 +277,52 @@ impl Code {
     /// A pattern binding whose name a tuple struct or an enum variant in scope
     /// already holds.
     pub const SHADOWED_STRUCT: Code = Code("E0530");
+    /// A path, an import or a module naming something the reader's module may not
+    /// see: rustc's "is private". Both a private item and a private module carry
+    /// this code, because that is the code rustc emits for either.
+    pub const PRIVATE_ITEM: Code = Code("E0603");
+    /// A `use` whose path names nothing: rustc's "unresolved import", quoted at
+    /// the longest prefix that failed.
+    pub const UNRESOLVED_IMPORT: Code = Code("E0432");
+    /// Two `use` declarations binding one name in one module.
+    pub const DUPLICATE_IMPORT: Code = Code("E0252");
+    /// A `pub use` of an item that is only public within the crate: rustc's
+    /// "cannot be re-exported outside".
+    pub const RE_EXPORT_ITEM: Code = Code("E0364");
+    /// The same, for a module: rustc gives a module its own code.
+    pub const RE_EXPORT_MODULE: Code = Code("E0365");
+    /// A `use` binding a name an item of the same module already holds. Distinct
+    /// from [`Code::DUPLICATE_IMPORT`]: rustc reports the import-versus-item
+    /// collision under its own code.
+    pub const IMPORT_CONFLICT: Code = Code("E0255");
+    /// A `mod name;` with no `name.rs` or `name/mod.rs` beside the file that
+    /// declared it.
+    pub const FILE_NOT_FOUND_FOR_MODULE: Code = Code("E0583");
+    /// A `mod name;` with both `name.rs` and `name/mod.rs` beside it.
+    pub const AMBIGUOUS_MODULE_FILE: Code = Code("E0761");
+    /// A struct literal whose path names no struct, variant or union type.
+    pub const STRUCT_NOT_FOUND: Code = Code("E0422");
+    /// A struct literal whose path names something that is not a struct, variant
+    /// or union type — a module or a function. rustc's "expected struct, variant
+    /// or union type, found …".
+    pub const STRUCT_LIT_NOT_STRUCT: Code = Code("E0574");
+    /// A field the reading module may not see: rustc's "field `y` of struct `P`
+    /// is private".
+    pub const PRIVATE_FIELD: Code = Code("E0616");
+    /// A struct literal initialising a field the writing module may not see.
+    pub const PRIVATE_FIELD_INIT: Code = Code("E0451");
+    /// A method called from outside the module that declares it: rustc's "method
+    /// `f` is private". A method is not public because its type is.
+    pub const PRIVATE_METHOD: Code = Code("E0624");
+    /// A visibility qualifier on an enum variant's field: rustc forbids one
+    /// (`E0449`), because a variant's fields are public by construction.
+    pub const VARIANT_FIELD_VIS: Code = Code("E0449");
+    /// A pattern naming a constant the module does not declare: rustc's "cannot
+    /// find unit struct, unit variant or constant".
+    pub const NO_CONSTANT_PATTERN: Code = Code("E0531");
+    /// A type called as a function — `x()` where `x` is a struct or an enum and no
+    /// function of that name exists: rustc's "expected function, found `struct x`".
+    pub const NOT_A_FUNCTION: Code = Code("E0423");
     /// A check this compiler has not built yet: the pipeline stops here.
     pub const NOT_BUILT: Code = Code("BUSTY001");
     /// A construct this compiler does not implement: refused by name, never

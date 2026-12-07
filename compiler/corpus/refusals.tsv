@@ -102,3 +102,4 @@ array_of_array.rs	BUSTY002	an array of
 for_over_array_value.rs	BUSTY002	a `for` loop over `[{integer}; 3]`
 for_over_mut_slice.rs	BUSTY002	a `for` loop over a `&mut [T]`
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
+indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value

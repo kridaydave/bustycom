@@ -57,7 +57,6 @@ is compared by the gate.
 """
 
 import argparse
-import glob
 import hashlib
 import json
 import os
@@ -81,6 +80,14 @@ BEGIN = "<!-- conformance:scoreboard (rendered from conformance/scoreboard.json 
 END = "<!-- /conformance:scoreboard -->"
 
 KINDS = ("pass", "refuse", "error")
+# A case is one file, or a directory of files for a crate with modules. The
+# directory's root source — the one the header lives in — is this name, and every
+# other `.rs` file in it has to be reachable from the root through `mod name;`.
+CASE_ROOT = "main.rs"
+# A `mod` declaration as the reachability scan reads it, with an optional visibility.
+MOD_DECL = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
+# The same name after `mod`, for the scanner below.
+MOD_AHEAD = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)")
 CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
@@ -169,21 +176,170 @@ def repo_path(path):
     return path if rel.startswith("..") else rel
 
 
+def strip_comments(text):
+    """A source with its comments removed, for a scan that reads declarations.
+
+    `mod name;` inside a comment is not a declaration, and counting it would let a
+    file the crate never loads pass the reachability check.
+    """
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def module_files(text):
+    """Every `mod name;` in a source that loads a file, with the inline modules it
+    sits inside: `mod inner { pub mod leaf; }` is `(("inner",), "leaf")`.
+
+    A single pass over the text: a string or char literal's braces are skipped, an
+    inline `mod name {` pushes a directory level and its closing brace pops it.
+    Good enough for a corpus check that only has to refuse a file nothing declares.
+    """
+    found = []
+    stack = []  # one entry per open brace: the inline module's name, or None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\"":
+            # A string literal: skip to its end, escapes included.
+            i += 1
+            while i < len(text) and text[i] != "\"":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if char == "'":
+            # A char literal or a lifetime: `'}'` is a literal whose brace must not
+            # open a module, and `'static` is a lifetime whose next quote is far
+            # away. A literal closes within a few characters and on the same line.
+            close = i + 1
+            while close < len(text) and close - i <= 8 and text[close] != "\n" and text[close] != "'":
+                close += 2 if text[close] == "\\" else 1
+            if close < len(text) and text[close] == "'" and close - i <= 8:
+                i = close + 1
+                continue
+            i += 1
+            continue
+        if char == "{":
+            # A brace opens an inline module only when `mod name` is the token just
+            # before it — the last one written before this brace; anything else
+            # opens a plain block.
+            nearest = None
+            for candidate in MOD_AHEAD.finditer(text, max(0, i - 64), i):
+                nearest = candidate
+            opened = None
+            if nearest and text[nearest.end():i].strip() == "":
+                opened = nearest.group(1)
+            stack.append(opened)
+            i += 1
+            continue
+        if char == "}":
+            if stack:
+                stack.pop()
+            i += 1
+            continue
+        match = MOD_DECL.match(text, i)
+        if match and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            name, terminator = match.group(1), match.group(2)
+            if terminator == ";":
+                found.append((tuple(level for level in stack if level), name))
+                i = match.end(0)
+            else:
+                # Stop just before the brace: the `{` branch opens the level, so the
+                # name is pushed once and its closing brace pops it.
+                i = match.end(0) - 1
+            continue
+        i += 1
+    return found
+
+
+def case_files(directory):
+    """Every `.rs` file under a case directory except the root, and the check that
+    the crate actually loads them.
+
+    Returns `[(path relative to the case directory, text)]`. A file no `mod`
+    declaration reaches is an error: neither compiler would see it, so a case that
+    held one would count a file it never compiled.
+    """
+    found = {}
+    for root, dirs, names in os.walk(directory, onerror=_walk_error):
+        dirs.sort()
+        if not names and not dirs:
+            raise CaseError("%s is an empty directory in a case: a case directory holds `.rs` files and the "
+                            "directories its modules live in" % os.path.relpath(root, ROOT))
+        for name in names:
+            path = os.path.join(root, name)
+            if not name.endswith(".rs"):
+                raise CaseError("%s is in a case directory and is not a source: a case directory holds `%s` and the "
+                                "`.rs` files its `mod` declarations reach" % (os.path.relpath(path, ROOT), CASE_ROOT))
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    found[os.path.relpath(path, directory)] = f.read()
+            except (OSError, UnicodeDecodeError) as e:
+                raise CaseError("%s cannot be read as UTF-8 source: %s" % (os.path.relpath(path, ROOT), e))
+    if CASE_ROOT not in found:
+        raise CaseError("%s: a case directory's root source is `%s`" % (os.path.relpath(directory, ROOT), CASE_ROOT))
+    # What the crate loads: the root, then every `mod name;` in a file already
+    # reached, resolved as `name.rs` or `name/mod.rs` beside the declaring place —
+    # where the declaring place of an inline module is a directory named after it,
+    # because rustc follows the module's own path. One pass reaches a fixpoint
+    # because a file can only be declared once it is read.
+    reached = {CASE_ROOT}
+    frontier = [CASE_ROOT]
+    while frontier:
+        current = frontier.pop()
+        # The module's own directory: the crate root uses its own, `mod.rs` its own,
+        # and any other module file a directory named after its stem — the rule the
+        # compiler and rustc share, so `shapes.rs`'s `mod point;` is
+        # `shapes/point.rs` while the root's is beside `main.rs`.
+        name = os.path.basename(current)
+        base = os.path.dirname(current)
+        # The case's own root file is the crate root wherever its name says it is;
+        # a module file called `main.rs` deep in the tree is a module like any
+        # other, so the exclusion is the path, not the name.
+        if current != CASE_ROOT and name != "mod.rs":
+            base = os.path.join(base, os.path.splitext(name)[0])
+        for prefix, name in module_files(strip_comments(found[current])):
+            where = os.path.join(base, *prefix) if prefix else base
+            for candidate in (os.path.join(where, name + ".rs"), os.path.join(where, name, "mod.rs")):
+                if candidate in found and candidate not in reached:
+                    reached.add(candidate)
+                    frontier.append(candidate)
+    invisible = sorted(set(found) - reached)
+    if invisible:
+        raise CaseError("%s: %s is not reachable from `%s` through a `mod` declaration, so neither compiler would "
+                        "compile it" % (os.path.relpath(directory, ROOT), ", ".join(invisible), CASE_ROOT))
+    return [(name, found[name]) for name in sorted(found) if name != CASE_ROOT]
+
+
 def parse_case(path):
-    """One case file: its header, and the source below the `// ---` line."""
+    """One case: its header, the source below the `// ---` line, and for a case
+    directory the files the root's `mod` declarations reach.
+
+    A case is one file (`corpus/<category>/<name>.rs`), or a directory whose root
+    source is `main.rs`: the modules beside it are the crate's other files, and a
+    file the root does not reach is refused here rather than compiled by neither
+    compiler and counted anyway.
+    """
+    extra = []
+    if os.path.isdir(path):
+        root = os.path.join(path, CASE_ROOT)
+        if not os.path.isfile(root):
+            raise CaseError("%s: a case directory's root source is `%s`" % (os.path.relpath(root, ROOT), CASE_ROOT))
+        extra = case_files(path)
+    else:
+        root = path
     try:
-        with open(path, "rb") as f:
+        with open(root, "rb") as f:
             raw = f.read()
     except OSError as e:
         # A filename a glob can see and a reader cannot is a corpus problem with a
         # message, not a traceback: `--check`, `--gate` and CI all exit 2 on it.
-        raise CaseError("%s cannot be read: %s" % (os.path.relpath(path, ROOT), e))
+        raise CaseError("%s cannot be read: %s" % (os.path.relpath(root, ROOT), e))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as e:
         # `replace` would measure a source the author did not write, and the failure
         # would then read as the case's expectation being wrong.
-        raise CaseError("%s is not valid UTF-8 (%s): a case is a UTF-8 source" % (os.path.relpath(path, ROOT), e))
+        raise CaseError("%s is not valid UTF-8 (%s): a case is a UTF-8 source" % (os.path.relpath(root, ROOT), e))
     # A leading byte-order mark is what an editor wrote, not what the author wrote:
     # read through it rather than failing the header at line 1 and blaming a
     # separator three lines below.
@@ -213,62 +369,69 @@ def parse_case(path):
         # A header is the whole contract, so a key it does not know or states
         # twice is an error rather than the last one winning silently.
         if key in header:
-            raise CaseError("%s line %d: `%s` is declared twice" % (os.path.relpath(path, ROOT), i + 1, key))
+            raise CaseError("%s line %d: `%s` is declared twice" % (os.path.relpath(root, ROOT), i + 1, key))
         if key not in CASE_KEYS:
             raise CaseError("%s line %d: `%s` is not a case key (%s)"
-                            % (os.path.relpath(path, ROOT), i + 1, key, ", ".join(CASE_KEYS)))
+                            % (os.path.relpath(root, ROOT), i + 1, key, ", ".join(CASE_KEYS)))
         try:
             header[key] = parse_value(key, value.strip())
         except CaseError as e:
-            raise CaseError("%s line %d: %s" % (os.path.relpath(path, ROOT), i + 1, e))
+            raise CaseError("%s line %d: %s" % (os.path.relpath(root, ROOT), i + 1, e))
     if body_start is None:
         why = " (a blank line at line %d ends the header)" % blank_ended_header if blank_ended_header else ""
         raise CaseError("%s: no `// ---` line separating the header from the source%s"
-                        % (os.path.relpath(path, ROOT), why))
+                        % (os.path.relpath(root, ROOT), why))
     source = "\n".join(lines[body_start:]).strip("\n") + "\n"
     if not source.strip():
-        raise CaseError("%s: the case has no source" % os.path.relpath(path, ROOT))
+        raise CaseError("%s: the case has no source" % os.path.relpath(root, ROOT))
 
     kind = header.get("kind")
     if kind not in KINDS:
-        raise CaseError("%s: `kind` must be one of %s, not %r" % (os.path.relpath(path, ROOT), KINDS, kind))
+        raise CaseError("%s: `kind` must be one of %s, not %r" % (os.path.relpath(root, ROOT), KINDS, kind))
     if kind in ("pass", "refuse"):
         for field in ("stdout", "exit"):
             if field not in header:
                 raise CaseError("%s: a `%s` case must declare `%s`, the behaviour rustc produces" % (
-                    os.path.relpath(path, ROOT), kind, field))
+                    os.path.relpath(root, ROOT), kind, field))
         if not isinstance(header["exit"], int):
-            raise CaseError("%s: `exit` must be an integer" % os.path.relpath(path, ROOT))
+            raise CaseError("%s: `exit` must be an integer" % os.path.relpath(root, ROOT))
         if not isinstance(header["stdout"], str):
-            raise CaseError("%s: `stdout` must be a quoted string" % os.path.relpath(path, ROOT))
+            raise CaseError("%s: `stdout` must be a quoted string" % os.path.relpath(root, ROOT))
     if kind in ("refuse", "error"):
         code = header.get("code")
         if not isinstance(code, str) or not CODED.match(code):
             raise CaseError("%s: a `%s` case must declare `code`, the diagnostic code expected (e.g. %r)" % (
-                os.path.relpath(path, ROOT), kind, "BUSTY002"))
+                os.path.relpath(root, ROOT), kind, "BUSTY002"))
         # A `refuse` case is a surface the compiler does not implement yet, so the
         # code it names is the surface code. Naming `BUSTY001` would make an internal
         # invariant a result the floor counts, which is the hole `classify()` closed.
         if kind == "refuse" and code != SURFACE_CODE:
             raise CaseError("%s: a `refuse` case declares %r; only %r means the surface is not implemented, "
                             "and an `error` case is how another code is demanded"
-                            % (os.path.relpath(path, ROOT), code, SURFACE_CODE))
+                            % (os.path.relpath(root, ROOT), code, SURFACE_CODE))
     rustc_code = header.get("rustc_code", header.get("code"))
     if kind == "error" and (not isinstance(rustc_code, str) or not CODED.match(rustc_code)):
         raise CaseError("%s: `rustc_code` must be the code rustc emits, e.g. %r" % (
-            os.path.relpath(path, ROOT), "E0277"))
+            os.path.relpath(root, ROOT), "E0277"))
     # A key that cannot mean anything for this kind is an error: it is a case that
     # says one thing in its header and another in its kind, and a header is the
     # whole contract.
     if kind != "error" and "rustc_code" in header:
         raise CaseError("%s: `rustc_code` belongs to an `error` case, and this one is %r"
-                        % (os.path.relpath(path, ROOT), kind))
+                        % (os.path.relpath(root, ROOT), kind))
     if kind == "error" and ("stdout" in header or "exit" in header):
         raise CaseError("%s: an `error` case is rejected and never runs, so `stdout` and `exit` have nothing to "
-                        "say here" % os.path.relpath(path, ROOT))
+                        "say here" % os.path.relpath(root, ROOT))
     if kind == "pass" and "code" in header:
         raise CaseError("%s: `code` belongs to a `refuse` or `error` case, and a `pass` case is compared on "
-                        "stdout and exit" % os.path.relpath(path, ROOT))
+                        "stdout and exit" % os.path.relpath(root, ROOT))
+    # The header is part of the contract too: a case whose declared code moved is a
+    # changed case, even when the source under it did not. A case directory's digest
+    # covers every file, named, so moving a line between two files changes it.
+    digest = hashlib.sha256()
+    digest.update(CASE_ROOT.encode("utf-8") + b"\0" + raw + b"\0")
+    for name, text in sorted(extra):
+        digest.update(name.encode("utf-8") + b"\0" + text.encode("utf-8") + b"\0")
     return {
         "path": repo_path(path),
         "category": os.path.basename(os.path.dirname(path)),
@@ -280,9 +443,9 @@ def parse_case(path):
         "expect_exit": header.get("exit"),
         "notes": header.get("notes", ""),
         "source": source,
-        # The header is part of the contract too: a case whose declared code moved
-        # is a changed case, even when the source under it did not.
-        "file_sha256": hashlib.sha256(raw).hexdigest(),
+        # The modules beside the root, relative to the case directory, verbatim.
+        "files": extra,
+        "file_sha256": digest.hexdigest(),
     }
 
 
@@ -293,42 +456,90 @@ def _walk_error(error):
 def load_corpus(corpus=CORPUS):
     """Every case, sorted, with a digest over the set — so a deleted case shows.
 
-    The glob is recursive and a file anywhere under the corpus that is not
-    `corpus/<category>/<name>.rs` is an error: adding a file is the documented way
-    to grow the corpus, so a misplaced file has to fail rather than not run.
+    A case is `corpus/<category>/<name>.rs`, or `corpus/<category>/<name>/` for a
+    crate with modules. Anything else under the corpus is an error: adding a file
+    is the documented way to grow the corpus, so a misplaced one has to fail rather
+    than not run.
     """
-    paths = sorted(glob.glob(os.path.join(corpus, "**", "*.rs"), recursive=True))
-    for path in paths:
-        parts = os.path.relpath(path, corpus).split(os.sep)
-        if len(parts) != 2:
-            raise CaseError("%s: a case is `corpus/<category>/<name>.rs`, and this is %s"
-                            % (os.path.relpath(path, ROOT),
-                               "at the corpus root" if len(parts) == 1 else "%d levels deep" % (len(parts) - 1)))
-    loaded = {os.path.abspath(path) for path in paths}
-    # Everything else in the tree is a file nobody compiles: a case saved as
-    # `case.rs.bak`, a `.RS`, a stray note. A corpus whose contents are only partly
-    # visible is a corpus that reports a fraction and calls it the whole.
-    # The glob does not see a name beginning with `.`, and `os.walk` does: a case
-    # saved as `.name.rs` or under a `.hidden/` directory would otherwise be a file
-    # the corpus counts as absent, which is the "invisible case" the README promises
-    # cannot exist.
-    for root, _, names in os.walk(corpus, onerror=_walk_error):
+    if not os.path.isdir(corpus):
+        raise NoSubject("%s is not a directory: a corpus is a directory of `corpus/<category>/<name>.rs`"
+                        % repo_path(corpus))
+    paths = []
+    for entry in sorted(os.listdir(corpus)):
+        path = os.path.join(corpus, entry)
+        if entry.startswith("."):
+            # A directory listing sees a dot name that a glob would not, at either
+            # level: a case under `.hidden/` is one no reader would find.
+            raise CaseError("%s is a case the corpus does not load: a name beginning with `.` is skipped, so "
+                            "rename it to `corpus/<category>/<name>.rs`" % os.path.relpath(path, ROOT))
+        if not os.path.isdir(path):
+            if entry == "README.md":
+                continue
+            raise CaseError("%s: a case is `corpus/<category>/<name>.rs` or `corpus/<category>/<name>/`, and this "
+                            "is at the corpus root" % os.path.relpath(path, ROOT))
+        for inner in sorted(os.listdir(path)):
+            case_path = os.path.join(path, inner)
+            if inner.startswith("."):
+                # A directory listing sees a dot name that a glob would not: a case
+                # saved as `.name.rs` is one no reader would find, so it is an error
+                # rather than a case.
+                raise CaseError("%s is a case the corpus does not load: a name beginning with `.` is skipped, so "
+                                "rename it to `corpus/<category>/<name>.rs`" % os.path.relpath(case_path, ROOT))
+            if os.path.isdir(case_path):
+                if inner.endswith(".rs"):
+                    raise CaseError("%s is a directory whose name ends in `.rs`: a case is `corpus/<category>/"
+                                    "<name>.rs` or a directory `corpus/<category>/<name>/`"
+                                    % os.path.relpath(case_path, ROOT))
+                paths.append(case_path)
+            elif inner.endswith(".rs"):
+                paths.append(case_path)
+            elif inner == "README.md":
+                continue
+            else:
+                raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs` or "
+                                "`corpus/<category>/<name>/`" % os.path.relpath(case_path, ROOT))
+    cases = [parse_case(path) for path in paths]
+    # Two cases may not share a name: `x.rs` and `x/` are two paths for one name, and
+    # every row, gate entry and staged directory is keyed by it — so the second would
+    # inherit the first's build directory and one of them would never be compared.
+    seen = {}
+    for case in cases:
+        key = (case["category"], case["name"])
+        if key in seen:
+            raise CaseError("%s and %s are two cases with one name: `x.rs` and `x/` are one case, so rename one"
+                            % (seen[key], case["path"]))
+        seen[key] = case["path"]
+    # Everything the loader did not take is a file nobody compiles: a case saved as
+    # `case.rs.bak`, a stray note, a source beside a case that is not in its
+    # directory. A corpus whose contents are only partly visible reports a fraction
+    # and calls it the whole.
+    case_dirs = {os.path.abspath(path) for path in paths}
+    for root, dirs, names in os.walk(corpus, onerror=_walk_error):
+        root_abs = os.path.abspath(root)
+        # A category is a directory in the corpus, and a case directory is one in a
+        # category; a directory inside a case (`foo/mod.rs`) is that case's module,
+        # which `case_files` checks. Anything else is a directory nobody loads.
+        in_category = os.path.dirname(root_abs) == os.path.abspath(corpus)
+        for name in dirs:
+            path = os.path.join(root, name)
+            if root_abs == os.path.abspath(corpus) or in_category:
+                continue
+            if any(root_abs == case or root_abs.startswith(case + os.sep) for case in case_dirs):
+                continue
+            raise CaseError("%s is a directory in the corpus that is not a case: a case is "
+                            "`corpus/<category>/<name>.rs` or `corpus/<category>/<name>/`"
+                            % os.path.relpath(path, ROOT))
         for name in names:
             path = os.path.join(root, name)
-            if name.endswith(".rs"):
-                if os.path.abspath(path) in loaded:
-                    continue
-                raise CaseError("%s is a case the corpus does not load: a name beginning with `.` is skipped, so "
-                                "rename it to `corpus/<category>/<name>.rs`" % os.path.relpath(path, ROOT))
             if name == "README.md":
                 continue
-            raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs`"
-                            % os.path.relpath(path, ROOT))
-    for path in paths:
-        if os.path.isdir(path):
-            raise CaseError("%s is a directory whose name ends in `.rs`: a case is a file"
-                            % os.path.relpath(path, ROOT))
-    cases = [parse_case(path) for path in paths]
+            absolute = os.path.abspath(path)
+            # A case file, or a file inside a case directory (which `case_files`
+            # checks against the `mod` declarations that reach it).
+            if absolute in case_dirs or any(absolute.startswith(case + os.sep) for case in case_dirs):
+                continue
+            raise CaseError("%s is in the corpus and is not a case: a case is `corpus/<category>/<name>.rs` or "
+                            "`corpus/<category>/<name>/`" % os.path.relpath(path, ROOT))
     digest = hashlib.sha256()
     for case in sorted(cases, key=lambda c: c["path"]):
         digest.update(case["path"].encode("utf-8") + b"\0" + case["file_sha256"].encode("ascii") + b"\n")
@@ -484,6 +695,12 @@ def stage(case, root):
         f.write(MANIFEST % {"name": name})
     with open(os.path.join(crate_dir, "src", "main.rs"), "w", encoding="utf-8") as f:
         f.write(case["source"])
+    # A case directory's modules, at the paths the root names them by.
+    for name, text in case.get("files", []):
+        target = os.path.join(crate_dir, "src", name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(text)
     return crate_dir
 
 
@@ -928,8 +1145,9 @@ def render(artifact):
                ", ".join("`%s`" % case for case in exempt)), width=100))
         lines.append("")
     lines.extend(textwrap.wrap(
-        "The corpus is `%s` at sha256 `%s`, %d cases, each one file: a header naming the behaviour the case "
-        "demands, then the source. This scoreboard was written with `bustyc` (which answers `%s`) against `%s`; "
+        "The corpus is `%s` at sha256 `%s`, %d cases — one file each, or a directory of files for a crate with "
+        "modules: a header naming the behaviour the case demands, then the source. This scoreboard was written "
+        "with `bustyc` (which answers `%s`) against `%s`; "
         "the gate re-derives every case against whichever rustc it runs on and names a different reference in "
         "its own output rather than trusting the one recorded here. Re-derived by "
         "`./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one edits, so "
@@ -1023,6 +1241,10 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
     if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
         problems.append("the artifact's totals say %s cases and it carries %d rows"
                         % (totals.get("cases"), len(artifact.get("cases") or [])))
+    names = [row.get("case") for row in artifact.get("cases") or []]
+    if len(set(names)) != len(names):
+        problems.append("the artifact carries %d rows but only %d distinct cases: a case name is the key every "
+                        "gate entry and page row is written under" % (len(names), len(set(names))))
     derived = derive_totals(artifact["cases"])
     for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
                   "passed_promoted"):
@@ -1047,6 +1269,15 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
         raise NoSubject("the corpus on disk holds no case")
     if artifact.get("notes") != NOTES:
         problems.append("the artifact's `notes` is not the sentence this script publishes: re-run `--write`")
+    # The artifact's rows must be this corpus's cases, both ways: a row the disk
+    # does not hold is a phantom that totals and categories happily re-derive from,
+    # and a case the artifact has no row for is a case nothing published.
+    on_disk = {case["path"] for case in cases}
+    in_artifact = set(names)
+    for missing in sorted(on_disk - in_artifact):
+        problems.append("the corpus holds %s and the artifact has no row for it: re-run `--write`" % missing)
+    for extra in sorted(in_artifact - on_disk):
+        problems.append("the artifact has a row for %s, which the corpus does not hold: re-run `--write`" % extra)
     published = artifact.get("subject") or {}
     if published.get("corpus") != _label(corpus, "conformance/corpus"):
         problems.append("the artifact names its corpus %r and this check read %r"

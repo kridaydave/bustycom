@@ -568,6 +568,7 @@ impl LlvmBackend {
                     | Statement::Assign(_, Rvalue::ElementRef { .. })
                     | Statement::StoreIndex { .. } => panics.push("index"),
                     Statement::Assign(_, Rvalue::SliceRange { .. }) => {
+                        panics.push("start");
                         panics.push("end");
                         panics.push("order");
                     }
@@ -775,13 +776,16 @@ impl LlvmBackend {
                             }
                             false => end_value,
                         };
-                        let ordered = temps.next();
-                        ir.push_str(&format!("  %{ordered} = icmp ule i64 {start_value}, {end_value}\n"));
-                        ir.push_str(&format!("  br i1 %{ordered}, label %{ordered}.in, label %{ordered}.out\n"));
+                        // rustc checks the two ends against the length before it
+                        // checks their order, which is why `&a[5..3]` reports the
+                        // start and `&a[2..1]` reports the order.
+                        let started = temps.next();
+                        ir.push_str(&format!("  %{started} = icmp ule i64 {start_value}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{started}, label %{started}.in, label %{started}.out\n"));
                         ir.push_str(&format!(
-                            "{ordered}.out:\n  call void @busty_panic_slice_order(i64 {start_value}, i64 {end_value})\n  unreachable\n"
+                            "{started}.out:\n  call void @busty_panic_slice_start(i64 {start_value}, i64 {len})\n  unreachable\n"
                         ));
-                        ir.push_str(&format!("{ordered}.in:\n"));
+                        ir.push_str(&format!("{started}.in:\n"));
                         let inside = temps.next();
                         ir.push_str(&format!("  %{inside} = icmp ule i64 {end_value}, {len}\n"));
                         ir.push_str(&format!("  br i1 %{inside}, label %{inside}.in, label %{inside}.out\n"));
@@ -789,6 +793,13 @@ impl LlvmBackend {
                             "{inside}.out:\n  call void @busty_panic_slice_end(i64 {end_value}, i64 {len})\n  unreachable\n"
                         ));
                         ir.push_str(&format!("{inside}.in:\n"));
+                        let ordered = temps.next();
+                        ir.push_str(&format!("  %{ordered} = icmp ule i64 {start_value}, {end_value}\n"));
+                        ir.push_str(&format!("  br i1 %{ordered}, label %{ordered}.in, label %{ordered}.out\n"));
+                        ir.push_str(&format!(
+                            "{ordered}.out:\n  call void @busty_panic_slice_order(i64 {start_value}, i64 {end_value})\n  unreachable\n"
+                        ));
+                        ir.push_str(&format!("{ordered}.in:\n"));
                         let at = temps.next();
                         ir.push_str(&format!(
                             "  %{at} = getelementptr inbounds {}, ptr {data}, i64 {start_value}\n",
@@ -1301,6 +1312,7 @@ fn first_lines(text: &str, count: usize) -> String {
 fn panic_helper(kind: &str) -> String {
     let (symbol, message) = match kind {
         "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
+        "start" => ("busty_panic_slice_start", "range start index %lu out of range for slice of length %lu"),
         "end" => ("busty_panic_slice_end", "range end index %lu out of range for slice of length %lu"),
         _ => ("busty_panic_slice_order", "slice index starts at %lu but ends at %lu"),
     };

@@ -2,7 +2,9 @@
 
 Two directories, one test:
 
-- `src/bin/` — thirty-one programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-two programs this compiler must compile **and run like rustc**.
+  One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
+  its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
@@ -49,6 +51,7 @@ comparison. Neither is a discovery.
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
+| `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice, `a.len()`, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: rustc's panic words on stderr and exit 101 |
@@ -105,10 +108,17 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
   do not exist here at all and are refusals. Indexing does exist, and it checks
   its bounds — but the failure path is a call to a small helper the module emits,
-  which writes rustc's message to stderr and exits 101 rather than unwinding. The
-  message carries no `at src/main.rs:2:13` line: MIR here has no spans, and
-  inventing one would be worse than leaving it out. `p31_index_panic` compares
-  what the corpus can compare — stdout and the exit status.
+  which writes rustc's words to stderr and exits 101 rather than unwinding:
+  `index out of bounds: the len is 3 but the index is 7`,
+  `range start index 5 out of range for slice of length 3`,
+  `range end index 9 out of range for slice of length 3` and
+  `slice index starts at 2 but ends at 1`, checked in that order, which is
+  rustc's. The message carries no `at src/main.rs:2:13` line: MIR here has no
+  spans, and inventing one would be worse than leaving it out. **No rig compares
+  stderr** — both compare stdout and the exit status — so the wording is a
+  convention held by review, not a gate; `p31_index_panic` and
+  `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
+  compare.
 - **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits
@@ -122,19 +132,35 @@ because they are runtime behaviour this layer deliberately does not implement:
   shape is refused (`BUSTY002`) where rustc accepts it, and nothing observable
   differs for a program that only reads through the slice. An array's element is
   a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
-  `refusals/array_of_array.rs`), an array of references and an array of a generic
-  parameter are refused by name, because `Ty` carries an element without
-  indirection. An array's length must be an integer literal: `[T; LEN]` naming a
-  constant is refused rather than folded. A `for` loop's binding is a **copy** of
-  each element, where rustc binds `&T` for a borrowed sequence and `T` for an
-  array by value. A program that reads the element prints the same either way
-  (`total + x`, `println!("{}", x)` are implemented for both), but `*x` and
-  `x as &T` shapes do not type here, `for x in arr` over an array by value is
-  refused (`refusals/for_over_array_value.rs`), and so is a `for` over a
-  `&mut [T]` (`refusals/for_over_mut_slice.rs`), whose writes a copy would drop.
-  A subslice has to be borrowed — `a[1..3]` alone is refused
-  (`refusals/slice_not_borrowed.rs`) because nothing here holds an unsized place.
-  `&str` indexing is not implemented: this build has no `str` type at all.
+  `refusals/array_of_array.rs`), an array of references, an array of a generic
+  parameter and an array of a *zero-sized* struct are refused by name, because
+  `Ty` carries an element without indirection and a `[N x void]` is not a type
+  anything lays out. An array's length must be an integer literal: `[T; LEN]`
+  naming a constant is refused rather than folded. A `&[T]` is a field or a
+  return type only where a reference is (`E0106` for the field, because rustc
+  wants a lifetime there too), so a slice cannot outlive its array.
+- **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
+  struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
+  `E0594` here. A scalar element has no `&T` type in this build, so its binding is
+  a *copy* and it is immutable: `for x in &a { println!("{}", x) }` and
+  `total + x` read the same value rustc reads, but a program that compares the
+  binding to an integer (`if x == 2`, `E0277` in rustc) or assigns to it
+  (`E0308` in rustc, `E0596` here) is accepted by one compiler and refused by the
+  other, and `for x in arr` over an array by value is refused here
+  (`refusals/for_over_array_value.rs`) as is a `for` over a `&mut [T]`
+  (`refusals/for_over_mut_slice.rs`). `[v; N]` needs `Copy` — rustc's `E0277` —
+  and no struct in this build derives it, so a struct repeat is refused with
+  rustc's code; a repeat of a scalar is the supported form.
+- **Indexing shapes this build does not carry.** A range used as a value
+  (`let r = 0..3;`), a `for` over a `RangeFrom` (`for i in n..`), an empty array
+  literal (`let e: [i32; 0] = [];`) and an index into a temporary
+  (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
+  a field of an indexed value (`ps[0].x = 5`) is refused the same way
+  (`refusals/indexed_field_assign.rs`), because a place here projects through
+  fields and arrays, not through both at once. A non-`Copy` struct read out of an
+  array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
+  one out, and an index of a typed `i32` (`a[k]` with `k: i32`) reports `E0308`
+  where rustc reports `E0277`, so a refusal row cannot carry rustc's code for it.
 - **Optimisation and codegen shape.** Every item is one module assembled by a
   system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
   whose result depends on optimiser behaviour (uninitialised reads, pointer
@@ -173,73 +199,53 @@ because they are runtime behaviour this layer deliberately does not implement:
   *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
   lifetime-annotated `&`, and both sit above this layer.
 
-- **Generic items, traits and instantiations.** A generic item is a template and is
-  checked once per concrete argument tuple (`p28_generics`), each instantiation its
-  own def and symbol. A bound is an obligation everywhere one can be written: at a
-  call site (`E0277`), at an instantiation of a declaration that carries it
-  (`conformance/corpus/errors/declared_bound.rs`), and on an impl header
-  (`refusals/impl_header_bound.rs`), which is where rustc reports `T: Show` for an
-  `impl<T>` of a type that requires it.
-- **Coherence and dispatch on generic impls.** Two impls of one trait overlap when
-  their self types unify in either direction *and* the reading impl's own bounds
-  can hold for what they took: `impl<T: Show> Show for Wrap<T>` beside
-  `impl Show for Wrap<A>` is `E0119` (`refusals/blanket_overlap.rs`) while the same
-  blanket beside `impl Show for Wrap<i64>` is legal in both compilers and
-  dispatches to the concrete impl, because no `i64: Show` exists or can appear in
-  this crate. Two traits with one method name on one type is `E0034`
-  (`refusals/two_traits_one_method.rs`), and a bare type name that names more than one
-  impl is `E0283` when the written arguments cannot tell them apart
-  (`refusals/ambiguous_bare_type.rs`). An instantiation chain that repeats one
-  template is `BUSTY005` (`refusals/instantiation_limit.rs`); a *long* chain of
-  distinct templates is ordinary code and is not refused, which is the difference
-  between a repeat count and a depth count — up to a ceiling of 512 distinct
-  templates in one chain, which no hand-written program reaches and which is
-  refused under its own message rather than as a repeat. A bare type name that
-  names two impls is resolved by the written arguments when the item belongs to a
-  *trait* impl (`S::join(S { v: 1 }, …)`), which is rustc's rule, and is `E0034`
-  when it does not (`conformance/corpus/errors/inherent_assoc_ambiguous.rs`); the same name on two
-  impls' associated constants is `E0283` (`conformance/corpus/errors/const_two_impls.rs`).
-- **One diagnostic a reviewer can name as a divergence**: a method call whose
-  receiver type is still open where the impl it dispatches to declares a bound
-  reports `E0277` at the call rather than the `E0599` rustc reports for the same
-  program (both refuse it; only the code differs). The same split makes a call
-  whose arguments fit no impl report `E0034` where rustc reports `E0308`.
-- **What is *not* checked is a template as a template.** This build checks a body
-  once per instantiation rather than once generically, so a program is accepted
-  here wherever the tuples it actually asks for type-check even though the template
-  taken generically does not. The shapes that follow, each verified against rustc:
-  a body with a type error that nothing calls; a method not found on a component
-  whose bound appears at every instantiation the program does reach (`E0599` in
-  rustc); a move out of `&self` (`E0507`); a field of type `T` written with an
-  `i64` (`E0308`); and a bounded call that only an unreached tuple makes wrong.
-  Refusing these needs the generic check this design does not have, and the two
-  named diagnostic-code divergences beside it are the same trade seen from the
-  other side. The same hole covers an
-  associated constant read through a turbofish path (`Pair::<i64>::N`), which this
-  build refuses by name (`BUSTY002`) rather than resolving. Lifetimes and const
-  generics are refused by name; a `where` clause is refused by name; a generic
-  method with parameters of its own (`fn map<U>`) is refused by name. A reference
-  to a type parameter (`&T`) is supported in a *parameter* position — it is
-  resolved at the instantiation — but not as a return type, which is refused by
-  name like any other function returning a reference (`refusals/ref_return.rs`),
-  and a reference to a *primitive* is refused (`refusals/reference_type.rs`): there
-  is no `*r` dereference in this build, so nothing a `&i64` allows could be
-  written.
-- **No prelude.** Only the traits a crate declares exist, and only the types it
-  declares: `Box`, `Vec`, `Option`, `String` and `Drop` resolve to nothing, so a
-  program naming one is refused (`E0425` for the type, `E0405` for the trait) where
-  rustc's prelude would have supplied it. A tree therefore still needs an
-  indirection this layer does not have. **This divergence has no case in either
-  rig**: a `refuse` case may only carry `BUSTY002`, an `error` case must match a
-  code rustc emits, and rustc accepts these programs — so it is named here and
-  asserted nowhere, which is the debt this line is.
-- **Trait objects.** `dyn Trait` is refused by name (`BUSTY002`): it needs a vtable
-  and a data pointer, a new object layout no other pass in this build agrees with.
-  Dispatch here is static — one instantiation per concrete type.
-
+- **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
+  `name/mod.rs` beside the file that declares it (the crate root's own directory,
+  any module file's stem directory), and `use`, `crate::`, `super::` and `self::`
+  resolve across files with `pub`, `pub(crate)`, `pub(super)` and private items
+  enforced wherever an item is *named* — a path, a field access, a struct literal,
+  a method call or a re-export. Where a private type has to be *named* the two
+  compilers agree (`E0603` for the enum, `E0616` for the field). Where it is reached
+  by *inference* they do not, and that is a named divergence: for
+  `mod a { enum E { V } pub fn mk() -> E { E::V } }` and `let e = a::mk();` rustc
+  1.96.1 warns `private_interfaces` at the declaration and then *refuses* the use
+  with an uncoded `type `E` is private`, while this build compiles the program. The
+  warning alone is not conformance (this build has no lints), and the refusal cannot
+  be a corpus row because rustc gives it no code for a row to compare. The *order* of two errors can differ as well: a private field that a
+  literal initialises and a later statement reads is `E0451` first here and
+  `E0616` first in rustc, so the corpus pins the pure-initialising shape
+  (`crate/private_field_init`) where rustc's first code is `E0451`, and a program
+  that does both is refused by both compilers under one code or the other.
+  What is *not* implemented, each refused by name
+  under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
+  importing an enum variant (`use E::V`), a name imported from another crate
+  (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
+  `#[path]`/`#[cfg]` on a `mod` — any attribute on a `mod` or on a `use`, and any
+  non-doc inner attribute of a crate root — an inner attribute in a module file, and
+  a macro path that starts with `::` (`::println!("x")`, which rustc answers with
+  `E0433` because it names an external crate). An import from another crate is
+  refused by name when it is written `use std::fmt;`; written as a global path
+  (`use ::std::fmt;`) it is an unresolved import, `E0432`, because the global path
+  names a crate this build does not read. A path
+  *through* a crate — in expression position (`std::process::exit(0)`) or in a type
+  (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
+  path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a
+  divergence the corpus avoids by keeping to this crate's own items, and it is the
+  shape the metadata reader closes. A `mod` nested more than 64 levels deep is
+  refused under `BUSTY002` where rustc builds it: the crate root is level 0, every
+  file a `mod` loads adds a level, and every inline `mod` adds one too. It is a depth
+  and not a count: seventy modules beside the root build, a chain of 65 files builds
+  and a 66th file in the chain is refused, and a chain wrapped in one inline `mod`
+  per file builds at 33 files and is refused at 34.
+  `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
+  bound cannot move silently.
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —
-if it prints — nothing else: the test finds it by name. A refusal case needs a
-file in `refusals/` **and** a row in `refusals.tsv`, because a refusal nothing
-asserts is a claim nothing holds.
+if it prints — nothing else: the test finds it by name. A crate with modules adds a
+directory `pNN_name/` whose root is `main.rs` (the `[[bin]]` path points at it) and
+whose other `.rs` files are the modules it declares; a module file beside
+`src/bin/pNN_name/main.rs` is `src/bin/pNN_name/<module>.rs`, and one declared by
+that module is `src/bin/pNN_name/<module>/<child>.rs`. A refusal case needs a file
+in `refusals/` **and** a row in `refusals.tsv`, because a refusal nothing asserts is
+a claim nothing holds.

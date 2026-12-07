@@ -92,6 +92,9 @@ name = "p26_match_copy"
 path = "src/bin/p26_match_copy.rs"
 
 [[bin]]
+name = "p28_modules"
+path = "src/bin/p28_modules/main.rs"
+[[bin]]
 name = "p27_self_match"
 path = "src/bin/p27_self_match.rs"
 [[bin]]

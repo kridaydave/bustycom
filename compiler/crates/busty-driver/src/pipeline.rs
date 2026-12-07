@@ -37,7 +37,7 @@ use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
-use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, ParsedFile, StmtForm};
+use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, StmtForm};
 use busty_typeck::{build_coherence, check_body, ParamName};
 
 use crate::cli::{CrateType, Invocation, Print};
@@ -498,13 +498,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     };
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
 
-    // 2. Parse, one file.
+    // 2. Parse the crate root, then every file a `mod name;` names. A module
+    //    file's items are spliced into the module that declared it, so one tree
+    //    stands for the whole crate and every later phase walks one shape.
     s.trace.push(Phase::Parse);
     let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     };
-    s.stamps.stamp(Phase::Parse, &s.store);
     if parsed.attrs > 0 {
         // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
         // file means; this front end carries them and this build refuses them
@@ -516,13 +517,26 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         );
         return finish(s, inv, input_path.as_deref());
     }
+    // The directory a root's `mod name;` is looked up in is the root file's own
+    // directory, whatever the root is called: a crate root is not a module, so its
+    // name says nothing about where its children live. A root read from stdin has
+    // no directory at all.
+    let root_dir = input_path
+        .as_deref()
+        .filter(|path| path.as_os_str() != "-")
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
+        s.stamps.stamp(Phase::Parse, &s.store);
+        return finish(s, inv, input_path.as_deref());
+    }
+    s.stamps.stamp(Phase::Parse, &s.store);
 
-    // 3. Expand, one file's token trees: item-level macros, then every body's, then
-    //    the derives — a proc macro produces items, and everything after this phase
-    //    sees the items that exist rather than the invocations that made them.
+    // 3. Expand: item-level macros, then every body's, then the derives — a proc
+    //    macro produces items, and everything after this phase sees the items that
+    //    exist rather than the invocations that made them.
     s.trace.push(Phase::Expand);
     let _produced = s.expansion.expand_file(&parsed, &mut s.diags);
-    if !expand_derives(&mut parsed.items, inv, &mut s.diags) {
+    if !expand_all_derives(&mut parsed.items, inv, &mut s.diags) {
         // A refusal in expansion is the end of the phase: lowering the items that
         // exist so far would compile what a macro did not finish answering for, and
         // bury the refusal under the errors that follow from it.
@@ -530,31 +544,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, input_path.as_deref());
     }
     {
-        // One expanded body per function, and one per method: an `impl` block's
-        // functions are bodies like any other, and a macro in one has to be
-        // expanded or refused before a later phase sees it.
-        let mut expanded: Vec<Vec<Option<BodyTree>>> = Vec::with_capacity(parsed.items.len());
-        let mut failed = false;
-        for item in &parsed.items {
-            let bodies: Vec<&BodyTree> = match &item.data {
-                ItemData::Fn(f) => vec![&f.body],
-                ItemData::Impl(tree) => tree.methods.iter().map(|method| &method.body).collect(),
-                _ => Vec::new(),
-            };
-            let mut out = Vec::with_capacity(bodies.len());
-            for body in bodies {
-                match s.expansion.expand_body(body, &mut s.diags) {
-                    Some(body) => out.push(Some(body)),
-                    None => {
-                        failed = true;
-                        out.push(None);
-                    }
-                }
-            }
-            expanded.push(out);
-        }
+        // Every body, in every module: an `impl` block's functions are bodies like
+        // any other, and a macro in one has to be expanded or refused before a
+        // later phase sees it. The expansion writes each body back in place, so a
+        // refusal is the only thing that can stop the phase.
+        let ok = expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags);
         s.stamps.stamp(Phase::Expand, &s.store);
-        if failed {
+        if !ok {
             // A body with a macro this engine cannot expand must not reach a later
             // phase half-expanded: expansion has already said which macro, with a
             // code, and the build stops here.
@@ -563,7 +559,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
-        lower(s, &parsed, &expanded);
+        lower(s, &parsed.items);
     }
     s.stamps.stamp(Phase::Lower, &s.store);
 
@@ -595,14 +591,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // here rather than dropped: `fn main(...)` built and printed before this. The
     // scan reads the list lowering just consumed, the items a derive produced
     // included: one a derive made is as variadic as one written in the file.
-    let variadic: Vec<Span> = parsed
-        .items
-        .iter()
-        .filter_map(|item| match &item.data {
-            ItemData::Fn(f) if f.variadic => Some(item.span),
-            _ => None,
-        })
-        .collect();
+    let mut variadic: Vec<Span> = Vec::new();
+    walk_items(&parsed.items, &mut |item| {
+        if let ItemData::Fn(f) = &item.data {
+            if f.variadic {
+                variadic.push(item.span);
+            }
+        }
+    });
     if !variadic.is_empty() {
         for span in variadic {
             s.diags.error(
@@ -623,7 +619,12 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // name; every other item outside the kinds this layer compiles is refused here,
     // once — and a refusal about an item a macro produced names that macro and its
     // crate, because the source has no line to look at.
-    let unsupported: Vec<(Span, String)> = parsed.items.iter().filter_map(refuse_item).collect();
+    let mut unsupported: Vec<(Span, String)> = Vec::new();
+    walk_items(&parsed.items, &mut |item| {
+        if let Some(refused) = refuse_item(item) {
+            unsupported.push(refused);
+        }
+    });
     if !unsupported.is_empty() {
         for (span, refused) in unsupported {
             s.diags.error(Code::UNSUPPORTED, span, refused);
@@ -1134,6 +1135,8 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
         | busty_syntax::ItemKind::Enum
         | busty_syntax::ItemKind::Trait
         | busty_syntax::ItemKind::Impl
+        | busty_syntax::ItemKind::Mod
+        | busty_syntax::ItemKind::Use
         | busty_syntax::ItemKind::MacroDef
         | busty_syntax::ItemKind::MacroCall => return None,
         _ => {}
@@ -1141,18 +1144,18 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
     let what = item.kind.describe();
     let refused = match &item.origin {
         Some(origin) => format!(
-            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums and inherent impls"
+            "{origin} produced {what}, which this build does not implement; a crate here holds functions, structs, enums, modules, imports and inherent impls"
         ),
         None => format!(
-            "{what} is not implemented in this build; a crate here holds functions, structs, enums and inherent impls"
+            "{what} is not implemented in this build; a crate here holds functions, structs, enums, modules, imports and inherent impls"
         ),
     };
     Some((item.span, refused))
 }
 
-/// Lower one file's items into the store. Every item is a def; a function is also
-/// a body, whose HIR rows are its statements and whose statement tree the item
-/// pass reads and drops.
+/// Lower one list of items into the store, modules and all. Every item is a def;
+/// a function is also a body, whose HIR rows are its statements and whose statement
+/// tree the item pass reads and drops.
 ///
 /// The store keeps one row per item and one per statement — the spans, the kinds
 /// and the counts the budget and the diagnostics are written in — while the
@@ -1160,9 +1163,11 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
 /// per-item state held between lowering and codegen. That is the residency rule
 /// the measured 201.1 kB per body is a statement about: a body's tree exists for
 /// one item, and is dropped when that item's object does.
-fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>]) {
-    for (index, item) in parsed.items.iter().enumerate() {
-        let bodies = expanded.get(index).map(Vec::as_slice).unwrap_or(&[]);
+///
+/// The order is registration's: a module's own row, then its items. Registration
+/// pairs a signature with the def this walk wrote, so the two must agree.
+fn lower(s: &mut Session, items: &[ItemTree]) {
+    for item in items {
         match &item.data {
             ItemData::Fn(f) => {
                 let name = s.store.intern_str(&f.name);
@@ -1180,7 +1185,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>
                     .iter()
                     .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
                     .collect();
-                lower_body(s, def, bodies.first().and_then(|body| body.clone()), params);
+                lower_body(s, def, Some(f.body.clone()), params);
             }
             ItemData::Trait(tree) => {
                 // A trait declares names and promises bodies it has none of: the
@@ -1209,7 +1214,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>
                     parent: 0,
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
-                for (position, method) in tree.methods.iter().enumerate() {
+                for method in &tree.methods {
                     let name = s.store.intern_str(&method.name);
                     let method_def = s.store.add_def(DefRow {
                         span_lo: method.name_span.lo,
@@ -1236,7 +1241,7 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>
                         mutable: param.mutable,
                         span: param.span,
                     }));
-                    lower_body(s, method_def, bodies.get(position).and_then(|body| body.clone()), params);
+                    lower_body(s, method_def, Some(method.body.clone()), params);
                 }
             }
             ItemData::Struct(structure) => {
@@ -1263,7 +1268,24 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>
                 });
                 s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
             }
-            ItemData::Other | ItemData::Macro(_) => {
+            ItemData::Mod(tree) => {
+                // A module is a def of its own — the row registration names it by —
+                // and its items are defs of the module inside it.
+                let name = s.store.intern_str(&tree.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::MOD,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
+                if let Some(nested) = &tree.items {
+                    lower(s, nested);
+                }
+            }
+            ItemData::Use(_) | ItemData::Other | ItemData::Macro(_) => {
                 let def = s.store.add_def(DefRow {
                     span_lo: item.span.lo,
                     file: item.span.file,
@@ -1276,6 +1298,221 @@ fn lower(s: &mut Session, parsed: &ParsedFile, expanded: &[Vec<Option<BodyTree>>
             }
         }
     }
+}
+
+/// Visit every item in a tree, a module's own items included, in the order
+/// lowering and registration share.
+fn walk_items<'a>(items: &'a [ItemTree], visit: &mut impl FnMut(&'a ItemTree)) {
+    for item in items {
+        visit(item);
+        if let ItemData::Mod(tree) = &item.data {
+            if let Some(nested) = &tree.items {
+                walk_items(nested, visit);
+            }
+        }
+    }
+}
+
+/// Expand every body in the crate, writing each back where it was read.
+fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut Diags) -> bool {
+    let mut ok = true;
+    for item in items.iter_mut() {
+        match &mut item.data {
+            ItemData::Fn(f) => match expansion.expand_body(&f.body, diags) {
+                Some(body) => f.body = body,
+                None => ok = false,
+            },
+            ItemData::Impl(tree) => {
+                for method in &mut tree.methods {
+                    match expansion.expand_body(&method.body, diags) {
+                        Some(body) => method.body = body,
+                        None => ok = false,
+                    }
+                }
+            }
+            ItemData::Mod(tree) => {
+                if let Some(nested) = &mut tree.items {
+                    ok &= expand_bodies(nested, expansion, diags);
+                }
+            }
+            _ => {}
+        }
+    }
+    ok
+}
+
+/// Expand derives in every module, not only the crate root's items.
+fn expand_all_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) -> bool {
+    if !expand_derives(items, inv, diags) {
+        return false;
+    }
+    for item in items.iter_mut() {
+        if let ItemData::Mod(tree) = &mut item.data {
+            if let Some(nested) = &mut tree.items {
+                if !expand_all_derives(nested, inv, diags) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The directory a *module file*'s `mod name;` declarations are looked up in:
+/// `mod.rs` uses its own directory and any other file a directory named after its
+/// stem — which is what makes `src/a.rs`'s children `src/a/*.rs` and `src/a/mod.rs`'s
+/// `src/a/*.rs` the same place, as rustc has it. The crate root is not a module and
+/// uses its own directory instead.
+pub fn module_dir_of(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    if name == "mod.rs" {
+        return Some(parent.to_path_buf());
+    }
+    let stem = path.file_stem()?.to_str()?;
+    Some(parent.join(stem))
+}
+
+/// How deep a `mod` may nest before this build refuses it: a bound keeps a crate
+/// from being one file's directory tree read without end. The crate root is level
+/// 0, every file a `mod` loads adds a level, and every inline `mod` adds one too —
+/// so a chain of 65 files builds and a 66th is refused, a crate with seventy
+/// modules beside its root builds, and a chain wrapped in one inline `mod` per file
+/// builds at 33 files and is refused at 34.
+/// `tests/module_depth.rs` builds each of those four facts.
+const MAX_MODULE_DEPTH: usize = 64;
+
+/// Read every `mod name;` under `items` into the module that declares it, and
+/// recurse into the files this pulls in.
+fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
+    let mut ok = true;
+    for item in items.iter_mut() {
+        let ItemData::Mod(tree) = &mut item.data else { continue };
+        let name = tree.name.clone();
+        if tree.attrs > 0 {
+            // `#[path]` moves the file this `mod` names and `#[cfg]` decides whether
+            // it exists, so neither can be read before the attribute is understood:
+            // refused here, where the loader would otherwise look in the wrong place
+            // and report a missing file rustc would have found.
+            s.diags.error(
+                Code::UNSUPPORTED,
+                item.span,
+                "an attribute on a `mod` item is not implemented in this build",
+            );
+            ok = false;
+            continue;
+        }
+        if tree.items.is_none() && load_module(s, inv, tree, item.span, dir, depth).is_none() {
+            ok = false;
+            continue;
+        }
+        // The directory a module's own `mod name;` files live in. A module loaded
+        // from a file follows that file's rule (`mod.rs`'s directory, any other
+        // file's stem directory); an inline module adds a directory named after
+        // itself below the file that declares it, which is what makes
+        // `mod inner { pub mod leaf; }` in `src/main.rs` read `src/inner/leaf.rs`.
+        let child_dir = match &tree.file {
+            Some(file) => module_dir_of(Path::new(file)),
+            None => dir.map(|dir| dir.join(&name)),
+        };
+        let Some(nested) = &mut tree.items else { continue };
+        ok &= load_modules(s, inv, nested, child_dir.as_deref(), depth + 1);
+    }
+    ok
+}
+
+/// Fill in one `mod name;` from the file it names.
+///
+/// `None` means the module is refused: the codes are rustc's — `E0583` for a
+/// module with no file, `E0761` for one with two — because a build system
+/// classifies on them.
+fn load_module(
+    s: &mut Session,
+    _inv: &Invocation,
+    tree: &mut busty_syntax::ModTree,
+    span: Span,
+    dir: Option<&Path>,
+    depth: usize,
+) -> Option<()> {
+    if tree.items.is_some() {
+        // An inline module: its items are this file's, and nothing is read.
+        return Some(());
+    }
+    if depth >= MAX_MODULE_DEPTH {
+        s.diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "a `mod` declared more than {MAX_MODULE_DEPTH} levels deep is not implemented in this build"
+            ),
+        );
+        return None;
+    }
+    let Some(dir) = dir else {
+        s.diags.error(
+            Code::FILE_NOT_FOUND_FOR_MODULE,
+            span,
+            format!("file not found for module `{}`: the crate root has no directory to look in", tree.name),
+        );
+        return None;
+    };
+    let flat = dir.join(format!("{}.rs", tree.name));
+    let nested = dir.join(&tree.name).join("mod.rs");
+    let (path, text) = match (flat.is_file(), nested.is_file()) {
+        (true, true) => {
+            s.diags.error(
+                Code::AMBIGUOUS_MODULE_FILE,
+                span,
+                format!(
+                    "file for module `{}` found at both {}.rs and {}/mod.rs",
+                    tree.name, tree.name, tree.name
+                ),
+            );
+            return None;
+        }
+        (true, false) => match std::fs::read_to_string(&flat) {
+            Ok(text) => (flat, text),
+            Err(error) => {
+                s.diags.error(Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", flat.display()));
+                return None;
+            }
+        },
+        (false, true) => match std::fs::read_to_string(&nested) {
+            Ok(text) => (nested, text),
+            Err(error) => {
+                s.diags.error(Code::FILE_NOT_FOUND_FOR_MODULE, span, format!("could not read {}: {error}", nested.display()));
+                return None;
+            }
+        },
+        (false, false) => {
+            s.diags.error(
+                Code::FILE_NOT_FOUND_FOR_MODULE,
+                span,
+                format!("file not found for module `{}`: no {}.rs or {}/mod.rs beside it", tree.name, tree.name, tree.name),
+            );
+            return None;
+        }
+    };
+    let Some(file) = s.sources.add(path.display().to_string(), text) else {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+        return None;
+    };
+    let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
+    let parsed = s.frontend.parse_file(file, &text, &mut s.diags)?;
+    if parsed.attrs > 0 {
+        // A module file's inner attributes are the module's own lint settings and
+        // feature gates; this build honours neither, and dropping them would
+        // compile a file whose header it ignored.
+        s.diags.error(
+            Code::UNSUPPORTED,
+            Span::new(file, 0, 0),
+            format!("an inner attribute (`#![…]`) in the file of module `{}` is not implemented in this build", tree.name),
+        );
+        return None;
+    }
+    tree.file = Some(path.display().to_string());
+    tree.items = Some(parsed.items);
+    Some(())
 }
 
 /// The signature byte a function's def row carries: the facts a call or a check
@@ -1649,6 +1886,65 @@ mod tests {
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file.
         assert!(path.parent().unwrap().join("out").join("hello.0.o").exists(), "one object, named for its crate");
+    }
+
+    /// A crate's modules are files, and one compilation reads them: `mod shapes;`
+    /// is `shapes.rs` beside the root, its `use` binds a name the root then calls,
+    /// and registration pairs every file's items with the defs lowering wrote.
+    #[test]
+    fn a_module_file_is_one_compilation() {
+        let dir = std::env::temp_dir().join(format!("bustyc-modules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.rs"),
+            "mod shapes;\nuse crate::shapes::area;\nfn main() { println!(\"{}\", area(3, 4)); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("shapes.rs"), "pub fn area(w: i32, h: i32) -> i32 { w * h }\n").unwrap();
+        let inv = inv_for(&dir.join("main.rs"), "--emit=link");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        // The two files' items are one crate: the module's def, its function's,
+        // `main`'s and the `use` item's — one def per item — with one body per
+        // function.
+        let counts = s.store.counts();
+        assert_eq!((counts.defs, counts.bodies), (4, 2), "a def per item, a body per function");
+        assert_eq!(s.objects, 2, "one object per function, both linked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `mod name;` with no file is rustc's `E0583`, not a silently missing
+    /// module: a build system reads the code, and an absent module is not an
+    /// unsupported one.
+    #[test]
+    fn a_module_with_no_file_is_refused_with_rustcs_code() {
+        let path = write_crate("mod missing;\nfn main() { println!(\"x\"); }\n");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(first_error(&s).code, Some(Code::FILE_NOT_FOUND_FOR_MODULE));
+    }
+
+    /// A private function in another module is `E0603` — the path resolves and the
+    /// visibility is what stops it — while the same function read from inside its
+    /// own module compiles.
+    #[test]
+    fn a_private_item_is_refused_from_outside_its_module() {
+        let dir = std::env::temp_dir().join(format!("bustyc-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shapes.rs"), "fn hidden() -> i32 { 1 }\npub fn shown() -> i32 { hidden() }\n").unwrap();
+        std::fs::write(dir.join("main.rs"), "mod shapes;\nfn main() { println!(\"{}\", shapes::hidden()); }\n").unwrap();
+        let inv = inv_for(&dir.join("main.rs"), "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert_eq!(first_error(&s).code, Some(Code::PRIVATE_ITEM));
+        std::fs::write(dir.join("main.rs"), "mod shapes;\nfn main() { println!(\"{}\", shapes::shown()); }\n").unwrap();
+        let inv = inv_for(&dir.join("main.rs"), "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A variadic parameter is refused by name. The gate used to read the item

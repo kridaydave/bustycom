@@ -96,6 +96,9 @@ pub mod def_kind {
     /// A method or an associated function: a `FN` in every respect, but it is
     /// reached through its self type rather than by an unqualified name.
     pub const METHOD: u8 = 6;
+    /// A `mod` item: one row for the module itself, whose items are rows of their
+    /// own with this module as the tree they hang in.
+    pub const MOD: u8 = 7;
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -447,6 +450,23 @@ pub struct FieldDef {
     pub name: Option<String>,
     pub ty: Ty,
     pub span: Span,
+    /// How far outside its own module the field may be read. A private field read
+    /// from another module is rustc's E0616.
+    pub vis: FieldVis,
+}
+
+/// A field's visibility, as far as a privacy check reads it.
+///
+/// The frontend's own `Vis` cannot be carried here — the store sits below the
+/// syntax crate — and the path in `pub(in …)` is refused where it is declared, so
+/// four variants are the whole surface a field can have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FieldVis {
+    #[default]
+    Private,
+    Public,
+    Crate,
+    Super,
 }
 
 #[derive(Clone, Debug)]

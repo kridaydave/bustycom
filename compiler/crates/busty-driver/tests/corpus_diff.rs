@@ -1,12 +1,14 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds twenty-eight programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds thirty-two programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
 //! `return`, `println!` of integers and bools, structs (named, tuple and unit),
 //! enums with payloads, `match` over a known set, inherent methods and `&T`
-//! signatures. Each one is built **twice
+//! signatures, modules and `use`, and arrays and slices — `[T; N]` with its
+//! literal and repeat forms, indexing with a run-time bounds check, `&[T]`
+//! coercion and subslices, and `for` over a range and over a slice. Each one is built **twice
 //! through the interface a build system uses** — once with `RUSTC` naming this
 //! compiler and once with rustc — and the two executables' stdout and exit status
 //! are compared. A construct that compiles here but prints something else is the
@@ -59,12 +61,27 @@ fn cargo_build(corpus: &Path, target: &Path, rustc: &Path) -> Output {
 }
 
 /// Every program in the corpus, by its binary's name.
+///
+/// A program is one file, or a directory whose root source is `main.rs` — a crate
+/// with modules is more than one file, and `p28_modules` is one.
 fn programs(corpus: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(corpus.join("src/bin"))
         .expect("the corpus has src/bin")
         .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .map(|path| {
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                return path.file_stem().unwrap().to_string_lossy().into_owned();
+            }
+            // A crate with modules is a directory whose root is `main.rs`. Anything
+            // else in `src/bin` is a program nobody would build, so it fails here
+            // rather than being dropped from the count the assertion below makes.
+            assert!(
+                path.join("main.rs").is_file(),
+                "{} is in src/bin and is neither a `.rs` program nor a directory with `main.rs`",
+                path.display()
+            );
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        })
         .collect();
     names.sort();
     names
@@ -82,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 31, "the corpus is thirty-one programs: {names:?}");
+    assert_eq!(names.len(), 32, "the corpus is thirty-two programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -171,7 +188,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 96, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 97, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();

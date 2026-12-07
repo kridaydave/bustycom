@@ -93,4 +93,19 @@ fn main() {
     for i in 1..=3 {
         println!("{}", a[i]);
     }
+
+    // An inclusive range that ends at its type's maximum: stepping past the end
+    // would wrap, so the loop stops at the end instead of counting on.
+    let mut small = 0;
+    for i in 250u8..=255u8 {
+        small = small + 1;
+    }
+    println!("{}", small);
+
+    // A write to the loop variable is a write to a copy of this turn's value, as
+    // rustc's is: it does not steer the loop.
+    for mut i in 0..3 {
+        println!("{}", i);
+        i = 100;
+    }
 }
