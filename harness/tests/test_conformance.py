@@ -340,6 +340,19 @@ class GateTest(unittest.TestCase):
         committed["cases"][0]["busty"]["stdout"] = "TAMPERED\n"
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
 
+    def test_a_tampered_rustc_exit_fails_the_gate(self):
+        """`_row_fingerprint` covers the rustc half too, and the sha alone would not see this."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["rustc"]["exit"] = 7
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+
+    def test_a_tampered_rustc_code_fails_the_gate(self):
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["cases"][0]["rustc"]["code"] = "E0999"
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "a reads")
+
     def test_two_cases_swapping_verdicts_fails_with_the_totals_unmoved(self):
         live = self.artifact([self.row("a"), self.row("b", verdict="refused")])
         committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
@@ -653,6 +666,19 @@ class VerdictTest(unittest.TestCase):
         verdict, extra = self.verdict("pass", ran("y\n"), ran("x\n"))
         self.assertEqual(verdict, "failed")
         self.assertEqual(extra["reason"], "corpus-invalid")
+
+    def test_a_case_whose_recorded_exit_is_wrong_is_corpus_invalid(self):
+        """The stdout half is tested above; the exit half is the other way the header can be stale."""
+        verdict, extra = self.verdict("pass", ran("x\n", 0), ran("x\n"), exit_code=3)
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "corpus-invalid")
+
+    def test_an_error_case_rustc_compiles_is_corpus_invalid(self):
+        """The detail names the case's own fault, not a code mismatch it does not have."""
+        verdict, extra = self.verdict("error", ran("x\n"), refused("E0601"), code="E0601")
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "corpus-invalid")
+        self.assertIn("declares invalid", extra["detail"])
 
     def test_an_error_case_agrees_with_rustc_when_the_codes_match(self):
         verdict, _ = self.verdict("error", refused("E0601"), refused("E0601"), code="E0601")
