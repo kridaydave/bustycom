@@ -96,6 +96,14 @@ different surface. None of those is exercised here. The divergences that *are* n
   `(|x: i64| x + 1)(1)` are `BUSTY002`, because the syntax layer reads a call's
   callee from a path rather than from any expression. This is the pre-existing
   grammar, not something the closure layer narrows.
+- **A parameter's `Copy`-ness comes from the instantiation.** A generic body is
+  checked as the concrete program it becomes, so `fn call<F: FnOnce()>(f: F) { let h =
+  f; h(); h(); }` compiles here — the closure passed in is `Copy` — where rustc
+  refuses: `F` is moved by the first use, whatever the instantiation copies. A call
+  *through* the parameter is exact (its kind comes from the bound), and a move of the
+  parameter into another binding or into a capture is not tracked. The same is true of
+  a plain generic value at master (`fn take<T>(x: T) { let y = x; }`), so no case
+  depends on either form.
 - **Capture is per variable, not per place.** rustc captures `p.x` alone; this build
   captures the whole `p`. A program that uses one field through a closure and
   another field directly is fine in both, but a program whose borrow checker result

@@ -878,9 +878,22 @@ pub fn check_body(
             return None;
         }
         // The shim's signature is the one the body settled: a return type nothing
-        // declared is the tail's, resolved against the creator's inference.
+        // declared is the tail's, resolved against the creator's inference. The
+        // registered copy is refreshed with it, env parameter and all, because that
+        // is what a bound reads when the closure is passed as an argument — it was
+        // registered before the tail had a type.
+        let settled = store.closures.get(closure.id as usize).map(|row| (row.shim, row.env, row.captures.is_empty()));
         if let Some(row) = store.closures.get_mut(closure.id as usize) {
             row.sig = closure.body.sig.clone();
+        }
+        if let Some((shim, env, no_captures)) = settled {
+            let mut sig = closure.body.sig.clone();
+            if !no_captures {
+                sig.params.insert(0, Ty::Ptr(store.intern_pointee(Ty::Adt(env))));
+            }
+            if let Some(entry) = res.sigs.iter_mut().find(|(def, _)| *def == shim) {
+                entry.1 = sig;
+            }
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
@@ -1014,11 +1027,19 @@ impl<'a> Checker<'a> {
                     Some(other)
                 }
             },
+            // Two open variables join at the *lower* index. A closure body's
+            // variables are appended after its creating body's, so the creator can
+            // only write into the lower one: keeping the higher index would lose a
+            // type the creator settles later (`let h = || 7; let x: i64 = h();`).
             (Ty::IntVar(i), Ty::IntVar(j)) => match i == j {
                 true => Some(a),
                 false => {
-                    if let Some(cell) = self.vars.get_mut(i as usize) { cell.bound = Some(Ty::IntVar(j)); }
-                    Some(Ty::IntVar(j))
+                    let (keep, join) = match i < j {
+                        true => (i, j),
+                        false => (j, i),
+                    };
+                    if let Some(cell) = self.vars.get_mut(join as usize) { cell.bound = Some(Ty::IntVar(keep)); }
+                    Some(Ty::IntVar(keep))
                 }
             },
             (Ty::IntVar(i), Ty::Int(t)) => {
@@ -1032,8 +1053,12 @@ impl<'a> Checker<'a> {
             (Ty::FloatVar(i), Ty::FloatVar(j)) => match i == j {
                 true => Some(a),
                 false => {
-                    if let Some(cell) = self.vars.get_mut(i as usize) { cell.bound = Some(Ty::FloatVar(j)); }
-                    Some(Ty::FloatVar(j))
+                    let (keep, join) = match i < j {
+                        true => (i, j),
+                        false => (j, i),
+                    };
+                    if let Some(cell) = self.vars.get_mut(join as usize) { cell.bound = Some(Ty::FloatVar(keep)); }
+                    Some(Ty::FloatVar(keep))
                 }
             },
             (Ty::FloatVar(i), Ty::Float(t)) => {
@@ -2144,10 +2169,19 @@ impl<'a> Checker<'a> {
         let mut hints: Vec<Option<FnSig>> = Vec::with_capacity(sig.params.len());
         for param in &sig.params {
             let hint = match self.res.subst_shape(*param, &inst) {
-                Ty::GenVar(index) => params.get(index as usize).and_then(|param| param.call.as_ref()).map(|bound| FnSig {
-                    params: bound.sig.params.iter().map(|ty| self.res.subst_shape(*ty, &inst)).collect(),
-                    ret: self.res.subst_shape(bound.sig.ret, &inst),
-                }),
+                // The generic argument is found by the position it has in `inst`,
+                // not by its own index: the open arguments are created in template
+                // order, and a closure written earlier in the same body has already
+                // taken the lower indices for its own variables.
+                Ty::GenVar(g) => inst
+                    .iter()
+                    .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
+                    .and_then(|index| params.get(index))
+                    .and_then(|param| param.call.as_ref())
+                    .map(|bound| FnSig {
+                        params: bound.sig.params.iter().map(|ty| self.res.subst_shape(*ty, &inst)).collect(),
+                        ret: self.res.subst_shape(bound.sig.ret, &inst),
+                    }),
                 _ => None,
             };
             hints.push(hint);
@@ -2193,9 +2227,38 @@ impl<'a> Checker<'a> {
                 _ => self.check_expr(arg, Some(param))?,
             };
             let found = self.coerce(span, param, found)?;
+            // A `Fn(..)` bound's signature is the expected signature of the value
+            // passed to it, so a closure *named* as the argument — `let h = || 7;
+            // once(h)` — has its own unified with it here. A closure written in
+            // place was checked against the hint already; a name was not, and its
+            // return type would otherwise keep the fallback width.
+            if let Some(hint) = hints.get(index).and_then(|hint| hint.as_ref()) {
+                self.apply_call_hint(found.ty, hint);
+            }
             checked.push(found);
         }
         Ok(checked)
+    }
+
+    /// A closure's signature against the `Fn(..)` bound it is passed to: the bound is
+    /// what the value is held to, so unifying it settles a return type the closure's
+    /// tail left open rather than leaving it at the fallback width.
+    fn apply_call_hint(&mut self, ty: Ty, hint: &FnSig) {
+        let Ty::Closure(id) = self.representative(ty) else { return };
+        let Some(have) = self.store.closures.get(id as usize).map(|row| row.sig.clone()) else { return };
+        if have.params.len() != hint.params.len() {
+            return;
+        }
+        let mut params = Vec::with_capacity(have.params.len());
+        for (found, want) in have.params.iter().zip(hint.params.iter()) {
+            self.unify(*found, *want);
+            params.push(self.representative(*found));
+        }
+        self.unify(have.ret, hint.ret);
+        let ret = self.representative(have.ret);
+        if let Some(row) = self.store.closures.get_mut(id as usize) {
+            row.sig = FnSig { params, ret };
+        }
     }
 
     /// The one coercion this layer has: a `&mut T` where a `&T` is expected, which
@@ -3189,7 +3252,6 @@ impl<'a> Checker<'a> {
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
         let outer_generic_len = outer_generic.len();
-        let outer_vars_len = outer_vars.len();
         let mut sub = Checker {
             store: self.store,
             res: self.res,
@@ -3306,9 +3368,18 @@ impl<'a> Checker<'a> {
                 self.generic[index].0 = slot.0;
             }
         }
-        for (index, cell) in vars.iter().enumerate().take(outer_vars_len) {
-            if self.vars[index].bound.is_none() {
-                self.vars[index].bound = cell.bound;
+        // The whole index space, not just the prefix it started with: a variable the
+        // closure's own body created — the return type nothing declared — is one the
+        // creating body must still be able to settle, because `let x: i64 = h();`
+        // and `takes_i64(h)` pin it *after* the closure was built.
+        for (index, cell) in vars.iter().enumerate() {
+            match self.vars.get_mut(index) {
+                Some(slot) => {
+                    if slot.bound.is_none() {
+                        slot.bound = cell.bound;
+                    }
+                }
+                None => self.vars.push(*cell),
             }
         }
 

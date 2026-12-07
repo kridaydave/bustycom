@@ -664,6 +664,9 @@ impl Store {
         self.hir.truncate(hir);
         self.bodies.truncate(bodies);
         self.defs.truncate(defs);
+        // `closures`, `pointees`, `fn_ptrs` and the resolver's rows are *not*
+        // truncated: a closure's mark would otherwise leave them naming defs that
+        // are gone.
     }
 
     pub fn add_file(&mut self, name: impl Into<String>, len: u32) -> Option<FileId> {
@@ -813,10 +816,15 @@ impl Footprint for Store {
             + self
                 .closures
                 .iter()
-                .map(|row| row.name.capacity() as u64 + busty_span::vec_capacity_bytes(&row.captures))
+                .map(|row| {
+                    row.name.capacity() as u64
+                        + busty_span::vec_capacity_bytes(&row.captures)
+                        + busty_span::vec_capacity_bytes(&row.sig.params)
+                })
                 .sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.pointees)
             + busty_span::vec_capacity_bytes(&self.fn_ptrs)
+            + self.fn_ptrs.iter().map(|sig| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + self.strings.bytes.capacity() as u64
             + busty_span::vec_capacity_bytes(&self.strings.table)
     }
