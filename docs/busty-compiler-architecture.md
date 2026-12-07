@@ -599,11 +599,75 @@ this document is a skeleton for.
 
 The workspace as shipped runs all eleven phases on an **empty library** crate —
 the link step runs with nothing to link, which is what an empty library is — and
-the slice's program, `fn main() { println!("hello"); }`, now runs the same phases
+the slice's program, `fn main() { println!("hello"); }`, runs the same phases
 through the `RUSTC` contract to an executable that prints and exits. Everything
 else the front end meets is a coded refusal naming what it met, so the honest
-state is: the order is real, and the language surface behind it is one shape
+state is: the order is real, and the language surface behind it is small
 (`compiler/slice`, gated in `./busty selftest`).
+
+### The language core
+
+The surface on top of that slice is the language's control and arithmetic core,
+and it is checked rather than promised: parameters with their types, return
+types, typed locals plus inference for the literal-inference cases rustc has,
+integer and float arithmetic with the usual operators, comparison, logical
+operators with their short-circuit order, ordinary calls including recursion and
+mutual recursion, `if`/`else` as a statement and as a value, `while`, `loop`,
+`break`, `continue`, early `return`, assignment to `mut` bindings, and
+`println!` of integers and booleans. A construct outside that list is a
+**coded refusal naming it** — `BUSTY002` for something this compiler does not
+implement, and rustc's own code where the error is rustc's (a mismatch, a wrong
+arity, an unknown name, an assignment to an immutable binding, a `break` outside
+a loop, an `if` missing its `else`, an operator that does not apply, a literal
+that does not fit, and `main`'s two shape errors).
+
+The evidence is a differential corpus rather than an assertion:
+`compiler/corpus` holds programs covering exactly that list, and
+`compiler/crates/busty-driver/tests/corpus_diff.rs` builds every one of them
+through `cargo` with `RUSTC` naming this compiler **and** with rustc, runs both
+executables, and compares stdout and exit status; the same test compiles each
+refusal and requires its code. That test runs in the `selftest` job, so a
+regression is a red check and not a discovery.
+
+Four divergences from rustc are named here rather than left to be found: integer
+arithmetic **wraps** where rustc's debug build panics on overflow (the driver
+warns on every build that asks for overflow checks), division by zero traps
+instead of panicking, `println!` formats integers and booleans only — a float
+argument is refused by name rather than printed with a format that differs from
+Rust's `Display` — an expression nested more than 256 levels deep and a block nested more than 12
+are refused with `BUSTY002` instead of being walked, because every pass recurses
+over the tree, what nested blocks cost this build grows superlinearly with depth,
+and rustc builds trees this build's stack and its measured cost do not (the driver runs its work on a worker thread whose stack it
+sizes for this recursion, which is the margin behind the expression bound, and a
+a source nested deeper than `MAX_SOURCE_NESTING` is refused before the parser
+recurses over it, as is a run of prefix operators longer than
+`MAX_OPERATOR_RUN`, which is a recursion with no bracket in it). The corpus avoids the first
+two, `p19_unreachable` pins the reachability rule the overflow and division lints
+follow (a branch behind a guard that folds away, a statement after a `return`, and
+the code after an `if`, which follows the branch that runs rather than the guard), and `refusals/deep_expression.rs` is the fourth. The constant
+folder refuses what rustc's own lints refuse — literals, and immutable bindings
+initialised with them, a negated minimum, `MIN / -1` and `MIN % -1` — and leaves a
+`mut` binding or a parameter to run time, where this build wraps or traps. Those
+three refusals are rustc's lints under rustc's names (`arithmetic_overflow`,
+`overflowing_literals`, `unconditional_panic`), so `-A`/`-W`/`-D`/`-F` and
+`--cap-lints` set their level the way rustc sets it: `-A arithmetic_overflow`
+builds, `-W` warns and builds, and the default denies. A `--force-warn` level
+survives both a later `-A` and the cap, as it does under rustc, and a name this
+build does not emit is accepted and has nothing to apply to — rustc reports
+`unknown lint` (`E0602`) for such a name where this build is silent, because cargo
+passes `--force-warn=unused_crate_dependencies` with no dependency checking behind
+it.
+
+Reachability is read from the shape of the code, not from a type: `if` unifies its
+arms, so `if a { return; } else { return; }` is `!` while its statement reads `()`.
+The rule is the reachability rustc's own folding lints follow — an `if` leaves only
+the branch its guard takes when that guard folds to a constant, and only both arms
+when it does not; `while true` completes only through a reachable `break`, and
+`loop` likewise, where a `break` inside a nested loop belongs to that loop and one
+after a statement that cannot complete is unreachable. rustc's `unreachable_code`
+lint reads the syntax instead and prints nothing for `while true { }`; this build
+has no such diagnostic, so what it matches is the folding.
+`p19_unreachable.rs` and `refusals/overflow_after_if.rs` pin two ends of it.
 
 ## 13. Risks, each with its earliest signal
 

@@ -1,28 +1,18 @@
-//! Name resolution: the registration pass, then per-item lookup.
+//! Name resolution's first pass: every item registered, every signature built,
+//! before a single body is looked at.
 //!
-//! The order is the design's one non-obvious phase boundary. Every item's
-//! signature and every impl header is registered **before** any body is checked,
-//! because a call in an early body resolves through an impl declared later in the
-//! crate: without a complete impl index a method call fails as a false E0599 and
-//! infers wrongly (`docs/typeck-per-item.md` §4). Registration is what makes the
-//! per-item check possible at all.
-//!
-//! What resolution retains is the module tree and the def map — a per-item
-//! structure plus the path index, budgeted at ≤ 2 MiB at 1M lines (judgement: no
-//! measurement of a module tree exists; the store's `def_index` row, 14.00 MB
-//! measured, is the nearest priced relative and is not this row).
-//!
-//! This build has no implicit prelude and reads no sysroot metadata, so the only
-//! paths that resolve are the crate's own items and the builtin macros listed in
-//! [`builtin_macro`]. Everything else is refused by name — an unresolved path in a
-//! compiler with no `std` is not a program error, it is a missing feature, and the
-//! two carry different codes.
+//! This is the pass that makes a call to an item written *below* the caller, and
+//! a recursive call, ordinary: [`Resolution`] holds a [`FnSig`] per function, and
+//! the type checker reads it instead of walking the crate again. It is also the
+//! crate-wide structure the budget prices (the module tree and def map, 2.0 MiB
+//! at 1,000,000 lines, judgement) and the one place a *signature* this compiler
+//! cannot represent is refused — by name, with a code, before any body runs.
 
 use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{Footprint, Span};
-use busty_store::{def_kind, DefId, Store, StrId};
-use busty_syntax::ParsedFile;
+use busty_store::{def_kind, DefId, FnSig, Store, StrId, Ty};
+use busty_syntax::{FnTree, ItemData, ParsedFile, TySrc};
 
 /// The dependencies this compilation can name, in `--extern` order. Empty in
 /// every build this compiler can currently do: reading rustc's `.rmeta` is
@@ -50,6 +40,9 @@ pub struct Resolution {
     pub defs: DefMap,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
+    /// Every function's signature, keyed by def. A call is checked against this
+    /// table, which is what makes forward and recursive references ordinary.
+    pub sigs: Vec<(DefId, FnSig)>,
 }
 
 impl Resolution {
@@ -61,6 +54,11 @@ impl Resolution {
             .find(|(id, _)| store.get_str(*id) == Some(name))
             .map(|(_, def)| *def)
     }
+
+    /// One function's signature, or `None` for a def that is not a function.
+    pub fn sig(&self, def: DefId) -> Option<&FnSig> {
+        self.sigs.iter().find(|(id, _)| *id == def).map(|(_, sig)| sig)
+    }
 }
 
 impl Footprint for Resolution {
@@ -68,6 +66,8 @@ impl Footprint for Resolution {
         busty_span::vec_capacity_bytes(&self.modules.roots)
             + busty_span::vec_capacity_bytes(&self.defs.by_parent)
             + busty_span::vec_capacity_bytes(&self.defs.by_name)
+            + busty_span::vec_capacity_bytes(&self.sigs)
+            + self.sigs.iter().map(|(_, sig)| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
     }
 }
 
@@ -85,14 +85,33 @@ pub fn builtin_macro(path: &[String]) -> Option<BuiltinMacro> {
     }
 }
 
-/// Pass 1: register every item lowering wrote into the store. No body is
-/// touched.
+/// One declared type, as a type this compiler has — or a refusal naming it.
+fn ty_of(ty: &TySrc, what: &str, diags: &mut Diags, span: Span) -> Option<Ty> {
+    match ty {
+        TySrc::Unit => Some(Ty::Unit),
+        TySrc::Int(int) => Some(Ty::Int(*int)),
+        TySrc::Float(float) => Some(Ty::Float(*float)),
+        TySrc::Bool => Some(Ty::Bool),
+        TySrc::Unsupported(text) => {
+            diags.error(
+                Code::UNSUPPORTED,
+                span,
+                format!("{what} is {text}, and that type is not implemented in this build"),
+            );
+            None
+        }
+    }
+}
+
+/// Pass 1: register every item lowering wrote into the store, and build each
+/// function's signature. No body is touched.
 ///
-/// The store is the source of truth: lowering wrote one def per item with its
-/// name and kind, and this pass keys those names, refuses a second definition of
-/// one name, and records the crate's `main`.
+/// The store is the source of truth for *which* items exist — lowering wrote one
+/// def per item with its name and kind — and the parsed file is the source of
+/// truth for each function's signature, because a signature is a parsed shape and
+/// not a store row.
 pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
-    let mut res = Resolution { modules: ModuleTree::default(), defs: DefMap::default(), main: None };
+    let mut res = Resolution { modules: ModuleTree::default(), defs: DefMap::default(), main: None, sigs: Vec::new() };
     if !externs.crates.is_empty() {
         diags.error(
             Code::UNSUPPORTED,
@@ -100,27 +119,72 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             "resolving against a dependency's metadata is not implemented in this build",
         );
     }
-    let _ = files;
-    for def in 0..store.defs.len() as DefId {
-        let row = store.defs[def as usize].clone();
-        if row.kind != def_kind::FN {
-            continue;
-        }
-        let Some(name) = store.get_str(row.name).map(str::to_owned) else { continue };
-        if res.lookup(store, &name).is_some() {
-            diags.error(
-                Code::DUPLICATE_DEFINITION,
-                Span::new(row.file, row.span_lo, 0),
-                format!("the name `{name}` is defined multiple times in this crate"),
-            );
-            continue;
-        }
-        res.defs.by_name.push((row.name, def));
-        if name == "main" && res.main.is_none() {
-            res.main = Some(def);
+    // Lowering creates one def per item, in item order, before this pass runs. The
+    // two lists are walked together so a signature is always attached to the def
+    // its own item produced; a length mismatch is this compiler's own bug and says
+    // so rather than silently pairing the wrong rows.
+    let declared: usize = files.iter().map(|file| file.items.len()).sum();
+    if declared != store.defs.len() {
+        diags.error(
+            Code::NOT_BUILT,
+            Span::DUMMY,
+            format!("lowering wrote {} defs for {declared} items", store.defs.len()),
+        );
+        return res;
+    }
+
+    let mut def: DefId = 0;
+    for file in files {
+        for item in &file.items {
+            let row = store.defs[def as usize].clone();
+            match (&item.data, row.kind) {
+                (ItemData::Fn(f), def_kind::FN) => {
+                    let Some(sig) = signature_of(store, f, item.span, diags) else {
+                        def += 1;
+                        continue;
+                    };
+                    register_name(store, &mut res, def, &f.name, Span::new(row.file, row.span_lo, 0), diags);
+                    if f.name == "main" && res.main.is_none() {
+                        res.main = Some(def);
+                    }
+                    res.sigs.push((def, sig));
+                }
+                _ => register_name(store, &mut res, def, &String::new(), Span::DUMMY, diags),
+            }
+            def += 1;
         }
     }
     res
+}
+
+/// Key one name, refusing a second definition of it in the crate (E0428).
+fn register_name(store: &Store, res: &mut Resolution, def: DefId, name: &str, span: Span, diags: &mut Diags) {
+    if name.is_empty() {
+        return;
+    }
+    if res.lookup(store, name).is_some() {
+        diags.error(
+            Code::DUPLICATE_DEFINITION,
+            span,
+            format!("the name `{name}` is defined multiple times in this crate"),
+        );
+        return;
+    }
+    if let Some(row) = store.defs.get(def as usize) {
+        res.defs.by_name.push((row.name, def));
+    }
+}
+
+fn signature_of(store: &mut Store, f: &FnTree, item_span: Span, diags: &mut Diags) -> Option<FnSig> {
+    let mut params = Vec::with_capacity(f.params.len());
+    for param in &f.params {
+        let ty = ty_of(&param.ty, &format!("the type of parameter `{}` of `{}`", param.name, f.name), diags, param.span)?;
+        params.push(ty);
+    }
+    let ret = ty_of(&f.ret, &format!("the return type of `{}`", f.name), diags, f.name_span)?;
+    let _ = store;
+    let _ = item_span;
+    Some(FnSig { params, ret })
 }
 
 /// Pass 2, per item: resolve one body's paths against the complete registration.

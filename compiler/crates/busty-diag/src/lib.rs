@@ -39,10 +39,161 @@ impl Level {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Code(pub &'static str);
 
+/// How loudly a lint is reported. The order is rustc's: a cap lowers a level and
+/// never raises it, and nothing lowers `Forbid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LintLevel {
+    /// Nothing at all.
+    Allow,
+    /// A diagnostic that does not stop the build: the program is built as if the
+    /// lint were off.
+    Warn,
+    /// A diagnostic that stops the build, rustc's default for these lints.
+    Deny,
+    /// A diagnostic that stops the build and cannot be lowered again.
+    Forbid,
+}
+
+/// The lint levels this compiler honours, by rustc's names for the three lints
+/// its constant folder stands in for: `arithmetic_overflow` (an operation that
+/// does not fit), `overflowing_literals` (a literal that does not), and
+/// `unconditional_panic` (a division or remainder by a constant zero, and
+/// `MIN / -1`). `-A`, `-W`, `-D`, `-F` and `--cap-lints` set them; a name this
+/// build does not emit is accepted and ignored, which is what rustc does with
+/// `-A unused` on a crate that has nothing to warn about.
+#[derive(Clone, Copy, Debug)]
+pub struct Lints {
+    pub arithmetic_overflow: LintLevel,
+    pub overflowing_literals: LintLevel,
+    pub unconditional_panic: LintLevel,
+    /// Which lints a `--force-warn` set: rustc's forced warnings survive a
+    /// `--cap-lints`, so the cap leaves them alone.
+    pub forced: [bool; 3],
+}
+
+impl Default for Lints {
+    fn default() -> Self {
+        Lints {
+            arithmetic_overflow: LintLevel::Deny,
+            overflowing_literals: LintLevel::Deny,
+            unconditional_panic: LintLevel::Deny,
+            forced: [false; 3],
+        }
+    }
+}
+
+impl Lints {
+    /// Apply one level to every lint this build emits, which is what `--cap-lints`
+    /// and a name-less `-A`/`-W`/`-D`/`-F` mean. A lint set to `Forbid` stays.
+    pub fn set_all(&mut self, level: LintLevel) {
+        for slot in [&mut self.arithmetic_overflow, &mut self.overflowing_literals, &mut self.unconditional_panic] {
+            if *slot != LintLevel::Forbid {
+                *slot = level;
+            }
+        }
+    }
+
+    /// Lower every lint to at most `cap`, which is what `--cap-lints` means: it is
+    /// applied after the other flags, never in the order it appears on the command
+    /// line, it cannot raise a level, and it lowers a `-F` as well — rustc builds
+    /// `-F arithmetic_overflow --cap-lints allow`. Only a forced warning is out of
+    /// its reach.
+    pub fn cap(&mut self, cap: LintLevel) {
+        let slots = [&mut self.arithmetic_overflow, &mut self.overflowing_literals, &mut self.unconditional_panic];
+        for (index, slot) in slots.into_iter().enumerate() {
+            if !self.forced[index] {
+                *slot = std::cmp::min(*slot, cap);
+            }
+        }
+    }
+
+    /// `--force-warn <name>`: a warning that a later `--cap-lints` cannot lower.
+    pub fn force_warn(&mut self, name: &str) -> bool {
+        let index = match name {
+            "arithmetic_overflow" => 0,
+            "overflowing_literals" => 1,
+            "unconditional_panic" => 2,
+            _ => return false,
+        };
+        self.forced[index] = true;
+        let slot = match index {
+            0 => &mut self.arithmetic_overflow,
+            1 => &mut self.overflowing_literals,
+            _ => &mut self.unconditional_panic,
+        };
+        if *slot != LintLevel::Forbid {
+            *slot = LintLevel::Warn;
+        }
+        true
+    }
+
+    /// `true` if `name` is a lint this build emits. The caller ignores the answer:
+    /// a level for a name this build does not emit has nothing to apply to. rustc
+    /// additionally reports `unknown lint` (`E0602`) for such a name, which this
+    /// build does not, because cargo passes `--force-warn=unused_crate_dependencies`
+    /// with no dependency checking behind it; the divergence is named in
+    /// `docs/busty-compiler-architecture.md`.
+    pub fn set(&mut self, name: &str, level: LintLevel) -> bool {
+        let index = match name {
+            "arithmetic_overflow" => 0,
+            "overflowing_literals" => 1,
+            "unconditional_panic" => 2,
+            _ => return false,
+        };
+        // `-F` cannot be lowered by a later `-A`/`-W`/`-D` (only by the cap, which
+        // is applied after every flag), and a `--force-warn` level is not changed by
+        // *any* later level or by the cap: `--force-warn arithmetic_overflow -D
+        // arithmetic_overflow` warns and builds under rustc, as do `-A` and `-F`
+        // after it.
+        if self.forced[index] {
+            return true;
+        }
+        let slot = match index {
+            0 => &mut self.arithmetic_overflow,
+            1 => &mut self.overflowing_literals,
+            _ => &mut self.unconditional_panic,
+        };
+        if *slot != LintLevel::Forbid {
+            *slot = level;
+        }
+        true
+    }
+}
+
 impl Code {
     pub const CONFLICTING_IMPL: Code = Code("E0119");
+    /// A `main` whose return type is not `()`: rustc reports this against
+    /// `Termination`, which is the trait this compiler does not have.
+    pub const INVALID_MAIN_RETURN: Code = Code("E0277");
     pub const TYPE_MISMATCH: Code = Code("E0308");
+    /// A `let` given a name that is already bound in the same pattern space, and
+    /// any other second definition of one name in a crate.
     pub const DUPLICATE_DEFINITION: Code = Code("E0428");
+    /// A call with the wrong number of arguments.
+    pub const WRONG_ARG_COUNT: Code = Code("E0061");
+    /// `return;` in a function whose return type is not `()`.
+    pub const RETURN_STATEMENT_WITHOUT_VALUE: Code = Code("E0069");
+    /// An assignment to a binding that was not declared `mut`.
+    pub const ASSIGN_TO_IMMUTABLE: Code = Code("E0384");
+    /// `break`/`continue` with no enclosing loop.
+    pub const BREAK_OUTSIDE_LOOP: Code = Code("E0268");
+    /// An `if` with no `else` where the `then` arm's type is not `()`.
+    pub const IF_MISSING_ELSE: Code = Code("E0317");
+    /// A binary operator applied to operand types it does not have.
+    pub const BAD_OPERATOR_OPERAND: Code = Code("E0277");
+    /// A unary operator applied to a type it does not have.
+    pub const BAD_UNARY_OPERAND: Code = Code("E0600");
+    /// A name that resolves to nothing.
+    pub const NAME_NOT_FOUND: Code = Code("E0425");
+    /// A parameter list that binds one name twice.
+    pub const DUPLICATE_PARAMETER: Code = Code("E0415");
+    /// A call of something that is not a function: a local shadowing a function
+    /// name is a value in call position, which rustc refuses.
+    pub const NOT_CALLABLE: Code = Code("E0618");
+    /// An arithmetic operator whose two sides agree on a type it has no meaning
+    /// for (`true + 1`). rustc's operator-trait code, separate from `E0308`,
+    /// where the two sides do not agree on a type at all.
+    pub const ARITHMETIC_ON_TYPE: Code = Code("E0369");
     pub const MAIN_WRONG_TYPE: Code = Code("E0580");
     pub const MAIN_NOT_FOUND: Code = Code("E0601");
     /// A check this compiler has not built yet: the pipeline stops here.
@@ -50,6 +201,10 @@ impl Code {
     /// A construct this compiler does not implement: refused by name, never
     /// accepted and never silently dropped.
     pub const UNSUPPORTED: Code = Code("BUSTY002");
+    /// An error rustc reports with no code at all — a literal that does not fit
+    /// the type it landed in. It carries one here so a build system can classify
+    /// it like every other refusal.
+    pub const LITERAL_OUT_OF_RANGE: Code = Code("BUSTY003");
 }
 
 /// One annotated region of source.

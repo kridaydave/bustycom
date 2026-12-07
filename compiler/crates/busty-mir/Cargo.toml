@@ -10,4 +10,5 @@ description = "MIR construction and borrow checking, per body"
 busty-diag.workspace = true
 busty-span.workspace = true
 busty-store.workspace = true
+busty-syntax.workspace = true
 busty-typeck.workspace = true

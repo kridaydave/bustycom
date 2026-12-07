@@ -203,6 +203,11 @@ pub struct Invocation {
     pub json_kinds: Vec<String>,
     pub target: String,
     pub cap_lints: Option<String>,
+    /// The lint levels this build honours, by rustc's names: the constant folder's
+    /// three refusals are lints there, so `-A arithmetic_overflow` has to reach it.
+    pub lints: busty_diag::Lints,
+    /// The `--cap-lints` cap, applied once the whole command line is read.
+    pub lint_cap: Option<busty_diag::LintLevel>,
     pub prints: Vec<Print>,
     pub verbose_version: bool,
     pub version: bool,
@@ -236,6 +241,8 @@ impl Default for Invocation {
             json_kinds: Vec::new(),
             target: HOST.to_owned(),
             cap_lints: None,
+            lints: busty_diag::Lints::default(),
+            lint_cap: None,
             prints: Vec::new(),
             version: false,
             verbose_version: false,
@@ -422,10 +429,20 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             return Err(usage("unstable options (`-Z`) are not implemented".to_owned()));
         }
         // A lint level glued to its value (`-Wwarnings`, which cargo's probe
-        // passes); the separate form is handled with the other flags below. No
-        // lint of this compiler's can fire yet and `--cap-lints allow` is honoured
-        // trivially, so the level is accepted and has nothing to apply to.
+        // passes); the separate form is handled with the other flags below. The
+        // three lints this build's constant folder stands in for are set by name;
+        // any other name is accepted and has nothing to apply to.
         if arg.len() > 2 && arg.starts_with('-') && matches!(arg.as_bytes()[1], b'A' | b'W' | b'D' | b'F') {
+            let level = match arg.as_bytes()[1] {
+                b'A' => busty_diag::LintLevel::Allow,
+                b'W' => busty_diag::LintLevel::Warn,
+                b'F' => busty_diag::LintLevel::Forbid,
+                _ => busty_diag::LintLevel::Deny,
+            };
+            // The glued form carries its lint name (`-Wwarnings`, which cargo's
+            // probe passes): a name this build does not emit has nothing to apply
+            // to, and the three it does are set.
+            let _ = inv.lints.set(&arg[2..], level);
             continue;
         }
         let (flag, inline) = match arg.split_once('=') {
@@ -509,13 +526,50 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             "--check-cfg" => {
                 let _ = value("--check-cfg")?;
             }
-            "--cap-lints" => inv.cap_lints = Some(value("--cap-lints")?),
+            "--cap-lints" => {
+                let level = value("--cap-lints")?;
+                // A cap is applied after every other level flag, not where it is
+                // written: parsing it here and applying it at the end is what keeps
+                // `--cap-lints allow -A arithmetic_overflow` mean "allow".
+                let cap = match level.as_str() {
+                    "allow" => busty_diag::LintLevel::Allow,
+                    "warn" => busty_diag::LintLevel::Warn,
+                    "deny" => busty_diag::LintLevel::Deny,
+                    // rustc accepts `forbid` here; as a cap it lowers nothing.
+                    "forbid" => busty_diag::LintLevel::Forbid,
+                    other => {
+                        return Err(usage(format!(
+                            "`--cap-lints {other}`: the level is one of allow, warn, deny or forbid"
+                        )))
+                    }
+                };
+                inv.cap_lints = Some(level);
+                inv.lint_cap = Some(cap);
+            }
             "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid"
             | "--force-warn" => {
-                // `--force-warn` is a lint level like the rest, and cargo passes it
-                // on a build: it is accepted and has nothing to apply to, because no
-                // lint of this compiler's can fire yet.
-                let _ = value(&flag)?;
+                // The three lints this build's constant folder stands in for are
+                // real lint names here, so a level for one of them is applied; a
+                // name this build does not emit is accepted and has nothing to
+                // apply to (cargo passes several).
+                let name = value(&flag)?;
+                if flag == "--force-warn" {
+                    // A forced warning survives `--cap-lints`, so it is set apart
+                    // from the other levels.
+                    let _ = inv.lints.force_warn(&name);
+                    continue;
+                }
+                let level = match flag.as_str() {
+                    "-A" | "--allow" => busty_diag::LintLevel::Allow,
+                    "-W" | "--warn" => busty_diag::LintLevel::Warn,
+                    "-F" | "--forbid" => busty_diag::LintLevel::Forbid,
+                    _ => busty_diag::LintLevel::Deny,
+                };
+                // A name this build does not emit is accepted and ignored; rustc
+                // additionally warns `E0602` for an unknown name, which this build
+                // does not (named in docs/busty-compiler-architecture.md §12). The
+                // three names it does emit are the ones applied.
+                let _ = inv.lints.set(&name, level);
             }
             "--print" => {
                 let v = value("--print")?;
@@ -564,6 +618,11 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
     }
     if !saw_emit && !inv.prints.is_empty() {
         inv.emit = EmitSet::default();
+    }
+    // The lint cap applies after every other level flag, whatever order they were
+    // written in.
+    if let Some(cap) = inv.lint_cap {
+        inv.lints.cap(cap);
     }
     Ok(inv)
 }

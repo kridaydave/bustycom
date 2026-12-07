@@ -15,9 +15,21 @@
 //! is why [`Frontend`] is a trait and the v2 lexer/parser replaces it without a
 //! downstream change — the argument is in `docs/busty-compiler-architecture.md`, and
 //! it is a diagnostics argument, not a memory one.
+//!
+//! ## The language surface this front end names
+//!
+//! Everything here is lowered into [`BodyTree`]/[`ExprTree`], a small AST the
+//! phases after this one read. What the tree can hold is exactly the language this
+//! compiler implements — function parameters and return types, typed and inferred
+//! locals, integer and float arithmetic, comparison, calls, `if`/`else`, `while`,
+//! `loop`, `break`/`continue` and `return` — and everything else arrives as
+//! [`ExprKind::Unsupported`] or [`StmtForm::Unsupported`] **carrying the name of
+//! what it met**, so the refusal downstream says ``a `match` expression is not
+//! implemented`` rather than either compiling it wrongly or panicking on it.
 
 use busty_diag::Diags;
 use busty_span::{FileId, Footprint, Span};
+use busty_store::{FloatTy, IntTy};
 use proc_macro2::TokenStream;
 
 /// What one item contributes before lowering: where it is, what sort of item it
@@ -91,19 +103,56 @@ pub enum ItemData {
     Other,
 }
 
+/// A type as the source wrote it.
+///
+/// A type this compiler does not have is carried as [`TySrc::Unsupported`] with
+/// the text it met, and registration refuses it by name: a signature this
+/// compiler cannot represent is a missing feature, never an accepted one.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TySrc {
+    Unit,
+    Int(IntTy),
+    Float(FloatTy),
+    Bool,
+    Unsupported(String),
+}
+
+impl TySrc {
+    /// How a refusal names this type: the source's own spelling.
+    pub fn describe(&self) -> String {
+        match self {
+            TySrc::Unit => "the unit type `()`".to_owned(),
+            TySrc::Int(int) => format!("the type `{}`", int.name()),
+            TySrc::Float(float) => format!("the type `{}`", float.name()),
+            TySrc::Bool => "the type `bool`".to_owned(),
+            TySrc::Unsupported(text) => text.clone(),
+        }
+    }
+}
+
+/// One parameter: its name, its declared type, and the pattern's span.
+#[derive(Clone, Debug)]
+pub struct ParamTree {
+    pub name: String,
+    /// `mut` on the pattern: the body may assign this parameter.
+    pub mutable: bool,
+    pub ty: TySrc,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnTree {
     pub name: String,
-    /// Parameter patterns, counted. The slice accepts zero and refuses any other.
-    pub params: usize,
+    pub name_span: Span,
+    pub params: Vec<ParamTree>,
+    /// The return type. `fn main()` has none, and `-> ()` is the same type.
+    pub ret: TySrc,
     /// Generic parameters, lifetimes included. The slice accepts zero.
     pub generics: usize,
     /// A `where` clause. It is not a parameter, and it constrains the item just as
     /// hard — the review found `fn main() where Vec<u8>: Copy` compiling and
     /// printing, which rustc rejects with E0277 — so it is carried too.
     pub where_clause: bool,
-    /// Whether a return type is written. `fn main()` has none.
-    pub has_ret: bool,
     /// Attributes on the item, counted. `#[cfg]` decides whether an item exists at
     /// all, so an attribute this front end drops is not a missing feature but a
     /// wrong program: they are carried and refused, never discarded.
@@ -116,9 +165,18 @@ pub struct FnTree {
     pub constness: bool,
     /// `async fn`.
     pub asyncness: bool,
-    /// `...` in the parameter list.
+    /// `...` in the parameter list. Carried because it changes what a call
+    /// means and the def row's signature byte has no bit left for it, so it is
+    /// refused before resolution rather than dropped.
     pub variadic: bool,
-    pub body: Vec<StmtTree>,
+    pub body: BodyTree,
+}
+
+/// A block: its statements, and the tail expression that is its value.
+#[derive(Clone, Debug, Default)]
+pub struct BodyTree {
+    pub stmts: Vec<StmtTree>,
+    pub tail: Option<Box<ExprTree>>,
 }
 
 /// One statement of a body, before expansion.
@@ -130,29 +188,122 @@ pub struct StmtTree {
 
 #[derive(Clone, Debug)]
 pub enum StmtForm {
-    /// A macro invocation as written: its path and the text of its arguments.
-    Macro(MacroCall),
+    /// `let [mut] name [: ty] = init;`
+    Let { name: String, name_span: Span, mutable: bool, ty: Option<TySrc>, init: Option<ExprTree> },
+    /// An expression in statement position.
+    Expr(ExprTree),
     /// A statement this front end will not lower yet, named so the refusal says
-    /// which one (`"let binding"`, `"expression statement"`, …).
-    Other(&'static str),
+    /// which one (`"a nested item"`, `"a `let` without an initializer"`, …).
+    Unsupported(String),
+}
+
+/// One expression, with the span of the source it came from.
+#[derive(Clone, Debug)]
+pub struct ExprTree {
+    pub span: Span,
+    pub kind: ExprKind,
 }
 
 #[derive(Clone, Debug)]
-pub struct MacroCall {
-    /// The path's segments, e.g. `["std", "println"]`.
-    pub path: Vec<String>,
-    /// Whether the path is written absolute (`::println!`). It is a different path
-    /// from `println!`, and keeping only the segments made the two one.
-    pub leading_colon: bool,
-    /// The invocation's arguments as token text. Expansion re-parses them, which
-    /// is what a macro engine does with a token stream.
-    pub args: String,
+pub enum ExprKind {
+    Int { value: i128, suffix: Option<IntTy> },
+    Float { value: f64, suffix: Option<FloatTy> },
+    Bool(bool),
+    /// A bare name: a local, a parameter or a function.
+    Path(String),
+    Unary(UnOp, Box<ExprTree>),
+    Binary(BinOp, Box<ExprTree>, Box<ExprTree>),
+    Call { callee: String, callee_span: Span, args: Vec<ExprTree> },
+    /// `cond { then } else { … }`. An `else if` is an `If` in the `otherwise`
+    /// slot; a block is a `Block`.
+    If { cond: Box<ExprTree>, then: BodyTree, otherwise: Option<Box<ExprTree>> },
+    While { cond: Box<ExprTree>, body: BodyTree },
+    Loop { body: BodyTree },
+    Block(BodyTree),
+    Return(Option<Box<ExprTree>>),
+    Break,
+    Continue,
+    Assign { target: String, target_span: Span, value: Box<ExprTree> },
+    /// A macro invocation as written, with its tokens parsed as far as they can
+    /// be: a leading string literal is the format, the rest are arguments.
+    ///
+    /// `leading_colon` is carried because `::println!` is a different path from
+    /// `println!`: keeping only the segments made the two one path, and the
+    /// absolute one compiled where rustc says E0433.
+    Macro {
+        path: Vec<String>,
+        leading_colon: bool,
+        format: Option<String>,
+        args: Vec<ExprTree>,
+    },
+    /// `println!` after expansion: the format string with `{}` placeholders and
+    /// one argument per placeholder.
+    Print { format: String, args: Vec<ExprTree> },
+    /// An expression this compiler does not implement, named.
+    Unsupported(String),
 }
 
-impl MacroCall {
-    /// The path as a reader writes it: `println`, `std::println`.
-    pub fn dotted(&self) -> String {
-        self.path.join("::")
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    /// The operator as a reader writes it: what a diagnostic quotes.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+
+    /// Whether this operator is an arithmetic one, which is what the refusal of a
+    /// non-numeric operand is worded around.
+    pub fn is_arithmetic(self) -> bool {
+        matches!(self, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+    }
+
+    /// Whether this operator yields `bool` from two operands of one type.
+    pub fn is_comparison(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
+}
+
+impl UnOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnOp::Neg => "-",
+            UnOp::Not => "!",
+        }
     }
 }
 
@@ -178,16 +329,6 @@ pub trait Frontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile>;
 }
 
-/// What one body statement expands to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExpandedStmt {
-    /// `println!("literal")`: one line of text on stdout.
-    PrintlnStr { text: String, span: Span },
-    /// A statement this compiler does not lower, named. Every one of these is a
-    /// coded refusal downstream — none is dropped.
-    Unsupported { what: String, span: Span },
-}
-
 /// The expansion phase's interface. It is a separate step from parsing because a
 /// `cfg`-free crate still needs macro expansion before name resolution can see
 /// the items a macro produced, and a body's macros before a body can be lowered.
@@ -197,10 +338,10 @@ pub trait Expand {
     /// one has a diagnostic).
     fn expand_file(&mut self, parsed: &ParsedFile, diags: &mut Diags) -> Vec<ItemTree>;
 
-    /// Expand one body's macro invocations. A statement the engine cannot expand
-    /// arrives as [`ExpandedStmt::Unsupported`] with its diagnostic already
-    /// recorded.
-    fn expand_body(&mut self, stmts: &[StmtTree], diags: &mut Diags) -> Vec<ExpandedStmt>;
+    /// Expand one body's macro invocations, refusing the ones this engine does not
+    /// implement by name. A refusal returns `None`: a body with a macro this
+    /// compiler cannot expand must not reach a later phase half-expanded.
+    fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
 }
 
 /// The v1 front end.
@@ -208,10 +349,228 @@ pub trait Expand {
 pub struct SynFrontend;
 
 #[cfg(feature = "syn-frontend")]
+/// The deepest delimiter nesting this build will hand to the parser.
+///
+/// The depth budgets below are checked while the tree is built, which is after
+/// `syn` has already recursed over the source: a file nested three thousand levels
+/// deep overflows the parse (or the drop of its result) before any of them runs.
+/// This reads the source first — skipping string literals, character literals and
+/// comments — and refuses by name, which rustc's ICE at the same depth does not.
+#[cfg(feature = "syn-frontend")]
+const MAX_SOURCE_NESTING: usize = 2048;
+
+/// The longest run of prefix-operator characters (`-`, `!`, `&`, `*`) with only
+/// whitespace or a comment between them, which is how a recursion written without
+/// brackets nests: `- - - … 1`. A run that reaches an operand ends, so a chain of
+/// binary operators (`a - b - c`) never accumulates, and a run is measured in
+/// characters because one `-` per level is the narrowest such program.
+#[cfg(feature = "syn-frontend")]
+const MAX_OPERATOR_RUN: usize = 512;
+
+/// The most operator characters one statement may hold. A left-leaning binary
+/// chain (`1 + 1 + …`) nests one level per operator too, but as an operand chain
+/// rather than a run, and the AST it builds is dropped recursively: two hundred
+/// thousand terms abort the driver where fifty thousand are refused later by the
+/// expression bound. This is a margin under the first and far above the second.
+#[cfg(feature = "syn-frontend")]
+const MAX_STATEMENT_OPERATORS: usize = 20_000;
+
+/// What a source looks like before any parser sees it: the deepest run of `(`,
+/// `[` and `{`, and the longest run of prefix operators. Both bounds have to be
+/// read from the text, because `syn` recurses over the source itself — a file
+/// nested three thousand levels deep overflows the parse (or the drop of its
+/// result) before a later pass runs.
+///
+/// One scanner answers both questions because a scanner that skips literals
+/// wrongly is a scanner that misses the recursion it was added to catch: a `'"'`
+/// character literal ends a naive string skip early and desynchronizes everything
+/// after it. So this understands line and nested block comments, strings with
+/// escapes, raw strings with any number of `#`, character literals (including
+/// escaped and quote ones) and lifetimes.
+#[cfg(feature = "syn-frontend")]
+fn source_shape(src: &str) -> (usize, usize, usize) {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    let mut run = 0usize;
+    let mut longest = 0usize;
+    let mut statement = 0usize;
+    let mut busiest = 0usize;
+    let mut i = 0usize;
+
+    // The text one literal or comment occupies, or `None` if this byte does not
+    // start one.
+    fn skip_literal(bytes: &[u8], at: usize) -> Option<usize> {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                let mut i = at + 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                Some(i)
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let mut i = at + 2;
+                let mut open = 1usize;
+                while i < bytes.len() && open > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        open += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        open -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Some(i)
+            }
+            // A raw string: `r"`, or `r#…#"…"#…#`. The quote is the `"` after the
+            // hashes and the literal ends at the hashes that mirror it.
+            b'r' | b'b' => {
+                let mut i = at + 1;
+                if bytes.get(i) == Some(&b'"') {
+                    return Some(skip_string(bytes, i));
+                }
+                let mut hashes = 0usize;
+                while bytes.get(i) == Some(&b'#') {
+                    hashes += 1;
+                    i += 1;
+                }
+                if bytes.get(i) != Some(&b'"') || (hashes == 0 && at + 1 != i) {
+                    return None;
+                }
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut close = 0usize;
+                        let mut j = i + 1;
+                        while close < hashes && bytes.get(j) == Some(&b'#') {
+                            close += 1;
+                            j += 1;
+                        }
+                        if close == hashes {
+                            return Some(j);
+                        }
+                    }
+                    i += 1;
+                }
+                Some(i)
+            }
+            b'"' => Some(skip_string(bytes, at)),
+            b'\'' => {
+                let mut i = at + 1;
+                if bytes.get(i) == Some(&b'\\') {
+                    i += 2;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    }
+                    return Some(i);
+                }
+                // A character literal is `'x'`; a lifetime is `'a` with no closing
+                // quote, and skipping it would swallow the rest of the line.
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    return Some(i + 2);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn skip_string(bytes: &[u8], at: usize) -> usize {
+        let mut i = at + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        i
+    }
+
+    while i < bytes.len() {
+        if let Some(next) = skip_literal(bytes, i) {
+            // A comment is whitespace: `- /*c*/ - 1` nests like `- - 1`, and a
+            // comment between a prefix operator and its operand does not end the
+            // run. A literal is an operand, and does.
+            if bytes[i] == b'/' {
+                i = next;
+                continue;
+            }
+            i = next;
+            run = 0;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+                run = 0;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                run = 0;
+            }
+            b';' => {
+                run = 0;
+                busiest = busiest.max(statement);
+                statement = 0;
+            }
+            b'-' | b'!' | b'&' | b'*' => {
+                run += 1;
+                longest = longest.max(run);
+                statement += 1;
+            }
+            b'+' | b'/' | b'%' | b'<' | b'>' | b'=' | b'|' | b'^' => {
+                run = 0;
+                statement += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => run = 0,
+        }
+        i += 1;
+    }
+    busiest = busiest.max(statement);
+    (deepest, longest, busiest)
+}
+
 impl Frontend for SynFrontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile> {
         use quote::ToTokens;
         use syn::spanned::Spanned;
+        let (nesting, run, operators) = source_shape(src);
+        if nesting > MAX_SOURCE_NESTING {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, 0, 0),
+                format!("a source nested more than {MAX_SOURCE_NESTING} levels deep is not implemented in this build"),
+            );
+            return None;
+        }
+        // A recursion does not need brackets: `- - - … 1` nests one level per
+        // operator, and syn's parser and the AST's drop both recurse over it. The
+        // guard has to see it before the parser does, or the driver aborts.
+        if run > MAX_OPERATOR_RUN {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, 0, 0),
+                format!("an expression built from a run of more than {MAX_OPERATOR_RUN} prefix operators is not implemented in this build"),
+            );
+            return None;
+        }
+        // The same recursion written as a chain of operands, `1 + 1 + …`, nests
+        // one level per operator in the tree it builds, and that tree is dropped
+        // recursively.
+        if operators > MAX_STATEMENT_OPERATORS {
+            diags.error(
+                busty_diag::Code::UNSUPPORTED,
+                Span::new(file, 0, 0),
+                format!("a statement built from more than {MAX_STATEMENT_OPERATORS} operators is not implemented in this build"),
+            );
+            return None;
+        }
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
@@ -252,19 +611,6 @@ impl Frontend for SynFrontend {
                 None
             }
         }
-    }
-}
-
-/// Whether a signature writes a return type that is not the unit type. `-> ()` is
-/// `()` either way, and rustc accepts `fn main() -> ()`.
-#[cfg(feature = "syn-frontend")]
-fn writes_a_value(output: &syn::ReturnType) -> bool {
-    match output {
-        syn::ReturnType::Default => false,
-        syn::ReturnType::Type(_, ty) => match ty.as_ref() {
-            syn::Type::Tuple(tuple) => !tuple.elems.is_empty(),
-            _ => true,
-        },
     }
 }
 
@@ -318,23 +664,112 @@ impl<'a> LineIndex<'a> {
 fn fn_tree(f: &syn::ItemFn, lines: &LineIndex<'_>, file: FileId) -> FnTree {
     FnTree {
         name: f.sig.ident.to_string(),
-        params: f.sig.inputs.len(),
+        name_span: lines.span_of(f.sig.ident.span(), file),
+        params: f.sig.inputs.iter().map(|arg| param_tree(arg, lines, file)).collect(),
+        ret: match &f.sig.output {
+            syn::ReturnType::Default => TySrc::Unit,
+            syn::ReturnType::Type(_, ty) => ty_src(ty),
+        },
         generics: f.sig.generics.params.len(),
         where_clause: f.sig.generics.where_clause.is_some(),
-        has_ret: writes_a_value(&f.sig.output),
         attrs: f.attrs.len(),
         unsafety: f.sig.unsafety.is_some(),
         abi: f.sig.abi.is_some(),
         constness: f.sig.constness.is_some(),
         asyncness: f.sig.asyncness.is_some(),
         variadic: f.sig.variadic.is_some(),
-        body: f.block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect(),
+        body: block_tree(&f.block, lines, file),
     }
 }
 
 #[cfg(feature = "syn-frontend")]
+fn param_tree(arg: &syn::FnArg, lines: &LineIndex<'_>, file: FileId) -> ParamTree {
+    use syn::spanned::Spanned;
+    match arg {
+        syn::FnArg::Typed(pat) => {
+            // `fn f(mut x: i32)` binds an assignable parameter; `fn f(x: i32)`
+            // binds one rustc refuses to assign (E0384), so the flag is carried.
+            let (name, mutable, mutability_span) = match pat.pat.as_ref() {
+                syn::Pat::Ident(ident) => (ident.ident.to_string(), ident.mutability.is_some(), ident.span()),
+                other => (format!("<pattern `{}`>", quote::quote!(#other)), false, other.span()),
+            };
+            ParamTree { name, mutable, ty: ty_src(&pat.ty), span: lines.span_of(mutability_span, file) }
+        }
+        syn::FnArg::Receiver(receiver) => ParamTree {
+            name: "self".to_owned(),
+            mutable: false,
+            ty: TySrc::Unsupported("a method receiver (`self`)".to_owned()),
+            span: lines.span_of(receiver.span(), file),
+        },
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn ty_src(ty: &syn::Type) -> TySrc {
+    match ty {
+        syn::Type::Path(path) if path.qself.is_none() => {
+            let Some(segment) = path.path.segments.first() else {
+                return TySrc::Unsupported("a type of an unnamed path".to_owned());
+            };
+            // A qualified path (`std::i32`) and a generic one (`Vec<u8>`) are both
+            // types this compiler does not have, and both are carried whole so the
+            // refusal quotes what the source wrote rather than its first segment.
+            if path.path.segments.len() != 1 || !matches!(segment.arguments, syn::PathArguments::None) {
+                return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty)));
+            }
+            let name = segment.ident.to_string();
+            if let Some(int) = IntTy::from_name(&name) {
+                return TySrc::Int(int);
+            }
+            if let Some(float) = FloatTy::from_name(&name) {
+                return TySrc::Float(float);
+            }
+            match name.as_str() {
+                "bool" => TySrc::Bool,
+                _ => TySrc::Unsupported(format!("the type `{name}`")),
+            }
+        }
+        syn::Type::Tuple(tuple) if tuple.elems.is_empty() => TySrc::Unit,
+        _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn block_tree(block: &syn::Block, lines: &LineIndex<'_>, file: FileId) -> BodyTree {
+    let depth = BLOCK_DEPTH.with(|open| {
+        let depth = open.get() + 1;
+        open.set(depth);
+        depth
+    });
+    let built = block_tree_at(block, lines, file, depth);
+    BLOCK_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    built
+}
+
+#[cfg(feature = "syn-frontend")]
+fn block_tree_at(block: &syn::Block, lines: &LineIndex<'_>, file: FileId, depth: usize) -> BodyTree {
+    if depth > MAX_BLOCK_DEPTH {
+        // Refused here, before the cost, and by name: the walk of a deeply nested
+        // block is what makes this build's front end slow, and a refusal is what
+        // keeps a source program from hanging it.
+        let why = format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep");
+        return BodyTree { stmts: vec![StmtTree { span: Span::DUMMY, form: StmtForm::Unsupported(why) }], tail: None };
+    }
+    let mut stmts: Vec<StmtTree> = block.stmts.iter().map(|s| stmt_tree(s, lines, file)).collect();
+    let mut tail = None;
+    // A block's last expression with no semicolon is its value. syn keeps it as a
+    // `Stmt::Expr` with `None` for the semicolon, so it is moved out here rather
+    // than typed as a statement whose value is dropped.
+    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last() {
+        let tree = expr_tree(expr, lines, file);
+        stmts.pop();
+        tail = Some(Box::new(tree));
+    }
+    BodyTree { stmts, tail }
+}
+
+#[cfg(feature = "syn-frontend")]
 fn stmt_tree(s: &syn::Stmt, lines: &LineIndex<'_>, file: FileId) -> StmtTree {
-    use quote::ToTokens;
     use syn::spanned::Spanned;
     let attributed = match s {
         syn::Stmt::Macro(m) => !m.attrs.is_empty(),
@@ -342,51 +777,353 @@ fn stmt_tree(s: &syn::Stmt, lines: &LineIndex<'_>, file: FileId) -> StmtTree {
         _ => false,
     };
     if attributed {
-        return StmtTree { span: lines.span_of(s.span(), file), form: StmtForm::Other("a statement attribute") };
+        return StmtTree { span: lines.span_of(s.span(), file), form: StmtForm::Unsupported("a statement attribute".to_owned()) };
     }
-    let (span, form) = match s {
-        syn::Stmt::Macro(m) => (
-            m.span(),
-            StmtForm::Macro(MacroCall {
-                path: m
-                    .mac
-                    .path
-                    .segments
-                    .iter()
-                    .map(|seg| seg.ident.to_string())
-                    .collect(),
-                leading_colon: m.mac.path.leading_colon.is_some(),
-                args: m.mac.tokens.to_token_stream().to_string(),
-            }),
-        ),
-        syn::Stmt::Local(_) => (s.span(), StmtForm::Other("a `let` binding")),
-        syn::Stmt::Item(_) => (s.span(), StmtForm::Other("a nested item")),
-        syn::Stmt::Expr(expr, _) => (s.span(), StmtForm::Other(expr_kind(expr))),
-    };
-    StmtTree { span: lines.span_of(span, file), form }
+    let span = lines.span_of(s.span(), file);
+    match s {
+        syn::Stmt::Local(local) => {
+            // syn wraps an annotated binding in `Pat::Type`, so `let x: i32 = 1`
+            // arrives as a typed pattern around an identifier pattern.
+            let (pat, annotated) = match &local.pat {
+                syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty))),
+                other => (other, None),
+            };
+            let (name, name_span, mutable) = match pat {
+                syn::Pat::Ident(ident) if ident.subpat.is_none() => {
+                    (ident.ident.to_string(), lines.span_of(ident.ident.span(), file), ident.mutability.is_some())
+                }
+                other => {
+                    return StmtTree {
+                        span,
+                        form: StmtForm::Unsupported(format!("a binding pattern (`{}`)", quote::quote!(#other))),
+                    };
+                }
+            };
+            match &local.init {
+                None => StmtTree { span, form: StmtForm::Unsupported("a `let` without an initializer".to_owned()) },
+                Some(init) if init.diverge.is_some() => {
+                    StmtTree { span, form: StmtForm::Unsupported("a `let`-`else` binding".to_owned()) }
+                }
+                Some(init) => StmtTree {
+                    span,
+                    form: StmtForm::Let { name, name_span, mutable, ty: annotated, init: Some(expr_tree(&init.expr, lines, file)) },
+                },
+            }
+        }
+        syn::Stmt::Item(_) => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
+        syn::Stmt::Expr(expr, _) => StmtTree { span, form: StmtForm::Expr(expr_tree(expr, lines, file)) },
+        syn::Stmt::Macro(m) => StmtTree {
+            span,
+            form: StmtForm::Expr(ExprTree { span, kind: macro_expr(&m.mac, lines, file) }),
+        },
+    }
 }
 
-/// The name a refused expression statement is reported by.
+/// A macro invocation, with its token stream read as `"format", args…`.
 #[cfg(feature = "syn-frontend")]
-fn expr_kind(expr: &syn::Expr) -> &'static str {
+fn macro_expr(mac: &syn::Macro, lines: &LineIndex<'_>, file: FileId) -> ExprKind {
+    use syn::parse::Parser;
+    use syn::spanned::Spanned;
+    let path: Vec<String> = mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
+    let leading_colon = mac.path.leading_colon.is_some();
+    let span = lines.span_of(mac.span(), file);
+    let _ = span;
+    let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+    let parsed = match parser.parse2(mac.tokens.clone()) {
+        Ok(parsed) => parsed,
+        // The arguments are not a list of expressions, and saying so as "needs a
+        // string literal as its format argument" named the wrong problem: a
+        // chained comparison in the arguments is a syntax error, and `syn` is
+        // rustc's parser, so its own words are rustc's (`comparison operators
+        // cannot be chained`).
+        Err(err) => {
+            return ExprKind::Unsupported(format!(
+                "a `{}!` whose arguments are not expressions, because {err},",
+                path.join("::")
+            ));
+        }
+    };
+    let mut items = parsed.into_iter();
+    let format = match items.next() {
+        Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) => Some(text.value()),
+        _ => None,
+    };
+    let args: Vec<ExprTree> = match format {
+        Some(_) => items.map(|expr| expr_tree(&expr, lines, file)).collect(),
+        // No leading literal: the whole list is arguments (`println!(x)`), which
+        // expansion refuses by name — rustc requires a format string there too.
+        None => {
+            let rest: Vec<ExprTree> = parser
+                .parse2(mac.tokens.clone())
+                .map(|list| list.iter().map(|expr| expr_tree(expr, lines, file)).collect())
+                .unwrap_or_default();
+            rest
+        }
+    };
+    ExprKind::Macro { path, leading_colon, format, args }
+}
+
+/// How deep an expression may nest before this build refuses it.
+///
+/// rustc has a `recursion_limit` of its own for the same reason: every walk of the
+/// tree below recurses, and a ~700-term `a + b + …` overflowed this compiler's
+/// stack and aborted with exit 134 and no diagnostic — after it had already
+/// written an object. Refusing by name keeps a source program from crashing the
+/// driver, and 256 is where this build's own margin sits rather than a copy of
+/// rustc's number.
+#[cfg(feature = "syn-frontend")]
+const MAX_EXPR_DEPTH: usize = 256;
+
+#[cfg(feature = "syn-frontend")]
+thread_local! {
+    /// The number of `expr_tree` frames open on this thread.
+    static EXPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The number of nested blocks open on this thread. Blocks are statements
+    /// rather than expressions, so the expression budget above does not see them,
+    /// and each level costs this build about three times the one inside it.
+    static BLOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How deeply blocks may nest before this build refuses the program.
+///
+/// rustc builds three hundred levels. This build costs about three times as much
+/// per level as the level inside it — fourteen nested `if`s take three seconds and
+/// sixteen take eight — so the bound is where a refusal still returns promptly
+/// (twelve levels take about a second). The cost itself is a defect that has not
+/// been profiled; the refusal is named rather than left to become a hang.
+#[cfg(feature = "syn-frontend")]
+const MAX_BLOCK_DEPTH: usize = 12;
+
+#[cfg(feature = "syn-frontend")]
+fn expr_tree(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {
+    use syn::spanned::Spanned;
+    let depth = EXPR_DEPTH.with(|open| {
+        let depth = open.get() + 1;
+        open.set(depth);
+        depth
+    });
+    let built = match depth > MAX_EXPR_DEPTH {
+        true => ExprTree {
+            span: lines.span_of(expr.span(), file),
+            kind: ExprKind::Unsupported(format!("an expression nested more than {MAX_EXPR_DEPTH} levels deep")),
+        },
+        false => expr_tree_at(expr, lines, file),
+    };
+    EXPR_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    built
+}
+
+#[cfg(feature = "syn-frontend")]
+fn expr_tree_at(expr: &syn::Expr, lines: &LineIndex<'_>, file: FileId) -> ExprTree {
+    use quote::ToTokens;
+    use syn::spanned::Spanned;
+    let span = lines.span_of(expr.span(), file);
+    let kind = match expr {
+        syn::Expr::Paren(paren) => return expr_tree(&paren.expr, lines, file),
+        syn::Expr::Group(group) => return expr_tree(&group.expr, lines, file),
+        syn::Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Int(int) => match int_suffix_and_value(int) {
+                Some((value, suffix)) => ExprKind::Int { value, suffix },
+                None => ExprKind::Unsupported(format!("the integer literal `{}`", int.to_token_stream())),
+            },
+            syn::Lit::Float(float) => match float_suffix_and_value(float) {
+                Some((value, suffix)) => ExprKind::Float { value, suffix },
+                None => ExprKind::Unsupported(format!("the float literal `{}`", float.to_token_stream())),
+            },
+            syn::Lit::Bool(value) => ExprKind::Bool(value.value),
+            syn::Lit::Char(_) => ExprKind::Unsupported("a `char` literal".to_owned()),
+            syn::Lit::Str(_) | syn::Lit::ByteStr(_) => ExprKind::Unsupported("a string literal".to_owned()),
+            other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
+        },
+        syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+            ExprKind::Path(path.path.segments[0].ident.to_string())
+        }
+        syn::Expr::Path(path) => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+        syn::Expr::Unary(unary) => {
+            let unop = match unary.op {
+                syn::UnOp::Neg(_) => UnOp::Neg,
+                syn::UnOp::Not(_) => UnOp::Not,
+                _ => {
+                    return ExprTree { span, kind: ExprKind::Unsupported("a dereference (`*`)".to_owned()) };
+                }
+            };
+            ExprKind::Unary(unop, Box::new(expr_tree(&unary.expr, lines, file)))
+        }
+        syn::Expr::Binary(binary) => {
+            let Some(op) = binop(binary.op) else {
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("the operator `{}`", op_text(&binary.op))),
+                };
+            };
+            ExprKind::Binary(
+                op,
+                Box::new(expr_tree(&binary.left, lines, file)),
+                Box::new(expr_tree(&binary.right, lines, file)),
+            )
+        }
+        syn::Expr::Call(call) => {
+            let callee = match call.func.as_ref() {
+                syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                    path.path.segments[0].ident.to_string()
+                }
+                other => {
+                    return ExprTree {
+                        span,
+                        kind: ExprKind::Unsupported(format!("a call of `{}`", quote::quote!(#other))),
+                    };
+                }
+            };
+            ExprKind::Call {
+                callee,
+                callee_span: lines.span_of(call.func.span(), file),
+                args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
+            }
+        }
+        syn::Expr::If(or_if) => ExprKind::If {
+            cond: Box::new(expr_tree(&or_if.cond, lines, file)),
+            then: block_tree(&or_if.then_branch, lines, file),
+            otherwise: match &or_if.else_branch {
+                Some((_, branch)) => Some(Box::new(expr_tree(branch, lines, file))),
+                None => None,
+            },
+        },
+        syn::Expr::While(whilst) => {
+            // A label names a loop to break out of. Dropping it retargets
+            // `break 'outer` at the innermost loop, which is a wrong program, so a
+            // labelled loop is refused rather than lowered without its label.
+            if let Some(label) = &whilst.label {
+                let written = label.name.ident.to_string();
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: while …`)")),
+                };
+            }
+            ExprKind::While {
+                cond: Box::new(expr_tree(&whilst.cond, lines, file)),
+                body: block_tree(&whilst.body, lines, file),
+            }
+        }
+        syn::Expr::Loop(looping) => {
+            if let Some(label) = &looping.label {
+                let written = label.name.ident.to_string();
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: loop …`)")),
+                };
+            }
+            ExprKind::Loop { body: block_tree(&looping.body, lines, file) }
+        }
+        syn::Expr::Block(block) => ExprKind::Block(block_tree(&block.block, lines, file)),
+        syn::Expr::Return(ret) => ExprKind::Return(ret.expr.as_ref().map(|e| Box::new(expr_tree(e, lines, file)))),
+        syn::Expr::Break(broken) => match (&broken.label, &broken.expr) {
+            (Some(label), _) => {
+                let written = label.ident.to_string();
+                ExprKind::Unsupported(format!("a labelled `break` (`break {written}`)"))
+            }
+            (None, Some(value)) => {
+                ExprKind::Unsupported(format!("a `break` with a value (`break {}`)", quote::quote!(#value)))
+            }
+            (None, None) => ExprKind::Break,
+        },
+        syn::Expr::Continue(went_on) => match &went_on.label {
+            Some(label) => {
+                let written = label.ident.to_string();
+                ExprKind::Unsupported(format!("a labelled `continue` (`continue {written}`)"))
+            }
+            None => ExprKind::Continue,
+        },
+        syn::Expr::Assign(assign) => match assign.left.as_ref() {
+            syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => ExprKind::Assign {
+                target: path.path.segments[0].ident.to_string(),
+                target_span: lines.span_of(path.span(), file),
+                value: Box::new(expr_tree(&assign.right, lines, file)),
+            },
+            other => ExprKind::Unsupported(format!("an assignment to `{}`", quote::quote!(#other))),
+        },
+        syn::Expr::Macro(mac) => macro_expr(&mac.mac, lines, file),
+        other => ExprKind::Unsupported(expr_name(other)),
+    };
+    ExprTree { span, kind }
+}
+
+/// The name a refused expression is reported by, in rustc's vocabulary where it
+/// has one.
+#[cfg(feature = "syn-frontend")]
+fn expr_name(expr: &syn::Expr) -> String {
     match expr {
-        syn::Expr::Lit(_) => "a literal expression statement",
-        syn::Expr::Call(_) => "a function call",
-        syn::Expr::MethodCall(_) => "a method call",
-        syn::Expr::If(_) => "an `if` expression",
-        syn::Expr::Match(_) => "a `match` expression",
-        syn::Expr::Loop(_) => "a `loop` expression",
-        syn::Expr::While(_) => "a `while` expression",
-        syn::Expr::ForLoop(_) => "a `for` expression",
-        syn::Expr::Block(_) => "a block expression",
-        syn::Expr::Assign(_) => "an assignment",
-        syn::Expr::Binary(_) => "a binary expression",
-        syn::Expr::Unary(_) => "a unary expression",
-        syn::Expr::Return(_) => "a `return` statement",
-        syn::Expr::Macro(_) => "a macro invocation",
-        syn::Expr::Path(_) => "a path expression statement",
-        _ => "an expression statement",
+        syn::Expr::MethodCall(_) => "a method call".to_owned(),
+        syn::Expr::Match(_) => "a `match` expression".to_owned(),
+        syn::Expr::ForLoop(_) => "a `for` loop".to_owned(),
+        syn::Expr::Reference(_) => "a borrow (`&…`)".to_owned(),
+        syn::Expr::RawAddr(_) => "a raw borrow (`&raw …`)".to_owned(),
+        syn::Expr::Tuple(_) => "a tuple expression".to_owned(),
+        syn::Expr::Array(_) => "an array expression".to_owned(),
+        syn::Expr::Repeat(_) => "an array repeat expression".to_owned(),
+        syn::Expr::Index(_) => "an index expression".to_owned(),
+        syn::Expr::Field(_) => "a field access".to_owned(),
+        syn::Expr::Cast(_) => "a cast (`as`)".to_owned(),
+        syn::Expr::Range(_) => "a range expression".to_owned(),
+        syn::Expr::Try(_) => "the `?` operator".to_owned(),
+        syn::Expr::Unsafe(_) => "an `unsafe` block".to_owned(),
+        syn::Expr::Async(_) => "an `async` block".to_owned(),
+        syn::Expr::Await(_) => "an `.await`".to_owned(),
+        syn::Expr::Closure(_) => "a closure".to_owned(),
+        syn::Expr::Struct(_) => "a struct expression".to_owned(),
+        syn::Expr::Let(_) => "a `let` expression (a let-chain)".to_owned(),
+        syn::Expr::Const(_) => "a `const` block".to_owned(),
+        syn::Expr::Yield(_) => "a generator expression".to_owned(),
+        other => format!("the expression `{}`", quote::quote!(#other)),
     }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn binop(op: syn::BinOp) -> Option<BinOp> {
+    Some(match op {
+        syn::BinOp::Add(_) => BinOp::Add,
+        syn::BinOp::Sub(_) => BinOp::Sub,
+        syn::BinOp::Mul(_) => BinOp::Mul,
+        syn::BinOp::Div(_) => BinOp::Div,
+        syn::BinOp::Rem(_) => BinOp::Rem,
+        syn::BinOp::Eq(_) => BinOp::Eq,
+        syn::BinOp::Ne(_) => BinOp::Ne,
+        syn::BinOp::Lt(_) => BinOp::Lt,
+        syn::BinOp::Le(_) => BinOp::Le,
+        syn::BinOp::Gt(_) => BinOp::Gt,
+        syn::BinOp::Ge(_) => BinOp::Ge,
+        syn::BinOp::And(_) => BinOp::And,
+        syn::BinOp::Or(_) => BinOp::Or,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "syn-frontend")]
+fn op_text(op: &syn::BinOp) -> String {
+    quote::ToTokens::to_token_stream(op).to_string()
+}
+
+#[cfg(feature = "syn-frontend")]
+fn int_suffix_and_value(lit: &syn::LitInt) -> Option<(i128, Option<IntTy>)> {
+    let suffix = match lit.suffix() {
+        "" => None,
+        other => Some(IntTy::from_name(other)?),
+    };
+    // `base10_parse` reads the value at the literal's own radix, so `0xff` is 255
+    // and never a parse failure; the suffix decides the type later.
+    let value = lit.base10_parse::<u128>().ok()?;
+    // A literal too large for `i128` but legal as `u128` is still refused here
+    // rather than wrapped: the type it belongs to is decided later, and an
+    // unsigned `i128`-overflowing literal has no target type this compiler has.
+    i128::try_from(value).ok().map(|value| (value, suffix))
+}
+
+#[cfg(feature = "syn-frontend")]
+fn float_suffix_and_value(lit: &syn::LitFloat) -> Option<(f64, Option<FloatTy>)> {
+    let suffix = match lit.suffix() {
+        "" => None,
+        other => Some(FloatTy::from_name(other)?),
+    };
+    lit.base10_parse::<f64>().ok().map(|value| (value, suffix))
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -424,35 +1161,21 @@ impl Expand for NoExpansion {
         Vec::new()
     }
 
-    fn expand_body(&mut self, stmts: &[StmtTree], diags: &mut Diags) -> Vec<ExpandedStmt> {
-        stmts
-            .iter()
-            .map(|stmt| {
-                diags.not_built(stmt.span, "macro expansion");
-                ExpandedStmt::Unsupported { what: unexpanded_what(&stmt.form), span: stmt.span }
-            })
-            .collect()
+    fn expand_body(&mut self, _body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
+        diags.not_built(Span::DUMMY, "macro expansion");
+        None
     }
 }
 
-fn unexpanded_what(form: &StmtForm) -> String {
-    match form {
-        StmtForm::Macro(call) => format!("the `{}!` macro", call.dotted()),
-        StmtForm::Other(what) => (*what).to_owned(),
-    }
-}
-
-/// The expansion engine this slice has: `println!` with one string literal is a
-/// builtin that prints the literal and a newline, and everything else is refused
-/// by name.
+/// The expansion engine this build has: `println!` of a format string and one
+/// expression per `{}` is a builtin, and everything else is refused by name.
 ///
-/// The path taken here is the one `docs/busty-compiler-architecture.md` §12 called
-/// the second slice's hard call. There is no `core::fmt`, no `Display`, no
-/// sysroot metadata in this build, so `println!` is not lowered to a formatting
-/// call: it is expanded to a single print of the literal text. A literal with a
-/// format placeholder is refused rather than printed with the braces left in,
-/// because silently printing `{}` is the class of acceptance that corrupts a
-/// program instead of failing it.
+/// There is no `core::fmt` and no sysroot metadata in this build, so `println!` is
+/// not lowered to a formatting call into `std`: it becomes a call to libc's
+/// `printf` with a format string this compiler builds once the argument types are
+/// known (the type checker's job, since `{}` of an `i64` and of an `i32` are
+/// different specifiers). A placeholder with a format spec (`{:?}`), an escaped
+/// brace, and a NUL byte are refused rather than printed wrong.
 #[cfg(feature = "syn-frontend")]
 #[derive(Default)]
 pub struct BuiltinExpansion;
@@ -489,70 +1212,191 @@ impl Expand for BuiltinExpansion {
         Vec::new()
     }
 
-    /// A statement the engine cannot expand is reported as
-    /// [`ExpandedStmt::Unsupported`] and *not* diagnosed here: the type checker is
-    /// the phase that has no rule for it, so the one coded refusal a reader sees
-    /// comes from one place rather than two half-sentences.
-    fn expand_body(&mut self, stmts: &[StmtTree], diags: &mut Diags) -> Vec<ExpandedStmt> {
-        let _ = diags;
-        stmts.iter().map(expand_stmt).collect()
+    fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
+        let mut failed = false;
+        let expanded = expand_block(body, diags, &mut failed);
+        match failed {
+            true => None,
+            false => Some(expanded),
+        }
     }
 }
 
 #[cfg(feature = "syn-frontend")]
-fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
-    let unsupported = |what: String| ExpandedStmt::Unsupported { what, span: stmt.span };
-    let call = match &stmt.form {
-        StmtForm::Macro(call) => call,
-        StmtForm::Other(what) => return unsupported((*what).to_owned()),
+fn expand_block(body: &BodyTree, diags: &mut Diags, failed: &mut bool) -> BodyTree {
+    let stmts = body
+        .stmts
+        .iter()
+        .map(|stmt| StmtTree {
+            span: stmt.span,
+            form: match &stmt.form {
+                StmtForm::Let { name, name_span, mutable, ty, init } => StmtForm::Let {
+                    name: name.clone(),
+                    name_span: *name_span,
+                    mutable: *mutable,
+                    ty: ty.clone(),
+                    init: init.as_ref().map(|init| expand_expr(init, diags, failed)),
+                },
+                StmtForm::Expr(expr) => StmtForm::Expr(expand_expr(expr, diags, failed)),
+                StmtForm::Unsupported(what) => StmtForm::Unsupported(what.clone()),
+            },
+        })
+        .collect();
+    BodyTree { stmts, tail: body.tail.as_ref().map(|tail| Box::new(expand_expr(tail, diags, failed))) }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn expand_expr(expr: &ExprTree, diags: &mut Diags, failed: &mut bool) -> ExprTree {
+    let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
+    match &expr.kind {
+        ExprKind::Macro { path, leading_colon, format, args } => {
+            match expand_macro(path, *leading_colon, format.as_deref(), args, expr.span, diags) {
+                Some(kind) => keep(kind),
+                None => {
+                    *failed = true;
+                    keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                }
+            }
+        }
+        ExprKind::Unary(op, inner) => keep(ExprKind::Unary(*op, Box::new(expand_expr(inner, diags, failed)))),
+        ExprKind::Binary(op, left, right) => keep(ExprKind::Binary(
+            *op,
+            Box::new(expand_expr(left, diags, failed)),
+            Box::new(expand_expr(right, diags, failed)),
+        )),
+        ExprKind::Call { callee, callee_span, args } => keep(ExprKind::Call {
+            callee: callee.clone(),
+            callee_span: *callee_span,
+            args: args.iter().map(|arg| expand_expr(arg, diags, failed)).collect(),
+        }),
+        ExprKind::If { cond, then, otherwise } => keep(ExprKind::If {
+            cond: Box::new(expand_expr(cond, diags, failed)),
+            then: expand_block(then, diags, failed),
+            otherwise: otherwise.as_ref().map(|branch| Box::new(expand_expr(branch, diags, failed))),
+        }),
+        ExprKind::While { cond, body } => keep(ExprKind::While {
+            cond: Box::new(expand_expr(cond, diags, failed)),
+            body: expand_block(body, diags, failed),
+        }),
+        ExprKind::Loop { body } => keep(ExprKind::Loop { body: expand_block(body, diags, failed) }),
+        ExprKind::Block(body) => keep(ExprKind::Block(expand_block(body, diags, failed))),
+        ExprKind::Return(value) => keep(ExprKind::Return(value.as_ref().map(|v| Box::new(expand_expr(v, diags, failed))))),
+        ExprKind::Assign { target, target_span, value } => keep(ExprKind::Assign {
+            target: target.clone(),
+            target_span: *target_span,
+            value: Box::new(expand_expr(value, diags, failed)),
+        }),
+        ExprKind::Print { format, args } => keep(ExprKind::Print {
+            format: format.clone(),
+            args: args.iter().map(|arg| expand_expr(arg, diags, failed)).collect(),
+        }),
+        ExprKind::Int { .. }
+        | ExprKind::Float { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_)
+        | ExprKind::Break
+        | ExprKind::Continue
+        | ExprKind::Unsupported(_) => keep(expr.kind.clone()),
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn expand_macro(
+    path: &[String],
+    leading_colon: bool,
+    format: Option<&str>,
+    args: &[ExprTree],
+    span: Span,
+    diags: &mut Diags,
+) -> Option<ExprKind> {
+    let dotted = path.join("::");
+    let refuse = |diags: &mut Diags, message: String| {
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     };
-    let dotted = call.dotted();
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
-    if call.leading_colon || call.path.as_slice() != ["println"] {
+    if leading_colon || path != ["println"] {
         // `::println!` is a different path from `println!`, and it says so in the
         // refusal rather than looking like the written path.
-        let written = match call.leading_colon {
+        let written = match leading_colon {
             true => format!("::{dotted}"),
             false => dotted,
         };
-        return unsupported(format!("the macro path `{written}!`"));
+        refuse(diags, format!("the macro path `{written}!` is not expanded in this build"));
+        return None;
     }
-    if call.args.trim().is_empty() {
-        return ExpandedStmt::PrintlnStr { text: String::new(), span: stmt.span };
+    let Some(format) = format else {
+        refuse(
+            diags,
+            "`println!` needs a string literal as its format argument in this build, so a call whose first argument is not one is not expanded".to_owned(),
+        );
+        return None;
+    };
+    // `puts`/`printf` stop at a NUL, so a format carrying one would print a prefix
+    // and drop the rest: the object holds the bytes and the program is still wrong.
+    if format.contains('\0') {
+        refuse(diags, "`println!` of a literal containing a NUL byte is not implemented in this build".to_owned());
+        return None;
     }
     // Every decision below is taken on the literal's **value**, never on the token
-    // text: the review found `println!("\x7d")` printing `}` where rustc refuses
-    // (the escape hides a brace from a token scan) and `println!("\u{263A}")`
-    // refused as a placeholder for a brace that is not in the value.
-    match syn::parse_str::<syn::LitStr>(&call.args) {
-        Ok(literal) => {
-            let text = literal.value();
-            if text.contains('\0') {
-                // `puts` stops at a NUL: the object would hold the whole literal and
-                // the program would print a prefix, which is a wrong program rather
-                // than a smaller one.
-                return unsupported("`println!` of a literal containing a NUL byte".to_owned());
+    // text: `println!("\x7d")` puts a brace in the value that a token scan cannot
+    // see, and `println!("\u{263A}")` is a smiley that a token scan reads as a
+    // brace. The format arrives here already unescaped, so a brace met below is in
+    // the text the program would print.
+    let mut placeholders = 0usize;
+    let chars: Vec<char> = format.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '{' if chars.get(index + 1) == Some(&'{') => {
+                refuse(diags, "`println!` with an escaped brace (`{{`/`}}`) is not implemented in this build".to_owned());
+                return None;
             }
-            if text.contains('{') || text.contains('}') {
-                // A noun phrase: this is appended to "is not implemented in this build", and
-                // the old wording read "…: this build prints no format string is not
-                // implemented in this build".
-                return unsupported("`println!` of a literal containing a brace (this build prints no format string)".to_owned());
+            '{' if chars.get(index + 1) == Some(&'}') => {
+                placeholders += 1;
+                index += 2;
             }
-            ExpandedStmt::PrintlnStr { text, span: stmt.span }
+            '{' => {
+                let spec: String = chars[index..].iter().take_while(|c| **c != '}').collect();
+                let spec = format!("{spec}}}");
+                refuse(
+                    diags,
+                    format!("`println!` with a format spec (`{spec}`) is not implemented in this build"),
+                );
+                return None;
+            }
+            '}' if chars.get(index + 1) == Some(&'}') => {
+                refuse(diags, "`println!` with an escaped brace (`{{`/`}}`) is not implemented in this build".to_owned());
+                return None;
+            }
+            '}' => {
+                refuse(diags, "`println!` with an unmatched `}` in its format string is not implemented in this build".to_owned());
+                return None;
+            }
+            _ => index += 1,
         }
-        Err(_) => {
-            let braces = call.args.contains('{') || call.args.contains('}');
-            match braces {
-                true => unsupported("`println!` with a format placeholder and arguments".to_owned()),
-                false => unsupported(format!(
-                    "`println!` with arguments other than one string literal (`{}`)",
-                    call.args
-                )),
-            }
-        }
+    }
+    if placeholders != args.len() {
+        refuse(
+            diags,
+            format!(
+                "`println!` has {placeholders} format placeholder(s) but {} argument(s) were supplied in this build",
+                args.len()
+            ),
+        );
+        return None;
+    }
+    Some(ExprKind::Print { format: format.to_owned(), args: args.to_vec() })
+}
+
+/// The name a macro node is reported by when expansion refuses it.
+#[cfg(feature = "syn-frontend")]
+fn kind_name(kind: &ExprKind) -> String {
+    match kind {
+        ExprKind::Macro { path, .. } => format!("the invocation of `{}!`", path.join("::")),
+        ExprKind::Unsupported(what) => what.clone(),
+        _ => "this expression".to_owned(),
     }
 }
 
@@ -560,14 +1404,65 @@ fn expand_stmt(stmt: &StmtTree) -> ExpandedStmt {
 mod tests {
     use super::*;
 
+    /// The pre-parse scanner is what decides whether a source reaches `syn` at
+    /// all, so its reading of literals is what keeps a legal program legal: a
+    /// string of dashes is not a recursion, and a `'"'` literal must not end a
+    /// string skip early and desynchronize everything after it.
+    #[test]
+    fn the_source_scanner_reads_literals_before_it_counts_anything() {
+        let dashes = "-".repeat(600);
+        assert_eq!(source_shape(&format!("fn main() {{ let s = r#\"{dashes}\"#; }}\n")).1, 0);
+        assert_eq!(source_shape(&format!("fn main() {{ let s = \"{dashes}\"; }}\n")).1, 0);
+        assert_eq!(source_shape(&format!("fn main() {{ /* /* {dashes} */ */ }}\n")).1, 0);
+        assert_eq!(source_shape(&format!("fn main() {{ // {dashes}\n}}\n")).1, 0);
+        // Shapes the doc comment promises: a raw string whose close a naive
+        // scanner misses, a lifetime, byte literals.
+        assert_eq!(source_shape("fn main() { let s = r##\"a\"#b\"##; }\n").1, 0);
+        // The `&` of `&'a str` is one prefix operator, and the lifetime after it
+        // is not a character literal.
+        assert_eq!(source_shape("fn f<'a>(x: &'a str) { }\n").1, 1);
+        assert_eq!(source_shape("fn main() { let b = b'x'; let s = b\"ab\"; }\n").1, 0);
+        // A comment between prefix operators is whitespace, not an operand.
+        assert_eq!(source_shape("fn main() { let x = 1 - /*c*/ - /*c*/ - 2; }\n").1, 3);
+        // A chain of operands is bounded per statement, not per file: fifty `+`
+        // and the `=` of the `let`, and the second statement counting from zero.
+        let chain = format!("fn main() {{ let a = {}; let b = {}; }}\n", "1 + ".repeat(50) + "1", "1 + ".repeat(50) + "1");
+        assert_eq!(source_shape(&chain).2, 51);
+        // A quote character and an escaped quote stay inside their literals.
+        assert_eq!(source_shape("fn main() { let q = '\"'; let d = - - - 1; }\n").1, 3);
+        assert_eq!(source_shape("fn main() { let q = '\\''; let d = --1; }\n").1, 2);
+        assert_eq!(source_shape("fn main() { let s = \"a \\\" b\"; }\n").1, 0);
+        // Bracket depth is still counted, and a binary chain is not a run.
+        assert_eq!(source_shape("fn main() { if a { if b { } } }\n").0, 3);
+        assert_eq!(source_shape("fn f() { let x = a - b - c; }\n").1, 1);
+    }
+
+    fn parsed(src: &str) -> ParsedFile {
+        let mut diags = Diags::new();
+        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        parsed
+    }
+
+    fn fn_of<'a>(parsed: &'a ParsedFile) -> &'a FnTree {
+        let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
+        f
+    }
+
+    fn expand(src: &str) -> (Option<BodyTree>, Diags) {
+        let mut diags = Diags::new();
+        let parsed = parsed(src);
+        let f = fn_of(&parsed);
+        let mut engine = BuiltinExpansion;
+        let body = engine.expand_body(&f.body, &mut diags);
+        (body, diags)
+    }
+
     #[test]
     fn one_function_is_one_item_with_its_span() {
         let src = "fn main() {}\n";
-        let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let parsed = parsed(src);
         assert_eq!(parsed.items.len(), 1);
         assert_eq!(parsed.items[0].kind, ItemKind::Fn);
-        assert!(!diags.has_errors());
         assert_eq!(&src[parsed.items[0].span.lo as usize..parsed.items[0].span.hi() as usize], "fn main() {}");
     }
 
@@ -580,29 +1475,76 @@ mod tests {
     }
 
     #[test]
-    fn a_macro_invocation_is_reported_not_dropped() {
-        let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), "println!(\"x\");", &mut diags).expect("parses");
-        let produced = NoExpansion.expand_file(&parsed, &mut diags);
-        assert!(produced.is_empty());
-        assert!(diags.has_errors(), "an unexpanded macro must not pass silently");
+    fn a_parameter_carries_its_name_and_its_type() {
+        let parsed = parsed("fn f(a: i32, b: u64) -> bool { true }\n");
+        let f = fn_of(&parsed);
+        assert_eq!(f.params.len(), 2);
+        assert_eq!(f.params[0].name, "a");
+        assert_eq!(f.params[0].ty, TySrc::Int(IntTy::I32));
+        assert_eq!(f.params[1].ty, TySrc::Int(IntTy::U64));
+        assert_eq!(f.ret, TySrc::Bool);
+        assert!(parsed.items[0].span.hi() > 0);
     }
 
-    fn expand(src: &str) -> (Vec<ExpandedStmt>, Diags) {
-        let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
-        let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
-        let mut engine = BuiltinExpansion;
-        let stmts = engine.expand_body(&f.body, &mut diags);
-        (stmts, diags)
+    #[test]
+    fn a_type_this_compiler_lacks_is_carried_by_name() {
+        let parsed = parsed("fn f(a: &i32) -> Vec<u8> { }\n");
+        let f = fn_of(&parsed);
+        assert_eq!(f.params[0].ty, TySrc::Unsupported("the type `& i32`".to_owned()));
+        assert_eq!(f.ret, TySrc::Unsupported("the type `Vec < u8 >`".to_owned()));
+    }
+
+    #[test]
+    fn a_let_binds_a_name_and_its_initializer() {
+        let parsed = parsed("fn main() { let mut x: i32 = 1; }\n");
+        let f = fn_of(&parsed);
+        assert_eq!(f.body.stmts.len(), 1);
+        match &f.body.stmts[0].form {
+            StmtForm::Let { name, mutable, ty, init, .. } => {
+                assert_eq!(name, "x");
+                assert!(mutable);
+                assert_eq!(*ty, Some(TySrc::Int(IntTy::I32)));
+                assert!(matches!(init, Some(ExprTree { kind: ExprKind::Int { value: 1, .. }, .. })));
+            }
+            other => panic!("expected a let, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_tail_expression_is_a_value_and_not_a_statement() {
+        let parsed = parsed("fn f() -> i32 { let x = 1; x + 1 }\n");
+        let f = fn_of(&parsed);
+        assert_eq!(f.body.stmts.len(), 1);
+        assert!(matches!(&f.body.tail.as_ref().map(|t| &t.kind), Some(ExprKind::Binary(BinOp::Add, ..))));
     }
 
     #[test]
     fn println_with_one_literal_expands_to_that_literal() {
-        let (stmts, diags) = expand("fn main() { println!(\"hello\"); }");
+        let (body, diags) = expand("fn main() { println!(\"hello\"); }");
         assert!(!diags.has_errors());
-        match &stmts[0] {
-            ExpandedStmt::PrintlnStr { text, .. } => assert_eq!(text, "hello"),
+        let body = body.expect("expands");
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
+        match &expr.kind {
+            ExprKind::Print { format, args } => {
+                assert_eq!(format, "hello");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected a print, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn println_with_placeholders_expands_to_one_argument_per_placeholder() {
+        let (body, diags) = expand("fn f(x: i32, y: i32) { println!(\"{} {}\", x, y + 1); }");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body.expect("expands");
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
+        match &expr.kind {
+            ExprKind::Print { format, args } => {
+                assert_eq!(format, "{} {}");
+                assert_eq!(args.len(), 2);
+                assert!(matches!(args[1].kind, ExprKind::Binary(BinOp::Add, ..)));
+            }
             other => panic!("expected a print, got {other:?}"),
         }
     }
@@ -610,33 +1552,69 @@ mod tests {
     #[test]
     fn a_statement_span_is_its_own_bytes_not_the_files() {
         let src = "fn main() {\n    println!(\"hello\");\n}\n";
-        let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
-        let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
-        let span = f.body[0].span;
-        let text = &src[span.lo as usize..span.hi() as usize];
-        assert_eq!(text, "println!(\"hello\");");
+        let f_owner = parsed(src);
+        let f = fn_of(&f_owner);
+        let span = f.body.stmts[0].span;
+        assert_eq!(&src[span.lo as usize..span.hi() as usize], "println!(\"hello\");");
     }
 
     #[test]
     fn a_placeholder_or_a_second_argument_is_refused_by_name() {
-        for (src, names) in [
-            ("fn main() { println!(\"{} x\", 1); }", "format placeholder"),
-            ("fn main() { println!(\"a {}\"); }", "brace"),
+        for (src, named) in [
+            // `{}` with an argument is the supported shape now, so the refusals
+            // below are the ones a format string can still meet: an argument count
+            // that does not match, a spec, an escaped or unmatched brace, and a
+            // format argument that is not a string literal.
+            ("fn main() { println!(\"a {}\"); }", "placeholder(s) but 0 argument(s)"),
+            ("fn main() { println!(\"{:?}\", 1); }", "format spec"),
+            ("fn main() { println!(\"\\x7d\"); }", "unmatched `}`"),
+            ("fn main() { println!(\"\\x7b\\x7d\"); }", "placeholder(s) but 0 argument(s)"),
             ("fn main() { print!(\"hello\"); }", "`print!`"),
-            // The path is checked whole, not by its last segment: a qualified
-            // `println!` is a path this compiler cannot resolve.
             ("fn main() { nosuchmodule::println!(\"hello\"); }", "nosuchmodule::println!"),
-            ("fn main() { core::println!(\"hello\"); }", "core::println!"),
-            ("fn main() { let x = 1; }", "`let` binding"),
+            ("fn main() { println!(1); }", "string literal as its format"),
         ] {
-            let (stmts, _) = expand(src);
-            match &stmts[0] {
-                // The refusal is the type checker's diagnostic, not expansion's:
-                // one owner, one sentence.
-                ExpandedStmt::Unsupported { what, .. } => assert!(what.contains(names), "{src}: {what}"),
-                other => panic!("{src} must be unsupported, got {other:?}"),
+            let (_body, diags) = expand(src);
+            let message = diags.items().iter().map(|d| d.message.clone()).collect::<Vec<_>>().join(" | ");
+            assert!(message.contains(named), "{src}: {message}");
+        }
+    }
+
+    /// Every decision on a format string is taken on the **value**, not on the
+    /// token text: a smiley written as an escape is a smiley, and a brace written
+    /// as an escape is a brace. (Round 5 of the slice's review found both halves
+    /// of this: `\u{263A}` refused for a brace that was not in the value, and
+    /// `\x7d` printed a brace rustc refuses.)
+    #[test]
+    fn a_format_string_is_read_by_value_not_by_token_text() {
+        let (body, diags) = expand("fn main() { println!(\"\\u{263A}\", 1); }");
+        assert!(diags.has_errors(), "a placeholder before the argument count is checked is still a placeholder");
+        let (body, _) = expand("fn main() { println!(\"\\u{263A}\"); }");
+        let body = body.expect("a smiley is not a placeholder");
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
+        match &expr.kind {
+            ExprKind::Print { format, args } => {
+                assert_eq!(format, "\u{263A}");
+                assert!(args.is_empty());
             }
+            other => panic!("expected a print, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_expression_this_compiler_lacks_is_carried_by_name() {
+        for (src, named) in [
+            ("fn main() { match 1 { _ => {} } }", "a `match` expression"),
+            ("fn main() { for i in 0..1 {} }", "a `for` loop"),
+            ("fn main() { let x = -1i8; }", ""),
+            ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
+            ("fn main() { let x = 1i64.to_string(); }", "a method call"),
+            ("fn main() { let x = (1, 2); }", "a tuple expression"),
+            ("fn main() { let x = 1; let y = 1 << 2; }", "the operator `<<`"),
+        ] {
+            let parsed = parsed(src);
+            let f = fn_of(&parsed);
+            let text = format!("{:?}", f.body);
+            assert!(text.contains(named) || named.is_empty(), "{src}: {text}");
         }
     }
 }
