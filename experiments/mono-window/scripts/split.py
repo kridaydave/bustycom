@@ -558,12 +558,13 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=EXP,
                     help="where split.json and README.md are read from and written to")
-    ap.add_argument("--cells", help="where the cell artifacts are read from "
-                    "(default: the committed experiments/mono-window)")
+    ap.add_argument("--cells", help="where the cell artifacts are read from (default: the "
+                    "committed experiments/mono-window; required with --agrees)")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--agrees", metavar="RECORD",
-                    help="compare the cells in --cells with a recorded split.json, within "
-                         "each value's own noise; needs --cells (the fresh run) and --rungs")
+                    help="compare the cells in --cells with a recorded split.json, within each "
+                         "value's own noise; needs --cells and --rungs, and a --cells naming the "
+                         "record's own directory compares it with itself")
     ap.add_argument("--rungs", help="comma separated tiers for --agrees")
     ap.add_argument("--text", action="store_true")
     args = ap.parse_args(argv)
