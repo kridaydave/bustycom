@@ -80,6 +80,11 @@ CASE_KEYS = ("kind", "stdout", "exit", "code", "rustc_code", "notes")
 VERDICTS = ("passed", "refused", "failed")
 # A diagnostic a build system can classify: rustc's `E0xxx`, or one of ours.
 CODED = re.compile(r"^(?:BUSTY\d{3}|E\d{4})$")
+# The one refusal code that means "this surface is not implemented yet". A `pass`
+# case busty stops on is a refusal — a case not asked — only under this code; every
+# other code is a failure of a program that must compile, and counting an internal
+# invariant (`BUSTY001`) as a result would let a compiler bug read as coverage.
+SURFACE_CODE = "BUSTY002"
 BUILD_TIMEOUT_S = 180
 RUN_TIMEOUT_S = 20
 
@@ -444,9 +449,15 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
                               "detail": "busty printed %r and exited %r; rustc printed %r and exited %r"
                                         % (busty_obs["stdout"], busty_obs["exit"], rustc_obs["stdout"], rustc_obs["exit"])}
         if busty_obs["status"] == "refused":
-            if not CODED.match(busty_obs.get("code") or ""):
+            code = busty_obs.get("code") or ""
+            if not CODED.match(code):
                 return "failed", {"reason": "no-code", "detail": "busty refused with no diagnostic code"}
-            return "refused", {"code": busty_obs["code"]}
+            if code != SURFACE_CODE:
+                return "failed", {"reason": "wrong-code",
+                                  "detail": "busty refused a program it must compile with %r; only %r means "
+                                            "the surface is not implemented, so this is a compiler defect"
+                                            % (code, SURFACE_CODE)}
+            return "refused", {"code": code}
         return "failed", {"reason": busty_obs["status"], "detail": busty_obs.get("detail", "")}
 
     if kind == "refuse":

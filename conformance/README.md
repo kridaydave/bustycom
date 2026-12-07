@@ -49,15 +49,18 @@ line here, not an override buried in the runner.
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
-  byte for byte, and the same exit code. A *coded* refusal of a `pass` case is a
-  `refused`, not a `failed` — the surface is not implemented yet, which is a result
-  rather than a bug — and the floor's `min_passed` is what notices when a case that
-  used to pass stops passing. Anything else — a different program, a crash, a build
-  that stops with no code — is a `failed`.
+  byte for byte, and the same exit code. A refusal under `BUSTY002` — the code that
+  means the surface is not implemented yet — is a `refused`, not a `failed`: a case
+  not asked is a result rather than a bug, and the floor's `min_passed` is what
+  notices when a case that used to pass stops passing. A refusal under any other
+  code is a `failed` (`wrong-code`), because every other code says the compiler broke
+  on a program it must compile — `BUSTY001` is an internal invariant, and counting it
+  as a result would let a compiler bug read as coverage. Anything else — a different
+  program, a crash, a build that stops with no code — is a `failed` too.
 - **`refuse`** — the angle rustc accepts and busty does not implement yet. busty
   must stop with the coded diagnostic in `code` and emit nothing. That is a
   `refused`: a result, not a failure, and never counted as a pass. Every refusal
-  this compiler can emit today is `BUSTY002`, so that is what every `refuse`
+  the corpus asks for today is `BUSTY002`, so that is what every `refuse`
   cases declare; the `code` is pinned per case so that the first refusal with a
   code of its own is a change the corpus has to be told about, not one it absorbs.
 - **`error`** — the program is invalid and rustc rejects it with `rustc_code`

@@ -594,6 +594,17 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(verdict, "refused")
         self.assertFalse(extra.get("promote"), "a refusal was offered as a pass")
 
+    def test_a_pass_case_refused_with_another_code_is_a_compiler_defect(self):
+        """`BUSTY001` is an internal invariant; a result it is not."""
+        verdict, extra = self.verdict("pass", ran("x\n"), refused("BUSTY001"))
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "wrong-code")
+
+    def test_a_coded_refusal_outside_the_two_shapes_is_no_code(self):
+        verdict, extra = self.verdict("pass", ran("x\n"), refused("WAT123"))
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(extra["reason"], "no-code")
+
     def test_a_pass_requires_the_same_stdout_byte_for_byte(self):
         verdict, extra = self.verdict("pass", ran("x\n"), ran("x"))
         self.assertEqual(verdict, "failed")

@@ -6,7 +6,7 @@
     {
       "case": "conformance/corpus/errors/main_returns_value.rs",
       "reason": "code-divergence",
-      "why": "bustyc rejects `fn main() -> i32` with E0580 (\"`main` function has a return type\"); every rustc from 2015 to 2024 rejects the same program with E0277 (\"`main` can only return types that implement `Termination`\"). Both refuse the program and neither compiles it, so this is a diagnostic-code divergence and not a miscompile. The case records both codes (`code` = E0580 that busty must emit, `rustc_code` = E0277 that rustc emits) and fails on `code-divergence`. Filed for the type-check slice to settle; exempted here so the rig can land before the compiler is fixed."
+      "why": "bustyc rejects `fn main() -> i32` with E0580 (\"`main` function has a return type\"); both reference rustcs measured here (1.96.1 and 1.100.1) reject the same program with E0277 (\"`main` can only return types that implement `Termination`\"). Both refuse the program and neither compiles it, so this is a diagnostic-code divergence and not a miscompile. The case records both codes (`code` = E0580 that busty must emit, `rustc_code` = E0277 that rustc emits) and fails on `code-divergence`. Filed for the type-check slice to settle; exempted here so the rig can land before the compiler is fixed."
     }
   ]
 }
