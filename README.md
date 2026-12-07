@@ -173,29 +173,29 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 73 cases, 58 pass, 15 are refusals and 0 fail. The 58 passes are of two kinds: 43 are
-programs that wrote the bytes rustc's binary wrote, and 15 are invalid programs both compilers
+asks for. Of 145 cases, 127 pass, 18 are refusals and 0 fail. The 127 passes are of two kinds: 63
+are programs that wrote the bytes rustc's binary wrote, and 64 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 58 cases passing and 73 cases in the corpus; the corpus cannot shrink, and the floor rises
-on the commit that implements more of the language.
+floor is 127 cases passing and 145 cases in the corpus; the corpus cannot shrink, and the floor
+rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
-| crate | 2 | 0 | 2 | 0 |
+| crate | 74 | 68 | 6 | 0 |
 | errors | 15 | 15 | 0 | 0 |
 | expr | 4 | 3 | 1 | 0 |
-| items | 28 | 22 | 6 | 0 |
+| items | 28 | 23 | 5 | 0 |
 | macros | 16 | 11 | 5 | 0 |
 | slice | 8 | 7 | 1 | 0 |
-| **total** | **73** | **58** | **15** | **0** |
+| **total** | **145** | **127** | **18** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `1203aaea0b2f92f3`, 73 cases, each one file: a header
-naming the behaviour the case demands, then the source. This scoreboard was written with `bustyc`
-(which answers `rustc 1.99.0 (busty compiler 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`;
-the gate re-derives every case against whichever rustc it runs on and names a different reference in
-its own output rather than trusting the one recorded here. Re-derived by `./scripts/conformance.py`
-from `conformance/scoreboard.json` — which a run writes and no one edits, so no figure above is
-typed.
+The corpus is `conformance/corpus` at sha256 `2ba4775a57d5b922`, 145 cases — one file each, or a
+directory of files for a crate with modules: a header naming the behaviour the case demands, then
+the source. This scoreboard was written with `bustyc` (which answers `rustc 1.99.0 (busty compiler
+0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against
+whichever rustc it runs on and names a different reference in its own output rather than trusting
+the one recorded here. Re-derived by `./scripts/conformance.py` from `conformance/scoreboard.json` —
+which a run writes and no one edits, so no figure above is typed.
 
 <!-- /conformance:scoreboard -->
 

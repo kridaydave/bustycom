@@ -43,12 +43,12 @@ use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{Footprint, Span};
 use busty_store::{
-    def_kind, AdtDef, AdtKind, AdtLayout, DefId, DefRow, FieldDef, FnSig, ImplRow, Store, StrId, Ty, TyData, TyId,
-    TyKind, VariantDef, VariantLayout,
+    def_kind, AdtDef, AdtKind, AdtLayout, DefId, DefRow, FieldDef, FieldVis, FnSig, ImplRow, Store, StrId, Ty, TyData,
+    TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
-    BoundTree, ConstTree, EnumTree, ExprKind, FieldsStyle, FnTree, ImplTree, ItemData, ParsedFile,
-    ReceiverKind, StructTree, TraitTree, TySrc,
+    BoundTree, ConstTree, EnumTree, ExprKind, FieldsStyle, FnTree, ImplTree, ItemData, ItemTree, ModTree, ParsedFile,
+    ReceiverKind, StructTree, TraitTree, TySrc, UseLeaf, Vis,
 };
 
 /// The dependencies this compilation can name, in `--extern` order. Empty in
@@ -60,19 +60,104 @@ pub struct Externs {
     pub crates: Vec<MetaIndex>,
 }
 
-#[derive(Default)]
-pub struct ModuleTree {
-    pub roots: Vec<DefId>,
+/// One module of the tree. The crate root is [`CRATE_ROOT`]; every other module
+/// is named by a `mod` item and has a def.
+pub type ModuleId = u32;
+
+/// The crate root's module id.
+pub const CRATE_ROOT: ModuleId = 0;
+
+/// A name bound in a module, in one namespace.
+pub struct Name {
+    pub name: StrId,
+    pub def: DefId,
+    pub vis: Vis,
+    /// Whether a `use` bound it, which is what decides between `E0255` (an item
+    /// and an import under one name) and `E0252` (two imports under one name).
+    pub imported: bool,
 }
 
-/// The crate's items, by name, as registration saw them.
+/// A submodule, by the name its parent holds it under.
+pub struct Child {
+    pub name: StrId,
+    pub module: ModuleId,
+    pub vis: Vis,
+    pub imported: bool,
+}
+
+/// One module: the names declared in it, the modules under it, and the `use`
+/// declarations written in it.
+pub struct Module {
+    /// The def of the `mod` item that created this module; `None` for the root.
+    pub def: Option<DefId>,
+    pub parent: Option<ModuleId>,
+    pub name: String,
+    /// The value namespace: functions, unit structs, and what `use` brings in.
+    pub values: Vec<Name>,
+    /// The type namespace: structs, enums, and what `use` brings in.
+    pub types: Vec<Name>,
+    /// The modules declared here, and module names a `use` bound.
+    pub children: Vec<Child>,
+    /// The `use` leaves written here, kept until every name in the crate exists
+    /// and then resolved into the three lists above.
+    imports: Vec<Import>,
+}
+
+/// One module of the crate, in the order the tree was walked.
 #[derive(Default)]
-pub struct DefMap {
-    pub by_parent: Vec<(DefId, DefId)>,
-    pub by_name: Vec<(StrId, DefId)>,
-    /// The type namespace: struct, enum and trait names, which a value expression
-    /// can name (a unit struct, an enum's variant path) but a bare call cannot.
-    pub types: Vec<(StrId, DefId)>,
+pub struct ModuleTree {
+    pub modules: Vec<Module>,
+}
+
+impl ModuleTree {
+    fn get(&self, id: ModuleId) -> Option<&Module> {
+        self.modules.get(id as usize)
+    }
+
+    /// Whether `maybe_ancestor` is `module` or one of its ancestors: the rule a
+    /// private name is readable by, because rustc lets a module's descendants see
+    /// everything the module itself can see.
+    fn is_ancestor(&self, maybe_ancestor: ModuleId, module: ModuleId) -> bool {
+        let mut cursor = Some(module);
+        while let Some(id) = cursor {
+            if id == maybe_ancestor {
+                return true;
+            }
+            cursor = self.get(id).and_then(|m| m.parent);
+        }
+        false
+    }
+}
+
+struct Import {
+    vis: Vis,
+    leaf: UseLeaf,
+}
+
+/// What a path names: a module, or an item in one.
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// The module of that name, when the path named one.
+    pub module: Option<ModuleId>,
+    /// Every item of that name the path reached, in the type and value namespaces:
+    /// `struct x` beside `fn x` is two declarations, and one `use` binds both.
+    pub defs: Vec<DefId>,
+}
+
+/// The namespace a final path segment is looked up in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Namespace {
+    Value,
+    Type,
+}
+
+/// Why a path did not resolve, in rustc's code and rustc's words. The caller
+/// decides whether to print it: a type checker that is trying a struct literal
+/// against a type path wants to try the variant reading before saying anything.
+#[derive(Clone, Debug)]
+pub struct PathError {
+    pub code: Code,
+    pub message: String,
 }
 
 /// One generic parameter: its name, the traits it must satisfy, and the span a
@@ -96,6 +181,12 @@ pub struct GenericParam {
 #[derive(Clone, Debug)]
 pub struct Method {
     pub self_ty: Ty,
+    /// The type a call writes before `::` or `.`, and the module the method was
+    /// declared in: a private method is reachable only from there and its
+    /// descendants, which is rustc's `E0624`.
+    pub self_def: DefId,
+    pub vis: Vis,
+    pub at: ModuleId,
     pub impl_params: Vec<GenericParam>,
     pub trait_def: Option<DefId>,
     pub name: String,
@@ -195,7 +286,6 @@ pub struct InstRow {
 
 pub struct Resolution {
     pub modules: ModuleTree,
-    pub defs: DefMap,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
     /// Every function's signature, keyed by def — templates included, and every
@@ -211,6 +301,13 @@ pub struct Resolution {
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
     pub consts: Vec<ConstDef>,
+    /// The module every item was declared in, keyed by def: the context a body's
+    /// paths are resolved from, and the module a private item is readable in.
+    pub places: Vec<(DefId, ModuleId)>,
+    /// The unit structs, and every enum's variant names: both read from the
+    /// declared shape, because an import resolves before the ADT table exists.
+    unit_structs: Vec<DefId>,
+    enum_variants: Vec<(DefId, Vec<String>)>,
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Vec<(DefId, Vec<GenericParam>)>,
@@ -246,35 +343,74 @@ pub struct Resolution {
 }
 
 impl Resolution {
-    /// The def a bare path names, if the crate declares it.
-    pub fn lookup(&self, store: &Store, name: &str) -> Option<DefId> {
-        self.defs
-            .by_name
-            .iter()
-            .find(|(id, _)| store.get_str(*id) == Some(name))
-            .map(|(_, def)| *def)
+    fn module(&self, id: ModuleId) -> &Module {
+        &self.modules.modules[id as usize]
     }
 
-    /// The def a *type* name names, if the crate declares one.
-    pub fn lookup_type(&self, store: &Store, name: &str) -> Option<DefId> {
-        self.defs
-            .types
-            .iter()
-            .find(|(id, _)| store.get_str(*id) == Some(name))
-            .map(|(_, def)| *def)
+    /// The module an item was declared in. An item this table does not know (a
+    /// def the caller made up) reads as the crate root, which is where a
+    /// resolution that never happened has to start.
+    pub fn module_of(&self, def: DefId) -> ModuleId {
+        self.places.iter().find(|(id, _)| *id == def).map(|(_, module)| *module).unwrap_or(CRATE_ROOT)
     }
 
-    /// The trait a name names, if the crate declares one.
-    pub fn lookup_trait(&self, store: &Store, name: &str) -> Option<&TraitDef> {
-        self.traits.iter().find(|trait_def| store.get_str(store.defs[trait_def.def as usize].name) == Some(name))
+    /// Whether `vis`, declared in `at`, lets a reader in `from` name it.
+    pub fn visible(&self, vis: &Vis, at: ModuleId, from: ModuleId) -> bool {
+        match vis {
+            Vis::Public => true,
+            // `pub(crate)` and a plain name in a single-crate build: the crate is
+            // the boundary, so every module inside it may see it. Only a private
+            // name is narrowed, and only to the module's own subtree.
+            Vis::Crate => true,
+            Vis::Private | Vis::SelfOnly => self.modules.is_ancestor(at, from),
+            Vis::Super => match self.module(at).parent {
+                Some(parent) => self.modules.is_ancestor(parent, from),
+                None => false,
+            },
+            // `pub(in path)` needs a path resolved against the crate root at the
+            // declaration, and this build refuses it there rather than guess.
+            Vis::In(_) => false,
+        }
     }
 
-    pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
-        self.traits.iter().find(|trait_def| trait_def.def == def)
+    fn find<'a>(names: &'a [Name], store: &Store, name: &str) -> Option<&'a Name> {
+        names.iter().find(|entry| store.get_str(entry.name) == Some(name))
     }
 
-    pub fn trait_name(&self, store: &Store, def: DefId) -> String {
-        store.get_str(store.defs.get(def as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("Trait").to_owned()
+    /// A keyword (`crate`/`self`/`super`) used anywhere but at the start of a path.
+    fn keyword_in_step(name: &str) -> Option<PathError> {
+        matches!(name, "crate" | "self" | "super").then(|| PathError {
+            code: Code::RESOLVE_FAILED,
+            message: format!("`{name}` in paths can only be used in start position"),
+        })
+    }
+
+    fn child(&self, store: &Store, module: ModuleId, name: &str) -> Option<&Child> {
+        self.module(module).children.iter().find(|child| store.get_str(child.name) == Some(name))
+    }
+
+    /// A name declared in or imported into `module`, in one namespace.
+    fn binding(&self, store: &Store, module: ModuleId, name: &str, ns: Namespace) -> Option<&Name> {
+        let scope = self.module(module);
+        Self::find(if ns == Namespace::Type { &scope.types } else { &scope.values }, store, name)
+    }
+
+    /// The item a bare name names in `module`, if the module declares or imports
+    /// one in the value namespace.
+    pub fn lookup_value(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
+        self.binding(store, module, name, Namespace::Value).map(|entry| entry.def)
+    }
+
+    /// The item a *type* name names in `module`, if the module declares or
+    /// imports one.
+    pub fn lookup_type(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
+        self.binding(store, module, name, Namespace::Type).map(|entry| entry.def)
+    }
+
+    /// The module a bare name names in `module`, if the module declares or
+    /// imports one.
+    pub fn lookup_module(&self, store: &Store, module: ModuleId, name: &str) -> Option<ModuleId> {
+        self.child(store, module, name).map(|child| child.module)
     }
 
     /// One function's signature, or `None` for a def that is not a function.
@@ -294,6 +430,281 @@ impl Resolution {
     /// One ADT's layout.
     pub fn layout(&self, def: DefId) -> Option<&AdtLayout> {
         self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
+    }
+
+    /// How a diagnostic names a type: a primitive's own spelling, or the ADT's
+    /// declared name.
+    pub fn ty_name(&self, ty: Ty) -> String {
+        match ty {
+            Ty::Adt(def) => self.adt_name(def).unwrap_or("{struct}").to_owned(),
+            Ty::Ref { def, mutable: false } => format!("&{}", self.adt_name(def).unwrap_or("{struct}")),
+            Ty::Ref { def, mutable: true } => format!("&mut {}", self.adt_name(def).unwrap_or("{struct}")),
+            other => other.name(),
+        }
+    }
+
+    /// The method or associated function `name` on `self_def`, if the crate has
+    /// one. The lookup is by name alone: this build declares no traits, so there
+    /// is one method namespace per type.
+    pub fn method(&self, self_def: DefId, name: &str) -> Option<&Method> {
+        self.methods.iter().find(|method| method.self_def == self_def && method.name == name)
+    }
+
+    /// Whether a caller in module `from` may name `method`: a private method is
+    /// reachable only from the module that declares it and its descendants, which
+    /// is rustc's `E0624`.
+    pub fn method_visible(&self, method: &Method, from: ModuleId) -> bool {
+        self.visible(&method.vis, method.at, from)
+    }
+
+    /// The module a path's first segment starts from: `crate` is the root,
+    /// `self` this module, `super` its parent — repeated as written — and any
+    /// other name resolves in `from` itself, which is what a uniform path means.
+    ///
+    /// The segments consumed by `crate`/`self`/`super` are returned with the
+    /// module so the caller can walk what is left.
+    fn start(&self, store: &Store, from: ModuleId, segments: &[String], leading: bool, span: Span) -> Result<(ModuleId, usize), PathError> {
+        let _ = span;
+        if segments.is_empty() {
+            return Ok((from, 0));
+        }
+        // A leading `::` is carried as its own first segment, so every position —
+        // a type, an expression, a pattern — answers it the same way: it names an
+        // external crate, and this build loads no crate but its own.
+        if segments[0] == "::" {
+            return Err(PathError {
+                code: Code::RESOLVE_FAILED,
+                message: format!(
+                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
+                    segments.get(1).cloned().unwrap_or_default()
+                ),
+            });
+        }
+        if leading {
+            // `::name` is an external crate's name and nothing else, and this
+            // build loads no crate but its own. The keywords are not crate names:
+            // rustc refuses a global path that starts with one, and it is a
+            // resolve failure rather than an unresolved import.
+            if matches!(segments[0].as_str(), "crate" | "self" | "super") {
+                return Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!("global paths cannot start with `{}`", segments[0]),
+                });
+            }
+            return Err(PathError {
+                code: Code::RESOLVE_FAILED,
+                message: format!(
+                    "a path starting with `::` names a crate, and `{}` is not one this build can name",
+                    segments[0]
+                ),
+            });
+        }
+        let mut module = from;
+        let mut consumed = 0;
+        // A keyword names a start, not a step: `crate::a` is legal and
+        // `crate::crate::a` is rustc's "`crate` in paths can only be used in start
+        // position" — so at most one `crate`/`self`, or a run of `super`s, is
+        // consumed here and anything after that is an ordinary name.
+        match segments[0].as_str() {
+            "crate" => {
+                module = CRATE_ROOT;
+                consumed = 1;
+            }
+            "self" => consumed = 1,
+            "super" => {
+                while consumed < segments.len() && segments[consumed] == "super" {
+                    match self.module(module).parent {
+                        Some(parent) => {
+                            module = parent;
+                            consumed += 1;
+                        }
+                        None => {
+                            return Err(PathError {
+                                code: Code::RESOLVE_FAILED,
+                                message: "too many leading `super` keywords".to_owned(),
+                            })
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = store;
+        Ok((module, consumed))
+    }
+
+    /// Walk `segments` as modules, starting at `module`, and return where they
+    /// land. Each step is checked for visibility from `from`, the module the
+    /// path was written in.
+    fn walk_modules(
+        &self,
+        store: &Store,
+        mut module: ModuleId,
+        segments: &[String],
+        from: ModuleId,
+    ) -> Result<ModuleId, PathError> {
+        for segment in segments {
+            if let Some(error) = Self::keyword_in_step(segment) {
+                return Err(error);
+            }
+            let Some(child) = self.child(store, module, segment) else {
+                return Err(PathError {
+                    code: Code::RESOLVE_FAILED,
+                    message: format!(
+                        "could not find `{segment}` in `{}`",
+                        self.module_name(module)
+                    ),
+                });
+            };
+            if !self.visible(&child.vis, module, from) {
+                return Err(PathError {
+                    code: Code::PRIVATE_ITEM,
+                    message: format!("module `{segment}` is private"),
+                });
+            }
+            module = child.module;
+        }
+        Ok(module)
+    }
+
+    /// How a diagnostic names a module: `crate` for the root, and the full path
+    /// below it otherwise.
+    pub fn module_name(&self, module: ModuleId) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cursor = Some(module);
+        while let Some(id) = cursor {
+            let scope = self.module(id);
+            if let Some(parent) = scope.parent {
+                parts.push(scope.name.clone());
+                cursor = Some(parent);
+            } else {
+                break;
+            }
+        }
+        if parts.is_empty() {
+            return "the crate root".to_owned();
+        }
+        parts.reverse();
+        parts.join("::")
+    }
+
+    /// Resolve a path whose last segment names an item in `ns`, from the module
+    /// `from`. Every segment before the last names a module.
+    pub fn item_path(
+        &self,
+        store: &Store,
+        from: ModuleId,
+        segments: &[String],
+        leading: bool,
+        ns: Namespace,
+        span: Span,
+    ) -> Result<DefId, PathError> {
+        let (start, consumed) = self.start(store, from, segments, leading, span)?;
+        let rest = &segments[consumed..];
+        let Some((last, prefix)) = rest.split_last() else {
+            return Err(PathError {
+                code: Code::RESOLVE_FAILED,
+                message: format!("`{}` names a module, not a value", segments.join("::")),
+            });
+        };
+        let module = self.walk_modules(store, start, prefix, from)?;
+        let Some(entry) = self.binding(store, module, last, ns) else {
+            // A missing type is `E0425`, the same code as a missing value: rustc
+            // reports both from one resolution error (probed on 1.96 for a field
+            // type, a parameter, a return type and a qualified field type).
+            let code = match ns {
+                Namespace::Type => Code::TYPE_NOT_FOUND,
+                Namespace::Value => Code::NAME_NOT_FOUND,
+            };
+            let what = match ns {
+                Namespace::Type => "type",
+                Namespace::Value => "value",
+            };
+            return Err(PathError { code, message: format!("cannot find {what} `{last}` in this scope") });
+        };
+        if !self.visible(&entry.vis, module, from) {
+            return Err(PathError {
+                code: Code::PRIVATE_ITEM,
+                message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+            });
+        }
+        Ok(entry.def)
+    }
+
+    /// Resolve a path whose segments all name modules, from the module `from`.
+    /// The caller wants to know whether a prefix is a real module path at all —
+    /// a struct literal asks this to tell `m::Missing` (a module that exists, no
+    /// struct in it) from `nosuch::Missing` (no module either).
+    pub fn module_path(
+        &self,
+        store: &Store,
+        from: ModuleId,
+        segments: &[String],
+        leading: bool,
+        span: Span,
+    ) -> Result<ModuleId, PathError> {
+        let (start, consumed) = self.start(store, from, segments, leading, span)?;
+        self.walk_modules(store, start, &segments[consumed..], from)
+    }
+
+    /// What a struct literal's path named instead of a struct, when it named
+    /// something at all: `"module"` or `"function"`, which rustc reports as
+    /// `E0574` rather than as a name that does not exist.
+    pub fn non_struct_kind(&self, store: &Store, from: ModuleId, segments: &[String]) -> Option<&'static str> {
+        let (start, consumed) = self.start(store, from, segments, false, Span::DUMMY).ok()?;
+        if self.walk_modules(store, start, &segments[consumed..], from).is_ok() {
+            return Some("module");
+        }
+        let (last, prefix) = segments[consumed..].split_last()?;
+        let at = self.walk_modules(store, start, prefix, from).ok()?;
+        if self.binding(store, at, last, Namespace::Value).is_some() {
+            return Some("function");
+        }
+        None
+    }
+
+    /// Whether the reading module `from` may see a field of `owner`, declared with
+    /// `vis`. rustc's E0616 is this check, made at every field access.
+    pub fn can_read_field(&self, _store: &Store, owner: DefId, vis: FieldVis, from: ModuleId) -> bool {
+        let at = self.module_of(owner);
+        match vis {
+            FieldVis::Public | FieldVis::Crate => true,
+            FieldVis::Private => self.modules.is_ancestor(at, from),
+            FieldVis::Super => self.module(at).parent.is_some_and(|parent| self.modules.is_ancestor(parent, from)),
+        }
+    }
+
+    /// Resolve a path that names an item, printing what went wrong: the shape a
+    /// type checker asks for when it has no second reading to try.
+    pub fn item_at(
+        &self,
+        store: &Store,
+        from: ModuleId,
+        segments: &[String],
+        ns: Namespace,
+        span: Span,
+        diags: &mut Diags,
+    ) -> Option<DefId> {
+        match self.item_path(store, from, segments, false, ns, span) {
+            Ok(def) => Some(def),
+            Err(error) => {
+                diags.error(error.code, span, error.message);
+                None
+            }
+        }
+    }
+
+    /// The trait a name names, if the crate declares one.
+    pub fn lookup_trait(&self, store: &Store, name: &str) -> Option<&TraitDef> {
+        self.traits.iter().find(|trait_def| store.get_str(store.defs[trait_def.def as usize].name) == Some(name))
+    }
+
+    pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
+        self.traits.iter().find(|trait_def| trait_def.def == def)
+    }
+
+    pub fn trait_name(&self, store: &Store, def: DefId) -> String {
+        store.get_str(store.defs.get(def as usize).map(|row| row.name).unwrap_or(0)).unwrap_or("Trait").to_owned()
     }
 
     /// The parameters a def declares, or an empty slice for a non-generic one.
@@ -485,29 +896,6 @@ impl Resolution {
         }
     }
 
-    /// How a diagnostic names a type: a primitive's own spelling, or the ADT's
-    /// declared name with the arguments it was instantiated with — rustc writes
-    /// `Pair<i64>`, and so does this.
-    pub fn ty_name(&self, ty: Ty) -> String {
-        match ty {
-            Ty::Adt(def) => self.adt_name_with_args(def),
-            Ty::App(id) => match self.apps.get(id as usize) {
-                Some((def, args)) => self.adt_name_given(*def, args),
-                None => "{struct}".to_owned(),
-            },
-            Ty::Ref { def, mutable: false } => format!("&{}", self.adt_name_with_args(def)),
-            Ty::Ref { def, mutable: true } => format!("&mut {}", self.adt_name_with_args(def)),
-            Ty::AppRef { app, mutable } => {
-                let inner = match self.apps.get(app as usize) {
-                    Some((def, args)) => self.adt_name_given(*def, args),
-                    None => "{struct}".to_owned(),
-                };
-                format!("&{}", if mutable { format!("mut {inner}") } else { inner })
-            }
-            other => other.name(),
-        }
-    }
-
     fn adt_name_with_args(&self, def: DefId) -> String {
         match self.instance(def) {
             Some(row) => self.adt_name_given(row.template, &row.args),
@@ -543,6 +931,10 @@ impl Resolution {
         }
     }
 
+    /// Every method or associated function named `name` whose self type's head is
+    /// `recv`'s, inherent ones first. The caller picks the first that *applies* —
+    /// one impl of a trait on two instantiations of a type share a head, and only
+    /// diagnostics that only need to know it is missing.
     /// Every method or associated function named `name` whose self type's head is
     /// `recv`'s, inherent ones first. The caller picks the first that *applies* —
     /// one impl of a trait on two instantiations of a type share a head, and only
@@ -877,10 +1269,20 @@ fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
 
 impl Footprint for Resolution {
     fn resident_bytes(&self) -> u64 {
-        busty_span::vec_capacity_bytes(&self.modules.roots)
-            + busty_span::vec_capacity_bytes(&self.defs.by_parent)
-            + busty_span::vec_capacity_bytes(&self.defs.by_name)
-            + busty_span::vec_capacity_bytes(&self.defs.types)
+        busty_span::vec_capacity_bytes(&self.modules.modules)
+            + self
+                .modules
+                .modules
+                .iter()
+                .map(|module| {
+                    module.name.len() as u64
+                        + busty_span::vec_capacity_bytes(&module.values)
+                        + busty_span::vec_capacity_bytes(&module.types)
+                        + busty_span::vec_capacity_bytes(&module.children)
+                        + busty_span::vec_capacity_bytes(&module.imports)
+                })
+                .sum::<u64>()
+            + busty_span::vec_capacity_bytes(&self.places)
             + busty_span::vec_capacity_bytes(&self.sigs)
             + self.sigs.iter().map(|(_, sig)| busty_span::vec_capacity_bytes(&sig.params)).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.adts)
@@ -936,6 +1338,709 @@ pub fn builtin_macro(path: &[String]) -> Option<BuiltinMacro> {
     }
 }
 
+fn noun_of(store: &Store, def: DefId) -> &'static str {
+    match store.defs.get(def as usize).map(|row| row.kind) {
+        Some(def_kind::FN) => "function",
+        Some(def_kind::STRUCT) => "struct",
+        Some(def_kind::ENUM) => "enum",
+        Some(def_kind::METHOD) => "method",
+        _ => "item",
+    }
+}
+
+fn count_items(items: &[ItemTree]) -> usize {
+    items
+        .iter()
+        .map(|item| match &item.data {
+            ItemData::Mod(tree) => 1 + tree.items.as_deref().map(count_items).unwrap_or(0),
+            _ => 1,
+        })
+        .sum()
+}
+
+fn count_methods(items: &[ItemTree]) -> usize {
+    items
+        .iter()
+        .map(|item| match &item.data {
+            ItemData::Impl(tree) => tree.methods.len(),
+            ItemData::Mod(tree) => tree.items.as_deref().map(count_methods).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn register_items<'a>(
+    store: &mut Store,
+    res: &mut Resolution,
+    items: &'a [ItemTree],
+    module: ModuleId,
+    def: &mut DefId,
+    pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
+    impls: &mut Vec<(DefId, &'a ImplTree, Span)>,
+    diags: &mut Diags,
+) {
+    for item in items {
+        res.places.push((*def, module));
+        let Some(row) = store.defs.get(*def as usize).cloned() else { continue };
+        match (&item.data, row.kind) {
+            (ItemData::Fn(f), def_kind::FN) => {
+                register_name(store, res, module, *def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
+                if f.name == "main" && module == CRATE_ROOT && res.main.is_none() {
+                    res.main = Some(*def);
+                    // rustc's E0580: `main` is not allowed to be generic, and this
+                    // build could not emit one symbol for it anyway.
+                    if !f.generics.params.is_empty() {
+                        diags.error(
+                            Code::MAIN_WRONG_TYPE,
+                            item.span,
+                            "`main` function is not allowed to have generic parameters",
+                        );
+                    }
+                }
+                // The signature itself is built after the type names exist, because
+                // a parameter may name a struct declared below.
+                pending.push((*def, PendingItem::Fn(f), module));
+            }
+            // A struct or an enum named here is a type a body can resolve against,
+            // and a unit struct is also a value: `struct Unit;` builds its own
+            // value, so both namespaces carry it. A second declaration of either
+            // name is rustc's E0428 rather than a silent acceptance.
+            (ItemData::Struct(s), def_kind::STRUCT) => {
+                if structure_is_plain(&s.generics, s.where_clause, s.attrs, item.span, diags) {
+                    register_type_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
+                    if s.style == FieldsStyle::Unit {
+                        register_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
+                        res.unit_structs.push(*def);
+                    }
+                    pending.push((*def, PendingItem::Struct(s), module));
+                }
+            }
+            (ItemData::Enum(e), def_kind::ENUM) => {
+                // A derive is expanded for a struct and not for an enum, so the
+                // enum's own derive list is refused as the derive it is: calling it
+                // "an attribute" would send a reader looking for the wrong thing.
+                if e.derives > 0 {
+                    refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
+                } else if structure_is_plain(&e.generics, e.where_clause, e.attrs, item.span, diags) {
+                    register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
+                    res.enum_variants.push((*def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
+                    pending.push((*def, PendingItem::Enum(e), module));
+                }
+            }
+            (ItemData::Trait(t), _) => {
+                if t.attrs > 0 {
+                    refusal(diags, item.span, "an attribute on a `trait` declaration");
+                } else if !t.generics.params.is_empty() {
+                    refusal(diags, item.span, "a generic `trait` declaration (a trait parameter besides `Self`)");
+                } else if let Some(text) = &t.generics.unsupported {
+                    refusal(diags, item.span, text);
+                } else if t.generics.where_clause {
+                    refusal(diags, item.span, "a `where` clause");
+                } else if t.other_items > 0 {
+                    refusal(diags, item.span, "an associated type or a macro item inside a `trait`");
+                } else {
+                    // The declaration is walked before any generic parameter is
+                    // resolved, because a bound names it: its items are filled in
+                    // once every type it names exists.
+                    register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
+                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new() });
+                    pending.push((*def, PendingItem::Trait(t), module));
+                }
+            }
+            (ItemData::Impl(tree), def_kind::IMPL) => {
+                // The method rows that follow an impl's own row are declared in
+                // the impl's module: a body's paths start from there, and so does
+                // a private method's reach.
+                for method in 1..=tree.methods.len() as DefId {
+                    res.places.push((*def + method, module));
+                }
+                impls.push((*def, tree, item.span));
+            }
+            (ItemData::Mod(tree), _) => {
+                let child = register_module(store, res, module, *def, tree, item.span, diags);
+                if let Some(nested) = &tree.items {
+                    // A module's def is one row; its items follow it. A module
+                    // registration refused has no scope to write into, so its items
+                    // are skipped — and their defs are still stepped over, because
+                    // the store wrote a row for each of them.
+                    *def += 1;
+                    match child {
+                        Some(child) => register_items(store, res, nested, child, def, pending, impls, diags),
+                        None => *def += count_items(nested) as DefId,
+                    }
+                    continue;
+                }
+            }
+            (ItemData::Use(tree), _) => {
+                for leaf in &tree.leaves {
+                    res.modules.modules[module as usize]
+                        .imports
+                        .push(Import { vis: tree.visibility.clone(), leaf: leaf.clone() });
+                }
+                if tree.attrs > 0 {
+                    refusal(diags, item.span, "an attribute on a `use` declaration");
+                }
+            }
+            _ => register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags),
+        }
+        // The method rows that follow an `impl` block's own row are this item's,
+        // so the walk steps over them here; `register_impl` finds them by parent.
+        *def += 1;
+        if let ItemData::Impl(tree) = &item.data {
+            *def += tree.methods.len() as DefId;
+        }
+    }
+}
+
+
+fn kind_of(store: &Store, def: DefId) -> u8 {
+    store.defs.get(def as usize).map(|row| row.kind).unwrap_or(def_kind::OTHER)
+}
+
+fn register_module(
+    store: &mut Store,
+    res: &mut Resolution,
+    parent: ModuleId,
+    def: DefId,
+    tree: &ModTree,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<ModuleId> {
+    if tree.attrs > 0 {
+        // `#[cfg]` decides whether the module exists at all and `#[path]` moves
+        // the file it names; dropping either would compile a different crate.
+        refusal(diags, span, "an attribute on a `mod` item");
+        return None;
+    }
+    if !visibility_is_plain(res, &tree.visibility, parent, span, diags) {
+        return None;
+    }
+    let name = tree.name.clone();
+    if res.child(store, parent, &name).is_some() {
+        diags.error(
+            Code::DUPLICATE_DEFINITION,
+            span,
+            format!("the name `{name}` is defined multiple times in this crate"),
+        );
+        return None;
+    }
+    // A module lives in the type namespace, so a type of the same name collides
+    // with it and a function does not: `mod x {} fn x() {}` is a legal crate and
+    // rustc builds it.
+    if res.binding(store, parent, &name, Namespace::Type).is_some() {
+        diags.error(
+            Code::DUPLICATE_DEFINITION,
+            span,
+            format!("the name `{name}` is defined multiple times in this crate"),
+        );
+        return None;
+    }
+    let id = res.modules.modules.len() as ModuleId;
+    let name_id = store.intern_str(&name);
+    res.modules.modules.push(Module {
+        def: Some(def),
+        parent: Some(parent),
+        name: name.clone(),
+        values: Vec::new(),
+        types: Vec::new(),
+        children: Vec::new(),
+        imports: Vec::new(),
+    });
+    res.modules.modules[parent as usize].children.push(Child {
+        name: name_id,
+        module: id,
+        vis: tree.visibility.clone(),
+        imported: false,
+    });
+    Some(id)
+}
+
+fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
+    let written: Vec<(ModuleId, Vis, UseLeaf)> = res
+        .modules
+        .modules
+        .iter()
+        .enumerate()
+        .flat_map(|(id, module)| {
+            module.imports.iter().map(move |import| (id as ModuleId, import.vis.clone(), import.leaf.clone()))
+        })
+        .collect();
+    let mut pending: Vec<(ModuleId, Vis, UseLeaf)> = Vec::with_capacity(written.len());
+    for (module, vis, leaf) in written {
+        if leaf.glob {
+            refusal(diags, leaf.span, "a glob import (`use path::*`)");
+            continue;
+        }
+        if let Vis::In(path) = &vis {
+            refusal(diags, leaf.span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
+            continue;
+        }
+        pending.push((module, vis, leaf));
+    }
+    // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
+    // in one module and `use crate::shapes::Point;` in another, in either order — so
+    // the pass runs to a fixpoint: a full round that binds nothing leaves only
+    // imports that cannot resolve, and those are the errors.
+    while !pending.is_empty() {
+        let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
+        let mut bound = 0usize;
+        for (module, vis, leaf) in pending {
+            match resolve_leaf(res, store, module, &vis, &leaf) {
+                Ok((target, name)) => {
+                    bind(store, res, module, &name, target, &vis, leaf.span, diags);
+                    bound += 1;
+                }
+                Err(_) => deferred.push((module, vis, leaf)),
+            }
+        }
+        if bound == 0 {
+            for (module, vis, leaf) in deferred {
+                if let Err(error) = resolve_leaf(res, store, module, &vis, &leaf) {
+                    diags.error(error.code, leaf.span, error.message);
+                }
+            }
+            return;
+        }
+        pending = deferred;
+    }
+}
+
+fn resolve_leaf(
+    res: &Resolution,
+    store: &Store,
+    from: ModuleId,
+    vis: &Vis,
+    leaf: &UseLeaf,
+) -> Result<(Target, String), PathError> {
+    let segments = &leaf.segments;
+    if segments.is_empty() {
+        return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
+    }
+    if enum_variant_import(res, store, from, segments, leaf.leading_colon) {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: "importing an enum variant is not implemented in this build".to_owned(),
+        });
+    }
+    // `use crate as r;`: the leaf names a module and the alias names it. A keyword
+    // is not a name a `use` may bind, so the alias is required — rustc answers
+    // "imports need to be explicitly named", which carries no code.
+    if segments.len() == 1 && matches!(segments[0].as_str(), "crate" | "self" | "super") {
+        let Some(alias) = &leaf.alias else {
+            return Err(PathError {
+                code: Code::UNRESOLVED_IMPORT,
+                message: format!("unresolved import `{}`", segments[0]),
+            });
+        };
+        let module = leaf_modules(res, store, from, segments, leaf.leading_colon)?;
+        return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+    }
+    // `use crate::a::{self}` imports the module itself, under its own name.
+    if segments.last().is_some_and(|last| last == "self") {
+        let path = &segments[..segments.len() - 1];
+        let Some(module_name) = path.last() else {
+            return Err(PathError {
+                code: Code::UNRESOLVED_IMPORT,
+                message: format!("unresolved import `{}`", segments.join("::")),
+            });
+        };
+        let scope = export_scope(res, from, vis)?;
+        if matches!(module_name.as_str(), "crate" | "self" | "super") {
+            // `use crate::{self as r};` names the crate root itself, and again the
+            // alias is the only thing that can name it.
+            let Some(alias) = &leaf.alias else {
+                return Err(PathError {
+                    code: Code::UNRESOLVED_IMPORT,
+                    message: format!("unresolved import `{}`", segments.join("::")),
+                });
+            };
+            let module = leaf_modules(res, store, from, path, leaf.leading_colon)?;
+            if name_held_here(res, store, from, alias) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{alias}` is defined multiple times"),
+                });
+            }
+            return Ok((Target { module: Some(module), defs: Vec::new() }, alias.clone()));
+        }
+        let parent = leaf_modules(res, store, from, &path[..path.len() - 1], leaf.leading_colon)?;
+        let child = res.child(store, parent, module_name).ok_or_else(|| PathError {
+            code: Code::UNRESOLVED_IMPORT,
+            message: format!("unresolved import `{}`", segments.join("::")),
+        })?;
+        // `{self}` imports the module itself, so it answers to the same rules in the
+        // same order as `use path::name;` written out: privacy at the `use`, then
+        // widening, then the import's own reach. Testing the reach first made
+        // `pub use self::b as bb` and `pub use self::b::{self as bb}` answer with
+        // different codes for one program.
+        if !res.visible(&child.vis, parent, from) {
+            return Err(PathError {
+                code: Code::PRIVATE_ITEM,
+                message: format!("module `{module_name}` is private"),
+            });
+        }
+        if wider_than(res, vis, from, &child.vis, parent) {
+            let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
+            return Err(PathError {
+                code: Code::RE_EXPORT_MODULE,
+                message: format!(
+                    "`{module_name}` is only public within the crate, and cannot be re-exported outside"
+                ),
+            });
+        }
+        if !res.visible(&child.vis, parent, scope) {
+            return Err(PathError {
+                code: Code::PRIVATE_ITEM,
+                message: format!("module `{module_name}` is private"),
+            });
+        }
+        let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
+        // `{self}` names the module and nothing else: where a function shares the
+        // module's name, rustc still binds only the module, and `b()` is then
+        // "expected function, found module `b`".
+        return Ok((Target { module: Some(child.module), defs: Vec::new() }, name));
+    }
+    let Some((last, path)) = segments.split_last() else {
+        return Err(PathError { code: Code::UNRESOLVED_IMPORT, message: "unresolved import".to_owned() });
+    };
+    let scope = export_scope(res, from, vis)?;
+    let module = leaf_modules(res, store, from, path, leaf.leading_colon)?;
+    let name = leaf.alias.clone().unwrap_or_else(|| last.clone());
+    if let Some(child) = res.child(store, module, last) {
+        // A module the `use` itself cannot see is rustc's E0603. One it can see but
+        // the re-export's own reach cannot is a *widening* — `E0364`/`E0365` — which
+        // is why the widening test comes before the reach test.
+        if !res.visible(&child.vis, module, from) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
+        }
+        // A re-export may not reach wider than the module it re-exports: rustc's
+        // `E0365`, decided by what the two visibilities reach rather than by the
+        // keyword — `pub(super)` on a module of a top-level module reaches the whole
+        // crate, so `pub(crate) use` of it widens nothing.
+        if wider_than(res, vis, from, &child.vis, module) {
+            // A name this module already holds is a conflict first: rustc reports the
+            // collision before the widening it would also cause.
+            if name_held_here(res, store, from, &name) {
+                return Err(PathError {
+                    code: Code::IMPORT_CONFLICT,
+                    message: format!("the name `{name}` is defined multiple times"),
+                });
+            }
+            return Err(PathError {
+                code: Code::RE_EXPORT_MODULE,
+                message: format!("`{last}` is only public within the crate, and cannot be re-exported outside"),
+            });
+        }
+        if !res.visible(&child.vis, module, scope) {
+            return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{last}` is private") });
+        }
+        // A module may share its name with a function or a type, and one `use` binds
+        // both: returning only the module would make `x::f()` resolve and `x()` fail.
+        // The twins carry their *own* visibility — rustc neither widens nor refuses
+        // them here, it binds them as they are declared.
+        let defs = holders(res, store, module, last);
+        return Ok((Target { module: Some(child.module), defs }, name));
+    }
+    let defs = holders(res, store, module, last);
+    if !defs.is_empty() {
+        for def in &defs {
+            let Some(entry) = binding_of(res, store, module, last, *def) else { continue };
+            if !res.visible(&entry.vis, module, from) {
+                return Err(PathError {
+                    code: Code::PRIVATE_ITEM,
+                    message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                });
+            }
+            if wider_than(res, vis, from, &entry.vis, module) {
+                // The name the *import* binds, not the one the path ends with: an
+                // alias makes them different, and it is the bound name that can
+                // collide with something declared here.
+                if name_held_here(res, store, from, &name) {
+                    return Err(PathError {
+                        code: Code::IMPORT_CONFLICT,
+                        message: format!("the name `{last}` is defined multiple times"),
+                    });
+                }
+                return Err(widening_error(store, entry.def, last));
+            }
+            if !res.visible(&entry.vis, module, scope) {
+                return Err(PathError {
+                    code: Code::PRIVATE_ITEM,
+                    message: format!("{} `{last}` is private", noun_of(store, entry.def)),
+                });
+            }
+        }
+        return Ok((Target { module: None, defs }, name));
+    }
+    let mut written: Vec<String> = path.to_vec();
+    written.push(last.clone());
+    Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
+    match vis {
+        Vis::Public | Vis::Crate => Ok(CRATE_ROOT),
+        Vis::Super => res.module(from).parent.ok_or_else(|| PathError {
+            code: Code::RESOLVE_FAILED,
+            message: "too many leading `super` keywords".to_owned(),
+        }),
+        Vis::Private | Vis::SelfOnly | Vis::In(_) => Ok(from),
+    }
+}
+
+fn leaf_modules(
+    res: &Resolution,
+    store: &Store,
+    from: ModuleId,
+    path: &[String],
+    leading: bool,
+) -> Result<ModuleId, PathError> {
+    let (start, consumed) = res.start(store, from, path, leading, Span::DUMMY).map_err(|error| {
+        // In a `use`, a leading `::` that names no crate is an unresolved import,
+        // not a path that failed to resolve — rustc keeps those codes apart.
+        if leading && error.code == Code::RESOLVE_FAILED && !error.message.starts_with("global paths") {
+            PathError {
+                code: Code::UNRESOLVED_IMPORT,
+                message: format!("unresolved import `::{}`", path.first().cloned().unwrap_or_default()),
+            }
+        } else {
+            error
+        }
+    })?;
+    let mut module = start;
+    let mut written: Vec<String> = path[..consumed].to_vec();
+    for segment in &path[consumed..] {
+        written.push(segment.clone());
+        match res.child(store, module, segment) {
+            Some(child) => {
+                if !res.visible(&child.vis, module, from) {
+                    return Err(PathError { code: Code::PRIVATE_ITEM, message: format!("module `{segment}` is private") });
+                }
+                module = child.module;
+            }
+            None if written.len() == 1 && consumed == 0 => {
+                // A `use`'s first segment that names no module here is a crate's
+                // name — `use std::fmt;` — and this build reads no crate's
+                // metadata. Refused by name rather than reported unresolved, which
+                // would claim rustc refuses a program it accepts.
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "an import from crate `{}` is not implemented in this build: it resolves its own crate and reads no crate's metadata",
+                        written[0]
+                    ),
+                });
+            }
+            None => {
+                return Err(PathError {
+                    code: Code::UNRESOLVED_IMPORT,
+                    message: format!("unresolved import `{}`", written.join("::")),
+                })
+            }
+        }
+    }
+    Ok(module)
+}
+
+fn enum_variant_import(
+    res: &Resolution,
+    store: &Store,
+    from: ModuleId,
+    segments: &[String],
+    leading: bool,
+) -> bool {
+    let Some((last, path)) = segments.split_last() else { return false };
+    let Some((type_name, modules)) = path.split_last() else { return false };
+    let Ok(module) = leaf_modules(res, store, from, modules, leading) else { return false };
+    let Some(def) = res.lookup_type(store, module, type_name) else { return false };
+    res.enum_variants
+        .iter()
+        .find(|(def_id, _)| *def_id == def)
+        .is_some_and(|(_, variants)| variants.iter().any(|variant| variant == last))
+}
+
+fn bind(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    target: Target,
+    vis: &Vis,
+    span: Span,
+    diags: &mut Diags,
+) {
+    let imported = true;
+    let name_id = store.intern_str(name);
+    // The module first: it lives in the type namespace, so a *type* of that name
+    // collides with it and a value does not — `use a::x` naming a function next to
+    // `use b::x` naming a module is legal, and two imports of one module are E0252.
+    if let Some(child) = target.module {
+        if let Some(existing) = res.child(store, module, name) {
+            let code = collides_existing_child(existing);
+            diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+            return;
+        }
+        if let Some(existing) = res.binding(store, module, name, Namespace::Type) {
+            // Two imports of one name are E0252 whichever of them names the module;
+            // an item declared here holding the name is E0255.
+            let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+            diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+            return;
+        }
+        res.modules.modules[module as usize].children.push(Child {
+            name: name_id,
+            module: child,
+            vis: vis.clone(),
+            imported,
+        });
+    }
+    for def in target.defs {
+        bind_item(store, res, module, name, name_id, def, vis, span, diags);
+    }
+}
+
+fn holders(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> Vec<DefId> {
+    let mut defs: Vec<DefId> = Vec::new();
+    for ns in [Namespace::Type, Namespace::Value] {
+        if let Some(entry) = res.binding(store, module, name, ns) {
+            if !defs.contains(&entry.def) {
+                defs.push(entry.def);
+            }
+        }
+    }
+    defs
+}
+
+fn binding_of<'a>(res: &'a Resolution, store: &Store, module: ModuleId, name: &str, def: DefId) -> Option<&'a Name> {
+    [Namespace::Type, Namespace::Value]
+        .into_iter()
+        .filter_map(|ns| res.binding(store, module, name, ns))
+        .find(|entry| entry.def == def)
+}
+
+fn wider_than(res: &Resolution, vis: &Vis, from: ModuleId, item_vis: &Vis, at: ModuleId) -> bool {
+    let ours = reach(res, vis, from);
+    let theirs = reach(res, item_vis, at);
+    match (ours, theirs) {
+        // `pub` reaches everything, and only `pub` does.
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(ours), Some(theirs)) => ours != theirs && res.modules.is_ancestor(ours, theirs),
+    }
+}
+
+fn reach(res: &Resolution, vis: &Vis, from: ModuleId) -> Option<ModuleId> {
+    match vis {
+        Vis::Public => None,
+        Vis::Crate | Vis::In(_) => Some(CRATE_ROOT),
+        Vis::Super => res.module(from).parent.or(Some(from)),
+        Vis::Private | Vis::SelfOnly => Some(from),
+    }
+}
+
+fn name_held_here(res: &Resolution, store: &Store, module: ModuleId, name: &str) -> bool {
+    res.child(store, module, name).is_some()
+        || [Namespace::Type, Namespace::Value].into_iter().any(|ns| {
+            res.binding(store, module, name, ns).is_some_and(|entry| !entry.imported)
+        })
+}
+
+fn widening_error(store: &Store, def: DefId, name: &str) -> PathError {
+    let code = if kind_of(store, def) == def_kind::MOD { Code::RE_EXPORT_MODULE } else { Code::RE_EXPORT_ITEM };
+    PathError {
+        code,
+        message: format!("`{name}` is only public within the crate, and cannot be re-exported outside"),
+    }
+}
+
+fn bind_item(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    name: &str,
+    name_id: u32,
+    def: DefId,
+    vis: &Vis,
+    span: Span,
+    diags: &mut Diags,
+) {
+    {
+        {
+            // The namespaces the item lives in: a struct is a type, a unit struct
+            // is a type and a value, and a function is a value. A `use` of it binds
+            // every one of them, as rustc does.
+            let mut namespaces: Vec<Namespace> = Vec::new();
+            match kind_of(store, def) {
+                def_kind::STRUCT | def_kind::ENUM => namespaces.push(Namespace::Type),
+                def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
+                _ => {}
+            }
+            if res.unit_structs.contains(&def) {
+                namespaces.push(Namespace::Value);
+            }
+            if namespaces.is_empty() {
+                refusal(diags, span, "an import of a constant, a static or another item this build does not name");
+                return;
+            }
+            // A name already bound here: rustc's E0255 when an item holds it and
+            // E0252 when another import does — the same item imported twice under
+            // one name included, which rustc refuses like any other duplicate.
+            let mut collides: Option<Code> = None;
+            for ns in &namespaces {
+                if let Some(existing) = res.binding(store, module, name, *ns) {
+                    let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+                    collides = Some(code);
+                }
+            }
+            // A module of that name holds it too, in the type namespace, and two
+            // imports of one name are E0252 whichever of them is the module.
+            if namespaces.contains(&Namespace::Type) {
+                if let Some(existing) = res.child(store, module, name) {
+                    let code = if existing.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT };
+                    collides = Some(code);
+                }
+            }
+            if let Some(code) = collides {
+                diags.error(code, span, format!("the name `{name}` is defined multiple times"));
+                return;
+            }
+            for ns in namespaces {
+                let entry = Name { name: name_id, def, vis: vis.clone(), imported: true };
+                if ns == Namespace::Type {
+                    res.modules.modules[module as usize].types.push(entry);
+                } else {
+                    res.modules.modules[module as usize].values.push(entry);
+                }
+            }
+        }
+    }
+}
+
+fn collides_existing_child(child: &Child) -> Code {
+    if child.imported { Code::DUPLICATE_IMPORT } else { Code::IMPORT_CONFLICT }
+}
+
+fn visibility_is_plain(res: &Resolution, vis: &Vis, at: ModuleId, span: Span, diags: &mut Diags) -> bool {
+    match vis {
+        Vis::In(path) => {
+            refusal(diags, span, &format!("`pub(in {path})` (this build has `pub`, `pub(crate)` and `pub(super)`)"));
+            false
+        }
+        Vis::Super if res.module(at).parent.is_none() => {
+            diags.error(Code::RESOLVE_FAILED, span, "too many leading `super` keywords");
+            false
+        }
+        _ => true,
+    }
+}
+
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
@@ -958,8 +2063,15 @@ struct Scope<'a> {
 /// not a store row.
 pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
     let mut res = Resolution {
-        modules: ModuleTree::default(),
-        defs: DefMap::default(),
+        modules: ModuleTree { modules: vec![Module {
+            def: None,
+            parent: None,
+            name: String::new(),
+            values: Vec::new(),
+            types: Vec::new(),
+            children: Vec::new(),
+            imports: Vec::new(),
+        }] },
         main: None,
         sigs: Vec::new(),
         adts: Vec::new(),
@@ -968,6 +2080,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         traits: Vec::new(),
         impls: Vec::new(),
         consts: Vec::new(),
+        places: Vec::new(),
+        unit_structs: Vec::new(),
+        enum_variants: Vec::new(),
         generics: Vec::new(),
         instances: Vec::new(),
         apps: Vec::new(),
@@ -991,15 +2106,19 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // two lists are walked together so a signature is always attached to the def
     // its own item produced; a length mismatch is this compiler's own bug and says
     // so rather than silently pairing the wrong rows.
-    let items: usize = files.iter().map(|file| file.items.len()).sum();
-    let methods: usize = files
-        .iter()
-        .flat_map(|file| file.items.iter())
-        .filter_map(|item| match &item.data {
-            ItemData::Impl(tree) => Some(tree.methods.len()),
-            _ => None,
-        })
-        .sum();
+    // The driver splices a `mod name;` file's items into the module it declares,
+    // so the whole crate is one parsed tree. A second parsed file here would be
+    // items with no module to belong to.
+    let [root] = files else {
+        diags.error(
+            Code::NOT_BUILT,
+            Span::DUMMY,
+            format!("registration was handed {} parsed files, and the crate is one tree", files.len()),
+        );
+        return res;
+    };
+    let items = count_items(&root.items);
+    let methods = count_methods(&root.items);
     if items + methods != store.defs.len() {
         diags.error(
             Code::NOT_BUILT,
@@ -1016,97 +2135,21 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    duplicate is refused before anything else can be attached to it. The ADT
     //    rows are written with their variant and field *shapes* here; their field
     //    types wait for every name to exist.
-    let mut pending: Vec<(DefId, PendingItem<'_>)> = Vec::new();
+    let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span)> = Vec::new();
     let mut def: DefId = 0;
-    for file in files {
-        for item in &file.items {
-            let row = store.defs[def as usize].clone();
-            match (&item.data, row.kind) {
-                (ItemData::Fn(f), def_kind::FN) => {
-                    register_name(store, &mut res, def, &f.name, Span::new(row.file, row.span_lo, 0), diags);
-                    if f.name == "main" && res.main.is_none() {
-                        res.main = Some(def);
-                        // rustc's E0580: `main` is not allowed to be generic, and
-                        // this build could not emit one symbol for it anyway.
-                        if !f.generics.params.is_empty() {
-                            diags.error(
-                                Code::MAIN_WRONG_TYPE,
-                                item.span,
-                                "`main` function is not allowed to have generic parameters",
-                            );
-                        }
-                    }
-                    // The signature itself is built after the type names exist,
-                    // because a parameter may name a struct declared below.
-                    pending.push((def, PendingItem::Fn(f)));
-                }
-                // A struct or an enum named here is a type a body can resolve
-                // against, and a unit struct is also a value: `struct Unit;` builds
-                // its own value, so both namespaces carry it. A second declaration
-                // of either name is rustc's E0428 rather than a silent acceptance.
-                (ItemData::Struct(s), def_kind::STRUCT) => {
-                    if structure_is_plain(&s.generics, s.where_clause, s.attrs, item.span, diags) {
-                        register_type_name(store, &mut res, def, &s.name, item.span, diags);
-                        if s.style == FieldsStyle::Unit {
-                            register_name(store, &mut res, def, &s.name, item.span, diags);
-                        }
-                        pending.push((def, PendingItem::Struct(s)));
-                    }
-                }
-                (ItemData::Enum(e), def_kind::ENUM) => {
-                    // A derive is expanded for a struct and not for an enum, so the
-                    // enum's own derive list is refused as the derive it is: calling
-                    // it "an attribute" would send a reader looking for the wrong
-                    // thing.
-                    if e.derives > 0 {
-                        refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
-                    } else if structure_is_plain(&e.generics, e.where_clause, e.attrs, item.span, diags) {
-                        register_type_name(store, &mut res, def, &e.name, item.span, diags);
-                        pending.push((def, PendingItem::Enum(e)));
-                    }
-                }
-                (ItemData::Trait(t), _) => {
-                    if t.attrs > 0 {
-                        refusal(diags, item.span, "an attribute on a `trait` declaration");
-                    } else if !t.generics.params.is_empty() {
-                        refusal(diags, item.span, "a generic `trait` declaration (a trait parameter besides `Self`)");
-                    } else if let Some(text) = &t.generics.unsupported {
-                        refusal(diags, item.span, text);
-                    } else if t.generics.where_clause {
-                        refusal(diags, item.span, "a `where` clause");
-                    } else if t.other_items > 0 {
-                        refusal(diags, item.span, "an associated type or a macro item inside a `trait`");
-                    } else if res.lookup_trait(store, &t.name).is_some() {
-                        diags.error(
-                            Code::DUPLICATE_DEFINITION,
-                            item.span,
-                            format!("the name `{}` is defined multiple times in this crate", t.name),
-                        );
-                    } else {
-                        // The declaration is walked before any generic parameter is
-                        // resolved, because a bound names it: its items are filled
-                        // in once every type it names exists.
-                        res.traits.push(TraitDef { def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new() });
-                        pending.push((def, PendingItem::Trait(t)));
-                    }
-                }
-                (ItemData::Impl(tree), def_kind::IMPL) => impls.push((def, tree, item.span)),
-                _ => register_name(store, &mut res, def, &String::new(), Span::DUMMY, diags),
-            }
-            // The method rows that follow an `impl` block's own row are this
-            // item's, so the walk steps over them here and `register_impl` finds
-            // them by their parent.
-            def += 1;
-            if let ItemData::Impl(tree) = &item.data {
-                def += tree.methods.len() as DefId;
-            }
-        }
+    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, diags);
+    // Should be for (def,module) in impls for the module of each impl too
+    // 2. The imports, now that every module and item exists. A `use` is resolved
+    //    against the tree and written into the importing module's own namespaces.
+    resolve_imports(store, &mut res, diags);
+    if diags.has_errors() {
+        return res;
     }
 
     // 2. Every generic item's parameters, so a field, a signature or an impl
     //    header written below can name one.
-    for (def, item) in &pending {
+    for (def, item, _module) in &pending {
         let params = match item {
             PendingItem::Fn(f) => generic_params(store, &res, &f.generics, diags),
             PendingItem::Struct(s) => generic_params(store, &res, &s.generics, diags),
@@ -1128,15 +2171,15 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // rather than in source order. A field that fails with a diagnostic has
     // failed for good and is reported once; a field that fails silently was
     // waiting for a template this pass has not reached yet, and is retried.
-    let mut remaining: Vec<(DefId, &PendingItem)> = pending
+    let mut remaining: Vec<(DefId, &PendingItem, ModuleId)> = pending
         .iter()
-        .filter(|(_, item)| matches!(item, PendingItem::Struct(_) | PendingItem::Enum(_)))
-        .map(|(def, item)| (*def, item))
+        .filter(|(_, item, _)| matches!(item, PendingItem::Struct(_) | PendingItem::Enum(_)))
+        .map(|(def, item, module)| (*def, item, *module))
         .collect();
     while !remaining.is_empty() {
-        let mut next: Vec<(DefId, &PendingItem)> = Vec::new();
+        let mut next: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
         let mut resolved_any = false;
-        for (def, item) in remaining {
+        for (def, item, module) in remaining {
             let params = res.params(def).to_vec();
             let scope = Scope { params: &params, self_ty: None };
             let mut scratch = Diags::new();
@@ -1144,7 +2187,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             // contains itself with no indirection: the instantiation has to be
             // built from fields that do not exist yet, which is the cycle.
             res.building.push(def);
-            let resolved = resolve_adt(store, &mut res, item, &scope, &mut scratch);
+            let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
             res.building.pop();
             match resolved {
                 Some(adt_def) => {
@@ -1156,7 +2199,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                         diags.push(diagnostic.clone());
                     }
                 }
-                None => next.push((def, item)),
+                None => next.push((def, item, module)),
             }
         }
         if next.is_empty() {
@@ -1164,7 +2207,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
         if !resolved_any {
             // Every one of them is waiting for something none of them provides.
-            for (def, _) in next {
+            for (def, _, _) in next {
                 diags.error(
                     Code::NOT_BUILT,
                     Span::DUMMY,
@@ -1178,32 +2221,33 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     compute_layouts(&mut res.adts, &mut res.layouts, diags);
 
     // 4. Signatures, now that `Ty` can name a struct or an enum.
-    for (def, item) in &pending {
+    for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
         let scope = Scope { params: &params, self_ty: None };
-        if let Some(sig) = signature_of(store, &mut res, f, None, &scope, span, diags) {
+        if let Some(sig) = signature_of(store, &mut res, *module, f, None, &scope, span, diags) {
             res.sigs.push((*def, sig));
         }
     }
 
     // 5. Traits: the promises a bound and an impl are checked against.
-    let traits: Vec<(DefId, &TraitTree)> = pending
+    let traits: Vec<(DefId, &TraitTree, ModuleId)> = pending
         .iter()
-        .filter_map(|(def, item)| match item {
-            PendingItem::Trait(t) => Some((*def, *t)),
+        .filter_map(|(def, item, module)| match item {
+            PendingItem::Trait(t) => Some((*def, *t, *module)),
             _ => None,
         })
         .collect();
-    for (def, tree) in &traits {
-        register_trait(store, &mut res, *def, tree, diags);
+    for (def, tree, module) in &traits {
+        register_trait(store, &mut res, *module, *def, tree, diags);
     }
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
     for (impl_def, tree, span) in impls {
-        register_impl(store, &mut res, impl_def, tree, span, diags);
+        let module = res.module_of(impl_def);
+        register_impl(store, &mut res, module, impl_def, tree, span, diags);
     }
 
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
@@ -1300,11 +2344,23 @@ fn generic_params(
 }
 
 /// Key one value name, refusing a second definition of it in the crate (E0428).
-fn register_name(store: &Store, res: &mut Resolution, def: DefId, name: &str, span: Span, diags: &mut Diags) {
+fn register_name(
+    store: &Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    def: DefId,
+    name: &str,
+    vis: &Vis,
+    span: Span,
+    diags: &mut Diags,
+) {
     if name.is_empty() {
         return;
     }
-    if res.lookup(store, name).is_some() {
+    // Only a value of the same name collides: a module lives in the type
+    // namespace, so `mod x {} fn x() {}` is legal Rust.
+    let taken = res.binding(store, module, name, Namespace::Value).is_some();
+    if taken {
         diags.error(
             Code::DUPLICATE_DEFINITION,
             span,
@@ -1312,16 +2368,37 @@ fn register_name(store: &Store, res: &mut Resolution, def: DefId, name: &str, sp
         );
         return;
     }
+    if !visibility_is_plain(res, vis, module, span, diags) {
+        return;
+    }
     if let Some(row) = store.defs.get(def as usize) {
-        res.defs.by_name.push((row.name, def));
+        res.modules.modules[module as usize].values.push(Name {
+            name: row.name,
+            def,
+            vis: vis.clone(),
+            imported: false,
+        });
     }
 }
 
 /// Key one type name. A struct's name is a type and a unit struct's name is also a
 /// value, so the two namespaces are separate; a name that is both a type and a
 /// function is legal Rust and stays legal here.
-fn register_type_name(store: &Store, res: &mut Resolution, def: DefId, name: &str, span: Span, diags: &mut Diags) {
-    if res.lookup_type(store, name).is_some() {
+fn register_type_name(
+    store: &Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    def: DefId,
+    name: &str,
+    vis: &Vis,
+    span: Span,
+    diags: &mut Diags,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let taken = res.binding(store, module, name, Namespace::Type).is_some();
+    if taken {
         diags.error(
             Code::DUPLICATE_DEFINITION,
             span,
@@ -1329,17 +2406,39 @@ fn register_type_name(store: &Store, res: &mut Resolution, def: DefId, name: &st
         );
         return;
     }
+    if !visibility_is_plain(res, vis, module, span, diags) {
+        return;
+    }
     if let Some(row) = store.defs.get(def as usize) {
-        res.defs.types.push((row.name, def));
+        res.modules.modules[module as usize].types.push(Name {
+            name: row.name,
+            def,
+            vis: vis.clone(),
+            imported: false,
+        });
+    }
+}
+
+/// A field's visibility, in the shape the store keeps: a field is readable from
+/// another module only when it is written `pub`, and the three modifiers a `use`
+/// understands each reach what they say.
+fn field_vis(vis: &Vis) -> FieldVis {
+    match vis {
+        Vis::Public => FieldVis::Public,
+        Vis::Crate => FieldVis::Crate,
+        Vis::Super => FieldVis::Super,
+        Vis::Private | Vis::SelfOnly | Vis::In(_) => FieldVis::Private,
     }
 }
 
 /// One `TySrc` as this compiler's type, or a coded refusal naming it. A `Named`
-/// that no item declares is rustc's E0412, and a name that is a generic
-/// parameter of the enclosing item is that parameter.
+/// that no item declares is rustc's E0425, and a name that is a generic parameter
+/// of the enclosing item is that parameter.
+#[allow(clippy::too_many_arguments)]
 fn ty_of(
     store: &mut Store,
     res: &mut Resolution,
+    module: ModuleId,
     ty: &TySrc,
     scope: &Scope<'_>,
     what: &str,
@@ -1368,7 +2467,7 @@ fn ty_of(
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 return Some(Ty::Param(index as u32));
             }
-            match res.lookup_type(store, name) {
+            match res.lookup_type(store, module, name) {
                 Some(def) => {
                     let expected = res.params(def).len();
                     if expected > 0 {
@@ -1387,16 +2486,48 @@ fn ty_of(
                 }
             }
         }
+        // `shapes::Point`: the module tree decides, in the type namespace only.
+        TySrc::Path(segments) => {
+            if let Some(index) = segments
+                .last()
+                .and_then(|last| scope.params.iter().position(|param| &param.name == last))
+            {
+                if segments.len() == 1 || segments[..segments.len() - 1].iter().all(|s| s == "self") {
+                    return Some(Ty::Param(index as u32));
+                }
+            }
+            match res.item_path(store, module, segments, false, Namespace::Type, span) {
+                Ok(def) => {
+                    let expected = res.params(def).len();
+                    if expected > 0 {
+                        diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            format!(
+                                "missing generics for struct `{}`: expected {expected} generic argument, found 0",
+                                segments.join("::")
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(Ty::Adt(def))
+                }
+                Err(error) => {
+                    diags.error(error.code, span, format!("{}: {what}", error.message));
+                    None
+                }
+            }
+        }
         TySrc::App { name, args } => {
             if scope.params.iter().any(|param| &param.name == name) {
                 refusal(diags, span, &format!("applying a type parameter to arguments (`{name}<…>`)"));
                 return None;
             }
-            let Some(def) = res.lookup_type(store, name) else {
+            let Some(def) = res.lookup_type(store, module, name) else {
                 diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
                 return None;
             };
-            if !matches!(res.lookup_type(store, name).map(|def| store.defs.get(def as usize).map(|row| row.kind)), Some(Some(def_kind::STRUCT | def_kind::ENUM))) {
+            if !matches!(store.defs.get(def as usize).map(|row| row.kind), Some(def_kind::STRUCT | def_kind::ENUM)) {
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct or an enum)"));
                 return None;
             }
@@ -1414,7 +2545,7 @@ fn ty_of(
             }
             let mut concrete = Vec::with_capacity(args.len());
             for arg in args {
-                concrete.push(ty_of(store, res, arg, scope, what, span, diags)?);
+                concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
             }
             match res.instantiate(store, def, &concrete) {
                 Some(clone) => Some(Ty::Adt(clone)),
@@ -1424,7 +2555,7 @@ fn ty_of(
                 }
             }
         }
-        TySrc::Ref { mutable, of } => match ty_of(store, res, of, scope, what, span, diags) {
+        TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
             Some(Ty::Param(index)) => Some(Ty::ParamRef { index, mutable: *mutable }),
             Some(other) => {
@@ -1505,6 +2636,7 @@ pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, templat
 fn resolve_adt(
     store: &mut Store,
     res: &mut Resolution,
+    module: ModuleId,
     item: &PendingItem<'_>,
     scope: &Scope<'_>,
     diags: &mut Diags,
@@ -1512,7 +2644,7 @@ fn resolve_adt(
     match item {
         PendingItem::Fn(_) | PendingItem::Trait(_) => None,
         PendingItem::Struct(s) => {
-            let fields = resolve_fields(store, res, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
+            let fields = resolve_fields(store, res, module, &s.fields, scope, &format!("a field of `{}`", s.name), diags)?;
             Some(AdtDef {
                 name: s.name.clone(),
                 kind: AdtKind::Struct,
@@ -1543,9 +2675,10 @@ fn resolve_adt(
                     duplicate = true;
                     continue;
                 }
-                let fields = match resolve_fields(
+                let mut fields = match resolve_fields(
                     store,
                     res,
+                    module,
                     &variant.fields,
                     scope,
                     &format!("a field of `{}::{}`", e.name, variant.name),
@@ -1554,6 +2687,16 @@ fn resolve_adt(
                     Some(fields) => fields,
                     None => return None,
                 };
+                // A variant's fields are public by construction: rustc forbids
+                // visibility on them (`E0449`), so they are not private-by-default
+                // the way a struct's fields are.
+                for (field, tree) in fields.iter_mut().zip(variant.fields.iter()) {
+                    if !matches!(tree.visibility, Vis::Private) {
+                        diags.error(Code::VARIANT_FIELD_VIS, tree.span, "visibility qualifiers are not permitted here");
+                        return None;
+                    }
+                    field.vis = FieldVis::Public;
+                }
                 variants.push(VariantDef {
                     name: variant.name.clone(),
                     fields,
@@ -1572,6 +2715,7 @@ fn resolve_adt(
 fn resolve_fields(
     store: &mut Store,
     res: &mut Resolution,
+    module: ModuleId,
     fields: &[busty_syntax::FieldTree],
     scope: &Scope<'_>,
     what: &str,
@@ -1579,7 +2723,13 @@ fn resolve_fields(
 ) -> Option<Vec<FieldDef>> {
     let mut resolved: Vec<FieldDef> = Vec::with_capacity(fields.len());
     for field in fields {
-        let ty = ty_of(store, res, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A visibility this build cannot express, and one that points outside the
+        // crate, is refused where it is written — `pub(super)` at the crate root
+        // has no parent to name.
+        if !visibility_is_plain(res, &field.visibility, module, field.span, diags) {
+            return None;
+        }
+        let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
         if matches!(ty, Ty::Ref { .. }) {
             // A struct or an enum field of reference type needs a lifetime
             // parameter in Rust, and this build has no lifetimes. Accepting it
@@ -1603,7 +2753,7 @@ fn resolve_fields(
             );
             return None;
         }
-        resolved.push(FieldDef { name: field.name.clone(), ty, span: field.span });
+        resolved.push(FieldDef { name: field.name.clone(), ty, span: field.span, vis: field_vis(&field.visibility) });
     }
     Some(resolved)
 }
@@ -1738,6 +2888,7 @@ fn zero_sized_uses_are_plain(store: &Store, res: &Resolution, diags: &mut Diags)
 fn signature_of(
     store: &mut Store,
     res: &mut Resolution,
+    module: ModuleId,
     f: &FnTree,
     receiver: Option<Ty>,
     scope: &Scope<'_>,
@@ -1756,6 +2907,7 @@ fn signature_of(
         let ty = ty_of(
             store,
             res,
+            module,
             &param.ty,
             scope,
             &format!("the type of parameter `{}` of `{}`", param.name, f.name),
@@ -1764,7 +2916,7 @@ fn signature_of(
         )?;
         params.push(ty);
     }
-    let ret = ty_of(store, res, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
+    let ret = ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
     if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
         // this build checks none: a `&local` returned from a body would dangle and
@@ -1783,7 +2935,14 @@ fn signature_of(
 }
 
 /// Register one `trait`: the methods and constants it promises.
-fn register_trait(store: &mut Store, res: &mut Resolution, def: DefId, tree: &TraitTree, diags: &mut Diags) {
+fn register_trait(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    def: DefId,
+    tree: &TraitTree,
+    diags: &mut Diags,
+) {
     let self_ty = Ty::Param(0);
     let scope = Scope { params: &[], self_ty: Some(self_ty) };
     let mut methods = Vec::with_capacity(tree.methods.len());
@@ -1815,6 +2974,7 @@ fn register_trait(store: &mut Store, res: &mut Resolution, def: DefId, tree: &Tr
             match ty_of(
                 store,
                 res,
+                module,
                 &param.ty,
                 &scope,
                 &format!("the type of parameter `{}` of `{}`", param.name, method.f.name),
@@ -1828,6 +2988,7 @@ fn register_trait(store: &mut Store, res: &mut Resolution, def: DefId, tree: &Tr
         let ret = ty_of(
             store,
             res,
+            module,
             &method.f.ret,
             &scope,
             &format!("the return type of `{}`", method.f.name),
@@ -1852,7 +3013,7 @@ fn register_trait(store: &mut Store, res: &mut Resolution, def: DefId, tree: &Tr
             refusal(diags, constant.span, "a default value on a trait constant");
             return;
         }
-        let Some(ty) = ty_of(store, res, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
+        let Some(ty) = ty_of(store, res, module, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
         else {
             return;
         };
@@ -1869,7 +3030,15 @@ fn register_trait(store: &mut Store, res: &mut Resolution, def: DefId, tree: &Tr
 
 /// Register one `impl` block: its self type, its methods, its constants, and the
 /// row the coherence pass reads.
-fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree: &ImplTree, span: Span, diags: &mut Diags) {
+fn register_impl(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    impl_def: DefId,
+    tree: &ImplTree,
+    span: Span,
+    diags: &mut Diags,
+) {
     if tree.attrs > 0 {
         refusal(diags, span, "an attribute on an `impl` block");
         return;
@@ -1913,6 +3082,7 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
     let self_ty = match ty_of(
         store,
         res,
+        module,
         &tree.self_ty,
         &scope,
         "the type an `impl` block is for",
@@ -2030,11 +3200,17 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
         // and body is the impl's type.
         let method_params = res.params(impl_def).to_vec();
         let method_scope = Scope { params: &method_params, self_ty: Some(self_ty) };
-        let Some(sig) = signature_of(store, res, f, receiver_ty, &method_scope, span, diags) else { continue };
+        let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };
         res.generics.push((def, params.clone()));
         res.sigs.push((def, sig.clone()));
         res.methods.push(Method {
             self_ty,
+            self_def: match res.head(self_ty) {
+                Ty::Adt(def) => def,
+                _ => impl_def,
+            },
+            vis: f.visibility.clone(),
+            at: module,
             impl_params: params.clone(),
             trait_def,
             name: f.name.clone(),
@@ -2067,7 +3243,7 @@ fn register_impl(store: &mut Store, res: &mut Resolution, impl_def: DefId, tree:
     // The block's constants, evaluated here: a constant is an inlined value at its
     // every use, so its initialiser is folded once, at registration.
     for constant in &tree.consts {
-        register_const(store, res, constant, self_ty, &params, trait_def, diags);
+        register_const(module, store, res, constant, self_ty, &params, trait_def, diags);
     }
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
@@ -2164,6 +3340,7 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
 
 /// One associated constant: its declared type, and its initialiser folded.
 fn register_const(
+    module: ModuleId,
     store: &mut Store,
     res: &mut Resolution,
     constant: &ConstTree,
@@ -2185,12 +3362,12 @@ fn register_const(
         return;
     }
     let scope = Scope { params, self_ty: Some(self_ty) };
-    let Some(ty) = ty_of(store, res, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
+    let Some(ty) = ty_of(store, res, module, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
     else {
         return;
     };
     let mut looked_up = Vec::new();
-    let value = const_value(store, res, constant, self_ty, &mut looked_up);
+    let value = const_value(module, store, res, constant, self_ty, &mut looked_up);
     let Some(value) = value else {
         refusal(
             diags,
@@ -2215,31 +3392,45 @@ fn register_const(
 /// type (`Self::K`) or of a named type (`Point::K`). Anything else is `None`,
 /// which registration turns into a refusal by name — a constant this build cannot
 /// fold is never a guess.
-fn const_value(store: &Store, res: &Resolution, constant: &ConstTree, self_ty: Ty, seen: &mut Vec<String>) -> Option<ConstVal> {
+fn const_value(
+    module: ModuleId,
+    store: &Store,
+    res: &Resolution,
+    constant: &ConstTree,
+    self_ty: Ty,
+    seen: &mut Vec<String>,
+) -> Option<ConstVal> {
     let _ = (&constant.ty, store);
     if seen.iter().any(|name| name == &constant.name) {
         return None;
     }
     seen.push(constant.name.clone());
-    let value = constant.value.as_ref().and_then(|expr| const_expr(store, res, expr, self_ty, seen));
+    let value = constant.value.as_ref().and_then(|expr| const_expr(module, store, res, expr, self_ty, seen));
     seen.pop();
     value
 }
 
-fn const_expr(store: &Store, res: &Resolution, expr: &busty_syntax::ExprTree, self_ty: Ty, seen: &mut Vec<String>) -> Option<ConstVal> {
+fn const_expr(
+    module: ModuleId,
+    store: &Store,
+    res: &Resolution,
+    expr: &busty_syntax::ExprTree,
+    self_ty: Ty,
+    seen: &mut Vec<String>,
+) -> Option<ConstVal> {
     use busty_syntax::{BinOp, UnOp};
     match &expr.kind {
         ExprKind::Int { value, .. } => Some(ConstVal::Int(*value)),
         ExprKind::Bool(value) => Some(ConstVal::Bool(*value)),
         ExprKind::Float { value, .. } => Some(ConstVal::Float(*value)),
-        ExprKind::Unary(UnOp::Neg, inner) => match const_expr(store, res, inner, self_ty, seen)? {
+        ExprKind::Unary(UnOp::Neg, inner) => match const_expr(module, store, res, inner, self_ty, seen)? {
             ConstVal::Int(value) => Some(ConstVal::Int(-value)),
             ConstVal::Float(value) => Some(ConstVal::Float(-value)),
             ConstVal::Bool(_) => None,
         },
         ExprKind::Binary(op, left, right) => {
-            let left = const_expr(store, res, left, self_ty, seen)?;
-            let right = const_expr(store, res, right, self_ty, seen)?;
+            let left = const_expr(module, store, res, left, self_ty, seen)?;
+            let right = const_expr(module, store, res, right, self_ty, seen)?;
             match (op, left, right) {
                 (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_add(b)?)),
                 (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_sub(b)?)),
@@ -2265,7 +3456,7 @@ fn const_expr(store: &Store, res: &Resolution, expr: &busty_syntax::ExprTree, se
             let (head, name) = (&segments[0], &segments[1]);
             let owner = match head.as_str() {
                 "Self" => self_ty,
-                _ => res.lookup_type(store, head).map(Ty::Adt)?,
+                _ => res.lookup_type(store, module, head).map(Ty::Adt)?,
             };
             let constant = res.const_by_name(owner, name)?;
             // A constant of the same type that is still being folded is a cycle:

@@ -1,4 +1,4 @@
-// `macro_rules!`: a recursive macro with a repetition and one arm per shape, an
+// `macro_rules!`: a definition inside a module used in that module, a recursive macro with a repetition and one arm per shape, an
 // item-level macro that writes a function, a statement expansion that is several
 // statements, `$x:pat`, `$x:ty`, `$x:literal`, `$x:ident` and `$x:tt`, a macro
 // whose expansion calls another macro, and two arms told apart by a leading
@@ -49,6 +49,14 @@ macro_rules! dispatch {
 constant!(seven, 7);
 constant!(eleven, 11);
 
+mod scale {
+    macro_rules! doubled { ($x:expr) => { $x * 2 }; }
+
+    pub fn eight() -> i64 {
+        doubled!(4)
+    }
+}
+
 fn main() {
     println!("{}", sum!(1, 2, 3, 4));
     println!("{}", sum!());
@@ -67,4 +75,5 @@ fn main() {
     println!("{}", quadruple!(3));
     println!("{}", dispatch!(square 6));
     println!("{}", dispatch!(negate 6));
+    println!("{}", scale::eight());
 }
