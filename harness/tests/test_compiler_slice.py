@@ -18,6 +18,7 @@ Run with the other self-checks: ./busty selftest
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,27 @@ CORE_ARTIFACT = os.path.join(ROOT, "compiler", "slice", "phase-stamps-core.json"
 FIXTURE = os.path.join(ROOT, "compiler", "slice", "hello", "src", "main.rs")
 CORE_FIXTURE = os.path.join(ROOT, "compiler", "slice", "core", "src", "main.rs")
 PAGE = os.path.join(ROOT, "README.md")
+
+PIPELINE = os.path.join(ROOT, "compiler", "crates", "busty-driver", "src", "pipeline.rs")
+
+
+def prelude_counts():
+    """The `core::fmt` prelude's rows, read from the driver's own constants.
+
+    The prelude is parsed beside every crate root, so each subject's store grows
+    by these amounts before its own program is lowered. Reading them here instead
+    of writing the numbers a second time is what keeps this test about the intent
+    that produced the artifact rather than about a stale copy of it.
+    """
+    with open(PIPELINE) as f:
+        source = f.read()
+    counts = {}
+    for name in ("PRELUDE_DEFS", "PRELUDE_BODIES", "PRELUDE_HIR"):
+        found = re.search(r"const %s: u32 = (\d+);" % name, source)
+        assert found, "%s is not a constant in pipeline.rs" % name
+        counts[name] = int(found.group(1))
+    return counts
+
 
 # `busty_driver::PHASE_ORDER`, spelled out: the artifact is compared against the
 # documented order, not against whatever the driver happens to emit.
@@ -125,13 +147,16 @@ class SliceBlockTest(unittest.TestCase):
         for stamp in artifact["stamps"]:
             self.assertGreater(stamp["vm_hwm_kb"], 0, "%s stamped no peak resident set" % stamp["phase"])
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
+        prelude = prelude_counts()
         lowered = artifact["stamps"][PHASES.index("lower")]
         self.assertEqual(
             (lowered["defs"], lowered["bodies"]),
-            (12, 8),
-            "twelve defs over nine items and three methods, and eight bodies",
+            (12 + prelude["PRELUDE_DEFS"], 8 + prelude["PRELUDE_BODIES"]),
+            "twelve defs over nine items and three methods, and eight bodies, plus the prelude",
         )
-        self.assertGreater(lowered["hir"], 4, "its statements are HIR rows too")
+        self.assertGreater(
+            lowered["hir"], 4 + prelude["PRELUDE_HIR"], "its statements are HIR rows too, on top of the prelude's"
+        )
 
     def test_the_two_artifacts_are_two_runs_of_two_programs(self):
         with open(ARTIFACT) as f:
@@ -207,13 +232,19 @@ class SliceBlockTest(unittest.TestCase):
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
         self.assertEqual(artifact["stamps"][0]["defs"], 0, "nothing is lowered at the parse boundary")
         self.assertEqual(artifact["stamps"][0]["hir"], 0, "and no HIR row either")
+        prelude = prelude_counts()
         lowered = artifact["stamps"][PHASES.index("lower")]
-        self.assertEqual((lowered["defs"], lowered["bodies"]), (1, 1), "the slice is one def and one body")
+        self.assertEqual(
+            (lowered["defs"], lowered["bodies"]),
+            (1 + prelude["PRELUDE_DEFS"], 1 + prelude["PRELUDE_BODIES"]),
+            "the slice is one def and one body, plus the prelude every crate carries",
+        )
         # The item row plus its statement row: two HIR nodes, which is what the
         # intent test must see or it cannot see the store grow at all.
-        self.assertEqual(lowered["hir"], 2, "the item and its statement are two HIR rows")
+        own_hir = 2 + prelude["PRELUDE_HIR"]
+        self.assertEqual(lowered["hir"], own_hir, "the item and its statement are two HIR rows, plus the prelude")
         for stamp in artifact["stamps"][PHASES.index("lower"):]:
-            self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
+            self.assertEqual(stamp["hir"], own_hir, "%s lost a HIR row" % stamp["phase"])
 
     def test_an_artifact_override_is_the_file_the_check_reads(self):
         """`--artifact name=PATH` names one subject's file, and it is read.
