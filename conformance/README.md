@@ -145,11 +145,16 @@ nothing.
   value out of a borrowed slice. `corpus/expr/slice_pattern_struct_element.rs`
   pins that refusal. A `&str` element is the one non-scalar spelling this build
   accepts, and it binds `&str` where rustc binds `&&str` — the same divergence,
-  carried by the same rule.
-- **A binding pattern written with a type annotation is refused** — `let [x, y]:
-  [i64; 2] = a;`, `let Some(x): Option<i64> = o else { return; };`
-  (`corpus/expr/typed_pattern_let.rs`) — and only the annotation is missing: the
-  same patterns without one are lowered.
+  carried by the same rule. A variant payload read through a reference has it too:
+  `let E::A(x) = &e;` binds `x: i64` where rustc's default binding mode gives
+  `x: &i64`, so a program that writes `x` where an `i64` is wanted compiles here
+  and is `E0308` there, and `*x` is `E0614` here where rustc reads through it. No
+  case can hold a program one compiler takes and the other refuses, so the
+  divergence is named here.
+- **A pattern written with a type annotation is refused** — `let [x, y]:
+  [i64; 2] = a;`, `let Some(x): Option<i64> = o else { return; };`, and the
+  wildcard spelling `let _: i64 = 5;` (`corpus/expr/typed_pattern_let.rs`) — and
+  only the annotation is missing: the same patterns without one are lowered.
 - **`[first, .., last]`, `rest @ ..`, and literals or nested patterns inside a
   slice pattern are refused.** The first needs an index counted from the end, the
   second a subslice value, and the third an element test the length test does not
@@ -167,7 +172,9 @@ nothing.
 - **An inline format argument is a bare name.** `{value}` and `{value:?}` are in;
   `{n:>5}` (a fill, alignment or width spec) and `{0}` (an explicit argument index,
   `corpus/fmt/inline_arg_index.rs`) are refused by name, and so is a spec rustc does
-  not read either, like `{a.b}`.
+  not read either, like `{a.b}`. So is rustc's explicit named argument,
+  `println!("{y}", y = x)`: this build takes a positional slot or an inline name
+  and nothing else.
   A format string a `macro_rules!` *transcriber* wrote is refused under rustc's own
   code, `E0425`: rustc resolves its inline name in the macro's syntax context,
   where a caller's local is invisible — and this build has no contexts, so it
@@ -201,15 +208,20 @@ nothing.
   r;`, because `r`'s type is the slice the borrow produced and the length is no
   longer in the type. That last shape is one rustc accepts and this build does not,
   so no case can hold it.
-- **A `match` over `&v` for a `Vec` is accepted here where rustc refuses it.**
-  `&v` is this build's slice, so `match &v { [x, y] => … }` compiles and reads the
-  vector's first two elements; rustc's scrutinee is `&Vec<T>`, which is not a
-  slice, and it is `E0529`. A `refuse` case cannot pin an acceptance, so the shape
-  is named here and pinned by nothing. A refutable pattern with
+- **A slice pattern over `&v` for a `Vec` is accepted here where rustc refuses
+  it.** `&v` is this build's slice, so `match &v { [x, y] => … }` and `let [x, y]
+  = &v else { … };` both compile and read the vector's first two elements; rustc's
+  scrutinee is `&Vec<T>`, which is not a slice, and it is `E0529` for both. A
+  `refuse` case cannot pin an acceptance, so the shape is named here and pinned by
+  nothing. A refutable pattern with
   no `else` is `E0005`, and an `else` block that completes is `E0308`. The clause
   sees only the scope around the statement, so a name the pattern binds is
   `E0425` inside it (`corpus/expr/let_else_scope.rs`), and one name bound twice in
   a single pattern is `E0416` (`corpus/expr/slice_pattern_duplicate_binding.rs`).
+  Whether a clause can run is decided by the pattern, not by the value: rustc also
+  drops a clause whose pattern can fail when it can prove the value matches, so
+  `let Some(x) = o else { let y = 10 / 0; … };` over a `Some` is `BUSTY003` here
+  and accepted there. Nothing pins a refusal rustc does not make.
 - **A wildcard `let` over a place neither reads nor moves it**, so `let _ = place;`
   leaves the place usable; over a value it evaluates the value and drops it where
   the statement ends, and the moves that value's evaluation makes are kept

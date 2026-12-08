@@ -204,7 +204,7 @@ cannot shrink, and the floor rises on the commit that implements more of the lan
 | vec | 19 | 18 | 1 | 0 |
 | **total** | **362** | **326** | **36** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `1e608f5f842106ab`, 362 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `441cd893c1715991`, 362 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against

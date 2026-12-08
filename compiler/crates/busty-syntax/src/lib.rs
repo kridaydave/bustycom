@@ -2573,7 +2573,7 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
                 // halves are carried rather than judged here.
                 (Some(_), _, Some(_)) => StmtTree {
                     span,
-                    form: StmtForm::Unsupported(format!("a binding pattern with a type annotation (`{}`)", quote::quote!(#pat))),
+                    form: StmtForm::Unsupported(format!("a pattern with a type annotation (`{}`)", quote::quote!(#pat))),
                 },
                 (Some(init), _, None) => StmtTree {
                     span,
@@ -4719,10 +4719,11 @@ fn format_pieces(
         refuse(
             diags,
             format!(
-                "`{macro_name}!` takes {used} positional format placeholder{} but {} argument{} were supplied in this build",
+                "`{macro_name}!` takes {used} positional format placeholder{} but {} argument{} {} supplied in this build",
                 if used == 1 { "" } else { "s" },
                 args.len(),
-                if args.len() == 1 { "" } else { "s" }
+                if args.len() == 1 { "" } else { "s" },
+                if args.len() == 1 { "was" } else { "were" }
             ),
         );
         return None;

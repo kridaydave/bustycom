@@ -574,6 +574,25 @@ pub fn pattern_always(pattern: &TPat) -> bool {
     }
 }
 
+/// Whether a `let` covers every value of its scrutinee's type, so its clause can
+/// never run: the shapes `pattern_always` accepts, and a variant pattern over an
+/// enum that has only that variant. The checker and the constant folder both ask
+/// this one, so the two cannot disagree about which clauses are reachable.
+pub fn covers_every_value(res: &busty_resolve::Resolution, pattern: &TPat, ty: Ty) -> bool {
+    if pattern_always(pattern) {
+        return true;
+    }
+    let TPat::Variant { variant, .. } = pattern else { return false };
+    let ty = match ty {
+        Ty::Ref { def, .. } => Ty::Adt(def),
+        Ty::AppRef { app, .. } => Ty::App(app),
+        other => other,
+    };
+    let Some((def, _)) = res.decompose(ty) else { return false };
+    let Some(adt) = res.adt(def) else { return false };
+    adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
+}
+
 /// Lay out a closure's environment: one field per capture, holding either the value
 /// or the address of the place it came from.
 fn register_environment(
@@ -2613,7 +2632,7 @@ impl<'a> Checker<'a> {
                         // rustc's `E0005`: a `let` binds only a pattern that covers
                         // every value, and one that does not is a program that
                         // silently skips its own binding.
-                        if !self.pattern_irrefutable(&checked, pattern_ty) {
+                        if !covers_every_value(self.res, &checked, pattern_ty) {
                             self.diags.error(
                                 Code::REFUTABLE_LET,
                                 stmt.span,
@@ -7616,7 +7635,15 @@ impl<'a> Checker<'a> {
 
     fn is_copy(&self, local: LocalId) -> bool {
         match self.representative(self.locals[local as usize].ty) {
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::GenRef { .. } => true,
+            Ty::Int(_)
+        | Ty::Float(_)
+        | Ty::Bool
+        | Ty::Char
+        // `&str` is a pointer and a length: copying it copies the pair.
+        | Ty::Str
+        | Ty::Ref { .. }
+        | Ty::AppRef { .. }
+        | Ty::GenRef { .. } => true,
             // A slice is a pointer and a length: copying it copies the pair.
             Ty::Slice { .. } => true,
             // An array of scalars is `Copy`, as rustc's `[i32; N]` is. An array of
@@ -8221,19 +8248,6 @@ impl<'a> Checker<'a> {
             seen.push(decl.name.clone());
         }
         Ok(())
-    }
-
-    /// Whether a `let` may bind this pattern with no `else` clause: every shape
-    /// `pattern_always` accepts, and a variant pattern over an enum that has only
-    /// that variant — its payloads are bindings, so it covers every value.
-    fn pattern_irrefutable(&self, pattern: &TPat, ty: Ty) -> bool {
-        if pattern_always(pattern) {
-            return true;
-        }
-        let TPat::Variant { variant, .. } = pattern else { return false };
-        let Some((def, _)) = self.decompose(ty) else { return false };
-        let Some(adt) = self.res.adt(def) else { return false };
-        adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
@@ -10367,24 +10381,6 @@ struct Finalize<'a> {
 }
 
 impl Finalize<'_> {
-    /// Whether a `let` pattern covers every value of the type it binds, which the
-    /// checker also asks: the shapes `pattern_always` accepts, and a variant
-    /// pattern over an enum that has only that variant.
-    fn pattern_irrefutable(&self, pattern: &TPat, ty: Ty) -> bool {
-        if pattern_always(pattern) {
-            return true;
-        }
-        let TPat::Variant { variant, .. } = pattern else { return false };
-        let ty = match self.representative(ty) {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            other => other,
-        };
-        let Ty::Adt(def) = self.representative(ty) else { return false };
-        let Some(adt) = self.res.adt(def) else { return false };
-        adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
-    }
-
     /// One `BUSTY002` for an instance too large to lay out, at the line that wrote
     /// it. One per body: a value that nests two instances is one fact about what
     /// the backend lays out, and a reader is owed one place to start.
@@ -10846,7 +10842,8 @@ impl Finalize<'_> {
                     // written inside the block settle; only the reporting stops.
                     if let Some(otherwise) = otherwise {
                         let outer = self.reachable;
-                        if self.pattern_irrefutable(pattern, init.ty) {
+                        let ty = self.representative(init.ty);
+                        if covers_every_value(self.res, pattern, ty) {
                             self.reachable = false;
                         }
                         self.expr(otherwise, false);
