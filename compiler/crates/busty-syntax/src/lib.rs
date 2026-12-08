@@ -140,6 +140,8 @@ pub enum ItemData {
     /// An item-level macro invocation, with the path it names: a refusal has to say
     /// which macro it met, not that it met "a macro".
     Macro(String),
+    /// A module-level `const` or `static`: its declared type and initialiser.
+    Const(ConstTree),
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
 }
@@ -392,6 +394,14 @@ pub struct ConstTree {
     /// The initialiser, `None` for a declaration inside a `trait`.
     pub value: Option<ExprTree>,
     pub span: Span,
+    /// `static K: T = …` rather than `const K: T = …`: one value with an
+    /// address, which is what a lookup table is read through.
+    pub is_static: bool,
+    /// `mut` on a `static`, which this build refuses by name: a mutable static
+    /// is a global write, and every table a crate carries is immutable.
+    pub mutable: bool,
+    /// The item's visibility, for a module-level constant.
+    pub visibility: Vis,
 }
 
 /// One method a `trait` declares. A default body is carried as a flag rather
@@ -461,6 +471,10 @@ pub enum TySrc {
     Int(IntTy),
     Float(FloatTy),
     Bool,
+    /// `char`: one Unicode scalar value, four bytes wide.
+    Char,
+    /// `str`: the unsized string type, which is only nameable behind a `&`.
+    Str,
     /// A path this crate might declare: `Point`, `Shape`. Whether it is declared
     /// is registration's question, and a name it does not find is rustc's E0412.
     ///
@@ -498,6 +512,8 @@ impl TySrc {
             TySrc::Int(int) => format!("the type `{}`", int.name()),
             TySrc::Float(float) => format!("the type `{}`", float.name()),
             TySrc::Bool => "the type `bool`".to_owned(),
+            TySrc::Char => "the type `char`".to_owned(),
+            TySrc::Str => "the type `str`".to_owned(),
             TySrc::Named(name) => format!("the type `{name}`"),
             TySrc::Path(segments) => format!("the type `{}`", segments.join("::")),
             TySrc::App { name, args } => {
@@ -616,6 +632,8 @@ pub enum ExprKind {
     Int { value: i128, suffix: Option<IntTy> },
     Float { value: f64, suffix: Option<FloatTy> },
     Bool(bool),
+    /// `'a'`, `'\u{80}'`: a Unicode scalar value as its own type.
+    Char(u32),
     /// A string literal `"…"`. Its type is `&str`, which this build carries as a
     /// pointer and a length: the same two words a slice is, read as text. It is
     /// what a path argument and a file's contents are read back as, what a
@@ -1366,6 +1384,8 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> 
             syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, spans, file)),
             syn::Item::Mod(m) => ItemData::Mod(mod_tree(m, spans, file)),
             syn::Item::Use(u) => ItemData::Use(use_tree(u, spans, file)),
+            syn::Item::Const(c) => ItemData::Const(item_const(c, spans, file)),
+            syn::Item::Static(st) => ItemData::Const(item_static(st, spans, file)),
             syn::Item::Macro(m) => ItemData::Macro(match &m.ident {
                 // A definition carries its name where an invocation carries its
                 // path: `macro_rules! name { … }` names `name`.
@@ -1537,6 +1557,41 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, lines: &S, file: Fil
         ty: ty_src(&constant.ty),
         value: Some(expr_tree(&constant.expr, lines, file)),
         span: lines.span_of(constant.span(), file),
+        is_static: false,
+        mutable: false,
+        visibility: Vis::Private,
+    }
+}
+
+/// A module-level `const NAME: T = expr;`.
+#[cfg(feature = "syn-frontend")]
+fn item_const<S: SpanSource>(constant: &syn::ItemConst, lines: &S, file: FileId) -> ConstTree {
+    use syn::spanned::Spanned;
+    ConstTree {
+        name: constant.ident.to_string(),
+        name_span: lines.span_of(constant.ident.span(), file),
+        ty: ty_src(&constant.ty),
+        value: Some(expr_tree(&constant.expr, lines, file)),
+        span: lines.span_of(constant.span(), file),
+        is_static: false,
+        mutable: false,
+        visibility: vis_of(&constant.vis),
+    }
+}
+
+/// A module-level `static NAME: T = expr;`.
+#[cfg(feature = "syn-frontend")]
+fn item_static<S: SpanSource>(constant: &syn::ItemStatic, lines: &S, file: FileId) -> ConstTree {
+    use syn::spanned::Spanned;
+    ConstTree {
+        name: constant.ident.to_string(),
+        name_span: lines.span_of(constant.ident.span(), file),
+        ty: ty_src(&constant.ty),
+        value: Some(expr_tree(&constant.expr, lines, file)),
+        span: lines.span_of(constant.span(), file),
+        is_static: true,
+        mutable: matches!(constant.mutability, syn::StaticMutability::Mut(_)),
+        visibility: vis_of(&constant.vis),
     }
 }
 
@@ -1565,6 +1620,9 @@ fn trait_tree<S: SpanSource>(item: &syn::ItemTrait, lines: &S, file: FileId) -> 
                 ty: ty_src(&constant.ty),
                 value: None,
                 span: lines.span_of(constant.span(), file),
+                is_static: false,
+                mutable: false,
+                visibility: Vis::Private,
             }),
             // An associated type or a macro in a trait: counted so the refusal
             // names it, never dropped.
@@ -1670,6 +1728,8 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             }
             match name.as_str() {
                 "bool" => TySrc::Bool,
+                "char" => TySrc::Char,
+                "str" => TySrc::Str,
                 // A name the crate might declare, or a generic parameter.
                 // Registration decides which, because a type declared below its
                 // use has to resolve too.
@@ -2037,7 +2097,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 None => ExprKind::Unsupported(format!("the float literal `{}`", float.to_token_stream())),
             },
             syn::Lit::Bool(value) => ExprKind::Bool(value.value),
-            syn::Lit::Char(_) => ExprKind::Unsupported("a `char` literal".to_owned()),
+            syn::Lit::Char(value) => ExprKind::Char(value.value() as u32),
             syn::Lit::Str(text) => ExprKind::Str(text.value()),
             syn::Lit::ByteStr(_) => ExprKind::Unsupported("a byte-string literal".to_owned()),
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
@@ -3084,6 +3144,7 @@ impl BuiltinExpansion {
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Unit
             | ExprKind::Path { .. }
@@ -3747,7 +3808,7 @@ mod tests {
             f.ret,
             TySrc::App {
                 name: "Wrap".to_owned(),
-                args: vec![TySrc::Ref { mutable: false, of: Box::new(TySrc::Named("str".to_owned())) }],
+                args: vec![TySrc::Ref { mutable: false, of: Box::new(TySrc::Str) }],
             }
         );
     }

@@ -88,6 +88,9 @@ impl<'a> CodegenItem<'a> {
     fn llvm(&self, ty: Ty) -> String {
         match ty {
             Ty::Bool => "i1".to_owned(),
+            // rustc's `char` is a 32-bit scalar holding a Unicode code point; it
+            // is never negative, so every operation on it is unsigned.
+            Ty::Char => "i32".to_owned(),
             Ty::Int(int) => format!("i{}", int.bits()),
             Ty::Float(busty_store::FloatTy::F32) => "float".to_owned(),
             Ty::Float(busty_store::FloatTy::F64) => "double".to_owned(),
@@ -669,7 +672,8 @@ impl LlvmBackend {
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
-                    Rvalue::OptionTag { value, .. } => vec![value],
+                    Rvalue::OptionTag { value, .. } | Rvalue::OptionSome(value) => vec![value],
+                    Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::Read(_)
                     | Rvalue::Borrow(_)
                     | Rvalue::Discriminant(_)
@@ -680,7 +684,8 @@ impl LlvmBackend {
                     | Rvalue::VecNew { .. }
                     | Rvalue::Capacity(_)
                     | Rvalue::Pop(_)
-                    | Rvalue::Closure { .. } => Vec::new(),
+                    | Rvalue::Closure { .. }
+                    | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
                     if let Operand::FnAddr(def) = operand {
@@ -1270,6 +1275,44 @@ impl LlvmBackend {
                             ir.push_str(&format!("  store {} {value}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
                         }
                     }
+                    // `Option` is `{ i1, T }`: the tag, then the payload.
+                    Rvalue::OptionSome(value) => {
+                        let (payload, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let option = item.llvm(dest_ty);
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 1, 0\n"));
+                        let filled = temps.next();
+                        ir.push_str(&format!("  %{filled} = insertvalue {option} %{tagged}, {payload_ty} {payload}, 1\n",
+                            payload_ty = match dest_ty {
+                                Ty::Option { elem } => item.llvm(elem.ty()),
+                                _ => return Err(format!("`Some` into a `{}`", dest_ty.name())),
+                            }));
+                        ir.push_str(&format!("  store {option} %{filled}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::OptionNone { .. } => {
+                        let option = item.llvm(dest_ty);
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 0, 0\n"));
+                        ir.push_str(&format!("  store {option} %{tagged}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::OptionUnwrapOr { option, default } => {
+                        let (value, ty) = value_of(item, option, &mut temps, &mut ir)?;
+                        let (fallback, _) = value_of(item, default, &mut temps, &mut ir)?;
+                        // The payload's type is the element, not the option: the
+                        // slot is `{ i1, T }`'s second field.
+                        let Ty::Option { elem } = ty else {
+                            return Err(format!("`unwrap_or` on a `{}`", ty.name()));
+                        };
+                        let payload_ty = item.llvm(elem.ty());
+                        // The payload slot of an `{ i1, T }` is field 1.
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = extractvalue {} {value}, 0\n", item.llvm(ty)));
+                        let payload = temps.next();
+                        ir.push_str(&format!("  %{payload} = extractvalue {} {value}, 1\n", item.llvm(ty)));
+                        let picked = temps.next();
+                        ir.push_str(&format!("  %{picked} = select i1 %{tag}, {payload_ty} %{payload}, {payload_ty} {fallback}\n"));
+                        ir.push_str(&format!("  store {payload_ty} %{picked}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::Binary(op, left, right) => {
                         let text = binary_op(&mut ir, &mut temps, item, *op, *left, *right)?;
                         if item.llvm(dest_ty) != "void" {
@@ -1659,7 +1702,13 @@ fn sequence_parts(
             ));
             Ok((format!("%{data}"), len.to_string(), elem.ty()))
         }
-        Ty::Slice { elem, .. } => {
+        // A `str` is the same two words a slice is: a pointer to the bytes and
+        // their count.
+        Ty::Slice { elem: _, .. } | Ty::Str => {
+            let elem = match ty {
+                Ty::Slice { elem, .. } => elem.ty(),
+                _ => Ty::Int(busty_store::IntTy::U8),
+            };
             let slot = temps.next();
             ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
             let data = temps.next();
@@ -1670,7 +1719,7 @@ fn sequence_parts(
             ));
             let length = temps.next();
             ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
-            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+            Ok((format!("%{data}"), format!("%{length}"), elem))
         }
         // A vector's buffer and its live length are the same pair a slice's fat
         // pointer is, so an index, a subslice and a `for` over one are the array's
@@ -1850,6 +1899,7 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
     match ty {
         Ty::Bool => (1, 1),
+        Ty::Char => (4, 4),
         Ty::Int(int) => {
             let bytes = u64::from(int.bits() / 8);
             (bytes, bytes)

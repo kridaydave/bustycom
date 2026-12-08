@@ -152,6 +152,12 @@ pub enum Rvalue {
     /// The tag is what the result's `Option<T>` is; the length shrinks by one when
     /// it does.
     Pop(Place),
+    /// `Some(value)`: the tag set, the payload written.
+    OptionSome(Operand),
+    /// `None`: the tag alone.
+    OptionNone { elem: ElemTy },
+    /// `o.unwrap_or(default)`: the payload when the tag is set, else the default.
+    OptionUnwrapOr { option: Operand, default: Operand },
     /// `o.is_some()` / `o.is_none()`: the tag of an `Option`, or its negation.
     OptionTag { value: Operand, negated: bool },
 }
@@ -579,6 +585,8 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::StrLit { index, len: text.len() as u64 });
                 Ok(Operand::Copy(temp))
             }
+            // A `char` is its scalar value, which codegen prints as an `i32`.
+            TExprKind::Char(value) => Ok(Operand::Int(*value as i128, expr.ty)),
             TExprKind::Unit => Ok(Operand::Unit),
             TExprKind::Local(local) => Ok(Operand::Copy(Local(*local))),
             TExprKind::Unary(op, inner) => {
@@ -790,6 +798,24 @@ impl Builder<'_> {
                 projections.push(Projection::Field(*index));
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::Some(value) => {
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::OptionSome(value));
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::None { elem } => {
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::OptionNone { elem: *elem });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::OptionUnwrapOr { option, default } => {
+                let option = self.lower_expr(option)?;
+                let default = self.lower_expr(default)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::OptionUnwrapOr { option, default });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
@@ -1694,6 +1720,12 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                                 Callee::Ptr(operand) | Callee::Closure(operand) => read.extend(operand_local(operand)),
                                 Callee::Println(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
                             }
+                        }
+                        Rvalue::OptionSome(operand) => read.extend(operand_local(operand)),
+                        Rvalue::OptionNone { .. } => {}
+                        Rvalue::OptionUnwrapOr { option, default } => {
+                            read.extend(operand_local(option));
+                            read.extend(operand_local(default));
                         }
                         Rvalue::Closure { env, .. } => read.extend(env),
                         Rvalue::Read(place) | Rvalue::Borrow(place) | Rvalue::Discriminant(place) | Rvalue::Len(place) => {

@@ -170,6 +170,8 @@ pub enum TExprKind {
     Int(i128),
     Float(f64),
     Bool(bool),
+    /// A `char` literal, by its scalar value.
+    Char(u32),
     Local(LocalId),
     /// A place read through at least one projection (`p.x`, `self.inner.n`).
     Read { place: TPlace },
@@ -236,6 +238,12 @@ pub enum TExprKind {
     /// `v.clear()`: the live elements' glue, and the length set to 0. The buffer
     /// stays, so the next `push` reuses it.
     VecClear(TPlace),
+    /// `Some(value)`: the tag set and the payload written.
+    Some(Box<TExpr>),
+    /// `None`: the tag alone. The payload's type is the option's.
+    None { elem: ElemTy },
+    /// `o.unwrap_or(default)`: the payload, or the default when the tag is unset.
+    OptionUnwrapOr { option: Box<TExpr>, default: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
     /// `for var in vec { body }`, by value: each element moves into the binding and
@@ -592,10 +600,17 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(vec);
             shift_block(body);
         }
+        TExprKind::Some(value) => shift_expr(value),
+        TExprKind::OptionUnwrapOr { option, default } => {
+            shift_expr(option);
+            shift_expr(default);
+        }
         TExprKind::Int(_)
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
+        | TExprKind::Char(_)
         | TExprKind::Str(_)
+        | TExprKind::None { .. }
         | TExprKind::Unit
         | TExprKind::FnItem(_)
         | TExprKind::Break
@@ -891,6 +906,47 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
+    /// The constants whose initialisers are being expanded right now: a constant
+    /// that names itself is a dependency cycle, refused by name rather than
+    /// expanded forever.
+    expanding_consts: Vec<DefId>,
+    /// Each module-level constant this body reads, and the local that holds its
+    /// value: a constant is a value with a place, so `TABLE[1]` indexes it.
+    const_locals: Vec<(DefId, LocalId)>,
+    /// The `let` statements that initialise those locals. They are prepended to
+    /// the body's outermost block, in dependency order, before its own code.
+    preset: Vec<TStmt>,
+    /// Whether a constant's dependency cycle has already been reported, so the
+    /// second visit to the same cycle is silent rather than a second error.
+    const_cycle: bool,
+    /// The constants whose initialiser was already refused, so a read of one does
+    /// not report the same error a second time.
+    failed_consts: Vec<DefId>,
+    /// While set, the expression being checked is a constant's initialiser: it
+    /// runs at compile time, so no binding of the body that reads the constant is
+    /// in its scope.
+    in_const: bool,
+    /// The constants a body names by a qualified path (`tables::TABLE`), with the
+    /// local that holds each value: a qualified constant is a place too, so
+    /// `tables::TABLE[i]` indexes it.
+    qualified_consts: Vec<(Vec<String>, LocalId)>,
+}
+
+/// Check one module-level constant's initialiser on its own. rustc checks every
+/// item whether or not anything reads it, so a constant whose value is not a
+/// constant expression, or is of the wrong type, is an error even in a crate that
+/// never uses it.
+pub fn check_item_const(
+    store: &mut Store,
+    res: &mut Resolution,
+    def: DefId,
+    diags: &mut Diags,
+) -> bool {
+    let Some(item) = res.value_item(def) else { return true };
+    let (name, module, ty, span) = (item.name.clone(), item.module, item.ty, item.span);
+    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None);
+    checker.preset_const(&name, 0, span);
+    !checker.diags.has_errors()
 }
 
 /// What a closure body's checker needs that an ordinary body's does not: the
@@ -958,6 +1014,7 @@ pub fn check_body(
     self_ty: Option<Ty>,
     diags: &mut Diags,
     lints: busty_diag::Lints,
+    refused_consts: &[DefId],
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -1039,35 +1096,31 @@ pub fn check_body(
     }
 
     let module = res.module_of(row.owner);
-    let mut checker = Checker {
-        store: &mut *store,
-        res: &mut *res,
-        diags: &mut *diags,
-        module,
-        owner_name,
-        ret: sig.ret,
-        subst: subst.to_vec(),
-        self_ty,
-        owner: row.owner,
-        param_owner: row.owner,
-        written_params: Vec::new(),
-        generic: Vec::new(),
-        vars: Vec::new(),
-        locals: Vec::new(),
-        // The function body's own scope, open for the whole function: parameters
-        // are declared in it.
-        scopes: vec![0],
-        next_scope: 1,
-        loops: Vec::new(),
-        frozen: Vec::new(),
-        frozen_roots: Vec::new(),
-        closure: None,
-        inner_closures: Vec::new(),
-        suppressed: false,
-        no_move: false,
-        created_closures: Vec::new(),
-    };
+    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty);
+    // A constant the item pass refused is already reported: reading it here is
+    // the same error, so it stays silent.
+    checker.failed_consts.extend_from_slice(refused_consts);
     let params = checker.declare_params(&sig, params);
+    // A module-level constant is a value with a place: its initialiser is checked
+    // once, in the constant's own module, into a local this body reads. The locals
+    // are declared in the body's own scope and their initialisers run before its
+    // first statement, in dependency order.
+    // The constants' locals go in the body's outer scope, which is already open,
+    // so one constant's initialiser can read another's place.
+    let body_scope = 0;
+    let mut named = Vec::new();
+    collect_path_names(ast, &mut named);
+    named.sort();
+    named.dedup();
+    for name in named {
+        match name.split_once("::") {
+            Some(_) => {
+                let segments: Vec<String> = name.split("::").map(str::to_owned).collect();
+                checker.preset_qualified_const(&segments, body_scope, item_span);
+            }
+            None => checker.preset_const(&name, body_scope, item_span),
+        }
+    }
     let block = match checker.check_block(ast, Some(sig.ret), item_span) {
         Ok(block) => block,
         Err(()) => return None,
@@ -1186,6 +1239,55 @@ enum Lookup {
 }
 
 impl<'a> Checker<'a> {
+    /// A checker for one item's code, with no locals yet: a function's body
+    /// declares its parameters next, a constant's initialiser declares none.
+    fn new(
+        store: &'a mut Store,
+        res: &'a mut Resolution,
+        diags: &'a mut Diags,
+        module: ModuleId,
+        owner: DefId,
+        owner_name: String,
+        ret: Ty,
+        subst: Vec<Ty>,
+        self_ty: Option<Ty>,
+    ) -> Self {
+        Checker {
+            store,
+            res,
+            diags,
+            module,
+            owner_name,
+            ret,
+            subst,
+            self_ty,
+            owner,
+            param_owner: owner,
+            written_params: Vec::new(),
+            generic: Vec::new(),
+            vars: Vec::new(),
+            locals: Vec::new(),
+            // The item's own scope, open for the whole of it.
+            scopes: vec![0],
+            next_scope: 1,
+            loops: Vec::new(),
+            frozen: Vec::new(),
+            frozen_roots: Vec::new(),
+            closure: None,
+            inner_closures: Vec::new(),
+            suppressed: false,
+            no_move: false,
+            created_closures: Vec::new(),
+            expanding_consts: Vec::new(),
+            const_locals: Vec::new(),
+            preset: Vec::new(),
+            const_cycle: false,
+            failed_consts: Vec::new(),
+            in_const: false,
+            qualified_consts: Vec::new(),
+        }
+    }
+
     /// The item a bare value name names in this body's module.
     fn lookup_value(&self, name: &str) -> Option<DefId> {
         self.res.lookup_value(self.store, self.module, name)
@@ -1550,7 +1652,14 @@ impl<'a> Checker<'a> {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, local)| local.name == name && self.scopes.contains(&local.scope))
+            .find(|(index, local)| {
+                local.name == name
+                    && self.scopes.contains(&local.scope)
+                    // A constant's initialiser runs at compile time: the body's
+                    // own bindings are not in its scope, but the constants
+                    // materialised for the body are.
+                    && (!self.in_const || self.const_locals.iter().any(|(_, constant)| *constant as usize == *index))
+            })
             .map(|(index, _)| index as LocalId)
     }
 
@@ -1753,6 +1862,9 @@ impl<'a> Checker<'a> {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
                 self.lookup_local(&segments[0]).is_some() || self.captured_name(&segments[0])
             }
+            // `tables::TABLE` names a constant materialised into this body, which
+            // is a local of it.
+            ExprKind::Path { segments, .. } => self.qualified_consts.iter().any(|(seen, _)| seen == segments),
             ExprKind::Field { base, .. } => self.is_place(base),
             _ => false,
         }
@@ -1761,6 +1873,9 @@ impl<'a> Checker<'a> {
     /// Whether the enclosing body declares this name, which is what makes it a
     /// capture inside a closure.
     fn captured_name(&self, name: &str) -> bool {
+        if self.in_const {
+            return false;
+        }
         self.closure
             .as_ref()
             .is_some_and(|closure| closure.outer.iter().any(|local| local.name == name))
@@ -1827,7 +1942,8 @@ impl<'a> Checker<'a> {
         self.next_scope += 1;
         self.scopes.push(scope);
         let mut diverged = false;
-        let mut stmts = Vec::with_capacity(block.stmts.len());
+        let mut stmts = std::mem::take(&mut self.preset);
+        stmts.reserve(block.stmts.len());
         for stmt in &block.stmts {
             let stmt = match self.check_stmt(stmt) {
                 Ok(stmt) => stmt,
@@ -1953,14 +2069,23 @@ impl<'a> Checker<'a> {
             TySrc::Unit => Some(Ty::Unit),
             // `&str` is two words — a pointer and a length — and its own type, not
             // a reference to a sized pointee. `&mut str` has no write here.
-            TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Named(name) if name == "str") => Some(Ty::Str),
-            TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Named(name) if name == "str") => {
+            TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => Some(Ty::Str),
+            TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => {
                 refusal(self.diags, span, "a `&mut str`");
                 None
             }
             TySrc::Int(int) => Some(Ty::Int(*int)),
             TySrc::Float(float) => Some(Ty::Float(*float)),
             TySrc::Bool => Some(Ty::Bool),
+            TySrc::Char => Some(Ty::Char),
+            TySrc::Str => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    "the size for values of type `str` cannot be known at compilation time",
+                );
+                None
+            }
             TySrc::Named(name) if name == "Self" => match self.self_ty {
                 Some(self_ty) => Some(self_ty),
                 None => {
@@ -2007,6 +2132,14 @@ impl<'a> Checker<'a> {
                         );
                         None
                     }
+                    None if name == "Option" => {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            "missing generics for enum `Option`: expected 1 generic argument, found 0",
+                        );
+                        None
+                    }
                     None => {
                         self.diags.error(
                             Code::TYPE_NOT_FOUND,
@@ -2021,6 +2154,28 @@ impl<'a> Checker<'a> {
                 // `Vec<T>` is built in, beside the array and the slice: a crate
                 // declaring its own `Vec` shadows it, exactly as it shadows a
                 // prelude name of rustc's.
+                if name == "Option" && self.res.lookup_type(self.store, self.module, name).is_none() {
+                    if args.len() != 1 {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            format!("wrong number of type arguments for `Option`: expected 1, found {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let inner = self.ty_of(&args[0], span)?;
+                    return match ElemTy::of(inner) {
+                        Some(elem) => Some(Ty::Option { elem }),
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", inner.name()),
+                            );
+                            None
+                        }
+                    };
+                }
                 if name == "Vec" && self.res.lookup_type(self.store, self.module, name).is_none() {
                     if args.len() != 1 {
                         self.diags.error(
@@ -2085,6 +2240,11 @@ impl<'a> Checker<'a> {
                     concrete.push(self.ty_of(arg, span)?);
                 }
                 self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+            }
+            // `&str` is the slice of bytes the string is: a pointer and a length
+            // over UTF-8, which is the type `&[u8]` already has here.
+            TySrc::Ref { mutable, of } if matches!(**of, TySrc::Str) => {
+                Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable })
             }
             TySrc::Ref { mutable, of } => match self.ty_of_ref(of, span) {
                 Some(def) => Some(Ty::Ref { def, mutable: *mutable }),
@@ -2208,6 +2368,8 @@ impl<'a> Checker<'a> {
                 // `bool` is `PartialOrd` and `PartialEq`, so `true < false` and
                 // `a == b` on two bools are legal.
                 Some(ty) if ty.is_numeric() || (op.is_comparison() && ty == Ty::Bool) => ty,
+                // A `char` has an order and an equality and no arithmetic.
+                Some(Ty::Char) if op.is_comparison() => Ty::Char,
                 // The two sides agree on a type the operator has no meaning for
                 // (`true + 1`): rustc's E0369 for arithmetic, E0277 for a
                 // comparison.
@@ -3196,7 +3358,7 @@ impl<'a> Checker<'a> {
                 }
                 false => self.check_expr(receiver, None)?,
             };
-            if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. }) {
+            if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str) {
                 return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(receiver_expr)) });
             }
         }
@@ -3317,12 +3479,32 @@ impl<'a> Checker<'a> {
                     _ => {}
                 }
             }
-            Ty::Option { .. } => {
+            // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
+            Ty::Char if name == "is_ascii" && args.is_empty() => {
+                let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(0x7f) };
+                return Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::Le, Box::new(receiver_expr), Box::new(limit)),
+                });
+            }
+            Ty::Option { elem } => {
                 if let ("is_some" | "is_none", 0) = (name, args.len()) {
                     return Ok(TExpr {
                         ty: Ty::Bool,
                         span,
                         kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                    });
+                }
+                // `o.unwrap_or(default)`: the payload, or the default. The
+                // payload is copied out of the option, which is why it has to be
+                // a type that can be copied.
+                if name == "unwrap_or" && args.len() == 1 {
+                    let default = self.check_expr(&args[0], Some(elem.ty()))?;
+                    return Ok(TExpr {
+                        ty: elem.ty(),
+                        span,
+                        kind: TExprKind::OptionUnwrapOr { option: Box::new(receiver_expr), default: Box::new(default) },
                     });
                 }
             }
@@ -4431,6 +4613,13 @@ impl<'a> Checker<'a> {
             suppressed: false,
             no_move: false,
             created_closures: Vec::new(),
+            expanding_consts: Vec::new(),
+            const_locals: Vec::new(),
+            preset: Vec::new(),
+            const_cycle: false,
+            failed_consts: Vec::new(),
+            in_const: false,
+            qualified_consts: Vec::new(),
             closure: Some(ClosureBody {
                 id,
                 env,
@@ -4713,7 +4902,197 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `Some(value)`: the payload's type is the expected option's, because
+    /// nothing else names it — rustc's E0282 where no expectation exists.
+    fn check_some(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
+            match expected.map(|ty| self.representative(ty)) {
+                // An expectation that is not an option is a mismatch, which is
+                // rustc's E0308 rather than a missing annotation.
+                Some(found) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `{}`, found `Option<_>`", self.shown(found)),
+                    );
+                }
+                None => {
+                    self.diags.error(
+                        Code::TYPE_ANNOTATION_NEEDED,
+                        span,
+                        "type annotations needed: `Some(…)` takes its payload's type from the place it is used",
+                    );
+                }
+            }
+            return Err(());
+        };
+        let value = self.check_expr(&args[0], Some(elem.ty()))?;
+        Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) })
+    }
+
+    /// `None`: its payload's type is the expected option's.
+    fn check_none(&mut self, expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
+            self.diags.error(
+                Code::TYPE_ANNOTATION_NEEDED,
+                span,
+                "type annotations needed: `None` takes its payload's type from the place it is used",
+            );
+            return Err(());
+        };
+        Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } })
+    }
+
+    /// Materialise one module-level constant the body names, its dependencies
+    /// first, into a local of the body.
+    fn preset_const(&mut self, name: &str, scope: usize, span: Span) {
+        // A parameter or a local of the same name is the body's own; a constant
+        // behind it is not read here.
+        if self.lookup_local(name).is_some() {
+            return;
+        }
+        let Some(def) = self.lookup_value(name) else { return };
+        self.materialize_const(def, name, scope);
+    }
+
+    /// Materialise one constant by the def the name resolved to. `name` is what
+    /// the diagnostic calls it, and what the local is called.
+    fn materialize_const(&mut self, def: DefId, name: &str, scope: usize) {
+        let Some(item) = self.res.value_item(def) else { return };
+        let (module, ty, value, item_span) = (item.module, item.ty, item.value.clone(), item.span);
+        if self.const_locals.iter().any(|(seen, _)| *seen == def) {
+            return;
+        }
+        // Already refused, at the item pass or earlier in this body: the error is
+        // reported once.
+        if self.failed_consts.contains(&def) {
+            return;
+        }
+        if self.expanding_consts.contains(&def) {
+            if !self.const_cycle {
+                self.const_cycle = true;
+                self.diags.error(
+                    Code::UNSUPPORTED,
+                    item_span,
+                    format!("a constant whose value depends on itself (`{name}`)"),
+                );
+            }
+            return;
+        }
+        self.expanding_consts.push(def);
+        // A constant's initialiser may name another constant of its own module.
+        let mut inner = Vec::new();
+        collect_path_names(&value, &mut inner);
+        inner.sort();
+        inner.dedup();
+        let outer_module = std::mem::replace(&mut self.module, module);
+        for dependency in &inner {
+            self.preset_const(dependency, scope, item_span);
+        }
+        let outer_self = self.self_ty.take();
+        let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        let checked = self.check_expr(&value, Some(ty));
+        self.in_const = outer_in_const;
+        self.self_ty = outer_self;
+        self.module = outer_module;
+        self.expanding_consts.pop();
+        let Ok(checked) = checked else {
+            self.failed_consts.push(def);
+            return;
+        };
+        // A constant is a value folded at compile time. rustc's E0015 refuses an
+        // initialiser that runs code, and this build refuses it by name rather
+        // than running a call at the top of every body that reads the value.
+        if let Some(what) = not_constant(&checked) {
+            self.diags.error(
+                Code::UNSUPPORTED,
+                item_span,
+                format!("constant expression required: `{name}` is initialised with {what}"),
+            );
+            self.failed_consts.push(def);
+            return;
+        }
+        let local = self.locals.len() as LocalId;
+        self.locals.push(LocalDecl {
+            name: name.to_owned(),
+            ty,
+            mutable: false,
+            param: false,
+            span: item_span,
+            scope,
+            moved: false,
+        });
+        self.const_locals.push((def, local));
+        self.preset.push(TStmt::Let { local, init: checked });
+    }
+
+    /// Materialise a constant the body names by a qualified path
+    /// (`tables::TABLE`), so the path is a place as well as a value.
+    fn preset_qualified_const(&mut self, segments: &[String], scope: usize, span: Span) {
+        if self.qualified_consts.iter().any(|(seen, _)| seen == segments) {
+            return;
+        }
+        let Ok(def) = self.res.item_path(self.store, self.module, segments, false, Namespace::Value, span) else {
+            return;
+        };
+        if self.res.value_item(def).is_none() {
+            return;
+        }
+        // The local is named by the path's own last segment: nothing in the source
+        // can collide with it, since a bare name resolves to a local of the body.
+        let name = segments.join("::");
+        self.materialize_const(def, &name, scope);
+        if let Some((_, local)) = self.const_locals.iter().find(|(seen, _)| *seen == def) {
+            self.qualified_consts.push((segments.to_vec(), *local));
+        }
+    }
+
+    /// One module-level constant's value, at a read site. The initialiser is
+    /// checked in the constant's own module, at the type it declared, so a value
+    /// the initialiser builds — a generic tuple struct included — is checked here
+    /// exactly as it would be if the source were written at the read.
+    fn check_const(
+        &mut self,
+        def: DefId,
+        module: ModuleId,
+        ty: Ty,
+        value: &ExprTree,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        if self.expanding_consts.contains(&def) || self.failed_consts.contains(&def) {
+            // The cycle or the refused initialiser is reported where the
+            // constant is first materialised; a read is silence.
+            return Err(());
+        }
+        self.expanding_consts.push(def);
+        let outer_module = std::mem::replace(&mut self.module, module);
+        let outer_self = self.self_ty.take();
+        let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        let checked = self.check_expr(value, Some(ty));
+        self.in_const = outer_in_const;
+        self.module = outer_module;
+        self.self_ty = outer_self;
+        self.expanding_consts.pop();
+        let checked = checked?;
+        let ty = self.expect(span, checked.ty, Some(ty))?;
+        Ok(TExpr { ty, ..checked })
+    }
+
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
+        if let ExprKind::Path { segments, .. } = &expr.kind {
+            if let Some((_, local)) = self.qualified_consts.iter().find(|(seen, _)| seen == segments) {
+                let ty = self.locals[*local as usize].ty;
+                return Ok((TPlace { local: *local, projections: Vec::new() }, ty));
+            }
+        }
         match &expr.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => {
                 let local = self.local_of(&segments[0], expr.span)?;
@@ -5180,7 +5559,7 @@ impl<'a> Checker<'a> {
     }
 
     fn is_scalar(&self, ty: Ty) -> bool {
-        matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_) | Ty::Bool)
+        matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
     }
 
     fn note_cover(&self, covered: &mut Vec<Cover>, pattern: &TPat) {
@@ -5709,6 +6088,11 @@ impl<'a> Checker<'a> {
     fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let span = expr.span;
         if let ExprKind::Call { callee, callee_span, args } = &expr.kind {
+            // `Some(value)` is the built-in option's constructor: it is not an
+            // item, so it is read here, at the expected type.
+            if callee.len() == 1 && callee[0] == "Some" && self.res.lookup_value(self.store, self.module, "Some").is_none() {
+                return self.check_some(args, expected, span);
+            }
             if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
                 return made;
             }
@@ -5774,12 +6158,40 @@ impl<'a> Checker<'a> {
                 (ty, TExprKind::Float(*value))
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
+            ExprKind::Char(value) => (Ty::Char, TExprKind::Char(*value)),
             // A literal is a `&str`: the two words a `&[u8]` slice is, read as text.
             // `coerce` and `expect` both accept it where the bytes are wanted.
             ExprKind::Str(text) => (Ty::Str, TExprKind::Str(text.clone())),
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             ExprKind::Path { segments, .. } => {
+                // `None` is the built-in option's other constructor, and its
+                // payload's type is the expected one's.
+                if segments.len() == 1
+                    && segments[0] == "None"
+                    && self.res.lookup_value(self.store, self.module, "None").is_none()
+                {
+                    return self.check_none(expected, span);
+                }
                 if segments.len() > 1 {
+                    // `tables::TABLE`: another module's constant, materialised for
+                    // this body like a bare one.
+                    if let Some(local) =
+                        self.qualified_consts.iter().find(|(seen, _)| seen == segments).map(|(_, local)| *local)
+                    {
+                        return Ok(TExpr {
+                            ty: self.locals[local as usize].ty,
+                            span,
+                            kind: TExprKind::Local(local),
+                        });
+                    }
+                    // `u64::MAX` / `i8::MIN`: a primitive's own bounds, which no
+                    // item declares and every crate writes.
+                    if let (2, Some(int), "MAX" | "MIN") =
+                        (segments.len(), busty_store::IntTy::from_name(&segments[0]), segments[1].as_str())
+                    {
+                        let value = if segments[1] == "MAX" { int.max() } else { int.min() };
+                        return Ok(TExpr { ty: Ty::Int(int), span, kind: TExprKind::Int(value) });
+                    }
                     // `Color::Red`: a unit variant. A variant with fields, or a
                     // method reached as a value, is not a value here. A path that
                     // qualifies a *module* (`m::f`) is a function item, which rustc
@@ -5992,6 +6404,17 @@ impl<'a> Checker<'a> {
                         // `let f = helper;` — a function item used as a value. Its
                         // type is the function's own and its value is its address.
                         (Ty::FnItem(def), TExprKind::FnItem(def))
+                    } else if let Some(item) = self
+                        .lookup_value(&name)
+                        .and_then(|def| self.res.value_item(def))
+                        .map(|item| (item.def, item.module, item.ty, item.value.clone()))
+                    {
+                        // A module-level `const`/`static`: its initialiser is
+                        // checked here, in the constant's own module and at the
+                        // type it declared, and the read is that value.
+                        let (def, module, ty, value) = item;
+                        let checked = self.check_const(def, module, ty, &value, span)?;
+                        (checked.ty, checked.kind)
                     } else {
                         let local = self.local_of(&name, span)?;
                         self.move_out(local, span)?;
@@ -7403,7 +7826,12 @@ impl Finalize<'_> {
             TExprKind::VecPush { value, .. } => self.expr(value, false),
             TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
             TExprKind::OptionTag { value, .. } => self.expr(value, false),
-            TExprKind::VecClear(_) => {}
+            TExprKind::VecClear(_) | TExprKind::Char(_) | TExprKind::Str(_) | TExprKind::None { .. } => {}
+            TExprKind::Some(value) => self.expr(value, false),
+            TExprKind::OptionUnwrapOr { option, default } => {
+                self.expr(option, false);
+                self.expr(default, false);
+            }
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
                 self.block(body);
@@ -7545,6 +7973,174 @@ impl Finalize<'_> {
 
 /// A place as the source wrote it, for a diagnostic.
 /// The def a reference points at, when it points at one.
+/// What makes an expression not a constant value: a call, a method call, a
+/// control-flow statement, or a `Vec`. `None` means it is one — a literal, a
+/// constructor, an array, or arithmetic over them — which is all this build's
+/// constants can be.
+fn not_constant(expr: &TExpr) -> Option<&'static str> {
+    match &expr.kind {
+        TExprKind::Int(_)
+        | TExprKind::Float(_)
+        | TExprKind::Bool(_)
+        | TExprKind::Char(_)
+        | TExprKind::Str(_)
+        | TExprKind::Local(_)
+        | TExprKind::Read { .. }
+        | TExprKind::ReadField { .. }
+        | TExprKind::None { .. } => None,
+        TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(inner),
+        TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
+        TExprKind::Array(elements) => elements.iter().find_map(not_constant),
+        TExprKind::Repeat { value, .. } => not_constant(value),
+        // An index into a constant's array is a constant expression, and the
+        // bound is checked when the value is built.
+        TExprKind::Index { index, .. } => not_constant(index),
+        TExprKind::Struct { fields, .. } => fields.iter().find_map(not_constant),
+        TExprKind::Call { .. } => Some("a call"),
+        TExprKind::CallValue { .. } => Some("a call"),
+        TExprKind::MethodCall { .. } => Some("a method call"),
+        TExprKind::Fmt { .. } => Some("a format call"),
+        TExprKind::Closure { .. } => Some("a closure"),
+        TExprKind::VecNew { .. } | TExprKind::VecPush { .. } | TExprKind::Capacity(_) | TExprKind::VecPop(_) => {
+            Some("a `Vec`")
+        }
+        _ => Some("an expression that is not a constant"),
+    }
+}
+
+/// Every one-segment path a body writes, which is the set of names its constant
+/// reads can come from. A name that is a local shadows a constant of the same
+/// spelling, which [`Checker::preset_const`] checks before it reads one.
+trait Names {
+    fn collect(&self, out: &mut Vec<String>);
+}
+
+fn collect_path_names<T: Names>(thing: &T, out: &mut Vec<String>) {
+    thing.collect(out);
+}
+
+impl Names for BodyTree {
+    fn collect(&self, out: &mut Vec<String>) {
+        for stmt in &self.stmts {
+            stmt.collect(out);
+        }
+        if let Some(tail) = &self.tail {
+            tail.collect(out);
+        }
+    }
+}
+
+impl Names for StmtTree {
+    fn collect(&self, out: &mut Vec<String>) {
+        match &self.form {
+            StmtForm::Let { init, .. } => {
+                if let Some(init) = init {
+                    init.collect(out);
+                }
+            }
+            StmtForm::Expr(expr) => expr.collect(out),
+            StmtForm::Unsupported(_) => {}
+        }
+    }
+}
+
+impl Names for ExprTree {
+    fn collect(&self, out: &mut Vec<String>) {
+        match &self.kind {
+            ExprKind::Path { segments, .. } if segments.len() == 1 => out.push(segments[0].clone()),
+            // A qualified path may name another module's constant; the join keeps
+            // it apart from the bare names.
+            ExprKind::Path { segments, .. } => out.push(segments.join("::")),
+            ExprKind::Path { .. }
+            | ExprKind::Int { .. }
+            | ExprKind::Float { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Range { .. }
+            | ExprKind::Unsupported(_)
+            | ExprKind::NotAValue => {
+                if let ExprKind::Range { start, end, .. } = &self.kind {
+                    if let Some(start) = start {
+                        start.collect(out);
+                    }
+                    if let Some(end) = end {
+                        end.collect(out);
+                    }
+                }
+            }
+            ExprKind::Unary(_, inner) | ExprKind::Ref { inner, .. } => inner.collect(out),
+            ExprKind::Binary(_, left, right) => {
+                left.collect(out);
+                right.collect(out);
+            }
+            ExprKind::Call { args, .. } => args.iter().for_each(|arg| arg.collect(out)),
+            ExprKind::Field { base, .. } => base.collect(out),
+            ExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, value, _)| value.collect(out)),
+            ExprKind::Array { elements } => elements.iter().for_each(|element| element.collect(out)),
+            ExprKind::Repeat { value, .. } => value.collect(out),
+            ExprKind::Index { base, index } => {
+                base.collect(out);
+                index.collect(out);
+            }
+            ExprKind::IndexAssign { base, index, value } => {
+                base.collect(out);
+                index.collect(out);
+                value.collect(out);
+            }
+            ExprKind::For { iter, body, .. } => {
+                iter.collect(out);
+                body.collect(out);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                receiver.collect(out);
+                args.iter().for_each(|arg| arg.collect(out));
+            }
+            ExprKind::Closure { body, .. } => body.collect(out),
+            ExprKind::Match { scrutinee, arms } => {
+                scrutinee.collect(out);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        guard.collect(out);
+                    }
+                    arm.body.collect(out);
+                }
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                cond.collect(out);
+                then.collect(out);
+                if let Some(otherwise) = otherwise {
+                    otherwise.collect(out);
+                }
+            }
+            ExprKind::While { cond, body } => {
+                cond.collect(out);
+                body.collect(out);
+            }
+            ExprKind::Loop { body } | ExprKind::Block(body) => body.collect(out),
+            ExprKind::Return(value) => {
+                if let Some(value) = value {
+                    value.collect(out);
+                }
+            }
+            ExprKind::Try(value) => value.collect(out),
+            ExprKind::Assign { value, .. } => value.collect(out),
+            ExprKind::Macro { args, .. } => args.iter().for_each(|arg| arg.collect(out)),
+            // `println!`/`format!` after expansion: one expression per argument.
+            ExprKind::Fmt { pieces, .. } => {
+                for piece in pieces {
+                    if let busty_syntax::FmtPiece::Arg { expr, .. } = piece {
+                        expr.collect(out);
+                    }
+                }
+            }
+            ExprKind::Unit => {}
+        }
+    }
+}
+
 fn borrowed_pointee(ty: Ty) -> Option<DefId> {
     match ty {
         Ty::Ref { def, .. } => Some(def),
