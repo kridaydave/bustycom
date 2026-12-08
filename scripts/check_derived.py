@@ -258,6 +258,13 @@ def change_set(base, cwd=None):
         path = fields[-1]
         out[path] = {"base_text": git("show", "%s:%s" % (base, path), cwd=cwd, check=False).stdout or None,
                      "head_text": read(cwd, path)}
+    # A file this branch added is part of its change set before anybody stages it:
+    # `git diff` says nothing about an untracked path, so an added program table would
+    # not license the region it renders.
+    untracked = git("ls-files", "--others", "--exclude-standard", cwd=cwd, check=False).stdout.splitlines()
+    for path in untracked:
+        if path and path not in out:
+            out[path] = {"base_text": None, "head_text": read(cwd, path)}
     return out
 
 
@@ -496,15 +503,10 @@ def _branch_files(clone, name, seed, legacy):
     write("compiler/corpus/refusals/sim_%s.rs" % name, REFUSAL % ("1 + " if name == "a" else "2 + "))
     write("compiler/corpus/src/bin/sim_%s.rs" % name, 'fn main() { println!("%s"); }\n' % seed)
     write("compiler/corpus/refusals.tsv", "sim_%s.rs\tBUSTY002\t`sim_%s`\n" % (name, name), "a")
-    # A row goes at the end of the table, not at the end of the file: two branches
-    # that each add one write the same place, and `merge=union` keeps both.
-    page = os.path.join(clone, "compiler", "corpus", "README.md")
-    with open(page, encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    last = max(at for at, line in enumerate(lines) if line.startswith("| `"))
-    lines.insert(last + 1, "| `sim_%s` | the %s program the simulation adds |" % (name, seed))
-    with open(page, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    # The row goes into programs.tsv, which is `merge=union`: two branches that each
+    # add a program append their own row at the same place and both survive. The page
+    # is prose and merges as text, so the branch does not touch it at all.
+    write("compiler/corpus/programs.tsv", "sim_%s\tthe %s program the simulation adds\n" % (name, seed), "a")
     write("compiler/corpus/Cargo.toml", '[[bin]]\nname = "sim_%s"\npath = "src/bin/sim_%s.rs"\n' % (name, name),
           "a")
     if legacy:
@@ -575,8 +577,9 @@ def _merged_state(clone):
     with open(os.path.join(corpus, "refusals.tsv"), encoding="utf-8") as f:
         rows = [line.split("\t")[0] for line in f if line.strip() and not line.lstrip().startswith("#")]
     programs = sorted(_program_names(os.path.join(corpus, "src", "bin")))
-    with open(os.path.join(corpus, "README.md"), encoding="utf-8") as f:
-        table = [line.split("`")[1] for line in f if line.startswith("| `")]
+    with open(os.path.join(corpus, "programs.tsv"), encoding="utf-8") as f:
+        table = [line.split("\t")[0].strip() for line in f
+                 if line.strip() and not line.lstrip().startswith("#")]
     cases = sorted(name for name in os.listdir(os.path.join(clone, "conformance", "corpus", "slice"))
                    if name.startswith("sim_"))
     return {"cases": cases, "both_cases": len(cases) == 2,

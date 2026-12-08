@@ -451,36 +451,38 @@ fn the_refusal_table_names_every_refusal_once() {
     );
 }
 
-/// The corpus page's table is one row per program, and this test is what holds it
-/// there: the page states no count, so a program added with a row and a program
-/// added without one are both caught by the bijection rather than by a number
-/// somebody remembered to move.
+/// `programs.tsv` states one row per program, and this test is what holds it there.
+///
+/// The rows live in their own file because `merge=union` — which is what lets two
+/// branches that each add a program merge without a person — cannot tell a table row
+/// from a sentence. The page's table is rendered from this file by
+/// `scripts/compiler_corpus.py`, and the page itself holds the prose, which merges as
+/// text.
 #[test]
-fn the_corpus_page_names_every_program_once() {
+fn programs_tsv_names_every_program_once() {
     let corpus = repo_corpus();
-    let page = std::fs::read_to_string(corpus.join("README.md")).expect("the corpus page");
-    let rowed: Vec<String> = page
+    let table = std::fs::read_to_string(corpus.join("programs.tsv")).expect("the program table");
+    let rowed: Vec<String> = table
         .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix("| `")?;
-            Some(rest.split('`').next()?.to_owned())
-        })
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| line.split('\t').next().unwrap_or_default().trim().to_owned())
         .collect();
     let mut seen: Vec<&str> = Vec::new();
     for name in &rowed {
-        assert!(!seen.contains(&name.as_str()), "the corpus page tabulates {name} twice");
+        assert!(!seen.contains(&name.as_str()),
+                "programs.tsv states {name} twice, which is a merge that kept both sides of one edit");
         seen.push(name);
     }
     let programs = programs(&corpus);
     let unrowed: Vec<&String> = programs.iter().filter(|name| !seen.contains(&name.as_str())).collect();
     assert!(
         unrowed.is_empty(),
-        "these programs are in src/bin and have no row on the corpus page, so the page does not say what \
-         they pin: {unrowed:?}"
+        "these programs are in src/bin and have no row in programs.tsv, so nothing says what they pin: \
+         {unrowed:?}"
     );
     let missing: Vec<&str> =
         seen.iter().copied().filter(|name| !programs.iter().any(|program| program == name)).collect();
-    assert!(missing.is_empty(), "the corpus page tabulates programs that are not in src/bin: {missing:?}");
+    assert!(missing.is_empty(), "programs.tsv states programs that are not in src/bin: {missing:?}");
 }
 
 #[test]

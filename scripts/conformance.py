@@ -1224,6 +1224,26 @@ def render(artifact):
     return "\n".join(lines)
 
 
+# What an artifact records about the run rather than about the corpus: two runs on
+# two quiet hosts that measured the same thing differ in exactly these.
+VOLATILE = ("host", "measured_at", "run_s")
+
+
+def same_measurement(left, right):
+    """Two artifacts that differ only in when and where they were measured.
+
+    The writer runs hourly and measures the same corpus, so without this it would
+    restamp the file every hour and commit a change nobody asked for, twenty-four
+    times a day, each one a push to master that runs every workflow. `changed` in the
+    writer's output is this comparison, and the workflow reverts the files when it is
+    false.
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    strip = lambda document: {key: value for key, value in document.items() if key not in VOLATILE}
+    return strip(left) == strip(right)
+
+
 def raise_floor(floor, totals):
     """The floor with its rungs raised to what this run measured, and never lowered.
 
@@ -1817,8 +1837,15 @@ def main(argv=None):
                                       "the writer will measure it."
                                       % _label(args.artifact, "conformance/scoreboard.json")],
                               text=args.text)
+            before = None
+            if args.write:
+                try:
+                    before = load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json"))
+                except (NoSubject, NoArtifact):
+                    before = None
             artifact = measure(args.corpus, args.bustc)
             floor = load_floor(args.floor)
+            changed = not same_measurement(artifact, before)
             if args.write:
                 # The writer leaves no slack: the rungs become what this run measured
                 # before the gate is asked, and `tight` then holds it to that.
@@ -1828,6 +1855,8 @@ def main(argv=None):
                     if problems:
                         return report(False, problems, artifact, text=args.text)
                     floor = raised
+                    changed = True
+                artifact["changed"] = changed
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
                                        tight=args.write and args.as_writer)
             if args.write:

@@ -618,6 +618,14 @@ class GateTest(unittest.TestCase):
         for fragment in fragments:
             self.assertIn(fragment, joined, problems)
 
+    def test_a_restamped_artifact_is_not_a_change(self):
+        """The writer runs hourly; restamping alone must not be a commit."""
+        live = self.artifact([self.row("a")])
+        restamped = dict(live, host="elsewhere", measured_at="2026-12-08T14:08:00Z", run_s=99.0)
+        self.assertTrue(conformance.same_measurement(live, restamped))
+        restamped["totals"] = dict(live["totals"], passed=0)
+        self.assertFalse(conformance.same_measurement(live, restamped))
+
     def test_the_branch_mode_does_not_compare_the_run_to_the_record(self):
         """The mode CI uses on a pull request: a branch that changes one verdict is not stale.
 

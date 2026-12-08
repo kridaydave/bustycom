@@ -5,7 +5,12 @@
 # --simulate is that claim as a test, run in both orders):
 #
 # 1. One record per line — `compiler/corpus/refusals.tsv` (one row per refusal
-#    file), the program table and the `[[bin]]` blocks of `compiler/corpus/`.
+#    file), `compiler/corpus/programs.tsv` (one row per program) and the `[[bin]]`
+#    blocks of `compiler/corpus/Cargo.toml`. Note what is NOT here: the corpus page
+#    itself, which holds prose. `merge=union` cannot tell a table row from a
+#    sentence, so a page merging by union would keep both branches' versions of an
+#    edited sentence and nothing would catch it. The rows moved to `programs.tsv`
+#    and the page's table is rendered from it by `scripts/compiler_corpus.py`.
 #    Two branches each append a line, so the lines are independent and `union` is
 #    the correct resolution: both apps survive. A duplicated or dropped row is not
 #    a merge question but a correctness one, and the corpus test asserts the
@@ -22,7 +27,7 @@
 # 3. Everything else merges as text, and a pull request may not touch (1) or (2)
 #    at all: the scheduled writer owns them, which is why they do not conflict.
 compiler/corpus/refusals.tsv merge=union
-compiler/corpus/README.md merge=union
+compiler/corpus/programs.tsv merge=union
 compiler/corpus/Cargo.toml merge=union
 
 conformance/scoreboard.json merge=busty-generated

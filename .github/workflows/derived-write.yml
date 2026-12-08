@@ -55,6 +55,10 @@ jobs:
         run: sh scripts/install_merge_drivers.sh
       - name: Build the compiler under test
         run: (cd compiler && cargo build -p busty-driver --bin bustc)
+      - name: Render the corpus page's table from its rows
+        # The page holds prose and merges as text; the rows live in programs.tsv,
+        # where two branches that each add a program append their own row.
+        run: ./scripts/compiler_corpus.py --write --as-writer --text
       - name: Raise the corpus floors to what the corpus holds
         # Counting files needs no compiler, so this half of the ratchet is raised from
         # the directory rather than from a measurement.
@@ -83,13 +87,24 @@ jobs:
       - name: Commit and fast-forward master, or say nothing moved
         run: |
           set -euo pipefail
+          # "Nothing moved" is a property of the measurement, not of the file: every
+          # run restamps `host`, `measured_at` and `run_s`, so `git diff` is never
+          # quiet and committing on it would push twenty-four empty-ish commits a day.
+          # `changed` is the artifact compared with the committed one ignoring those
+          # three fields; the reverted files are the ones the two write steps touch.
+          changed="$(python3 -c "import json;print(str(json.load(open('write.json')).get('changed', True)).lower())")"
+          touched='conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv compiler/corpus/README.md'
+          if [ "$changed" = false ]; then
+            git checkout -- $touched
+          fi
           if git diff --quiet && git diff --cached --quiet; then
             echo 'nothing moved: master is what this run measured' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv
+          git add conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv \
+                  compiler/corpus/README.md
           git commit -m 'chore(derived): re-measure the conformance corpus and raise the floors'
           # A push that reports success can still not reach the remote, and a writer
           # that thinks it wrote is worse than one that failed.

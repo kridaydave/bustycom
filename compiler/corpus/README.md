@@ -22,11 +22,7 @@ comparison. Neither is a discovery.
 
 ## What the programs cover
 
-The table is one row per program and it is held to the directory by
-`the_corpus_page_names_every_program_once`: a program added without a row, or a
-row naming a program that is not there, fails the corpus test. It states no
-total — how many programs there are is what `src/bin` holds — so this file
-carries no number that moves in every branch that adds a case.
+<!-- corpus:programs (rendered from compiler/corpus/programs.tsv by scripts/compiler_corpus.py) -->
 
 | program | the construct it pins |
 |---|---|
@@ -89,6 +85,16 @@ carries no number that moves in every branch that adds a case.
 | `p39_dyn_error` | `Box<dyn Error>` as a return type: `Result<i64, Box<dyn Error>>` built by a function and read by a caller that cannot name the error, `Error`'s two supertraits flattened into one table so `description()`, `{}` and `{:?}` all dispatch through it, and an object in a struct field released by the struct's glue |
 | `p40_dyn_temp` | an object a call builds and a dispatch consumes with no binding (`make(2).show()`): the table's slot 0 releases it right after the call, so its destructor prints before the value the dispatch answered; a receiver that is a binding is borrowed twice and released once at the scope's end, and a `&dyn` argument releases nothing |
 | `p42_path_ffi` | `std::path`, `std::ffi` and `std::process::Stdio`, the three items a proc-macro crate's build script meets before anything else: a table of the path edge cases `Components` decides — trailing separators, a `.` that is not a component, a root with no parent, a name of only dots, the extension after the last dot — for `parent`, `file_name`, `extension` and both `join` shapes; `OsString` as a value with `to_str`, `is_empty` and `==` against a `&str` and against another; `env::var_os` answering rustc's `Option<OsString>` for a set and an unset name; `Path::new(&OsString)`, `PathBuf::from`, `exists` and `is_dir`; and `Stdio::{null, piped, inherit}` on `Command` through `status` and `output`, with `env` and `env_remove` deciding what the child inherits |
+
+<!-- /corpus:programs -->
+
+The table is rendered from `programs.tsv`, one row per program, which is the file a
+branch edits: adding a program adds its row there and leaves this page alone (the
+scheduled writer re-renders, `.github/workflows/derived-write.yml`). The table states
+no total — how many programs there are is what `src/bin` holds — and both the
+bijection and the rendering are checked: `scripts/compiler_corpus.py --check --mutate`
+for the rendering, the corpus test for the rows.
+
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 

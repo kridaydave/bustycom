@@ -47,7 +47,7 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   (`.github/workflows/derived-write.yml`) raises them, rewrites the scoreboard and re-renders
   the README block on master. `--write` refuses to run without `--as-writer`, and
   `scripts/check_derived.py` fails a branch that changes a generated file without changing its
-  generator — see `docs/derived-artifacts.md` for why (20 concurrent landings, 47 of 64
+  generator — see `docs/derived-artifacts.md` for why (20 concurrent landings, 50 of 64
   overlapping pairs sharing a generated file).
 - `harness/` — the CLI and its core (exec, stats, store, plan, runner, report).
 - `bench/` — rustc inputs: hello, mid, app, workload.

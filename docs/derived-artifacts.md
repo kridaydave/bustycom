@@ -67,8 +67,17 @@ master is already what it measured. `--write` now refuses to run without
 `--as-writer`, so the habitual `./scripts/conformance.py --write` an agent used to
 reach for is a message naming the writer rather than a fifth copy of the numbers.
 
+**A table's rows left the page they are shown on.** The corpus page held its
+per-program rows in the middle of its prose, and `.gitattributes` cannot merge one
+region of a file by a different rule than the rest: `merge=union` kept two branches'
+rows, and it would equally have kept *both* versions of a sentence two branches had
+edited, silently, with nothing to catch it. So the rows live in
+`compiler/corpus/programs.tsv`, one row per program, and the page's table is rendered
+from that file by `scripts/compiler_corpus.py` (the writer's, hourly). A branch adds
+its row to the tsv — union, both survive — and leaves the prose alone.
+
 **The one-line-per-item records merge by union.** `compiler/corpus/refusals.tsv`, the
-corpus page's table and the corpus manifest are marked `merge=union` in
+program table and the corpus manifest are marked `merge=union` in
 `.gitattributes`: two branches that each append a row produce a merge with both rows,
 which is the correct answer and needs nobody. Correctness is not left to the merge —
 the corpus test asserts the bijection between the table's rows and the files in

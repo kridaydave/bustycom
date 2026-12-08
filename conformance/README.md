@@ -202,11 +202,18 @@ entry whose case starts passing is stale and fails the gate.
 ## Running it
 
 ```
-./scripts/conformance.py --write     # run, write conformance/scoreboard.json, render the README
-./scripts/conformance.py --check     # the page re-derives from the artifact
-./scripts/conformance.py --mutate    # ... and every integer the block publishes is gated
-./scripts/conformance.py --gate      # run, then enforce floor.json   (CI)
+./scripts/conformance.py --check          # the page re-derives from the artifact (default)
+./scripts/conformance.py --mutate         # ... and every integer the block publishes is gated  (CI)
+./scripts/conformance.py --gate           # run, then enforce floor.json                          (CI)
+./scripts/conformance.py --write --as-writer   # the scheduled writer only
 ```
+
+`--write` is the scheduled writer's: it runs the corpus, writes
+`scoreboard.json`, raises `floor.json`'s rungs to what it measured and re-renders the
+block, in one commit (`.github/workflows/derived-write.yml`). Without `--as-writer`
+it exits 2 before measuring anything and names the writer, because a branch that
+regenerates these files is exactly the copy of a number that two branches then
+conflict over. A branch adds its case and states no count.
 
 A case's build gets `CONFORMANCE_BUILD_TIMEOUT_S` seconds (default 180) and its run
 `CONFORMANCE_RUN_TIMEOUT_S` (default 20). A reference that times out is a host failure,
@@ -214,9 +221,17 @@ not a case failure, so `--write` refuses to record it: raise the limit for a cas
 is genuinely slower than the default.
 
 Exit 0 when the check passes and, with `--gate`, the floor is met; 2 on any
-disagreement between the page and the artifact, an unmet floor, or a case file that
-does not parse; 4 when the committed scoreboard is missing or empty, so a caller can
-tell "regenerate the artifact" from "the gate failed".
+disagreement between the page and the artifact, an unmet floor, a `--write` without
+`--as-writer`, or a case file that does not parse; 4 when the committed scoreboard is
+missing or empty, so a caller can tell a missing artifact from a failed gate.
+
+`--gate` has two modes. As a branch (`--gate`) it enforces the floor and the
+exemptions, requires the *committed* scoreboard to be internally consistent and to
+render the block the page publishes, and reports — without failing — how far the
+branch's run is from the committed record (`stale`), because that record is a
+measurement of master and the writer refreshes it hourly. As the writer
+(`--gate --as-writer`) it requires the committed scoreboard to be *this* run, row by
+row, and the floor to carry no slack.
 
 `--run` is a recording of the corpus, not a verdict: it exits 0 whenever the run finished,
 even with a `failed` row in it, and 2 only when a case file does not parse or the compiler
