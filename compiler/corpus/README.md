@@ -671,14 +671,23 @@ because they are runtime behaviour this layer deliberately does not implement:
     every generic item a published crate writes. What a `Copy` bound promises is
     enforced where it is testable here — a body that copies a value which owns
     something is refused by the move rules at the instantiation. The one place a
-    marker is read rather than let by is coherence: the name is recorded on the
-    parameter, so `impl<T: Copy> Show for T` beside `impl Show for A` is accepted
-    while `impl<T> Show for T` beside it is still `E0119`.
+    marker is read rather than let by is coherence, where the name is recorded on
+    the parameter and decides two impls for a subject that is the parameter itself:
+    `impl<T: Copy> Show for T` beside `impl Show for A` is accepted when `A` owns a
+    buffer (`String`, `Vec`, `Box`) and is `E0119` when `A` is a plain struct, while
+    `impl<T> Show for T` beside it is `E0119` either way. A marker that meets
+    *another* impl's parameter is a conflict rather than a distinction: nothing here
+    proves the type that parameter stands for is not one the marker admits, so the
+    pair is refused where rustc may accept it (`impl<A, B: Copy> Show for
+    Pair<A, B>` beside `impl<X> Show for Pair<X, X>` is `E0119` in both).
   - **`'static` on an associated type is checked, not assumed.** It holds exactly
     when the binding carries no borrow, and the check walks the binding's fields for
     a reference: a reference binding is refused by name, and a struct holding one is
     `E0277` on the binding. A `struct S { r: &i64 }` is itself accepted here (rustc's
-    `E0106`), which is why the bound cannot be waved through.
+    `E0106`), which is why the bound cannot be waved through. The walk stops only at
+    a type that contains itself, which it detects, so depth is not a limit; a
+    binding that is a parameter is refused (`E0277` here, rustc's `E0310`), because
+    what the argument carries is not in the template the walk reads.
   - **An impl's associated types are read where the block is read.** `impl
     private::Sealed for u8 { type Buffer = Buf; }` may be written above or below the
     `impl Encode for u8` whose method signature names `Self::Buffer`, but an impl
@@ -693,8 +702,9 @@ because they are runtime behaviour this layer deliberately does not implement:
     `conformance/corpus/items/assoc_type_field.rs`): its layout exists only at an
     instantiation and this build reads a template's field types once.
   - A bound on an associated type resolves a trait by path, so `type Buffer:
-    private::Show;` works; `marker_bound` accepts a *bare* marker name only, so
-    `T: my::Copy` is still `E0405`.
+    private::Show;` works. A marker is read by name: bare (`T: Copy`) and by its
+    `std::marker` or `core::marker` path, while an alias a `use` introduces
+    (`use std::marker::Copy as C; T: C`) is not followed, so that bound is `E0405`.
 
 - **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
   `name/mod.rs` beside the file that declares it (the crate root's own directory,

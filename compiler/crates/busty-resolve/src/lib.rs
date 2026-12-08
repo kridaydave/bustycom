@@ -1220,28 +1220,80 @@ impl Resolution {
     /// parameters carry, checked where a candidate is selected. An argument that is
     /// still open may yet satisfy the bound, so it is not refused here.
     pub fn bounds_hold(&self, params: &[GenericParam], args: &[Ty]) -> bool {
+        self.bounds_hold_against(params, args, params)
+    }
+
+    /// The same question when the arguments name parameters of *another* impl:
+    /// coherence matches one impl's template against another's, and a parameter in
+    /// the argument position belongs to the other list, not this one.
+    fn bounds_hold_against(&self, params: &[GenericParam], args: &[Ty], foreign: &[GenericParam]) -> bool {
         params.iter().enumerate().all(|(index, param)| {
             let Some(arg) = args.get(index).copied() else { return param.bounds.is_empty() && param.markers.is_empty() };
-            // An open argument satisfies a marker only by declaring it: coherence
-            // has to tell `impl<T: Copy> Show for T` from `impl<T> Show for T`, and
-            // a parameter that wrote no marker is not one of the types it covers.
-            if !param.markers.is_empty() {
-                let declared = match arg {
-                    Ty::Param(open) => params
-                        .get(open as usize)
-                        .is_some_and(|mine| param.markers.iter().all(|marker| mine.markers.contains(marker))),
-                    Ty::GenVar(_) => true,
-                    _ => true,
-                };
-                if !declared {
-                    return false;
-                }
+            // A marker is not enforced at a call, but coherence reads it: an open
+            // argument satisfies one only by declaring it, and a closed one only
+            // when it owns nothing — which is what `Copy` means for the types this
+            // build can name.
+            if !param.markers.is_empty() && !self.markers_hold(&param.markers, arg) {
+                return false;
             }
             if !self.is_closed(arg) {
                 return true;
             }
             param.bounds.iter().all(|bound| self.implements(arg, *bound))
         })
+    }
+
+    fn markers_hold(&self, markers: &[String], arg: Ty) -> bool {
+        match self.representative_arg(arg) {
+            // Another impl's parameter says nothing here: it stands for any type,
+            // and some of those are the ones the marker admits.
+            Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) => true,
+            other => markers.iter().all(|marker| marker != "Copy" || self.is_copy_ty(other)),
+        }
+    }
+
+    /// A type an argument names, without a reference in front of it.
+    fn representative_arg(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            other => other,
+        }
+    }
+
+    /// Whether a type this build can name owns nothing: the question `Copy` asks of
+    /// a type here, since no type has a `Copy` impl of its own. A `Box`, a `Vec` and
+    /// a `String` own their buffer; a struct is one when every field is.
+    pub fn is_copy_ty(&self, ty: Ty) -> bool {
+        self.is_copy_seen(ty, &mut Vec::new())
+    }
+
+    fn is_copy_seen(&self, ty: Ty, seen: &mut Vec<DefId>) -> bool {
+        match ty {
+            Ty::Box(_) | Ty::Vec { .. } | Ty::String | Ty::Closure(_) => false,
+            Ty::Adt(def) => {
+                if seen.contains(&def) {
+                    return true;
+                }
+                seen.push(def);
+                let answer = match self.adt(def) {
+                    Some(adt) => adt
+                        .variants
+                        .iter()
+                        .flat_map(|variant| variant.fields.iter())
+                        .all(|field| self.is_copy_seen(field.ty, seen)),
+                    None => true,
+                };
+                seen.pop();
+                answer
+            }
+            Ty::App(id) => match self.apps.get(id as usize) {
+                Some((def, _)) => self.is_copy_seen(Ty::Adt(*def), seen),
+                None => true,
+            },
+            Ty::Option { elem } => self.is_copy_seen(elem.ty(), seen),
+            _ => true,
+        }
     }
 
     /// Substitute under an instantiation *without* materialising: a parameter
@@ -1318,11 +1370,16 @@ impl Resolution {
             },
             // The address a standard library smart pointer holds: the pointee is
             // the type argument, so `OnceLock<Config>`'s `get` returns an address of
-            // `Config` once it is checked at that instantiation.
-            Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
+            // `Config` once it is checked at that instantiation. A `Box`'s pointee is
+            // substituted for the same reason: `Box<T::Buffer>` under an
+            // instantiation holds the binding's type, not the projection.
+            Ty::Ptr(pointee) | Ty::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
                 Some(target) => {
                     let mapped = self.subst_shape(store, target, args);
-                    Ty::Ptr(store.intern_pointee(mapped))
+                    match ty {
+                        Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
+                        _ => Ty::Box(store.intern_pointee(mapped)),
+                    }
                 }
                 None => ty,
             },
@@ -1690,6 +1747,29 @@ impl Resolution {
         }
     }
 
+    /// Whether naming `declared` as a bound implies `wanted`: the same trait, or one
+    /// whose supertraits include it. `T: Sub` carries `Super`'s promises, which is
+    /// how a bound reaches a supertrait's associated type.
+    pub fn implies(&self, declared: DefId, wanted: DefId) -> bool {
+        if declared == wanted {
+            return true;
+        }
+        let mut stack = vec![declared];
+        let mut seen: Vec<DefId> = Vec::new();
+        while let Some(def) = stack.pop() {
+            if seen.contains(&def) || seen.len() > 32 {
+                continue;
+            }
+            seen.push(def);
+            let Some(decl) = self.trait_of(def) else { continue };
+            if decl.supertraits.contains(&wanted) {
+                return true;
+            }
+            stack.extend(decl.supertraits.iter().copied());
+        }
+        false
+    }
+
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
     /// query is *matched* against each impl's self type, not compared by head: an
     /// impl for `Wrap<i64>` does not answer for `Wrap<bool>`. An impl's own
@@ -1889,10 +1969,39 @@ impl Resolution {
     /// `impl Show for Wrap<i64>` is accepted by both compilers while the same pair
     /// with a `Show`-implementing `A` is E0119 in both.
     pub fn overlaps_with(&self, one: Ty, one_params: &[GenericParam], other: Ty, other_params: &[GenericParam]) -> bool {
-        self.overlaps_direction(one, one_params, other) || self.overlaps_direction(other, other_params, one)
+        self.overlaps_direction(one, one_params, other, other_params)
+            || self.overlaps_direction(other, other_params, one, one_params)
     }
 
-    fn overlaps_direction(&self, template: Ty, params: &[GenericParam], other: Ty) -> bool {
+    /// Whether a blanket impl for one parameter reaches `other`: two parameters
+    /// always share a subject, a closed type only when it is what the bound asks.
+    fn param_covers(&self, mine: &GenericParam, other: Ty, foreign: &[GenericParam]) -> bool {
+        if matches!(other, Ty::Param(_)) {
+            return true;
+        }
+        if !mine.markers.is_empty() && !self.markers_hold(&mine.markers, other) {
+            return false;
+        }
+        let arg = self.representative_arg(other);
+        if !self.is_closed(arg) {
+            return true;
+        }
+        mine.bounds.iter().all(|bound| self.implements(arg, *bound))
+    }
+
+    fn overlaps_direction(&self, template: Ty, params: &[GenericParam], other: Ty, foreign: &[GenericParam]) -> bool {
+        // A template that is the parameter itself covers whatever its bounds admit:
+        // `impl<T: Copy> Show for T` reaches every `Copy` type and no other, which is
+        // a question about the other impl's type, not about a match against it.
+        if let Ty::Param(index) = template {
+            let Some(mine) = params.get(index as usize) else { return false };
+            return self.param_covers(mine, other, foreign);
+        }
+        // The other way round the bounded side is the one that decides; leaving it
+        // here would refuse a pair only the blanket impl can tell apart.
+        if matches!(other, Ty::Param(_)) {
+            return false;
+        }
         let Some((def, _)) = self.shape(template) else {
             // A primitive has no arguments to bind: two impls for it overlap when
             // they are the same type.
@@ -1903,7 +2012,7 @@ impl Resolution {
             return false;
         }
         let args: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-        self.bounds_hold(params, &args)
+        self.bounds_hold_against(params, &args, foreign)
     }
 
     /// The bounds an instantiation breaks: `(argument, trait)` for every parameter
@@ -2006,10 +2115,13 @@ impl Resolution {
             // An address is of its pointee: `__ptr<T>` under an instantiation is the
             // address of the argument, which is what turns `Arc<T>`'s one word into
             // a word pointing at a `Point`.
-            Ty::Ptr(pointee) => {
+            Ty::Ptr(pointee) | Ty::Box(pointee) => {
                 let target = *store.pointees.get(pointee as usize)?;
                 let mapped = self.subst_ty(store, target, args)?;
-                Some(Ty::Ptr(store.intern_pointee(mapped)))
+                Some(match ty {
+                    Ty::Ptr(_) => Ty::Ptr(store.intern_pointee(mapped)),
+                    _ => Ty::Box(store.intern_pointee(mapped)),
+                })
             }
             // A reference to a parameter is the reference its argument names — and
             // an argument this build has no reference to (a slice, a `str`) is not
@@ -5477,7 +5589,7 @@ fn resolve_fields(
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
         // on the argument, which the layout computed here cannot express. Refused by
         // name, so a read of it is not an `E0609` on a program rustc accepts.
-        if names_projection(store, ty) {
+        if names_projection(store, res, ty) {
             refusal(diags, field.span, "a field whose type is an associated type (`b: T::Buffer`)");
             return None;
         }
@@ -6429,9 +6541,14 @@ fn register_impl(
 /// rustc's rule and `impl_header_bounds`' too: `impl<T: Sealed> Encode for T` and
 /// `impl<T: Show> Sealed for Wrap<T> { type Buffer = T; }` both say so themselves.
 fn obligation_holds(res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
-    if !res.is_closed(subject) {
-        if let Some(param) = first_param(res, subject) {
-            if own.get(param as usize).is_some_and(|mine| mine.bounds.contains(&bound)) {
+    // Only a subject that *is* the impl's parameter is discharged by its header:
+    // `impl<T: Sealed> Encode for T` says so itself. `impl<T: Sealed> Encode for
+    // Wrap<T>` owes `Wrap<T>: Sealed`, which is a claim about the wrapper and only
+    // an impl of `Sealed` for `Wrap` can answer it. A bound that names a supertrait
+    // of the obligation discharges it too (`T: Sub`, `Sub: Sealed`).
+    if let Ty::Param(index) = subject {
+        if let Some(mine) = own.get(index as usize) {
+            if mine.bounds.iter().any(|declared| res.implies(*declared, bound)) {
                 return true;
             }
         }
@@ -6472,10 +6589,21 @@ fn names_parameter(res: &Resolution, ty: Ty) -> bool {
 
 /// Whether a type is, or points at, an associated type: a field of one — or of a
 /// `Box` of one — has a layout only at an instantiation.
-fn names_projection(store: &Store, ty: Ty) -> bool {
+fn names_projection(store: &Store, res: &Resolution, ty: Ty) -> bool {
     match ty {
         Ty::Assoc(_) | Ty::AssocRef { .. } => true,
-        Ty::Box(id) | Ty::Ptr(id) => store.pointee_of(id).is_some_and(|pointee| names_projection(store, pointee)),
+        Ty::Box(id) | Ty::Ptr(id) => store.pointee_of(id).is_some_and(|pointee| names_projection(store, res, pointee)),
+        // A projection anywhere inside a field's type moves what the field *is*
+        // into the instantiation: `Option<T::Buffer>` is two bytes for a `bool`
+        // binding and sixteen for a `String` one, and the layout this build
+        // computes is the template's.
+        Ty::Array { elem, .. }
+        | Ty::Slice { elem, .. }
+        | Ty::Vec { elem }
+        | Ty::Option { elem } => names_projection(store, res, elem.ty()),
+        Ty::Adt(_) | Ty::App(_) | Ty::Ref { .. } | Ty::AppRef { .. } => {
+            res.shape(ty).is_some_and(|(_, args)| args.iter().any(|arg| names_projection(store, res, *arg)))
+        }
         _ => false,
     }
 }
@@ -6495,7 +6623,7 @@ fn is_static_seen(store: &Store, res: &Resolution, ty: Ty, seen: &mut Vec<DefId>
         Ty::Adt(def) => {
             // A type that contains itself through a `Box` is the shape every linked
             // list is, and asking again is how this walk would never end.
-            if seen.contains(&def) || seen.len() > 64 {
+            if seen.contains(&def) {
                 return true;
             }
             seen.push(def);
