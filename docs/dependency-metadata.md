@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA2`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA3`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA2
+BUSTYMETA3
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
@@ -117,9 +117,9 @@ This is a harness, not libtest. Stated limits, each a shape a crate can write:
 - `#[ignore]` is honoured: the test is reported as `ignored` and not run.
 - `#[should_panic]` is not: this build has no unwinding, so such a test fails.
 - A filter argument on the command line is ignored, and there is no `--list`.
-- The crate root's `main` is removed, as rustc replaces it. A test that *calls*
-  `main()` therefore does not link; rustc keeps the function and replaces only
-  the entry point.
+- The crate root's `main` stays an ordinary function and only the entry point is
+  replaced, as rustc does: a test may call `main()`. The harness itself is a
+  `fn __busty_test_main()` that registration makes the entry point.
 
 Doctests are rustdoc's, not this compiler's, and rustdoc cannot read the `.rlib`
 this compiler writes (it stops with `E0786 invalid metadata`). Use

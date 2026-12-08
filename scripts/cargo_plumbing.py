@@ -164,9 +164,31 @@ def scenario_tests(work):
     return ["test", "--lib", "--quiet"]
 
 
+def scenario_transitive(work):
+    write(os.path.join(work, "leaf", "Cargo.toml"), manifest("leaf"))
+    write(os.path.join(work, "leaf", "src", "lib.rs"), "pub fn leaf() -> i64 {\n    11\n}\n")
+    write(
+        os.path.join(work, "mid", "Cargo.toml"),
+        manifest("mid", "\n[dependencies]\nleaf = { path = \"../leaf\" }\n"),
+    )
+    write(os.path.join(work, "mid", "src", "lib.rs"), "pub fn mid() -> i64 {\n    leaf::leaf() + 1\n}\n")
+    write(
+        os.path.join(work, "app", "Cargo.toml"),
+        manifest("app", "\n[dependencies]\nmid = { path = \"../mid\" }\n"),
+    )
+    write(
+        os.path.join(work, "app", "src", "main.rs"),
+        "fn main() {\n    println!(\"{}\", mid::mid());\n}\n",
+    )
+    return ["run", "--quiet", "--manifest-path", os.path.join("app", "Cargo.toml")]
+
+
 SCENARIOS = [
     # name, builder, portable (comparable under rustc), expected marker in stdout
     ("dependency", scenario_dependency, True, "5\n7\nfrom dep\n"),
+    # Cargo hands a *library* target its dependency's `.rmeta`, not the `.rlib`;
+    # only a graph this deep shows whether the link line follows that shape.
+    ("transitive", scenario_transitive, True, "12\n"),
     ("build-script", scenario_build_script, True, "from-script\n"),
     ("out-dir", scenario_out_dir, False, None),
     ("tests", scenario_tests, True, "test result: ok. 3 passed; 0 failed"),

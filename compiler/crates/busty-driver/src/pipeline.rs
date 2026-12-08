@@ -502,7 +502,11 @@ fn link_inputs(inv: &Invocation) -> Vec<PathBuf> {
                 .map(|dir| Path::new(dir).join(name))
                 .chain(artifact.parent().map(|dir| dir.join(name)));
             for candidate in candidates {
-                if candidate.is_file() && !seen.contains(&candidate) {
+                let linkable = matches!(
+                    candidate.extension().and_then(|extension| extension.to_str()),
+                    Some("rlib" | "a" | "so")
+                );
+                if linkable && candidate.is_file() && !seen.contains(&candidate) {
                     seen.push(candidate.clone());
                     inputs.push(candidate);
                     break;
@@ -859,6 +863,21 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
     let mut resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
+    // A `--test` build's entry point is the generated harness, not the crate's
+    // `main`: the crate's function stays callable, and the harness gets the `main`
+    // symbol. Registration found the crate's `main` first, so it is replaced here.
+    if inv.test {
+        if let Some(harness) = resolution.lookup_value(&s.store, busty_resolve::CRATE_ROOT, "__busty_test_main") {
+            resolution.main = Some(harness);
+        } else {
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                "the test harness did not register: `__busty_test_main` is missing",
+            );
+            return finish(s, inv, input_path.as_deref());
+        }
+    }
     // Which prelude routine each def is, and which prelude type is which: `?`,
     // the `for` loop and the backend all read this table rather than a name.
     if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
@@ -1391,6 +1410,18 @@ fn meta_path(artifact: &Path) -> PathBuf {
     }
 }
 
+/// The name an archive is recorded under, and linked by. Cargo hands a *library*
+/// dependent its dependency's `.rmeta` rather than the `.rlib` (a lib unit links
+/// nothing), and a `.rmeta` is not a link input: the archive beside it is.
+fn link_name(artifact: &Path) -> Option<String> {
+    let archive = match artifact.extension().and_then(|extension| extension.to_str()) {
+        Some("rlib" | "a" | "so") => artifact.to_path_buf(),
+        Some("rmeta") => artifact.with_extension("rlib"),
+        _ => return None,
+    };
+    archive.file_name().and_then(|name| name.to_str()).map(str::to_owned)
+}
+
 /// Read every non-proc-macro `--extern`'s metadata into the table registration
 /// resolves against. `None` is a refused build: a dependency whose image this
 /// compiler cannot read is named, not skipped, because skipping it would compile
@@ -1538,7 +1569,7 @@ fn metadata_image(
             .externs
             .iter()
             .filter(|extern_crate| !extern_crate.is_proc_macro())
-            .filter_map(|extern_crate| extern_crate.path.file_name().and_then(|name| name.to_str()).map(str::to_owned))
+            .filter_map(|extern_crate| link_name(&extern_crate.path))
             .collect(),
     };
     // Structs first: a function's signature is encoded against this list.
@@ -1593,6 +1624,23 @@ fn metadata_image(
             index.structs.push(structure);
         }
     }
+    // Only a published ADT may appear in a published signature: a `pub fn`
+    // returning a private struct is left out of the image (rustc warns
+    // `private_interfaces` and builds), and a dependent sees "cannot find". The
+    // pathmap is the published set, not every ADT.
+    let published: Vec<(DefId, String)> = adt_paths
+        .iter()
+        .filter(|(def, _)| {
+            let module = res.module_of(*def);
+            public_module[module as usize]
+                && modules[module as usize]
+                    .types
+                    .iter()
+                    .any(|entry| entry.def == *def && matches!(entry.vis, busty_syntax::Vis::Public))
+        })
+        .cloned()
+        .collect();
+    let published_name = |def: DefId| published.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -1615,10 +1663,10 @@ fn metadata_image(
             let Some(name) = store.get_str(entry.name) else { continue };
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
-            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &adt_name)).collect::<Option<Vec<_>>>() else {
+            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name)).collect::<Option<Vec<_>>>() else {
                 continue;
             };
-            let Some(ret) = ty_to_meta(sig.ret, &adt_name) else { continue };
+            let Some(ret) = ty_to_meta(sig.ret, &published_name) else { continue };
             index.fns.push(busty_meta::MetaFn {
                 path: item_path.join("::"),
                 symbol: busty_codegen::item_symbol(&prefix, def),
@@ -1774,11 +1822,6 @@ fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(St
 /// ignored, and there is no `--list`. Three passing tests — the shape a crate
 /// with unit tests has — run and report exactly as they would under rustc.
 fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
-    // A binary's own `main` is not the test build's entry point: rustc replaces it
-    // with the harness, and keeping both is two definitions of one name. Only the
-    // crate root's `main` is a target entry point; a module's `main` is an ordinary
-    // function and stays.
-    items.retain(|item| !matches!(&item.data, ItemData::Fn(function) if function.name == "main"));
     let mut tests: Vec<(String, String, bool)> = Vec::new();
     let mut prefix = Vec::new();
     collect_tests(items, &mut prefix, &mut tests);
@@ -1823,7 +1866,10 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
             }
         }
     }
-    let mut source = String::from("fn main() {\n");
+    // The harness has a name of its own and is made the entry point after
+    // registration: a binary's `main` stays an ordinary function (rustc keeps it
+    // too, so a test may call it), and only the entry differs.
+    let mut source = String::from("fn __busty_test_main() {\n");
     source.push_str(&format!("    println!(\"running {} tests\");\n", tests.len()));
     let mut ignored = 0usize;
     for ((_, name, skip), wrapper) in tests.iter().zip(calls.iter()) {

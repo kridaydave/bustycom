@@ -399,7 +399,9 @@ fn a_transitive_dependency_reaches_the_link_line() {
     ]);
     assert_eq!(code, Some(0), "the leaf compiles:\n{stderr}");
     std::fs::write(dir.join("mid.rs"), "pub fn mid() -> i64 { leaf::leaf() + 1 }\n").expect("the middle");
-    let leaf_extern = format!("leaf={}", out.join("libleaf.rlib").display());
+    // Cargo hands a *library* target its dependency's `.rmeta`, not the archive;
+    // that shape is what the link records have to survive.
+    let leaf_extern = format!("leaf={}", out.join("libleaf.rmeta").display());
     let (code, _, stderr) = run(&[
         "--crate-name".as_ref(),
         "mid".as_ref(),
@@ -432,5 +434,97 @@ fn a_transitive_dependency_reaches_the_link_line() {
     assert_eq!(code, Some(0), "the app links without being handed the leaf:\n{stderr}");
     let output = Command::new(out.join("app")).output().expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "12\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A `pub fn` whose signature names a private type is left out of the image; it
+/// must not make the whole image unreadable for a dependent that never calls it.
+#[test]
+fn a_function_returning_a_private_type_does_not_poison_the_image() {
+    let dir = scratch("private-type");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "struct Helper { v: i64 }\n\
+         pub fn make() -> Helper { Helper { v: 1 } }\n\
+         pub fn ok() -> i64 { 5 }\n",
+    )
+    .expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", dep::ok()); }\n").expect("the dependent");
+    let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the image is readable and the representable function resolves:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
+    // The omitted function is absent, not mis-encoded: calling it fails to resolve.
+    std::fs::write(dir.join("app2.rs"), "fn main() { let _ = dep::make(); }\n").expect("the dependent");
+    let (code, _, _) = run(&[
+        "--crate-name".as_ref(),
+        "app2".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app2.rs").as_os_str(),
+    ]);
+    assert_ne!(code, Some(0), "a function whose type cannot be represented is not in the image");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A test may call the binary's own `main`: `--test` replaces the entry point,
+/// not the function.
+#[test]
+fn a_test_may_call_the_crates_main() {
+    let dir = scratch("call-main");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("cm.rs"),
+        "fn main() { println!(\"hello from main\"); }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn smoke() { super::main(); }\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "cm".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("cm.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the test build compiles and the crate's main stays callable:\n{stderr}");
+    let output = Command::new(out.join("cm")).output().expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the test passes:\n{stdout}");
+    assert!(stdout.contains("hello from main"), "the test called the crate's main:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }

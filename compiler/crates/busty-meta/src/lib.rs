@@ -29,7 +29,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
-pub const MAGIC: &str = "BUSTYMETA2";
+pub const MAGIC: &str = "BUSTYMETA3";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -300,6 +300,9 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
 pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
     // rustc's image starts with its own magic (`rust\0…`, not UTF-8). Checked
     // before decoding so its refusal names the format rather than "corrupt".
+    if bytes.is_empty() {
+        return Err(MetaError::Corrupt);
+    }
     if bytes.starts_with(b"rust") {
         return Err(MetaError::NotBuilt);
     }
@@ -307,8 +310,9 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
     let mut lines = text.split('\n');
     let magic = lines.next().ok_or(MetaError::Corrupt)?;
     if magic != MAGIC {
-        // A file that is not ours is rustc's, which this build does not read.
-        return Err(match magic.starts_with("rustc") || !magic.starts_with("BUSTYMETA") {
+        // rustc's image is a format this build does not read; anything else is
+        // a file that is not an image at all. An empty file is the second.
+        return Err(match bytes.starts_with(b"rust") {
             true => MetaError::NotBuilt,
             false => MetaError::Corrupt,
         });
@@ -374,16 +378,25 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
 }
 
 fn read_variant(text: &str) -> Option<MetaVariant> {
-    // The name runs to the first bracket; the bracket chooses the shape and the
-    // body between it and the closing one.
-    let (name, body, tuple, named) = match (text.find('{'), text.find('(')) {
-        (Some(open), None) => (&text[..open], text.get(open + 1..text.len().checked_sub(1)?)?, false, true),
-        (None, Some(open)) => (&text[..open], text.get(open + 1..text.len().checked_sub(1)?)?, true, false),
-        (None, None) => (text, "", false, false),
-        (Some(_), Some(_)) => return None,
+    // The name runs to the first bracket, whichever it is; the bracket chooses the
+    // shape and the body runs to the matching close. A field *type* may contain a
+    // `(`, so only the first bracket at the top level decides.
+    let brace = text.find('{');
+    let paren = text.find('(');
+    let (open, close, tuple, named) = match (brace, paren) {
+        (Some(b), Some(p)) if p < b => (p, ')', true, false),
+        (Some(b), _) => (b, '}', false, true),
+        (None, Some(p)) => (p, ')', true, false),
+        (None, None) => (text.len(), '\0', false, false),
     };
-    let name = name.to_owned();
-    let mut variant = MetaVariant { name, tuple, named, fields: Vec::new() };
+    if open == text.len() {
+        return Some(MetaVariant { name: text.to_owned(), tuple: false, named: false, fields: Vec::new() });
+    }
+    let (name, body) = (&text[..open], text.get(open + 1..text.len().checked_sub(1)?)?);
+    if !text.ends_with(close) {
+        return None;
+    }
+    let mut variant = MetaVariant { name: name.to_owned(), tuple, named, fields: Vec::new() };
     if body.is_empty() {
         return Some(variant);
     }
@@ -460,6 +473,7 @@ mod tests {
                         ty: MetaTy::Adt("geo::Point".to_owned()),
                         public: false,
                     },
+                    MetaField { name: "u".to_owned(), ty: MetaTy::Unit, public: true },
                 ],
             }],
         });
@@ -491,8 +505,13 @@ mod tests {
     fn an_unknown_image_is_refused_not_ignored() {
         assert_eq!(read_rustc_meta(b"junk").err(), Some(MetaError::NotBuilt));
         assert_eq!(read_rustc_meta(b"").err(), Some(MetaError::Corrupt));
-        assert_eq!(read_meta(b"junk").err(), Some(MetaError::NotBuilt));
+        // A file that is not an image at all is corrupt; rustc's image is a
+        // format this build does not read.
+        assert_eq!(read_meta(b"junk").err(), Some(MetaError::Corrupt));
+        assert_eq!(read_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
-        assert!(matches!(read_meta(b"BUSTYMETA2\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
+        assert!(matches!(read_meta(b"BUSTYMETA3\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
+        // A previous image of ours is not this build's image.
+        assert_eq!(read_meta(b"BUSTYMETA2\ncrate\tdep\n").err(), Some(MetaError::Corrupt));
     }
 }
