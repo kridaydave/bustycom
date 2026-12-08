@@ -205,3 +205,7 @@ tuple_pattern.rs	BUSTY002	a tuple pattern
 tuple_field_name.rs	E0609	no field `x` on type
 wide_literal_overflow.rs	BUSTY003	literal out of range for `i128`
 impl_trait_return.rs	BUSTY002	the return type of `make` is the type
+let_uninit_read.rs	E0381	used binding `x` isn't initialized
+let_uninit_branch.rs	E0381	used binding `x` is possibly-uninitialized
+let_uninit_no_type.rs	E0282	type annotations needed
+let_tuple_pattern.rs	BUSTY002	a binding pattern

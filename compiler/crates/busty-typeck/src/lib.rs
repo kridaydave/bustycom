@@ -159,6 +159,21 @@ pub struct LocalDecl {
     /// struct or an enum moves — a number, a `bool` and a reference are `Copy` —
     /// and an assignment puts a new value back.
     pub moved: bool,
+    /// Whether this binding definitely holds a value here. A parameter and a
+    /// `let x = …` are initialized where they are declared; a `let x;` is not,
+    /// and a read before an assignment on every path that reaches it is rustc's
+    /// E0381. A branch joins the two the other way round from a move: a binding
+    /// is initialized after it only when *both* paths initialized it.
+    pub init: bool,
+    /// Whether any assignment to this binding has been checked, on any path. It
+    /// is what tells a read of a binding nothing has written yet (`isn't
+    /// initialized`) from one a path skipped (`is possibly-uninitialized`),
+    /// which is the wording rustc uses for each.
+    pub assigned: bool,
+    /// Whether the binding was declared with neither a type nor an initializer,
+    /// so its type is the first assignment's. Reading it before that is E0381 and
+    /// leaving the body without it is E0282.
+    pub untyped: bool,
 }
 
 /// A checked block: its statements, its tail value, and the type it has.
@@ -176,7 +191,9 @@ pub struct TBlock {
 
 #[derive(Clone, Debug)]
 pub enum TStmt {
-    Let { local: LocalId, init: TExpr },
+    /// A binding. `init` is `None` for `let x;`: the slot exists and holds
+    /// nothing until a later assignment stores into it.
+    Let { local: LocalId, init: Option<TExpr> },
     /// A `let` that binds a pattern: `let [a, b] = …;`, or a refutable one with
     /// an `else` clause. `otherwise` is that clause, which the checker required
     /// to diverge when the pattern does not cover every value.
@@ -760,7 +777,9 @@ fn shift_block(block: &mut TBlock) {
         match stmt {
             TStmt::Let { local, init } => {
                 shift_local(local);
-                shift_expr(init);
+                if let Some(init) = init {
+                    shift_expr(init);
+                }
             }
             TStmt::LetPat { pattern, init, otherwise } => {
                 shift_pat(pattern);
@@ -1308,6 +1327,10 @@ struct LoopInfo {
     /// a `break` continues at the code after the loop, so a value it moved is
     /// still moved there — unlike a `return`, whose moves leave with the frame.
     break_flags: Option<Vec<bool>>,
+    /// The initialization state on every path that leaves through `break`,
+    /// AND'd together: a binding initialized on the way out of one `break` and
+    /// not another's is not initialized after the loop.
+    break_inits: Option<Vec<bool>>,
 }
 
 /// What a parameter is called, so a body can name it. Registration carries types
@@ -1569,6 +1592,9 @@ struct OuterLocal {
     name: String,
     ty: Ty,
     mutable: bool,
+    /// Whether the binding held a value where the closure was written. A capture
+    /// of one that did not is E0381 at the capture.
+    init: bool,
 }
 
 /// A closure body waiting for its creator's inference to settle: the body, and the
@@ -2735,7 +2761,18 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
-            self.locals.push(LocalDecl { name, ty, mutable, param: true, span, scope: 0, moved: false });
+            self.locals.push(LocalDecl {
+                name,
+                ty,
+                mutable,
+                param: true,
+                span,
+                scope: 0,
+                moved: false,
+                init: true,
+                assigned: true,
+                untyped: false,
+            });
             declared.push((self.locals.len() - 1) as LocalId);
         }
         declared
@@ -2777,6 +2814,7 @@ impl<'a> Checker<'a> {
         if self.no_move {
             return Ok(());
         }
+        self.read_initialized(local, span)?;
         let ty = self.representative(self.locals[local as usize].ty);
         let moved = match ty {
             // An applied type is a struct or an enum too: `Wrap { v: 1 }.bump()`
@@ -2833,10 +2871,29 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// A read of a binding no assignment has reached is rustc's E0381. Rustc
+    /// words the two cases apart for the reader: a binding nothing has written
+    /// yet is `isn't initialized`, and one a path skipped is
+    /// `is possibly-uninitialized`.
+    fn read_initialized(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
+        let decl = &self.locals[local as usize];
+        if decl.init {
+            return Ok(());
+        }
+        let (name, assigned) = (decl.name.clone(), decl.assigned);
+        let what = match assigned {
+            true => "is possibly-uninitialized",
+            false => "isn't initialized",
+        };
+        self.diags.error(Code::USE_OF_UNINITIALIZED, span, format!("used binding `{name}` {what}"));
+        Err(())
+    }
+
     /// Any use of a place whose value was moved out — a read of a field, a write
     /// through it, a borrow of it — is rustc's E0382: once the value is gone,
     /// every part of it is gone.
     fn use_place(&mut self, local: LocalId, span: Span) -> Result<(), ()> {
+        self.read_initialized(local, span)?;
         if self.locals[local as usize].moved {
             let name = self.locals[local as usize].name.clone();
             self.diags.error(Code::USE_OF_MOVED, span, format!("borrow of moved value: `{name}`"));
@@ -3179,6 +3236,25 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn init_flags(&self) -> Vec<bool> {
+        self.locals.iter().map(|local| local.init).collect()
+    }
+
+    fn restore_init_flags(&mut self, flags: &[bool]) {
+        for (local, init) in self.locals.iter_mut().zip(flags) {
+            local.init = *init;
+        }
+    }
+
+    /// Initialization joins the other way round from a move: a binding is
+    /// initialized after a branch only when every path that reaches the join
+    /// initialized it, so this is an `&&` and not an `||`.
+    fn merge_init_flags(&mut self, flags: &[bool]) {
+        for (local, init) in self.locals.iter_mut().zip(flags) {
+            local.init = local.init && *init;
+        }
+    }
+
     fn local_of(&mut self, name: &str, span: Span) -> Result<LocalId, ()> {
         match self.lookup_local(name) {
             Some(local) => Ok(local),
@@ -3200,6 +3276,7 @@ impl<'a> Checker<'a> {
         // after it: `if c { return take(p); } p.x` uses `p` on the one path that
         // runs. The flags are restored at the end when the block diverges.
         let entry_moves = self.move_flags();
+        let entry_inits = self.init_flags();
         let scope = self.next_scope;
         self.next_scope += 1;
         self.scopes.push(scope);
@@ -3241,6 +3318,22 @@ impl<'a> Checker<'a> {
         };
         self.use_scopes.pop();
         self.scopes.pop();
+        // A `let x;` this block declared and nothing ever assigned has no type,
+        // and rustc reports that where the binding was declared rather than where
+        // a later use failed (E0282).
+        let untyped: Vec<(String, Span)> = self
+            .locals
+            .iter()
+            .filter(|local| local.untyped && local.scope == scope && !local.init)
+            .map(|local| (local.name.clone(), local.span))
+            .collect();
+        for (name, span) in untyped {
+            self.diags.error(
+                Code::TYPE_ANNOTATIONS_NEEDED,
+                span,
+                format!("type annotations needed: `{name}` is declared without a type and never assigned one"),
+            );
+        }
         if tail.as_ref().is_some_and(|tail| self.expr_diverges(tail)) {
             diverged = true;
         }
@@ -3258,6 +3351,7 @@ impl<'a> Checker<'a> {
         let ty = self.expect(span, ty, expected)?;
         if diverged {
             self.restore_move_flags(&entry_moves);
+            self.restore_init_flags(&entry_inits);
         }
         Ok(TBlock { stmts, tail, ty, diverges: diverged })
     }
@@ -3269,7 +3363,7 @@ impl<'a> Checker<'a> {
     fn stmt_diverges(&self, stmt: &TStmt) -> bool {
         match stmt {
             TStmt::Expr(expr) => self.expr_diverges(expr),
-            TStmt::Let { init, .. } => self.expr_diverges(init),
+            TStmt::Let { init, .. } => init.as_ref().is_some_and(|init| self.expr_diverges(init)),
             // A `let`-`else` completes on the path where the pattern matched;
             // only its `else` clause fails to complete, and a statement's own
             // reachability is what the block around it turns on. So the statement
@@ -3313,9 +3407,26 @@ impl<'a> Checker<'a> {
                         None => return Err(()),
                     },
                 };
+                // `let x;` — the binding exists now and holds nothing; an
+                // assignment in a later statement of the block (or of a branch
+                // every path takes) is what fills it, and reading it before then
+                // is E0381 at the read. With no annotation either, the type is the
+                // first assignment's, exactly as rustc infers it.
                 let Some(init) = init else {
-                    refusal(self.diags, stmt.span, "a `let` without an initializer");
-                    return Err(());
+                    let untyped = declared.is_none();
+                    self.locals.push(LocalDecl {
+                        name: name.clone(),
+                        ty: declared.unwrap_or(Ty::Never),
+                        mutable: *mutable,
+                        param: false,
+                        span: stmt.span,
+                        scope: *self.scopes.last().unwrap_or(&0),
+                        moved: false,
+                        init: false,
+                        assigned: false,
+                        untyped,
+                    });
+                    return Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: None });
                 };
                 let init = self.check_expr(init, declared)?;
                 let ty = match declared {
@@ -3342,8 +3453,11 @@ impl<'a> Checker<'a> {
                     span: stmt.span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    init: true,
+                    assigned: true,
+                    untyped: false,
                 });
-                Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init })
+                Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init: Some(init) })
             }
             StmtForm::LetPat { pattern, init, otherwise } => {
                 // `let _ = expr;` binds nothing, and rustc's wildcard moves
@@ -3430,6 +3544,9 @@ impl<'a> Checker<'a> {
                     span: stmt.span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    init: true,
+                    assigned: true,
+                    untyped: false,
                 });
                 let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, deref, known_len)?;
                 self.check_pattern_bindings_unique(&checked)?;
@@ -4413,9 +4530,12 @@ impl<'a> Checker<'a> {
                     span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    init: true,
+                    assigned: true,
+                    untyped: false,
                 });
                 let local = (self.locals.len() - 1) as LocalId;
-                stmts.push(TStmt::Let { local, init: value });
+                stmts.push(TStmt::Let { local, init: Some(value) });
                 TPlace { local, projections: Vec::new() }
             }
         }
@@ -6325,6 +6445,7 @@ impl<'a> Checker<'a> {
                     // The argument is borrowed, not moved — but a binding that gave
                     // its value away holds nothing to borrow, and rustc says so with
                     // `E0382` before the macro expands.
+                    self.read_initialized(local, expr.span)?;
                     let decl = &self.locals[local as usize];
                     if decl.moved {
                         let name = decl.name.clone();
@@ -7487,12 +7608,26 @@ impl<'a> Checker<'a> {
                     span,
                     scope,
                     moved: false,
+                    init: true,
+                    assigned: true,
+                    untyped: false,
                 });
                 (self.locals.len() - 1) as LocalId
             }
             // `_` binds nothing: a local with no name, so the body cannot reach it.
             None => {
-                self.locals.push(LocalDecl { name: String::new(), ty, mutable: false, param: false, span, scope, moved: false });
+                self.locals.push(LocalDecl {
+                    name: String::new(),
+                    ty,
+                    mutable: false,
+                    param: false,
+                    span,
+                    scope,
+                    moved: false,
+                    init: true,
+                    assigned: true,
+                    untyped: false,
+                });
                 (self.locals.len() - 1) as LocalId
             }
         };
@@ -7860,13 +7995,16 @@ impl<'a> Checker<'a> {
         // loop reads once, before its first turn, cannot be moved a second time by
         // the second turn. A vector taken by value is exactly that case.
         let before = self.move_flags();
-        self.loops.push(LoopInfo { broken: false, break_flags: None });
+        let before_inits = self.init_flags();
+        self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
         let checked = self.check_block(body, Some(Ty::Unit), span);
         if frozen.is_some() {
             self.frozen.pop();
             self.frozen_roots.pop();
         }
-        let exits = self.loops.pop().and_then(|info| info.break_flags);
+        let info = self.loops.pop();
+        let exits = info.as_ref().and_then(|info| info.break_flags.clone());
+        let exit_inits = info.and_then(|info| info.break_inits);
         self.scopes.pop();
         let checked = checked?;
         match &mut kind {
@@ -7880,8 +8018,12 @@ impl<'a> Checker<'a> {
         }
         self.moved_across_back_edge(&before, span)?;
         self.restore_move_flags(&before);
+        self.restore_init_flags(&before_inits);
         if let Some(flags) = exits {
             self.merge_move_flags(&flags);
+        }
+        if let Some(flags) = exit_inits {
+            self.merge_init_flags(&flags);
         }
         Ok(TExpr { ty: Ty::Unit, span, kind })
     }
@@ -7924,6 +8066,7 @@ impl<'a> Checker<'a> {
                 name: local.name.clone(),
                 ty: local.ty,
                 mutable: local.mutable,
+                init: local.init,
             })
             .collect()
     }
@@ -7948,6 +8091,18 @@ impl<'a> Checker<'a> {
             self.suppressed = true;
             return None;
         }
+        // A capture of a binding no assignment has reached reads an uninitialized
+        // slot, which is E0381 exactly where rustc reports it: at the use.
+        if !outer.init {
+            let name = outer.name.clone();
+            self.diags.error(
+                Code::USE_OF_UNINITIALIZED,
+                span,
+                format!("used binding `{name}` isn't initialized"),
+            );
+            self.suppressed = true;
+            return None;
+        }
         let (ty, mutable) = (outer.ty, outer.mutable);
         let by_move = closure.by_move;
         // A capture is writable when the variable it came from is `mut`: a `move`
@@ -7969,6 +8124,9 @@ impl<'a> Checker<'a> {
             span,
             scope,
             moved: false,
+            init: true,
+            assigned: true,
+            untyped: false,
         });
         Some((self.locals.len() - 1) as LocalId)
     }
@@ -8293,6 +8451,7 @@ impl<'a> Checker<'a> {
                         name: local.name.clone(),
                         ty: local.ty,
                         mutable: local.mutable,
+                        init: local.init,
                     });
                 }
             }
@@ -8377,6 +8536,9 @@ impl<'a> Checker<'a> {
             span,
             scope: 0,
             moved: false,
+            init: true,
+            assigned: true,
+            untyped: false,
         });
         let env_local = (sub.locals.len() - 1) as LocalId;
         if let Some(closure) = sub.closure.as_mut() {
@@ -8393,6 +8555,9 @@ impl<'a> Checker<'a> {
                 span: param.span,
                 scope,
                 moved: false,
+                init: true,
+                assigned: true,
+                untyped: false,
             });
             param_ids.push((sub.locals.len() - 1) as LocalId);
         }
@@ -8967,9 +9132,12 @@ impl<'a> Checker<'a> {
             span: item_span,
             scope,
             moved: false,
+            init: true,
+            assigned: true,
+            untyped: false,
         });
         self.const_locals.push((def, local));
-        self.preset.push(TStmt::Let { local, init: checked });
+        self.preset.push(TStmt::Let { local, init: Some(checked) });
     }
 
     /// Materialise one module-level constant the body names, its dependencies
@@ -9331,7 +9499,12 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
-        if !writable {
+        // A binding that has never held a value is initialized once without
+        // `mut` — `let x: i64; x = 1;` is rustc's rule — and the second write to
+        // it is the E0384 an initialized binding always gets.
+        let first_init =
+            place.fields.is_empty() && place.derefs == 0 && capture.is_none() && !self.locals[local as usize].init;
+        if !writable && !first_init {
             // rustc's two wordings: a parameter is an argument, every other
             // binding has already been initialised by its `let`; a place inside
             // any binding is E0594, a whole binding E0384.
@@ -9511,6 +9684,9 @@ impl<'a> Checker<'a> {
             span,
             scope: *self.scopes.last().unwrap_or(&0),
             moved: false,
+            init: true,
+            assigned: true,
+            untyped: false,
         });
 
         // Reading the scrutinee moved it if it named a place. Matching binds
@@ -9544,9 +9720,12 @@ impl<'a> Checker<'a> {
         let mut checked_arms = Vec::with_capacity(arms.len());
         let mut result_ty: Option<Ty> = None;
         let before_arms = self.move_flags();
+        let before_inits = self.init_flags();
         let mut arm_moves: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
+        let mut arm_inits: Vec<Vec<bool>> = Vec::with_capacity(arms.len());
         for arm in arms {
             self.restore_move_flags(&before_arms);
+            self.restore_init_flags(&before_inits);
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
@@ -9610,6 +9789,7 @@ impl<'a> Checker<'a> {
             checked_arms.push(TArm { pattern, body });
             if completes {
                 arm_moves.push(self.move_flags());
+                arm_inits.push(self.init_flags());
             }
         }
         // After the match, a local is moved when *every arm that can reach the
@@ -9624,6 +9804,18 @@ impl<'a> Checker<'a> {
                 }
             }
             None => self.restore_move_flags(&before_arms),
+        }
+        // Initialization joins every arm that reaches the join, the same way and
+        // the other way round: initialized after the `match` only when every arm
+        // that completes initialized it.
+        match arm_inits.split_first() {
+            Some((first, rest)) => {
+                self.restore_init_flags(first);
+                for flags in rest {
+                    self.merge_init_flags(flags);
+                }
+            }
+            None => self.restore_init_flags(&before_inits),
         }
         if !moved_by_an_arm {
             if let Some(local) = scrutinee_place {
@@ -9804,6 +9996,9 @@ impl<'a> Checker<'a> {
                     span: *span,
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
+                    init: true,
+                    assigned: true,
+                    untyped: false,
                 });
                 let local = (self.locals.len() - 1) as LocalId;
                 // A binding of the whole scrutinee is a copy of it, and it covers
@@ -9902,6 +10097,9 @@ impl<'a> Checker<'a> {
                                     span: *path_span,
                                     scope: *self.scopes.last().unwrap_or(&0),
                                     moved: false,
+                                    init: true,
+                                    assigned: true,
+                                    untyped: false,
                                 });
                                 (self.locals.len() - 1) as LocalId
                             }
@@ -9914,6 +10112,9 @@ impl<'a> Checker<'a> {
                                     span: *span,
                                     scope: *self.scopes.last().unwrap_or(&0),
                                     moved: false,
+                                    init: true,
+                                    assigned: true,
+                                    untyped: false,
                                 });
                                 (self.locals.len() - 1) as LocalId
                             }
@@ -10148,6 +10349,9 @@ impl<'a> Checker<'a> {
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                init: true,
+                                assigned: true,
+                                untyped: false,
                             });
                             let local = (self.locals.len() - 1) as LocalId;
                             let _ = place;
@@ -10260,6 +10464,9 @@ impl<'a> Checker<'a> {
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                init: true,
+                                assigned: true,
+                                untyped: false,
                             });
                             let local = (self.locals.len() - 1) as LocalId;
                             bindings.push((slot, local));
@@ -10379,6 +10586,9 @@ impl<'a> Checker<'a> {
                                 span: *span,
                                 scope: *self.scopes.last().unwrap_or(&0),
                                 moved: false,
+                                init: true,
+                                assigned: true,
+                                untyped: false,
                             });
                             let local = (self.locals.len() - 1) as LocalId;
                             bindings.push((index as u64, local));
@@ -12276,14 +12486,62 @@ impl<'a> Checker<'a> {
                 self.check_binary(*op, left, right, span)?
             }
             ExprKind::Assign { place, value } => {
-                let (place, place_ty) = self.check_place_target(place)?;
-                let place_ty = self.representative(place_ty);
-                let value = self.check_expr(value, Some(place_ty))?;
-                if place.projections.is_empty() {
-                    // A fresh value: the binding is no longer moved-out.
-                    self.locals[place.local as usize].moved = false;
+                // A binding declared with no type gets it from its first
+                // assignment: `let x;` and then `x = compute();` is how a build
+                // script writes a value it fills in on every branch. The value is
+                // checked with no expectation, because there is nothing to expect.
+                let untyped = match (&place.fields.is_empty(), place.derefs) {
+                    (true, 0) => self.lookup_local(&place.base).filter(|local| self.locals[*local as usize].untyped),
+                    _ => None,
+                };
+                match untyped {
+                    Some(local) => {
+                        let value = self.check_expr(value, None)?;
+                        let ty = match self.representative(value.ty) {
+                            // The assignment gives the binding no type either
+                            // (`x = loop {};`), and rustc has nothing to infer.
+                            Ty::Never => {
+                                self.diags.error(
+                                    Code::TYPE_ANNOTATIONS_NEEDED,
+                                    span,
+                                    format!(
+                                        "type annotations needed: `{}` is assigned a value that never returns",
+                                        place.base
+                                    ),
+                                );
+                                return Err(());
+                            }
+                            ty => ty,
+                        };
+                        let decl = &mut self.locals[local as usize];
+                        decl.ty = ty;
+                        decl.untyped = false;
+                        decl.init = true;
+                        decl.assigned = true;
+                        decl.moved = false;
+                        (
+                            Ty::Unit,
+                            TExprKind::Assign {
+                                place: TPlace { local, projections: Vec::new() },
+                                value: Box::new(value),
+                            },
+                        )
+                    }
+                    None => {
+                        let (place, place_ty) = self.check_place_target(place)?;
+                        let place_ty = self.representative(place_ty);
+                        let value = self.check_expr(value, Some(place_ty))?;
+                        if place.projections.is_empty() {
+                            // A fresh value: the binding is no longer moved-out, and
+                            // it holds one from here on.
+                            let decl = &mut self.locals[place.local as usize];
+                            decl.moved = false;
+                            decl.init = true;
+                            decl.assigned = true;
+                        }
+                        (Ty::Unit, TExprKind::Assign { place, value: Box::new(value) })
+                    }
                 }
-                (Ty::Unit, TExprKind::Assign { place, value: Box::new(value) })
             }
             ExprKind::If { cond, then, otherwise } => {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
@@ -12291,13 +12549,16 @@ impl<'a> Checker<'a> {
                 // arm moves it too — no: it is moved if *either* arm moves it, so
                 // the two arms' flags are both taken and merged.
                 let before = self.move_flags();
+                let before_inits = self.init_flags();
                 let then_block = self.check_block(then, expected, span)?;
                 // A `then` arm that cannot complete never reaches the join, so its
                 // moves are not the join's business (the block already restored
                 // them; this is the belt to that braces).
                 let then_completes = !then_block.diverges;
                 let after_then = self.move_flags();
+                let after_then_inits = self.init_flags();
                 self.restore_move_flags(&before);
+                self.restore_init_flags(&before_inits);
                 let else_expr = match otherwise {
                     None => {
                         // rustc's E0317: an `if` with no `else` is only allowed
@@ -12327,6 +12588,11 @@ impl<'a> Checker<'a> {
                 };
                 if then_completes && else_completes {
                     self.merge_move_flags(&after_then);
+                    self.merge_init_flags(&after_then_inits);
+                } else if then_completes {
+                    // The `else` never reaches the join, so what the `then` arm
+                    // left is the only state the code after the `if` can be in.
+                    self.restore_init_flags(&after_then_inits);
                 }
                 let ty = match &else_expr {
                     None => Ty::Unit,
@@ -12351,7 +12617,8 @@ impl<'a> Checker<'a> {
             ExprKind::While { cond, body } => {
                 let cond = self.check_expr(cond, Some(Ty::Bool))?;
                 let before = self.move_flags();
-                self.loops.push(LoopInfo { broken: false, break_flags: None });
+                let before_inits = self.init_flags();
+                self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -12359,17 +12626,27 @@ impl<'a> Checker<'a> {
                         return Err(());
                     }
                 };
-                let exits = self.loops.pop().and_then(|info| info.break_flags);
+                let info = self.loops.pop();
+                let exits = info.as_ref().and_then(|info| info.break_flags.clone());
+                let exit_inits = info.and_then(|info| info.break_inits);
                 self.moved_across_back_edge(&before, span)?;
                 self.restore_move_flags(&before);
+                self.restore_init_flags(&before_inits);
                 if let Some(flags) = exits {
                     self.merge_move_flags(&flags);
+                }
+                // A `while` can leave without its body running once, so a binding
+                // a `break` initialized is initialized after it only when the loop
+                // was entered — the `before` state this already restored.
+                if let Some(flags) = exit_inits {
+                    self.merge_init_flags(&flags);
                 }
                 (Ty::Unit, TExprKind::While { cond: Box::new(cond), body })
             }
             ExprKind::Loop { body } => {
                 let before = self.move_flags();
-                self.loops.push(LoopInfo { broken: false, break_flags: None });
+                let before_inits = self.init_flags();
+                self.loops.push(LoopInfo { broken: false, break_flags: None, break_inits: None });
                 let body = match self.check_block(body, Some(Ty::Unit), span) {
                     Ok(body) => body,
                     Err(()) => {
@@ -12379,11 +12656,19 @@ impl<'a> Checker<'a> {
                 };
                 let info = self.loops.pop();
                 let broken = info.as_ref().is_some_and(|info| info.broken);
-                let exits = info.and_then(|info| info.break_flags);
+                let exits = info.as_ref().and_then(|info| info.break_flags.clone());
+                let exit_inits = info.and_then(|info| info.break_inits);
                 self.moved_across_back_edge(&before, span)?;
                 self.restore_move_flags(&before);
+                self.restore_init_flags(&before_inits);
                 if let Some(flags) = exits {
                     self.merge_move_flags(&flags);
+                }
+                // A `loop` leaves only through a `break`, so the state every
+                // `break` left is the state after it — including for a binding the
+                // loop's own body initialized, which a `while` cannot claim.
+                if let Some(flags) = exit_inits {
+                    self.restore_init_flags(&flags);
                 }
                 // `loop` with a `break` has the type `()`; without one it diverges.
                 let ty = match broken {
@@ -12437,6 +12722,7 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Break => {
                 let flags = self.move_flags();
+                let inits = self.init_flags();
                 match self.loops.last_mut() {
                     Some(info) => {
                         info.broken = true;
@@ -12447,6 +12733,14 @@ impl<'a> Checker<'a> {
                                 }
                             }
                             None => info.break_flags = Some(flags),
+                        }
+                        match &mut info.break_inits {
+                            Some(seen) => {
+                                for (seen, now) in seen.iter_mut().zip(&inits) {
+                                    *seen = *seen && *now;
+                                }
+                            }
+                            None => info.break_inits = Some(inits),
                         }
                     }
                     None => {
@@ -13026,7 +13320,7 @@ impl Finalize<'_> {
         for stmt in &block.stmts {
             let diverges = match stmt {
                 TStmt::Expr(expr) => self.diverges(expr),
-                TStmt::Let { init, .. } => self.diverges(init),
+                TStmt::Let { init, .. } => init.as_ref().is_some_and(|init| self.diverges(init)),
                 TStmt::LetPat { init, .. } => self.diverges(init),
             };
             if diverges {
@@ -13080,7 +13374,10 @@ impl Finalize<'_> {
         for stmt in &block.stmts {
             let (breaks, diverges) = match stmt {
                 TStmt::Expr(expr) => (self.expr_breaks(expr), self.diverges(expr)),
-                TStmt::Let { init, .. } => (self.expr_breaks(init), self.diverges(init)),
+                TStmt::Let { init, .. } => match init {
+                    Some(init) => (self.expr_breaks(init), self.diverges(init)),
+                    None => (false, false),
+                },
                 TStmt::LetPat { init, otherwise, .. } => (
                     self.expr_breaks(init)
                         || otherwise.as_ref().is_some_and(|block| self.expr_breaks(block)),
@@ -13193,6 +13490,11 @@ impl Finalize<'_> {
         for stmt in &mut block.stmts {
             match stmt {
                 TStmt::Let { local, init } => {
+                    // A `let x;` has no initializer to fold: its value arrives
+                    // with an assignment, and an assignment is not a constant.
+                    self.values[*local as usize] = None;
+                    self.bools[*local as usize] = None;
+                    let Some(init) = init else { continue };
                     self.expr(init, false);
                     let known = match self.mutable[*local as usize] {
                         true => None,

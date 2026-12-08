@@ -866,13 +866,27 @@ impl Builder<'_> {
             }
             match stmt {
                 TStmt::Let { local, init } => {
-                    if let Some(from) = self.owner_place(init) {
-                        self.emit(Statement::MoveVec { from, to: Local(*local) });
-                    } else {
-                        let value = self.lower_expr(init)?;
-                        self.assign(Local(*local), Rvalue::Use(value));
-                        if owns_something(self.store, init.ty) {
-                            self.set_flag(Local(*local), true);
+                    match init {
+                        Some(init) => {
+                            if let Some(from) = self.owner_place(init) {
+                                self.emit(Statement::MoveVec { from, to: Local(*local) });
+                            } else {
+                                let value = self.lower_expr(init)?;
+                                self.assign(Local(*local), Rvalue::Use(value));
+                                if owns_something(self.store, init.ty) {
+                                    self.set_flag(Local(*local), true);
+                                }
+                            }
+                        }
+                        // `let x;`: the slot is declared and holds nothing until an
+                        // assignment stores into it. A type that owns something
+                        // needs its drop flag written down as empty here, so the
+                        // destructor runs only on the paths that assigned it.
+                        None => {
+                            let ty = self.mir.locals.get(*local as usize).copied();
+                            if ty.is_some_and(|ty| owns_something(self.store, ty)) {
+                                self.set_flag(Local(*local), false);
+                            }
                         }
                     }
                     if let Some(scope) = self.scopes.last_mut() {
