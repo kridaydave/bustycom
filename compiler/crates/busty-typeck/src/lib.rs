@@ -1495,6 +1495,13 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let Some(index) = adt.field_index(0, field) else {
+            // rustc autoderefs a user `Deref` for a field it cannot find on the
+            // wrapper; this build does not, so the surface is refused by name
+            // rather than reported as E0609 on a program rustc accepts.
+            if self.res.deref_impl(ty, false).is_some() {
+                refusal(self.diags, span, "a field read through a user `Deref`");
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_FIELD,
                 span,
@@ -2949,6 +2956,27 @@ impl<'a> Checker<'a> {
                             continue 'lookup;
                         }
                     }
+                    // A second wrapper: rustc walks as many `Deref` levels as it
+                    // needs, this build walks one. The name exists, so the surface
+                    // is what is missing — E0599 would name a method rustc finds.
+                    for mutable in [false, true] {
+                        let Some(target) = self.res.deref_impl(base_ty, mutable).map(|row| row.target) else {
+                            continue;
+                        };
+                        for second in [false, true] {
+                            let Some(beyond) = self.res.deref_impl(target, second).map(|row| row.target) else {
+                                continue;
+                            };
+                            if matches!(self.applicable_method(beyond, name, span, true), Lookup::Found(..)) {
+                                refusal(
+                                    self.diags,
+                                    name_span,
+                                    "a second dereference level through a user `Deref` (a method two wrappers deep)",
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
                     self.diags.error(
                         Code::NO_METHOD,
                         name_span,
@@ -3933,6 +3961,13 @@ impl<'a> Checker<'a> {
                         Ok((place, Ty::App(app)))
                     }
                     other => {
+                        // `*w` on a wrapper with a user `Deref`: rustc calls
+                        // `Deref::deref` and yields a place inside the target,
+                        // which this build lowers for method calls only.
+                        if self.res.deref_impl(other, false).is_some() {
+                            refusal(self.diags, expr.span, "a place use of `*w` through a user `Deref` (`&*w`, `*w = v`)");
+                            return Err(());
+                        }
                         self.diags.error(
                             Code::CANNOT_DEREF,
                             expr.span,
@@ -4112,6 +4147,10 @@ impl<'a> Checker<'a> {
             };
             let Some(adt) = self.adt(def) else { return Err(()) };
             let Some(index) = adt.field_index(0, field) else {
+                if self.res.deref_impl(self.representative(ty), false).is_some() {
+                    refusal(self.diags, place.span, "a field read through a user `Deref`");
+                    return Err(());
+                }
                 self.diags.error(
                     Code::NO_FIELD,
                     place.span,

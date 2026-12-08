@@ -442,15 +442,19 @@ impl Builder<'_> {
     /// The local a receiver is borrowed from: the place the receiver expression
     /// names, or a temporary holding its value. A `&mut self` method that writes
     /// through its receiver must be given the *place*, not a copy of it.
-    fn receiver_place(&mut self, expr: &TExpr) -> Result<Place, ()> {
+    /// A receiver as a place. The second value is a temporary this call owns
+    /// when the receiver was not a place at all: `N { .. }.get()` materialises the
+    /// value, and its glue belongs to the statement, not to the callee that only
+    /// borrowed it.
+    fn receiver_place(&mut self, expr: &TExpr) -> Result<(Place, Option<Local>), ()> {
         match &expr.kind {
-            TExprKind::Local(local) => Ok(Place { local: Local(*local), projections: Vec::new() }),
-            TExprKind::Read { place } => Ok(self.place(place)),
+            TExprKind::Local(local) => Ok((Place { local: Local(*local), projections: Vec::new() }, None)),
+            TExprKind::Read { place } => Ok((self.place(place), None)),
             _ => {
                 let value = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Use(value));
-                Ok(Place { local: temp, projections: Vec::new() })
+                Ok((Place { local: temp, projections: Vec::new() }, Some(temp)))
             }
         }
     }
@@ -673,12 +677,14 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::MethodCall { callee, receiver, autoref, args, .. } => {
+                let mut borrowed_temp: Option<Local> = None;
+                let borrowed_ty = receiver.ty;
                 let receiver = match autoref {
                     // The method takes a reference: borrow the receiver's own
                     // place, so a `&mut self` method writes through the caller's
                     // value and not through a copy of it.
                     Some(_) => {
-                        let mut place = self.receiver_place(receiver)?;
+                        let (mut place, owned) = self.receiver_place(receiver)?;
                         let referent = match receiver.ty {
                             Ty::Adt(def) => def,
                             Ty::Ref { def, .. } => def,
@@ -697,6 +703,7 @@ impl Builder<'_> {
                         let ty = Ty::Ref { def: referent, mutable: autoref.unwrap_or(false) };
                         let temp = self.temp(ty);
                         self.assign(temp, Rvalue::Borrow(place));
+                        borrowed_temp = owned;
                         Operand::Copy(temp)
                     }
                     None => self.lower_expr(receiver)?,
@@ -707,6 +714,13 @@ impl Builder<'_> {
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
+                // The callee borrowed a receiver it does not own: the value and the
+                // allocation behind it are this statement's to release.
+                if let Some(local) = borrowed_temp {
+                    if owns_something(borrowed_ty) {
+                        self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                    }
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Match { scrutinee, arms } => self.lower_match(expr, scrutinee, arms),

@@ -131,8 +131,13 @@ because they are runtime behaviour this layer deliberately does not implement:
     temporary in every block that reaches it, which this MIR does not carry. A
     temporary that lives only as an intermediate (`Box::new(x)` passed straight
     into a call that keeps it) is the callee's to free, and a temporary that is the
-    receiver of a method call is the callee's to drop under the move rules of its
-    receiver.
+    receiver of a method call is released by the call: a receiver that was not a
+    place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is dropped where the call
+    happens — once, and including the allocation behind a `Box` receiver — which is
+    earlier in the statement than rustc's. Neither this nor the base position above
+    is pinned by a corpus case: a case has to match rustc's bytes, and a divergent
+    order cannot. The divergence is this paragraph, and the shape is checked by
+    hand against rustc.
   - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
     would have to substitute inside a pointee row, which this build does not do
     yet. A **zero-sized pointee** is refused the same way, whether it is written
@@ -166,11 +171,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     header is the spelling that both compilers accept.
   - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
     `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
-    `deref` first. Field access through a user `Deref` (`w.field`) is rustc's
-    E0609 here as well — it is not lowered — and neither a *place* use of `*w`
-    (`&*w`, `&mut *w`, `*w = v`) nor a second dereference level is: both are
-    refused by name rather than guessed.
-    `Box`'s own dereference is the language's and is not a `Deref` impl.
+    `deref` first. Three shapes rustc lowers through the same impl are refused by
+    name here rather than reported as a diagnostic on a program rustc accepts:
+    field access through a user `Deref` (`w.field`, which rustc autoderefs and
+    this build does not), a *place* use of `*w` (`&*w`, `&mut *w`, `*w = v`), and
+    a second dereference level. `Box`'s own dereference is the language's and is
+    not a `Deref` impl.
   - **A by-value receiver through a box is refused** by name: moving the value on
     the heap into a `self` parameter is a dereference-and-move this build has no
     lowering for, and `Box`'s `Deref` cannot be called explicitly to fake one.
