@@ -177,6 +177,10 @@ pub enum Callee {
     /// A `println!`, lowered to a call to libc's `printf` with the format this
     /// body's string table holds at the index.
     Println(u32),
+    /// A panic: libc's `fputs` of the message this body's string table holds at
+    /// the index, to stderr, then `exit(101)`. Nothing unwinds, so the block that
+    /// holds it ends there.
+    Panic(u32),
     /// An ordinary call to another item of this crate.
     Func(DefId),
     /// A call through a function pointer the operand holds.
@@ -1181,6 +1185,17 @@ impl Builder<'_> {
                 }
             }
             TExprKind::Fmt { target, parts } => self.lower_fmt(expr, target, parts),
+            // The message goes in the body's string table, and the block ends: a
+            // panic does not come back, so what follows it in the source is not
+            // part of this block's flow.
+            TExprKind::Panic { message } => {
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(message.clone());
+                let temp = self.temp(Ty::Unit);
+                self.assign(temp, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
+                self.terminate(Terminator::Unreachable);
+                Ok(Operand::Unit)
+            }
             TExprKind::If { cond, then, otherwise } => {
                 let cond = self.lower_expr(cond)?;
                 let then_bb = self.new_block();
@@ -1983,7 +1998,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(args.iter().filter_map(operand_local));
                             match callee {
                                 Callee::Ptr(operand) | Callee::Closure(operand) => read.extend(operand_local(operand)),
-                                Callee::Println(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
+                                Callee::Println(_) | Callee::Panic(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
                             }
                         }
                         Rvalue::OptionSome(operand) => read.extend(operand_local(operand)),
