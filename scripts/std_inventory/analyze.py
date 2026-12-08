@@ -130,7 +130,8 @@ def per_item(crates):
 
 
 def summarise(counts, census, lock, unfiltered=None):
-    artifact = {f"{c['name']}-{c['version']}": c for c in census["crates"]}
+    artifact = {f"{c.get('name', '')}-{c.get('version', '')}": c for c in census["crates"]
+                if c.get("name")}
     root_key = next((k for k in artifact if k.rsplit("-", 1)[0] == "blueline"), None)
     alias = {k: ("blueline" if k == root_key else k) for k in artifact}
     crates = {k: v for k, v in counts.items() if k in alias.values()}
@@ -281,6 +282,22 @@ def summarise(counts, census, lock, unfiltered=None):
             dep_items |= set(its)
     root_only = sorted(set(root_items) - dep_items)
     flat["root_only"] = root_only
+    ring = next((c for k, c in artifact.items() if k.rsplit("-", 1)[0] == "ring"), None)
+    cctool = sorted(census.get("features", {}).get("c-toolchain", {}).get("crates", []))
+    tail_sentence = (
+        f"Levels {level_table[tail_start]['level']}-{len(level_table) - 1} add "
+        f"{sum(lv['new_items'] for lv in level_table[tail_start:])} "
+        f"items between them for {sum(lv['crates'] for lv in level_table[tail_start:])} crates — "
+        + ", ".join(f"`{n.rsplit('-', 1)[0]}`" for n in
+                    [k for lv in level_table[tail_start:] for k in
+                     sorted(k for k, v in levels.items() if v == lv["level"])])
+        + "; that tail is where \"compile the whole tree\" stops being cheap per crate and stays"
+          " small per item.") if tail_start is not None else (
+        "No dependency level holds a single crate: the tree is one flat layer of shared"
+        " dependencies, so there is no tail to name.")
+    flat["ring_lines"] = ring["lines"] if ring else 0
+    flat["cctool"] = cctool
+    flat["tail_sentence"] = tail_sentence
     prov = census.get("provenance", {})
     flat["provenance"] = {"rev": (prov.get("blueline_rev") or "")[:7],
                           "lock": (prov.get("cargo_lock_sha256") or "")[:8]}
@@ -359,7 +376,7 @@ def render(A, template):
         "| crate | what it is | why a RUSTC replacement does not cover it |",
         "|---|---|---|",
         "| `libsqlite3-sys` (behind `rusqlite`'s `bundled` feature) | the SQLite amalgamation | its `build.rs` drives `cc` over `sqlite3.c`; the Rust side is an FFI shim over `libc` |",
-        "| `ring` | the tree's cryptographic primitives — AEAD, hashes, HMAC, entropy | its `build.rs` drives `cc` and per-arch assembly; 24,940 lines of Rust on top of its own C |",
+        f"| `ring` | the tree's cryptographic primitives — AEAD, hashes, HMAC, entropy | its `build.rs` drives `cc` and per-arch assembly; {A['ring_lines']:,} lines of Rust (the census's count) on top of its own C |",
         "| `rustls`, `rustls-webpki`, `webpki-roots` | TLS 1.2/1.3 protocol, certificate verification, the trust store | pure Rust, but they are the TLS *policy*; the primitives stay `ring`. Nothing in std replaces TLS |",
         "| `rusqlite` | SQL over the bundled library | 11,849 lines of Rust bindings whose every boundary is `extern \"C\"` |",
         "| `libc`, `linux-raw-sys`, `rustix` | the syscall surface | `extern \"C\"` declarations only — no code to compile, but every `std::os::unix` item blueline uses is a wrapper over these |",
@@ -406,6 +423,10 @@ def render(A, template):
         "{{FILEEXACT}}": A["files_vs_rustc"]["exact"],
         "{{FILEMINE}}": f"{A['files_vs_rustc']['mine']:,}",
         "{{FILERUSTC}}": f"{A['files_vs_rustc']['rustc']:,}",
+        "{{RINGLINES}}": f"{A['ring_lines']:,}",
+        "{{CTOOLCOUNT}}": len(A["cctool"]),
+        "{{CTOOLLIST}}": ", ".join(f"`{c}`" for c in A["cctool"]) or "none",
+        "{{TAILSENTENCE}}": A["tail_sentence"],
         "{{WORST}}": A["files_vs_rustc"]["worst"],
         "{{WORSTMINE}}": A["files_vs_rustc"]["worst_mine"],
         "{{WORSTRUSTC}}": A["files_vs_rustc"]["worst_rustc"],
@@ -429,7 +450,7 @@ def render(A, template):
     page = template
     for k, v in repl.items():
         page = page.replace(k, str(v))
-    left = re.findall(r"\{\{[A-Za-z0-9]+\}\}", page)
+    left = re.findall(r"\{\{[A-Za-z0-9_]+\}\}", page)
     if left:
         raise ValueError(f"template placeholders left unfilled: {sorted(set(left))}")
     return page
@@ -443,7 +464,7 @@ def main():
     ap.add_argument("--lock", required=True, help="the root tree's Cargo.lock")
     ap.add_argument("--template", required=True, help="report template with {{placeholders}}")
     ap.add_argument("--out", required=True, help="JSON summary path")
-    ap.add_argument("--report", help="markdown report to write")
+    ap.add_argument("--report", help="markdown report to write (required with --check)")
     ap.add_argument("--check", action="store_true",
                     help="fail when --report's current contents differ from the rendered page")
     a = ap.parse_args()

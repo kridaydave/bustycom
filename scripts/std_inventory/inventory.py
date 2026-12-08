@@ -20,6 +20,7 @@ an inventory too small to be the tree, 3 on a wall budget that ran out.
 """
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -62,7 +63,8 @@ def stage_tree(repo, rev, work):
     tree = os.path.join(work, "tree")
     if os.path.isdir(os.path.join(tree, ".git")):
         code, head = run(["git", "-C", tree, "rev-parse", "HEAD"])
-        if code == 0 and head.strip() == rev:
+        code2, dirty = run(["git", "-C", tree, "status", "--porcelain"])
+        if code == 0 and code2 == 0 and head.strip() == rev and not dirty.strip():
             return tree
         shutil.rmtree(tree)
     if os.path.isdir(tree):
@@ -125,9 +127,6 @@ def main():
                     help="compare with the committed report, write nothing")
     ap.add_argument("--budget-s", type=int, default=1800, help="wall budget (default 1800)")
     a = ap.parse_args()
-    if a.check and not a.report:
-        print(json.dumps({"error": "--check compares a report; pass --report"}))
-        return 2
     started = time.time()
     work = os.path.expanduser(a.work)
     summary = a.summary or os.path.join(work, "summary.json")
@@ -152,7 +151,7 @@ def main():
     try:
         tree = stage_tree(prov["blueline_repo"], prov["blueline_rev"], work)
         vendor = stage_vendor(crates, work)
-    except (RuntimeError, OSError, urllib.error.URLError) as e:
+    except (RuntimeError, OSError, http.client.HTTPException, urllib.error.URLError) as e:
         print(json.dumps({"error": f"staging failed: {e}"}))
         return 2
     if time.time() - started > a.budget_s:
@@ -161,13 +160,16 @@ def main():
 
     lock = os.path.join(tree, "Cargo.lock")
     want = prov.get("cargo_lock_sha256")
-    if want:
-        with open(lock, "rb") as f:
-            got = hashlib.sha256(f.read()).hexdigest()
-        if got != want:
-            print(json.dumps({"error": "the checked-out lockfile is not the census's",
-                              "want": want, "got": got}))
-            return 2
+    if not want:
+        # the page claims the pin; a census that cannot prove one is not usable
+        print(json.dumps({"error": "the census artifact carries no cargo_lock_sha256 to bind to"}))
+        return 2
+    with open(lock, "rb") as f:
+        got = hashlib.sha256(f.read()).hexdigest()
+    if got != want:
+        print(json.dumps({"error": "the checked-out lockfile is not the census's",
+                          "want": want, "got": got}))
+        return 2
 
     counts = os.path.join(work, "counts.json")
     unfiltered = os.path.join(work, "counts-unfiltered.json")

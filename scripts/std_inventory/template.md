@@ -67,16 +67,15 @@ and is the last real gate for {{PANICGATE}} crates — `catch_unwind`, `panic::L
 
 {{levels}}
 
-Levels {{TAILFROM}}-{{LASTLEVEL}} add {{TAILITEMS}} items between them for {{TAILCRATES}} crates —
-{{TAILLIST}}; that tail is where "compile the whole tree" stops being cheap per crate and stays small
-per item.
+{{TAILSENTENCE}}
 
 ## 5. What no RUSTC replacement covers
 
 {{CFFI}}
 
-`libsqlite3-sys` and `ring` are the only two crates that drive a C compiler. The compatibility
-census counts `extern "C"` in {{FFICRATES}} — {{FOREIGN}} foreign functions — and that count is a
+The compatibility census records a C compiler in {{CTOOLCOUNT}} crates — {{CTOOLLIST}} — and those
+are the only units with C in them. It counts `extern "C"` in {{FFICRATES}} — {{FOREIGN}} foreign
+functions — and that count is a
 lower bound rather than a ceiling: `rustix` and `linux-raw-sys` reach the same syscalls through
 `macro_rules!`-generated blocks the syntax census does not enter. The tree's TLS is `rustls` +
 `rustls-webpki` + `webpki-roots` as policy and `ring` as the primitive implementation — nothing in
@@ -96,10 +95,12 @@ the code, because over-counting is recoverable and a silently dropped `use` is n
 expansion plus qualified-path matching. Item keys truncate after the first upper-cased segment, so
 `std::collections::HashMap::new` is `std::collections::HashMap` and `std::mem::swap` keeps its full
 path; a glob import counts as its module. Groups are prefix rules over those keys with a handful of
-explicit overrides, and that taxonomy is the page's one soft edge: it moves which stage a group ships
-in and therefore the coverage column of §4, and it decides which floor a "cheapest next item" claim
-is measured from. It never moves a reference count, but §1's rows and §4's ordering are a judgement
-built on mechanical counts, not a measurement of their own.
+explicit overrides, and that taxonomy is the page's one soft edge. It never moves a reference count,
+but it moves three things a reader should not mistake for measurement: which stage a group ships in
+(§4's coverage column), how many items a floor contains, and therefore which items are *candidates*
+at that floor. `core::ptr::eq` is a candidate for "cheapest unblocking item" only because `core::ptr`
+is filed under `ffi` and ships at stage 6; file it with the functions in `mem/slice/str/num` and that
+answer changes. §1's rows and §4's ordering are a judgement built on mechanical counts.
 
 The module walk is measured against rustc itself: the compatibility census records how many `.rs`
 files each unit read, and this scan reaches {{FILEMINE}} of those {{FILERUSTC}} files

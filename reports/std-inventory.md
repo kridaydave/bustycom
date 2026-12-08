@@ -224,22 +224,21 @@ and is the last real gate for 13 crates — `catch_unwind`, `panic::Location`, `
 | 16 | 1 | 8 | 536 | `ureq-2.12.1` |
 | 17 | 1 | 20 | 556 | `blueline-0.4.0` |
 
-Levels 10-17 add 35 items between them for 8 crates —
-`icu_provider`, `icu_properties`, `icu_normalizer`, `idna_adapter`, `idna`, `url`, `ureq`, `blueline`; that tail is where "compile the whole tree" stops being cheap per crate and stays small
-per item.
+Levels 10-17 add 35 items between them for 8 crates — `icu_provider`, `icu_properties`, `icu_normalizer`, `idna_adapter`, `idna`, `url`, `ureq`, `blueline`; that tail is where "compile the whole tree" stops being cheap per crate and stays small per item.
 
 ## 5. What no RUSTC replacement covers
 
 | crate | what it is | why a RUSTC replacement does not cover it |
 |---|---|---|
 | `libsqlite3-sys` (behind `rusqlite`'s `bundled` feature) | the SQLite amalgamation | its `build.rs` drives `cc` over `sqlite3.c`; the Rust side is an FFI shim over `libc` |
-| `ring` | the tree's cryptographic primitives — AEAD, hashes, HMAC, entropy | its `build.rs` drives `cc` and per-arch assembly; 24,940 lines of Rust on top of its own C |
+| `ring` | the tree's cryptographic primitives — AEAD, hashes, HMAC, entropy | its `build.rs` drives `cc` and per-arch assembly; 24,940 lines of Rust (the census's count) on top of its own C |
 | `rustls`, `rustls-webpki`, `webpki-roots` | TLS 1.2/1.3 protocol, certificate verification, the trust store | pure Rust, but they are the TLS *policy*; the primitives stay `ring`. Nothing in std replaces TLS |
 | `rusqlite` | SQL over the bundled library | 11,849 lines of Rust bindings whose every boundary is `extern "C"` |
 | `libc`, `linux-raw-sys`, `rustix` | the syscall surface | `extern "C"` declarations only — no code to compile, but every `std::os::unix` item blueline uses is a wrapper over these |
 
-`libsqlite3-sys` and `ring` are the only two crates that drive a C compiler. The compatibility
-census counts `extern "C"` in `find-msvc-tools`, `getrandom`, `libc`, `libsqlite3-sys`, `ring`, `rusqlite` — 1,095 foreign functions — and that count is a
+The compatibility census records a C compiler in 2 crates — `libsqlite3-sys`, `ring` — and those
+are the only units with C in them. It counts `extern "C"` in `find-msvc-tools`, `getrandom`, `libc`, `libsqlite3-sys`, `ring`, `rusqlite` — 1,095 foreign
+functions — and that count is a
 lower bound rather than a ceiling: `rustix` and `linux-raw-sys` reach the same syscalls through
 `macro_rules!`-generated blocks the syntax census does not enter. The tree's TLS is `rustls` +
 `rustls-webpki` + `webpki-roots` as policy and `ring` as the primitive implementation — nothing in
@@ -259,10 +258,12 @@ the code, because over-counting is recoverable and a silently dropped `use` is n
 expansion plus qualified-path matching. Item keys truncate after the first upper-cased segment, so
 `std::collections::HashMap::new` is `std::collections::HashMap` and `std::mem::swap` keeps its full
 path; a glob import counts as its module. Groups are prefix rules over those keys with a handful of
-explicit overrides, and that taxonomy is the page's one soft edge: it moves which stage a group ships
-in and therefore the coverage column of §4, and it decides which floor a "cheapest next item" claim
-is measured from. It never moves a reference count, but §1's rows and §4's ordering are a judgement
-built on mechanical counts, not a measurement of their own.
+explicit overrides, and that taxonomy is the page's one soft edge. It never moves a reference count,
+but it moves three things a reader should not mistake for measurement: which stage a group ships in
+(§4's coverage column), how many items a floor contains, and therefore which items are *candidates*
+at that floor. `core::ptr::eq` is a candidate for "cheapest unblocking item" only because `core::ptr`
+is filed under `ffi` and ships at stage 6; file it with the functions in `mem/slice/str/num` and that
+answer changes. §1's rows and §4's ordering are a judgement built on mechanical counts.
 
 The module walk is measured against rustc itself: the compatibility census records how many `.rs`
 files each unit read, and this scan reaches 1,554 of those 1,643 files

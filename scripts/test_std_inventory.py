@@ -126,6 +126,26 @@ class Gates(unittest.TestCase):
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
             self.assertIn("--unfiltered", p.stdout)
 
+    def test_a_matching_but_small_inventory_fails(self):
+        # every count here is consistent with the census, so only the size floor
+        # can reject it; that is the guard a gutted tree must trip.
+        with tempfile.TemporaryDirectory() as root:
+            counts, census, lock = fixture(root)
+            with open(counts) as f:
+                small = json.load(f)
+            keep = [k for k in small if k == "blueline"] + [k for k in small if k != "blueline"][:2]
+            small = {k: small[k] for k in keep}
+            for k, v in small.items():
+                if k != "blueline":
+                    v["items"] = {"std::mem::tiny": 1}
+            with open(counts, "w") as f:
+                json.dump(small, f)
+            with open(os.path.join(root, "counts-unfiltered.json"), "w") as f:
+                json.dump(small, f)
+            p = run(root, counts, census, lock, os.path.join(root, "r.md"), False)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("too small", p.stdout)
+
     def test_empty_inventory_fails(self):
         with tempfile.TemporaryDirectory() as root:
             counts, census, lock = fixture(root)
@@ -178,6 +198,15 @@ class Extractor(unittest.TestCase):
     def test_glob_counts_as_its_module(self):
         out, _ = self.scan({"src/lib.rs": "use std::net::*;\n"})
         self.assertEqual(sorted(out["imports"]), ["std::net"])
+
+    def test_a_mod_on_the_same_line_as_its_attribute_is_seen(self):
+        out, _ = self.scan({
+            "src/lib.rs": '#[cfg(unix)] mod lin;\n#[cfg(target_os = "windows")] mod win;\n',
+            "src/lin.rs": "pub fn b() { let _ = std::fs::read(\"x\"); }\n",
+            "src/win.rs": "pub fn c() { let _ = std::fs::write(\"x\", b\"\"); }\n",
+        })
+        self.assertEqual(out["files"], 2)
+        self.assertEqual(sorted(out["items"]), ["std::fs::read"])
 
     def test_path_attribute_routes_a_module(self):
         # The literal is blanked before the walk, so a #[path] that is read back
