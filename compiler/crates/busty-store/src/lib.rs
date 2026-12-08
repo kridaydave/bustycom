@@ -314,6 +314,12 @@ pub enum Intrinsic {
     /// `process::exit(code)`: flush this process's own streams and end it with
     /// the caller's status, which is not a panic's.
     ProcessExit,
+    /// `Formatter`-internal: flush a one-shot sink and release it — its bytes go
+    /// out, then its buffer and the sink itself go back to the allocator. The
+    /// print macros open a sink per call, so without this every `println!` leaks
+    /// one 32-byte block (and whatever its buffer grew to). It sits last so that
+    /// no existing variant's discriminant moves.
+    Close,
 }
 
 impl Intrinsic {
@@ -409,6 +415,7 @@ impl Intrinsic {
             62 => Intrinsic::CommandStatus,
             63 => Intrinsic::CommandEnvRemove,
             64 => Intrinsic::ProcessExit,
+            65 => Intrinsic::Close,
             _ => return None,
         })
     }
@@ -1591,6 +1598,17 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(store.strings.get(a), Some("core"));
         assert_eq!(store.counts().strings, 1);
+    }
+
+    #[test]
+    fn every_intrinsic_code_round_trips() {
+        let mut code = 0u8;
+        loop {
+            let Some(intrinsic) = Intrinsic::from_code(code) else { break };
+            assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
+            code += 1;
+        }
+        assert_eq!(code, 66, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
