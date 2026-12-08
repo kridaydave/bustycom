@@ -461,8 +461,11 @@ impl Builder {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::IndexAssign { base, index, value } => {
-                let index = self.lower_expr(index)?;
+                // An assignment evaluates its value before the place it writes,
+                // so an index with an effect runs after the value's, as rustc's
+                // does.
                 let value = self.lower_expr(value)?;
+                let index = self.lower_expr(index)?;
                 self.emit(Statement::StoreIndex { base: self.place(base), index, value });
                 Ok(Operand::Unit)
             }

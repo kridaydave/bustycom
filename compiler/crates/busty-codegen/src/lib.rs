@@ -721,33 +721,69 @@ impl LlvmBackend {
                         let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
                         ir.push_str(&format!("  store i64 {len}, ptr %l{}\n", dest.0));
                     }
+                    // An array is filled element by element straight into the
+                    // local that holds it. An `insertvalue` chain would name the
+                    // whole array type once per element and make the IR quadratic in
+                    // the length, which a `[0; 10000]` shows as minutes of codegen.
                     Rvalue::ArrayLiteral(elements) => {
-                        let array_ty = item.llvm(dest_ty);
-                        let mut current = "undef".to_owned();
+                        let Ty::Array { elem, .. } = dest_ty else {
+                            return Err("an array literal into a value that is not an array".to_owned());
+                        };
+                        let elem_ty = item.llvm(elem.ty());
+                        let base = temps.next();
+                        ir.push_str(&format!(
+                            "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
+                            item.llvm(dest_ty),
+                            dest.0
+                        ));
                         for (index, element) in elements.iter().enumerate() {
-                            let (value, ty) = value_of(item, element, &mut temps, &mut ir)?;
-                            let temp = temps.next();
+                            let (value, _) = value_of(item, element, &mut temps, &mut ir)?;
+                            let slot = temps.next();
                             ir.push_str(&format!(
-                                "  %{temp} = insertvalue {array_ty} {current}, {} {value}, {index}\n",
-                                item.llvm(ty)
+                                "  %{slot} = getelementptr {elem_ty}, ptr %{base}, i64 {index}\n"
                             ));
-                            current = format!("%{temp}");
+                            ir.push_str(&format!("  store {elem_ty} {value}, ptr %{slot}\n"));
                         }
-                        ir.push_str(&format!("  store {array_ty} {current}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::ArrayRepeat { value, len } => {
-                        let array_ty = item.llvm(dest_ty);
-                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        let mut current = "undef".to_owned();
-                        for index in 0..*len {
-                            let temp = temps.next();
-                            ir.push_str(&format!(
-                                "  %{temp} = insertvalue {array_ty} {current}, {} {value}, {index}\n",
-                                item.llvm(ty)
-                            ));
-                            current = format!("%{temp}");
-                        }
-                        ir.push_str(&format!("  store {array_ty} {current}, ptr %l{}\n", dest.0));
+                        let Ty::Array { elem, .. } = dest_ty else {
+                            return Err("a repeat into a value that is not an array".to_owned());
+                        };
+                        let elem_ty = item.llvm(elem.ty());
+                        let (value, _) = value_of(item, value, &mut temps, &mut ir)?;
+                        let base = temps.next();
+                        ir.push_str(&format!(
+                            "  %{base} = getelementptr inbounds {}, ptr %l{}, i64 0, i64 0\n",
+                            item.llvm(dest_ty),
+                            dest.0
+                        ));
+                        // One store per element in a loop, not `len` instructions:
+                        // the value is the same one every turn, and the length is the
+                        // type's. The counter is a stack slot rather than a `phi`
+                        // because a statement before this one may have left the block
+                        // in the middle of a bounds check, so this block's own label is
+                        // not the predecessor.
+                        let counter = temps.next();
+                        ir.push_str(&format!("  %{counter} = alloca i64\n"));
+                        ir.push_str(&format!("  store i64 0, ptr %{counter}\n"));
+                        let head = temps.next();
+                        let slot = temps.next();
+                        let next = temps.next();
+                        let more = temps.next();
+                        let done = temps.next();
+                        ir.push_str(&format!("  br label %{head}\n"));
+                        ir.push_str(&format!("{head}:\n"));
+                        ir.push_str(&format!("  %{slot} = load i64, ptr %{counter}\n"));
+                        let address = temps.next();
+                        ir.push_str(&format!(
+                            "  %{address} = getelementptr {elem_ty}, ptr %{base}, i64 %{slot}\n"
+                        ));
+                        ir.push_str(&format!("  store {elem_ty} {value}, ptr %{address}\n"));
+                        ir.push_str(&format!("  %{next} = add i64 %{slot}, 1\n"));
+                        ir.push_str(&format!("  store i64 %{next}, ptr %{counter}\n"));
+                        ir.push_str(&format!("  %{more} = icmp ult i64 %{next}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{more}, label %{head}, label %{done}\n"));
+                        ir.push_str(&format!("{done}:\n"));
                     }
                     Rvalue::MakeSlice { place, .. } => {
                         let (data, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;

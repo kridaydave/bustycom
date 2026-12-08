@@ -109,3 +109,6 @@ mut_borrow_immutable.rs	E0596	cannot borrow `a` as mutable, as it is not declare
 struct_repeat.rs	E0277	the trait bound `Point: Copy` is not satisfied
 write_through_shared_field.rs	E0594	which is behind a `&` reference
 mut_field_through_shared.rs	E0596	as it is behind a `&` reference
+array_too_long.rs	BUSTY002	a repeat longer than
+array_type_too_long.rs	BUSTY002	an array longer than
+borrow_of_indexed_place.rs	BUSTY002	a borrow of an indexed place

@@ -54,7 +54,7 @@ comparison. Neither is a discovery.
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
-| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the words it writes to stderr are rustc's too, but no rig compares stderr) |
+| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's (the panic line around it is this build's, and no rig compares stderr), but no rig compares stderr) |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -123,9 +123,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits
   the run-time check for every index, constant or not, so that program builds and
-  panics when it runs. The same holds for a constant subslice end. It is one
-  program where a build that rustc refuses succeeds here, and it is named here
-  rather than left to be discovered.
+  panics when it runs. It is the one place an index's constant end moves a
+  refusal to a run time: a constant *subslice* end (`&a[0..5]`) is a run-time
+  panic in rustc too, so there the two agree.
 - **Arrays and slices: what is a type and what is not.** `[T; N]` and `&[T]` /
   `&mut [T]` are types; a borrow of an array (`&arr`) *is* a `&[T]` here, so
   `&[T; N]` is not a type of its own — a `let` annotation or a parameter of that
@@ -138,7 +138,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   *zero-sized* struct are refused by name, because
   `Ty` carries an element without indirection and a `[N x void]` is not a type
   anything lays out. An array's length must be an integer literal: `[T; LEN]`
-  naming a constant is refused rather than folded. A `&[T]` is a field or a
+  naming a constant is refused rather than folded. It must also be at most
+  1048576 elements (`refusals/array_too_long.rs`, and the same bound through a
+  type in `refusals/array_type_too_long.rs`): every local is a stack slot here, so
+  an array's bytes are stack bytes, and rustc accepts a longer one. Within the
+  bound the length costs codegen nothing — the array is filled in a loop, not one
+  instruction per element. A `&[T]` is a field or a
   return type only where a reference is (`E0106` for the field, because rustc
   wants a lifetime there too), so a slice cannot outlive its array.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
@@ -164,10 +169,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
   a field of an indexed value (`ps[0].x = 5`) is refused the same way
   (`refusals/indexed_field_assign.rs`), because a place here projects through
-  fields and arrays, not through both at once. A non-`Copy` struct read out of an
+  fields and arrays, not through both at once, and a *borrow* of an element
+  (`&ps[0]`, `&mut a[0]`) is refused the same way
+  (`refusals/borrow_of_indexed_place.rs`) where rustc reads the element through
+  the borrow: borrow the array and index through the slice instead. A non-`Copy`
+  struct read out of an
   array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
-  one out, and an index of a typed `i32` (`a[k]` with `k: i32`) reports `E0308`
-  where rustc reports `E0277`, so a refusal row cannot carry rustc's code for it.
+  one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with
+  `k: i32`) reports `E0308` where rustc reports `E0277`, so a refusal row cannot
+  carry rustc's code for it.
 - **Optimisation and codegen shape.** Every item is one module assembled by a
   system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
   whose result depends on optimiser behaviour (uninitialised reads, pointer

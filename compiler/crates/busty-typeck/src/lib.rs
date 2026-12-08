@@ -2310,14 +2310,6 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// A place, with its projections and its type. `write` says whether the use
-    /// writes (an assignment or a `&mut` borrow), which is what decides the
-    /// mutability of the root binding and of every reference walked through.
-    /// The element type of an expression that will sit inside an array or a slice.
-    /// An unsuffixed literal stays an open variable here, the way rustc leaves it
-    /// open: `let mut buf = [0; 4]; buf[i] = i * 3;` settles the element on `usize`
-    /// from the write, and a fallback applied at the literal would have made it
-    /// `i32` and refused that program.
     /// Why an expression cannot be an array's element, for a refusal that names
     /// the actual problem rather than every element rule at once.
     fn element_refusal(&mut self, ty: Ty) -> &'static str {
@@ -2329,6 +2321,11 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The element type of an expression that will sit inside an array or a slice.
+    /// An unsuffixed literal stays an open variable here, the way rustc leaves it
+    /// open: `let mut buf = [0; 4]; buf[i] = i * 3;` settles the element on `usize`
+    /// from the write, and a fallback applied at the literal would have made it
+    /// `i32` and refused that program.
     fn element_of(&mut self, ty: Ty) -> Option<ElemTy> {
         let elem = ElemTy::of(self.representative(ty))?;
         // A zero-sized struct has no byte for an element to occupy, and `[3 x
@@ -3686,7 +3683,13 @@ impl<'a> Checker<'a> {
                 // `&make()`, and that rule is part of the borrow checker this build
                 // does not have, so the shape is refused by name.
                 if !self.is_place(inner) {
-                    refusal(self.diags, span, "a borrow of a temporary (the temporary-lifetime rule)");
+                    let what = match &inner.kind {
+                        ExprKind::Index { index, .. } if !matches!(index.kind, ExprKind::Range { .. }) => {
+                            "a borrow of an indexed place (`&a[i]`, `&mut a[i]`)"
+                        }
+                        _ => "a borrow of a temporary (the temporary-lifetime rule)",
+                    };
+                    refusal(self.diags, span, what);
                     return Err(());
                 }
                 let (place, ty) = self.check_place(inner)?;
@@ -3755,6 +3758,14 @@ impl<'a> Checker<'a> {
                 };
                 if *count < 0 {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
+                    return Err(());
+                }
+                if *count as u64 > busty_store::MAX_ARRAY_LEN {
+                    refusal(
+                        self.diags,
+                        *len_span,
+                        &format!("a repeat longer than {} elements (an array is a stack slot in this build)", busty_store::MAX_ARRAY_LEN),
+                    );
                     return Err(());
                 }
                 let element = match expected.map(|ty| self.representative(ty)) {

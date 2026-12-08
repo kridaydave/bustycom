@@ -114,6 +114,12 @@ pub struct BodyData {
     pub stmts: u32,
 }
 
+/// The longest array this build will lay out. Every local is a stack slot, so an
+/// array's bytes are stack bytes: a million elements of an eight-byte value is
+/// already the whole frame this build gives a function. rustc accepts longer ones,
+/// which is why `compiler/corpus/README.md` names the bound.
+pub const MAX_ARRAY_LEN: u64 = 1 << 20;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TyKind {
     Bool,
