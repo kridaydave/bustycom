@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — thirty-four programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-five programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -57,6 +57,7 @@ comparison. Neither is a discovery.
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
+| `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 and nothing on stdout |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -248,6 +249,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   convention held by review, not a gate; `p31_index_panic` and
   `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
   compare.
+- **Panic messages carry no values.** A failed `assert_eq!` here writes
+  `assertion \`left == right\` failed` to stderr, where rustc writes the same line
+  and then the two operands under it (`left: 2`, `right: 3`). Formatting an
+  arbitrary operand into a panic is the formatter's job, and this build's panics
+  are static strings: `assert!(cond, "message")` takes a literal message and a
+  format with arguments is refused by name at expansion. `p33_assert` compares what
+  the rig can compare — stdout and the exit status 101.
 - **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits
@@ -396,20 +404,32 @@ because they are runtime behaviour this layer deliberately does not implement:
   that does both is refused by both compilers under one code or the other.
   What is *not* implemented, each refused by name
   under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
-  importing an enum variant (`use E::V`), a name imported from another crate
-  (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
-  `#[path]`/`#[cfg]` on a `mod` — any attribute on a `mod` or on a `use`, and any
-  non-doc inner attribute of a crate root — an inner attribute in a module file, and
-  a macro path that starts with `::` (`::println!("x")`, which rustc answers with
-  `E0433` because it names an external crate). An import from another crate is
-  refused by name when it is written `use std::fmt;`; written as a global path
-  (`use ::std::fmt;`) it is an unresolved import, `E0432`, because the global path
-  names a crate this build does not read. A path
-  *through* a crate — in expression position (`std::process::exit(0)`) or in a type
-  (`fn f(x: std::string::String)`) — is a different case: it fails as an unresolved
-  path with rustc's `E0433`, where rustc resolves the sysroot crate. That is a
-  divergence the corpus avoids by keeping to this crate's own items, and it is the
-  shape the metadata reader closes. A `mod` nested more than 64 levels deep is
+  importing an enum variant (`use E::V`), `pub(in path)`, `#[path]` on a `mod`
+  (which moves the file the module is read from), an item of `core`/`std` the floor
+  has not built yet (`use core::mem::MaybeUninit;`, refused with the full path), an
+  attribute this build cannot honour (`#[no_mangle]`, `#[repr(packed)]`,
+  `#[global_allocator]`, and every name nobody classified), and a macro path that
+  starts with `::` (`::println!("x")`, which rustc answers with `E0433` because it
+  names an external crate). Attributes are judged one at a time and the rule is what
+  each decides: `#[repr(C)]`/`#[repr(transparent)]` on a struct are honoured (its
+  fields are laid out in declaration order with their natural alignment, which is
+  C's layout), a lint level, `#[inline]`, `#[doc]`, `#[rustfmt::skip]`,
+  `#[must_use]`, `#[deprecated]` and the test metadata are accepted and reported as
+  warnings naming what they decided that this build does not, and `#[cfg]`/
+  `#[cfg_attr]` are *evaluated* against the target's cfgs (`unix`,
+  `target_pointer_width = "64"`, …) plus every `--cfg` the invocation passes (so
+  cargo's `feature = "…"` gates select the same items rustc selects). A non-doc
+  inner attribute of a crate root is judged the same way per attribute, and an
+  inner attribute in a module file is accepted and reported. `use core::…` and
+  `use std::…` resolve against the modules the compiler ships (`core::fmt`,
+  `core::mem`, `std::io`, … — the floor is a table in `busty-resolve`): a module in
+  that table resolves, and an item inside it is refused under `BUSTY002` until the
+  phase that implements it registers it. A path *through* a crate in expression or
+  type position (`std::process::exit(0)`, `fn f(x: std::string::String)`) resolves
+  the same way, so a missing item there names the path it could not find. What is
+  still a divergence is the *item* surface: this build compiles one crate and reads
+  no dependency's metadata, so a path whose item the floor does not have is refused
+  where rustc resolves the sysroot crate. A `mod` nested more than 64 levels deep is
   refused under `BUSTY002` where rustc builds it: the crate root is level 0, every
   file a `mod` loads adds a level, and every inline `mod` adds one too. It is a depth
   and not a count: seventy modules beside the root build, a chain of 65 files builds

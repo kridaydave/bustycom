@@ -300,6 +300,10 @@ pub struct InstRow {
 
 pub struct Resolution {
     pub modules: ModuleTree,
+    /// The shipped `core`/`std` modules, by id: the crates this compiler *is*, as
+    /// opposed to the crate it compiles. A crate's own `core` or `std` module
+    /// shadows them, the way a crate's own `Vec` shadows the builtin.
+    pub floor: Vec<ModuleId>,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
     /// Every function's signature, keyed by def — templates included, and every
@@ -359,6 +363,23 @@ pub struct Resolution {
 impl Resolution {
     fn module(&self, id: ModuleId) -> &Module {
         &self.modules.modules[id as usize]
+    }
+
+    /// The shipped `core`/`std` root a first path segment names. The crate's own
+    /// module of that name wins, which is why this is only consulted after a
+    /// lookup in the crate has failed.
+    pub fn floor_root(&self, name: &str) -> Option<ModuleId> {
+        self.floor.iter().copied().find(|id| self.modules.modules[*id as usize].name == name)
+    }
+
+    /// Whether a module is one the compiler ships rather than one the crate
+    /// declares: a name missing inside it is a surface this build has not built
+    /// yet, not a typo in the crate.
+    pub fn is_floor(&self, module: ModuleId) -> bool {
+        self.floor.iter().any(|root| {
+            *root == module
+                || self.modules.modules[*root as usize].children.iter().any(|child| child.module == module)
+        })
     }
 
     /// The module an item was declared in. An item this table does not know (a
@@ -562,6 +583,15 @@ impl Resolution {
                 }
             }
             _ => {}
+        }
+        if consumed == 0 && self.child(store, module, &segments[0]).is_none() {
+            // A first segment that names no module here may name a crate this
+            // compiler ships: `core` and `std` are resolved from the floor rather
+            // than from metadata this build does not read.
+            if let Some(root) = self.floor_root(&segments[0]) {
+                module = root;
+                consumed = 1;
+            }
         }
         let _ = store;
         Ok((module, consumed))
@@ -1613,6 +1643,78 @@ fn register_module(
     Some(id)
 }
 
+/// The modules of `core` this build ships as a floor.
+///
+/// This build resolves its own crate and reads no dependency's metadata, so a
+/// `use core::…` cannot be answered from a real crate. What it *can* answer is
+/// what the compiler itself implements, and the surface is named here one module
+/// at a time: a module in this list is a path a crate may import, and its items
+/// exist once the phase that implements them registers them (the driver's
+/// `core::fmt` floor is the first). `handoffs/std-inventory/std-inventory.md`
+/// counts what the target tree actually reaches for.
+///
+/// A crate that declares its own `core` module shadows this table, the way a
+/// crate's own `Vec` shadows the builtin.
+const CORE_FLOOR: &[&str] = &[
+    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
+    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
+    "sync", "task", "vec",
+];
+
+/// The modules of `std` this build ships. `std` re-exports every `core` module
+/// and adds the host surface, so the list is `core`'s plus the rest — but each
+/// name is still a module of its own here, because this build has no re-export of
+/// a whole module to give it.
+const STD_FLOOR: &[&str] = &[
+    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
+    "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
+    "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
+    "thread", "time", "vec",
+];
+
+/// Register the shipped `core` and `std` modules.
+///
+/// They hang off the crate root as *parents* without being entries in its
+/// children: a path whose first segment names no module in this crate falls back
+/// to them, so `mod core` in the crate being compiled still means the crate's own
+/// module, and `use core::fmt;` in that crate still means the shipped floor when
+/// there is no such module. Nothing here claims an item: a floor module with no
+/// items answers `use core::mem;` and refuses `core::mem::size_of` by name.
+fn register_floor(store: &mut Store, res: &mut Resolution) {
+    for (root_name, children) in [("core", CORE_FLOOR), ("std", STD_FLOOR)] {
+        if res.module(CRATE_ROOT).children.iter().any(|child| res.modules.modules[child.module as usize].name == root_name) {
+            // The crate (or a splice beside it) declared this crate itself: its
+            // module is the one a path here means.
+            continue;
+        }
+        let root = push_floor_module(res, root_name);
+        for name in children {
+            let child = push_floor_module(res, name);
+            res.modules.modules[root as usize].children.push(Child {
+                name: store.intern_str(name),
+                module: child,
+                vis: Vis::Public,
+                imported: false,
+            });
+        }
+        res.floor.push(root);
+    }
+}
+
+fn push_floor_module(res: &mut Resolution, name: &str) -> ModuleId {
+    let id = res.modules.modules.len() as ModuleId;
+    res.modules.modules.push(Module {
+        def: None,
+        parent: Some(CRATE_ROOT),
+        name: name.to_owned(),
+        values: Vec::new(),
+        types: Vec::new(),
+        children: Vec::new(),
+        imports: Vec::new(),
+    });
+    id
+}
+
 fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     let written: Vec<(ModuleId, Vis, UseLeaf)> = res
         .modules
@@ -1838,6 +1940,19 @@ fn resolve_leaf(
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
+    if res.is_floor(module) {
+        // The module is one this compiler ships and the item is one it has not
+        // built: refused by name, so the next crate's first blocker says which
+        // item the compiler is missing rather than "unresolved import".
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "an import of `{}` is not implemented in this build: `{}` ships as a module and nothing in it is built yet",
+                written.join("::"),
+                res.module_name(module)
+            ),
+        });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
@@ -1894,6 +2009,19 @@ fn leaf_modules(
                         written[0]
                     ),
                 });
+            }
+            // A path that runs into a shipped module is a surface this build has
+            // not built yet, not a name the crate mistyped: said so by the full
+            // path rather than as an unresolved import rustc would accept.
+            None if res.is_floor(module) => {
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "an import of `{}` is not implemented in this build: `{}` ships as a module and its items are not built yet",
+                        written.join("::"),
+                        res.module_name(module)
+                    ),
+                })
             }
             None => {
                 return Err(PathError {
@@ -2204,7 +2332,9 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                     }
                     match honoured {
                         true => Verdict::Honoured,
-                        false => Verdict::Refused("this layout (a packed field, an explicit alignment or a tag type)",),
+                        false => Verdict::Refused(
+                            "this layout: a struct's fields are laid out in declaration order with their natural alignment, so a packed field or an explicit alignment would be a different type",
+                        ),
                     }
                 }
                 _ => Verdict::Refused("a `#[repr]` on this item: this build sets enum and function layout itself"),
@@ -2287,6 +2417,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             children: Vec::new(),
             imports: Vec::new(),
         }] },
+        floor: Vec::new(),
         main: None,
         sigs: Vec::new(),
         adts: Vec::new(),
@@ -2353,6 +2484,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span)> = Vec::new();
     let mut def: DefId = 0;
+    register_floor(store, &mut res);
     register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, diags);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved

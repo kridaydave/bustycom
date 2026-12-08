@@ -268,6 +268,8 @@ pub enum TExprKind {
     /// this compiler calls with, which is where each argument's specifier is
     /// known.
     Print { format: String, args: Vec<TExpr> },
+    /// A panic: the message is the text the program prints before it exits 101.
+    Panic { message: String },
 }
 
 /// One place a closure's environment is built from: a local of the creating body,
@@ -466,6 +468,8 @@ fn shift_expr(expr: &mut TExpr) {
             }
         }
         TExprKind::Print { args, .. } => args.iter_mut().for_each(shift_expr),
+        // A panic has no operand a type reaches: its message is static text.
+        TExprKind::Panic { .. } => {}
         TExprKind::Closure { captures, .. } => {
             for init in captures.iter_mut() {
                 shift_local(&mut init.local);
@@ -6275,6 +6279,11 @@ impl<'a> Checker<'a> {
                 }
                 (Ty::Unit, TExprKind::Print { format: format.clone(), args: checked })
             }
+            // A panic is `()`: the branch that holds it has one type, which is what
+            // lets `if !cond { panic!(…) }` stand as a statement. The program does
+            // not continue past it, and nothing after it can be reached — the MIR
+            // says so with a block that ends there.
+            ExprKind::Panic { message } => (Ty::Unit, TExprKind::Panic { message: message.clone() }),
             ExprKind::Macro { path, .. } => {
                 // Expansion owns macros: one that reached the checker is this
                 // compiler's own bug, not a construct.
@@ -7122,6 +7131,7 @@ impl Finalize<'_> {
                     self.expr(value, false);
                 }
             }
+            TExprKind::Panic { .. } => {}
             TExprKind::Print { format, args } => {
                 for arg in args.iter_mut() {
                     self.expr(arg, false);

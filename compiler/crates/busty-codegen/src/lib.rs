@@ -531,6 +531,9 @@ impl LlvmBackend {
         // signature, because that is what the call passes.
         let mut declares = String::new();
         let mut needs_printf = false;
+        // A panic writes its message to stderr and exits 101: `fputs`, so a message
+        // carrying a `%` is printed rather than read as a format.
+        let mut needs_panic_message = false;
         // A `bool` printed with `{}` becomes `%s` of one of two constants, so the
         // module carries them when any argument is a bool.
         let needs_bool_words = item.mir.blocks.iter().any(|block| {
@@ -573,6 +576,7 @@ impl LlvmBackend {
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
+                    Callee::Panic(_) => needs_panic_message = true,
                     // A recursive call needs no declaration: this module is where
                     // the callee is defined.
                     Callee::Func(def) if *def != item.def && !declared.contains(def) => {
@@ -630,7 +634,7 @@ impl LlvmBackend {
                         let mut all: Vec<&Operand> = args.iter().collect();
                         match callee {
                             Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
-                            Callee::Println(_) | Callee::Func(_) => {}
+                            Callee::Println(_) | Callee::Panic(_) | Callee::Func(_) => {}
                         }
                         all
                     }
@@ -687,6 +691,14 @@ impl LlvmBackend {
         }
         if needs_printf {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
+        }
+        if needs_panic_message {
+            // The same globals the runtime checks use: libc's stderr, a byte
+            // writer that does not read a `%` in the message as a specifier, and
+            // the exit that carries rustc's panic status.
+            declares.push_str("@stderr = external global ptr\n");
+            declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+            declares.push_str("declare void @exit(i32)\n");
         }
         if needs_allocator {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
@@ -1223,6 +1235,24 @@ impl LlvmBackend {
                     Rvalue::Call { callee, args } => {
                         let mut rendered = Vec::with_capacity(args.len());
                         match callee {
+                            // The message is static text: the body's string table
+                            // holds it, and `fputs` writes it to stderr byte for
+                            // byte before the process ends with rustc's status.
+                            Callee::Panic(index) => {
+                                let message = temps.next();
+                                let errors = temps.next();
+                                let written = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{message} = getelementptr inbounds i8, ptr @.str.{index}, i64 0\n"
+                                ));
+                                ir.push_str(&format!("  %{errors} = load ptr, ptr @stderr\n"));
+                                ir.push_str(&format!(
+                                    "  %{written} = call i32 @fputs(ptr noundef %{message}, ptr noundef %{errors})\n"
+                                ));
+                                // The block's own terminator is the `unreachable`
+                                // the MIR put after this statement.
+                                ir.push_str("  call void @exit(i32 101)\n");
+                            }
                             Callee::Println(_) => {
                                 let mut pointer = None;
                                 for arg in args {

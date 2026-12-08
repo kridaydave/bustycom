@@ -852,6 +852,12 @@ pub enum ExprKind {
     /// `println!` after expansion: the format string with `{}` placeholders and
     /// one argument per placeholder.
     Print { format: String, args: Vec<ExprTree> },
+    /// A panic after expansion: `panic!("…")`, and the failing branch of an
+    /// `assert!`/`assert_eq!`/`debug_assert*`. The program writes the message to
+    /// stderr and ends with rustc's panic status (101); nothing unwinds, so the
+    /// message is static text and a panic format with arguments is refused at
+    /// expansion rather than printed without its arguments.
+    Panic { message: String },
     /// An expression this compiler does not implement, named.
     Unsupported(String),
     /// `=` whose left side is not a place (`1 = 2`, `f() = x`). Kept as its own
@@ -3308,7 +3314,7 @@ impl BuiltinExpansion {
                     return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
                 }
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
-                match expand_macro(path, *leading_colon, format.as_deref(), &args, expr.span, diags) {
+                match expand_macro(path, *leading_colon, format.as_deref(), &args, tokens, expr.span, diags) {
                     Some(kind) => keep(kind),
                     None => {
                         *failed = true;
@@ -3387,6 +3393,9 @@ impl BuiltinExpansion {
                     })
                     .collect(),
             }),
+            // An expansion's arguments were expanded before it was built, so a
+            // panic's message is already the text the program prints.
+            ExprKind::Panic { .. } => keep(expr.kind.clone()),
             ExprKind::Print { format, args } => keep(ExprKind::Print {
                 format: format.clone(),
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
@@ -3706,6 +3715,7 @@ fn expand_macro(
     leading_colon: bool,
     format: Option<&str>,
     args: &[ExprTree],
+    tokens: &proc_macro2::TokenStream,
     span: Span,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
@@ -3713,6 +3723,12 @@ fn expand_macro(
     let refuse = |diags: &mut Diags, message: String| {
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     };
+    // The prelude's other macros. Each is expanded from its own tokens rather than
+    // from the expression list, because one of them (`matches!`) takes a pattern,
+    // which is not an expression this layer reads.
+    if !leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
+        return builtin_prelude_macro(&path[0], tokens, span, diags);
+    }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
@@ -3797,6 +3813,181 @@ fn expand_macro(
         return None;
     }
     Some(ExprKind::Print { format: format.to_owned(), args: args.to_vec() })
+}
+
+/// The macros the prelude defines besides `println!`.
+///
+/// A crate from crates.io reaches for these in its first hundred lines — `itoa`
+/// opens with `debug_assert_eq!` — and a `macro_rules!` written inside a body is
+/// not visible here, so they have to be built in. Each is expanded from its own
+/// tokens: `matches!` takes a *pattern*, and a pattern is not an expression, so it
+/// cannot go through the parsed argument list the way `println!` does.
+#[cfg(feature = "syn-frontend")]
+const PRELUDE_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+];
+
+/// Expand one of [`PRELUDE_MACROS`].
+///
+/// `assert!(cond)` becomes `if !cond { panic!(…) }`, `assert_eq!(a, b)` becomes
+/// `if a != b { panic!(…) }`, and `matches!(value, pattern)` becomes
+/// `match value { pattern => true, _ => false }` — the same shapes rustc's own
+/// definitions have once they are expanded, written as the trees this build
+/// lowers rather than as source text, so nothing has to be parsed twice.
+///
+/// The diverging macros carry a message. rustc formats its operands into the panic
+/// text; this build's panics are static strings, so an `assert_eq!` here reports
+/// *what* failed and not the two values, a difference `compiler/corpus/README.md`
+/// names rather than one a reader discovers.
+#[cfg(feature = "syn-frontend")]
+fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Span, diags: &mut Diags) -> Option<ExprKind> {
+    use syn::parse::Parser;
+    let refuse = |diags: &mut Diags, message: String| {
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    };
+    let parse_arguments = || {
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(tokens.clone())
+    };
+    let tree = |expr: &syn::Expr| expr_tree(expr, &SpanMap(span), span.file);
+    match name {
+        // A message macro: `panic!("…")` and the three the language defines to
+        // stand for "this branch is not reached".
+        "panic" | "unreachable" | "todo" | "unimplemented" => {
+            let default = match name {
+                "panic" => "explicit panic",
+                "unreachable" => "internal error: entered unreachable code",
+                "todo" => "not yet implemented",
+                _ => "not implemented",
+            };
+            match parse_arguments() {
+                Ok(list) if list.is_empty() => Some(ExprKind::Panic { message: default.to_owned() }),
+                Ok(list) => match (list.len(), list.first()) {
+                    (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))) => {
+                        Some(ExprKind::Panic { message: text.value() })
+                    }
+                    _ => {
+                        refuse(
+                            diags,
+                            format!("a `{name}!` whose argument is not a single string literal: this build's panics carry a static message, not a formatted one"),
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    refuse(diags, format!("a `{name}!` whose arguments could not be read, because {err}"));
+                    None
+                }
+            }
+        }
+        // `matches!(value, pattern)`: a `match` with two arms, which is what the
+        // standard definition expands to.
+        "matches" => {
+            let parse = |input: syn::parse::ParseStream| -> syn::Result<(syn::Expr, syn::Pat)> {
+                let scrutinee = input.parse::<syn::Expr>()?;
+                input.parse::<syn::Token![,]>()?;
+                let pattern = syn::Pat::parse_multi(input)?;
+                Ok((scrutinee, pattern))
+            };
+            let parsed = parse.parse2(tokens.clone());
+            let (scrutinee, pattern) = match parsed {
+                Ok(pair) => pair,
+                Err(err) => {
+                    refuse(
+                        diags,
+                        format!("`matches!` needs an expression and a pattern, and these arguments are neither, because {err}"),
+                    );
+                    return None;
+                }
+            };
+            // Written out as source and parsed once: a pattern is not an expression
+            // tree, and the two arms are exactly an `if`'s worth of `match` this
+            // build already lowers to a switch.
+            let text = format!(
+                "match {} {{ {} => true, _ => false }}",
+                quote::quote!(#scrutinee),
+                quote::quote!(#pattern)
+            );
+            match syn::parse_str::<syn::Expr>(&text) {
+                Ok(expr) => Some(tree(&expr).kind),
+                Err(err) => {
+                    refuse(diags, format!("`matches!` could not be read back as a `match`, because {err}"));
+                    None
+                }
+            }
+        }
+        // The assert family: a condition whose failure panics.
+        _ => {
+            let list = match parse_arguments() {
+                Ok(list) => list,
+                Err(err) => {
+                    refuse(diags, format!("a `{name}!` whose arguments could not be read, because {err}"));
+                    return None;
+                }
+            };
+            let mut written = list.iter();
+            let Some(first) = written.next() else {
+                refuse(diags, format!("`{name}!` needs at least a condition"));
+                return None;
+            };
+            let (failing, failed_as) = match name {
+                "assert" | "debug_assert" => {
+                    let condition = ExprTree { span, kind: ExprKind::Unary(UnOp::Not, Box::new(tree(first))) };
+                    (condition, "assertion failed")
+                }
+                _ => {
+                    let Some(second) = written.next() else {
+                        refuse(diags, format!("`{name}!` needs two operands"));
+                        return None;
+                    };
+                    let op = match name {
+                        "assert_eq" | "debug_assert_eq" => BinOp::Ne,
+                        _ => BinOp::Eq,
+                    };
+                    let condition =
+                        ExprTree { span, kind: ExprKind::Binary(op, Box::new(tree(first)), Box::new(tree(second))) };
+                    let failed_as = match op {
+                        BinOp::Ne => "assertion `left == right` failed",
+                        _ => "assertion `left != right` failed",
+                    };
+                    (condition, failed_as)
+                }
+            };
+            // An optional message: a literal, or `"{:?}"`-style formatting this
+            // build cannot honour — refused by name rather than dropped.
+            let message = match written.next() {
+                None => failed_as.to_owned(),
+                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) if written.next().is_none() => {
+                    text.value()
+                }
+                Some(_) => {
+                    refuse(
+                        diags,
+                        format!("a `{name}!` with a message that is not a single string literal: formatting is done by `println!`, not by a panic in this build"),
+                    );
+                    return None;
+                }
+            };
+            let panic = ExprTree { span, kind: ExprKind::Panic { message } };
+            Some(ExprKind::If {
+                cond: Box::new(failing),
+                then: BodyTree {
+                    stmts: vec![StmtTree { span, form: StmtForm::Expr(panic) }],
+                    tail: None,
+                },
+                otherwise: None,
+            })
+        }
+    }
 }
 
 /// The name a macro node is reported by when expansion refuses it.

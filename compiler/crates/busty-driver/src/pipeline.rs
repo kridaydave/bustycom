@@ -2272,15 +2272,15 @@ mod tests {
         assert!(message.contains("a `union` item"), "{message}");
     }
 
-    /// An attribute or a signature qualifier is carried from the source and
-    /// refused by name. Dropping one would be the silent-acceptance class: `#[cfg]`
-    /// decides which items exist, and `unsafe`/`extern`/`const`/`async` decide what
-    /// calling the function means, so a build that ignored them would compile a
-    /// program rustc rejects and say nothing.
+    /// A signature qualifier is carried from the source and refused by name.
+    /// Dropping one would be the silent-acceptance class: `unsafe`/`extern`/`const`/
+    /// `async` decide what calling the function means, so a build that ignored them
+    /// would compile a program rustc rejects and say nothing. (`#[cfg]`, an
+    /// attribute, is a decision of its own: see
+    /// [`a_cfg_is_evaluated_from_the_target_and_the_invocation`].)
     #[test]
     fn an_attribute_or_a_qualifier_is_refused_by_name() {
         for (source, named) in [
-            ("#[cfg(any())]\nfn main() { println!(\"x\"); }", "a function attribute"),
             ("unsafe fn main() { println!(\"x\"); }", "an `unsafe fn`"),
             ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
             ("const fn main() { println!(\"x\"); }", "a `const fn`"),
@@ -2301,6 +2301,130 @@ mod tests {
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
             assert!(first.message.contains(named), "{source}: {}", first.message);
         }
+    }
+
+    /// An item's attributes are judged by what each *decides*, not by whether it
+    /// is there: `#[inline]` and `#[allow]` ask for nothing a single-crate build
+    /// observes and are accepted and reported, `#[repr(C)]` describes the layout
+    /// this backend already writes and is honoured, and an attribute nobody can
+    /// honour is refused by name. Before this, every one of them was one refusal
+    /// class, which stopped every crate from crates.io at its first `#[inline]`.
+    #[test]
+    fn an_item_attribute_is_judged_by_what_it_decides() {
+        let accepted = concat!(
+            "#[inline]\n",
+            "#[allow(unused)]\n",
+            "#[doc = \"a documented function\"]\n",
+            "pub fn one() -> u8 { 1 }\n",
+            "#[repr(C)]\n",
+            "pub struct Pair { a: u8, b: u32 }\n",
+            "#[rustfmt::skip]\n",
+            "pub fn two() -> u8 { two_one() }\n",
+            "#[inline(always)]\n",
+            "fn two_one() -> u8 { 1 }\n",
+        );
+        let path = write_crate(accepted);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]"] {
+            assert!(
+                s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),
+                "{named} is accepted and said out loud: {:?}",
+                s.diags.items()
+            );
+        }
+
+        for (source, named) in [
+            ("#[no_mangle]\npub fn f() -> u8 { 1 }\n", "#[no_mangle]"),
+            ("#[repr(packed)]\npub struct P { a: u8, b: u32 }\n", "#[repr(packed)]"),
+            ("#[repr(u8)]\npub enum E { A }\n", "#[repr(u8)]"),
+            ("#[global_allocator]\nstatic A: usize = 0;\n", "static"),
+            ("#[frobnicate]\npub fn f() -> u8 { 1 }\n", "#[frobnicate]"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// A `#[cfg]` decides whether an item exists, so it is *evaluated* here — from
+    /// the target's own cfgs and every `--cfg` the invocation passes — rather than
+    /// refused or ignored. Ignoring one is what would compile a different crate:
+    /// `itoa` writes `#[cfg(feature = "no-panic")] use no_panic::no_panic;`, and a
+    /// build that kept that import would look for a crate that is not there.
+    #[test]
+    fn a_cfg_is_evaluated_from_the_target_and_the_invocation() {
+        let gated = concat!(
+            "#[cfg(feature = \"no-panic\")]\n",
+            "use no_panic::no_panic;\n",
+            "#[cfg(windows)]\n",
+            "fn windows_only() -> u8 { 0 }\n",
+            "#[cfg(unix)]\n",
+            "fn unix_only() -> u8 { 7 }\n",
+            "#[cfg(all(unix, target_pointer_width = \"64\"))]\n",
+            "pub fn wide() -> u8 { unix_only() }\n",
+        );
+        let path = write_crate(gated);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        // The same item with the predicate switched on: a feature the invocation
+        // passes changes which items exist, and the import is resolved for real.
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata --cfg feature=\"no-panic\"");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        assert!(first_error(&s).message.contains("no_panic"), "{:?}", s.diags.items());
+    }
+
+    /// The prelude's other macros: an `assert!` that passes, an `assert_eq!` that
+    /// passes, `debug_assert*` and `matches!` are ordinary code, and the failing
+    /// branch of an assert is a panic the MIR ends a block with rather than one the
+    /// checker has to refuse.
+    #[test]
+    fn the_assert_family_and_matches_compile() {
+        let source = concat!(
+            "fn main() {\n",
+            "    assert!(1 == 1);\n",
+            "    assert!(1 == 1, \"one is one\");\n",
+            "    assert_eq!(2 + 2, 4);\n",
+            "    assert_ne!(2 + 2, 5);\n",
+            "    debug_assert!(true);\n",
+            "    debug_assert_eq!(3, 3);\n",
+            "    debug_assert_ne!(3, 4);\n",
+            "    println!(\"{}\", matches!(1, 1));\n",
+            "}\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert_eq!(s.items_checked, 1);
+    }
+
+    /// `use core::…` and `use std::…` resolve against the modules this compiler
+    /// ships, and an item inside one of them that has not been built yet is refused
+    /// by its full path instead of the class refusal that stopped every crate that
+    /// imported anything at all.
+    #[test]
+    fn the_core_floor_resolves_a_module_and_refuses_an_item() {
+        let path = write_crate("use core::mem;\nuse core::{ptr, hint};\nuse std::env;\npub fn f() -> u8 { 1 }\n");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        let path = write_crate("use core::mem::MaybeUninit;\npub fn f() -> u8 { 1 }\n");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
+        assert!(first.message.contains("core::mem::MaybeUninit"), "{}", first.message);
     }
 
     /// A published crate's root opens with its own header, and the attributes in
@@ -2416,17 +2540,21 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for (source, named) in [
-            ("#[cfg(any())]\nstruct A;\nfn main() { println!(\"x\"); }", "attribute"),
-        ] {
-            let path = write_crate(source);
-            let inv = inv_for(&path, "--emit=metadata");
-            let mut s = session_with(&inv);
-            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = first_error(&s);
-            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
-            assert!(first.message.contains(named), "{source}: {}", first.message);
-        }
+        // An attribute on a struct is judged like any other: a `repr` this build
+        // cannot lay out is refused by name, and a `#[cfg]` that does not hold
+        // means the struct is not there to lay out at all.
+        let path = write_crate("#[repr(packed)]\nstruct A { a: u8, b: u32 }\nfn main() { println!(\"x\"); }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "#[repr(packed)]");
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
+        assert!(first.message.contains("#[repr(packed)]"), "{}", first.message);
+
+        let path = write_crate("#[cfg(any())]\nstruct A { a: u8, b: u32 }\nfn main() { println!(\"x\"); }");
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
     }
 
     /// Two unit structs with one name are rustc's E0428, not a silent acceptance:
