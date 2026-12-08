@@ -153,3 +153,6 @@ attribute_no_mangle.rs	BUSTY002	#[no_mangle]
 attribute_repr_packed.rs	BUSTY002	#[repr(packed)]
 try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
 try_on_integer.rs	E0277	the `?` operator can only be applied to a value of a type that implements `Try`
+static_mut.rs	BUSTY002	a `static mut`
+const_cycle.rs	BUSTY002	a constant whose value depends on itself
+const_type_mismatch.rs	E0308	mismatched types
