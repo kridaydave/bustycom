@@ -51,30 +51,29 @@ pub struct ItemTree {
     /// quotes: "`#[derive(Greeting)]` from crate `hello_derive`". `None` for
     /// items written in the file, so a refusal can say which it is refusing.
     pub origin: Option<String>,
-    /// The scope the item is in: its module, the chain of expansions that produced
-    /// it, and its place among the items of its file. A `macro_rules!` definition
-    /// is in scope for what follows it in the same module and expansion, so a call
-    /// is answered from these three and never guessed from a span: items a macro
-    /// writes all carry the invocation's span, which cannot order them.
+    /// The scope the item is in: its module and its place among the items of its
+    /// file. A `macro_rules!` definition is in scope for what follows it in the same
+    /// module, so a call is answered from these two and never guessed from a span:
+    /// items a macro writes all carry the invocation's span, which cannot order them.
     pub scope: Option<MacroScope>,
 }
 
-/// Where an item sits: `modules` is the path of the `mod`s around it, `chain` the
-/// expansions that produced it (empty for code written in the file), and `seq` its
-/// place among the file's items, in the order the walk reaches them.
+/// Where an item sits: `modules` is the path of the `mod`s around it, and `seq` its
+/// place among the file's items, in the order the walk reaches them. An item a
+/// macro writes keeps the invocation's span, so the place cannot be read from one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MacroScope {
     pub modules: Vec<String>,
-    pub chain: Vec<u32>,
     pub seq: u32,
 }
 
 impl MacroScope {
-    /// Whether a definition written in `self` is visible to code in `caller`:
-    /// same module or a module outside it, an expansion outside the caller's, and
-    /// written before it.
+    /// Whether a definition written in `self` is visible to code in `caller`: in
+    /// the same module or one outside it, and written before it. Scope is textual
+    /// in rustc too, so a definition an expansion writes reaches the code after it
+    /// in that module.
     fn visible_in(&self, caller: &MacroScope) -> bool {
-        caller.modules.starts_with(&self.modules) && caller.chain.starts_with(&self.chain) && self.seq <= caller.seq
+        caller.modules.starts_with(&self.modules) && self.seq <= caller.seq
     }
 }
 
@@ -2458,15 +2457,10 @@ pub struct BuiltinExpansion {
     definition_scopes: Vec<MacroScope>,
     /// The module path of the items being expanded.
     module: Vec<String>,
-    /// The expansions the items being walked were produced by, outermost first.
-    chain: Vec<u32>,
     /// How many items the walk has reached, which is how "written before the call"
     /// is decided — by the walk's order rather than by a source offset, because
     /// items a macro writes share the invocation's offset.
     position: u32,
-    /// How many invocations have produced items, which is the identity a chain's
-    /// links name.
-    expansions: u32,
     /// The scope of the item whose body is being expanded, set by the driver from
     /// the item's own stamp; `None` means the walk is not in a body (a unit test's
     /// engine sees every definition).
@@ -2533,7 +2527,7 @@ impl BuiltinExpansion {
     /// The scope an item written at this point in the walk is in.
     fn written_scope(&mut self) -> MacroScope {
         let seq = self.next_position();
-        MacroScope { modules: self.module.clone(), chain: self.chain.clone(), seq }
+        MacroScope { modules: self.module.clone(), seq }
     }
 
     /// Register one `macro_rules!` item. Its arms are read back out of the item's
@@ -2552,9 +2546,8 @@ impl BuiltinExpansion {
             Ok(parsed) => {
                 self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
                 self.definition_scopes
-                    .push(self.context.clone().unwrap_or_else(|| MacroScope {
+                    .push(self.context.clone().unwrap_or(MacroScope {
                         modules: self.module.clone(),
-                        chain: self.chain.clone(),
                         seq: self.position,
                     }));
             }
@@ -2613,19 +2606,12 @@ impl BuiltinExpansion {
             }
         };
         let origin = format!("`{name}!`, written in this file");
-        self.expansions += 1;
-        let expansion = self.expansions;
-        self.chain.push(expansion);
         let mut items = items;
         for mut item in items.drain(..) {
             item.origin = Some(origin.clone());
-            // What a macro writes belongs to the invocation that wrote it: its scope
-            // chains this expansion, and its place in the walk is a place of its own.
-            item.scope = Some(MacroScope {
-                modules: self.module.clone(),
-                chain: self.chain.clone(),
-                seq: self.next_position(),
-            });
+            // What a macro writes holds a place of its own in the walk, which is what
+            // orders it against the file's definitions and the expansion's own.
+            item.scope = Some(MacroScope { modules: self.module.clone(), seq: self.next_position() });
             self.context = item.scope.clone();
             match item.kind {
                 ItemKind::MacroDef => self.define(&item, diags),
@@ -2658,7 +2644,6 @@ impl BuiltinExpansion {
                 _ => made.push(item),
             }
         }
-        self.chain.pop();
         made
     }
 
@@ -2687,18 +2672,18 @@ impl BuiltinExpansion {
             None => false,
         });
         let message = match (elsewhere, hidden.is_empty(), same_module) {
-            // The definition exists, in another file. rustc reaches it through
-            // `use`/`#[macro_export]` and path-based macro resolution, which this
-            // build does not read: refused by name rather than as a macro that
-            // does not exist at all.
-            (true, _, _) => format!(
-                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it: a `use` path or `#[macro_export]` that would reach it is not read"
-            ),
             (false, false, true) => format!(
                 "`{name}!` is used before its `macro_rules!` definition: a macro_rules macro is in scope only for the code after the definition that writes it"
             ),
             (false, false, false) => format!(
                 "`{name}!` is defined in another module of this file, and a macro_rules macro is in scope only inside the module that writes it"
+            ),
+            // The definition exists, in another file. rustc reaches it through
+            // `use`/`#[macro_export]` and path-based macro resolution, which this
+            // build does not read: refused by name rather than as a macro that does
+            // not exist at all.
+            (true, _, _) => format!(
+                "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it: a `use` path or `#[macro_export]` that would reach it is not read"
             ),
             (false, true, _) => format!("the {at}-level macro `{name}!` is not expanded in this build"),
         };
@@ -3108,8 +3093,8 @@ fn one_line(tokens: &str) -> String {
 
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
-    /// The item walk itself, with the chain of expansions that produced these
-    /// items: a module a macro wrote continues the chain rather than restarting it.
+    /// The item walk itself: one engine serves the file, so the place a call holds
+    /// keeps rising across modules and across the items macros write.
     fn expand_items(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags, depth: usize) {
         let mut at = 0usize;
         while at < items.len() {

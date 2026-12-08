@@ -571,6 +571,10 @@ pub trait Frontend {
 }
 pub trait Expand {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags);
+    fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
+    /// The item whose body is next: its `MacroScope` is where that body's calls
+    /// resolve, since a body is expanded in its own pass.
+    fn set_scope(&mut self, scope: Option<MacroScope>);
 }
 
 // busty-store: the only crate-wide structure, and the only one that grows.

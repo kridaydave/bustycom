@@ -1132,10 +1132,20 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 return false;
             }
             expanded += 1;
-            if let Some(made) = expand_one(&mut macros, &derive, &input, diags) {
+            if let Some(mut made) = expand_one(&mut macros, &derive, &input, diags) {
                 for item in &made {
                     if let Some((derives, input)) = carried(item) {
                         worklist.push_back(Pending { derives, input, depth: depth + 1 });
+                    }
+                }
+                // A derive's items land in this module where the item that named the
+                // derive stood, so they take that module's scope: a body a derive
+                // writes resolves in the module it was written into, after every
+                // definition that came before it.
+                let scope = items.iter().filter_map(|item| item.scope.clone()).max_by_key(|scope| scope.seq);
+                if let Some(scope) = scope {
+                    for item in &mut made {
+                        item.scope.get_or_insert(scope.clone());
                     }
                 }
                 items.extend(made);
