@@ -316,8 +316,15 @@ def mutations(page_text):
 def measure(subject):
     """Build the driver, build one fixture through cargo, run it, read the stamps."""
     if not os.path.exists(BUSTC):
-        build = subprocess.run(["cargo", "build", "--manifest-path",
-                                os.path.join(ROOT, "compiler", "Cargo.toml"), "-p", "busty-driver"],
+        # From `compiler/` rather than `--manifest-path` from the root: cargo reads
+        # the `.cargo/config.toml` beside the directory it runs in and rustup reads
+        # `rust-toolchain.toml` from the working directory upward, so a build
+        # started at the root picks up neither and compiles the proc-macro host
+        # against stable (E0554). This hid behind a `compiler/target` that an
+        # earlier step in the same job had already filled with the pinned
+        # toolchain; a job that builds the slice on its own found it immediately.
+        build = subprocess.run(["cargo", "build", "-p", "busty-driver"],
+                               cwd=os.path.join(ROOT, "compiler"),
                                capture_output=True, text=True)
         if build.returncode != 0:
             raise SystemExit("could not build bustc:\n%s\n%s" % (build.stdout, build.stderr))
