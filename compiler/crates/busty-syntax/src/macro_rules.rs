@@ -1222,7 +1222,9 @@ impl Renamer {
                         );
                     if binds_a_pattern {
                         self.refused.get_or_insert_with(|| {
-                            "a `let` whose binding is a pattern, written in a macro expansion's transcriber, is not                              implemented in this build: the names it binds cannot be renamed here, so the expansion                              could capture a binding at the call site"
+                            "a `let` whose binding is a pattern, written in a macro expansion's transcriber, is not \
+                             implemented in this build: the names it binds cannot be renamed here, so the expansion \
+                             could capture a binding at the call site"
                                 .to_owned()
                         });
                         out.push(items[at].clone());
