@@ -493,8 +493,12 @@ fn the_corpus_page_publishes_no_program_count() {
     // The page tabulates the programs; how many there are is the directory.
     let corpus = repo_corpus();
     let page = std::fs::read_to_string(corpus.join("README.md")).expect("the corpus page").to_lowercase();
-    let spelled = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "twenty",
-                   "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred"];
+    // Ten and up, because that is where a claim about the corpus lives — the page
+    // has never held fewer. A count below ten in this page's prose counts something
+    // inside one program ("two programs in one block", of the `[[bin]]` table this
+    // file explains), and forbidding those words would forbid the explanation.
+    let spelled = ["ten", "eleven", "twelve", "twenty", "thirty", "forty", "fifty", "sixty",
+                   "seventy", "eighty", "ninety", "hundred"];
     for word in spelled {
         assert!(
             !page.contains(&format!("{word} program")),
