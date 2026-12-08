@@ -133,6 +133,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     bytes has no allocation to point at.
   - **A generic `Drop` impl is refused** (`BUSTY002`): glue is one body per type,
     and a generic impl's would have to be substituted per instantiation.
+  - **Reading a field that owns something out of a struct is refused**
+    (`BUSTY002`, `Holder { b: Box<i64> }` then `let out = h.b;`). rustc moves the
+    field and leaves the parent partially moved; this build copies a field out of a
+    place and carries no per-field move state, so the parent's glue would release
+    the same allocation twice. A `Copy` field, and a field of a struct that owns
+    nothing, still copy as they always have.
   - **A method with a `&self`/`&mut self` receiver may return a reference.** Its
     elided return borrow is the receiver's, which is what makes
     `fn deref(&self) -> &Target` lowerable at all; every *other* reference return
@@ -144,9 +150,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     header is the spelling that both compilers accept.
   - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
     `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
-    `deref` first. Field access through a user `Deref` (`w.field`), `*w` on a
-    wrapper, and a second dereference level are *not* lowered: they are reported
-    as a missing field or a type that cannot be dereferenced rather than guessed.
+    `deref` first. Field access through a user `Deref` (`w.field`) is rustc's
+    E0609 here as well — it is not lowered — and neither a *place* use of `*w`
+    (`&*w`, `&mut *w`, `*w = v`) nor a second dereference level is: both are
+    refused by name rather than guessed.
     `Box`'s own dereference is the language's and is not a `Deref` impl.
   - **A by-value receiver through a box is refused** by name: moving the value on
     the heap into a `self` parameter is a dereference-and-move this build has no

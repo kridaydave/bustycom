@@ -1772,6 +1772,35 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            // `Box<T>` is a type of the language, not of a declared item: a `let`
+            // annotation names it here, and a signature names it in registration.
+            TySrc::App { name, args } if name == "Box" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of generic arguments for `Box`: expected 1, found {}", args.len()),
+                    );
+                    return None;
+                }
+                let pointee = self.ty_of(&args[0], span)?;
+                match pointee {
+                    Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
+                        refusal(self.diags, span, "a `Box` whose pointee is a generic argument (`Box<T>`)");
+                        return None;
+                    }
+                    Ty::Unit => {
+                        refusal(self.diags, span, "a `Box` of `()`");
+                        return None;
+                    }
+                    Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                        refusal(self.diags, span, "a `Box` of a zero-sized type");
+                        return None;
+                    }
+                    other => other,
+                };
+                Some(self.store.intern_box(pointee))
+            }
             TySrc::App { name, args } => {
                 let Some(def) = self.res.lookup_type(self.store, self.module, name) else {
                     self.diags.error(
@@ -3773,6 +3802,28 @@ impl<'a> Checker<'a> {
     /// Whether a value of this type can be used twice: a number, a `bool`, a
     /// reference and a function pointer are copies, a struct or an enum is not, and
     /// a closure is a copy exactly when everything it captured is.
+    /// Whether a value of this type owns something a drop releases: a box, or a
+    /// struct or enum that is or contains a `Drop` type. The same question codegen
+    /// asks of a type's layout, asked here of the registration tables.
+    fn owns_a_droppable(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Box(_) => true,
+            Ty::Adt(def) => self.adt_owns_a_droppable(def),
+            _ => false,
+        }
+    }
+
+    fn adt_owns_a_droppable(&self, def: DefId) -> bool {
+        if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return true;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        layout
+            .variants
+            .iter()
+            .any(|variant| variant.fields.iter().any(|field| self.owns_a_droppable(*field)))
+    }
+
     fn is_copy_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             // A box owns an allocation: a copy would free it twice.
@@ -5097,6 +5148,20 @@ impl<'a> Checker<'a> {
             ExprKind::Field { base, field, field_span } => {
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    // Reading a field whose type owns something is a *partial
+                    // move* in rustc: the parent's glue must not release it a
+                    // second time. This build copies a field out of a place and
+                    // has no per-field move state, so the one case where the copy
+                    // would be released twice is refused by name rather than
+                    // lowered into a double free.
+                    if !place.projections.is_empty() && self.owns_a_droppable(ty) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("moving a field out of a struct (`{}`)", field_text(base, field)),
+                        );
+                        return Err(());
+                    }
                     (ty, TExprKind::Read { place })
                 } else {
                     // A field of a temporary: rustc allows `P { x: 1 }.x`, so the
@@ -6270,6 +6335,16 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
         Ty::Ref { def, .. } => Some(def),
         _ => None,
     }
+}
+
+/// How a field read reads in a diagnostic: `b.inner`, or `….inner` when the base
+/// is not a plain path.
+fn field_text(base: &ExprTree, field: &FieldName) -> String {
+    let base_text = match &base.kind {
+        ExprKind::Path { segments, .. } => segments.join("::"),
+        _ => "…".to_owned(),
+    };
+    format!("{base_text}.{}", field.describe())
 }
 
 fn write_text(place: &busty_syntax::PlaceTree) -> String {
