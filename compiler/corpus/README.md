@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty programs this compiler must compile **and run like rustc**.
+- `src/bin/` — forty-two programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -58,12 +58,14 @@ comparison. Neither is a discovery.
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
 | `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
+| `p34_consts` | module-level `const` and `static` items of array, tuple-struct and `char` types, read by index and through a field; a constant folded from another constant; a `char` compared with a literal in both its true and its false branch |
+| `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
-| `p34_atomic` | `AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch_add` on the two integer widths, `compare_exchange` won and lost, and all five `Ordering` values accepted |
-| `p35_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
-| `p36_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
-| `p37_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `sync_atomic` | `AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch_add` on the two integer widths, `compare_exchange` won and lost, and all five `Ordering` values accepted |
+| `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
+| `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
+| `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 

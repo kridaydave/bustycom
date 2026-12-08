@@ -232,6 +232,13 @@ jobs:
         # carries exactly one of each construct and the test asserts the counts.
         run: cargo test --manifest-path experiments/compat-inventory/census/Cargo.toml
 
+      - name: Test the std-inventory gates and extractor
+        # No network and no tree: a synthetic fixture proves the drift gate fails
+        # on an edited number and on an empty inventory, and pins the four ways
+        # the path census went wrong before review (a cfg predicate with a
+        # string value, a nested `use` tree, a glob, a `#[path]`-routed module).
+        run: python3 scripts/test_std_inventory.py -v
+
       - name: Inventory blueline's locked tree
         # Clones kridaydave/blueline at a pinned commit (the tree's own
         # rust-toolchain.toml decides the compiler), resolves Cargo.lock for this
