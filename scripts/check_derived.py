@@ -562,8 +562,14 @@ def _branch_files(clone, name, seed, legacy):
 def _branch_gates(clone, head):
     """The checks CI runs on one branch, run against the simulated branch itself."""
     problems = []
+    # Every gate a branch runs, on a branch that adds a case and a program. All three
+    # of these have, at some point in this change's review, demanded the writer's round
+    # trip of a branch and so closed the branch; the simulation is where that shows up
+    # as a red `--simulate` rather than as a red pull request.
     for argv in (["scripts/compiler_corpus.py", "--check"],
                  ["scripts/compiler_corpus.py", "--mutate"],
+                 ["scripts/conformance.py", "--check"],
+                 ["scripts/conformance.py", "--mutate"],
                  ["scripts/check_derived.py", "--check", "--base", head]):
         done = run(["python3"] + argv, cwd=clone)
         try:
