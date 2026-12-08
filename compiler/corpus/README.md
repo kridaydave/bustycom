@@ -609,17 +609,22 @@ because they are runtime behaviour this layer deliberately does not implement:
   `DirEntry::file_name`, `io::{Error, ErrorKind, Utf8Error}`, `str::from_utf8`,
   `Result`/`Option` as real enums, and `?` on a `Result<T, io::Error>`.
   What it is **not**, each absent rather than approximated:
-  - **`fs::read` and `read_to_string`.** Neither is declared, and neither is
-    `String`: the first would answer a `Vec<u8>` this build can now make, the
-    second a `String` it cannot. A file is read into a `[u8; N]` through
+  - **`fs::read` and `read_to_string`.** Neither is declared: the file surface
+    here is the four calls a program reaches for, and both routines would be new
+    prelude source rather than a language gap (a `Vec<u8>` and a `String` are both
+    types this build has now). A file is read into a `[u8; N]` through
     `File::read` and printed through `str::from_utf8`.
   - **`Path` and `PathBuf`.** Nothing carries a path but a `&str`, so
     `DirEntry::path` does not exist and `file_name` returns `&str` where rustc
     returns an `OsString`. `fs::*` take `&str` rather than `impl AsRef<Path>`.
   - **`From` on the error type.** `?` requires the body's own error type to be
     the operand's, and a conversion is `E0277` rather than a call to `From`.
-  - **The prelude's bare names.** `Ok`, `Err`, `Some` and `None` are not bound by
-    a prelude here, so a program writes `Result::Ok(x)` — valid under rustc too.
+  - **The prelude's bare names, and what backs them.** `Option`, `Some`, `None`,
+    `Result`, `Ok`, `Err` and `String` resolve without an import, as rustc's
+    prelude brings them in. `Some`/`None` and `Ok`/`Err` are read at the expected
+    type, which is what tells `core::fmt::Result`'s `Ok(())` from the prelude
+    `Result`'s inside a `fmt` method. `use std::result::Result;` works and names
+    the same enum; `use std::string::String;` does not — see the strings note.
   - **`Drop for File`.** A `File` is a descriptor and closing one is the
     process's exit; nothing closes it early, and a `read_dir` handle is never
     closed at all.
@@ -666,6 +671,36 @@ because they are runtime behaviour this layer deliberately does not implement:
     time (they do not: it runs them one after the other). Two of these rigs
     running at once on one host would share that directory.
 
+- **Strings are built in, and bounded.** `String` is a type of this compiler's own,
+  laid out as the three words a `Vec<u8>` is — a buffer, a length and a capacity —
+  over the same allocator, and not a row of `std` read from metadata. The methods
+  are the compiler's: `String::new`, `String::from(&str)`, `push_str`, `push`
+  (a `char`, encoded as UTF-8), `len`, `is_empty`, `as_str`, `as_bytes`, and the
+  `+` that takes `&str`. `format!` answers one too. `Display` and `Debug` on it
+  write its bytes, so `println!("{}", s)` and `println!("{:?}", s)` print what
+  rustc prints, and `String` is a struct field, an argument, a return and a move —
+  a whole-value read of one moves it, and a second use is `E0382`.
+  The name is the prelude's, as rustc's is: `String` needs no import, a crate that
+  declares its own `String` shadows it, and `use std::string::String;` is refused
+  under `BUSTY002` by name, because this type is not an item in a module a `use`
+  can reach. `String::from` of anything but a `&str` is `E0277` — the same code
+  rustc answers — so `String::from(1)` is one error either way.
+  Four shapes are refused by name rather than given a type they do not have:
+  `&mut String` (this build has no reference to a `String`; `as_str` reads one),
+  `Vec<String>` and `Option<String>` (an element and an option payload are a
+  number, a `bool`, a float, a struct or an enum), and `chars()`/`bytes()` written
+  as a *value* rather than as a `for` head (`refusals` — the `Iterator` trait the
+  methods would return is not here; `for c in s.chars()` and `for b in s.bytes()`
+  are). `&s` on a `String` is read as its `&str` view: rustc's type is `&String`,
+  and the two words are the same, so this is an acceptance wider than rustc's and
+  not a refusal.
+  A `String`'s buffer is freed exactly where a `Vec`'s is — at the end of the frame
+  that owns it and before every `return` — and it leaks exactly where a `Vec` leaks:
+  one declared inside a loop body or an inner block is freed when the frame returns
+  rather than per iteration, and one in a struct field is never freed, because drops
+  are collected from locals whose own type is a buffer owner. Both are invisible on
+  stdout and neither is ever a double free. `format!`'s sink block is freed when the
+  macro takes its buffer out.
 - **Vectors are built in, and bounded.** `Vec<T>` is a type of this compiler's own,
   beside the array and the slice, and not a row of `std` read from metadata: its
   three words are laid out here (`{ ptr, i64, i64 }`), its methods are the
@@ -694,9 +729,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   freed, because drops are collected from locals whose own type is a vector and not
   from the fields inside them. Neither is observable on stdout, so the corpus pins
   the lengths and capacities and the compiler's own tests pin the `free`.
-  The elements' drop glue is the identity here: this build has no `Box`, no `Drop`
-  and no `String`, so the step that will run a vector's element glue is the first
-  statement of the free, and it is where the box thread's glue lands. A vector *is*
+  The elements' drop glue is the identity here: an element that would need one is
+  refused by name above, so the step that will run a vector's element glue is the
+  first statement of the free, and it is where that glue lands when it exists. A vector *is*
   a destructor now, which is why an element that holds one — `struct Inner { v:
   Vec<i64> }`, and a vector of `Inner` — is refused by name
   (`refusals/vec_element_owns_a_buffer.rs`): giving such an element back on `clear`,

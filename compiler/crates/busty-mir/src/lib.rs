@@ -161,6 +161,23 @@ pub enum Rvalue {
     Len(Place),
     /// `&str` from the bytes of a slice: the same two words, read as text.
     MakeStr(Place),
+    /// `for c in s.chars()`'s decode step: the Unicode scalar value at byte offset
+    /// `at` of the `&str` in `base`, and the offset just past it. The next offset
+    /// is what `next` is written with, so one turn of the loop is one decode.
+    StrCharStep { base: Place, at: Operand, next: Local },
+    /// `String::new()`: three zero words. Nothing is allocated until a byte is
+    /// pushed, which is the shape `Vec::new` has.
+    StringNew,
+    /// `String::from(s)`: a buffer holding the `&str`'s bytes.
+    StringFrom(Operand),
+    /// `s.push_str(t)`: the `&str`'s bytes appended at the length, growing first
+    /// when the buffer is full.
+    StrPush { base: Place, value: Operand },
+    /// `s.push(c)`: the scalar value's UTF-8 encoding appended at the length.
+    CharPush { base: Place, value: Operand },
+    /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
+    /// pointer a `&str` and a `&[u8]` already are.
+    StringView(Place),
     /// A string literal: its bytes are `literals[index]` and `len` is the number
     /// of them, so the value is the `&str` fat pointer `(ptr, len)` the type
     /// checker gave it.
@@ -276,6 +293,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
         Rvalue::OptionTag { value, .. } => vec![value],
         Rvalue::OptionSome(operand) => vec![operand],
+        Rvalue::StringFrom(operand) => vec![operand],
+        Rvalue::StrPush { value, .. } | Rvalue::CharPush { value, .. } => vec![value],
         Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::Read(_)
         | Rvalue::Borrow(_)
@@ -284,6 +303,9 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::MakeSlice { .. }
         | Rvalue::Len(_)
         | Rvalue::StrLit { .. }
+        | Rvalue::StrCharStep { .. }
+        | Rvalue::StringNew
+        | Rvalue::StringView(_)
         | Rvalue::MakeStr(_)
         | Rvalue::OptionNone { .. }
         | Rvalue::VecNew { .. }
@@ -387,7 +409,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             .locals
             .iter()
             .enumerate()
-            .filter(|(_, local)| !local.moved && matches!(local.ty, Ty::Vec { .. }))
+            .filter(|(_, local)| !local.moved && matches!(local.ty, Ty::Vec { .. } | Ty::String))
             .map(|(index, _)| Local(index as u32))
             .collect(),
     };
@@ -572,6 +594,29 @@ impl Builder<'_> {
                     let operand = self.lower_expr(value)?;
                     self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]);
                 }
+                // This build's `String`: its buffer and length are the two words
+                // `write_str` takes. A value that is not a place is put in a
+                // temporary first, and the temporary's buffer goes back to the
+                // allocator when the argument has been written — otherwise a
+                // `println!("{}", make())` would leak one buffer per call.
+                TFmtPart::OwnedStr { expr: value, debug } => {
+                    let (place, owned) = match self.owner_place(value) {
+                        Some(place) => (place, false),
+                        None => {
+                            let operand = self.lower_expr(value)?;
+                            let temp = self.temp(Ty::String);
+                            self.assign(temp, Rvalue::Use(operand));
+                            (Place { local: temp, projections: Vec::new() }, true)
+                        }
+                    };
+                    let view = self.temp(Ty::Str);
+                    self.assign(view, Rvalue::StringView(place.clone()));
+                    let which = if *debug { Intrinsic::WriteStrDebug } else { Intrinsic::WriteStr };
+                    self.intrinsic(which, vec![formatter, Operand::Copy(view)]);
+                    if owned {
+                        self.emit(Statement::DropVec { base: place });
+                    }
+                }
                 TFmtPart::StringValue { expr: value, debug } => {
                     let operand = self.lower_expr(value)?;
                     let which = if *debug { Intrinsic::WriteStringDebug } else { Intrinsic::WriteString };
@@ -587,11 +632,14 @@ impl Builder<'_> {
         }
         match target {
             TFmtTarget::Writer(_) => Ok(Operand::Unit),
+            // `format!`: the sink's buffer becomes this build's `String`, which is
+            // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {
-                let handle = self.temp(Ty::Int(IntTy::I64));
-                self.assign(handle, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Take), args: vec![formatter] });
                 let value = self.temp(expr.ty);
-                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(handle)] });
+                self.assign(
+                    value,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![formatter] },
+                );
                 Ok(Operand::Copy(value))
             }
             TFmtTarget::Sink { panic, .. } => {
@@ -660,7 +708,7 @@ impl Builder<'_> {
             }
             match stmt {
                 TStmt::Let { local, init } => {
-                    if let Some(from) = self.vec_place(init) {
+                    if let Some(from) = self.owner_place(init) {
                         self.emit(Statement::MoveVec { from, to: Local(*local) });
                     } else {
                         let value = self.lower_expr(init)?;
@@ -816,8 +864,11 @@ impl Builder<'_> {
     /// The place a vector expression names, when it names one: the shape a move
     /// has to move *from* rather than copy. A vector built by a call or a
     /// constructor is not one — it has no binding to empty.
-    fn vec_place(&self, expr: &TExpr) -> Option<Place> {
-        if !matches!(expr.ty, Ty::Vec { .. }) {
+    /// The place a value that owns a heap buffer is read from, when the expression
+    /// is one: a vector's or a string's three words move whole, so a move is a
+    /// statement of its own rather than a load and a store.
+    fn owner_place(&self, expr: &TExpr) -> Option<Place> {
+        if !matches!(expr.ty, Ty::Vec { .. } | Ty::String) {
             return None;
         }
         match &expr.kind {
@@ -898,7 +949,7 @@ impl Builder<'_> {
                     // A vector passed by value is moved into the callee: the
                     // argument leaves the local empty, and whatever the callee does
                     // with the buffer is the whole ownership.
-                    match self.vec_place(arg) {
+                    match self.owner_place(arg) {
                         Some(from) => {
                             let temp = self.temp(arg.ty);
                             self.emit(Statement::MoveVec { from, to: temp });
@@ -974,6 +1025,50 @@ impl Builder<'_> {
                 self.emit(Statement::Push { base: place, value });
                 Ok(Operand::Unit)
             }
+            TExprKind::StringNew => {
+                let temp = self.temp(Ty::String);
+                self.assign(temp, Rvalue::StringNew);
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::StringFrom(source) => {
+                let value = self.lower_expr(source)?;
+                let temp = self.temp(Ty::String);
+                self.assign(temp, Rvalue::StringFrom(value));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::StringPushStr { base, value } => {
+                let place = self.place(base);
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                self.assign(sink, Rvalue::StrPush { base: place, value });
+                Ok(Operand::Unit)
+            }
+            TExprKind::StringPushChar { base, value } => {
+                let place = self.place(base);
+                let value = self.lower_expr(value)?;
+                let sink = self.temp(Ty::Unit);
+                self.assign(sink, Rvalue::CharPush { base: place, value });
+                Ok(Operand::Unit)
+            }
+            TExprKind::StringView { base, .. } => {
+                let place = self.place(base);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StringView(place));
+                Ok(Operand::Copy(temp))
+            }
+            // `a + b`: the left side's buffer grown by the right side's bytes. The
+            // left side is moved in, so the copy that comes back is the only owner
+            // of the buffer the two spellings share.
+            TExprKind::StringAdd { value, bytes } => {
+                let operand = self.lower_expr(value)?;
+                let local = self.temp(Ty::String);
+                self.assign(local, Rvalue::Use(operand));
+                let bytes = self.lower_expr(bytes)?;
+                let place = Place { local, projections: Vec::new() };
+                let sink = self.temp(Ty::Unit);
+                self.assign(sink, Rvalue::StrPush { base: place, value: bytes });
+                Ok(Operand::Copy(local))
+            }
             TExprKind::Capacity(inner) => {
                 let place = self.receiver_place(inner)?.0;
                 let temp = self.temp(Ty::Int(IntTy::Usize));
@@ -997,6 +1092,14 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),
+            // `s.as_bytes()`: the same `{ptr, len}` the `&str` already is, read at
+            // the slice's type. Nothing is copied and nothing is checked.
+            TExprKind::StrAsBytes(inner) => {
+                let value = self.lower_expr(inner)?;
+                let bytes = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+                self.assign(bytes, Rvalue::Use(value));
+                Ok(Operand::Copy(bytes))
+            }
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -1067,6 +1170,7 @@ impl Builder<'_> {
                 self.lower_for_range(*var, start, end, *inclusive, body)
             }
             TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
+            TExprKind::ForChars { var, string, body } => self.lower_for_chars(*var, string, body),
             TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
                 self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
             }
@@ -1447,7 +1551,7 @@ impl Builder<'_> {
                     None => None,
                     // A returned vector leaves its binding empty, so the frame's
                     // own drop does not free the buffer the caller now owns.
-                    Some(value) => match self.vec_place(value) {
+                    Some(value) => match self.owner_place(value) {
                         Some(from) => {
                             let temp = self.temp(value.ty);
                             self.emit(Statement::MoveVec { from, to: temp });
@@ -1929,6 +2033,48 @@ impl Builder<'_> {
         Ok(Operand::Unit)
     }
 
+    /// `for c in s.chars()`: one decode per turn. `at` walks the bytes, the
+    /// decode hands back the scalar value at it and the offset just past it, and
+    /// the loop ends when `at` reaches the length. A `&str` is always valid UTF-8
+    /// here — a literal is, and a `String` is only ever built from one — so the
+    /// decode has no failure to report and no `Result` to hand back.
+    fn lower_for_chars(&mut self, var: busty_typeck::LocalId, string: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(string)?;
+        let string_local = self.temp(string.ty);
+        self.assign(string_local, Rvalue::Use(value));
+        let string_place = Place { local: string_local, projections: Vec::new() };
+        let at = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(at, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let len = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(len, Rvalue::Len(string_place.clone()));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let scalar = self.temp(Ty::Char);
+        self.assign(
+            scalar,
+            Rvalue::StrCharStep { base: string_place, at: Operand::Copy(at), next: at },
+        );
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(scalar)));
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
     /// `for x in v` by value. The vector is moved into a loop local, so the loop
     /// owns the buffer and the body may hand each element out; when the loop ends —
     /// at the last element or at a `break` — the buffer goes back to the
@@ -2222,6 +2368,15 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(operand))
                         }
                         Rvalue::MakeStr(place) => read.push(place.local),
+                        Rvalue::StrCharStep { base, .. } => read.push(base.local),
+                        Rvalue::StringNew => {}
+                        Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => {
+                            read.extend(operand_local(operand));
+                            if let Rvalue::StrPush { base, .. } | Rvalue::CharPush { base, .. } = rvalue {
+                                read.push(base.local);
+                            }
+                        }
+                        Rvalue::StringView(place) => read.push(place.local),
                         Rvalue::StrLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
                         Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
