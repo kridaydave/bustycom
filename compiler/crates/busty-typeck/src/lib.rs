@@ -60,7 +60,8 @@ pub struct CheckedBody {
     /// The open generic arguments this body's types were written in: the creating
     /// body's prefix plus whatever the body itself opened. A closure in a closure is
     /// finalised against the same space its own types were written in, not against
-    /// its parent's — the two differ as soon as either body opens an argument.
+    /// its parent's — the two differ as soon as either body opens an argument. Empty
+    /// for an item's body, whose space the item pass passes in instead.
     pub generic: Vec<(Option<Ty>, Span)>,
     /// The closure bodies this body's check produced — its own, and one level down
     /// for a closure written inside a closure. Each is a body of its own, with its
@@ -633,6 +634,11 @@ struct Checker<'a> {
     self_ty: Option<Ty>,
     /// The clone def whose body this is, which is what names its parameters.
     owner: DefId,
+    /// Whose generic parameters a written type resolves against: this body's own
+    /// item, or — for a closure body — the item the closure was written in. A shim
+    /// has no parameters of its own, and `let y: T = t;` inside a closure written in
+    /// `fn go<T>(t: T)` names `T` one scope out.
+    param_owner: DefId,
     /// The generic arguments a call site left open, and the span that site is at.
     /// A body finalised with one of these still unbound is rustc's E0282: there is
     /// no fallback for a type parameter, and guessing one would compile a program
@@ -824,6 +830,7 @@ pub fn check_body(
         subst: subst.to_vec(),
         self_ty,
         owner: row.owner,
+        param_owner: row.owner,
         generic: Vec::new(),
         vars: Vec::new(),
         locals: Vec::new(),
@@ -883,7 +890,7 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &closure.generic, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, store, res, diags, lints) {
             return None;
         }
     }
@@ -1036,6 +1043,13 @@ impl<'a> Checker<'a> {
     fn unify(&mut self, a: Ty, b: Ty) -> Option<Ty> {
         let a = self.representative(a);
         let b = self.representative(b);
+        // Two names for one type agree, and saying so is what keeps a variable from
+        // being bound to itself: a chain that leads back to its own start would
+        // otherwise recurse forever (`fn probe<T>() -> T { loop {} }` with `let f =
+        // || probe();` unifies the creator's slot with the call's own argument).
+        if a == b {
+            return Some(a);
+        }
         match (a, b) {
             // A diverging expression takes any type: that is what lets
             // `if c { return 1 } else { 2 }` type.
@@ -1411,7 +1425,7 @@ impl<'a> Checker<'a> {
     /// The type a generic parameter of the *body's own item* stands for under
     /// this instantiation.
     fn param_ty(&self, name: &str) -> Option<Ty> {
-        let index = self.res.params(self.owner).iter().position(|param| param.name == name)?;
+        let index = self.res.params(self.param_owner).iter().position(|param| param.name == name)?;
         self.subst.get(index).copied()
     }
 
@@ -3011,7 +3025,7 @@ impl<'a> Checker<'a> {
             return instantiated;
         }
         let index = self.locals[..=local as usize].iter().filter(|inner| inner.param).count() - 1;
-        match self.res.sig(self.owner).and_then(|sig| sig.params.get(index).copied()) {
+        match self.res.sig(self.param_owner).and_then(|sig| sig.params.get(index).copied()) {
             Some(Ty::Param(generic)) => self
                 .res
                 .params(self.owner)
@@ -3068,7 +3082,7 @@ impl<'a> Checker<'a> {
             },
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
-            Ty::Param(index) => match self.res.params(self.owner).get(index as usize).and_then(|param| param.call.clone()) {
+            Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
                 Some(bound) => FnSig {
                     params: bound.sig.params.clone(),
                     ret: bound.sig.ret,
@@ -3263,10 +3277,6 @@ impl<'a> Checker<'a> {
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
         let env_ty = Ty::Adt(env);
         let env_ptr = Ty::Ptr(self.store.intern_pointee(env_ty));
-        // The shim carries the enclosing item's parameters, so a written type inside
-        // the closure body resolves `T` the way it does one scope out.
-        let owner_params = self.res.params(self.owner).to_vec();
-        self.res.generics.push((shim, owner_params));
         let id = self.store.add_closure(busty_store::ClosureRow {
             shim,
             env,
@@ -3311,6 +3321,7 @@ impl<'a> Checker<'a> {
             subst: self.subst.clone(),
             self_ty: self.self_ty,
             owner: shim,
+            param_owner: self.param_owner,
             generic: outer_generic,
             vars: outer_vars,
             locals: Vec::new(),

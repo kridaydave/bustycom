@@ -189,7 +189,7 @@ rises on the commit that implements more of the language.
 | slice | 8 | 7 | 1 | 0 |
 | **total** | **160** | **142** | **18** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `44a0912d78a31c5d`, 160 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `e7f22f11c23acf05`, 160 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustyc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against
