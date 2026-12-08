@@ -1746,7 +1746,7 @@ mod tests {
             assert_eq!(intrinsic.code(), code, "{intrinsic:?} reports a code from_code does not read back");
             code += 1;
         }
-        assert_eq!(code, 66, "the intrinsic table has {code} codes; a new one takes the next number at the end");
+        assert_eq!(code, 69, "the intrinsic table has {code} codes; a new one takes the next number at the end");
     }
 
     #[test]
