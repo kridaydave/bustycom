@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds forty-one programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds forty-two programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -99,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 41, "the corpus is forty-one programs: {names:?}");
+    assert_eq!(names.len(), 42, "the corpus is forty-two programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
