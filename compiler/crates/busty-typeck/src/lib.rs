@@ -1260,7 +1260,8 @@ impl<'a> Checker<'a> {
                 // no return type holds — so that slot settles on `!` instead of
                 // staying open (`let a = || loop {};`). Where the position *does*
                 // ask for a type, that type is the expression's answer: an annotated
-                // `let` and a struct field store what they declared, not `!`.
+                // `let` stores what it declared, not `!`. (A struct field's operand is
+                // a separate, pre-existing defect: KRI-156.)
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
@@ -5101,7 +5102,21 @@ impl<'a> Checker<'a> {
                 (block.ty, TExprKind::Block(block))
             }
             ExprKind::Return(value) => {
-                let ret = self.representative(self.ret);
+                let mut ret = self.representative(self.ret);
+                // A closure that declared no return type holds an open slot, and a
+                // bare `return;` is what settles it on `()`: rustc runs `|| { return;
+                // }`, and asking the slot to equal `()` before anything has written it
+                // is E0069 for a program that is fine.
+                if value.is_none() {
+                    if let Ty::GenVar(index) = ret {
+                        if let Some(cell) = self.generic.get_mut(index as usize) {
+                            if cell.0.is_none() {
+                                cell.0 = Some(Ty::Unit);
+                            }
+                        }
+                        ret = Ty::Unit;
+                    }
+                }
                 let value = match value {
                     None if ret == Ty::Unit => None,
                     None => {
