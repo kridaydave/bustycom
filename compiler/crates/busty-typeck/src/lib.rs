@@ -5907,6 +5907,12 @@ fn finalize_body(
     body.sig.ret = ctx.resolve(body.sig.ret);
     ctx.block(&mut body.block);
     body.ty = ctx.resolve(body.ty);
+    if let Some(def) = ctx.pending_instances.first().copied() {
+        // Nothing in the body produced the value, so there is no line to name: the
+        // refusal still happens rather than leaving the type for `llc`.
+        let elements = laid_out_shape(ctx.res, Ty::Adt(def));
+        ctx.report_instance(elements);
+    }
     ctx.ok
 }
 
@@ -5953,6 +5959,20 @@ struct Finalize<'a> {
 }
 
 impl Finalize<'_> {
+    /// One `BUSTY002` for an instance too large to lay out, at the line the walk
+    /// has reached.
+    fn report_instance(&mut self, elements: u64) {
+        refusal(
+            self.diags,
+            self.span,
+            &format!(
+                "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
+                busty_store::MAX_ARRAY_LEN
+            ),
+        );
+        self.ok = false;
+    }
+
     fn representative(&self, ty: Ty) -> Ty {
         match ty {
             Ty::IntVar(i) | Ty::FloatVar(i) => match self.vars.get(i as usize).and_then(|cell| cell.bound) {
@@ -5975,20 +5995,6 @@ impl Finalize<'_> {
     /// An applied type whose arguments are now settled becomes the instantiation
     /// it names: this is the step where `Pair<?0>` turns into the clone codegen has
     /// a layout for.
-    /// One `BUSTY002` for an instance too large to lay out, at the line the walk
-    /// has reached.
-    fn report_instance(&mut self, _def: DefId, elements: u64) {
-        refusal(
-            self.diags,
-            self.span,
-            &format!(
-                "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
-                busty_store::MAX_ARRAY_LEN
-            ),
-        );
-        self.ok = false;
-    }
-
     fn resolve(&mut self, ty: Ty) -> Ty {
         match self.representative(ty) {
             // An array or a slice whose element the checker left open settles on
@@ -6042,7 +6048,7 @@ impl Finalize<'_> {
                                 }
                             } else if !self.refused_instances.contains(&clone) {
                                 self.refused_instances.push(clone);
-                                self.report_instance(clone, elements);
+                                self.report_instance(elements);
                                 return Ty::Adt(clone);
                             }
                         }
@@ -6365,7 +6371,13 @@ impl Finalize<'_> {
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
-        if !self.pending_instances.is_empty() && self.span != Span::DUMMY {
+        // An oversized instance settled while a binding's type was resolved is
+        // reported where the body *puts* a value of it, not at whichever expression
+        // the walk happened to reach first.
+        if !self.pending_instances.is_empty()
+            && self.span != Span::DUMMY
+            && laid_out_shape(self.res, expr.ty) > busty_store::MAX_ARRAY_LEN
+        {
             let mut pending = std::mem::take(&mut self.pending_instances);
             for def in pending.drain(..) {
                 if self.refused_instances.contains(&def) {
@@ -6373,7 +6385,7 @@ impl Finalize<'_> {
                 }
                 self.refused_instances.push(def);
                 let elements = laid_out_shape(self.res, Ty::Adt(def));
-                self.report_instance(def, elements);
+                self.report_instance(elements);
                 break;
             }
         }

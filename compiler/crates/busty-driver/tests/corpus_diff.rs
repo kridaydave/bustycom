@@ -145,6 +145,27 @@ fn every_corpus_program_prints_what_rustc_prints() {
 }
 
 /// The first error-level diagnostic's `(code, message)` in a JSON line stream.
+/// The line the first coded error's primary span starts on, or 0 when it names
+/// none. A refusal about a construct has a place in the source; one about the crate
+/// (a missing `main`) does not, which is why this is read per row rather than
+/// assumed.
+fn first_error_line(output: &str) -> u32 {
+    for line in output.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') || !line.contains("\"level\":\"error\"") {
+            continue;
+        }
+        if !line.contains("\"code\":{\"code\":") {
+            continue;
+        }
+        let at = line.find("\"line_start\":").map(|at| at + "\"line_start\":".len());
+        let Some(at) = at else { continue };
+        let digits: String = line[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse().unwrap_or(0);
+    }
+    0
+}
+
 fn first_error_code(output: &str) -> Option<(String, String)> {
     for line in output.lines() {
         let line = line.trim();
@@ -230,6 +251,16 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
             Some((found, message)) => {
                 if &found != code {
                     failures.push(format!("{file}: code {found}, expected {code} ({message})"));
+                }
+                // A size refusal is about a construct the source wrote, so it names the
+                // line that wrote it. The rule is keyed on the message rather than on
+                // the code because `BUSTY002` also carries refusals about the crate
+                // (`a block nested more than 12 levels deep`), which have no line to
+                // name. This is the property a refusal rendered with no span at all
+                // passes: the element bound printed at 0:0 twice and every suite stayed
+                // green, because nothing read the span.
+                if found == "BUSTY002" && message.contains("elements") && first_error_line(&stderr) == 0 {
+                    failures.push(format!("{file}: a size refusal names no line: {message}"));
                 }
                 if !message.contains(phrase) {
                     failures.push(format!("{file}: message does not name `{phrase}`: {message}"));
