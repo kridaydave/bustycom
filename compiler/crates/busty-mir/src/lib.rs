@@ -201,8 +201,16 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         open: true,
         loops: Vec::new(),
         scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
-        moved: vec![false; checked.locals.len()],
+        flags: vec![None; checked.locals.len()],
     };
+    for index in 0..checked.params.len() {
+        let local = Local(checked.params[index]);
+        if let Some(ty) = builder.mir.locals.get(local.0 as usize).copied() {
+            if owns_something(ty) {
+                builder.set_flag(local, true);
+            }
+        }
+    }
     let value = builder.lower_scoped_block(&checked.block, None, false).ok().flatten();
     if builder.open {
         // The end of the body: its locals and then its parameters go, in one
@@ -274,13 +282,12 @@ struct Builder<'a> {
     /// it, so an early exit drops what it leaves behind and the block it left
     /// keeps lowering into a block nothing branches to.
     scopes: Vec<Scope>,
-    /// Whether a local's value was moved into something else. A moved value is
-    /// not dropped: its new owner is. The flag is set on a whole-value use of the
-    /// local and cleared when the binding is assigned again; it is not per-path,
-    /// so a value moved on one branch and kept on the other leaks rather than
-    /// dropping twice. That is the safe direction, and it is named in the
-    /// divergence list.
-    moved: Vec<bool>,
+    /// One `bool` local per droppable binding: whether it still holds a value.
+    /// rustc calls this a drop flag. It is a runtime value, so a move on one path
+    /// and a kept value on another are each right where they happen — the flag is
+    /// false on the path that moved, true on the path that did not. A local with
+    /// no flag owns nothing that has to ask.
+    flags: Vec<Option<Local>>,
 }
 
 impl Builder<'_> {
@@ -351,6 +358,9 @@ impl Builder<'_> {
                 TStmt::Let { local, init } => {
                     let value = self.lower_expr(init)?;
                     self.assign(Local(*local), Rvalue::Use(value));
+                    if owns_something(init.ty) {
+                        self.set_flag(Local(*local), true);
+                    }
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.locals.push(Local(*local));
                     }
@@ -397,17 +407,51 @@ impl Builder<'_> {
         }
     }
 
-    /// Drop one local's value unless it was moved out of it, and unless its type
-    /// owns nothing. Codegen turns a `Drop` of a type with no glue into nothing,
-    /// so the statement only needs the coarse test.
-    fn drop_local(&mut self, local: Local) {
-        if self.moved.get(local.0 as usize).copied().unwrap_or(true) {
+    /// The drop flag of one binding, created on first use: a `bool` local that
+    /// starts out false, so a value is only dropped after it has been stored.
+    fn flag_of(&mut self, local: Local) -> Local {
+        if let Some(flag) = self.flags.get(local.0 as usize).copied().flatten() {
+            return flag;
+        }
+        let flag = self.temp(Ty::Bool);
+        if let Some(slot) = self.flags.get_mut(local.0 as usize) {
+            *slot = Some(flag);
+        }
+        flag
+    }
+
+    /// Set a binding's flag: true when it holds a value, false when it gave one
+    /// away.
+    fn set_flag(&mut self, local: Local, held: bool) {
+        let flag = self.flag_of(local);
+        self.assign(flag, Rvalue::Use(Operand::Bool(held)));
+    }
+
+    /// Drop a place only when its flag says it still holds something: the runtime
+    /// form of "the value may have moved on a path that reached here".
+    fn drop_if_held(&mut self, place: Place, flag: Local) {
+        if !self.open {
             return;
         }
+        let drop_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
+        self.switch_to(drop_bb);
+        self.emit(Statement::Drop(place));
+        self.terminate(Terminator::Goto(join_bb));
+        self.switch_to(join_bb);
+    }
+
+    /// Drop one local's value unless its flag says it moved out, and unless its
+    /// type owns nothing. Codegen turns a `Drop` of a type with no glue into
+    /// nothing, so the statement only needs the coarse test.
+    fn drop_local(&mut self, local: Local) {
         let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { return };
-        if owns_something(ty) {
-            self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+        if !owns_something(ty) {
+            return;
         }
+        let flag = self.flag_of(local);
+        self.drop_if_held(Place { local, projections: Vec::new() }, flag);
     }
 
     /// What an early exit leaves behind: every scope opened inside the loop (for
@@ -469,9 +513,7 @@ impl Builder<'_> {
             TExprKind::Local(local) => {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
-                if let Some(moved) = self.moved.get_mut(*local as usize) {
-                    *moved = true;
-                }
+                self.set_flag(Local(*local), false);
                 Ok(Operand::Copy(Local(*local)))
             }
             TExprKind::Unary(op, inner) => {
@@ -534,10 +576,15 @@ impl Builder<'_> {
                 // glue lowers to nothing in codegen. A binding that was moved out
                 // of holds nothing: its new owner drops it, and freeing it here
                 // as well is a double free (`let q = *b; b = Box::new(..);`).
-                let was_moved = place.projections.is_empty()
-                    && self.moved.get(target.0 as usize).copied().unwrap_or(false);
-                if !was_moved {
-                    self.emit(Statement::Drop(place.clone()));
+                let place_has_no_projections = place.projections.is_empty();
+                match place_has_no_projections {
+                    true => {
+                        let flag = self.flag_of(target);
+                        self.drop_if_held(place.clone(), flag);
+                    }
+                    // A field write releases the field's old value; a field is not
+                    // a binding and carries no flag.
+                    false => self.emit(Statement::Drop(place.clone())),
                 }
                 match place.projections.is_empty() {
                     // The local's own type, not the expression's: an assignment's
@@ -546,8 +593,8 @@ impl Builder<'_> {
                     false => self.emit(Statement::Store { place, value }),
                 }
                 // A store puts a value back into a binding that was moved out of.
-                if let Some(moved) = self.moved.get_mut(target.0 as usize) {
-                    *moved = false;
+                if place_has_no_projections {
+                    self.set_flag(target, true);
                 }
                 Ok(Operand::Unit)
             }
@@ -643,9 +690,7 @@ impl Builder<'_> {
                 let box_local = box_place.local.0 as usize;
                 self.emit(Statement::FreeBox(box_place));
                 // The box is released here, so the scope end must not drop it.
-                if let Some(moved) = self.moved.get_mut(box_local) {
-                    *moved = true;
-                }
+                self.set_flag(Local(box_local as u32), false);
                 Ok(Operand::Copy(temp))
             }
             // `Box::new(value)`: one allocation holding a copy of the value, and
@@ -937,6 +982,9 @@ impl Builder<'_> {
             match &arm.pattern {
                 TPat::Bind(local) => {
                     self.assign(Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
+                    if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
+                        self.set_flag(Local(*local), true);
+                    }
                     bound.push(Local(*local));
                 }
                 TPat::Variant { bindings, .. } => {
@@ -945,6 +993,9 @@ impl Builder<'_> {
                         projections.push(Projection::Field(*index));
                         let place = Place { local: scrutinee_local, projections };
                         self.assign(Local(*local), Rvalue::Read(place));
+                        if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
+                            self.set_flag(Local(*local), true);
+                        }
                         bound.push(Local(*local));
                     }
                 }

@@ -3,24 +3,24 @@
   "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 207,
-    "sha256": "91fad3308f790071cbf01bd9f9b1abe588dd22ee44aafcb4dfde03167939c52e"
+    "cases": 209,
+    "sha256": "b860fbe88735ace602e25bc3fd05325bcf75760d608f6aa81f85bb9d7aea0d4e"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "3c0d2b05d9f3a6e8"
+    "bustyc_sha256": "23f4572088027dcf"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T04:10:46Z",
-  "run_s": 57.7,
+  "measured_at": "2026-12-08T04:21:00Z",
+  "run_s": 75.0,
   "totals": {
-    "cases": 207,
-    "passed": 175,
+    "cases": 209,
+    "passed": 177,
     "refused": 32,
     "failed": 0,
-    "passed_behaviour": 100,
+    "passed_behaviour": 102,
     "passed_diagnostic": 75,
     "passed_promoted": 0
   },
@@ -41,8 +41,8 @@
     },
     {
       "category": "expr",
-      "cases": 36,
-      "passed": 31,
+      "cases": 38,
+      "passed": 33,
       "refused": 5,
       "failed": 0
     },
@@ -2739,6 +2739,46 @@
       }
     },
     {
+      "case": "conformance/corpus/expr/move_on_one_branch.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "drop 1\np 2\ndrop 2\n",
+        "stdout_sha256": "9a3f84cdd9c993ee8f7c9c176c5d0af28ea808181ecf49bef9f8f5c5c56d20ac",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "drop 1\np 2\ndrop 2\n",
+        "stdout_sha256": "9a3f84cdd9c993ee8f7c9c176c5d0af28ea808181ecf49bef9f8f5c5c56d20ac",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/move_then_assign_in_branch.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "q 1\ndrop 1\ndrop 2\n",
+        "stdout_sha256": "43cf5e3129264a2cb5b4b08c03cba97c93559cb73d5874c30f385cc4ba738ffa",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "q 1\ndrop 1\ndrop 2\n",
+        "stdout_sha256": "43cf5e3129264a2cb5b4b08c03cba97c93559cb73d5874c30f385cc4ba738ffa",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/expr/temp_field_copy_read.rs",
       "category": "expr",
       "kind": "pass",
@@ -4244,8 +4284,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 207,
-    "min_passed": 175,
+    "min_cases": 209,
+    "min_passed": 177,
     "failed_exempt": [],
     "ok": true,
     "reasons": []

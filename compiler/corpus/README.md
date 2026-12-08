@@ -119,10 +119,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   value an assignment overwrites; fields of a struct and the live variant of an
   enum are released after the type's own `Drop::drop`, exactly in rustc's order.
   What is narrower than rustc, and why the corpus keeps to these shapes:
-  - **Moves are not tracked per path.** A local whose whole value was used
-    somewhere in its block is not dropped at the end of it, so a value moved on
-    one branch and kept on the other leaks instead of dropping twice. That is the
-    safe direction, and every case here moves a value on the path that takes it.
+  - **Moves are tracked by a drop flag per binding.** Every binding whose type has
+    glue carries a runtime `bool` — true while it holds a value, cleared where the
+    value moves out and set again where one is stored — and every drop, at a scope
+    end or before an assignment, is guarded by it. A value moved on one branch and
+    kept on the other is released exactly once on each path, which is what rustc
+    does. A value moved out of a *field* is still the field-move refusal above: a
+    field carries no flag.
   - **A temporary's base is released where it is read, not at the end of the
     statement.** `H { k: 5, m: N { .. } }.k` copies the field out and then drops the
     rest of the base, once, before the rest of the statement runs; rustc keeps it
