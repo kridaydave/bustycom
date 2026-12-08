@@ -58,7 +58,7 @@ comparison. Neither is a discovery.
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
 | `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text (with the `Utf8Error` arm of its `Result` taken), `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End,Current}`, `?` propagating an `io::Error` out of four `Result` bodies and `Ok(())` as one of their returns, `read_dir` counted through a `for` loop over a `Result` per turn, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
-
+| `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -232,17 +232,22 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.
-- **Float printing.** `println!` formats integers, `bool`s and `&str`; a float
-  argument is refused by name (`BUSTY002`) rather than printed with a format that
-  differs from Rust's `Display`. The float programs therefore read their values
-  through comparisons. A `&str` is printed with `%.*s` — its length and its
-  pointer — rather than with `%s`, so a string that is a window on somebody else's
-  buffer (what `str::from_utf8` returns) prints exactly its bytes and cannot run
-  to a terminator it does not have.
-- **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
-  do not exist here at all and are refusals. Indexing does exist, and it checks
-  its bounds — but the failure path is a call to a small helper the module emits,
-  which writes rustc's words to stderr and exits 101 rather than unwinding:
+- **Float printing.** `println!` formats integers and `bool`s; a float argument
+  is refused by name (`BUSTY002`) rather than printed with a format that differs
+  from Rust's `Display`. The float programs therefore read their values through
+  comparisons. A `&str` is written through the same `Formatter` leaves as a
+  `&[u8]` slice — a pointer and a length — so a string that is a window on
+  somebody else's buffer (what `str::from_utf8` returns) prints exactly its bytes
+  and cannot run to a terminator it does not have.
+- **Panics and unwinding.** There is no unwinding runtime. `panic!` exists as a
+  formatting macro — it writes its message to stderr and exits 101, which is the
+  status rustc's panic leaves behind, but the bytes on stderr are this build's
+  (`bad 3`) and not rustc's `thread 'main' panicked at …` frame, so no rig
+  compares them; `unwrap` does not exist and is a refusal. Indexing does exist,
+  and it checks its bounds — but the failure path is a call to a small helper the
+  module emits, which writes rustc's words to stderr and exits 101 rather than
+  unwinding:
+
   `index out of bounds: the len is 3 but the index is 7`,
   `range start index 5 out of range for slice of length 3`,
   `range end index 9 out of range for slice of length 3` and
@@ -253,6 +258,26 @@ because they are runtime behaviour this layer deliberately does not implement:
   convention held by review, not a gate; `p31_index_panic` and
   `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
   compare.
+- **`core::fmt`: what a formatter is, and what a `&str` is.** `Display`, `Debug`,
+  `Formatter`, `Error` and a nominal `Result` ship as a `core::fmt` module the
+  compiler parses beside the crate root (`CORE_PRELUDE` in `busty-driver`), so
+  `use core::fmt::…` and a `std::fmt` re-export resolve; the leaves that touch a
+  buffer — the sink, the integer and bool conversions, the escaped-byte writer —
+  are intrinsics the compiler lowers, and everything above them is source. Three
+  divergences follow, none of them observable in the corpus. A `&str` is the byte
+  slice `&[u8]`: this build has no `str` of its own, and `Formatter::write_str`
+  takes `&[u8]`, so a parameter or annotation of `&str` is the one spelling a
+  program cannot write. `write!` and `writeln!` yield `()` rather than
+  `fmt::Result`, because a write into memory or a file descriptor cannot fail
+  here; a `fmt` method still returns `fmt::Result`, and a body ends with
+  `fmt::Result::Ok(())` rather than a tail `write!`. The `fmt::Result` this
+  build declares is its own nominal enum, `Ok(()) | Err(Error)`, not the generic
+  `core::result::Result`: a `std::io::Result` is a differently-declared type with
+  a different `DefId`, and `conformance/corpus/fmt/result_nominal.rs` pins that a
+  same-shaped user type is `E0308` rather than accepted. Only `{}` and `{:?}` are
+  format specs here; every other flag (width, fill, precision, `{:x}`) is refused
+  by name (`BUSTY002`, `conformance/corpus/fmt/hex_refused.rs`) rather than
+  printed in the default form, and a float argument is still refused.
 - **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
   compile time, through the deny-by-default `unconditional_panic` lint — an error
   with no code, which neither corpus format can express. This build instead emits

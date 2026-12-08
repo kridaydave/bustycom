@@ -298,8 +298,28 @@ pub struct InstRow {
     pub args: Vec<Ty>,
 }
 
+/// The items of the shipped `core::fmt` floor, found once after registration.
+/// Type checking reads it to dispatch a `{}`/`{:?}` to the right impl or the right
+/// intrinsic, and to tell a `fmt::Result` from every other `Result`.
+#[derive(Clone, Debug, Default)]
+pub struct Builtins {
+    pub fmt: Option<ModuleId>,
+    pub formatter: Option<DefId>,
+    pub string: Option<DefId>,
+    pub result: Option<DefId>,
+    pub error: Option<DefId>,
+    pub display: Option<DefId>,
+    pub debug: Option<DefId>,
+    /// The prelude methods the compiler lowers, by def.
+    pub methods: HashMap<DefId, Intrinsic>,
+}
+
+pub use busty_store::Intrinsic;
+
 pub struct Resolution {
     pub modules: ModuleTree,
+    /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
+    pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
     /// Every function's signature, keyed by def — templates included, and every
@@ -419,6 +439,16 @@ impl Resolution {
     /// imports one.
     pub fn lookup_type(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
         self.binding(store, module, name, Namespace::Type).map(|entry| entry.def)
+    }
+
+    /// The module a submodule name names, from `module`.
+    pub fn child_module(&self, store: &Store, module: ModuleId, name: &str) -> Option<ModuleId> {
+        self.child(store, module, name).map(|child| child.module)
+    }
+
+    /// The crate root's module id.
+    pub fn root(&self) -> ModuleId {
+        0
     }
 
     /// The module a bare name names in `module`, if the module declares or
@@ -1040,6 +1070,30 @@ impl Resolution {
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
         self.methods.iter().find(|method| method.def == method_def).map(|method| method.self_ty)
+    }
+
+    /// The impl method `<ty as trait_def>::name`, with the impl's instantiation
+    /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
+    /// the trait matches the type.
+    pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        for header in &self.impls {
+            if header.trait_def != Some(trait_def) {
+                continue;
+            }
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            if !self.match_template(header.self_ty, ty, &mut binds) {
+                continue;
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.def, inst));
+        }
+        None
     }
 
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
@@ -2074,6 +2128,11 @@ fn bind_item(
                 def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
                 _ => {}
             }
+            // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
+            // binds it, and rustc lets a trait be imported and re-exported.
+            if res.traits.iter().any(|decl| decl.def == def) {
+                namespaces.push(Namespace::Type);
+            }
             if res.unit_structs.contains(&def) {
                 namespaces.push(Namespace::Value);
             }
@@ -2155,6 +2214,7 @@ struct Scope<'a> {
 /// not a store row.
 pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
     let mut res = Resolution {
+        builtins: Builtins::default(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -2353,7 +2413,35 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    once every field type and every signature exists, rather than emitted as a
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
+    res.builtins = find_builtins(store, &res);
     res
+}
+
+/// Find the shipped `core::fmt` floor in the registered tree. Absent when the
+/// prelude was not spliced (a test that builds a tree by hand), and every caller
+/// treats that as "no formatting surface" rather than panicking.
+fn find_builtins(store: &Store, res: &Resolution) -> Builtins {
+    let mut builtins = Builtins::default();
+    let Some(core) = res.child_module(store, res.root(), "core") else { return builtins };
+    let Some(fmt) = res.child_module(store, core, "fmt") else { return builtins };
+    builtins.fmt = Some(fmt);
+    builtins.formatter = res.lookup_type(store, fmt, "Formatter");
+    builtins.string = res.lookup_type(store, fmt, "String");
+    builtins.error = res.lookup_type(store, fmt, "Error");
+    builtins.display = res.lookup_type(store, fmt, "Display");
+    builtins.debug = res.lookup_type(store, fmt, "Debug");
+    builtins.result = res.lookup_type(store, fmt, "Result");
+    if let Some(formatter) = builtins.formatter {
+        for method in &res.methods {
+            if method.self_def != formatter {
+                continue;
+            }
+            if let Some(intrinsic) = Intrinsic::of(&method.name) {
+                builtins.methods.insert(method.def, intrinsic);
+            }
+        }
+    }
+    builtins
 }
 
 /// One item's shape before its field types are resolved.
@@ -3081,8 +3169,11 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     let mut first = u32::from(layout.has_tag);
     for variant in &adt.variants {
         let fields: Vec<Ty> = variant.fields.iter().map(|field| field.ty).collect();
-        first += fields.len() as u32;
-        layout.variants.push(VariantLayout { first: first - fields.len() as u32, fields });
+        // A `()` field is carried in the type and occupies no LLVM slot, so the
+        // next variant's payload starts where the non-unit fields of this one end.
+        let width = fields.iter().filter(|ty| **ty != Ty::Unit).count() as u32;
+        layout.variants.push(VariantLayout { first, fields });
+        first += width;
     }
     layout
 }

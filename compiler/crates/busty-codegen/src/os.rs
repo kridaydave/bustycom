@@ -26,6 +26,20 @@ use crate::{CodegenItem, TempCounter, value_of};
 /// these exactly once, in the module that uses it.
 pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
     match intrinsic {
+        // The `core::fmt` leaves are emitted as helpers beside the module, not
+        // called through a libc symbol.
+        Intrinsic::Open
+        | Intrinsic::Take
+        | Intrinsic::Append
+        | Intrinsic::Flush
+        | Intrinsic::WriteStr
+        | Intrinsic::WriteInt
+        | Intrinsic::WriteUint
+        | Intrinsic::WriteBool
+        | Intrinsic::WriteStrDebug
+        | Intrinsic::WriteString
+        | Intrinsic::WriteStringDebug
+        | Intrinsic::Exit => &[],
         Intrinsic::FsMetadata => &["stat", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FsCreateDirAll => &["mkdir", "llvm.memcpy", "llvm.umin", "__errno_location"],
         Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy", "llvm.umin"],
@@ -65,6 +79,20 @@ pub fn emit(
     ir: &mut String,
 ) -> Result<(), String> {
     match intrinsic {
+        // A `core::fmt` leaf is lowered by the caller, not here: this module is
+        // the kernel's own surface.
+        Intrinsic::Open
+        | Intrinsic::Take
+        | Intrinsic::Append
+        | Intrinsic::Flush
+        | Intrinsic::WriteStr
+        | Intrinsic::WriteInt
+        | Intrinsic::WriteUint
+        | Intrinsic::WriteBool
+        | Intrinsic::WriteStrDebug
+        | Intrinsic::WriteString
+        | Intrinsic::WriteStringDebug
+        | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
         Intrinsic::FsMetadata => {
             let (path, _) = c_path(item, args, 0, temps, ir)?;
             let out = pointer_arg(item, args, 1, temps, ir)?;

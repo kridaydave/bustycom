@@ -616,12 +616,15 @@ pub enum ExprKind {
     Int { value: i128, suffix: Option<IntTy> },
     Float { value: f64, suffix: Option<FloatTy> },
     Bool(bool),
-    /// A string literal, as a value: `"…"` is a `&'static str`, which this build
-    /// carries as a pointer and a length. It is what a path argument and a file's
-    /// contents are read back as, and the one place a `str` meets source.
+    /// A string literal `"…"`. Its type is `&str`, which this build carries as a
+    /// pointer and a length: the same two words a slice is, read as text. It is
+    /// what a path argument and a file's contents are read back as, what a
+    /// formatter writes, and the one place a `str` meets source. A byte-string
+    /// literal is still refused by name.
     Str(String),
-    /// `()`, the unit value: what a call that returns nothing hands back, and the
-    /// payload of `Ok(())`.
+    /// `()`: the unit value. The same value an empty block evaluates to, written
+    /// out so that `Ok(())` and a unit-typed argument are source this parser can
+    /// read rather than a tuple it refuses.
     Unit,
     /// A path: a local (`x`), an item (`helper`, `Point::new`), or a unit struct
     /// or variant (`Point`, `Color::Red`). One segment is a bare name; two are
@@ -693,6 +696,10 @@ pub enum ExprKind {
         path: Vec<String>,
         leading_colon: bool,
         format: Option<String>,
+        /// The leading expression of a writer macro: `write!(f, "…")` carries `f`
+        /// here, because the string after it is the format and the two are not
+        /// interchangeable.
+        first: Option<Box<ExprTree>>,
         args: Vec<ExprTree>,
         /// The invocation's own tokens, kept because a `macro_rules!` matcher
         /// matches token trees and the parsed arguments cannot stand in for them:
@@ -703,15 +710,38 @@ pub enum ExprKind {
         /// end reads, and it says so with this text.
         arguments_error: Option<String>,
     },
-    /// `println!` after expansion: the format string with `{}` placeholders and
-    /// one argument per placeholder.
-    Print { format: String, args: Vec<ExprTree> },
+    /// A formatting macro after expansion: where it writes, and the literal text
+    /// and checked arguments, in order.
+    Fmt { target: FmtTarget, pieces: Vec<FmtPiece> },
     /// An expression this compiler does not implement, named.
     Unsupported(String),
     /// `=` whose left side is not a place (`1 = 2`, `f() = x`). Kept as its own
     /// shape rather than a named refusal so the checker can report rustc's own
     /// `E0070` for it.
     NotAValue,
+}
+
+/// Where a formatting macro writes, and what value the macro produces.
+#[derive(Clone, Debug)]
+pub enum FmtTarget {
+    /// `print!` / `println!`: a fresh stdout sink.
+    Stdout,
+    /// `eprint!` / `eprintln!`: a fresh stderr sink.
+    Stderr,
+    /// `format!`: an in-memory buffer, returned as a `String`.
+    Buffer,
+    /// `panic!`: a fresh stderr sink, then exit(101).
+    Panic,
+    /// `write!` / `writeln!`: an existing `&mut Formatter`.
+    Writer(Box<ExprTree>),
+}
+
+/// One piece of a format string: literal text, or an argument and whether the
+/// placeholder asked for its `Debug` rendering (`{:?}`) or its `Display` (`{}`).
+#[derive(Clone, Debug)]
+pub enum FmtPiece {
+    Lit(String),
+    Arg { expr: ExprTree, debug: bool },
 }
 
 /// One assignable place: a local, then zero or more field projections.
@@ -1899,30 +1929,30 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
                 path,
                 leading_colon,
                 format: None,
+                first: None,
                 args: Vec::new(),
                 arguments_error: Some(err.to_string()),
                 tokens: mac.tokens.clone(),
             };
         }
     };
-    let mut items = parsed.into_iter();
-    let format = match items.next() {
+    let exprs: Vec<syn::Expr> = parsed.into_iter().collect();
+    let string_at = |index: usize| match exprs.get(index) {
         Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) => Some(text.value()),
         _ => None,
     };
-    let args: Vec<ExprTree> = match format {
-        Some(_) => items.map(|expr| expr_tree(&expr, lines, file)).collect(),
-        // No leading literal: the whole list is arguments (`println!(x)`), which
-        // expansion refuses by name — rustc requires a format string there too.
-        None => {
-            let rest: Vec<ExprTree> = parser
-                .parse2(mac.tokens.clone())
-                .map(|list| list.iter().map(|expr| expr_tree(expr, lines, file)).collect())
-                .unwrap_or_default();
-            rest
-        }
+    // A format string is the *second* argument of a writer macro (`write!(f, "…")`)
+    // and the first of every other one. Detecting it by position keeps `write!`'s
+    // target as the expression it is, rather than reading the writer as a format
+    // and the format as a writer.
+    let (format, first, rest) = match (string_at(0), string_at(1)) {
+        (Some(text), _) => (Some(text), None, 1),
+        (None, Some(text)) => (Some(text), exprs.first().map(|expr| Box::new(expr_tree(expr, lines, file))), 2),
+        // No string literal at all (`println!(x)`): expansion refuses it by name.
+        (None, None) => (None, None, 0),
     };
-    ExprKind::Macro { path, leading_colon, format, args, arguments_error: None, tokens: mac.tokens.clone() }
+    let args: Vec<ExprTree> = exprs[rest.min(exprs.len())..].iter().map(|expr| expr_tree(expr, lines, file)).collect();
+    ExprKind::Macro { path, leading_colon, format, first, args, arguments_error: None, tokens: mac.tokens.clone() }
 }
 
 /// How deep an expression may nest before this build refuses it.
@@ -2340,6 +2370,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 body: block_tree(&for_loop.body, lines, file),
             }
         }
+        // `()` is a value; a tuple with elements is still a tuple this build has
+        // no type for.
+        syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => ExprKind::Unit,
         other => ExprKind::Unsupported(expr_name(other)),
     };
     ExprTree { span, kind }
@@ -2904,7 +2937,7 @@ impl BuiltinExpansion {
     fn expr(&mut self, expr: &ExprTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> ExprTree {
         let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
         match &expr.kind {
-            ExprKind::Macro { path, leading_colon, format, args, tokens, arguments_error } => {
+            ExprKind::Macro { path, leading_colon, format, first, args, tokens, arguments_error } => {
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
@@ -2936,8 +2969,11 @@ impl BuiltinExpansion {
                     *failed = true;
                     return keep(ExprKind::Unsupported(kind_name(&expr.kind)));
                 }
+                // The leading expression of a writer macro is expanded like any
+                // other argument: `write!(make(), "…")` may hold a macro call.
+                let first = first.as_ref().map(|first| self.expr(first, diags, failed, depth));
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
-                match expand_macro(path, *leading_colon, format.as_deref(), &args, expr.span, diags) {
+                match expand_macro(path, *leading_colon, format.as_deref(), first.as_ref(), &args, expr.span, diags) {
                     Some(kind) => keep(kind),
                     None => {
                         *failed = true;
@@ -3018,10 +3054,6 @@ impl BuiltinExpansion {
                     })
                     .collect(),
             }),
-            ExprKind::Print { format, args } => keep(ExprKind::Print {
-                format: format.clone(),
-                args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
-            }),
             ExprKind::Array { elements } => keep(ExprKind::Array {
                 elements: elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
             }),
@@ -3052,11 +3084,16 @@ impl BuiltinExpansion {
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
             | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
             | ExprKind::Path { .. }
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
+            // An expansion's arguments were expanded before it was built, so the
+            // pieces a `Fmt` holds are already final.
+            ExprKind::Fmt { .. } => keep(expr.kind.clone()),
         }
     }
 
@@ -3336,6 +3373,7 @@ fn expand_macro(
     path: &[String],
     leading_colon: bool,
     format: Option<&str>,
+    first: Option<&ExprTree>,
     args: &[ExprTree],
     span: Span,
     diags: &mut Diags,
@@ -3347,87 +3385,163 @@ fn expand_macro(
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
-    if leading_colon || path != ["println"] {
-        // `::println!` is a different path from `println!`, and it says so in the
-        // refusal rather than looking like the written path.
-        let written = match leading_colon {
-            true => format!("::{dotted}"),
-            false => dotted.clone(),
-        };
-        // A one-segment name that reaches here is not a path this build declines to
-        // read: nothing is in scope for it, and a `macro_rules!` written in a body is
-        // one thing this build does not register.
-        let message = match leading_colon || path.len() > 1 {
-            true => format!("the macro path `{written}!` is not expanded in this build"),
-            false => format!(
-                "`{written}!` is not defined where this build can see it: a `macro_rules!` written inside a body is not registered here"
-            ),
-        };
-        refuse(diags, message);
+    if leading_colon {
+        refuse(diags, format!("the macro path `::{dotted}!` is not expanded in this build"));
+        return None;
+    }
+    let name = match path {
+        [name] => name.as_str(),
+        _ => {
+            refuse(diags, format!("the macro path `{dotted}!` is not expanded in this build"));
+            return None;
+        }
+    };
+    // A one-segment name that reaches here is not a path this build declines to
+    // read: nothing is in scope for it, and a `macro_rules!` written in a body is
+    // one thing this build does not register.
+    let refuse_unknown = |diags: &mut Diags| {
+        refuse(
+            diags,
+            format!("`{dotted}!` is not defined where this build can see it: a `macro_rules!` written inside a body is not registered here"),
+        );
+    };
+    // Where each macro writes. `panic!` writes to stderr and then exits 101, the
+    // status rustc's panic leaves behind; the newline is the one `println!`,
+    // `writeln!`, `eprintln!` and `panic!` carry and the others do not.
+    let (target, newline) = match name {
+        "print" => (FmtTarget::Stdout, false),
+        "println" => (FmtTarget::Stdout, true),
+        "eprint" => (FmtTarget::Stderr, false),
+        "eprintln" => (FmtTarget::Stderr, true),
+        "format" => (FmtTarget::Buffer, false),
+        "panic" => (FmtTarget::Panic, true),
+        "write" | "writeln" => {
+            let Some(writer) = first else {
+                refuse(diags, format!("`{name}!` needs a writer as its first argument, and this call does not have one that is an expression"));
+                return None;
+            };
+            (FmtTarget::Writer(Box::new(writer.clone())), name == "writeln")
+        }
+        _ => {
+            refuse_unknown(diags);
+            return None;
+        }
+    };
+    // A writer macro's leading expression was consumed as the writer. Any other
+    // macro with one read it as a format, which is a shape this build refuses
+    // rather than silently reorders.
+    if !matches!(target, FmtTarget::Writer(_)) && first.is_some() {
+        refuse(diags, format!("`{name}!` is not a macro this build expands with a leading-expression argument"));
         return None;
     }
     let Some(format) = format else {
         refuse(
             diags,
-            "`println!` needs a string literal as its format argument in this build, so a call whose first argument is not one is not expanded".to_owned(),
+            format!("`{name}!` needs a string literal as its format argument in this build, so a call whose format is not one is not expanded"),
         );
         return None;
     };
     // `puts`/`printf` stop at a NUL, so a format carrying one would print a prefix
     // and drop the rest: the object holds the bytes and the program is still wrong.
     if format.contains('\0') {
-        refuse(diags, "`println!` of a literal containing a NUL byte is not implemented in this build".to_owned());
+        refuse(diags, format!("`{name}!` of a literal containing a NUL byte is not implemented in this build"));
         return None;
     }
-    // Every decision below is taken on the literal's **value**, never on the token
-    // text: `println!("\x7d")` puts a brace in the value that a token scan cannot
-    // see, and `println!("\u{263A}")` is a smiley that a token scan reads as a
-    // brace. The format arrives here already unescaped, so a brace met below is in
-    // the text the program would print.
-    let mut placeholders = 0usize;
+    let mut pieces = match format_pieces(format, args, name, span, diags) {
+        Some(pieces) => pieces,
+        None => return None,
+    };
+    if newline {
+        pieces.push(FmtPiece::Lit("\n".to_owned()));
+    }
+    Some(ExprKind::Fmt { target, pieces })
+}
+
+/// Split a format string into literal text and `{}`/`{:?}` arguments. A brace is
+/// literal only when doubled (`{{`/`}}`); every other spec is a formatter flag no
+/// corpus case pins, and is refused by name rather than printed wrong.
+#[cfg(feature = "syn-frontend")]
+fn format_pieces(
+    format: &str,
+    args: &[ExprTree],
+    macro_name: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<Vec<FmtPiece>> {
+    let refuse = |diags: &mut Diags, message: String| {
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    };
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    let mut used = 0usize;
     let chars: Vec<char> = format.chars().collect();
     let mut index = 0usize;
     while index < chars.len() {
         match chars[index] {
             '{' if chars.get(index + 1) == Some(&'{') => {
-                refuse(diags, "`println!` with an escaped brace (`{{`/`}}`) is not implemented in this build".to_owned());
-                return None;
+                text.push('{');
+                index += 2;
             }
-            '{' if chars.get(index + 1) == Some(&'}') => {
-                placeholders += 1;
+            '}' if chars.get(index + 1) == Some(&'}') => {
+                text.push('}');
                 index += 2;
             }
             '{' => {
-                let spec: String = chars[index..].iter().take_while(|c| **c != '}').collect();
-                let spec = format!("{spec}}}");
-                refuse(
-                    diags,
-                    format!("`println!` with a format spec (`{spec}`) is not implemented in this build"),
-                );
-                return None;
-            }
-            '}' if chars.get(index + 1) == Some(&'}') => {
-                refuse(diags, "`println!` with an escaped brace (`{{`/`}}`) is not implemented in this build".to_owned());
-                return None;
+                let mut end = index + 1;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    refuse(diags, format!("`{macro_name}!` has an unmatched `{{` in its format string"));
+                    return None;
+                }
+                let spec: String = chars[index + 1..end].iter().collect();
+                let debug = match spec.as_str() {
+                    "" => false,
+                    ":?" => true,
+                    other => {
+                        refuse(
+                            diags,
+                            format!("`{macro_name}!` with the format spec `{{{other}}}` is not implemented in this build: only `{{}}` and `{{:?}}` are"),
+                        );
+                        return None;
+                    }
+                };
+                let Some(expr) = args.get(used) else {
+                    refuse(
+                        diags,
+                        format!("`{macro_name}!` has more format placeholders than the {} argument(s) it was given", args.len()),
+                    );
+                    return None;
+                };
+                used += 1;
+                if !text.is_empty() {
+                    pieces.push(FmtPiece::Lit(std::mem::take(&mut text)));
+                }
+                pieces.push(FmtPiece::Arg { expr: expr.clone(), debug });
+                index = end + 1;
             }
             '}' => {
-                refuse(diags, "`println!` with an unmatched `}` in its format string is not implemented in this build".to_owned());
+                refuse(diags, format!("`{macro_name}!` has an unmatched `}}` in its format string"));
                 return None;
             }
-            _ => index += 1,
+            other => {
+                text.push(other);
+                index += 1;
+            }
         }
     }
-    if placeholders != args.len() {
+    if !text.is_empty() {
+        pieces.push(FmtPiece::Lit(text));
+    }
+    if used != args.len() {
         refuse(
             diags,
-            format!(
-                "`println!` has {placeholders} format placeholder(s) but {} argument(s) were supplied in this build",
-                args.len()
-            ),
+            format!("`{macro_name}!` has {used} format placeholder(s) but {} argument(s) were supplied in this build", args.len()),
         );
         return None;
     }
-    Some(ExprKind::Print { format: format.to_owned(), args: args.to_vec() })
+    Some(pieces)
 }
 
 /// The name a macro node is reported by when expansion refuses it.
@@ -3694,9 +3808,8 @@ mod tests {
         let body = body.expect("expands");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Print { format, args } => {
-                assert_eq!(format, "hello");
-                assert!(args.is_empty());
+            ExprKind::Fmt { target: FmtTarget::Stdout, pieces } => {
+                assert!(matches!(pieces.as_slice(), [FmtPiece::Lit(text), FmtPiece::Lit(newline)] if text == "hello" && newline == "\n"));
             }
             other => panic!("expected a print, got {other:?}"),
         }
@@ -3709,8 +3822,14 @@ mod tests {
         let body = body.expect("expands");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Print { format, args } => {
-                assert_eq!(format, "{} {}");
+            ExprKind::Fmt { target: FmtTarget::Stdout, pieces } => {
+                let args: Vec<&ExprTree> = pieces
+                    .iter()
+                    .filter_map(|piece| match piece {
+                        FmtPiece::Arg { expr, .. } => Some(expr),
+                        FmtPiece::Lit(_) => None,
+                    })
+                    .collect();
                 assert_eq!(args.len(), 2);
                 assert!(matches!(args[1].kind, ExprKind::Binary(BinOp::Add, ..)));
             }
@@ -3788,15 +3907,16 @@ mod tests {
     #[test]
     fn a_placeholder_or_a_second_argument_is_refused_by_name() {
         for (src, named) in [
-            // `{}` with an argument is the supported shape now, so the refusals
-            // below are the ones a format string can still meet: an argument count
-            // that does not match, a spec, an escaped or unmatched brace, and a
-            // format argument that is not a string literal.
-            ("fn main() { println!(\"a {}\"); }", "placeholder(s) but 0 argument(s)"),
-            ("fn main() { println!(\"{:?}\", 1); }", "format spec"),
+            // `{}` and `{:?}` with an argument are the supported shapes now, so the
+            // refusals below are the ones a format string can still meet: an
+            // argument count that does not match, a spec (`{:x}`) this build does
+            // not implement, an unmatched brace, a writer macro with no writer, and
+            // a format argument that is not a string literal.
+            ("fn main() { println!(\"a {}\"); }", "more format placeholders than the 0 argument(s)"),
+            ("fn main() { println!(\"{:x}\", 1); }", "format spec"),
             ("fn main() { println!(\"\\x7d\"); }", "unmatched `}`"),
-            ("fn main() { println!(\"\\x7b\\x7d\"); }", "placeholder(s) but 0 argument(s)"),
-            ("fn main() { print!(\"hello\"); }", "`print!`"),
+            ("fn main() { println!(\"\\x7b\\x7d\"); }", "more format placeholders than the 0 argument(s)"),
+            ("fn main() { write!(\"hello\"); }", "needs a writer"),
             ("fn main() { nosuchmodule::println!(\"hello\"); }", "nosuchmodule::println!"),
             ("fn main() { println!(1); }", "string literal as its format"),
         ] {
@@ -3825,9 +3945,8 @@ mod tests {
         let body = body.expect("a smiley is not a placeholder");
         let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
         match &expr.kind {
-            ExprKind::Print { format, args } => {
-                assert_eq!(format, "\u{263A}");
-                assert!(args.is_empty());
+            ExprKind::Fmt { target: FmtTarget::Stdout, pieces } => {
+                assert!(matches!(pieces.first(), Some(FmtPiece::Lit(text)) if text == "\u{263A}"));
             }
             other => panic!("expected a print, got {other:?}"),
         }

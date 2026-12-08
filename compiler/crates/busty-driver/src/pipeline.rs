@@ -43,6 +43,91 @@ use busty_typeck::{build_coherence, check_body, ParamName};
 use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
 
+/// The formatting floor this compiler ships, written in the language it compiles.
+///
+/// `core::fmt` is the widest surface in the tree it targets — 221 references across
+/// 42 crates — and it is what `println!`, `format!`, `assert_eq!` and every error
+/// type are built on. This build reads no dependency's metadata, so the traits and
+/// the `Formatter` have to exist somewhere: they are parsed here, beside the crate
+/// root, and registered through the same path every other item takes.
+///
+/// What is here is the *surface*. The leaves that touch memory — the sink, the
+/// integer and bool conversions, the byte append — are intrinsics the compiler
+/// lowers (`Method` bodies that are empty `loop {}` below are markers, replaced at
+/// type checking by the intrinsic the method's own name selects).
+///
+/// `fmt::Result` is a nominal enum of its own: `Ok(())` or `Err(Error)`, declared
+/// under `core::fmt`, so a `std::io::Result` — a differently-declared type with a
+/// different `DefId` — can never satisfy it and the reverse holds too. The two
+/// share a shape and not an identity, which is exactly the rule the acceptance has
+/// to keep.
+const CORE_PRELUDE: &str = r#"
+pub mod core {
+    pub mod fmt {
+        // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
+        // the generic `Result`, so a `std::io::Result` — a differently-declared
+        // type with a different `DefId` — can never satisfy it and the reverse
+        // holds. They share a shape and not an identity.
+        pub enum Result {
+            Ok(()),
+            Err(Error),
+        }
+
+        pub struct Error {
+            pub code: i64,
+        }
+
+        pub struct Formatter {
+            pub handle: i64,
+        }
+
+        pub struct String {
+            pub handle: i64,
+        }
+
+        pub trait Display {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        pub trait Debug {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        impl Formatter {
+            pub fn open(kind: i64) -> Formatter {
+                loop {}
+            }
+            pub fn append(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn flush(&mut self) {
+                loop {}
+            }
+            pub fn write_str(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn write_int(&mut self, v: i64) {
+                loop {}
+            }
+            pub fn write_uint(&mut self, v: u64) {
+                loop {}
+            }
+            pub fn write_bool(&mut self, v: bool) {
+                loop {}
+            }
+            pub fn write_str_debug(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn take(&mut self) -> String {
+                loop {}
+            }
+        }
+
+    }
+}
+
+"#;
+
 /// The phases, in the order they run. A test asserts the session's trace is this
 /// sequence, so the order is a checked claim rather than a comment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -137,14 +222,15 @@ impl PhaseStamps {
     /// raw `Store::counts` says how big the library is on every row and hides what
     /// the phase did to the code being compiled. The prelude's own rows are
     /// carried beside the reading and printed once, so nothing is merely dropped.
-    pub fn stamp(&mut self, phase: Phase, store: &Store, prelude: Option<busty_span::FileId>) {
+    pub fn stamp(&mut self, phase: Phase, store: &Store, preludes: &[busty_span::FileId]) {
         let (vm_hwm_kb, vm_rss_kb) = read_vm_kb();
-        if let Some(file) = prelude {
-            // Recorded at the same boundary as the reading it explains: the prelude
-            // is spliced at `lower`, so an earlier boundary has nothing to set aside.
-            self.prelude_rows = Some(program_split(store, Some(file)).1);
+        let (program, prelude) = program_split(store, preludes);
+        // Recorded at the same boundary as the reading it explains: the preludes
+        // are spliced at `lower`, so an earlier boundary has nothing to set aside.
+        if prelude != (0, 0, 0) {
+            self.prelude_rows = Some(prelude);
         }
-        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: program_split(store, prelude).0 });
+        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: program });
     }
 
     /// Write the run's readings as one JSON object. Called on every path out of
@@ -203,13 +289,16 @@ impl PhaseStamps {
 /// names is the prelude's; which file that is is the session's own answer, never
 /// a guess about a file name. A run with no prelude spliced yet reads as all
 /// program.
-fn program_split(store: &Store, prelude: Option<busty_span::FileId>) -> (Counts, (u32, u32, u32)) {
+fn program_split(store: &Store, preludes: &[busty_span::FileId]) -> (Counts, (u32, u32, u32)) {
     let totals = store.counts();
-    let Some(file) = prelude else { return (totals, (0, 0, 0)) };
+    if preludes.is_empty() {
+        return (totals, (0, 0, 0));
+    }
     let owner_of = |def: DefId| store.defs.get(def as usize).map(|row| row.file);
-    let prelude_defs = store.defs.iter().filter(|row| row.file == file).count() as u32;
-    let prelude_hir = store.hir.iter().filter(|row| row.span.file == file).count() as u32;
-    let prelude_bodies = store.bodies.iter().filter(|body| owner_of(body.owner) == Some(file)).count() as u32;
+    let of_prelude = |file: busty_span::FileId| preludes.contains(&file);
+    let prelude_defs = store.defs.iter().filter(|row| of_prelude(row.file)).count() as u32;
+    let prelude_hir = store.hir.iter().filter(|row| of_prelude(row.span.file)).count() as u32;
+    let prelude_bodies = store.bodies.iter().filter(|body| owner_of(body.owner).is_some_and(of_prelude)).count() as u32;
     let program = Counts {
         defs: totals.defs - prelude_defs,
         hir: totals.hir - prelude_hir,
@@ -344,6 +433,10 @@ pub struct Session {
     /// items, so no body of theirs goes through the item pass and none is an
     /// object. A crate with no items emits no object at all.
     pub prelude_file: Option<busty_span::FileId>,
+    /// The `<core>` floor's file: the second synthesised source, spliced beside
+    /// the crate root before the std prelude. Its rows are the compiler's, not the
+    /// program's, for the same reason the std prelude's are.
+    pub core_file: Option<busty_span::FileId>,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
     /// Objects the backend produced.
@@ -368,6 +461,12 @@ pub struct LoweredBody {
 }
 
 impl Session {
+    /// The synthesised sources this crate carries, beside its own: the `core`
+    /// floor and the std prelude. Their rows are the compiler's, not the program's.
+    fn preludes(&self) -> Vec<busty_span::FileId> {
+        [self.core_file, self.prelude_file].into_iter().flatten().collect()
+    }
+
     pub fn new(inv: &Invocation) -> Session {
         Session {
             diags: Diags::new(),
@@ -385,6 +484,7 @@ impl Session {
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
+            core_file: None,
             items_checked: 0,
             objects: 0,
             written: Vec::new(),
@@ -558,9 +658,24 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     //    stands for the whole crate and every later phase walks one shape.
     s.trace.push(Phase::Parse);
     let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
-        s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
+        s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     };
+    // The crate's own `core`/`std` floor, shipped as source and parsed beside the
+    // crate root. It is what `use core::fmt::…` resolves against: this build reads
+    // no dependency's metadata, so the formatting traits, the `Formatter` and the
+    // `Result` they return have to exist somewhere. Parsing it here rather than
+    // registering it by hand keeps one registration path for every item.
+    if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+        s.core_file = Some(prelude_file);
+        match s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags) {
+            Some(prelude) => parsed.items.extend(prelude.items),
+            None => {
+                s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
+                return finish(s, inv, input_path.as_deref());
+            }
+        }
+    }
     if parsed.attrs > 0 {
         // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
         // file means; this front end carries them and this build refuses them
@@ -581,7 +696,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         .filter(|path| path.as_os_str() != "-")
         .and_then(|path| path.parent().map(Path::to_path_buf));
     if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
-        s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
+        s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
     // The standard library's surface is a module of the crate: the same Rust, read
@@ -592,11 +707,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     match crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items) {
         Some(file) => s.prelude_file = Some(file),
         None => {
-            s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
+            s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
             return finish(s, inv, input_path.as_deref());
         }
     }
-    s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
+    s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
 
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
     //    macro produces items, and everything after this phase sees the items that
@@ -608,7 +723,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // consequences (a missing function, a missing type) under a second code and
     // bury the one diagnostic the program needs.
     if s.diags.has_errors() {
-        s.stamps.stamp(Phase::Expand, &s.store, s.prelude_file);
+        s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
     // An item-level macro's output is items like any other: expansion put them in
@@ -619,7 +734,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // A refusal in expansion is the end of the phase: lowering the items that
         // exist so far would compile what a macro did not finish answering for, and
         // bury the refusal under the errors that follow from it.
-        s.stamps.stamp(Phase::Expand, &s.store, s.prelude_file);
+        s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
     {
@@ -628,7 +743,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // later phase sees it. The expansion writes each body back in place, so a
         // refusal is the only thing that can stop the phase.
         let ok = expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags);
-        s.stamps.stamp(Phase::Expand, &s.store, s.prelude_file);
+        s.stamps.stamp(Phase::Expand, &s.store, &s.preludes());
         if !ok {
             // A body with a macro this engine cannot expand must not reach a later
             // phase half-expanded: expansion has already said which macro, with a
@@ -640,7 +755,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.trace.push(Phase::Lower);
         lower(s, &parsed.items);
     }
-    s.stamps.stamp(Phase::Lower, &s.store, s.prelude_file);
+    s.stamps.stamp(Phase::Lower, &s.store, &s.preludes());
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
@@ -651,7 +766,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
         return finish(s, inv, input_path.as_deref());
     }
-    s.stamps.stamp(Phase::Resolve, &s.store, s.prelude_file);
+    s.stamps.stamp(Phase::Resolve, &s.store, &s.preludes());
 
     // A signature or a declaration this build cannot register is a coded refusal,
     // and the body that names it would only repeat itself as a missing signature:
@@ -733,7 +848,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.store.impls.iter().filter(|row| row.trait_ty != 0).count(),
         "the coherence index and the store disagree on how many impls are trait impls"
     );
-    s.stamps.stamp(Phase::Coherence, &s.store, s.prelude_file);
+    s.stamps.stamp(Phase::Coherence, &s.store, &s.preludes());
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
     let mut objects: Vec<Object> = Vec::new();
@@ -768,6 +883,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
         if !resolution.params(owner).is_empty() {
+            continue;
+        }
+        // A `core::fmt` leaf is lowered by the compiler, not checked and emitted
+        // from the prelude's placeholder body: it has no program of its own.
+        if resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
@@ -835,7 +955,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         };
         drop(ast);
         if position == 0 {
-            s.stamps.stamp(Phase::Typeck, &s.store, s.prelude_file);
+            s.stamps.stamp(Phase::Typeck, &s.store, &s.preludes());
         }
         // The instantiations this body asked for join the work list: the checker
         // created one clone def per (template, arguments) tuple and left its body
@@ -864,13 +984,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             return finish(s, inv, input_path.as_deref());
         };
         if position == 0 {
-            s.stamps.stamp(Phase::Mir, &s.store, s.prelude_file);
+            s.stamps.stamp(Phase::Mir, &s.store, &s.preludes());
         }
         if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
             return finish(s, inv, input_path.as_deref());
         }
         if position == 0 {
-            s.stamps.stamp(Phase::BorrowCheck, &s.store, s.prelude_file);
+            s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
         }
         // A closure's body is a body of its own: its MIR is built and checked here,
         // before the `--emit` question is asked, so `--emit=metadata` — the mode
@@ -892,7 +1012,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
-            s.stamps.stamp(Phase::Mono, &s.store, s.prelude_file);
+            s.stamps.stamp(Phase::Mono, &s.store, &s.preludes());
         }
         position += 1;
         if !wants_objects {
@@ -969,7 +1089,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             }
         }
         if position == 1 {
-            s.stamps.stamp(Phase::Codegen, &s.store, s.prelude_file);
+            s.stamps.stamp(Phase::Codegen, &s.store, &s.preludes());
         }
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
@@ -1060,7 +1180,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
             return finish(s, inv, input_path.as_deref());
         }
-        s.stamps.stamp(Phase::Link, &s.store, s.prelude_file);
+        s.stamps.stamp(Phase::Link, &s.store, &s.preludes());
     }
 
     finish(s, inv, input_path.as_deref())
@@ -1090,7 +1210,11 @@ fn bodies_without_objects(store: &Store, res: &busty_resolve::Resolution, emitte
         store
             .bodies
             .get(body as usize)
-            .map(|row| res.params(row.owner).is_empty() && !emitted.contains(&row.owner))
+            .map(|row| {
+                res.params(row.owner).is_empty()
+                    && !res.builtins.methods.contains_key(&row.owner)
+                    && !emitted.contains(&row.owner)
+            })
             .unwrap_or(false)
     })
 }
@@ -1348,11 +1472,12 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
 /// The order is registration's: a module's own row, then its items. Registration
 /// pairs a signature with the def this walk wrote, so the two must agree.
 fn lower(s: &mut Session, items: &[ItemTree]) {
-    // The prelude is declarations: registration reads its signatures, layouts and
-    // methods, and nothing there has a body this layer would check. A body row for
-    // one would be an object for a function no program calls.
-    let prelude = s.prelude_file;
-    let declared = |item: &ItemTree| prelude.is_some_and(|file| item.span.file == file);
+    // The preludes are declarations: registration reads their signatures, layouts
+    // and methods, and nothing there has a body this layer would check. A body row
+    // for one would be an object for a function no program calls. Both synthesised
+    // sources count — the `core` floor as much as the std surface.
+    let preludes = s.preludes();
+    let declared = |item: &ItemTree| preludes.contains(&item.span.file);
     for item in items {
         match &item.data {
             ItemData::Fn(f) => {
@@ -1739,7 +1864,17 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
         let (kind, span, value) = match &statement.form {
             StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
             StmtForm::Expr(expr) => match &expr.kind {
-                ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
+                ExprKind::Fmt { pieces, .. } => (
+                    hir_kind::PRINTLN_STMT,
+                    statement.span,
+                    pieces
+                        .iter()
+                        .find_map(|piece| match piece {
+                            busty_syntax::FmtPiece::Lit(text) => Some(text.clone()),
+                            busty_syntax::FmtPiece::Arg { .. } => None,
+                        })
+                        .unwrap_or_default(),
+                ),
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
@@ -1962,11 +2097,12 @@ mod tests {
     /// code being compiled. Which file is the prelude's is the session's own
     /// answer, never a guess about a file name.
     fn crate_rows(s: &Session) -> (u32, u32, u32) {
-        let prelude = s.prelude_file.expect("the prelude is spliced into every crate");
+        let preludes = s.preludes();
         let owner_of = |def: DefId| s.store.defs.get(def as usize).map(|row| row.file);
-        let defs = s.store.defs.iter().filter(|row| row.file != prelude).count() as u32;
-        let hir = s.store.hir.iter().filter(|row| row.span.file != prelude).count() as u32;
-        let bodies = s.store.bodies.iter().filter(|body| owner_of(body.owner) != Some(prelude)).count() as u32;
+        let of_prelude = |file: busty_span::FileId| preludes.contains(&file);
+        let defs = s.store.defs.iter().filter(|row| !of_prelude(row.file)).count() as u32;
+        let hir = s.store.hir.iter().filter(|row| !of_prelude(row.span.file)).count() as u32;
+        let bodies = s.store.bodies.iter().filter(|body| !owner_of(body.owner).is_some_and(of_prelude)).count() as u32;
         (defs, bodies, hir)
     }
 
@@ -2242,7 +2378,7 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{body}");
             assert!(first.message.contains(named), "{body}: {}", first.message);
-            assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
+            assert_eq!(crate_rows(&s).1, 1, "{body}: the function is the crate's one body");
         }
     }
 
@@ -2479,8 +2615,8 @@ mod tests {
         let (defs, bodies, _) = crate_rows(&s);
         assert_eq!(defs, 6, "two types, one impl, two methods and `main`");
         assert_eq!(bodies, 3, "two methods and `main`");
-        let prelude = s.prelude_file.expect("the prelude is spliced");
-        let impls = s.store.impls.iter().filter(|row| row.file != prelude).count();
+        let preludes = s.preludes();
+        let impls = s.store.impls.iter().filter(|row| !preludes.contains(&row.file)).count();
         assert_eq!(impls, 1, "the impl row the coherence pass reads");
         assert_eq!(s.objects, 3, "one object per body");
     }

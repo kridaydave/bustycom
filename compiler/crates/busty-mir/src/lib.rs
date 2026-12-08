@@ -26,7 +26,7 @@ use busty_resolve::Resolution;
 use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
-use busty_typeck::{CheckedBody, TArm, TBlock, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
+use busty_typeck::{CheckedBody, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 
 pub type Bb = u32;
 
@@ -137,6 +137,10 @@ pub enum Rvalue {
     Len(Place),
     /// `&str` from the bytes of a slice: the same two words, read as text.
     MakeStr(Place),
+    /// A string literal: its bytes are `literals[index]` and `len` is the number
+    /// of them, so the value is the `&str` fat pointer `(ptr, len)` the type
+    /// checker gave it.
+    StrLit { index: u32, len: u64 },
     /// `Vec::new()`: no buffer, no length, no capacity.
     VecNew { elem: ElemTy },
     /// `Vec::with_capacity(n)`: a buffer with room for `n` elements, nothing live
@@ -164,12 +168,14 @@ pub enum Callee {
     /// A call through a closure value: the operand is the pair of words, and the
     /// closure's row names the signature and the shim the call reaches.
     Closure(Operand),
-    /// A prelude routine the backend lowers to a kernel call, by
-    /// [`busty_store::Intrinsic`]'s id. The arguments are the call's own, the
-    /// receiver first; what the operation returns is the backend's, and a
-    /// fallible one returns `-1` (or a status) that this layer wraps in a
-    /// `Result`.
-    Intrinsic(u8),
+    /// A prelude routine the backend lowers to a kernel call, or one of the
+    /// compiler-lowered `core::fmt` leaves: [`Intrinsic`] names which. The
+    /// arguments are the call's own, the receiver first; what the operation
+    /// returns is the backend's, and a fallible one returns `-1` (or a status)
+    /// that this layer wraps in a `Result`. The helper a `core::fmt` leaf becomes
+    /// is emitted beside the module, so its signature is not a declared one and
+    /// the callee has no `DefId`.
+    Intrinsic(Intrinsic),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -356,6 +362,107 @@ impl Builder<'_> {
         }
     }
 
+    /// Lower one formatting expression into the intrinsic writes it becomes: the
+    /// sink it owns or the writer it was handed, then one call per literal or
+    /// argument, then a flush (or a `take` for `format!`).
+    fn lower_fmt(&mut self, expr: &TExpr, target: &TFmtTarget, parts: &[TFmtPart]) -> Result<Operand, ()> {
+        let formatter = match target {
+            TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
+            TFmtTarget::Sink { kind, formatter, .. } => {
+                let handle = self.temp(Ty::Int(IntTy::I64));
+                self.assign(handle, Rvalue::Call {
+                    callee: Callee::Intrinsic(Intrinsic::Open),
+                    args: vec![Operand::Int(*kind as i128, Ty::Int(IntTy::I64))],
+                });
+                let value = self.temp(*formatter);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(handle)] });
+                let Ty::Adt(def) = formatter else { return Err(()) };
+                let reference = self.temp(Ty::Ref { def: *def, mutable: true });
+                self.assign(reference, Rvalue::Borrow(Place { local: value, projections: Vec::new() }));
+                Operand::Copy(reference)
+            }
+        };
+        for part in parts {
+            match part {
+                TFmtPart::Lit(text) => {
+                    let index = self.mir.literals.len() as u32;
+                    self.mir.literals.push(text.clone());
+                    let segment = self.temp(Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false });
+                    self.assign(segment, Rvalue::StrLit { index, len: text.len() as u64 });
+                    self.intrinsic(Intrinsic::Append, vec![formatter, Operand::Copy(segment)]);
+                }
+                TFmtPart::Int { expr: value, unsigned } => {
+                    let operand = self.lower_expr(value)?;
+                    let which = if *unsigned { Intrinsic::WriteUint } else { Intrinsic::WriteInt };
+                    self.intrinsic(which, vec![formatter, operand]);
+                }
+                TFmtPart::Bool(value) => {
+                    let operand = self.lower_expr(value)?;
+                    self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]);
+                }
+                TFmtPart::Str(value) => {
+                    let operand = self.lower_expr(value)?;
+                    self.intrinsic(Intrinsic::WriteStr, vec![formatter, operand]);
+                }
+                TFmtPart::StrDebug(value) => {
+                    let operand = self.lower_expr(value)?;
+                    self.intrinsic(Intrinsic::WriteStrDebug, vec![formatter, operand]);
+                }
+                TFmtPart::StringValue { expr: value, debug } => {
+                    let operand = self.lower_expr(value)?;
+                    let which = if *debug { Intrinsic::WriteStringDebug } else { Intrinsic::WriteString };
+                    self.intrinsic(which, vec![formatter, operand]);
+                }
+                TFmtPart::Call { callee, expr: value, ret, .. } => {
+                    let operand = self.lower_expr(value)?;
+                    let reference = self.borrow_adt(operand, value.ty)?;
+                    let result = self.temp(*ret);
+                    self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
+                }
+            }
+        }
+        match target {
+            TFmtTarget::Writer(_) => Ok(Operand::Unit),
+            TFmtTarget::Sink { kind: 0, .. } => {
+                let handle = self.temp(Ty::Int(IntTy::I64));
+                self.assign(handle, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Take), args: vec![formatter] });
+                let value = self.temp(expr.ty);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(handle)] });
+                Ok(Operand::Copy(value))
+            }
+            TFmtTarget::Sink { panic, .. } => {
+                self.intrinsic(Intrinsic::Flush, vec![formatter]);
+                if *panic {
+                    self.intrinsic(Intrinsic::Exit, Vec::new());
+                    self.terminate(Terminator::Unreachable);
+                }
+                Ok(Operand::Unit)
+            }
+        }
+    }
+
+    fn intrinsic(&mut self, id: Intrinsic, args: Vec<Operand>) {
+        let temp = self.temp(Ty::Unit);
+        self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(id), args });
+    }
+
+    /// The address of a value the formatting call borrows as `&self`: an
+    /// intermediate step so `{}` of a type's own value reaches its `fmt`.
+    fn borrow_adt(&mut self, operand: Operand, ty: Ty) -> Result<Operand, ()> {
+        let Ty::Adt(def) = ty else { return Err(()) };
+        let local = match operand {
+            Operand::Copy(local) => local,
+            other => {
+                let temp = self.temp(ty);
+                self.assign(temp, Rvalue::Use(other));
+                temp
+            }
+        };
+        let reference = self.temp(Ty::Ref { def, mutable: false });
+        self.assign(reference, Rvalue::Borrow(Place { local, projections: Vec::new() }));
+        Ok(Operand::Copy(reference))
+    }
+
     /// A fresh temporary of the given type.
     fn temp(&mut self, ty: Ty) -> Local {
         self.mir.locals.push(ty);
@@ -465,6 +572,14 @@ impl Builder<'_> {
             TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
             TExprKind::Float(value) => Ok(Operand::Float(*value, expr.ty)),
             TExprKind::Bool(value) => Ok(Operand::Bool(*value)),
+            TExprKind::Str(text) => {
+                let index = self.mir.literals.len() as u32;
+                self.mir.literals.push(text.clone());
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StrLit { index, len: text.len() as u64 });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::Unit => Ok(Operand::Unit),
             TExprKind::Local(local) => Ok(Operand::Copy(Local(*local))),
             TExprKind::Unary(op, inner) => {
                 let value = self.lower_expr(inner)?;
@@ -783,17 +898,26 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Match { scrutinee, arms } => self.lower_match(expr, scrutinee, arms),
-            TExprKind::Print { format, args } => {
-                let mut operands = Vec::with_capacity(args.len());
+            TExprKind::Intrinsic { id, receiver, args } => {
+                let mut operands = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
+                if let Some(receiver) = receiver {
+                    operands.push(self.lower_expr(receiver)?);
+                }
                 for arg in args {
                     operands.push(self.lower_expr(arg)?);
                 }
-                let index = self.mir.literals.len() as u32;
-                self.mir.literals.push(format.clone());
-                let temp = self.temp(Ty::Unit);
-                self.assign(temp, Rvalue::Call { callee: Callee::Println(index), args: operands });
-                Ok(Operand::Unit)
+                let callee = Callee::Intrinsic(*id);
+                if expr.ty == Ty::Unit {
+                    let temp = self.temp(Ty::Unit);
+                    self.assign(temp, Rvalue::Call { callee, args: operands });
+                    Ok(Operand::Unit)
+                } else {
+                    let temp = self.temp(expr.ty);
+                    self.assign(temp, Rvalue::Call { callee, args: operands });
+                    Ok(Operand::Copy(temp))
+                }
             }
+            TExprKind::Fmt { target, parts } => self.lower_fmt(expr, target, parts),
             TExprKind::If { cond, then, otherwise } => {
                 let cond = self.lower_expr(cond)?;
                 let then_bb = self.new_block();
@@ -1067,7 +1191,7 @@ impl Builder<'_> {
             self.borrow_local(dir, prelude.read_dir, true),
             self.borrow_local(entry, prelude.dir_entry, true),
         ];
-        self.assign(status, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::ReadDirNext.code()), args });
+        self.assign(status, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::ReadDirNext), args });
         let filled = self.temp(Ty::Bool);
         self.assign(filled, Rvalue::Binary(BinOp::Gt, Operand::Copy(status), Operand::Int(0, Ty::Int(IntTy::I32))));
         self.terminate(Terminator::Switch { cond: Operand::Copy(filled), then_bb: some_bb, else_bb: empty_bb });
@@ -1098,7 +1222,7 @@ impl Builder<'_> {
 
         self.switch_to(failed_bb);
         let kind = self.temp(Ty::Int(IntTy::U8));
-        self.assign(kind, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind.code()), args: Vec::new() });
+        self.assign(kind, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind), args: Vec::new() });
         let error = self.temp(Ty::Adt(prelude.error));
         self.assign(error, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(kind)] });
         self.assign(
@@ -1128,7 +1252,7 @@ impl Builder<'_> {
             }
             _ => {
                 let temp = self.temp(declared);
-                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(intrinsic.code()), args });
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args });
                 Ok(Operand::Copy(temp))
             }
         }
@@ -1226,7 +1350,7 @@ impl Builder<'_> {
         };
         let raw_ty = Ty::Int(IntTy::I64);
         let raw = self.temp(raw_ty);
-        self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(intrinsic.code()), args });
+        self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args });
 
         let ok_bb = self.new_block();
         let err_bb = self.new_block();
@@ -1285,7 +1409,7 @@ impl Builder<'_> {
                 let kind = self.temp(Ty::Int(IntTy::U8));
                 self.assign(
                     kind,
-                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind.code()), args: Vec::new() },
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind), args: Vec::new() },
                 );
                 (Ty::Adt(prelude.error), vec![Operand::Copy(kind)])
             }
@@ -1592,6 +1716,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         }
                         Rvalue::ClosureFnPtr(operand) => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
+                        Rvalue::StrLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
                         Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
                         Rvalue::Capacity(place) | Rvalue::Pop(place) => read.push(place.local),

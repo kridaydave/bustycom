@@ -34,6 +34,10 @@ pub const FILE_NAME: &str = "<std>";
 /// `use std::…`, exactly as it reaches the real library's.
 pub const SOURCE: &str = r#"
 pub mod std {
+    // The `core::fmt` floor is its own synthesised source; a program reaches it
+    // through `std::fmt` exactly as it reaches rustc's.
+    pub use crate::core::fmt;
+
     pub mod result {
         pub enum Result<T, E> {
             Ok(T),

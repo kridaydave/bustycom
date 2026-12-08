@@ -38,7 +38,7 @@ use busty_span::{Footprint, Span};
 use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
 };
-use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, PatTree, StmtForm, StmtTree, TySrc, UnOp};
+use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, FmtPiece, FmtTarget, PatTree, StmtForm, StmtTree, TySrc, UnOp};
 
 pub use busty_store::BodyId;
 
@@ -278,11 +278,40 @@ pub enum TExprKind {
     /// that captured nothing. The value is already the address, or the first of the
     /// closure's two words.
     CoerceFnPtr(Box<TExpr>),
-    /// `println!`: during checking `format` is the source's format string with
-    /// `{}` placeholders; [`finalize_body`] replaces it with the `printf` format
-    /// this compiler calls with, which is where each argument's specifier is
-    /// known.
-    Print { format: String, args: Vec<TExpr> },
+    /// A formatting macro: where it writes, and the ordered literal text and
+    /// type-directed argument writes. The type checker chose each argument's part
+    /// from its type — an intrinsic for a primitive, an impl's `fmt` for a type
+    /// that implements the trait.
+    Fmt { target: TFmtTarget, parts: Vec<TFmtPart> },
+    /// A call to one of the shipped `core::fmt` leaves the compiler lowers itself.
+    Intrinsic { id: busty_resolve::Intrinsic, receiver: Option<Box<TExpr>>, args: Vec<TExpr> },
+}
+
+/// Where a formatting expression writes.
+#[derive(Clone, Debug)]
+pub enum TFmtTarget {
+    /// A sink the expression owns: `kind` 1 is stdout, 2 stderr and 0 an in-memory
+    /// buffer. `panic` flushes the bytes and then exits 101.
+    Sink { kind: i64, formatter: Ty, panic: bool },
+    /// `&mut Formatter`, already checked.
+    Writer(Box<TExpr>),
+}
+
+/// One instruction in a formatting expression.
+#[derive(Clone, Debug)]
+pub enum TFmtPart {
+    Lit(String),
+    Int { expr: Box<TExpr>, unsigned: bool },
+    Bool(Box<TExpr>),
+    /// A `&str` (this build's `&[u8]`) rendered as-is.
+    Str(Box<TExpr>),
+    /// A `&str` rendered quoted and escaped, with `\n`, `\t`, `\\` and `\"`.
+    StrDebug(Box<TExpr>),
+    /// A `String`, by the bytes of its buffer.
+    StringValue { expr: Box<TExpr>, debug: bool },
+    /// `<T as Display|Debug>::fmt(&expr, f)`, the impl the type's own block provides.
+    /// `ret` is that method's result type, the discardable `fmt::Result`.
+    Call { callee: DefId, inst: Vec<Ty>, expr: Box<TExpr>, ret: Ty },
 }
 
 /// One place a closure's environment is built from: a local of the creating body,
@@ -480,7 +509,28 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_expr(value);
             }
         }
-        TExprKind::Print { args, .. } => args.iter_mut().for_each(shift_expr),
+        TExprKind::Fmt { target, parts } => {
+            if let TFmtTarget::Writer(writer) = target {
+                shift_expr(writer);
+            }
+            for part in parts.iter_mut() {
+                match part {
+                    TFmtPart::Lit(_) => {}
+                    TFmtPart::Int { expr, .. }
+                    | TFmtPart::Bool(expr)
+                    | TFmtPart::Str(expr)
+                    | TFmtPart::StrDebug(expr)
+                    | TFmtPart::StringValue { expr, .. }
+                    | TFmtPart::Call { expr, .. } => shift_expr(expr),
+                }
+            }
+        }
+        TExprKind::Intrinsic { receiver, args, .. } => {
+            if let Some(receiver) = receiver {
+                shift_expr(receiver);
+            }
+            args.iter_mut().for_each(shift_expr);
+        }
         TExprKind::Str(_) | TExprKind::Unit => {}
         TExprKind::Try { operand, .. } => shift_expr(operand),
         TExprKind::Closure { captures, .. } => {
@@ -545,6 +595,8 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::Int(_)
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
+        | TExprKind::Str(_)
+        | TExprKind::Unit
         | TExprKind::FnItem(_)
         | TExprKind::Break
         | TExprKind::Continue => {}
@@ -1442,6 +1494,17 @@ impl<'a> Checker<'a> {
                 // ask for a type, that type is the expression's answer: an annotated
                 // `let` stores what it declared, not `!`. (A struct field's operand is
                 // a separate, pre-existing defect: KRI-156.)
+                // A `&str` where a `&[u8]` is expected is the same two words, so it
+                // is accepted rather than refused: `core::fmt`'s `write_str` takes the
+                // bytes, and a literal is how source writes them.
+                if matches!(self.representative(ty), Ty::Str)
+                    && matches!(
+                        self.representative(expected),
+                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
+                    )
+                {
+                    return Ok(self.representative(expected));
+                }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
@@ -2649,6 +2712,12 @@ impl<'a> Checker<'a> {
                 );
                 Err(())
             }
+            // A `&str` is the same two words a `&[u8]` slice is, so it passes where
+            // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
+            // bytes, and a literal is source's way of writing them.
+            (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, Ty::Str) => {
+                Ok(TExpr { ty: expected, ..found })
+            }
             _ => Ok(found),
         }
     }
@@ -2767,6 +2836,9 @@ impl<'a> Checker<'a> {
         let inst = self.instance_of(&method, self_ty, span);
         let sig = self.shape_of_sig(&method.sig, &inst);
         let checked = self.check_args(&sig, args, span, &[])?;
+        if let Some(id) = self.res.builtins.methods.get(&method.def).copied() {
+            return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: checked } });
+        }
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
@@ -3081,6 +3153,25 @@ impl<'a> Checker<'a> {
         Some(fields.into_iter().map(|ty| self.res.subst_shape(ty, inst)).collect())
     }
 
+    /// A formatting argument is *read*, never moved: `println!("{}", p)` borrows
+    /// `p` for the duration of the call, so a type that is not `Copy` can be
+    /// formatted twice. A bare local is read without a move; everything else is
+    /// checked as an ordinary expression.
+    fn check_format_arg(&mut self, expr: &ExprTree) -> Result<TExpr, ()> {
+        if let ExprKind::Path { segments, .. } = &expr.kind {
+            if segments.len() == 1 {
+                if let Some(local) = self.lookup_local(&segments[0]) {
+                    return Ok(TExpr {
+                        ty: self.locals[local as usize].ty,
+                        span: expr.span,
+                        kind: TExprKind::Local(local),
+                    });
+                }
+            }
+        }
+        self.check_expr(expr, None)
+    }
+
     /// A method call: resolve through the receiver's type, check the receiver
     /// against the method's own receiver (borrowing it when the method asks for a
     /// reference), then the arguments.
@@ -3365,6 +3456,15 @@ impl<'a> Checker<'a> {
             },
         };
         let checked = self.check_args(&args_sig, args, span, &[])?;
+        // A `core::fmt` leaf is lowered by the compiler, not emitted from the
+        // prelude's placeholder body: the call becomes the intrinsic itself.
+        if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
+            return Ok(TExpr {
+                ty: args_sig.ret,
+                span,
+                kind: TExprKind::Intrinsic { id, receiver: Some(Box::new(receiver_expr)), args: checked },
+            });
+        }
         Ok(TExpr {
             ty: args_sig.ret,
             span,
@@ -5666,8 +5766,6 @@ impl<'a> Checker<'a> {
                 };
                 (ty, TExprKind::Int(*value))
             }
-            ExprKind::Str(text) => (Ty::Str, TExprKind::Str(text.clone())),
-            ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             ExprKind::Float { value, suffix } => {
                 let ty = match suffix {
                     Some(suffix) => Ty::Float(*suffix),
@@ -5676,6 +5774,10 @@ impl<'a> Checker<'a> {
                 (ty, TExprKind::Float(*value))
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
+            // A literal is a `&str`: the two words a `&[u8]` slice is, read as text.
+            // `coerce` and `expect` both accept it where the bytes are wanted.
+            ExprKind::Str(text) => (Ty::Str, TExprKind::Str(text.clone())),
+            ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             ExprKind::Path { segments, .. } => {
                 if segments.len() > 1 {
                     // `Color::Red`: a unit variant. A variant with fields, or a
@@ -6393,31 +6495,146 @@ impl<'a> Checker<'a> {
                 }
                 (Ty::Never, TExprKind::Continue)
             }
-            ExprKind::Print { format, args } => {
-                let mut checked = Vec::with_capacity(args.len());
-                for arg in args {
-                    let arg = self.check_expr(arg, None)?;
-                    let ty = self.representative(arg.ty);
-                    match ty {
-                        Ty::Int(_) | Ty::Bool | Ty::Str => {}
-                        Ty::IntVar(_) => {
-                            // An unsuffixed literal in a print position is an
-                            // integer: `println!("{}", 1)` prints an `i32`.
-                            let int = self.fresh_var(false);
-                            self.unify(arg.ty, int);
+            ExprKind::Fmt { target, pieces } => {
+                let fallback = &self.res.builtins;
+                let Some(formatter) = fallback.formatter else {
+                    refusal(self.diags, span, "a formatting macro, and this crate was built without its `core::fmt` floor");
+                    return Err(());
+                };
+                let builtins = fallback.clone();
+                let mut parts = Vec::with_capacity(pieces.len());
+                for piece in pieces {
+                    match piece {
+                        FmtPiece::Lit(text) => parts.push(TFmtPart::Lit(text.clone())),
+                        FmtPiece::Arg { expr, debug } => {
+                            let arg = self.check_format_arg(expr)?;
+                            let ty = self.representative(arg.ty);
+                            let debug = *debug;
+                            let part = match ty {
+                                Ty::Int(int) => TFmtPart::Int { expr: Box::new(arg), unsigned: !int.signed() },
+                                Ty::Bool => TFmtPart::Bool(Box::new(arg)),
+                                Ty::IntVar(_) => {
+                                    // An unsuffixed literal in a display position is
+                                    // an integer: `println!("{}", 1)` prints `1`.
+                                    let int = self.fresh_var(false);
+                                    self.unify(arg.ty, int);
+                                    TFmtPart::Int { expr: Box::new(arg), unsigned: false }
+                                }
+                                Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => match debug {
+                                    true => TFmtPart::StrDebug(Box::new(arg)),
+                                    false => TFmtPart::Str(Box::new(arg)),
+                                },
+                                // A `&str` is the same two words a `&[u8]` slice is —
+                                // a pointer and a length — so a formatter writes it
+                                // through the same leaves rather than a second one.
+                                Ty::Str => match debug {
+                                    true => TFmtPart::StrDebug(Box::new(arg)),
+                                    false => TFmtPart::Str(Box::new(arg)),
+                                },
+                                Ty::Adt(def) if Some(def) == builtins.string => {
+                                    TFmtPart::StringValue { expr: Box::new(arg), debug }
+                                }
+                                Ty::Adt(def) => {
+                                    let trait_def = match debug {
+                                        true => builtins.debug,
+                                        false => builtins.display,
+                                    };
+                                    let Some(trait_def) = trait_def else {
+                                        refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
+                                        return Err(());
+                                    };
+                                    let ret = self
+                                        .res
+                                        .trait_of(trait_def)
+                                        .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+                                        .map(|method| method.ret)
+                                        .unwrap_or(Ty::Unit);
+                                    match self.res.impl_method(ty, trait_def, "fmt") {
+                                        Some((callee, inst)) => {
+                                            TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }
+                                        }
+                                        None => {
+                                            let trait_name = match debug { true => "Debug", false => "Display" };
+                                            self.diags.error(
+                                                Code::TRAIT_NOT_IMPLEMENTED,
+                                                arg.span,
+                                                format!(
+                                                    "`{}` doesn't implement `{trait_name}`: the type needs an `impl {trait_name}` before it can be formatted with {} in this build",
+                                                    self.res.type_kind_name(Ty::Adt(def)),
+                                                    if debug { "{:?}" } else { "{}" }
+                                                ),
+                                            );
+                                            return Err(());
+                                        }
+                                    }
+                                }
+                                other => {
+                                    let trait_name = match debug { true => "Debug", false => "Display" };
+                                    refusal(
+                                        self.diags,
+                                        arg.span,
+                                        &format!(
+                                            "formatting a `{}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)",
+                                            other.name()
+                                        ),
+                                    );
+                                    return Err(());
+                                }
+                            };
+                            parts.push(part);
                         }
-                        other => {
-                            refusal(
-                                self.diags,
-                                arg.span,
-                                &format!("`println!` of a `{}` (only integers, `bool`s and `&str` are formatted here)", other.name()),
+                    }
+                }
+                let (out, target) = match target {
+                    FmtTarget::Stdout => (
+                        Ty::Unit,
+                        TFmtTarget::Sink { kind: 1, formatter: Ty::Adt(formatter), panic: false },
+                    ),
+                    FmtTarget::Stderr => (
+                        Ty::Unit,
+                        TFmtTarget::Sink { kind: 2, formatter: Ty::Adt(formatter), panic: false },
+                    ),
+                    FmtTarget::Panic => (
+                        Ty::Never,
+                        TFmtTarget::Sink { kind: 2, formatter: Ty::Adt(formatter), panic: true },
+                    ),
+                    FmtTarget::Buffer => match builtins.string {
+                        Some(string) => (
+                            Ty::Adt(string),
+                            TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
+                        ),
+                        None => {
+                            refusal(self.diags, span, "`format!`, in a crate built without its `core::fmt` floor");
+                            return Err(());
+                        }
+                    },
+                    FmtTarget::Writer(writer) => {
+                        let writer = self.check_expr(writer, None)?;
+                        let usable = matches!(
+                            self.representative(writer.ty),
+                            Ty::Ref { def, mutable: true } if def == formatter
+                        );
+                        if !usable {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                writer.span,
+                                format!(
+                                    "mismatched types: `write!` writes through a `&mut Formatter`, and this is `{}`",
+                                    self.shown(writer.ty)
+                                ),
                             );
                             return Err(());
                         }
+                        // `write!` yields `()` in this build: a write into a memory
+                        // buffer or a file descriptor cannot fail here, and the
+                        // surface it stands for (`fmt::Result`) is returned by the
+                        // `fmt` methods themselves, which a body ends with
+                        // `Result::Ok(())`. `compiler/corpus/README.md` names this
+                        // divergence.
+                        (Ty::Unit, TFmtTarget::Writer(Box::new(writer)))
                     }
-                    checked.push(arg);
-                }
-                (Ty::Unit, TExprKind::Print { format: format.clone(), args: checked })
+                };
+                (out, TExprKind::Fmt { target, parts })
             }
             ExprKind::Macro { path, .. } => {
                 // Expansion owns macros: one that reached the checker is this
@@ -6739,6 +6956,24 @@ impl Finalize<'_> {
         }
     }
 
+    /// A concrete instantiation of an applied type, so an expression's own type
+    /// names a real `Adt` with a layout rather than the open `App` the checker
+    /// holds while a body is open. A `fmt` call's `Result<(), Error>` becomes the
+    /// clone the code generator lays out.
+    fn concrete(&mut self, ty: Ty, span: Span) -> Ty {
+        let Ty::App(id) = ty else { return ty };
+        let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+        let args: Vec<Ty> = args.iter().map(|arg| self.resolve(*arg)).collect();
+        match self.res.instantiate(self.store, def, &args) {
+            Some(clone) => Ty::Adt(clone),
+            None => {
+                busty_resolve::report_instantiation_failure(self.store, self.res, def, span, self.diags);
+                self.ok = false;
+                ty
+            }
+        }
+    }
+
     /// Report one folded constant problem at the level the lint is set to. A
     /// `Warn` level means the program still builds (as it does under rustc), and
     /// the operation then wraps or traps at run time, which is what this build
@@ -6999,12 +7234,21 @@ impl Finalize<'_> {
             TExprKind::Break => {}
             TExprKind::Continue => {}
             TExprKind::Bool(_) | TExprKind::Local(_) => {}
+            TExprKind::Str(_) | TExprKind::Unit => {}
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
                 self.expr(callee, false);
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            TExprKind::Intrinsic { receiver, args, .. } => {
+                if let Some(receiver) = receiver {
+                    self.expr(receiver, false);
+                }
                 for arg in args {
                     self.expr(arg, false);
                 }
@@ -7273,22 +7517,24 @@ impl Finalize<'_> {
                     self.expr(value, false);
                 }
             }
-            TExprKind::Print { format, args } => {
-                for arg in args.iter_mut() {
-                    self.expr(arg, false);
+            TExprKind::Fmt { target, parts } => {
+                if let TFmtTarget::Writer(writer) = target {
+                    self.expr(writer, false);
                 }
-                match printf_format(format, args) {
-                    Some(printf) => *format = printf,
-                    None => {
-                        // Unreachable: the checker refused every non-integer
-                        // argument. Kept because a format that silently lost a
-                        // specifier would print the wrong number of values.
-                        self.diags.error(
-                            Code::NOT_BUILT,
-                            expr.span,
-                            "a `println!` argument had no formattable type after finalization",
-                        );
-                        self.ok = false;
+                for part in parts.iter_mut() {
+                    match part {
+                        TFmtPart::Lit(_) => {}
+                        TFmtPart::Int { expr, .. }
+                        | TFmtPart::Bool(expr)
+                        | TFmtPart::Str(expr)
+                        | TFmtPart::StrDebug(expr)
+                        | TFmtPart::StringValue { expr, .. } => self.expr(expr, false),
+                        TFmtPart::Call { callee, inst, expr: arg, ret } => {
+                            self.instantiate_callee(callee, inst, arg.span);
+                            let span = arg.span;
+                            *ret = self.concrete(*ret, span);
+                            self.expr(arg, false);
+                        }
                     }
                 }
             }
@@ -7313,51 +7559,6 @@ fn write_text(place: &busty_syntax::PlaceTree) -> String {
         text.push_str(&field.describe());
     }
     text
-}
-
-/// The `printf` format for one `println!`: every `%` in the source's text is
-/// doubled (a literal percent is not a specifier), each `{}` becomes the
-/// specifier of its argument's own width, and `println!`'s newline is appended.
-fn printf_format(format: &str, args: &[TExpr]) -> Option<String> {
-    let mut out = String::with_capacity(format.len() + args.len() * 3);
-    let mut args = args.iter();
-    let chars: Vec<char> = format.chars().collect();
-    let mut index = 0;
-    while index < chars.len() {
-        match chars[index] {
-            '%' => {
-                out.push_str("%%");
-                index += 1;
-            }
-            '{' => {
-                // `{}` is two characters and one specifier; the closing brace is
-                // consumed here so it is not printed as text.
-                match args.next()?.ty {
-                    Ty::Int(int) => out.push_str(match (int.signed(), int.bits()) {
-                        (true, 64) => "%ld",
-                        (true, _) => "%d",
-                        (false, 64) => "%lu",
-                        (false, _) => "%u",
-                    }),
-                    // A `bool` prints as `true`/`false`: codegen passes one of two
-                    // string constants to this `%s`, so the text is Rust's.
-                    Ty::Bool => out.push_str("%s"),
-                    // A `&str` is its bytes and their length: `%.*s` takes the
-                    // length as an argument and the pointer as the next one, so a
-                    // string that is a window on a buffer cannot run past it.
-                    Ty::Str => out.push_str("%.*s"),
-                    _ => return None,
-                }
-                index += 2;
-            }
-            other => {
-                out.push(other);
-                index += 1;
-            }
-        }
-    }
-    out.push('\n');
-    Some(out)
 }
 
 /// The elements a type lays out, for a pass holding `Resolution` but not a
