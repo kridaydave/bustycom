@@ -10,10 +10,11 @@
 struct P { n: i64 }
 mod m { pub fn f(x: i64) -> i64 { x + 1 } }
 macro_rules! call { ($p:path, $v:expr) => { $p($v) }; }
-macro_rules! takes { ($t:ty) => { { let x: $t = 3; x } }; }
+struct Wrap<T> { v: T }
+macro_rules! takes { ($t:ty, $v:expr) => { { let x: $t = $v; x.v } }; }
 macro_rules! matches_it { ($p:pat) => { { match 7 { $p => 1, _ => 0 } } }; }
 macro_rules! guard { ($v:expr) => {{ let n = 1; if m::f(0) == 0 + $v { n } else { 0 } }}; }
 fn main() {
     let p = P { n: 5 };
-    println!("{} {} {} {}", call!(m::f, 1), takes!(i64), p.n, matches_it!(matched) + guard!(1) - 1);
+    println!("{} {} {} {}", call!(m::f, 1), takes!(Wrap<i64>, Wrap { v: 3 }), p.n, matches_it!(matched) + guard!(1) - 1);
 }

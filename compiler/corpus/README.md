@@ -120,9 +120,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     reads position and not grammar, and it reads three answers: a field list, a
     block, or — when the head is a metavariable that could be a path — neither. The
     last is refused by name rather than resolved to one reading
-    (`refusals/macro_ambiguous_shorthand.rs`); a `path` or `expr` metavariable is a
-    value and is read as a field list's head, so only an `ident`/`ty`/`tt` one is
-    refused. Every *use* of a
+    (`refusals/macro_ambiguous_shorthand.rs`); an `ident`/`ty`/`tt` head is the one
+    refused. A `path` or `expr` metavariable head is read as a field list's, which
+    rustc does not do — it refuses a metavariable immediately before a brace with
+    "macro expansion ignores `{`" — so that reading is an accept-more divergence of
+    this build's. Every *use* of a
     binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
     filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
     bound reads the earlier binding in its initialiser. The cost of the scheme is
@@ -135,6 +137,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     per iteration from one template, so the binding would have to be fresh in each
     of them, and binding it once reads the wrong value without saying so. The corpus
     exercises every half.
+  - **A macro call written with braces takes its body as this build's tokens.** The
+    body is rewritten like any other token stream, so a nested macro's *matcher* over
+    a name the expansion binds sees the renamed name and refuses: `kv! { n }` where
+    `n` is bound meets `n__macro…`. rustc matches the written name and expands. A
+    body that only *uses* the name behaves as rustc's does (`println! { "{ }", n }`).
   - **A brace-delimited call in a block's tail is spliced as statements.** `five!()`
     and `five![]` are expressions wherever they stand, but `fn f() -> i32 { five! { } }`
     is read as a statement whose expansion is spliced, so the block has no value —

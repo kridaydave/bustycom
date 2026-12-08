@@ -4,17 +4,17 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 154,
-    "sha256": "7aefffa3d7b99688f8851ec4d57f578a0345075425089e66587ab6abf0309521"
+    "sha256": "049b5c063ce3d2e30638f1f831a30bc30b9411335d2e75cbf2801e299f402407"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "074203d02c6029a1"
+    "bustyc_sha256": "b29ddcc3e7e275af"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T01:04:22Z",
-  "run_s": 42.7,
+  "measured_at": "2026-12-08T01:13:20Z",
+  "run_s": 40.9,
   "totals": {
     "cases": 154,
     "passed": 137,

@@ -768,13 +768,27 @@ fn fragment_kinds(matcher: &[Matcher], out: &mut std::collections::HashMap<Strin
     }
 }
 
+/// Whether an operator stands beside the item at `at`, which is where a
+/// parenthesis around a substituted fragment changes nothing and rustc's invisible
+/// delimiter changes the tree.
+fn operator_neighbour(items: &[Transcriber], at: usize) -> bool {
+    let operator = |item: Option<&Transcriber>| match item {
+        Some(Transcriber::Token(TokenTree::Punct(p))) => {
+            matches!(p.as_char(), '+' | '-' | '*' | '/' | '%' | '^' | '&' | '|' | '<' | '>')
+        }
+        Some(Transcriber::Token(TokenTree::Ident(word))) => word == "as",
+        _ => false,
+    };
+    operator(at.checked_sub(1).and_then(|back| items.get(back))) || operator(items.get(at + 1))
+}
+
 fn transcribe(
     items: &[Transcriber],
     bindings: &Bindings,
     kinds: &std::collections::HashMap<String, Fragment>,
     out: &mut Vec<TokenTree>,
 ) -> Result<(), Failure> {
-    for item in items {
+    for (at, item) in items.iter().enumerate() {
         match item {
             Transcriber::Token(token) => out.push(token.clone()),
             Transcriber::Group { delim, items } => {
@@ -787,11 +801,15 @@ fn transcribe(
                     // rustc substitutes a parsed fragment inside invisible
                     // delimiters, so `$e * 2` with `1 + 1` is `(1 + 1) * 2`. This
                     // has no invisible delimiter to use, so it writes the
-                    // parenthesis and gets the same tree.
-                    // Only an expression is the same tree inside a parenthesis:
-                    // the type and pattern layers here do not accept one, and a
-                    // path needs none (rustc refuses a `$path` before `{` or `::`).
-                    let grouped = tokens.len() > 1 && matches!(kinds.get(name), Some(Fragment::Expr));
+                    // parenthesis — but only where the writing *is* the same tree.
+                    // A parenthesis next to an operator binds what the delimiter
+                    // binds; one in a place position (`$e.m = 4`) would make the
+                    // place a temporary, so the fragment is left as written there.
+                    // A type, pattern or path fragment is spliced as written too:
+                    // those layers do not accept a group where the delimiter sits.
+                    let grouped = tokens.len() > 1
+                        && matches!(kinds.get(name), Some(Fragment::Expr))
+                        && operator_neighbour(items, at);
                     match grouped {
                         true => out.push(TokenTree::Group(Group::new(Delimiter::Parenthesis, tokens.iter().cloned().collect()))),
                         false => out.extend(tokens.iter().cloned()),
@@ -972,6 +990,11 @@ fn opens_a_struct_literal(
                 if arrow {
                     return Some(saw_path);
                 }
+                // `kv! { … }` is a macro invocation written with braces: the body is
+                // tokens for that macro, not a field list and not a block.
+                if p.as_char() == '!' {
+                    return Some(false);
+                }
                 // A `=` or a `|` that is the second half of `==`, `!=`, `<=`, `>=` or
                 // `||` belongs to an operator, so the head goes on: it is the
                 // operator, not an operand boundary or a closure bar.
@@ -985,7 +1008,14 @@ fn opens_a_struct_literal(
                     ':' if p.spacing() == proc_macro2::Spacing::Joint
                         || matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(before))) if before.as_char() == ':') => {}
                     ':' => return Some(saw_path),
-                    '|' | '=' | ',' | ';' => return Some(saw_path),
+                    // A bar that closes a closure's parameters opens its body, where
+                    // the path in front of the brace is the body's; a bar between two
+                    // operands (`a | b { … }`) is arithmetic, and the brace is a block.
+                    '|' => {
+                        let closes = matches!(items.get(back.wrapping_sub(2)), Some(Transcriber::Token(TokenTree::Punct(open))) if open.as_char() == '|');
+                        return Some(closes && saw_path);
+                    }
+                    '=' | ',' | ';' => return Some(saw_path),
                     _ => {}
                 }
             }
@@ -1207,7 +1237,14 @@ impl Renamer {
                             at.checked_sub(2).and_then(|back| items.get(back)),
                             Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':'
                         );
-                    let member = matches!(previous, Some(('.', _))) || after_double_colon;
+                    // A `.` that follows another `.` is a range, and the word after
+                    // it is an operand, not a field.
+                    let dot_dot = matches!(previous, Some(('.', _)))
+                        && matches!(
+                            at.checked_sub(2).and_then(|back| items.get(back)),
+                            Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '.'
+                        );
+                    let member = (matches!(previous, Some(('.', _))) && !dot_dot) || after_double_colon;
                     // A label opens a brace group's stream or follows a comma in
                     // one, and the colon after it is never part of a `::`.
                     let starts = previous.is_none() || matches!(previous, Some((',', _)));
@@ -1253,9 +1290,8 @@ impl Renamer {
                                     format!(
                                         "a brace holding `{name}` alone is not implemented in this build when the \
                                          tokens in front of it do not say whether it is a struct literal's field \
-                                         list or a block, because the two readings rename different tokens; give the \
-                                         literal a path in front of the brace, write the field out as \
-                                         `{name}: {name}`, or bind a different name"
+                                         list or a block, because the two readings rename different tokens; write \
+                                         the field out as `{name}: {name}`, or bind a different name"
                                     )
                                 });
                                 false
