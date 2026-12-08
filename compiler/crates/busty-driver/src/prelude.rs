@@ -15,11 +15,13 @@
 //! The stub is emitted as an object like any other item and is never called: a
 //! call to one of these defs is a `Callee::Intrinsic`, never a symbol.
 //!
-//! The surface is deliberately the part `io/fs` needs and no more. What is absent
-//! is named in `compiler/corpus/README.md` beside the surface that is present,
-//! with the reason: `Vec` and `String` (so `fs::read` and `read_to_string` have no
-//! return type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`),
-//! the `Read`/`Write`/`Iterator` traits, and `Drop for File`.
+//! The surface is deliberately the part `io/fs` needs and no more. `Read`, `Write`
+//! and `Seek` are declared here as traits with the methods this surface calls —
+//! the rest of rustc's versions of them is absent. What else is absent is named in
+//! `compiler/corpus/README.md` beside the surface that is present, with the
+//! reason: `Vec` and `String` (so `fs::read` and `read_to_string` have no return
+//! type here), `Path`/`PathBuf` (so a directory entry's name is a `&str`),
+//! `Iterator` (`for` walks a `ReadDir` directly), and `Drop for File`.
 
 use busty_diag::Diags;
 use busty_syntax::{Frontend, ItemTree, ParsedFile};
