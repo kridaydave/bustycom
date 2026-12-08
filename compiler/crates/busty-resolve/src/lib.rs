@@ -2032,7 +2032,7 @@ fn bind_item(
             // every one of them, as rustc does.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::ENUM => namespaces.push(Namespace::Type),
+                def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
                 _ => {}
             }
@@ -2553,6 +2553,14 @@ fn ty_of(
                 None
             }
         },
+        TySrc::Named(name) if name == "str" => {
+            diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!("the size for values of type `str` cannot be known at compilation time: {what} needs `&str`"),
+            );
+            None
+        }
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 return Some(Ty::Param(index as u32));
@@ -2662,6 +2670,16 @@ fn ty_of(
                     None
                 }
             }
+        }
+        // `&str` is a value of two words — a pointer and a length — and not a
+        // reference to a sized pointee, so it is its own type. A `&mut str` is
+        // refused: nothing here can write one.
+        TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Named(name) if name == "str") => {
+            Some(Ty::Str)
+        }
+        TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Named(name) if name == "str") => {
+            refusal(diags, span, "a `&mut str`");
+            None
         }
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),

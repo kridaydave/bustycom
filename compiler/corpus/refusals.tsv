@@ -138,3 +138,5 @@ enum_variant_too_long.rs	BUSTY002	a constructed instance holding
 instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_total_too_long.rs	BUSTY002	160000 elements in total
+try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
+try_on_integer.rs	E0277	the `?` operator can only be applied to a value of a type that implements `Try`

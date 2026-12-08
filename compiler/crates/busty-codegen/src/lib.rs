@@ -52,6 +52,8 @@ use busty_span::Span;
 use busty_store::{AdtLayout, DefId, FnSig, Ty};
 use busty_syntax::{BinOp, UnOp};
 
+mod os;
+
 /// One item's worth of work: the body, the instantiations it needs, and the
 /// crate's signatures (a call declares its callee, and a declaration is a type).
 pub struct CodegenItem<'a> {
@@ -96,7 +98,7 @@ impl<'a> CodegenItem<'a> {
             // pointers are opaque here, so every slice of every element is one
             // type.
             Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
-            Ty::Slice { .. } => "{ ptr, i64 }".to_owned(),
+            Ty::Slice { .. } | Ty::Str => "{ ptr, i64 }".to_owned(),
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => "ptr".to_owned(),
@@ -122,6 +124,10 @@ impl<'a> CodegenItem<'a> {
     /// the module names it.
     fn adt_defs(&self) -> Vec<DefId> {
         let mut order: Vec<DefId> = Vec::new();
+        // The function's own return type is named by its `define` line, and a body
+        // that never returns holds no value of it: `fn f() -> Pair<T> { loop {} }`
+        // is such a body, and so is every prelude stub.
+        self.collect_adts(self.mir.ret, &mut order);
         for ty in &self.mir.locals {
             self.collect_adts(*ty, &mut order);
         }
@@ -502,7 +508,17 @@ impl LlvmBackend {
         let adts = item.adt_defs();
         for def in adts.iter().copied() {
             let Some(layout) = item.layout(def).cloned() else { continue };
-            let members: Vec<String> = layout.members().iter().map(|ty| item.llvm(*ty)).collect();
+            // A payload field of type `()` is a member with no value — `Ok(())`
+            // is `{ i32, {}, %adtError }` — because a `void` member is not a
+            // struct type at all.
+            let members: Vec<String> = layout
+                .members()
+                .iter()
+                .map(|ty| match ty {
+                    Ty::Unit => "{}".to_owned(),
+                    other => item.llvm(*other),
+                })
+                .collect();
             ir.push_str(&format!("%adt{def} = type {{ {} }}\n", members.join(", ")));
         }
         if !adts.is_empty() {
@@ -525,6 +541,8 @@ impl LlvmBackend {
         // signature, because that is what the call passes.
         let mut declares = String::new();
         let mut needs_printf = false;
+        // The kernel calls this module's bodies make, by libc name.
+        let mut needed_libc: Vec<&'static str> = Vec::new();
         // A `bool` printed with `{}` becomes `%s` of one of two constants, so the
         // module carries them when any argument is a bool.
         let needs_bool_words = item.mir.blocks.iter().any(|block| {
@@ -545,6 +563,15 @@ impl LlvmBackend {
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
+                    Callee::Intrinsic(code) => {
+                        if let Some(intrinsic) = busty_store::Intrinsic::from_code(*code) {
+                            for name in os::declarations(intrinsic) {
+                                if !needed_libc.contains(name) {
+                                    needed_libc.push(name);
+                                }
+                            }
+                        }
+                    }
                     // A recursive call needs no declaration: this module is where
                     // the callee is defined.
                     Callee::Func(def) if *def != item.def && !declared.contains(def) => {
@@ -596,7 +623,7 @@ impl LlvmBackend {
                         let mut all: Vec<&Operand> = args.iter().collect();
                         match callee {
                             Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
-                            Callee::Println(_) | Callee::Func(_) => {}
+                            Callee::Println(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
                         }
                         all
                     }
@@ -610,6 +637,7 @@ impl LlvmBackend {
                     | Rvalue::Discriminant(_)
                     | Rvalue::Len(_)
                     | Rvalue::MakeSlice { .. }
+                    | Rvalue::MakeStr(_)
                     | Rvalue::Closure { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -648,6 +676,11 @@ impl LlvmBackend {
         }
         if needs_printf {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
+        }
+        needed_libc.sort_unstable();
+        needed_libc.dedup();
+        for name in needed_libc {
+            declares.push_str(libc_declaration(name));
         }
         ir.push_str(&declares);
         if !declares.is_empty() {
@@ -785,6 +818,11 @@ impl LlvmBackend {
                             };
                             for (index, field) in fields.iter().enumerate() {
                                 let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
+                                if item.llvm(ty) == "void" {
+                                    // `Ok(())` carries a payload of no bits: the
+                                    // member exists in the struct and holds nothing.
+                                    continue;
+                                }
                                 let Some(slot) = layout.llvm_index(variant_index, index as u32) else {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
@@ -861,6 +899,12 @@ impl LlvmBackend {
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = load i32, ptr %{slot}\n"));
                         ir.push_str(&format!("  store i32 %{tag}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::MakeStr(place) => {
+                        let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
+                        let temp = temps.next();
+                        ir.push_str(&format!("  %{temp} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{temp}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Len(place) => {
                         let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
@@ -1071,6 +1115,13 @@ impl LlvmBackend {
                                             ));
                                             format!("ptr %{temp}")
                                         }
+                                        // A `&str` is a pointer and a length; `%s`
+                                        // reads the first of them and stops at the
+                                        // NUL every string here carries.
+                                        Ty::Str => {
+                                            let text = os::str_data(item, arg, &mut temps, &mut ir)?;
+                                            format!("ptr {text}")
+                                        }
                                         other => promote(item, &mut ir, &mut temps, value, other),
                                     });
                                 }
@@ -1086,6 +1137,12 @@ impl LlvmBackend {
                             // A call through a value: a function pointer is called
                             // as it is, and a closure's pair is split into the shim
                             // it reaches and the environment it is handed.
+                            Callee::Intrinsic(code) => {
+                                let Some(intrinsic) = busty_store::Intrinsic::from_code(*code) else {
+                                    return Err(format!("intrinsic {code}, which this compiler has no lowering for"));
+                                };
+                                os::emit(item, intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
                             Callee::Ptr(operand) => {
                                 let (pointer, _) = value_of(item, operand, &mut temps, &mut ir)?;
                                 let sig = match operand_ty(item, operand) {
@@ -1231,7 +1288,7 @@ impl LlvmBackend {
 }
 
 #[derive(Default)]
-struct TempCounter {
+pub(crate) struct TempCounter {
     next: u32,
     /// Slots a statement needs for itself, emitted in the entry block beside the
     /// locals. A slot declared where it is used would be re-declared on every
@@ -1385,18 +1442,19 @@ fn place_address(
 
 /// An operand's type without emitting anything: a local's own type, or the
 /// type a constant carries.
-fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty> {
+pub(crate) fn operand_ty(item: &CodegenItem<'_>, operand: &Operand) -> Option<Ty> {
     match operand {
         Operand::Copy(Local(index)) => item.mir.locals.get(*index as usize).copied(),
         Operand::Int(_, ty) | Operand::Float(_, ty) => Some(*ty),
         Operand::Bool(_) => Some(Ty::Bool),
         Operand::FnAddr(def) => Some(Ty::FnItem(*def)),
+        Operand::Str(_) => Some(Ty::Str),
         Operand::Unit => Some(Ty::Unit),
     }
 }
 
 /// One operand as an SSA value: a constant, or a load of the local it names.
-fn value_of(
+pub(crate) fn value_of(
     item: &CodegenItem<'_>,
     operand: &Operand,
     temps: &mut TempCounter,
@@ -1407,6 +1465,12 @@ fn value_of(
         Operand::Float(value, ty) => Ok((float_literal(*value, *ty), *ty)),
         Operand::Bool(value) => Ok((format!("{}", u8::from(*value)), Ty::Bool)),
         Operand::Unit => Ok(("0".to_owned(), Ty::Unit)),
+        // A string literal is two constants — its bytes and their length — and
+        // LLVM takes the pair as an operand as it stands.
+        Operand::Str(index) => {
+            let text = item.mir.literals.get(*index as usize).ok_or_else(|| format!("a string literal {index}, which is not in the table"))?;
+            Ok((format!("{{ ptr @.str.{index}, i64 {} }}", text.len()), Ty::Str))
+        }
         // A function item is its own address: taking it needs no load and no
         // copy, which is why `let f = helper;` has nothing to move.
         Operand::FnAddr(def) => Ok((format!("@{}", item_symbol(item.prefix, *def)), Ty::FnItem(*def))),
@@ -1427,6 +1491,28 @@ fn value_of(
 /// Widen an integer to the width `printf` reads from its varargs list: the C
 /// calling convention passes `int` and `long`, so a narrow argument is extended
 /// before the call and never passed at its own width.
+/// The declaration one libc function is called through. The signatures are the
+/// platform's own on x86_64 Linux, which is the only target this backend emits
+/// for; a call passes exactly these.
+fn libc_declaration(name: &str) -> &'static str {
+    match name {
+        "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n",
+        "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
+        "close" => "declare i32 @close(i32 noundef)\n",
+        "read" => "declare i64 @read(i32 noundef, ptr noundef, i64 noundef)\n",
+        "write" => "declare i64 @write(i32 noundef, ptr noundef, i64 noundef)\n",
+        "lseek" => "declare i64 @lseek(i32 noundef, i64 noundef, i32 noundef)\n",
+        "stat" => "declare i32 @stat(ptr noundef, ptr noundef)\n",
+        "mkdir" => "declare i32 @mkdir(ptr noundef, i32 noundef)\n",
+        "unlink" => "declare i32 @unlink(ptr noundef)\n",
+        "opendir" => "declare ptr @opendir(ptr noundef)\n",
+        "readdir" => "declare ptr @readdir(ptr noundef)\n",
+        "strlen" => "declare i64 @strlen(ptr noundef)\n",
+        "__errno_location" => "declare ptr @__errno_location()\n",
+        _ => "",
+    }
+}
+
 fn promote(item: &CodegenItem<'_>, ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> String {
     match ty {
         Ty::Int(int) => {

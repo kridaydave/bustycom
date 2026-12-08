@@ -99,6 +99,110 @@ pub mod def_kind {
     /// A `mod` item: one row for the module itself, whose items are rows of their
     /// own with this module as the tree they hang in.
     pub const MOD: u8 = 7;
+    /// A `trait` declaration: a type-namespace name, so a `use` can import it.
+    pub const TRAIT: u8 = 8;
+}
+
+/// A standard-library routine this build declares but does not compile: its
+/// body is a stub, and a call to it is lowered to the kernel call it names.
+///
+/// The surface lives in the synthesised `std` prelude (see
+/// `compiler/crates/busty-driver/src/prelude.rs`), so a program spells
+/// `std::fs::read_dir` exactly as rustc's does; the id here is what tells the
+/// backend which of the operations below a def is. The numbering is part of the
+/// stored state a body's MIR carries, so a variant is appended, never reordered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intrinsic {
+    /// `fs::metadata(path) -> Result<Metadata, Error>` — one `stat`.
+    FsMetadata,
+    /// `fs::create_dir_all(path) -> Result<(), Error>`.
+    FsCreateDirAll,
+    /// `fs::remove_file(path) -> Result<(), Error>` — one `unlink`.
+    FsRemoveFile,
+    /// `fs::write(path, contents) -> Result<(), Error>` — an open, the writes, a close.
+    FsWrite,
+    /// `fs::read_dir(path) -> Result<ReadDir, Error>` — one `opendir`.
+    FsReadDir,
+    /// `File::open(path) -> Result<File, Error>` — `O_RDONLY`.
+    FileOpen,
+    /// `File::create(path) -> Result<File, Error>` — `O_WRONLY|O_CREAT|O_TRUNC`.
+    FileCreate,
+    /// `File::read(&mut self, buf) -> Result<usize, Error>`.
+    FileRead,
+    /// `File::write(&mut self, buf) -> Result<usize, Error>`.
+    FileWrite,
+    /// `File::seek(&mut self, from) -> Result<u64, Error>` — one `lseek`.
+    FileSeek,
+    /// `Metadata::len(&self) -> u64`.
+    MetadataLen,
+    /// `Metadata::is_file(&self) -> bool`.
+    MetadataIsFile,
+    /// `Metadata::is_dir(&self) -> bool`.
+    MetadataIsDir,
+    /// `DirEntry::file_name(&self) -> &str`.
+    DirEntryFileName,
+    /// The `for` loop's own step: one `readdir`, wrapped as `Option<Result<DirEntry, Error>>`.
+    ReadDirNext,
+    /// `str::from_utf8(bytes) -> Result<&str, Utf8Error>`.
+    StrFromUtf8,
+    /// The kind of the last failed kernel call, from `errno`: the code an
+    /// `io::Error` carries.
+    OsErrorKind,
+}
+
+impl Intrinsic {
+    /// The id a def row and a MIR callee carry.
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Intrinsic> {
+        Some(match code {
+            0 => Intrinsic::FsMetadata,
+            1 => Intrinsic::FsCreateDirAll,
+            2 => Intrinsic::FsRemoveFile,
+            3 => Intrinsic::FsWrite,
+            4 => Intrinsic::FsReadDir,
+            5 => Intrinsic::FileOpen,
+            6 => Intrinsic::FileCreate,
+            7 => Intrinsic::FileRead,
+            8 => Intrinsic::FileWrite,
+            9 => Intrinsic::FileSeek,
+            10 => Intrinsic::MetadataLen,
+            11 => Intrinsic::MetadataIsFile,
+            12 => Intrinsic::MetadataIsDir,
+            13 => Intrinsic::DirEntryFileName,
+            14 => Intrinsic::ReadDirNext,
+            15 => Intrinsic::StrFromUtf8,
+            16 => Intrinsic::OsErrorKind,
+            _ => return None,
+        })
+    }
+}
+
+/// The standard-library types a later phase has to know by identity rather than
+/// by name: `?` must recognise a `Result`, a `for` loop a `ReadDir`, and codegen
+/// the `DirEntry` a directory read fills in.
+///
+/// Filled by the driver once the synthesised prelude is registered, which is why
+/// it is a table of resolved def ids and not a set of lookups by string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prelude {
+    pub result: DefId,
+    pub option: DefId,
+    pub file: DefId,
+    pub metadata: DefId,
+    pub dir_entry: DefId,
+    pub read_dir: DefId,
+    pub error: DefId,
+    pub error_kind: DefId,
+    pub seek_from: DefId,
+    pub utf8_error: DefId,
+    /// The variant indices of `Ok` and `Err` in `Result` and of `Some` in
+    /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
+    pub ok: u32,
+    pub err: u32,
+    pub some: u32,
 }
 
 /// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
@@ -341,6 +445,11 @@ pub enum Ty {
     /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
     /// what `&arr` coerces to and what an index is bounds-checked against.
     Slice { elem: ElemTy, mutable: bool },
+    /// `&str`: a pointer to UTF-8 bytes and a length, the same two words a slice
+    /// is. `str` never appears bare — an unsized value has nothing to be a place
+    /// of — so this type is always the reference, and a `&mut str` is refused
+    /// rather than given a write it cannot carry.
+    Str,
     /// A generic parameter, by its position in the enclosing item's parameter
     /// list. It exists only in a *template* — a declared signature or a body
     /// before an instantiation — and monomorphisation replaces it with a
@@ -406,6 +515,7 @@ impl Ty {
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
+            Ty::Str => "&str".to_owned(),
             Ty::Param(_) => "{type parameter}".to_owned(),
             Ty::App(_) => "{struct}".to_owned(),
             Ty::GenVar(_) => "{generic}".to_owned(),
@@ -728,6 +838,12 @@ pub struct Store {
     pub pointees: Vec<Ty>,
     /// Every `fn(..) -> ..` signature, by [`Ty::FnPtr`]'s index.
     pub fn_ptrs: Vec<FnSig>,
+    /// The prelude routines a call lowers to a kernel call, by the def the path
+    /// named. Filled by the driver right after registration and read by MIR
+    /// (which callee variant a call becomes) and codegen (which call it is).
+    pub intrinsics: Vec<(DefId, u8)>,
+    /// The prelude's own types, once registration has resolved them.
+    pub prelude: Option<Prelude>,
     strings: StringInterner,
 }
 
@@ -799,6 +915,12 @@ impl Store {
     }
 
     /// One def's name, as lowering interned it.
+    /// The [`Intrinsic`] a def names, or `None` for an item with a body of its own.
+    pub fn intrinsic(&self, def: DefId) -> Option<Intrinsic> {
+        let (_, code) = self.intrinsics.iter().find(|(id, _)| *id == def).copied()?;
+        Intrinsic::from_code(code)
+    }
+
     pub fn def_name(&self, def: DefId) -> Option<&str> {
         let row = self.defs.get(def as usize)?;
         self.strings.get(row.name)

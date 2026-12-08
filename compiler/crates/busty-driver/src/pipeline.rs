@@ -529,6 +529,15 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     }
+    // The standard library's surface is a module of the crate: the same Rust, read
+    // by the same front end, so a program's `use std::fs::File` resolves like any
+    // other path. It goes in front of the crate root's items, because a program
+    // that named a `mod std` of its own would otherwise shadow it.
+    let Session { sources, frontend, diags, .. } = s;
+    if !crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items) {
+        s.stamps.stamp(Phase::Parse, &s.store);
+        return finish(s, inv, input_path.as_deref());
+    }
     s.stamps.stamp(Phase::Parse, &s.store);
 
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
@@ -579,6 +588,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     s.trace.push(Phase::Resolve);
     let externs = busty_resolve::Externs::default();
     let mut resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
+    // Which prelude routine each def is, and which prelude type is which: `?`,
+    // the `for` loop and the backend all read this table rather than a name.
+    if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
+        return finish(s, inv, input_path.as_deref());
+    }
     s.stamps.stamp(Phase::Resolve, &s.store);
 
     // A signature or a declaration this build cannot register is a coded refusal,
@@ -788,7 +802,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 chain: instance.chain,
             });
         }
-        let Some(mut mir) = busty_mir::build(&s.store, &checked, job.body, &mut s.diags) else {
+        let Some(mut mir) = busty_mir::build(&s.store, &resolution, &checked, job.body, &mut s.diags) else {
             return finish(s, inv, input_path.as_deref());
         };
         if position == 0 {
@@ -810,7 +824,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             for inner in std::mem::take(&mut closure.closures) {
                 closure_queue.push_back(inner);
             }
-            let Some(mut closure_mir) = busty_mir::build(&s.store, &closure, closure.body, &mut s.diags) else {
+            let Some(mut closure_mir) = busty_mir::build(&s.store, &resolution, &closure, closure.body, &mut s.diags) else {
                 return finish(s, inv, input_path.as_deref());
             };
             if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
@@ -1304,7 +1318,7 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                     span_lo: item.span.lo,
                     file: item.span.file,
                     name,
-                    kind: def_kind::OTHER,
+                    kind: def_kind::TRAIT,
                     sig: 0,
                     parent: 0,
                 });

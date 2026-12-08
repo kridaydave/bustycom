@@ -58,6 +58,7 @@ name = "busty-mir"
 version = "0.1.0"
 dependencies = [
  "busty-diag",
+ "busty-resolve",
  "busty-span",
  "busty-store",
  "busty-syntax",

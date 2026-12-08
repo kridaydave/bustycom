@@ -56,6 +56,7 @@ comparison. Neither is a discovery.
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
+| `p32_io_fs` | the file surface: `create_dir_all`, `File::create` and `fs::write` making two files, `Read::read` reading them back and `str::from_utf8` printing their text, `Metadata::{len,is_file,is_dir}`, `Seek::{seek}` with `SeekFrom::{Start,End}`, `read_dir` listed through a `for` loop, `remove_file`, and `io::Error::{kind}` reporting `ErrorKind::NotFound` for a path that is not there |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -416,6 +417,55 @@ because they are runtime behaviour this layer deliberately does not implement:
   per file builds at 33 files and is refused at 34.
   `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
   bound cannot move silently.
+- **The file surface, and where it stops.** `std` is not read from a sysroot here:
+  a synthesised `pub mod std` is spliced in front of the crate root's items
+  (`crates/busty-driver/src/prelude.rs`), written in the Rust this front end
+  reads, so `use std::fs::File` and `std::fs::read_dir(...)` resolve as ordinary
+  paths and the types are ordinary ADTs over the generic machinery `p28_generics`
+  pins. The routines that need the kernel are declared with stub bodies and
+  carry an intrinsic id the backend lowers to `open`/`read`/`write`/`lseek`/
+  `stat`/`mkdir`/`unlink`/`opendir`/`readdir`. What that surface *is*:
+  `fs::{metadata, create_dir_all, remove_file, write, read_dir}`, `File::{open,
+  create}`, `Read::read`, `Write::write`, `Seek::seek` with
+  `SeekFrom::{Start, End, Current}`, `Metadata::{len, is_file, is_dir}`,
+  `DirEntry::file_name`, `io::{Error, ErrorKind, Utf8Error}`, `str::from_utf8`,
+  `Result`/`Option` as real enums, and `?` on a `Result<T, io::Error>`.
+  What it is **not**, each absent rather than approximated:
+  - **`fs::read` and `read_to_string`.** Their returns are `Vec<u8>` and
+    `String`, which this build has neither of (they are their own surfaces). A
+    file is read into a `[u8; N]` through `File::read` and printed through
+    `str::from_utf8`.
+  - **`Path` and `PathBuf`.** Nothing carries a path but a `&str`, so
+    `DirEntry::path` does not exist and `file_name` returns `&str` where rustc
+    returns an `OsString`. `fs::*` take `&str` rather than `impl AsRef<Path>`.
+  - **`From` on the error type.** `?` requires the body's own error type to be
+    the operand's, and a conversion is `E0277` rather than a call to `From`.
+  - **The prelude's bare names.** `Ok`, `Err`, `Some` and `None` are not bound by
+    a prelude here, so a program writes `Result::Ok(x)` — valid under rustc too.
+  - **`Drop for File`.** A `File` is a descriptor and closing one is the
+    process's exit; nothing closes it early, and a `read_dir` handle is never
+    closed at all.
+  - **The `Iterator` trait.** A `ReadDir` is walked by a `for` loop, which is
+    lowered directly to one entry per turn; `.next()` on it does not exist, so
+    the loop binds `Result<DirEntry, io::Error>` and `?` is how a program gets
+    the entry out. `.` and `..` are skipped, which is `read_dir`'s own contract.
+  - **`str::from_utf8`'s validation is structural.** A lead byte decides how many
+    continuation bytes follow it and a lone continuation fails, so every
+    well-formed UTF-8 string is accepted; overlong forms and surrogate halves are
+    accepted too, which rustc refuses. `valid_up_to` is the offset of the byte
+    that failed.
+  - **`Error` carries a kind and nothing else.** `io::Error::kind` maps `errno`
+    (`ENOENT`, `EACCES`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EINVAL`, anything else
+    is `Other`); there is no message, no `source`, and no `Display`, so an
+    `io::Error` cannot be printed.
+  - **Paths are capped at 4096 bytes.** A path argument is copied into a
+    `PATH_MAX` buffer with no length check, so a longer one is truncated rather
+    than refused.
+  - **`println!` of a directory entry's order.** The listing's *order* is the
+    filesystem's, so `p32_io_fs` prints how many entries it found rather than
+    their names: a comparison of two runs that print an unordered list would be
+    comparing the directory's hashing, not the compiler.
+
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —

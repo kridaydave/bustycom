@@ -616,6 +616,13 @@ pub enum ExprKind {
     Int { value: i128, suffix: Option<IntTy> },
     Float { value: f64, suffix: Option<FloatTy> },
     Bool(bool),
+    /// A string literal, as a value: `"…"` is a `&'static str`, which this build
+    /// carries as a pointer and a length. It is what a path argument and a file's
+    /// contents are read back as, and the one place a `str` meets source.
+    Str(String),
+    /// `()`, the unit value: what a call that returns nothing hands back, and the
+    /// payload of `Ok(())`.
+    Unit,
     /// A path: a local (`x`), an item (`helper`, `Point::new`), or a unit struct
     /// or variant (`Point`, `Color::Red`). One segment is a bare name; two are
     /// `Type::item`, which is the only qualified form this layer has.
@@ -668,6 +675,10 @@ pub enum ExprKind {
     Return(Option<Box<ExprTree>>),
     Break,
     Continue,
+    /// `operand?`: unwrap a `Result<T, E>`, returning its `Err` from the enclosing
+    /// body when it is one. This build has no `From` conversion, so the error type
+    /// must be the enclosing body's own.
+    Try(Box<ExprTree>),
     /// `place = value`. A place is a local with a chain of field projections;
     /// `*p = …` needs a dereference this layer does not write, and is refused at
     /// the parser.
@@ -1997,7 +2008,8 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             },
             syn::Lit::Bool(value) => ExprKind::Bool(value.value),
             syn::Lit::Char(_) => ExprKind::Unsupported("a `char` literal".to_owned()),
-            syn::Lit::Str(_) | syn::Lit::ByteStr(_) => ExprKind::Unsupported("a string literal".to_owned()),
+            syn::Lit::Str(text) => ExprKind::Str(text.value()),
+            syn::Lit::ByteStr(_) => ExprKind::Unsupported("a byte-string literal".to_owned()),
             other => ExprKind::Unsupported(format!("the literal `{}`", other.to_token_stream())),
         },
         syn::Expr::Path(path) if path.qself.is_none() => {
@@ -2056,6 +2068,10 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             ExprKind::StructLit { path: segments, path_span: span, fields }
         }
+        syn::Expr::Try(try_expr) => ExprKind::Try(Box::new(expr_tree(&try_expr.expr, lines, file))),
+        // `()` is the unit value, which this build has and a tuple of one or more
+        // elements it does not.
+        syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => ExprKind::Unit,
         syn::Expr::Reference(reference) => ExprKind::Ref {
             mutable: reference.mutability.is_some(),
             inner: Box::new(expr_tree(&reference.expr, lines, file)),
@@ -2979,6 +2995,8 @@ impl BuiltinExpansion {
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
             }),
+            ExprKind::Str(_) | ExprKind::Unit => keep(expr.kind.clone()),
+            ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
             }
