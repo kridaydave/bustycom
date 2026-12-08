@@ -1201,31 +1201,46 @@ parsed, registered, checked and lowered like an item the crate wrote. That is wh
 `p40_derives` compares against rustc field by field, and `tests/derive_hash.rs`
 holds the one property a number cannot: two values `Eq` calls equal hash equal.
 
+A **container** field — `Vec<T>`, `Option<T>`, `Box<T>`, `[T; N]` — is walked
+element by element, which is what rustc's expansions do: `Clone` gives the copy a
+buffer of its own, `Debug` prints rustc's brackets (`[1, 2]`, `Some(1)`, `None`),
+`==` feels a vector's length and then its elements, `Hash` mixes a slice's length
+prefix and then its elements, and `Ord`/`PartialOrd` compare a vector
+lexicographically and put `None` before every `Some`. `p43_derives_containers`
+compares every one of those against rustc, and `p40_derives` clones a `String`, a
+`Vec` and an `Option` field through the same walk.
+
+The obligation a derivation carries moves with the walk: a derived `impl Clone for
+S` where `S` holds a `Vec<NotClone>` is rustc's `E0277` — "the trait bound `NotClone:
+Clone` is not satisfied" — and not a silent claim that the vector was cloned. The
+bound is checked against the *checked element type* after every impl in the crate
+exists (`derived_containers_are_plain` in `crates/busty-resolve`), not against the
+field's spelling, because a derive runs before any impl is registered.
+
 Shapes rustc derives and this build refuses **by name** (`BUSTY002`), because the
 impl it would have to write does not compile here — a refusal, not a wrong answer.
-The rule is the field's *leaf*: `derive.rs` names the types each derive can operate
-on, and a field outside that set is refused at the derive by its name:
+The rule is the field's *leaf*, reached through at most one container:
 
 - **A generic parameter.** `impl<T: Clone> Clone for W<T>` needs a method call
   through a bound on a *builtin* trait, and this build resolves methods through
   impls it can see rather than through bounds on undeclared traits. Every derive on
   `struct W<T>` is refused (`refusals/derive_generic_parameter.rs`).
-- **`Clone` of a `Vec`, an `Option`, a `Box` or an array of a type this build
-  cannot copy.** There is no element-wise copy of a vector here, and no clone of
-  the other three, so the derive refuses the field rather than writing a shallow
-  copy — which would be two owners of one buffer. An array of a *scalar* is
-  cloned; an array of anything else is refused, because the derive reads the
-  element's written type rather than the `Copy` impl it may have.
-- **`PartialEq`/`PartialOrd`/`Ord` over a `String` or `Vec` field.** A `String`
-  comparison is not an operator this build lowers, and neither is `==` on two
-  vectors.
-- **`Debug` over a `Vec`, an `Option`, a `Box`, an array, a raw pointer, a
-  function pointer or a trait object field.** `{:?}` writes an integer, a `bool`, a `char`, a `&str`,
-  a `String` and a type with its own `Debug` impl, and those are the leaves the
-  derive may use.
-- **`Hash` over an `Option`, a `Box`, a `Vec`, an array or a reference that is not
-  `&str`.** The hasher this build carries mixes integers, `char`, `bool`, `&str`,
-  `String` and a type with its own `Hash` impl.
+- **A container inside a container**, `Vec<Vec<i64>>` or `Option<Box<T>>`: one
+  container at a time is the walk this build writes, because a vector's element
+  here is a number, a `bool`, a `char`, a struct or an enum
+  (`refusals/derive_clone_nested_container.rs`).
+- **`PartialEq`/`PartialOrd`/`Ord` over a `String` field.** A `String`
+  comparison is not an operator this build lowers — `==` on two vectors is
+  handled by the container walk now, but a `String`'s own bytes are not.
+- **`Debug` over a `Box` of a struct**, a raw pointer, a function pointer or a
+  trait object field. `{:?}` writes an integer, a `bool`, a `char`, a `&str`,
+  a `String` and a type with its own `Debug` impl; a `Box`'s pointee is read by
+  *copying* it here, which a struct behind the allocation is not
+  (`refusals/derive_debug_box_of_struct.rs`). `Clone`, `PartialEq`, `Ord` and
+  `Hash` do walk a `Box` of a struct, through its pointee.
+- **`Hash` over a reference that is not `&str`.** The hasher this build carries
+  mixes integers, `char`, `bool`, `&str`, `String` and a type with its own `Hash`
+  impl.
 - **`Default` over a reference other than `&str`, a pointer, a function pointer or
   an array field**, and over an enum: the first three have no zero value here (a
   `&str`'s is `""`), and an enum's empty variant is what `#[default]` says, which
