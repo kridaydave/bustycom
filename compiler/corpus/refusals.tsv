@@ -109,17 +109,20 @@ mut_borrow_immutable.rs	E0596	cannot borrow `a` as mutable, as it is not declare
 struct_repeat.rs	E0277	the trait bound `Point: Copy` is not satisfied
 write_through_shared_field.rs	E0594	which is behind a `&` reference
 mut_field_through_shared.rs	E0596	as it is behind a `&` reference
-array_too_long.rs	BUSTY002	an array holding
+array_too_long.rs	BUSTY002	an annotated array holding
 array_type_too_long.rs	BUSTY002	an array holding
 borrow_of_indexed_place.rs	BUSTY002	a borrow of an indexed place
 array_too_long_by_one.rs	BUSTY002	a repeat longer than
 array_literal_too_long.rs	BUSTY002	an array literal longer than
 array_field_too_long.rs	BUSTY002	an array holding
-array_annotation_too_long.rs	BUSTY002	an array holding
+array_annotation_too_long.rs	BUSTY002	an annotated array holding
 aggregate_too_long.rs	BUSTY002	a struct whose arrays hold
 enum_aggregate_too_long.rs	BUSTY002	an enum whose arrays hold
 array_of_aggregate_too_long.rs	BUSTY002	an array holding
 array_return_too_long.rs	BUSTY002	an array holding
 array_literal_of_aggregate_too_long.rs	BUSTY002	an array literal holding
-array_annotation_of_aggregate_too_long.rs	BUSTY002	an array holding
+array_annotation_of_aggregate_too_long.rs	BUSTY002	an annotated array holding
 type_arg_too_long.rs	BUSTY002	an instance holding
+type_arg_annotation_too_long.rs	BUSTY002	an instance holding
+inferred_instance_too_long.rs	BUSTY002	a constructed instance holding
+enum_variant_too_long.rs	BUSTY002	a constructed instance holding

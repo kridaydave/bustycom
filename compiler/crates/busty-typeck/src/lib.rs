@@ -1463,17 +1463,7 @@ impl<'a> Checker<'a> {
             Some(clone) => {
                 // Substitution composes: `Pair<[i64; 40000]>` writes a length of 2
                 // per field and is 80000 elements once the argument is in place.
-                let elements = self.laid_out_elements(Ty::Adt(clone));
-                if elements > busty_store::MAX_ARRAY_LEN {
-                    refusal(
-                        self.diags,
-                        span,
-                        &format!(
-                            "an instance holding {} elements in total (more than the {} this backend lays out)",
-                            elements,
-                            busty_store::MAX_ARRAY_LEN
-                        ),
-                    );
+                if !self.instance_len_ok(Ty::Adt(clone), span, "an instance") {
                     return None;
                 }
                 Some(clone)
@@ -1881,7 +1871,7 @@ impl<'a> Checker<'a> {
                         self.diags,
                         span,
                         &format!(
-                            "an array holding {} elements in total (more than the {} this backend lays out)",
+                            "an annotated array holding {} elements in total (more than the {} this backend lays out)",
                             elements,
                             busty_store::MAX_ARRAY_LEN
                         ),
@@ -2909,6 +2899,10 @@ impl<'a> Checker<'a> {
         for (arg, ty) in args.iter().zip(field_tys) {
             fields.push(self.check_expr(arg, Some(ty))?);
         }
+        let built = self.res.app(def, inst.clone());
+        if !self.instance_len_ok(built, span, "a constructed instance") {
+            return Err(());
+        }
         Ok(TExpr {
             ty: self.res.app(def, inst.clone()),
             span,
@@ -3171,24 +3165,28 @@ impl<'a> Checker<'a> {
     /// an ADT: an array's length times whatever its element holds, an ADT's fields
     /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
     /// with a 40000-element field in `P` is 80000 and not 2.
-    fn laid_out_elements(&self, ty: Ty) -> u64 {
-        match ty {
-            Ty::Array { elem, len } => len.saturating_mul(self.laid_out_elements(elem.ty()).max(1)),
-            Ty::Adt(def) => self
-                .res
-                .adts
-                .iter()
-                .find(|(id, _)| *id == def)
-                .map(|(_, adt)| {
-                    adt.variants
-                        .iter()
-                        .flat_map(|variant| variant.fields.iter())
-                        .map(|field| self.laid_out_elements(field.ty))
-                        .sum::<u64>()
-                })
-                .unwrap_or(0),
-            _ => 0,
+    fn laid_out_elements(&mut self, ty: Ty) -> u64 {
+        laid_out_shape(self.res, ty)
+    }
+
+    /// The bound applied to a type the checker *built* rather than read: a
+    /// construction whose arguments inference settled, or an instance whose
+    /// substitution composed one. `what` names the site, so a case can tell which
+    /// check refused a program.
+    fn instance_len_ok(&mut self, ty: Ty, span: Span, what: &str) -> bool {
+        let elements = self.laid_out_elements(ty);
+        if elements <= busty_store::MAX_ARRAY_LEN {
+            return true;
         }
+        refusal(
+            self.diags,
+            span,
+            &format!(
+                "{what} holding {elements} elements in total (more than the {} this backend lays out)",
+                busty_store::MAX_ARRAY_LEN
+            ),
+        );
+        false
     }
 
     /// `[a, b, c]`: every element against the first (and against the expected
@@ -5592,7 +5590,14 @@ impl<'a> Checker<'a> {
                     AdtKind::Struct => None,
                     AdtKind::Enum => Some(variant),
                 };
-                (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
+                // Inference settles a generic's arguments at the construction, so
+                // this is where an inferred instance is composed: `Pair { a: [0;
+                // 40000], b: [0; 40000] }` writes no type at all and is 80000.
+                let built = self.res.app(def, inst.clone());
+                if !self.instance_len_ok(built, span, "a constructed instance") {
+                    return Err(());
+                }
+                (built, TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
             }
             ExprKind::Unary(op, inner) => {
                 let inner = self.check_expr(inner, None)?;
@@ -5900,6 +5905,7 @@ fn finalize_body(
         reachable: true,
         lints,
         reported: Vec::new(),
+        refused_instances: Vec::new(),
         span: Span::DUMMY,
     };
     for local in &mut body.locals {
@@ -5923,6 +5929,9 @@ struct Finalize<'a> {
     /// The generic variables already reported, so one unresolved call is one
     /// E0282 rather than one per place its type was read.
     reported: Vec<u32>,
+    /// The instances already refused for their size, so one constructed value is
+    /// one BUSTY002 rather than one per place its type is read.
+    refused_instances: Vec<DefId>,
     /// The expression being walked, which is the span a materialisation that
     /// cannot be built is reported at.
     span: Span,
@@ -6009,7 +6018,27 @@ impl Finalize<'_> {
                     return ty;
                 }
                 match self.res.instantiate(self.store, def, &args) {
-                    Some(clone) => Ty::Adt(clone),
+                    Some(clone) => {
+                        // Inference is what settles this instance, so this is where a
+                        // constructed one is measured: `Pair { a: [0; 40000], b: [1;
+                        // 40000] }` writes no type, and `E::V([..], [..])` writes only
+                        // its payloads.
+                        let elements = laid_out_shape(self.res, Ty::Adt(clone));
+                        if elements > busty_store::MAX_ARRAY_LEN && !self.refused_instances.contains(&clone) {
+                            self.refused_instances.push(clone);
+                            refusal(
+                                self.diags,
+                                self.span,
+                                &format!(
+                                    "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
+                                    busty_store::MAX_ARRAY_LEN
+                                ),
+                            );
+                            self.ok = false;
+                            return Ty::Adt(clone);
+                        }
+                        Ty::Adt(clone)
+                    }
                     None => {
                         busty_resolve::report_instantiation_failure(self.store, self.res, def, self.span, self.diags);
                         self.ok = false;
@@ -6076,6 +6105,32 @@ impl Finalize<'_> {
             return;
         }
         let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
+        // A callee's arguments are settled by its call, so the instance a call
+        // names is composed here: `Pair::new([0; 40000], [1; 40000])` writes no
+        // type and is 80000 elements. Measured over the arguments' own shapes,
+        // because this pass holds no `Checker` to borrow the measure from.
+        let fields: Vec<Ty> = self
+            .res
+            .adt(*callee)
+            .map(|adt| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
+            .unwrap_or_default();
+        let mut elements = 0u64;
+        for field in fields {
+            let ty = self.res.subst_shape(field, &args);
+            elements = elements.saturating_add(laid_out_shape(self.res, ty));
+        }
+        if elements > busty_store::MAX_ARRAY_LEN {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
+                    busty_store::MAX_ARRAY_LEN
+                ),
+            );
+            self.ok = false;
+            return;
+        }
         let params = self.res.params(*callee).to_vec();
         if let Some((kind, message)) = call_bound_failure(self.store, self.res, &params, &args) {
             let code = match kind {
@@ -6698,3 +6753,40 @@ fn printf_format(format: &str, args: &[TExpr]) -> Option<String> {
     out.push('\n');
     Some(out)
 }
+
+/// The elements a type lays out, for a pass holding `Resolution` but not a
+/// `Checker`: an array's length times what its element holds, an ADT's fields
+/// summed, and an instantiation measured through the fields its arguments give it.
+fn laid_out_shape(res: &mut Resolution, ty: Ty) -> u64 {
+    match ty {
+        Ty::Array { elem, len } => len.saturating_mul(laid_out_shape(res, elem.ty()).max(1)),
+        Ty::App(id) => {
+            let Some((def, args)) = res.apps.get(id as usize).cloned() else { return 0 };
+            let fields: Vec<Ty> = res
+                .adt(def)
+                .map(|adt| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
+                .unwrap_or_default();
+            let mut total = 0u64;
+            for field in fields {
+                let ty = res.subst_shape(field, &args);
+                total = total.saturating_add(laid_out_shape(res, ty));
+            }
+            total
+        }
+        Ty::Adt(def) => {
+            let fields: Vec<Ty> = res
+                .adts
+                .iter()
+                .find(|(id, _)| *id == def)
+                .map(|(_, adt)| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
+                .unwrap_or_default();
+            let mut total = 0u64;
+            for field in fields {
+                total = total.saturating_add(laid_out_shape(res, field));
+            }
+            total
+        }
+        _ => 0,
+    }
+}
+

@@ -156,11 +156,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   length times what the element holds (`refusals/array_of_aggregate_too_long.rs`),
   so two 40000-element fields are 80000 however separately they were written and
   `[P; 2]` with a 40000-element field in `P` is refused too. The same measure
-  reaches the two places a type is *composed* rather than written: a literal's
+  reaches the places a type is *composed* rather than written: a literal's
   elements (`refusals/array_literal_of_aggregate_too_long.rs`, where the count of
-  elements is 2 and the type is 80000) and an instance of a generic type
+  elements is 2 and the type is 80000), an instance of a generic type
   (`refusals/type_arg_too_long.rs`, where every length written is 2 or 40000 and
-  substitution makes the instance 80000). What a
+  substitution makes the instance 80000, and
+  `refusals/type_arg_annotation_too_long.rs` for the same type written as a body
+  annotation), and a construction whose arguments inference settles
+  (`refusals/inferred_instance_too_long.rs` and
+  `refusals/enum_variant_too_long.rs`, where no type is written at all). What a
   *literal* pays and the others do not is the front end's cost on a very long single
   line, which is this build's and not the bound's: a 4096-element literal on one line
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
