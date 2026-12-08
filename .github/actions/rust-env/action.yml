@@ -63,11 +63,19 @@ runs:
     - uses: dtolnay/rust-toolchain@stable
 
     - name: Install the IR assembler
+      # `clang` is present on a machine that develops this repository and absent
+      # from a fresh hosted image; installing it only where it is missing keeps a
+      # self-hosted worker that has no passwordless `sudo` working, and fails
+      # loudly where there is genuinely no assembler.
       if: inputs.ir-assembler == 'true'
       shell: bash
       run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq clang
+        if command -v clang >/dev/null 2>&1; then
+          echo "clang already installed"
+        else
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+        fi
         clang --version | head -1
 
     - name: Install the pinned release if the cache did not carry it

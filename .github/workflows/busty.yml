@@ -37,9 +37,18 @@ jobs:
   build:
     # One compile, for every gate that runs the compiler. `cargo test --no-run`
     # builds the test binaries as well as `bustc`, so the gate below runs them
-    # instead of building them; on a warm tree this job is under a minute.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # instead of building them.
+    #
+    # A pull request runs on the two self-hosted workers on Kriday's box: they
+    # have a warm disk and no queue, which is the difference between a fold that
+    # waits forty minutes for a hosted worker and one that waits for nothing.
+    # Master keeps the hosted runner, because the full measurement matrix runs
+    # beside this job and the box is small. `timeout-minutes` is deliberately
+    # short: a hung build must fail the check in minutes, not hold a merge open.
+    # (It does not cover a worker that is offline — a queued job has no timeout —
+    # so an offline box is an alerting problem, not a workflow one.)
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
@@ -65,9 +74,9 @@ jobs:
     # at once on this runner — the wall is what a fold pays, and three runners
     # were three queues. The name is the required check; branch protection wants
     # exactly `selftest` and `memory`.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     needs: build
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
@@ -250,9 +259,13 @@ jobs:
 
   memory:
     # No `needs`: this job reads rustc and the bench crates, not the compiler this
-    # repository builds, so it starts with `build` instead of behind it. On master
-    # it is the full ladder and still runs beside the gate.
-    runs-on: ubuntu-24.04
+    # repository builds, so it starts with `build` instead of behind it.
+    #
+    # The pull request's one-rung memory gate runs on the self-hosted worker; the
+    # full four-rung ladder on master, the sweep and a dispatch stays on the
+    # hosted runner, because 1M lines needs a memory ceiling the box does not
+    # have and the box is shared with a dozen other threads.
+    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     env:
       # A dispatch may narrow the sweep to the tiers a question needs. A pull
       # request runs the two cheapest rungs: the ladder is what a fold spends most
