@@ -17,7 +17,7 @@ leaf paths and matches `std::`/`core::`/`alloc::` paths outside them. One **refe
 | distinct std paths | {{ITEMS}} |
 | references | {{SITES}} |
 | references by root | `core::` {{RCORE}} · `std::` {{RSTD}} · `alloc::` {{RALLOC}} |
-| crates naming at least one `std::` path | {{HASSTD}} ({{NOSTD}} are `core`/`alloc` only) |
+| crates naming at least one `std::` path | {{HASSTD}} ({{NOSTD}} are `core`/`alloc` only, {{NOPATHS}} name no path at all) |
 | items used by exactly one crate / by ≥10 crates / by ≥30 | {{ONE}} / {{TEN}} / {{THIRTY}} |
 
 ## 1. The surface, by group

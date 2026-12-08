@@ -310,6 +310,7 @@ def summarise(counts, census, lock, unfiltered=None):
     for k, art in artifact.items():
         theirs[alias[k]] = art.get("files", 0)
     worst = max(theirs, key=lambda k: theirs[k] - mine.get(k, 0))
+    flat["files_vs_rustc_over"] = sum(1 for k in theirs if mine.get(k, 0) > theirs[k])
     flat["files_vs_rustc"] = {
         "mine": sum(mine.values()),
         "rustc": sum(theirs.values()),
@@ -423,6 +424,8 @@ def render(A, template):
         "{{FILEEXACT}}": A["files_vs_rustc"]["exact"],
         "{{FILEMINE}}": f"{A['files_vs_rustc']['mine']:,}",
         "{{FILERUSTC}}": f"{A['files_vs_rustc']['rustc']:,}",
+        "{{OVER}}": A["files_vs_rustc_over"],
+        "{{NOPATHS}}": sum(1 for its in crate_items.values() if not its),
         "{{RINGLINES}}": f"{A['ring_lines']:,}",
         "{{CTOOLCOUNT}}": len(A["cctool"]),
         "{{CTOOLLIST}}": ", ".join(f"`{c}`" for c in A["cctool"]) or "none",

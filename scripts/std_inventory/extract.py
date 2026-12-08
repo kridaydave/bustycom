@@ -45,6 +45,9 @@ PATH_RE = re.compile(r"(?<![\w:])(std|core|alloc)::[A-Za-z_][A-Za-z0-9_]*(?:::[A
 USE_HEAD = re.compile(r"(?:^|[;{}\]\n])\s*(?:pub(?:\([^)]*\))?\s+)?use\s")
 MOD_RE = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 PATH_ATTR_SHAPE = re.compile(r"#\[\s*path\s*=\s*")
+CFG_ATTR_SHAPE = re.compile(r"#\[\s*cfg_attr\s*\(")
+CFG_ATTR_RAW = re.compile(r'#\[\s*cfg_attr\s*\((.*)\)\s*\]', re.S)
+COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 PATH_ATTR_RAW = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 CFG_ATTR = re.compile(r"#\[\s*cfg\((.*?)\)\s*\]", re.S)
 ATTR = re.compile(r"#\s*!?\[", re.S)
@@ -80,19 +83,29 @@ FACTS = {
 
 CFG = None
 
+# Bare cfgs that are false on any linux/x86_64 build of this tree.
+NEGATIVE_CFGS = {
+    "windows", "test", "doc", "doctest", "miri", "kasan", "loom", "wasm_bindgen_test",
+    "emscripten", "target_wasm", "wasi", "uefi", "bootstrap", "rustc_private",
+}
+
 
 class Cfg:
     def __init__(self, facts, features):
         self.facts = dict(facts)
         self.features = set(features)
 
-    def eval(self, body):
+    def truth(self, body):
+        """True, False, or None when the predicate is not decidable here."""
         try:
             return self._expr(body)
         except Exception:
-            # An unparsed predicate keeps the code: over-counting the surface is
-            # recoverable, silently dropping compiled code is not.
-            return True
+            return None
+
+    def eval(self, body):
+        # An undecidable predicate keeps the code: over-counting the surface is
+        # recoverable, silently dropping compiled code is not.
+        return self.truth(body) is not False
 
     def _expr(self, s):
         s = s.strip()
@@ -113,7 +126,11 @@ class Cfg:
         if key == "feature":
             return value in self.features
         if value is None:
-            return key in self.facts
+            if key in self.facts:
+                return True
+            # a bare cfg a build script sets (`linux_raw`) is not the same as one
+            # this host refutes (`windows`), and only the first is decidable
+            return None if key not in NEGATIVE_CFGS else False
         return self.facts.get(key) == value
 
 
@@ -197,7 +214,7 @@ def strip_cfg(code, raw, cfg):
     """
     out = list(code)
     for m in CFG_ATTR.finditer(code):
-        if cfg.eval(raw[m.start(1):m.end(1)]):
+        if cfg.eval(COMMENT.sub(" ", raw[m.start(1):m.end(1)])):
             continue
         start = m.start()
         j = m.end()
@@ -480,6 +497,18 @@ def declared_mods(code, plain, raw, here):
             if PATH_ATTR_SHAPE.match(code, start):
                 routed = PATH_ATTR_RAW.match(raw, start)
                 break
+            if CFG_ATTR_SHAPE.match(code, start):
+                attr = CFG_ATTR_RAW.match(raw, start)
+                if not attr:
+                    continue
+                parts = split_top(attr.group(1))
+                if len(parts) != 2:
+                    continue
+                inner = re.match(r'\s*path\s*=\s*"([^"]+)"\s*$', parts[1])
+                if inner and (CFG is None or CFG.truth(parts[0]) is not False):
+                    out.append(os.path.normpath(os.path.join(here, inner.group(1))))
+                    routed = None
+                    break
         if routed:
             out.append(os.path.normpath(os.path.join(here, routed.group(1))))
             continue
