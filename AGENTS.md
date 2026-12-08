@@ -32,7 +32,7 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 - `compiler/` — the new compiler's workspace: crates, the phase interfaces, and one working slice
   (`fn main() { println!("hello"); }` through `RUSTC=`); `docs/busty-compiler-architecture.md` is
   its design and its per-phase memory budget. `cd compiler && cargo test` runs in the
-  `selftest-compiler` part of the `selftest` gate — from `compiler/`, because its `.cargo/config.toml` scopes the proc-macro host's
+  compiler lane of the `selftest` gate (`scripts/gate_lanes.sh`) — from `compiler/`, because its `.cargo/config.toml` scopes the proc-macro host's
   `RUSTC_BOOTSTRAP` to that one crate and its `rust-toolchain.toml` pins the rustc whose
   `proc_macro` bridge the host speaks — and `compiler/slice/phase-stamps.json` is the artifact
   `scripts/compiler_slice.py` renders the README's phase-stamp block from. The proc-macro host is

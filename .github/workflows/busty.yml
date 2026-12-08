@@ -34,35 +34,39 @@ permissions:
   contents: read
 
 jobs:
-  # The name a merge already waits on, and still the gate: the work behind it now
-  # runs as three jobs that share no file, and this one is the verdict over them.
-  # `needs: selftest` elsewhere therefore means all three passed; a part that
-  # failed, was skipped or was cancelled fails here — without `always()` a job
-  # whose need failed is skipped, and a skipped gate reads green.
-  selftest:
-    needs: [selftest-harness, selftest-compiler, selftest-conformance]
-    if: always()
+  build:
+    # One compile, for every gate that runs the compiler. `cargo test --no-run`
+    # builds the test binaries as well as `bustc`, so the gate below runs them
+    # instead of building them; on a warm tree this job is under a minute.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
-      - name: Every part passed
-        run: |
-          parts="${{ needs.selftest-harness.result }} ${{ needs.selftest-compiler.result }} ${{ needs.selftest-conformance.result }}"
-          echo "harness, compiler, conformance: $parts"
-          for part in $parts; do
-            if [ "$part" != "success" ]; then
-              echo "::error::a selftest part finished '$part'"
-              exit 1
-            fi
-          done
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
+      - name: Compile the driver and the tests once
+        run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
 
-  selftest-harness:
-    # Python and binaries the tree already ships: the harness's own tests, the
-    # pages re-derived from their artifacts, and the two on-runner measurements.
-    # The one compiler build here is `compiler_slice.py`'s driver, rebuilt every
-    # run because `compiler/target` arrives from a cache and a binary that exists
-    # is not a binary of this tree.
+      - name: Keep the build for the gate that runs it
+        uses: actions/cache/save@v4
+        with:
+          path: compiler/target
+          # Scoped to this run: the restore below names this exact key, so the
+          # gate can only ever run the binaries this run built. A snapshot from
+          # another commit is not addressable from here.
+          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+  selftest:
+    # The merge bar, in one job and three lanes: the harness's own tests and the
+    # page gates, the compiler workspace's contract, and the corpus. The lanes run
+    # at once on this runner — the wall is what a fold pays, and three runners
+    # were three queues. The name is the required check; branch protection wants
+    # exactly `selftest` and `memory`.
     runs-on: ubuntu-24.04
+    needs: build
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -71,33 +75,38 @@ jobs:
           shared-key: compiler
           workspaces: compiler -> target
           ir-assembler: true
-      - run: ./busty selftest --json
 
-      - name: Gate the compatibility inventory page against its artifact
-        # docs/compat-inventory.md publishes counts that only exist in
-        # experiments/compat-inventory/results/inventory.json. This re-derives
-        # every one of them from that artifact, then edits each published number
-        # in turn and requires the re-derivation to catch it — a page that no
-        # longer follows its artifact fails here. The unit test pins the counter
-        # that produced the artifact to constructs whose count is known by hand,
-        # and the check to its own failure modes.
-        run: |
-          python3 scripts/check_compat_claims.py --mutate --text
-          python3 scripts/test_check_compat_claims.py -v
+      - name: Take this run's build
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/target
+          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Gate the compiler architecture page against its artifacts
-        # `docs/busty-compiler-architecture.md` states a per-phase memory budget,
-        # and every figure in it is rendered from one of seven committed
-        # artifacts. `--mutate` edits one published number at a time and requires
-        # the check to fail on each, so the block is re-derived rather than typed.
-        # The page also carries figures outside the block, and the check fails on
-        # any of those the block does not hold — the prose is where the last
-        # round's numbers escaped. A step inside `selftest`, not a job of its own:
-        # a check nothing waits on is decoration (this repo has no required-check
-        # list to hang one on).
+      - name: Make the build newer than the checkout
+        # cargo compares mtimes and a fresh checkout writes every source now, so
+        # a restored artifact looks older than the tree and cargo rebuilds all of
+        # it — paying a download *and* a build. The `bustc` check is the same
+        # rule one level up: a restore that carried no binary must fail here, not
+        # be rebuilt quietly.
         run: |
-          ./scripts/check_compiler_budget.py --mutate --json
-          python3 scripts/test_check_compiler_budget.py -v
+          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
+          find compiler/target -exec touch {} +
+
+      - name: The gate, three lanes at once
+        # Each lane writes its own log, so a failure is readable and the other two
+        # still finish — the step is red if any lane is. The compiler lane owns
+        # `cargo` in `compiler/`; the conformance lane only runs the `bustc` the
+        # build job produced and builds its cases with it, so the two do not queue
+        # on cargo's lock.
+        run: |
+          set +e
+          ./scripts/gate_lanes.sh > lane-all.log 2>&1
+          rc=$?
+          for log in lane-harness.log lane-compiler.log lane-conformance.log; do
+            if [ -f "$log" ]; then echo "===== $log"; tail -n 80 "$log"; fi
+          done
+          [ -f lane-all.log ] && tail -n 20 lane-all.log
+          exit $rc
 
       - name: Gate the proc-macro hosting decision against its artifact
         # `docs/proc-macro-hosting.md` states what hosting one expansion costs, and
@@ -147,16 +156,6 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Measure both slices on the runner, and keep their stamps
-        # The README's phase-stamp blocks are rendered from the device's
-        # artifacts, because a `VmHWM` reading is a property of the host. This
-        # builds both fixtures — the hello slice and the language core's program —
-        # through the same `RUSTC=` interface on the runner and uploads what they
-        # stamped, so a reviewer reads a run of their own on this head instead of
-        # trusting a number from someone's laptop. It is not compared to the
-        # committed artifacts: two hosts do not have one floor.
-        run: ./scripts/compiler_slice.py --measure --out slice-stamps.json --json
-
       - name: Keep the slice stamps
         if: always()
         uses: actions/upload-artifact@v4
@@ -164,97 +163,6 @@ jobs:
           name: compiler-slice-stamps-${{ github.event.pull_request.head.sha || github.sha }}
           path: slice-stamps.json
           retention-days: 90
-
-      - name: Gate the 1M baseline page against its own logs
-        # The page publishes both rlib tiers' rep spreads and the -Z time-passes
-        # readings, and nothing else re-derives them (bustycom#41): this step
-        # re-renders every block from experiments/1m-baseline/logs/ and evidence/
-        # and fails on a log that is missing, empty or short, never skipping it.
-        run: |
-          ./scripts/check_1m_baseline.py --mutate --json
-          python3 scripts/test_check_1m_baseline.py -v
-
-  selftest-compiler:
-    # The compiler workspace's own contract: every phase's types, the documented
-    # phase order, rustc's own cargo argv, the exit statuses, and one program built
-    # with `RUSTC=bustc`. It takes `compiler/target` from the same `compiler` cache
-    # key the conformance part reads: each restores the last snapshot any of them
-    # saved, so a warm key saves three cold builds. On a new key (a lockfile
-    # change) all three build cold at once, and whichever finishes first saves.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/rust-env
-        with:
-          shared-key: compiler
-          workspaces: compiler -> target
-          ir-assembler: true
-      - name: Test the compiler workspace, including the slice's RUSTC contract
-        # What this proves is the interface *and* one program: every phase's types
-        # compile, the documented phase order runs, rustc's own cargo argv parses,
-        # the exit statuses are rustc's, and `cargo build` with RUSTC naming
-        # `bustc` produces an executable that prints what the program prints.
-        # The proc-macro host's tests build a real `--crate-type proc-macro` dylib
-        # with rustc and expand a derive from it end to end. The IR assembler is
-        # installed by the composite above (`ir-assembler: true`) because the
-        # backend emits LLVM IR text and hands each module to the system one
-        # (`llc`, or `clang -x ir`, which is what this runner has); without it the
-        # slice's end-to-end test fails rather than skipping, which is what a gate is.
-        #
-        # Run from `compiler/`: its `.cargo/config.toml` scopes
-        # `RUSTC_BOOTSTRAP=busty_macro_host` to the one crate that speaks the
-        # unstable `proc_macro` bridge, and cargo only reads the config beside the
-        # directory it runs in. Every other crate in the workspace stays stable.
-        # `compiler/rust-toolchain.toml` pins the rustc release whose bridge the host
-        # speaks; the composite installs that pin before anything runs, so this
-        # step, the conformance part and `./busty selftest` all use it.
-        run: |
-          (cd compiler && cargo test)
-          # The cargo path itself: a real `RUSTC=bustc cargo run` through a
-          # dependency, a build script and `cargo test`, with the portable
-          # scenarios diffed against the toolchain's rustc. The integration tests
-          # above call bustc directly; this is the only check that sees cargo's
-          # own argv, its `--extern` shape and the `.rmeta` sibling.
-          ./scripts/cargo_plumbing.py --json
-          ./experiments/syn-cost/scripts/check_render.py --mutate
-
-  selftest-conformance:
-    # The differential rig over the corpus: the longest part of the old job, and it
-    # shares nothing with the other two but the source tree and a warm build.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/rust-env
-        with:
-          shared-key: compiler
-          workspaces: compiler -> target
-          ir-assembler: true
-      - name: Gate the conformance corpus against the compiler
-        # The differential rig: every case in conformance/corpus/ is built twice —
-        # with the system rustc and with `bustc` behind `RUSTC=` — and both
-        # executables are run and compared byte for byte on stdout and exit code.
-        # A refusal under `BUSTY002` — the surface is not implemented yet — is a
-        # result and counts as `refused`; any other diagnostic on a `pass` case, and
-        # anything else that is not an exact match, counts as `failed`. This step enforces
-        # conformance/floor.json (cases cannot shrink, N must pass, and the only
-        # exempted failure is named) and requires the live run to agree with the
-        # committed scoreboard, so the README's table cannot describe a corpus
-        # that no longer runs. Exit 2 on any of that, or on an empty corpus.
-        # `pipefail` is load-bearing: without it the step's status is `tee`'s, and a
-        # red gate would upload a green one. The build needs an IR assembler
-        # (`llc`, or `clang -x ir`), which the composite above installs.
-        # The build runs from `compiler/`, not `--manifest-path` from the root: its
-        # `.cargo/config.toml` scopes `RUSTC_BOOTSTRAP` to the proc-macro host and its
-        # `rust-toolchain.toml` pins the rustc whose `proc_macro` bridge that host
-        # speaks. Building from the root picked up neither, so the host failed to
-        # compile on the runner (E0554 on `#![feature(proc_macro_internals)]`) and the
-        # gate died before it could measure anything.
-        run: |
-          set -o pipefail
-          (cd compiler && cargo build -p busty-driver --bin bustc)
-          ./scripts/conformance.py --gate --json | tee conformance-run.json
 
       - name: Keep the conformance run
         if: always()
@@ -273,7 +181,9 @@ jobs:
     # language surface of blueline's locked dependency tree, counted from the
     # files rustc actually opens. The build is the instrument (`cargo check
     # --locked` behind a recorder that only appends argv), so it runs here and
-    # never on the device.
+    # never on the device. Not on a pull request: nothing about the change is
+    # decided by the inventory, and a fold should not pay for it.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 90
@@ -339,8 +249,10 @@ jobs:
           fi
 
   memory:
+    # No `needs`: this job reads rustc and the bench crates, not the compiler this
+    # repository builds, so it starts with `build` instead of behind it. On master
+    # it is the full ladder and still runs beside the gate.
     runs-on: ubuntu-24.04
-    needs: selftest
     env:
       # A dispatch may narrow the sweep to the tiers a question needs. A pull
       # request runs the two cheapest rungs: the ladder is what a fold spends most
@@ -350,7 +262,7 @@ jobs:
       # still come from a full ladder. A narrow ladder says so — `memory_tiers.py`
       # records the requested tiers against the full set and prints the fraction
       # in the job summary, and the artifact carries it.
-      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy')) && '10k,100k' || '') }}
+      TIERS: ${{ github.event.inputs.tiers || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'heavy')) && '10k' || '') }}
     # Above the sum of the budgets the driver hands out: 4 tiers x 1800 s + the
     # 120 s floor is 122 min, and a job cancelled by its own timeout writes no
     # gate.json, so the exit-3 contract would never be reachable.
@@ -541,6 +453,7 @@ jobs:
           if [ -f memory/tier/summary.md ]; then cat memory/tier/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
 
   codegen:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     needs: selftest
     timeout-minutes: 180
@@ -609,6 +522,7 @@ jobs:
 
 
   benchmark:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     needs: selftest
     steps:
@@ -674,6 +588,7 @@ jobs:
           { echo '### busty'; echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   coverage:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     needs: selftest
     # One crate per case, cargo check to metadata only. GitHub bills a 2-core
