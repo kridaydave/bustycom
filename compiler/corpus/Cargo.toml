@@ -183,3 +183,7 @@ path = "src/bin/p40_dyn_temp.rs"
 [[bin]]
 name = "p41_copy_generic"
 path = "src/bin/p41_copy_generic.rs"
+
+[[bin]]
+name = "p42_path_ffi"
+path = "src/bin/p42_path_ffi.rs"

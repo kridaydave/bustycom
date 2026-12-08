@@ -3718,20 +3718,24 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // 5b. A trait the crate does not declare but the prelude provides (`From`,
     //     `Display`) gets a row of its own, so an impl of it names a trait and
     //     the impl's methods are reachable through it.
-    let mut external: Vec<String> = Vec::new();
-    for (_, tree, _) in impls.iter() {
+    let mut external: Vec<(String, busty_span::FileId)> = Vec::new();
+    for (impl_def, tree, _) in impls.iter() {
         let Some(path) = &tree.trait_path else { continue };
         let last = path.rsplit("::").next().unwrap_or(path.as_str()).to_owned();
         if res.traits.iter().any(|trait_def| trait_def.name == last) || !builtin_trait(&last) {
             continue;
         }
-        if !external.iter().any(|seen| seen == &last) {
-            external.push(last);
+        if !external.iter().any(|(seen, _)| seen == &last) {
+            // The row belongs to the file the `impl` is written in, not to the crate
+            // root: a prelude impl (`impl PartialEq for OsString`) is a prelude row,
+            // and only the crate's own items are what the row budget counts.
+            let file = store.defs.get(*impl_def as usize).map(|row| row.file).unwrap_or(busty_span::FileId::DUMMY);
+            external.push((last, file));
         }
     }
-    for name in external {
+    for (name, file) in external {
         let interned = store.intern_str(&name);
-        let def = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId(0), name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
+        let def = store.add_def(DefRow { span_lo: 0, file, name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
         res.traits.push(TraitDef {
             def,
             name: name.clone(),

@@ -2201,7 +2201,16 @@ impl LlvmBackend {
                                 | Intrinsic::CommandEnv
                                 | Intrinsic::CommandOutput
                                 | Intrinsic::ExitStatusCode
-                                | Intrinsic::ExitStatusSuccess),
+                                | Intrinsic::ExitStatusSuccess
+                                | Intrinsic::PathExists
+                                | Intrinsic::PathIsDir
+                                | Intrinsic::PathIsFile
+                                | Intrinsic::CommandStdin
+                                | Intrinsic::CommandStdout
+                                | Intrinsic::CommandStderr
+                                | Intrinsic::CommandStatus
+                                | Intrinsic::CommandEnvRemove
+                                | Intrinsic::ProcessExit),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
@@ -4211,6 +4220,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "waitpid" => "declare i32 @waitpid(i32 noundef, ptr noundef, i32 noundef)\n",
         "execvp" => "declare i32 @execvp(ptr noundef, ptr noundef)\n",
         "setenv" => "declare i32 @setenv(ptr noundef, ptr noundef, i32 noundef)\n",
+        "unsetenv" => "declare i32 @unsetenv(ptr noundef)\n",
         "_exit" => "declare void @_exit(i32 noundef)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
         _ => "",

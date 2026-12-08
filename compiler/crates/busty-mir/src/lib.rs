@@ -1058,6 +1058,24 @@ impl Builder<'_> {
                 self.switch_to(join);
                 Ok(Operand::Copy(dest))
             }
+            // Two `&str`s compare byte for byte through the same kernel loop an
+            // `Option<&str>`'s payload comparison uses: this build declares no
+            // `PartialEq` for `str` or for the text types, so the operator lowers
+            // to the intrinsic. `!=` is the same answer inverted.
+            TExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), left, right)
+                if left.ty == Ty::Str && right.ty == Ty::Str =>
+            {
+                let left = self.lower_expr(left)?;
+                let right = self.lower_expr(right)?;
+                let equal = self.temp(Ty::Bool);
+                self.assign(equal, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::StrEq), args: vec![left, right] });
+                if *op == BinOp::Eq {
+                    return Ok(Operand::Copy(equal));
+                }
+                let inverted = self.temp(Ty::Bool);
+                self.assign(inverted, Rvalue::Unary(UnOp::Not, Operand::Copy(equal)));
+                Ok(Operand::Copy(inverted))
+            }
             TExprKind::Binary(op, left, right) => {
                 let left = self.lower_expr(left)?;
                 let right = self.lower_expr(right)?;
@@ -1180,6 +1198,17 @@ impl Builder<'_> {
                 let sink = self.temp(Ty::Unit);
                 self.assign(sink, Rvalue::CharPush { base: place, value });
                 Ok(Operand::Unit)
+            }
+            TExprKind::StrViewOf { value, field } => {
+                let lowered = self.lower_expr(value)?;
+                let local = self.materialise(lowered, value.ty);
+                let mut place = Place { local, projections: Vec::new() };
+                if let Some(field) = field {
+                    place.projections.push(Projection::Field(*field));
+                }
+                let view = self.temp(Ty::Str);
+                self.assign(view, Rvalue::StringView(place));
+                Ok(Operand::Copy(view))
             }
             TExprKind::StringView { base, .. } => {
                 let place = self.place(base);
@@ -2389,6 +2418,13 @@ impl Builder<'_> {
                 args.push(self.borrow_local(output, prelude.output, true));
                 filled = Some(output);
             }
+            // `status()` fills its `ExitStatus` in place for the same reason: the
+            // backend writes the wait status word, not a value it returns.
+            Intrinsic::CommandStatus => {
+                let status = self.temp(payload);
+                args.push(self.borrow_local(status, prelude.exit_status, true));
+                filled = Some(status);
+            }
             Intrinsic::FileSeek => {
                 let Some(from) = args.pop() else { return Err(()) };
                 let (offset, whence) = self.lower_seek_from(from)?;
@@ -2449,7 +2485,7 @@ impl Builder<'_> {
                 self.assign(value, Rvalue::Cast { value: Operand::Copy(raw), to: payload });
                 Operand::Copy(value)
             }
-            Intrinsic::CommandOutput => Operand::Copy(filled.ok_or(())?),
+            Intrinsic::CommandOutput | Intrinsic::CommandStatus => Operand::Copy(filled.ok_or(())?),
             _ => Operand::Copy(raw),
         };
         let fields = match matches!(intrinsic, Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite) {

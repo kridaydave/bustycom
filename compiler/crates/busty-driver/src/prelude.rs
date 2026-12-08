@@ -621,6 +621,8 @@ pub mod std {
     }
 
     pub mod env {
+        use crate::std::ffi::OsString;
+
         /// The value of an environment variable, or the empty string when it is
         /// not set. rustc's returns `Result<String, VarError>`; this surface has
         /// neither `String` nor a runtime variant payload, so it borrows the
@@ -630,12 +632,479 @@ pub mod std {
             loop {}
         }
 
-        /// The value of an environment variable, or `None` when it is not set.
-        /// rustc's answer is an `Option<OsString>`; this build has neither
-        /// `String` nor `OsString`, so the bytes are borrowed as text — the same
-        /// divergence [`var`] already carries, with "not set" told apart from
-        /// "set to nothing".
-        pub fn var_os(name: &str) -> Option<&'static str> {
+        /// The value of an environment variable, or `None` when it is not set —
+        /// rustc's own signature, and the one a build script reads a path out of.
+        /// The `OsString` it answers copies nothing: it points at the process's
+        /// environment, which lives for the life of the process.
+        pub fn var_os(name: &str) -> Option<OsString> {
+            loop {}
+        }
+    }
+
+    pub mod ffi {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+
+        /// An owned OS string — `std::ffi::OsString`.
+        ///
+        /// **Where this diverges from rustc, and why.** rustc's `OsString` is a
+        /// platform buffer that need not hold UTF-8, and `OsStr` is its *unsized*
+        /// borrowed form, so a `&OsStr` is a fat pointer into someone else's
+        /// bytes. This build has one string representation — a `String` of UTF-8
+        /// bytes — and no unsized type beyond `str`, so `OsStr` here is a second
+        /// sized struct and both own their text: `to_str` always answers `Some`,
+        /// and a path's `file_name` copies the segment out rather than borrowing
+        /// it. A build script reads the same bytes rustc hands it; a program that
+        /// puts a non-UTF-8 byte in an `OsString` cannot be written here at all,
+        /// and `compiler/corpus/README.md` says so beside the surface.
+        pub struct OsString {
+            s: String,
+        }
+
+        /// The borrowed form of an [`OsString`], usize apart from the ownership
+        /// rustc's unsized type has.
+        pub struct OsStr {
+            s: String,
+        }
+
+        impl OsString {
+            pub fn new() -> OsString {
+                OsString { s: String::new() }
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.s.is_empty()
+            }
+
+            /// rustc's answers `None` when the bytes are not UTF-8; every
+            /// `OsString` here is UTF-8, so this is the view.
+            pub fn to_str(&self) -> Option<&str> {
+                Some(self.s.as_str())
+            }
+
+            /// The OS string these bytes spell. Not rustc's API: it is how
+            /// `std::path` hands a segment across, because a field is private to
+            /// the module that declares it and rustc's path code lives in the same
+            /// crate as its `OsString`.
+            pub fn from_string(value: String) -> OsString {
+                OsString { s: value }
+            }
+        }
+
+        impl OsStr {
+            pub fn is_empty(&self) -> bool {
+                self.s.is_empty()
+            }
+
+            pub fn to_str(&self) -> Option<&str> {
+                Some(self.s.as_str())
+            }
+
+            pub fn to_owned(&self) -> OsString {
+                OsString { s: String::from(self.s.as_str()) }
+            }
+        }
+
+        /// `a == b` byte for byte, which is what `PartialEq` on any of these four
+        /// text types is: this build has no `&str` comparison of its own, so the
+        /// kernel loop that `Option<&str>` already uses is the one they share.
+        pub fn eq(a: &str, b: &str) -> bool {
+            __busty_str_eq(a, b)
+        }
+
+        fn __busty_str_eq(a: &str, b: &str) -> bool {
+            loop {}
+        }
+
+        impl PartialEq for OsString {
+            pub fn eq(&self, other: &OsString) -> bool {
+                eq(self.s.as_str(), other.s.as_str())
+            }
+        }
+
+        impl Eq for OsString {}
+
+        impl PartialEq for OsStr {
+            pub fn eq(&self, other: &OsStr) -> bool {
+                eq(self.s.as_str(), other.s.as_str())
+            }
+        }
+
+        impl Eq for OsStr {}
+
+        impl Debug for OsString {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str_debug(self.s.as_bytes());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for OsStr {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str_debug(self.s.as_bytes());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for OsString {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(self.s.as_str());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl From<&str> for OsString {
+            pub fn from(value: &str) -> OsString {
+                OsString { s: String::from(value) }
+            }
+        }
+    }
+
+    pub mod path {
+        use crate::core::fmt;
+        use crate::core::fmt::Debug;
+        use crate::core::fmt::Display;
+        use crate::std::ffi::OsString;
+
+        /// A path, as `std::path::Path` is: a sequence of components over an OS
+        /// string.
+        ///
+        /// **The divergence, the same one `std::ffi` carries.** rustc's `Path` is
+        /// unsized and `&Path` borrows someone else's bytes; here `Path` is a
+        /// sized value holding its own, so `Path::new` copies and `parent` /
+        /// `file_name` / `extension` answer values instead of borrows. Every
+        /// answer below is rustc's for a UTF-8 path — the corpus compares the two
+        /// compilers' output on a table of edge cases — and what changes is
+        /// ownership, not text.
+        pub struct Path {
+            s: String,
+        }
+
+        /// An owned [`Path`]: the same text, held by the value.
+        pub struct PathBuf {
+            s: String,
+        }
+
+        impl Path {
+            /// rustc's takes `impl AsRef<OsStr>` behind a reference; this one takes
+            /// the text, and the compiler reads an `OsString`, an `OsStr`, a
+            /// `PathBuf` or a `&str` into it at the call site.
+            pub fn new(value: &str) -> Path {
+                Path { s: String::from(value) }
+            }
+
+            pub fn join(&self, other: &str) -> PathBuf {
+                PathBuf { s: joined(self.s.as_str(), other) }
+            }
+
+            pub fn parent(&self) -> Option<Path> {
+                match parent_end(self.s.as_str()) {
+                    Some(end) => Some(Path { s: segment(self.s.as_str(), 0, end) }),
+                    None => None,
+                }
+            }
+
+            pub fn file_name(&self) -> Option<OsString> {
+                match last_component(self.s.as_str()) {
+                    Some(part) => match part.kind == 0 {
+                        true => Some(OsString::from_string(segment(self.s.as_str(), part.start, part.end))),
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            pub fn extension(&self) -> Option<OsString> {
+                match last_component(self.s.as_str()) {
+                    Some(part) => match part.kind == 0 {
+                        true => match dot_in(self.s.as_str(), part.start, part.end) {
+                            Some(dot) => Some(OsString::from_string(segment(self.s.as_str(), dot + 1, part.end))),
+                            None => None,
+                        },
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            /// What `{}` prints. rustc answers a `Display` adapter that borrows the
+            /// path; here it is the path itself, whose `Display` impl below writes
+            /// the same bytes.
+            pub fn display(&self) -> Path {
+                Path { s: String::from(self.s.as_str()) }
+            }
+
+            pub fn to_str(&self) -> Option<&str> {
+                Some(self.s.as_str())
+            }
+
+            pub fn exists(&self) -> bool {
+                __busty_path_exists(self.s.as_str())
+            }
+
+            pub fn is_dir(&self) -> bool {
+                __busty_path_is_dir(self.s.as_str())
+            }
+
+            pub fn is_file(&self) -> bool {
+                __busty_path_is_file(self.s.as_str())
+            }
+        }
+
+        impl PathBuf {
+            pub fn new() -> PathBuf {
+                PathBuf { s: String::new() }
+            }
+
+            pub fn join(&self, other: &str) -> PathBuf {
+                PathBuf { s: joined(self.s.as_str(), other) }
+            }
+
+            pub fn parent(&self) -> Option<PathBuf> {
+                match parent_end(self.s.as_str()) {
+                    Some(end) => Some(PathBuf { s: segment(self.s.as_str(), 0, end) }),
+                    None => None,
+                }
+            }
+
+            pub fn file_name(&self) -> Option<OsString> {
+                match last_component(self.s.as_str()) {
+                    Some(part) => match part.kind == 0 {
+                        true => Some(OsString::from_string(segment(self.s.as_str(), part.start, part.end))),
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            pub fn extension(&self) -> Option<OsString> {
+                match last_component(self.s.as_str()) {
+                    Some(part) => match part.kind == 0 {
+                        true => match dot_in(self.s.as_str(), part.start, part.end) {
+                            Some(dot) => Some(OsString::from_string(segment(self.s.as_str(), dot + 1, part.end))),
+                            None => None,
+                        },
+                        false => None,
+                    },
+                    None => None,
+                }
+            }
+
+            pub fn display(&self) -> Path {
+                Path { s: String::from(self.s.as_str()) }
+            }
+
+            pub fn to_str(&self) -> Option<&str> {
+                Some(self.s.as_str())
+            }
+
+            pub fn exists(&self) -> bool {
+                __busty_path_exists(self.s.as_str())
+            }
+
+            pub fn is_dir(&self) -> bool {
+                __busty_path_is_dir(self.s.as_str())
+            }
+
+            pub fn is_file(&self) -> bool {
+                __busty_path_is_file(self.s.as_str())
+            }
+        }
+
+        impl PartialEq for Path {
+            pub fn eq(&self, other: &Path) -> bool {
+                crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
+            }
+        }
+
+        impl Eq for Path {}
+
+        impl PartialEq for PathBuf {
+            pub fn eq(&self, other: &PathBuf) -> bool {
+                crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
+            }
+        }
+
+        impl Eq for PathBuf {}
+
+        impl Debug for Path {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str_debug(self.s.as_bytes());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Debug for PathBuf {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str_debug(self.s.as_bytes());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for Path {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(self.s.as_str());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl Display for PathBuf {
+            pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(self.s.as_str());
+                fmt::Result::Ok(())
+            }
+        }
+
+        impl From<&str> for PathBuf {
+            pub fn from(value: &str) -> PathBuf {
+                PathBuf { s: String::from(value) }
+            }
+        }
+
+        /// The path `a` with `b` appended, as `PathBuf::push` appends it: `b`
+        /// absolute replaces `a`, a separator goes between them when `a` does not
+        /// already end in one, and nothing is trimmed.
+        fn joined(a: &str, b: &str) -> String {
+            let bytes = b.as_bytes();
+            if bytes.len() > 0 && bytes[0] == 47 {
+                return String::from(b);
+            }
+            let mut out = String::new();
+            out.push_str(a);
+            if needs_separator(a) {
+                out.push('/');
+            }
+            out.push_str(b);
+            out
+        }
+
+        fn needs_separator(text: &str) -> bool {
+            let bytes = text.as_bytes();
+            bytes.len() > 0 && bytes[bytes.len() - 1] != 47
+        }
+
+        /// The bytes `text[start..end]` as a string. Every path this build carries
+        /// is UTF-8, so the error arm is unreachable — it is written rather than
+        /// unwrapped because `from_utf8` is the only way to build a `&str` from a
+        /// slice here.
+        fn segment(text: &str, start: usize, end: usize) -> String {
+            let bytes = text.as_bytes();
+            match crate::std::str::from_utf8(&bytes[start..end]) {
+                Ok(view) => String::from(view),
+                Err(_) => String::new(),
+            }
+        }
+
+        /// One component of a path: which kind it is, and where its text is. A
+        /// struct rather than a tuple because this build has no tuples.
+        struct Component {
+            /// `0` normal, `1` `..`, `2` the root.
+            kind: u8,
+            start: usize,
+            end: usize,
+        }
+
+        /// The last component in `Components`' sense: separators are skipped, a
+        /// `.` component is not a component at all, and the root of a rooted path
+        /// is one.
+        ///
+        /// `None` when the path is empty or holds only `.` components, which is
+        /// where `Path::new(".").file_name()` answering nothing comes from.
+        fn last_component(text: &str) -> Option<Component> {
+            let bytes = text.as_bytes();
+            let mut index = 0;
+            let mut last: Option<Component> = None;
+            if bytes.len() > 0 && bytes[0] == 47 {
+                last = Some(Component { kind: 2, start: 0, end: 1 });
+                while index < bytes.len() && bytes[index] == 47 {
+                    index = index + 1;
+                }
+            }
+            while index < bytes.len() {
+                let start = index;
+                while index < bytes.len() && bytes[index] != 47 {
+                    index = index + 1;
+                }
+                let end = index;
+                while index < bytes.len() && bytes[index] == 47 {
+                    index = index + 1;
+                }
+                if end - start == 1 && bytes[start] == 46 {
+                    continue;
+                }
+                let kind = match end - start == 2 && bytes[start] == 46 && bytes[start + 1] == 46 {
+                    true => 1,
+                    false => 0,
+                };
+                last = Some(Component { kind, start, end });
+            }
+            last
+        }
+
+        /// Where the parent's text ends, or `None` when there is no parent: the
+        /// text before the last component, trimmed back over its own separators,
+        /// and `/` when that leaves nothing on a rooted path. The root is the one
+        /// component whose parent does not exist, and an empty path has none
+        /// either.
+        fn parent_end(text: &str) -> Option<usize> {
+            let bytes = text.as_bytes();
+            if bytes.len() == 0 {
+                return None;
+            }
+            let rooted = bytes[0] == 47;
+            match last_component(text) {
+                None => match rooted {
+                    true => None,
+                    false => Some(0),
+                },
+                Some(part) => match part.kind == 2 {
+                    true => None,
+                    false => {
+                        let mut end = part.start;
+                        while end > 0 && bytes[end - 1] == 47 {
+                            end = end - 1;
+                        }
+                        if end == 0 && rooted {
+                            return Some(1);
+                        }
+                        Some(end)
+                    }
+                },
+            }
+        }
+
+        /// The last `.` inside `text[start..end]`, or `None` when there is none or
+        /// the only one is the component's first byte — which is what makes
+        /// `.hidden` have no extension.
+        fn dot_in(text: &str, start: usize, end: usize) -> Option<usize> {
+            let bytes = text.as_bytes();
+            let mut at = end;
+            while at > start {
+                at = at - 1;
+                if bytes[at] == 46 {
+                    if at == start {
+                        return None;
+                    }
+                    return Some(at);
+                }
+            }
+            None
+        }
+
+        // The three questions a path asks the file system, as `stat` answers them:
+        // `exists` is "anything is there", and the other two read its `S_IFDIR`
+        // and `S_IFREG` bits. A failing `stat` is `false` in all three, which is
+        // rustc's answer for a path that is not there.
+        fn __busty_path_exists(path: &str) -> bool {
+            loop {}
+        }
+
+        fn __busty_path_is_dir(path: &str) -> bool {
+            loop {}
+        }
+
+        fn __busty_path_is_file(path: &str) -> bool {
             loop {}
         }
     }
@@ -726,6 +1195,38 @@ pub mod std {
                 loop {}
             }
 
+            /// One variable the child must not inherit. Everything else is still
+            /// inherited — `env_remove`'s own contract, and the one a build script
+            /// clearing `RUSTC_BOOTSTRAP` for a probe relies on.
+            pub fn env_remove(&mut self, key: &str) -> &mut Command {
+                loop {}
+            }
+
+            /// Where the child's standard input comes from. rustc's takes
+            /// `impl Into<Stdio>`; this build takes the [`Stdio`] value the three
+            /// constructors answer.
+            pub fn stdin(&mut self, cfg: Stdio) -> &mut Command {
+                loop {}
+            }
+
+            /// Where the child's standard output goes.
+            pub fn stdout(&mut self, cfg: Stdio) -> &mut Command {
+                loop {}
+            }
+
+            /// Where the child's standard error goes.
+            pub fn stderr(&mut self, cfg: Stdio) -> &mut Command {
+                loop {}
+            }
+
+            /// Run the child, wait for it, and answer how it ended — without
+            /// reading a stream, so a `piped()` stream a program set and `.status()`
+            /// never drains is the same hazard here as rustc's: a child that fills
+            /// the pipe waits.
+            pub fn status(&mut self) -> Result<ExitStatus, Error> {
+                loop {}
+            }
+
             /// Run the child with stdout and stderr on pipes, read both to their
             /// end, reap it, and answer what it wrote and how it ended. Its stdin
             /// is `/dev/null`, as `std`'s `output` does, so a child that reads
@@ -740,6 +1241,44 @@ pub mod std {
             pub status: ExitStatus,
             pub stdout: Vec<u8>,
             pub stderr: Vec<u8>,
+        }
+
+        /// Where a child's stream goes: `inherit()` leaves it on this process's own
+        /// file descriptor, `null()` opens `/dev/null`, and `piped()` gives the
+        /// child a pipe (see [`Command::status`] for what reading it is worth here).
+        ///
+        /// rustc's `Stdio` also carries a `File` or an existing `ChildStdout`; those
+        /// three shapes are the whole of it in this build.
+        pub enum Stdio {
+            Inherit,
+            Piped,
+            Null,
+        }
+
+        impl Stdio {
+            pub fn inherit() -> Stdio {
+                Stdio::Inherit
+            }
+
+            pub fn piped() -> Stdio {
+                Stdio::Piped
+            }
+
+            pub fn null() -> Stdio {
+                Stdio::Null
+            }
+
+        }
+
+        /// `process::exit`: end this process with `code`, after flushing the bytes
+        /// this build's own sinks are holding. Not a panic's exit — the status is
+        /// the caller's.
+        pub fn exit(code: i32) {
+            __busty_process_exit(code)
+        }
+
+        fn __busty_process_exit(code: i32) {
+            loop {}
         }
 
         /// How a child ended: the wait status the kernel reported, read through
@@ -853,11 +1392,25 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         diags.not_built(span, "the prelude module `std::process` did not register");
         return false;
     };
+    let (Some(ffi_mod), Some(path_mod)) = (module(std_mod, "ffi"), module(std_mod, "path")) else {
+        diags.not_built(span, "the prelude module `std::ffi` or `std::path` did not register");
+        return false;
+    };
     let split = item(str_mod, "Split", true);
     let parse_error = item(str_mod, "ParseIntError", true);
     let command = item(process_mod, "Command", true);
     let output = item(process_mod, "Output", true);
     let exit_status = item(process_mod, "ExitStatus", true);
+    let stdio = item(process_mod, "Stdio", true);
+    let os_string = item(ffi_mod, "OsString", true);
+    let os_str = item(ffi_mod, "OsStr", true);
+    let path = item(path_mod, "Path", true);
+    let path_buf = item(path_mod, "PathBuf", true);
+    let str_eq = item(ffi_mod, "__busty_str_eq", false);
+    let path_exists = item(path_mod, "__busty_path_exists", false);
+    let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
+    let path_is_file = item(path_mod, "__busty_path_is_file", false);
+    let process_exit = item(process_mod, "__busty_process_exit", false);
     drop(item);
     if !missing.is_empty() {
         for name in missing {
@@ -883,6 +1436,11 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (command, "args", Intrinsic::CommandArgs),
         (command, "env", Intrinsic::CommandEnv),
         (command, "output", Intrinsic::CommandOutput),
+        (command, "stdin", Intrinsic::CommandStdin),
+        (command, "stdout", Intrinsic::CommandStdout),
+        (command, "stderr", Intrinsic::CommandStderr),
+        (command, "status", Intrinsic::CommandStatus),
+        (command, "env_remove", Intrinsic::CommandEnvRemove),
         (exit_status, "code", Intrinsic::ExitStatusCode),
         (exit_status, "success", Intrinsic::ExitStatusSuccess),
         (file, "open", Intrinsic::FileOpen),
@@ -906,6 +1464,11 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (env_var, Intrinsic::EnvVar.code()),
         (env_var_os, Intrinsic::EnvVarOs.code()),
+        (str_eq, Intrinsic::StrEq.code()),
+        (process_exit, Intrinsic::ProcessExit.code()),
+        (path_exists, Intrinsic::PathExists.code()),
+        (path_is_dir, Intrinsic::PathIsDir.code()),
+        (path_is_file, Intrinsic::PathIsFile.code()),
     ];
     for (self_def, name, intrinsic) in routines {
         let Some(def) = method(self_def, name) else {
@@ -935,6 +1498,11 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         command,
         output,
         exit_status,
+        stdio,
+        os_string,
+        os_str,
+        path,
+        path_buf,
         ok: ok_variant as u32,
         err: err_variant as u32,
         some: some_variant as u32,

@@ -97,10 +97,12 @@ Two things were missing on the compiler side:
   spelled (`concat!(env!("OUT_DIR"), "/gen.rs")`).
 - `std::env::var(name) -> &'static str` reads the process environment through
   `getenv`, which is how a build script reads `OUT_DIR`, `CARGO_CFG_*` and the
-  rest. This is a surface divergence from rustc: the prelude has no `String`, so
-  the value is borrowed rather than owned, and a variable that is not set is an
-  empty string rather than `Result::Err`. A script written against this surface is
-  not portable back to rustc.
+  rest. This is a surface divergence from rustc: the value is borrowed rather than
+  owned, and a variable that is not set is an empty string rather than
+  `Result::Err`. A script written against this surface is not portable back to
+  rustc. `std::env::var_os(name) -> Option<OsString>` is rustc's own signature —
+  the one a script reads a path out of — and it needs nothing from rustc that this
+  build lacks.
 
 `option_env!` is refused by name: the prelude has no `Option` at a compile-time
 fold, and nothing in the current subset needs it.
