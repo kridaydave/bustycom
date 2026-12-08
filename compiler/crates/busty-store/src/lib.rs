@@ -114,11 +114,11 @@ pub struct BodyData {
     pub stmts: u32,
 }
 
-/// The longest array this build will lay out. Every local is a stack slot, so an
-/// array's bytes are stack bytes: a million elements of an eight-byte value is
-/// already the whole frame this build gives a function. rustc accepts longer ones,
-/// which is why `compiler/corpus/README.md` names the bound.
-pub const MAX_ARRAY_LEN: u64 = 1 << 20;
+/// The longest array this build will lay out: `llc` survives 65535 elements and
+/// crashes in instruction selection on 65536, whatever the element's width, so the
+/// bound is the largest length that reaches an object file. rustc accepts longer
+/// ones, which is why `compiler/corpus/README.md` names the bound.
+pub const MAX_ARRAY_LEN: u64 = 65535;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TyKind {
@@ -309,14 +309,6 @@ impl ElemTy {
     }
 }
 
-/// The types this compiler has, as a value rather than as a row in the `types`
-/// arena: a signature's types and a body's locals are per-item data, and the
-/// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.
-///
-/// `IntVar`/`FloatVar` are inference placeholders for an unsuffixed literal or a
-/// `let` with no annotation, and they never leave the type checker: a body whose
-/// check succeeds has every one of them resolved (rustc's fallback is `i32` and
-/// `f64`, and so is this compiler's).
 /// The types this compiler has, as a value rather than as a row in the `types`
 /// arena: a signature's types and a body's locals are per-item data, and the
 /// arena's 53.3 B-per-type row is the crate-wide surface coherence is keyed in.

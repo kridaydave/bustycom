@@ -618,6 +618,9 @@ impl LlvmBackend {
             }
             ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
         }
+        // Where a statement's own slots will be spliced in: after the last local's
+        // declaration and before the branch into the first block.
+        let after_locals = ir.len();
         ir.push_str("  br label %b0\n");
 
         // `%t{n}` names the temporaries a statement produces; the count is per
@@ -763,17 +766,22 @@ impl LlvmBackend {
                         // because a statement before this one may have left the block
                         // in the middle of a bounds check, so this block's own label is
                         // not the predecessor.
-                        let counter = temps.next();
-                        ir.push_str(&format!("  %{counter} = alloca i64\n"));
+                        let counter = temps.slot("i64");
                         ir.push_str(&format!("  store i64 0, ptr %{counter}\n"));
                         let head = temps.next();
                         let slot = temps.next();
-                        let next = temps.next();
                         let more = temps.next();
+                        let body = temps.next();
+                        let next = temps.next();
                         let done = temps.next();
+                        // The length is tested before the first store, so a
+                        // `[v; 0]` writes nothing.
                         ir.push_str(&format!("  br label %{head}\n"));
                         ir.push_str(&format!("{head}:\n"));
                         ir.push_str(&format!("  %{slot} = load i64, ptr %{counter}\n"));
+                        ir.push_str(&format!("  %{more} = icmp ult i64 %{slot}, {len}\n"));
+                        ir.push_str(&format!("  br i1 %{more}, label %{body}, label %{done}\n"));
+                        ir.push_str(&format!("{body}:\n"));
                         let address = temps.next();
                         ir.push_str(&format!(
                             "  %{address} = getelementptr {elem_ty}, ptr %{base}, i64 %{slot}\n"
@@ -781,8 +789,7 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store {elem_ty} {value}, ptr %{address}\n"));
                         ir.push_str(&format!("  %{next} = add i64 %{slot}, 1\n"));
                         ir.push_str(&format!("  store i64 %{next}, ptr %{counter}\n"));
-                        ir.push_str(&format!("  %{more} = icmp ult i64 %{next}, {len}\n"));
-                        ir.push_str(&format!("  br i1 %{more}, label %{head}, label %{done}\n"));
+                        ir.push_str(&format!("  br label %{head}\n"));
                         ir.push_str(&format!("{done}:\n"));
                     }
                     Rvalue::MakeSlice { place, .. } => {
@@ -1009,6 +1016,12 @@ impl LlvmBackend {
                 Some(Terminator::Unreachable) | None => ir.push_str("  unreachable\n"),
             }
         }
+        // A statement's own slots join the locals in the entry block, so a loop
+        // body that runs a thousand times still has one of each.
+        let scratch = temps.take_scratch();
+        if !scratch.is_empty() {
+            ir.insert_str(after_locals, &scratch);
+        }
         ir.push_str("}\n");
         Ok(ir)
     }
@@ -1017,6 +1030,10 @@ impl LlvmBackend {
 #[derive(Default)]
 struct TempCounter {
     next: u32,
+    /// Slots a statement needs for itself, emitted in the entry block beside the
+    /// locals. A slot declared where it is used would be re-declared on every
+    /// execution of an enclosing loop and grow the frame each turn.
+    scratch: Vec<String>,
 }
 
 impl TempCounter {
@@ -1024,6 +1041,17 @@ impl TempCounter {
         let name = format!("t{}", self.next);
         self.next += 1;
         name
+    }
+
+    /// A slot of its own type in the entry block, named like a temporary.
+    fn slot(&mut self, ty: &str) -> String {
+        let name = self.next();
+        self.scratch.push(format!("  %{name} = alloca {ty}\n"));
+        name
+    }
+
+    fn take_scratch(&mut self) -> String {
+        self.scratch.drain(..).collect()
     }
 }
 

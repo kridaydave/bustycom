@@ -54,7 +54,7 @@ comparison. Neither is a discovery.
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
-| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's (the panic line around it is this build's, and no rig compares stderr), but no rig compares stderr) |
+| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -139,11 +139,13 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Ty` carries an element without indirection and a `[N x void]` is not a type
   anything lays out. An array's length must be an integer literal: `[T; LEN]`
   naming a constant is refused rather than folded. It must also be at most
-  1048576 elements (`refusals/array_too_long.rs`, and the same bound through a
-  type in `refusals/array_type_too_long.rs`): every local is a stack slot here, so
-  an array's bytes are stack bytes, and rustc accepts a longer one. Within the
-  bound the length costs codegen nothing — the array is filled in a loop, not one
-  instruction per element. A `&[T]` is a field or a
+  65535 elements (`refusals/array_too_long.rs`, and the same bound through a type
+  in `refusals/array_type_too_long.rs`): `llc` survives that many elements and
+  crashes in instruction selection on one more, whatever the element's width, and
+  rustc accepts a longer array. The bound is a ceiling on the type, not on this
+  backend's text: within it the array is filled element by element into its stack
+  slot, a repeat in a loop, so the length costs codegen a constant number of
+  instructions. A `&[T]` is a field or a
   return type only where a reference is (`E0106` for the field, because rustc
   wants a lifetime there too), so a slice cannot outlive its array.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
