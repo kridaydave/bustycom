@@ -137,11 +137,13 @@ because they are runtime behaviour this layer deliberately does not implement:
     per iteration from one template, so the binding would have to be fresh in each
     of them, and binding it once reads the wrong value without saying so. The corpus
     exercises every half.
-  - **A macro call written with braces takes its body as this build's tokens.** The
-    body is rewritten like any other token stream, so a nested macro's *matcher* over
-    a name the expansion binds sees the renamed name and refuses: `kv! { n }` where
-    `n` is bound meets `n__macro…`. rustc matches the written name and expands. A
-    body that only *uses* the name behaves as rustc's does (`println! { "{ }", n }`).
+  - **A macro call written with braces is left as written, or refused.** Its body is
+    the inner macro's tokens, and renaming a name inside it would change what the
+    inner matcher sees, so a body that names nothing this expansion binds is spliced
+    unchanged, and one that does name a binding is refused by name
+    (`refusals/macro_brace_body.rs`). rustc resolves such a name by context and does
+    neither. A parenthesised call — `println!("{}", n)` — is an ordinary expression
+    position and is renamed as a use.
   - **A brace-delimited call in a block's tail is spliced as statements.** `five!()`
     and `five![]` are expressions wherever they stand, but `fn f() -> i32 { five! { } }`
     is read as a statement whose expansion is spliced, so the block has no value —
@@ -153,12 +155,15 @@ because they are runtime behaviour this layer deliberately does not implement:
     refuses it at the definition, so a program with a broken definition that is
     never called compiles here; and a `{ … }` matcher, which rustc accepts, is
     refused only when a call needs it.
-  - **An `expr` fragment is substituted inside a group of its own.** rustc wraps a
-    parsed fragment in invisible delimiters, so `$e * 2` with `1 + 1` is
-    `(1 + 1) * 2`; this build writes the parenthesis, which is the same tree, and a
-    one-token fragment is left exactly as written. A `ty`, `pat` or `path` fragment
-    is spliced as written, because the type, pattern and callee layers here do not
-    take a parenthesised group where rustc's invisible delimiter sits.
+  - **An `expr` fragment is substituted inside a group of its own, beside an
+    operator.** rustc wraps a parsed fragment in invisible delimiters, so `$e * 2`
+    with `1 + 1` is `(1 + 1) * 2`; this build writes the parenthesis, and a one-token
+    fragment is left exactly as written. It writes it only where the parenthesis is
+    the same tree: beside an operator (`+ - * / % ^ & | < > !`, the `=` of `==`/`!=`,
+    or `as`). A fragment that is a place (`$e.m = v`), or one whose neighbour is a
+    lone `=`, is spliced as written, since a parenthesis there would make the place a
+    temporary. A `ty`, `pat` or `path` fragment is spliced as written too: those
+    layers do not take a group where rustc's invisible delimiter sits.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.

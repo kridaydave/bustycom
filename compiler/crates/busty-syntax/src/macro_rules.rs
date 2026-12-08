@@ -774,7 +774,10 @@ fn fragment_kinds(matcher: &[Matcher], out: &mut std::collections::HashMap<Strin
 fn operator_neighbour(items: &[Transcriber], at: usize) -> bool {
     let operator = |item: Option<&Transcriber>| match item {
         Some(Transcriber::Token(TokenTree::Punct(p))) => {
-            matches!(p.as_char(), '+' | '-' | '*' | '/' | '%' | '^' | '&' | '|' | '<' | '>')
+            matches!(p.as_char(), '+' | '-' | '*' | '/' | '%' | '^' | '&' | '|' | '<' | '>' | '!')
+                // The first half of `==` or `!=`: a lone `=` is an assignment
+                // target, which is a place and must stay ungrouped.
+                || (p.as_char() == '=' && p.spacing() == proc_macro2::Spacing::Joint)
         }
         Some(Transcriber::Token(TokenTree::Ident(word))) => word == "as",
         _ => false,
@@ -1012,7 +1015,12 @@ fn opens_a_struct_literal(
                     // the path in front of the brace is the body's; a bar between two
                     // operands (`a | b { … }`) is arithmetic, and the brace is a block.
                     '|' => {
-                        let closes = matches!(items.get(back.wrapping_sub(2)), Some(Transcriber::Token(TokenTree::Punct(open))) if open.as_char() == '|');
+                        // A bar closes a closure's parameters when another bar stands
+                        // somewhere before it at this level; a bar between two
+                        // operands is arithmetic and the brace after it is a block.
+                        let closes = items[..back]
+                            .iter()
+                            .any(|item| matches!(item, Transcriber::Token(TokenTree::Punct(open)) if open.as_char() == '|'));
                         return Some(closes && saw_path);
                     }
                     '=' | ',' | ';' => return Some(saw_path),
@@ -1275,6 +1283,27 @@ impl Renamer {
                         }
                         (None, _) => out.push(items[at].clone()),
                     }
+                    at += 1;
+                }
+                // `kv! { … }` is a macro invocation written with braces: its body is
+                // that macro's tokens, and renaming a name inside it would change
+                // what the inner matcher sees. Left exactly as written when it names
+                // nothing this expansion binds, and refused when it does, because
+                // rustc resolves such a name by context and this build can only
+                // rename it or not.
+                Transcriber::Group { delim: Delimiter::Brace, items: inside }
+                    if matches!(at.checked_sub(1).and_then(|back| items.get(back)), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '!') =>
+                {
+                    if let Some(name) = ambiguous_shorthand(inside, scope) {
+                        self.refused.get_or_insert_with(|| {
+                            format!(
+                                "a macro call in a transcriber whose braces name `{name}`, which this expansion \
+                                 binds, is not implemented in this build: the inner macro has to see the name \
+                                 as written and the binding has to move with its rename"
+                            )
+                        });
+                    }
+                    out.push(items[at].clone());
                     at += 1;
                 }
                 Transcriber::Group { delim: Delimiter::Brace, items: inside } => {

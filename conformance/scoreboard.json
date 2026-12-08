@@ -4,17 +4,17 @@
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 154,
-    "sha256": "049b5c063ce3d2e30638f1f831a30bc30b9411335d2e75cbf2801e299f402407"
+    "sha256": "80dc1ef438413b56e9e4b2f47e212b54b27c955f9cc46477d56ceb607f74b481"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "b29ddcc3e7e275af"
+    "bustyc_sha256": "108a125ff382a5b0"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T01:13:20Z",
-  "run_s": 40.9,
+  "measured_at": "2026-12-08T01:24:01Z",
+  "run_s": 42.3,
   "totals": {
     "cases": 154,
     "passed": 137,
@@ -2793,15 +2793,15 @@
       "rustc": {
         "status": "ran",
         "code": null,
-        "stdout": "4 -2 6\n",
-        "stdout_sha256": "da4f63c302a6c30aae273c98de242646dabf7c4fb70bb0c4dc31ec74a75813a7",
+        "stdout": "4 -2 6 true true\n",
+        "stdout_sha256": "e525939ff7ed405d1da386b1da5bd371bcc42fe664cca6e232c8341666e9bfc0",
         "exit": 0
       },
       "busty": {
         "status": "ran",
         "code": null,
-        "stdout": "4 -2 6\n",
-        "stdout_sha256": "da4f63c302a6c30aae273c98de242646dabf7c4fb70bb0c4dc31ec74a75813a7",
+        "stdout": "4 -2 6 true true\n",
+        "stdout_sha256": "e525939ff7ed405d1da386b1da5bd371bcc42fe664cca6e232c8341666e9bfc0",
         "exit": 0
       }
     },
