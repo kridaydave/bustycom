@@ -1,0 +1,132 @@
+"""The derived-artifact gate and the two-branch simulation, held to their claims.
+
+`scripts/check_derived.py` is the rule that keeps a branch out of the files this
+repository generates. A gate is only a gate if it can fail, so each rule is fed the
+change it exists to refuse and the change it must allow (`--mutate`), and the
+simulation of two concurrent pull requests is run twice — once as the repository was
+laid out before this change, where it must conflict, and once as it is now, where it
+must not. A gate whose simulation passes in both layouts would be proving nothing.
+"""
+
+import importlib.util
+import json
+import os
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SCRIPT = os.path.join(ROOT, "scripts", "check_derived.py")
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("check_derived", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ROOT = ROOT
+    return module
+
+
+check_derived = load_module()
+
+
+class MutationTest(unittest.TestCase):
+    """Every rule refuses the change it guards and allows the one it does not."""
+
+    def test_every_mutation_is_caught_and_every_allowance_survives(self):
+        results = check_derived.mutate()
+        self.assertTrue(results, "the self-test covers no rule")
+        for row in results:
+            with self.subTest(rule=row["rule"]):
+                self.assertTrue(row["ok"], "%s: expected %s, got %s: %s"
+                                % (row["rule"], "a failure" if row["expected"] else "no failure",
+                                   "a failure" if row["failed"] else "no failure", row["problems"]))
+        self.assertGreaterEqual(sum(1 for row in results if row["expected"]), 5,
+                                "too few rules refuse anything to be a gate")
+
+    def test_the_self_test_does_not_pass_everything(self):
+        """The allowance rows are what a rule-plus-carve-out looks like when it is vacuous."""
+        results = check_derived.mutate()
+        self.assertTrue(all(not row["failed"] for row in results if not row["expected"]),
+                        "a change that is allowed was refused: %s"
+                        % [row["rule"] for row in results if not row["expected"] and row["failed"]])
+
+
+class RegionTest(unittest.TestCase):
+    """The region parser, on the shapes markers are actually written in."""
+
+    def test_a_region_carries_its_body_and_its_renderer(self):
+        text = "before\n<!-- sim:block (rendered from a.json by scripts/render.py) -->\nbody\n<!-- /sim:block -->\nafter\n"
+        regions = check_derived.regions_of(text)
+        self.assertEqual(list(regions), ["sim:block"])
+        first, last, body, marker = regions["sim:block"]
+        self.assertEqual((first, last), (2, 4))
+        self.assertEqual(body, "body")
+        self.assertEqual(check_derived.producer_of(marker), ("scripts/render.py", "a.json"))
+
+    def test_an_unclosed_region_is_not_a_region(self):
+        self.assertEqual(check_derived.regions_of("<!-- sim:block -->\nbody\n"), {})
+
+    def test_every_region_in_this_repository_names_its_renderer(self):
+        """An unnamed region is one this check cannot judge, so it must not exist."""
+        import subprocess
+        tracked = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True,
+                                 text=True).stdout.split()
+        unnamed = []
+        for path in tracked:
+            text = check_derived.read(ROOT, path)
+            if not text:
+                continue
+            for name, (_a, _b, _body, marker) in check_derived.regions_of(text).items():
+                if check_derived.producer_of(marker)[0] is None:
+                    unnamed.append("%s: %s" % (path, name))
+        self.assertEqual(unnamed, [], "these rendered regions name no renderer: %s" % unnamed)
+
+
+class ListTest(unittest.TestCase):
+    """The gate's own list, which is the half of it a person maintains."""
+
+    def test_every_listed_artifact_exists(self):
+        missing = [path for path in check_derived.DERIVED_FILES
+                   if not os.path.exists(os.path.join(ROOT, path))]
+        self.assertEqual(missing, [], "listed as generated and not there: %s" % missing)
+
+    def test_every_listed_artifact_names_a_producer_that_exists(self):
+        for path, (producer, source) in check_derived.DERIVED_FILES.items():
+            with self.subTest(path=path):
+                self.assertTrue(os.path.exists(os.path.join(ROOT, producer)),
+                                "%s names %s, which is not in the tree" % (path, producer))
+                if source:
+                    self.assertTrue(os.path.exists(os.path.join(ROOT, source)),
+                                    "%s names %s, which is not in the tree" % (path, source))
+
+    def test_the_repository_agrees_with_the_list(self):
+        """A generated file this list does not name is a file nothing guards."""
+        self.assertEqual(check_derived.check(base="HEAD"), [])
+
+
+class SimulationTest(unittest.TestCase):
+    """Two concurrent pull requests, each adding a case, merged in both orders."""
+
+    def test_two_branches_that_each_add_a_case_merge_in_either_order(self):
+        result = check_derived.simulate()
+        self.assertTrue(result["ok"], json.dumps(result["orders"], indent=1))
+        self.assertEqual(len(result["orders"]), 2, "both orders have to be tried")
+        for order in result["orders"]:
+            with self.subTest(into=order["into"]):
+                self.assertTrue(order["clean"], "conflicts: %s" % order["conflicts"])
+                self.assertEqual(order["conflict_markers"], [])
+                self.assertTrue(order["both_cases"], "one branch's case did not survive: %s" % order["cases"])
+                self.assertTrue(order["unique_rows"], "a row was duplicated by the merge")
+                self.assertTrue(order["bijection"], "the corpus page and src/bin disagree after the merge")
+
+    def test_the_same_simulation_conflicts_in_the_old_layout(self):
+        """Otherwise the passing simulation above proves nothing about this change."""
+        result = check_derived.simulate(legacy=True)
+        self.assertFalse(result["ok"], "the old layout merged cleanly, so nothing here was ever a conflict")
+        for order in result["orders"]:
+            with self.subTest(into=order["into"]):
+                self.assertTrue(order["conflicts"], "no conflict reported where the old layout had them")
+                self.assertIn("conformance/floor.json", order["conflicts"])
+
+
+if __name__ == "__main__":
+    unittest.main()

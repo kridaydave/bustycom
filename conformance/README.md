@@ -5,8 +5,13 @@ Does busty produce the same program as rustc, on the same source? Every case in
 case twice — once with the system `rustc`, once with `bustc` behind `RUSTC=` — and
 running both executables.
 
-Adding a case is adding a file (or a directory), and raising `min_cases` to the new
-count in the same commit — the floor is exact in both directions.
+Adding a case is adding a file (or a directory) and nothing else: the floor is a
+minimum, so growing the corpus never edits `floor.json`, and two branches that each
+add a case touch no line in common. `scoreboard.json` and the block in `../README.md`
+are written by the scheduled writer (`.github/workflows/derived-write.yml`), which
+measures master, raises the rungs to what it measured and commits all three files
+together — a branch that regenerates them is the conflict this arrangement removes,
+and `scripts/check_derived.py` fails a branch that touches them.
 `corpus/<category>/<name>.rs` is one crate source with a header of `// key = value`
 lines above a `// ---` line:
 
@@ -171,18 +176,22 @@ expectation, and the gate refuses to treat a `--write` as the fix for it.
 
 ## The floor
 
-`floor.json` is the gate. `min_cases` stops the corpus shrinking: deleting a case
-is not a way to pass, and it is exact in both directions, so adding case 32 means
-raising `min_cases` to 32 in the same commit — otherwise the floor is one case
-behind the corpus and deleting that case later is silent. `min_passed` is exact in both directions, so it fails on the
-commit that breaks a pass and on the case that starts passing: a rung below the
-count is slack the next regression eats, so the floor is raised in the same commit
-as the improvement. `failed_exempt` names each known defect by case *and* reason, so a
+`floor.json` is the gate, and both rungs are **minima**. `min_cases` stops the
+corpus shrinking: deleting a case is not a way to pass, and the count falling below
+the rung is the commit that says so. `min_passed` fails on the commit that breaks a
+pass. Neither is an equal count, because a rung that has to be moved up in every
+commit that grows the corpus is a line two branches both write, and the merge they
+then have to resolve by hand is this repository's most reliable source of
+conflicts. The slack a minimum allows is not silent: the run publishes it
+(`gate.slack` in the artifact, and the block above states how far the run sits above
+each rung), and the scheduled writer raises both rungs to what master measured and
+is held to leaving none of it behind. A rung that *falls* is a deliberate corpus
+decision and appears in a pull request's diff as exactly that. `failed_exempt` names each known defect by case *and* reason, so a
 different failure of the same file still fails, and an exemption that stops failing
 — or starts failing for another reason — fails the gate until it is retired. A
 `refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
-marks it `promote`, and the gate fails until the case is flipped to `pass` and
-`min_passed` is raised in the same commit. `refused_exempt` is the mirror image of
+marks it `promote`, and the gate fails until the case is flipped to `pass` — the
+promotion is the branch's, the rung is the writer's. `refused_exempt` is the mirror image of
 that budget: a case the corpus declares `pass` that this build refuses lands in the
 refused tally, which no floor counts, so without a rule it would be born dead and
 the gate would stay green. Each entry names the case, the code and the phrase it refuses with,

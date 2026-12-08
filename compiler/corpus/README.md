@@ -2,8 +2,9 @@
 
 Two directories, one test:
 
-- `src/bin/` — fifty programs this compiler must compile **and run like rustc**.
-  Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
+- `src/bin/` — one program per construct this compiler must compile **and run
+  like rustc**, one file each. Two of them, `p28_modules` and `p36_use_consts`,
+  are directories: a crate root
   `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
   interface a build system uses (`cargo build` with `RUSTC` naming `bustc`, then
@@ -20,6 +21,12 @@ breaks the table; a construct that compiles to the wrong program breaks the
 comparison. Neither is a discovery.
 
 ## What the programs cover
+
+The table is one row per program and it is held to the directory by
+`the_corpus_page_names_every_program_once`: a program added without a row, or a
+row naming a program that is not there, fails the corpus test. It states no
+total — how many programs there are is what `src/bin` holds — so this file
+carries no number that moves in every branch that adds a case.
 
 | program | the construct it pins |
 |---|---|
@@ -63,6 +70,7 @@ comparison. Neither is a discovery.
 | `p38_hashmap` | `HashMap`: `new` from the annotation, `insert` replacing an existing key, `get`/`get_mut` through the `Option` their lookups answer, `contains_key`, `remove` with the value it took out, `len`, `entry().or_insert()` writing through the reference it returns, iteration over `&map` and over `map.iter()`, a map in a struct field, a map passed to a function, and 200 integer keys with a third of them removed — every printed number independent of the table's order |
 | `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
+| `p36_casts` | the `as` matrix a crate writes: between integer widths in both directions, a `bool` widened, a reference cast to a raw pointer and on to `usize` and back, and every result printed so a wrong width is the wrong program |
 | `p38_iterators` | an iterator chain over a slice, an array and a vector: `iter` and `into_iter`, the adapters `map`, `filter`, `take`, `skip` and `rev`, the consumers `collect` into a `Vec<i64>`, `count`, `sum`, `for_each`, `last` and an iterator bound to a name that `next` advances twice and then exhausts, a `for` loop over a chain, and `skip` then `take` as one window |
 | `p40_derives` | the builtin derives written from a type's own shape: `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Default` and `Hash` on named, tuple and unit-shaped structs and on a `match`-like enum — `Debug`'s shape per struct kind and per variant, `==` as field conjunction, `Ord`'s declaration order (two values that differ only in the *second* field), a `Copy` value used after being passed by value, a clone that copies a `String`'s bytes, and `Default`'s zero for a number, a `bool`, a `String`, a `Vec` and an `Option` |
 | `p41_copy_generic` | a `Copy` impl whose field is a bound parameter: `impl<T: Copy> Copy for Wrapper<T>` with its `Clone` beside it, a value handed to a function by value and used again, and the same value copied twice — rustc's accepted program for the shape `refusals/derive_copy_unbounded_parameter.rs` refuses |
@@ -73,6 +81,7 @@ comparison. Neither is a discovery.
 | `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `p37_reference_to_primitive` | a reference to a primitive as a type: an annotated parameter and return, a `&mut` write through the caller's binding, and a struct field borrowed out of a place |
 | `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
 | `mem_ops` | `core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes |
 | `cfg_macro` | `cfg!(…)` folded at compile time: the target's pointer width and OS, `unix` and `windows`, `all`/`any`/`not`, a key written without a value, the same predicate deciding an item's `#[cfg]` and an `if` at run time, and `debug_assertions` |
@@ -1306,8 +1315,10 @@ in `refusals.tsv` that a real rustc build re-checks.
 
 ## Adding a case
 
-Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —
-if it prints — nothing else: the test finds it by name. A crate with modules adds a
+Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, its
+row in the table above, and — if it prints — nothing else: the test finds it by
+name. No count moves: `compiler/corpus/floor.tsv` states minima, and the
+scheduled writer raises them to what master measures. A crate with modules adds a
 directory `pNN_name/` whose root is `main.rs` (the `[[bin]]` path points at it) and
 whose other `.rs` files are the modules it declares; a module file beside
 `src/bin/pNN_name/main.rs` is `src/bin/pNN_name/<module>.rs`, and one declared by

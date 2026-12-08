@@ -1,0 +1,32 @@
+# Merge policy for the files this repository generates.
+#
+# Three kinds of file, three answers. The rules below are what makes a pair of
+# concurrent pull requests merge without a person (scripts/check_derived.py
+# --simulate is that claim as a test, run in both orders):
+#
+# 1. One record per line — `compiler/corpus/refusals.tsv` (one row per refusal
+#    file), the program table and the `[[bin]]` blocks of `compiler/corpus/`.
+#    Two branches each append a line, so the lines are independent and `union` is
+#    the correct resolution: both apps survive. A duplicated or dropped row is not
+#    a merge question but a correctness one, and the corpus test asserts the
+#    bijection between rows and files that catches exactly that.
+#
+# 2. Whole-file generated artifacts — `conformance/scoreboard.json`, the phase
+#    stamps, the budget and inventory blocks. Merging two regenerations is never
+#    meaningful, so they are marked `busty-generated`: scripts/merge_generated.py
+#    takes the side that measured last instead of leaving conflict markers. It is
+#    a shipped driver, installed by `scripts/install_merge_drivers.sh` (CI does it
+#    in .github/workflows/busty.yml); without it installed git reports a normal
+#    conflict, and scripts/check_derived.py fails the branch before that matters.
+#
+# 3. Everything else merges as text, and a pull request may not touch (1) or (2)
+#    at all: the scheduled writer owns them, which is why they do not conflict.
+compiler/corpus/refusals.tsv merge=union
+compiler/corpus/README.md merge=union
+compiler/corpus/Cargo.toml merge=union
+
+conformance/scoreboard.json merge=busty-generated
+compiler/slice/phase-stamps.json merge=busty-generated
+compiler/slice/phase-stamps-core.json merge=busty-generated
+experiments/compat-inventory/results/inventory.json merge=busty-generated
+compiler/slice/macro-host-cost.json merge=busty-generated

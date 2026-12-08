@@ -590,10 +590,15 @@ class GateTest(unittest.TestCase):
     compilers = {"rustc": "rustc 1.96.1 (test)", "bustc": "rustc 1.99.0 (busty compiler 0.1.0)"}
 
     def artifact(self, rows):
-        return {"subject": {"sha256": "abc", "cases": len(rows)},
-                "totals": conformance.derive_totals(rows),
-                "categories": conformance.derive_categories(rows), "cases": rows,
-                "compilers": dict(self.compilers)}
+        artifact = {"subject": {"sha256": "abc", "cases": len(rows)},
+                    "totals": conformance.derive_totals(rows),
+                    "categories": conformance.derive_categories(rows), "cases": rows,
+                    "compilers": dict(self.compilers)}
+        # The floor and the scoreboard are written in one commit, so the gate holds
+        # them to each other: a fixture with no `gate` block would fail that rule
+        # rather than the rule each test is about.
+        artifact["gate"] = conformance.gate_of(self.floor(artifact), artifact["totals"], rows)
+        return artifact
 
     def row(self, case, stdout="x\n", verdict="passed"):
         record = {"status": "ran", "code": None, "stdout": stdout,
@@ -1109,7 +1114,7 @@ class RenderTest(unittest.TestCase):
         artifact["gate"].update(min_cases=1, min_passed=1)
         text = " ".join(conformance.render(artifact).split())
         self.assertIn("Of 1 case, 0 pass, 1 is a refusal and 0 fail.", text)
-        self.assertIn("The floor is 1 case passing and 1 case in the corpus", text)
+        self.assertIn("The floor is a minimum of 1 case passing of 1 case in the corpus", text)
 
     def test_the_failure_count_agrees_with_its_verb(self):
         artifact = self.artifact(0, 0, 0)
@@ -1206,13 +1211,35 @@ class WriteRefusalTest(unittest.TestCase):
             real = conformance.measure
             conformance.measure = lambda corpus, bustc: artifact
             try:
-                code = conformance.main(["--write", "--corpus", CORPUS, "--artifact", artifact_path,
+                code = conformance.main(["--write", "--as-writer", "--corpus", CORPUS, "--artifact", artifact_path,
                                          "--page", page, "--floor", os.path.join(ROOT, "conformance", "floor.json")])
             finally:
                 conformance.measure = real
             self.assertEqual(code, 2)
             with open(artifact_path) as f:
                 self.assertEqual(f.read(), "committed\n")
+
+    def test_write_without_the_writer_assertion_refuses_before_measuring(self):
+        """One writer, and it says so: a branch that regenerates the artifact is the conflict."""
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            real = conformance.measure
+
+            def measured(*_args, **_kwargs):
+                raise AssertionError("`--write` without `--as-writer` measured the corpus")
+
+            conformance.measure = measured
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--write", "--corpus", CORPUS, "--artifact",
+                                             os.path.join(tmp, "scoreboard.json"), "--page", page,
+                                             "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertEqual(code, 2)
+            self.assertIn("scheduled writer", out.getvalue())
 
 
 class WriteTest(unittest.TestCase):
@@ -1611,17 +1638,30 @@ class FloorTest(unittest.TestCase):
             finally:
                 os.unlink(path)
 
-    def test_a_corpus_bigger_than_the_rung_fails_until_the_floor_is_raised(self):
-        """min_cases is exact both ways, or case 32 is deleteable in silence."""
-        gate = conformance.gate_of(self.floor(), self.totals(cases=32, passed=11), [self.failed("c")])
-        self.assertFalse(gate["ok"])
-        self.assertTrue(any("raise `min_cases` to 32" in reason for reason in gate["reasons"]), gate["reasons"])
+    def test_a_corpus_bigger_than_the_rung_passes_and_states_its_slack(self):
+        """A minimum is what lets a branch add a case without editing the floor.
 
-    def test_a_floor_below_the_count_fails_until_it_is_raised(self):
-        """Slack is slack: the next regression would eat it in silence."""
-        gate = conformance.gate_of(self.floor(min_passed=10), self.totals(passed=11, refused=20, failed=0), [])
+        Two branches that each grow the corpus used to write the same rung of
+        `conformance/floor.json` and conflict by construction. The slack the minimum
+        allows is not silent: the gate publishes it, and the writer is held to none.
+        """
+        gate = conformance.gate_of(self.floor(exempt=["c"]), self.totals(cases=32, passed=11), [self.failed("c")])
+        self.assertTrue(gate["ok"], gate["reasons"])
+        self.assertEqual(gate["slack"], {"cases": 1, "passed": 1})
+
+    def test_the_writer_may_not_leave_slack(self):
+        """The one mode that still demands an exact count, and the only one that can make it true."""
+        gate = conformance.gate_of(self.floor(exempt=["c"]), self.totals(cases=32, passed=11), [self.failed("c")],
+                                   tight=True)
         self.assertFalse(gate["ok"])
-        self.assertTrue(any("raise `min_passed`" in reason for reason in gate["reasons"]))
+        self.assertTrue(any("raises `min_cases` to 32" in reason for reason in gate["reasons"]), gate["reasons"])
+        self.assertTrue(any("raises `min_passed` to 11" in reason for reason in gate["reasons"]), gate["reasons"])
+
+    def test_a_floor_at_the_count_passes_and_the_writer_is_tight(self):
+        gate = conformance.gate_of(self.floor(), self.totals(cases=31, passed=11, refused=19, failed=0), [])
+        self.assertTrue(gate["ok"], gate["reasons"])
+        self.assertTrue(conformance.gate_of(self.floor(min_passed=11),
+                                            self.totals(passed=11, refused=20, failed=0), [], tight=True)["ok"])
 
     def test_a_promoted_case_fails_the_floor_until_it_is_promoted(self):
         """A refusal the compiler outgrew has to become a pass and raise the floor."""

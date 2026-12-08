@@ -6840,6 +6840,11 @@
   "gate": {
     "min_cases": 334,
     "min_passed": 306,
+    "slack": {
+      "cases": 0,
+      "passed": 0
+    },
+    "tight": true,
     "failed_exempt": [],
     "refused_exempt": [
       "conformance/corpus/crate/enum_variant_payload.rs",
