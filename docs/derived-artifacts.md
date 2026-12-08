@@ -1,0 +1,169 @@
+# Derived artifacts: one writer, and what a branch may not touch
+
+Six threads land compiler features in parallel on this repository. Over the twenty
+merges from 2026-12-08 04:55:27Z to 13:25:49Z — eight and a half hours, PRs 85, 83,
+84, 86, 82, 90, 88, 89, 81, 92, 91, 87, 93, 94, 96, 95, 99, 98, 102, 100 — those
+landings had overlapping open windows in **64 pairs**, and **50 of those 64 (78%)**
+touched at least one file that is a *generated copy* of something the tree already
+holds rather than the code being changed.
+
+Method, because the history cannot answer this directly: every landing is a squash
+merge, so `git log --merges` has one merge in its whole life and the conflict itself
+is not recorded. The figures are reconstructed from PR metadata — each PR's
+`createdAt`/`mergedAt` (a pair overlaps when one opened before the other merged) and
+its file list — and the rebases from the `head_ref_force_pushed` events on each PR's
+timeline. There were **16 rebase events across 9 landings**: `#100` four times, `#88`
+three, `#93` and `#99` twice each, and `#81`, `#82`, `#86`, `#95`, `#96` once. A
+rebase is the trace a conflict leaves; the conflict itself is not in the log.
+
+| file | landings out of 20 | overlapping pairs that share it | why every one of them wrote it |
+|---|---:|---:|---|
+| `compiler/corpus/README.md` | 17 | 50 | a row in the program table, and the word "fifty" in the prose |
+| `compiler/crates/busty-driver/tests/corpus_diff.rs` | 14 | 35 | three exact counts (51, 165, 80) |
+| `README.md` | 14 | 39 | the conformance block, rendered from the scoreboard |
+| `compiler/corpus/refusals.tsv` | 13 | 26 | a row appended at end of file |
+| `conformance/scoreboard.json` | 12 | 22 | the artifact `--write` regenerates |
+| `conformance/floor.json` | 11 | 19 | `min_cases` and `min_passed`, exact in both directions |
+| `compiler/slice/phase-stamps{,-core}.json` | 4 each | 6 each | re-measured by any branch that changes the slice |
+
+None of these is a code change. Each is a *copy* of something the tree already holds
+— a count, a table row, a rendering — and a copy that every branch writes is a line
+every pair of branches writes. That is the whole cause: **the numbers that a merge
+can recompute were in the diff, where a merge cannot recompute them.**
+
+## The rule
+
+> A generated file may change in a branch only when the thing that generates it
+> changes in the same branch.
+
+A *rendering* is stricter than that: it may move with its **renderer** and never with
+its data. A block carried alongside the script that produces it is a block that would
+otherwise no longer match the tree; a block carried alongside the table it is rendered
+from is the copy that two branches then conflict over, and the writer renders that on
+master within the hour.
+
+`scripts/check_derived.py --check` enforces it, from the files themselves: a
+rendered region's marker names its renderer (`<!-- name:key (rendered from A by B)
+-->`), and a whole-file artifact is listed with its producer. There is no exemption
+list — one rule over every marked block in the repository, plus the artifacts a
+writer on master owns. The one caller that is not a branch is the writer itself, and
+it says so with `--writer` rather than by titling its commit `chore(derived):`: a
+branch writes its own commit titles, so a title-matching exemption would be a branch
+exempting itself.
+
+So a branch that adds a corpus case now writes: the case file, and nothing else.
+
+## What replaced each copy
+
+**The counts became minima.** `conformance/floor.json`'s `min_cases` and
+`min_passed` are floors a run must meet, not counts it must equal, and
+`compiler/corpus/floor.tsv` states the corpus's three counts the same way. Growing
+the corpus moves no rung, so two branches that each grow it edit nothing in common.
+What the exactness bought — a regression cannot hide under slack — is carried by the
+writer: it raises both rungs to what it measured, and is then held to leaving no
+slack (`--as-writer` is the only mode that demands an exact count, because it is the
+only mode able to make one true). The slack in between is not silent: it is in the
+artifact (`gate.slack`) and in the sentence the README publishes.
+
+**The scoreboard, its block and the rungs have one writer.**
+`.github/workflows/derived-write.yml` runs hourly: it builds `bustc`, runs the
+corpus, raises the floors, writes `conformance/scoreboard.json`, re-renders the
+README block, renders the corpus page's table, raises the corpus floors, and commits
+those five paths as `chore(derived):` — or does nothing when
+master is already what it measured. `--write` now refuses to run without
+`--as-writer`, so the habitual `./scripts/conformance.py --write` an agent used to
+reach for is a message naming the writer rather than a fifth copy of the numbers.
+
+**A table's rows left the page they are shown on.** The corpus page held its
+per-program rows in the middle of its prose, and `.gitattributes` cannot merge one
+region of a file by a different rule than the rest: `merge=union` kept two branches'
+rows, and it would equally have kept *both* versions of a sentence two branches had
+edited, silently, with nothing to catch it. So the rows live in
+`compiler/corpus/programs.tsv`, one row per program, and the page's table is rendered
+from that file by `scripts/compiler_corpus.py` (the writer's, hourly). A branch adds
+its row to the tsv — union, both survive — and leaves the prose alone. For up to an
+hour the page's table is one row behind its file, and `compiler_corpus.py --check`
+says so in `stale` rather than failing: a branch that was made to re-render the page
+is a branch rendering the worst file of the census, which is what this arrangement
+removes.
+
+**The one-line-per-item records merge by union.** `compiler/corpus/refusals.tsv` and
+`compiler/corpus/programs.tsv` are marked `merge=union` in `.gitattributes`: two
+branches that each append a row produce a merge with both rows, which is the correct
+answer and needs nobody. Correctness is not left to the merge — the corpus test
+asserts the bijection between the table's rows and the files in `refusals/`, and
+between the page's table and `src/bin`, so a union that duplicated or dropped a row
+fails the test rather than the review.
+
+**A grouped table cannot use union, and the corpus manifest was the proof.** The
+manifest held one `[[bin]]` block per program and merged by union. Union merges at
+line granularity, and both branches adding a program add the *same* `[[bin]]`
+header: the identical header merges once and both `name =` keys land under it, so two
+programs became one block, one binary was never built, and the manifest still parsed
+— a merge with no conflict and no marker. #107 lost its green to it twice and #109
+once, by hand-resolving a rebase. The table was redundant, since cargo discovers
+`src/bin/<name>.rs` and `src/bin/<name>/main.rs` as binaries by itself and
+`cargo metadata` reports exactly the 53 targets the directory holds, so it was
+deleted rather than merged: a branch that adds a program does not touch the manifest
+at all, and `scripts/compiler_corpus.py --check` fails on a `[[bin]]` table, on one
+header carrying two `name =` keys, and on a manifest that does not parse. The
+diagnosis is general — union is right only where every line is an independent record
+— and it is the third time in this change that a rule had to be narrowed to the
+files it is true of.
+
+**Whole-file artifacts take the newer side.** `conformance/scoreboard.json`, the two
+phase-stamp files, the inventory and the macro-host cost artifact are
+`merge=busty-generated`, a shipped driver (`scripts/merge_generated.py`) that keeps
+the side with the later timestamp instead of writing conflict markers. The stamp is
+read at any depth — the inventory keeps its own under `provenance` — and a file with
+no stamp at all has no order, so the driver keeps the side it was merging into and
+says so on stderr; the next measurement replaces it. A merge of two regenerations is
+never meaningful; the driver is what makes that merge stop asking a person, and the
+writer is what makes the result true again. Register it in a
+clone with `scripts/install_merge_drivers.sh` — `busty.yml` runs it before the gate,
+so CI has the same git configuration a person does.
+
+**A merge marker in a tracked file fails the build.** Master carried one at
+`compiler/corpus/README.md:75` from #100 until this change removed it — a hand-resolved
+rebase left `>>>>>>>` in the middle of a table, where it reads as a row and no test
+looked. The same gate now
+fails on `<<<<<<<` and `>>>>>>>` anywhere in a tracked file, and on a bare `=======`
+only beside one of those, because a setext heading underline is exactly seven `=`.
+
+## The proof, and how to re-run it
+
+`scripts/check_derived.py --simulate` builds two branches from the tree under test,
+each adding one conformance case, one refusal (with its table row), one corpus
+program (with its page row), and merges them in both orders. In `--legacy` each
+branch also writes the `[[bin]]` block the old layout demanded, which is the branch
+that conflicts.
+
+| | conflicts, a into b | conflicts, b into a |
+|---|---|---|
+| the layout before this change (`--legacy`) | 4 files: `Cargo.toml`, `programs.tsv`, `refusals.tsv`, `floor.json` | the same 4 |
+| this change | **0** | **0** |
+
+`Cargo.toml`, `programs.tsv`, `refusals.tsv` and `floor.json` conflicted in the old
+layout and none of them does now, in either order, with no human resolution. The
+simulation also asserts that both cases survive the merge and that the page and
+`src/bin` still agree, and the CI job runs it in both layouts — a simulation that
+passed in both would be proving nothing.
+
+## What this does not cover
+
+**The phase stamps.** `compiler/slice/phase-stamps*.json` are `VmHWM` readings, and a
+reading is a property of the host that took it; `scripts/compiler_slice.py` says so
+and the README block says so. They stay branch-writable, so two branches that both
+change the slice can still both re-measure — the `merge=busty-generated` driver is
+what keeps that from stopping a person, and the next slice branch's measurement is
+what makes the number true again.
+
+**A floor that must fall.** A corpus that genuinely shrank is a decision: lower the
+rung in the branch that says why. The gate refuses a *rise* (the writer's job) and
+allows a fall, which then shows in the diff as exactly what it is.
+
+## Adding a case
+
+Add the file. Nothing else — no count, no rung, no rendering. The writer measures
+master within the hour and moves the numbers; until it does, the numbers describe the
+last measurement, which is what they say they do.

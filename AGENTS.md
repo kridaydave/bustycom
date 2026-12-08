@@ -22,6 +22,8 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   is what those paths do and what they do not.
 - `./busty help --json` — every command, flag, default, and exit code.
 - `./busty selftest` — the harness checks itself (exit 2 if broken).
+- `./scripts/check_derived.py --check|--mutate|--simulate` — the generated-file gate, its own
+  self-test, and the two-branch merge simulation that is its acceptance test.
 - `./busty plans` — built-in plans; `./busty plan <name>` — full expansion with every case.
 - `./busty doctor` — host, toolchain, load, available profilers.
 - `./busty stats <run>`, `./busty compare <a> <b>`, `./busty baseline save <run> --as <name>`.
@@ -40,8 +42,13 @@ tool; humans read `results/report.md`, agents drive `./busty`.
   `scripts/macro_host_cost.py` against `compiler/slice/macro-host-cost.json`.
 - `conformance/` — the differential rig: `corpus/` is one file per case (stdout, exit code and,
   for a refusal, the code busty must emit), `scoreboard.json` is what a run of them wrote, and
-  `floor.json` is the gate (`scripts/conformance.py --gate`). Adding a case is adding a file
-  *and* raising `min_cases` to the new count in the same commit; `min_passed` moves the same way.
+  `floor.json` is the gate (`scripts/conformance.py --gate`). **Adding a case is adding a file
+  and nothing else**: the two rungs are minima, and the scheduled writer
+  (`.github/workflows/derived-write.yml`) raises them, rewrites the scoreboard and re-renders
+  the README block on master. `--write` refuses to run without `--as-writer`, and
+  `scripts/check_derived.py` fails a branch that changes a generated file without changing its
+  generator — see `docs/derived-artifacts.md` for why (20 concurrent landings, 50 of 64
+  overlapping pairs sharing a generated file).
 - `harness/` — the CLI and its core (exec, stats, store, plan, runner, report).
 - `bench/` — rustc inputs: hello, mid, app, workload.
 - `runs/` — run history (gitignored), `baselines/` — saved references (gitignored).

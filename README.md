@@ -184,8 +184,10 @@ error code included — is `failed`, a bug; an `error` case is the one place a r
 because rejection is what it asks for. Of 334 cases, 306 pass, 28 are refusals and 0 fail. The 306
 passes are of two kinds: 224 are programs that wrote the bytes rustc's binary wrote, and 82 are
 invalid programs both compilers refused with the same code — a refusal is never counted as a pass of
-a program that must run. The floor is 306 cases passing and 334 cases in the corpus; the corpus
-cannot shrink, and the floor rises on the commit that implements more of the language.
+a program that must run. The floor is a minimum of 306 cases passing of 334 cases in the corpus, and
+this run sits 0 pass and 0 cases above those rungs; the corpus cannot shrink, and the scheduled
+writer raises the rungs to what master measures, so a branch that adds a case states no count and
+edits no line of the floor.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
@@ -214,6 +216,14 @@ the one recorded here. Re-derived by `./scripts/conformance.py` from `conformanc
 which a run writes and `--check` re-derives every figure above from, so no figure here is typed.
 
 <!-- /conformance:scoreboard -->
+
+## Where the numbers come from
+
+Every table on this page is rendered from a committed artifact by the scheduled
+writer (`.github/workflows/derived-write.yml`), which is the only process that writes
+them: a branch changes the corpus and states no count. `docs/derived-artifacts.md` is
+the decision record — what is generated, who writes it, and the merge policy that
+keeps two concurrent branches from conflicting over a number neither of them changed.
 
 ## What rustc holds, window by window
 

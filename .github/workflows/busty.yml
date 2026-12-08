@@ -78,7 +78,12 @@ jobs:
     needs: build
     timeout-minutes: 30
     steps:
+      # Full history: the derived-file gate judges this branch against its merge
+      # base, and a depth-1 checkout of a pull request's merge ref carries neither
+      # the base commit nor the branch's own log.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
@@ -100,6 +105,52 @@ jobs:
         run: |
           test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
           find compiler/target -exec touch {} +
+
+      - name: Gate the published conformance pair against itself
+        # `--gate` on the branch no longer compares the live run to the committed
+        # scoreboard — that comparison is the writer's, and asking a branch for it is
+        # what put `--write` in every branch's diff. What it still holds is the pair
+        # the README publishes: the block must be what the committed artifact renders,
+        # and that artifact's totals must be its own rows. `--mutate` re-derives every
+        # number in the block and edits each one in turn, so a page that has stopped
+        # following its artifact fails here rather than being nobody's check.
+        run: |
+          python3 scripts/conformance.py --mutate --text
+          python3 scripts/compiler_corpus.py --check --json > corpus-check.json
+          python3 scripts/compiler_corpus.py --mutate --text
+
+      - name: Gate the generated files against the branch that wrote them
+        # The conflict class this repository kept paying for: a branch that adds a
+        # corpus case also wrote the floor's rungs, the scoreboard's rows, the block
+        # that renders it and the corpus test's count, so any two such branches
+        # conflicted in the same six files. `check_derived.py` is the rule that a
+        # generated file moves only with the thing that generates it, plus the
+        # simulation of two branches each adding a case, merged in both orders — and
+        # the same simulation in the pre-change layout, where it must conflict, so a
+        # passing simulation cannot be vacuous. Then the marker rule: a tracked file
+        # may not hold a merge marker (master carried one at
+        # compiler/corpus/README.md:75).
+        #
+        # The merge drivers are registered first, because the simulation asks git the
+        # same question a person does after running scripts/install_merge_drivers.sh.
+        run: |
+          set -o pipefail
+          sh scripts/install_merge_drivers.sh
+          base='${{ github.event.pull_request.base.sha }}'
+          [ -n "$base" ] || base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          # The writer's own commit is the one change to these files that is not a
+          # branch. It is named by who pushed it, not by what the commit is called: a
+          # branch writes its own commit titles, so a title-matching exemption is a
+          # branch exempting itself.
+          writer=''
+          if [ '${{ github.actor }}' = 'github-actions[bot]' ] && [ '${{ github.event_name }}' = 'push' ]; then
+            writer='--writer'
+          fi
+          python3 scripts/check_derived.py --check --base "$base" --text $writer
+          python3 scripts/check_derived.py --mutate --text
+          python3 scripts/check_derived.py --simulate --text
+          python3 scripts/check_derived.py --simulate --legacy 2>&1 | tee /tmp/legacy.txt || true
+          grep -q 'conflicted in' /tmp/legacy.txt
 
       - name: The gate, three lanes at once
         # Each lane writes its own log, so a failure is readable and the other two

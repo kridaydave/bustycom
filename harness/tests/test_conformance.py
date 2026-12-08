@@ -590,10 +590,15 @@ class GateTest(unittest.TestCase):
     compilers = {"rustc": "rustc 1.96.1 (test)", "bustc": "rustc 1.99.0 (busty compiler 0.1.0)"}
 
     def artifact(self, rows):
-        return {"subject": {"sha256": "abc", "cases": len(rows)},
-                "totals": conformance.derive_totals(rows),
-                "categories": conformance.derive_categories(rows), "cases": rows,
-                "compilers": dict(self.compilers)}
+        artifact = {"subject": {"corpus": "conformance/corpus", "sha256": "abc", "cases": len(rows)},
+                    "totals": conformance.derive_totals(rows),
+                    "categories": conformance.derive_categories(rows), "cases": rows,
+                    "compilers": dict(self.compilers)}
+        # The floor and the scoreboard are written in one commit, so the gate holds
+        # them to each other: a fixture with no `gate` block would fail that rule
+        # rather than the rule each test is about.
+        artifact["gate"] = conformance.gate_of(self.floor(artifact), artifact["totals"], rows)
+        return artifact
 
     def row(self, case, stdout="x\n", verdict="passed"):
         record = {"status": "ran", "code": None, "stdout": stdout,
@@ -612,6 +617,63 @@ class GateTest(unittest.TestCase):
         joined = "\n".join(problems)
         for fragment in fragments:
             self.assertIn(fragment, joined, problems)
+
+    def test_the_measurement_fields_cover_the_artifact(self):
+        """A key added to the artifact later must not fall silently out of `changed`."""
+        with open(ARTIFACT, encoding="utf-8") as f:
+            artifact = json.load(f)
+        run_only = {"host", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed", "reference",
+                    "stale", "mutations_caught"}
+        unclassified = set(artifact) - set(conformance.MEASUREMENT) - run_only
+        self.assertEqual(unclassified, set(),
+                         "these artifact keys are neither compared by `same_measurement` nor named as a property "
+                         "of the run: %s" % sorted(unclassified))
+
+    def test_a_restamped_artifact_is_not_a_change(self):
+        """The writer runs hourly; restamping alone must not be a commit."""
+        live = self.artifact([self.row("a")])
+        restamped = dict(live, host="elsewhere", measured_at="2026-12-08T14:08:00Z", run_s=99.0)
+        self.assertTrue(conformance.same_measurement(live, restamped))
+        restamped["totals"] = dict(live["totals"], passed=0)
+        self.assertFalse(conformance.same_measurement(live, restamped))
+
+    def test_the_branch_mode_does_not_compare_the_run_to_the_record(self):
+        """The mode CI uses on a pull request: a branch that changes one verdict is not stale.
+
+        Asking a branch for the writer's row-by-row agreement is what put `--write`
+        in every branch's diff, and what made any two branches that changed a case
+        conflict.
+        """
+        live = self.artifact([self.row("a"), self.row("b")])
+        committed = self.artifact([self.row("a", verdict="refused"), self.row("b")])
+        # The floor and the committed scoreboard are written in one commit, so they
+        # agree with each other; only the live run differs, which is the branch.
+        floor = self.floor(committed)
+        self.assertTrue(conformance.gate(live, committed, floor, fresh=True),
+                        "the writer's mode has to fail this")
+        self.assertEqual(conformance.gate(live, committed, floor, fresh=False), [])
+
+    def test_the_branch_mode_still_fails_a_record_that_does_not_render(self):
+        """A fabricated scoreboard has to be rendered into the block as well."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        page = conformance.page_with(open(PAGE, encoding="utf-8").read(), conformance.render(committed))
+        self.assertEqual(conformance.gate(live, committed, self.floor(live), fresh=False, page_text=page), [])
+        # A second artifact whose totals the block publishes differently: the page
+        # shows one case and this one holds two.
+        other = self.artifact([self.row("a"), self.row("b")])
+        problems = conformance.gate(live, other, self.floor(other), fresh=False, page_text=page)
+        self.assertTrue(any("does not render" in problem for problem in problems), problems)
+
+    def test_the_branch_mode_fails_totals_that_are_not_the_rows(self):
+        """The pair's own arithmetic, which no branch may make untrue."""
+        live = self.artifact([self.row("a")])
+        committed = self.artifact([self.row("a")])
+        committed["totals"] = dict(committed["totals"], cases=999, passed=999)
+        page = conformance.page_with(open(PAGE, encoding="utf-8").read(),
+                                     conformance.render(self.artifact([self.row("a")])))
+        problems = conformance.gate(live, committed, self.floor(committed), fresh=False, page_text=page)
+        self.assert_fails_with(problems, "the committed scoreboard's totals say 999 cases")
 
     def test_a_matching_run_passes(self):
         live = self.artifact([self.row("a"), self.row("b")])
@@ -1109,7 +1171,7 @@ class RenderTest(unittest.TestCase):
         artifact["gate"].update(min_cases=1, min_passed=1)
         text = " ".join(conformance.render(artifact).split())
         self.assertIn("Of 1 case, 0 pass, 1 is a refusal and 0 fail.", text)
-        self.assertIn("The floor is 1 case passing and 1 case in the corpus", text)
+        self.assertIn("The floor is a minimum of 1 case passing of 1 case in the corpus", text)
 
     def test_the_failure_count_agrees_with_its_verb(self):
         artifact = self.artifact(0, 0, 0)
@@ -1206,13 +1268,82 @@ class WriteRefusalTest(unittest.TestCase):
             real = conformance.measure
             conformance.measure = lambda corpus, bustc: artifact
             try:
-                code = conformance.main(["--write", "--corpus", CORPUS, "--artifact", artifact_path,
+                code = conformance.main(["--write", "--as-writer", "--corpus", CORPUS, "--artifact", artifact_path,
                                          "--page", page, "--floor", os.path.join(ROOT, "conformance", "floor.json")])
             finally:
                 conformance.measure = real
             self.assertEqual(code, 2)
             with open(artifact_path) as f:
                 self.assertEqual(f.read(), "committed\n")
+
+    def test_write_reports_whether_there_was_anything_to_commit(self):
+        """The writer's `changed` has to reach the JSON the workflow reads, not just the artifact."""
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            artifact_path = os.path.join(tmp, "scoreboard.json")
+            shutil.copy(ARTIFACT, artifact_path)
+            measured = json.load(open(ARTIFACT))
+            real = conformance.measure
+            conformance.measure = lambda corpus, bustc: json.loads(json.dumps(measured))
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--write", "--as-writer", "--json", "--corpus", CORPUS,
+                                             "--artifact", artifact_path, "--page", page,
+                                             "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertEqual(code, 0, out.getvalue())
+            written = json.loads(out.getvalue())
+            self.assertIn("changed", written, "the workflow reads `changed` out of this object")
+            self.assertFalse(written["changed"], "an identical measurement is not a change")
+            self.assertNotIn("changed", json.load(open(artifact_path)),
+                             "`changed` is a property of the run, not of the record")
+
+        # The other direction: one case's stdout moved, so the artifact is a change.
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            artifact_path = os.path.join(tmp, "scoreboard.json")
+            shutil.copy(ARTIFACT, artifact_path)
+            moved = json.load(open(ARTIFACT))
+            moved["cases"][0]["busty"]["stdout"] = "something else\n"
+            moved["cases"][0]["busty"]["stdout_sha256"] = hashlib.sha256(b"something else\n").hexdigest()
+            real = conformance.measure
+            conformance.measure = lambda corpus, bustc: json.loads(json.dumps(moved))
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    conformance.main(["--write", "--as-writer", "--json", "--corpus", CORPUS,
+                                      "--artifact", artifact_path, "--page", page,
+                                      "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertTrue(json.loads(out.getvalue())["changed"],
+                            "a case that moved is a change the writer has to commit")
+
+    def test_write_without_the_writer_assertion_refuses_before_measuring(self):
+        """One writer, and it says so: a branch that regenerates the artifact is the conflict."""
+        with tempfile.TemporaryDirectory() as tmp:
+            page = os.path.join(tmp, "README.md")
+            shutil.copy(PAGE, page)
+            real = conformance.measure
+
+            def measured(*_args, **_kwargs):
+                raise AssertionError("`--write` without `--as-writer` measured the corpus")
+
+            conformance.measure = measured
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = conformance.main(["--write", "--corpus", CORPUS, "--artifact",
+                                             os.path.join(tmp, "scoreboard.json"), "--page", page,
+                                             "--floor", os.path.join(ROOT, "conformance", "floor.json")])
+            finally:
+                conformance.measure = real
+            self.assertEqual(code, 2)
+            self.assertIn("scheduled writer", out.getvalue())
 
 
 class WriteTest(unittest.TestCase):
@@ -1611,17 +1742,30 @@ class FloorTest(unittest.TestCase):
             finally:
                 os.unlink(path)
 
-    def test_a_corpus_bigger_than_the_rung_fails_until_the_floor_is_raised(self):
-        """min_cases is exact both ways, or case 32 is deleteable in silence."""
-        gate = conformance.gate_of(self.floor(), self.totals(cases=32, passed=11), [self.failed("c")])
-        self.assertFalse(gate["ok"])
-        self.assertTrue(any("raise `min_cases` to 32" in reason for reason in gate["reasons"]), gate["reasons"])
+    def test_a_corpus_bigger_than_the_rung_passes_and_states_its_slack(self):
+        """A minimum is what lets a branch add a case without editing the floor.
 
-    def test_a_floor_below_the_count_fails_until_it_is_raised(self):
-        """Slack is slack: the next regression would eat it in silence."""
-        gate = conformance.gate_of(self.floor(min_passed=10), self.totals(passed=11, refused=20, failed=0), [])
+        Two branches that each grow the corpus used to write the same rung of
+        `conformance/floor.json` and conflict by construction. The slack the minimum
+        allows is not silent: the gate publishes it, and the writer is held to none.
+        """
+        gate = conformance.gate_of(self.floor(exempt=["c"]), self.totals(cases=32, passed=11), [self.failed("c")])
+        self.assertTrue(gate["ok"], gate["reasons"])
+        self.assertEqual(gate["slack"], {"cases": 1, "passed": 1})
+
+    def test_the_writer_may_not_leave_slack(self):
+        """The one mode that still demands an exact count, and the only one that can make it true."""
+        gate = conformance.gate_of(self.floor(exempt=["c"]), self.totals(cases=32, passed=11), [self.failed("c")],
+                                   tight=True)
         self.assertFalse(gate["ok"])
-        self.assertTrue(any("raise `min_passed`" in reason for reason in gate["reasons"]))
+        self.assertTrue(any("raises `min_cases` to 32" in reason for reason in gate["reasons"]), gate["reasons"])
+        self.assertTrue(any("raises `min_passed` to 11" in reason for reason in gate["reasons"]), gate["reasons"])
+
+    def test_a_floor_at_the_count_passes_and_the_writer_is_tight(self):
+        gate = conformance.gate_of(self.floor(), self.totals(cases=31, passed=11, refused=19, failed=0), [])
+        self.assertTrue(gate["ok"], gate["reasons"])
+        self.assertTrue(conformance.gate_of(self.floor(min_passed=11),
+                                            self.totals(passed=11, refused=20, failed=0), [], tight=True)["ok"])
 
     def test_a_promoted_case_fails_the_floor_until_it_is_promoted(self):
         """A refusal the compiler outgrew has to become a pass and raise the floor."""

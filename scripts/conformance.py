@@ -39,11 +39,17 @@ keeps the two kinds of pass apart (`passed_behaviour`, `passed_diagnostic`) so t
 published sentence cannot blur them. Neither is an empty corpus counted as a pass.
 
   ./scripts/conformance.py --run              # run the corpus, JSON on stdout
-  ./scripts/conformance.py --write            # run, write the artifact, render the page
   ./scripts/conformance.py --check            # page re-derives from the artifact (default)
   ./scripts/conformance.py --mutate           # ... and require every published number to be gated
   ./scripts/conformance.py --gate             # run, then enforce conformance/floor.json
   ./scripts/conformance.py --text             # for humans; JSON is the default
+
+`--write` is the scheduled writer's and needs `--as-writer`: it runs the corpus,
+writes `conformance/scoreboard.json`, raises `conformance/floor.json`'s rungs to
+what it measured and re-renders the block, all in one commit
+(`.github/workflows/derived-write.yml`). A branch adds a case and states no count.
+The two rungs are minima, so growing the corpus never edits the floor, and the
+slack a minimum allows is published by both the artifact and the block.
 
 Exit 0 when the check (and the gate, with `--gate`) passes, 2 on any disagreement or
 an unmet floor, 4 when the committed scoreboard is missing or empty — so a caller can
@@ -862,8 +868,15 @@ def digest_of(path):
         return None
 
 
-def gate_of(floor, totals, rows=(), floor_path=FLOOR):
+def gate_of(floor, totals, rows=(), floor_path=FLOOR, tight=False):
     """The floor, applied to one run's totals and to the rows behind them.
+
+    `min_cases` and `min_passed` are minima. A branch that adds a case or fixes one
+    therefore edits no line here, which is the point: two branches that each grow
+    the corpus used to write the same two lines of this file and conflict by
+    construction. The rungs rise in the scheduled writer, which measures master and
+    writes both files in one commit, and `tight` is that writer asserting it left no
+    slack behind rather than that a minimum happened to be met.
 
     `failed_exempt` names a case *and the reason it fails for*, so the exemption
     covers the defect it was written for and nothing else: a miscompile, a crash or
@@ -888,17 +901,23 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
         reasons.append("%s declares no integer `min_cases`, so a shrunken corpus would pass" % what)
     elif totals["cases"] < min_cases:
         reasons.append("the corpus holds %d cases and the floor is %d: it shrank" % (totals["cases"], min_cases))
-    elif totals["cases"] > min_cases:
-        reasons.append("the corpus holds %d cases and the floor is %d: raise `min_cases` to %d in the same commit, "
-                       "or deleting the new case later is silent" % (totals["cases"], min_cases, totals["cases"]))
     if not isinstance(min_passed, int):
         reasons.append("%s declares no integer `min_passed`, so a regression would pass" % what)
     elif totals["passed"] < min_passed:
         reasons.append("%d cases pass and the floor is %d" % (totals["passed"], min_passed))
-    elif totals["passed"] > min_passed:
-        # A floor below the count is slack: the next regression eats it silently.
-        reasons.append("%d cases pass and the floor is %d: raise `min_passed` to %d in the same commit, so the "
-                       "floor rises with the compiler" % (totals["passed"], min_passed, totals["passed"]))
+    # Both rungs are minima, so a branch that adds a case edits no line here and two
+    # such branches touch nothing in common. The slack a minimum allows is not
+    # silent: it is published in the block and in the artifact, and the scheduled
+    # writer -- the only raiser -- leaves none behind. `tight` is the writer's own
+    # assertion that it did, and it is the only mode that still demands an exact
+    # count, because only the writer is able to make one true.
+    if tight:
+        if isinstance(min_cases, int) and totals["cases"] > min_cases:
+            reasons.append("the corpus holds %d cases and the floor is %d: the writer raises `min_cases` to %d in "
+                           "the same write" % (totals["cases"], min_cases, totals["cases"]))
+        if isinstance(min_passed, int) and totals["passed"] > min_passed:
+            reasons.append("%d cases pass and the floor is %d: the writer raises `min_passed` to %d in the same "
+                           "write" % (totals["passed"], min_passed, totals["passed"]))
 
     normalized = []
     for row in rows or []:
@@ -959,8 +978,11 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
     for case in sorted(set(allowed) - set(born_dead)):
         reasons.append("the refusal exemption for %s is stale: it is no longer a `pass` case this build refuses, "
                        "so remove the entry and raise `min_passed`" % case)
-    return {"min_cases": min_cases, "min_passed": min_passed, "failed_exempt": sorted(exempt),
-            "refused_exempt": sorted(allowed), "ok": not reasons, "reasons": reasons}
+    slack = {"cases": (totals["cases"] - min_cases) if isinstance(min_cases, int) else None,
+             "passed": (totals["passed"] - min_passed) if isinstance(min_passed, int) else None}
+    return {"min_cases": min_cases, "min_passed": min_passed, "slack": slack, "tight": bool(tight),
+            "failed_exempt": sorted(exempt), "refused_exempt": sorted(allowed),
+            "ok": not reasons, "reasons": reasons}
 
 
 def require_artifact(artifact, artifact_path=ARTIFACT):
@@ -1153,16 +1175,21 @@ def render(artifact):
         "crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is "
         "`failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it "
         "asks for. "
-        "Of %d %s, %d %s, %d %s and %d %s. %s The floor is %d %s passing and %d %s in the "
-        "corpus; the corpus cannot shrink, and the floor rises on the commit that implements more of the "
-        "language."
+        "Of %d %s, %d %s, %d %s and %d %s. %s The floor is a minimum of %d %s passing of %d %s in the "
+        "corpus, and this run sits %d %s and %d %s above those rungs; the corpus cannot shrink, and the "
+        "scheduled writer raises the rungs to what master measures, so a branch that adds a case states no "
+        "count and edits no line of the floor."
         % (totals["cases"], _plural(totals["cases"], "case"),
            totals["passed"], _plural(totals["passed"], "passes", "pass"),
            totals["refused"], "is a refusal" if totals["refused"] == 1 else "are refusals",
            totals["failed"], _plural(totals["failed"], "fails", "fail"),
            _passes_sentence(totals),
            artifact["gate"]["min_passed"], _plural(artifact["gate"]["min_passed"], "case"),
-           artifact["gate"]["min_cases"], _plural(artifact["gate"]["min_cases"], "case")),
+           artifact["gate"]["min_cases"], _plural(artifact["gate"]["min_cases"], "case"),
+           (artifact["gate"].get("slack") or {}).get("passed") or 0,
+           _plural((artifact["gate"].get("slack") or {}).get("passed") or 0, "passes", "pass"),
+           (artifact["gate"].get("slack") or {}).get("cases") or 0,
+           _plural((artifact["gate"].get("slack") or {}).get("cases") or 0, "case")),
         width=100))
     lines.append("")
     lines.append("| category | cases | passed | refused | failed |")
@@ -1195,6 +1222,73 @@ def render(artifact):
         % (subject["corpus"], subject["sha256"][:16], subject["cases"],
            artifact["compilers"]["bustc"], artifact["compilers"]["rustc"]), width=100))
     return "\n".join(lines)
+
+
+# What an artifact records *about the corpus and the compiler*, as opposed to about
+# the run: two runs on two quiet hosts that measured the same thing agree on exactly
+# these and differ on the rest (`host`, `measured_at`, `run_s`, `notes`, the `gate`
+# block and this module's own `changed` key, which the writer adds and the committed
+# file may not have).
+MEASUREMENT = ("tool", "interface", "subject", "compilers", "totals", "categories", "cases")
+
+
+def same_measurement(left, right):
+    """Two artifacts that measured the same thing.
+
+    The writer runs hourly and measures the same corpus, so without this it would
+    restamp the file every hour and commit a change nobody asked for, twenty-four
+    times a day. `changed` in the writer's output is this comparison, and the job
+    reverts the files when it is false. The fields are named rather than the volatile
+    ones excluded: an allowlist cannot accidentally swallow a field somebody adds to
+    the artifact later, which is how the first version of this never returned true.
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+
+    def pick(document):
+        taken = {key: document.get(key) for key in MEASUREMENT}
+        # `detail` is diagnostic prose and can name the scratch path a case built in,
+        # which is a property of the run: a case that reports one must not make the
+        # writer commit every hour on its account.
+        rows = taken.get("cases")
+        if isinstance(rows, list):
+            taken["cases"] = [{key: value for key, value in row.items() if key != "detail"}
+                              if isinstance(row, dict) else row for row in rows]
+        return taken
+
+    return pick(left) == pick(right)
+
+
+def raise_floor(floor, totals):
+    """The floor with its rungs raised to what this run measured, and never lowered.
+
+    Raising is the writer's act and the writer is the only process that runs it, so
+    a branch that grows the corpus never touches `conformance/floor.json` and two
+    such branches touch nothing in common. Lowering is left alone here: a corpus
+    that genuinely shrank is a decision with a diff of its own, and the floor falls
+    only in the commit that says so.
+    """
+    raised = dict(floor)
+    raised["min_cases"] = max(int(floor["min_cases"]), int(totals["cases"]))
+    raised["min_passed"] = max(int(floor["min_passed"]), int(totals["passed"]))
+    return raised
+
+
+def write_floor(floor, path):
+    """Write the floor beside its target and move it into place."""
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(floor, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return ["cannot write %s: %s" % (_label(path, "conformance/floor.json"), e)]
+    return None
 
 
 def persist(artifact, page_path, artifact_path, corpus=CORPUS, floor=None):
@@ -1272,11 +1366,69 @@ def block_of(page_text, page_path=PAGE):
     return start + len(BEGIN), end
 
 
-def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_path=FLOOR):
-    """Every property the published block claims, against the artifact and the disk."""
+def freshness(artifact, corpus=CORPUS):
+    """Where the committed record and the corpus on disk disagree.
+
+    Freshness, not truth: a branch that adds a case makes every one of these true
+    until the writer measures master, and that is the point of the writer. They are
+    compared here so one function produces them, and `check` calls it in the writer's
+    mode (`tight`) only.
+    """
+    problems = []
+    names = [row.get("case") for row in artifact.get("cases") or []]
+    try:
+        cases, digest = load_corpus(corpus)
+    except CaseError as e:
+        raise NoSubject(str(e))
+    if not cases:
+        raise NoSubject("the corpus on disk holds no case")
+    on_disk = {case["path"] for case in cases}
+    in_artifact = set(names)
+    for missing in sorted(on_disk - in_artifact):
+        problems.append("the corpus holds %s and the artifact has no row for it: re-run `--write`" % missing)
+    for extra in sorted(in_artifact - on_disk):
+        problems.append("the artifact has a row for %s, which the corpus does not hold: re-run `--write`" % extra)
+    published = artifact.get("subject") or {}
+    if published.get("corpus") != _label(corpus, "conformance/corpus"):
+        problems.append("the artifact names its corpus %r and this check read %r"
+                        % (published.get("corpus"), _label(corpus, "conformance/corpus")))
+    if published.get("sha256") != digest:
+        problems.append("the corpus on disk is sha256 %s and the artifact describes %s: a case was added, "
+                        "edited or removed without `--write`" % (digest[:16], str(published.get("sha256"))[:16]))
+    if published.get("cases") != len(cases):
+        problems.append("the corpus on disk holds %d cases and the artifact describes %s"
+                        % (len(cases), published.get("cases")))
+    by_case = {case["path"]: case for case in cases}
+    for row in artifact.get("cases") or []:
+        case = by_case.get(row.get("case"))
+        if case is not None and row.get("kind") != case["kind"]:
+            problems.append("%s reads `%s` and its case file declares `%s`"
+                            % (row.get("case"), row.get("kind"), case["kind"]))
+    return problems
+
+
+def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_path=FLOOR, tight=True):
+    """Every property the published block claims, against the artifact and the disk.
+
+    `tight` is the writer's mode, as in `compiler_corpus.py`: the committed record has
+    to be *this* corpus, because the writer is about to make it so. On a branch the
+    record is a measurement of master, at most an hour old, so the corpus-versus-record
+    comparisons come back as `stale` rather than as failures — otherwise a branch that
+    adds a case has no state that is green, which is the whole class this change
+    exists to remove. Everything about the artifact itself is checked in both modes:
+    its totals must be its own rows, and the block must be what it renders.
+    """
     problems = []
     require_artifact(artifact)
     floor = floor if floor is not None else load_floor()
+    # `--corpus` is the caller's argument in both modes. Staleness is the writer's
+    # business, so a branch is not held to the record — but a path that names nothing
+    # is bad input wherever it is passed, and a mode that skipped the load would answer
+    # `--check --corpus /nowhere` with exit 0 and the committed totals.
+    try:
+        load_corpus(corpus)
+    except CaseError as e:
+        raise NoSubject(str(e))
     totals = artifact.get("totals") or {}
     if totals.get("cases") != sum(1 for _ in artifact.get("cases") or []):
         problems.append("the artifact's totals say %s cases and it carries %d rows"
@@ -1300,44 +1452,12 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
     if artifact.get("categories") != derived_categories:
         problems.append("the artifact's category table does not re-derive from its rows")
     # The corpus on disk must be the corpus the scoreboard describes, or a case
-    # could be deleted and the published fraction would survive it.
-    try:
-        cases, digest = load_corpus(corpus)
-    except CaseError as e:
-        raise NoSubject(str(e))
-    if not cases:
-        raise NoSubject("the corpus on disk holds no case")
+    # could be deleted and the published fraction would survive it. In the writer's
+    # mode that is a failure; on a branch it is staleness, and `main` reports it.
     if artifact.get("notes") != NOTES:
         problems.append("the artifact's `notes` is not the sentence this script publishes: re-run `--write`")
-    # The artifact's rows must be this corpus's cases, both ways: a row the disk
-    # does not hold is a phantom that totals and categories happily re-derive from,
-    # and a case the artifact has no row for is a case nothing published.
-    on_disk = {case["path"] for case in cases}
-    in_artifact = set(names)
-    for missing in sorted(on_disk - in_artifact):
-        problems.append("the corpus holds %s and the artifact has no row for it: re-run `--write`" % missing)
-    for extra in sorted(in_artifact - on_disk):
-        problems.append("the artifact has a row for %s, which the corpus does not hold: re-run `--write`" % extra)
-    published = artifact.get("subject") or {}
-    if published.get("corpus") != _label(corpus, "conformance/corpus"):
-        problems.append("the artifact names its corpus %r and this check read %r"
-                        % (published.get("corpus"), _label(corpus, "conformance/corpus")))
-    if published.get("sha256") != digest:
-        problems.append("the corpus on disk is sha256 %s and the artifact describes %s: a case was added, "
-                        "edited or removed without `--write`" % (digest[:16], str(published.get("sha256"))[:16]))
-    if published.get("cases") != len(cases):
-        problems.append("the corpus on disk holds %d cases and the artifact describes %s"
-                        % (len(cases), published.get("cases")))
-    # The row's `kind` is the case file's demand, so a re-render that flips it is a
-    # block claiming a program runs when the case asks it to be refused. `--gate`
-    # measures this, and `--check` reads it off the disk: neither trusts the artifact
-    # about what a case is.
-    by_case = {case["path"]: case for case in cases}
-    for row in artifact.get("cases") or []:
-        case = by_case.get(row.get("case"))
-        if case is not None and row.get("kind") != case["kind"]:
-            problems.append("%s reads `%s` and its case file declares `%s`"
-                            % (row.get("case"), row.get("kind"), case["kind"]))
+    if tight:
+        problems.extend(freshness(artifact, corpus))
     if page_text.count(BEGIN) != 1 or page_text.count(END) != 1:
         problems.append("%s carries %d conformance blocks and %d ends: the block is re-derived once, and a "
                         "second copy is a stale copy that nothing checks"
@@ -1386,16 +1506,18 @@ def mutations(page_text):
 # --- the gate ---------------------------------------------------------------
 
 
-def gate(artifact, committed, floor, floor_path=FLOOR):
-    """The live run against the committed scoreboard and the floor."""
+def stale_records(artifact, committed):
+    """Where the committed scoreboard is not this run: the writer's own comparison.
+
+    Row by row, not totals: two cases can swap verdicts with the totals unmoved, and a
+    row that says the binary printed something it did not is exactly the record a
+    reviewer is told to trust over the code.
+    """
     problems = []
     if artifact["subject"]["sha256"] != committed.get("subject", {}).get("sha256"):
         problems.append("the corpus is sha256 %s and the committed scoreboard describes %s: re-run `--write`"
                         % (artifact["subject"]["sha256"][:16],
                            str(committed.get("subject", {}).get("sha256"))[:16]))
-    # Row by row, not totals: two cases can swap verdicts with the totals unmoved,
-    # and a row that says the binary printed something it did not is exactly the
-    # record a reviewer is told to trust over the code.
     live = {row["case"]: row for row in artifact["cases"]}
     recorded = {row["case"]: row for row in committed.get("cases") or []}
     for case in sorted(set(live) | set(recorded)):
@@ -1468,6 +1590,76 @@ def gate(artifact, committed, floor, floor_path=FLOOR):
                                (committed.get("totals") or {}).get(verdict)))
     if artifact["categories"] != (committed.get("categories") or []):
         problems.append("the committed scoreboard's category table does not match this run: re-run `--write`")
+    return problems
+
+
+def committed_pair_problems(committed, page_text, page_path=PAGE):
+    """The published pair on its own: the committed scoreboard against its block.
+
+    This is the one comparison a branch *can* be held to without a corpus run. The
+    writer's `fresh` mode asks whether the committed scoreboard is this run, which a
+    branch that changes one verdict always fails; this asks only whether the block
+    the README publishes is the block the committed artifact renders, and whether
+    that artifact's own totals are its own rows. Neither depends on the branch's
+    corpus, so neither turns a case into a conflict — and a fabricated scoreboard has
+    to be rendered into the block as well, which is a change to the renderer.
+    """
+    problems = []
+    block_start, block_end = block_of(page_text, page_path)
+    published = page_text[block_start:block_end].strip()
+    rendered = render(committed).strip()
+    if published != rendered:
+        problems.append("%s publishes a conformance block that %s does not render: the two are written in one "
+                        "commit by the writer" % (_label(page_path, "README.md"),
+                                                  _label(ARTIFACT, "conformance/scoreboard.json")))
+    rows = committed.get("cases") or []
+    derived = derive_totals(rows)
+    for field in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
+                  "passed_promoted"):
+        if (committed.get("totals") or {}).get(field) != derived[field]:
+            problems.append("the committed scoreboard's totals say %s %s and its %d rows say %d"
+                            % ((committed.get("totals") or {}).get(field), field, len(rows), derived[field]))
+    if committed.get("categories") != derive_categories(rows):
+        problems.append("the committed scoreboard's category table is not the one its %d rows derive" % len(rows))
+    if (committed.get("subject") or {}).get("cases") != len(rows):
+        problems.append("the committed scoreboard's subject is %s cases and it carries %d rows"
+                        % ((committed.get("subject") or {}).get("cases"), len(rows)))
+    return problems
+
+
+def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None):
+    """The live run against the floor, and — for the writer — against the record.
+
+    Two modes, because they ask two questions and only one of them can be asked on a
+    pull request. `fresh=True` is the writer's: the committed scoreboard must be this
+    run, row by row, so the record a reviewer is told to trust is the record this head
+    produced. That comparison cannot be a merge gate — a branch that changes one case's
+    verdict changes a row, so demanding it on a branch is what put `--write` in every
+    branch's diff and what made any two of them conflict.
+
+    `fresh=False` is the merge gate: the floor and its exemptions (minima, so a branch
+    that grows the corpus edits nothing), the rows the reference compiler could not
+    decide, and one cross-file rule — the floor and the committed scoreboard's own
+    `gate` block must agree, because they are written together and a gap between them
+    is a floor somebody lowered by hand. Freshness is the writer's invariant; the
+    staleness a branch leaves behind comes back as `stale` rather than as a failure,
+    and the job that owns these files rewrites master within the hour.
+    """
+    problems = list(stale_records(artifact, committed)) if fresh else []
+    if not fresh and page_text is not None:
+        # Not the run against the record — that is the writer's — but the record
+        # against what it publishes, which no branch may make untrue.
+        problems.extend(committed_pair_problems(committed, page_text))
+    # The floor and the scoreboard are written in one commit by one writer, so a
+    # scoreboard recording a different floor is a floor edited on its own — the shape
+    # a hand-lowered rung takes when the corpus was not shrunk to match.
+    recorded_floor = (committed.get("gate") or {})
+    for field in ("min_cases", "min_passed"):
+        if isinstance(floor.get(field), int) and recorded_floor.get(field) != floor.get(field):
+            problems.append("%s holds `%s` = %r and the committed scoreboard records %r: they are written in one "
+                            "commit, so one of them was edited alone"
+                            % (_label(floor_path, "conformance/floor.json"), field, floor.get(field),
+                               recorded_floor.get(field)))
     # A case whose recorded expectation rustc itself no longer meets is a corpus
     # decision, not a numerical drift, and `--write` must not silently rebase the
     # corpus onto whatever compiler the runner happens to have.
@@ -1476,7 +1668,7 @@ def gate(artifact, committed, floor, floor_path=FLOOR):
             problems.append("%s: the reference compiler no longer does what this case records (%s) — this is a "
                             "corpus decision, not a `--write`" % (row["case"], row.get("detail", "")))
     problems.extend(host_failures(artifact))
-    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"], floor_path)["reasons"])
+    problems.extend(gate_of(floor, artifact["totals"], artifact["cases"], floor_path, tight)["reasons"])
     return problems
 
 
@@ -1662,6 +1854,9 @@ def main(argv=None):
     ap.add_argument("--floor", default=FLOOR)
     ap.add_argument("--page", default=PAGE)
     ap.add_argument("--bustc", default=BUSTC)
+    ap.add_argument("--as-writer", action="store_true",
+                    help="this process is the scheduled writer (.github/workflows/derived-write.yml): required for "
+                         "--write, and the only mode that refuses slack between the floor and the run")
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
     args = ap.parse_args(argv)
@@ -1675,22 +1870,67 @@ def main(argv=None):
             if args.gate:
                 committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
                                              args.artifact)
+            if args.write and not args.as_writer:
+                return report(False, ["`--write` is the scheduled writer's: `.github/workflows/derived-write.yml` "
+                                      "regenerates %s and the block it renders, raises the floor and commits both. A "
+                                      "branch that runs this is a branch that changes a derived file, which is the "
+                                      "conflict between any two branches that both grew the corpus. Add the case; "
+                                      "the writer will measure it."
+                                      % _label(args.artifact, "conformance/scoreboard.json")],
+                              text=args.text)
+            before = None
+            if args.write:
+                try:
+                    before = load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json"))
+                except (NoSubject, NoArtifact):
+                    before = None
             artifact = measure(args.corpus, args.bustc)
             floor = load_floor(args.floor)
-            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor)
+            changed = not same_measurement(artifact, before)
+            if args.write:
+                # The writer leaves no slack: the rungs become what this run measured
+                # before the gate is asked, and `tight` then holds it to that.
+                raised = raise_floor(floor, artifact["totals"])
+                if raised != floor:
+                    problems = write_floor(raised, args.floor)
+                    if problems:
+                        return report(False, problems, artifact, text=args.text)
+                    floor = raised
+                    changed = True
+            artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor,
+                                       tight=args.write and args.as_writer)
             if args.write:
                 problems = host_failures(artifact) or persist(artifact, args.page, args.artifact, args.corpus, floor)
                 if problems:
                     return report(False, problems, artifact, text=args.text)
                 # The artifact records reality whether or not the floor is met; the
                 # exit says which, so a run that lost a case cannot look green.
-                return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text)
+                # `changed` is the writer's answer to "is there anything to commit",
+                # and it is in the report because `report` prints the totals and the
+                # gate, not the whole artifact: a key set on the artifact alone never
+                # reaches the workflow that reads it.
+                return report(artifact["gate"]["ok"], artifact["gate"]["reasons"], artifact, text=args.text,
+                              extra={"changed": changed})
             if args.gate:
                 # The artifact this job uploads is the record the gate decided on: the
                 # rows, the subject digest and the compiler block, not only the verdict.
                 # A reviewer is told to open it before the code, and a verdict with no
                 # rows is a claim nothing in it can be checked against.
-                problems = gate(artifact, committed, floor, args.floor)
+                page_text = None
+                if not args.as_writer:
+                    try:
+                        with open(args.page, encoding="utf-8") as f:
+                            page_text = f.read()
+                    except OSError as e:
+                        problems = ["%s: %s" % (_label(args.page, "README.md"), e)]
+                        return report(False, problems, artifact, text=args.text)
+                problems = gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
+                                tight=args.as_writer, page_text=page_text)
+                if not args.as_writer:
+                    # Reported, not failed: freshness is the writer's invariant, and a
+                    # branch that changes a verdict is stale by definition until the
+                    # writer measures master.
+                    artifact["stale"] = stale_records(artifact, committed)
                 artifact["ok"] = not problems
                 artifact["problems"] = problems
                 reference = (committed.get("compilers") or {}).get("rustc")
@@ -1725,7 +1965,7 @@ def main(argv=None):
                 page = f.read()
         except OSError as e:
             return report(False, ["%s: %s" % (args.page, e)], text=args.text)
-        problems = check(page, artifact, args.corpus, floor, args.page, args.floor)
+        problems = check(page, artifact, args.corpus, floor, args.page, args.floor, tight=args.as_writer)
         if problems:
             return report(False, problems, artifact, text=args.text)
         if args.mutate:
