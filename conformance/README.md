@@ -184,8 +184,10 @@ marks it `promote`, and the gate fails until the case is flipped to `pass` and
 `min_passed` is raised in the same commit. `refused_exempt` is the mirror image of
 that budget: a case the corpus declares `pass` that this build refuses lands in the
 refused tally, which no floor counts, so without a rule it would be born dead and
-the gate would stay green. Each entry names the case and the surface it waits on,
-and an entry whose case starts passing is stale and fails the gate.
+the gate would stay green. Each entry names the case, the code and the phrase it refuses with,
+and the surface it waits on, and the gate compares the code and the phrase against
+what the run produced, so a different refusal of an exempted case fails too; an
+entry whose case starts passing is stale and fails the gate.
 
 ## Running it
 
