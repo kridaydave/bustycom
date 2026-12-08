@@ -251,7 +251,7 @@ it:
 |---|---|---|
 | `*p` where `p: *const T` / `*mut T` | `E0133` | the load at the pointer's address |
 | `*p = v` | `E0133` | the store at that address |
-| `s.get_unchecked(i)` | `E0133` | the element's address, unchecked |
+| `s.get_unchecked(i)` | `E0133` | the element's address, with no bounds check at all |
 
 That is the whole of it, and it is the honest score: this compiler has no
 aliasing model, no provenance and no borrow checker to switch off, so an `unsafe`
@@ -265,19 +265,29 @@ mut` — is still refused by name, so nothing else is silently admitted.
 for a number, a `bool`, a struct or an enum is one word, an element is addressed by
 its own size, and `as` converts between a pointer and an integer, between
 pointers, and from a reference. Nothing else about a pointer is modelled:
-**pointer arithmetic (`p.add(n)`, `p.offset(n)`, `p + 1`) is refused by name**,
-because a bounded, provable model of it is not what this build has.
+**pointer arithmetic (`p.add(n)`, `p.offset(n)`, `p + 1`) has no implementation**,
+so it is rustc's `E0599` on a method that does not exist and `E0369` on the
+operators — a diagnostic, not a silent no-op, and not the `BUSTY002` this document
+would give a construct the compiler knows it lacks.
 
 ### 4.2 The method surface a real crate calls
 
 Built-in methods exist on the prelude types rather than through traits, because
 the traits (`Index`, `Iterator`, `Add`, `Clone`) are not in this build yet. The
 list is closed and named: `get`, `get_unchecked` and `len` on an array, a slice and
-a `Vec`; `unwrap_or`, `is_some` and `is_none` on an `Option`; `wrapping_add`,
-`wrapping_sub`, `wrapping_mul`, `wrapping_shl`, `wrapping_shr`, `wrapping_neg`,
-`checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `trailing_zeros` and
-`leading_zeros` on an integer. A method outside the list is rustc's `E0599`, which
-is what a missing built-in should look like.
+a `Vec`; `unwrap_or`, `is_some` and `is_none` on an `Option` and on the
+`Option<&T>` a `get` returns; `wrapping_add`, `wrapping_sub`, `wrapping_mul`,
+`wrapping_shl`, `wrapping_shr`, `wrapping_neg`, `checked_add`, `checked_sub`,
+`checked_mul`, `checked_div`, `trailing_zeros` and `leading_zeros` on an integer,
+beside the `&`, `|`, `^`, `<<` and `>>` operators. A method outside the list is
+rustc's `E0599`, which is what a missing built-in should look like.
+
+Two limits are worth stating because a reader will meet them. An `Option<&T>` has
+no spelling and no pattern: it can be read with `unwrap_or`/`is_some`/`is_none`, but
+`match s.get(i)` is refused, because `Option` is a built-in type here and not a
+type a source can name. And a shift's count wraps — `1u8 << 8` is `1` — where rustc
+leaves it undefined behaviour; a *constant* count at or past the width is refused
+under `arithmetic_overflow`, which is where the two compilers agree.
 
 The rule behind that table is one line: **where the compiler is weaker than rustc
 it must refuse, because a false rejection breaks a build and a false acceptance

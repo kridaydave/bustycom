@@ -182,6 +182,9 @@ impl Code {
     /// have no conversion.
     pub const INVALID_DEREF: Code = Code("E0614");
     pub const INVALID_CAST: Code = Code("E0605");
+    /// A cast from a reference to a number, which rustc asks to be written
+    /// through a raw pointer first (`&v as *const T as usize`).
+    pub const CAST_REF_TO_INT: Code = Code("E0606");
     /// `break`/`continue` with no enclosing loop.
     pub const BREAK_OUTSIDE_LOOP: Code = Code("E0268");
     /// An `if` with no `else` where the `then` arm's type is not `()`.

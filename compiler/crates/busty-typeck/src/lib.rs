@@ -700,14 +700,15 @@ fn shift_pat(pattern: &mut TPat) {
 fn castable(from: Ty, to: Ty) -> bool {
     match (from, to) {
         (a, b) if a.is_numeric() && b.is_numeric() => true,
-        (Ty::Bool, Ty::Int(_) | Ty::Float(_)) => true,
+        // rustc takes `bool` to an integer and nowhere else: `true as f64` is
+        // E0605 and `p as bool` is E0054.
+        (Ty::Bool, Ty::Int(_)) => true,
         (Ty::Int(_) | Ty::IntVar(_), Ty::RawPtr { .. }) => true,
-        (Ty::RawPtr { .. }, Ty::Int(_) | Ty::Bool) => true,
+        (Ty::RawPtr { .. }, Ty::Int(_)) => true,
         (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
-        // A reference to a number is its address, so it casts to a raw pointer
-        // and to an integer the way one does.
+        // A reference is an address, but rustc still asks for the pointer to be
+        // named first: `&v as usize` is E0606 and `&v as *const T` is not.
         (Ty::PrimRef { .. }, Ty::RawPtr { .. }) => true,
-        (Ty::PrimRef { .. }, Ty::Int(_)) => true,
         _ => false,
     }
 }
@@ -951,6 +952,12 @@ struct Checker<'a> {
     generic: Vec<(Option<Ty>, Span)>,
     vars: Vec<VarCell>,
     locals: Vec<LocalDecl>,
+    /// Whether a borrow of a literal (`&0`) is admitted here. rustc gives a
+    /// temporary its statement's life; this build has no lifetime, so the slot the
+    /// literal is materialised in exists only as a call argument — the one place a
+    /// reference cannot outlive it (`unwrap_or(&0)`). Everywhere else the borrow of
+    /// a temporary is refused by name, as it always was.
+    temp_ref_ok: bool,
     /// How many `unsafe` blocks this body is nested in. Inside one, a raw-pointer
     /// read or write and a call to an `unsafe` method are admitted; outside, they
     /// are rustc's E0133. The block is a scope and nothing else: it changes what
@@ -1169,6 +1176,7 @@ pub fn check_body(
         no_move: false,
         created_closures: Vec::new(),
         unsafe_depth: 0,
+        temp_ref_ok: false,
     };
     let params = checker.declare_params(&sig, params);
     let block = match checker.check_block(ast, Some(sig.ret), item_span) {
@@ -2272,20 +2280,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn ty_of_ref(&mut self, of: &TySrc, span: Span) -> Option<DefId> {
-        match self.ty_of(of, span) {
-            Some(Ty::Adt(def)) => Some(def),
-            Some(other) => {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!("a reference to `{}` (only a reference to a struct or an enum is a type here)", other.name()),
-                );
-                None
-            }
-            None => None,
-        }
-    }
 
     /// rustc's phrasing for an arithmetic operand error, which differs per
     /// operator: `add X to Y`, `subtract X from Y`, `multiply X by Y`,
@@ -2349,6 +2343,8 @@ impl<'a> Checker<'a> {
                 settled
             }
             (BinOp::And | BinOp::Or, Ty::Bool, Ty::Bool) => Ty::Bool,
+            // rustc implements the three bit operators for `bool` as well.
+            (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, Ty::Bool, Ty::Bool) => Ty::Bool,
             (BinOp::And | BinOp::Or, Ty::Bool, _) | (BinOp::And | BinOp::Or, _, _) => {
                 // rustc types both sides of `&&`/`||` as `bool`, and a non-bool
                 // operand is E0308, not an operator that does not apply.
@@ -2803,14 +2799,23 @@ impl<'a> Checker<'a> {
             // A closure written as the argument to a `Fn(..)`-bounded parameter is
             // checked against that bound, which is where its parameter types and
             // its return type come from.
+            let saved = self.temp_ref_ok;
+            self.temp_ref_ok = true;
             let found = match (&arg.kind, hints.get(index).and_then(|hint| hint.as_ref())) {
                 (ExprKind::Closure { params, body, by_move, ret }, Some(hint)) => {
-                    let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(hint))?;
-                    let ty = self.expect(arg.span, closure.ty, Some(param))?;
-                    TExpr { ty, ..closure }
+                    let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(hint));
+                    match closure {
+                        Ok(closure) => {
+                            let ty = self.expect(arg.span, closure.ty, Some(param))?;
+                            Ok(TExpr { ty, ..closure })
+                        }
+                        Err(()) => Err(()),
+                    }
                 }
-                _ => self.check_expr(arg, Some(param))?,
+                _ => self.check_expr(arg, Some(param)),
             };
+            self.temp_ref_ok = saved;
+            let found = found?;
             let found = self.coerce(span, param, found)?;
             // A `Fn(..)` bound's signature is the expected signature of the value
             // passed to it, so a closure *named* as the argument — `let h = || 7;
@@ -3501,12 +3506,22 @@ impl<'a> Checker<'a> {
                     _ => {}
                 }
             }
-            Ty::Option { .. } => {
+            Ty::Option { elem } => {
                 if let ("is_some" | "is_none", 0) = (name, args.len()) {
                     return Ok(TExpr {
                         ty: Ty::Bool,
                         span,
                         kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                    });
+                }
+                if let ("unwrap_or", 1) = (name, args.len()) {
+                    let elem_ty = elem.ty();
+                    let default = self.check_expr(&args[0], Some(elem_ty))?;
+                    let default = self.coerce(span, elem_ty, default)?;
+                    return Ok(TExpr {
+                        ty: elem_ty,
+                        span,
+                        kind: TExprKind::UnwrapOr { value: Box::new(receiver_expr), default: Box::new(default) },
                     });
                 }
             }
@@ -4597,6 +4612,7 @@ impl<'a> Checker<'a> {
             // An `unsafe` block does not reach inside a closure: the closure is a
             // body of its own, and rustc asks it for its own `unsafe`.
             unsafe_depth: 0,
+            temp_ref_ok: false,
         };
         // The environment, then the closure's own parameters.
         sub.locals.push(LocalDecl {
@@ -5991,23 +6007,43 @@ impl<'a> Checker<'a> {
                 };
                 let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
                 if !castable(from, to) {
-                    self.diags.error(
-                        Code::INVALID_CAST,
-                        span,
-                        format!("non-primitive cast: `{}` as `{}`", self.shown(from), self.shown(to)),
-                    );
+                    let (code, message) = match (from, to) {
+                        // rustc names these two with E0606 rather than E0605:
+                        // a cast that has no primitive target at all is E0605.
+                        (Ty::Bool, Ty::Float(_)) => (
+                            Code::CAST_REF_TO_INT,
+                            format!("casting `{}` as `{}` is invalid", self.shown(from), self.shown(to)),
+                        ),
+                        (Ty::PrimRef { .. }, Ty::Int(_)) => (
+                            Code::CAST_REF_TO_INT,
+                            format!(
+                                "casting `{}` as `{}` is invalid: a reference goes to a pointer first (`&v as *const _ as {}`)",
+                                self.shown(from),
+                                self.shown(to),
+                                self.shown(to)
+                            ),
+                        ),
+                        _ => (
+                            Code::INVALID_CAST,
+                            format!("non-primitive cast: `{}` as `{}`", self.shown(from), self.shown(to)),
+                        ),
+                    };
+                    self.diags.error(code, span, message);
                     return Err(());
                 }
                 (to, TExprKind::Cast { value: Box::new(value), to })
             }
             ExprKind::DerefAssign { place, value } => {
                 let ptr = self.check_expr(place, None)?;
-                let (elem, mutable) = match self.representative(ptr.ty) {
+                let (elem_ty, mutable) = match self.representative(ptr.ty) {
                     Ty::RawPtr { elem, mutable } => {
                         self.require_unsafe(span, "a write through a raw pointer")?;
-                        (elem, mutable)
+                        (elem.ty(), mutable)
                     }
-                    Ty::PrimRef { elem, mutable } => (elem, mutable),
+                    Ty::PrimRef { elem, mutable } => (elem.ty(), mutable),
+                    // `*r = v` through a `&mut Struct`: the same store a field
+                    // write is, one projection further in.
+                    Ty::Ref { def, mutable } => (Ty::Adt(def), mutable),
                     other => {
                         self.diags.error(
                             Code::INVALID_DEREF,
@@ -6025,7 +6061,6 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 }
-                let elem_ty = elem.ty();
                 let value = self.check_expr(value, Some(elem_ty))?;
                 let value = self.coerce(span, elem_ty, value)?;
                 (Ty::Unit, TExprKind::DerefAssign { ptr: Box::new(ptr), value: Box::new(value) })
@@ -6303,7 +6338,9 @@ impl<'a> Checker<'a> {
                     // and borrows that. A literal has a type and no place, so this
                     // build gives it one slot of its own. Every other temporary is
                     // still refused by name.
-                    if matches!(inner.kind, ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_)) {
+                    if self.temp_ref_ok
+                        && matches!(inner.kind, ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_))
+                    {
                         let value = self.check_expr(inner, None)?;
                         let referent = self.representative(value.ty);
                         let Some(elem) = ElemTy::of(referent) else {
@@ -7085,6 +7122,10 @@ impl Finalize<'_> {
             // for a float.
             Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
+            Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
+            Ty::RawPtr { elem, mutable } => Ty::RawPtr { elem: self.resolve_elem(elem), mutable },
+            Ty::OptRef { elem, mutable } => Ty::OptRef { elem: self.resolve_elem(elem), mutable },
+            Ty::Option { elem } => Ty::Option { elem: self.resolve_elem(elem) },
             Ty::IntVar(_) => Ty::Int(IntTy::I32),
             Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
             Ty::GenVar(index) => {
@@ -7603,6 +7644,20 @@ impl Finalize<'_> {
                                 };
                                 if out_of_range {
                                     let message = format!("this arithmetic operation will overflow `{}`", int.name());
+                                    self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
+                                }
+                            }
+                            BinOp::Shl | BinOp::Shr => {
+                                let Ty::Int(int) = expr.ty else { unreachable!() };
+                                // rustc refuses a constant shift at or past the
+                                // width (`6u8 << 9`) as arithmetic_overflow; this
+                                // build wraps the count instead, so the refusal is
+                                // the only place the two agree.
+                                if rhs >= i128::from(int.bits()) || rhs < 0 {
+                                    let message = format!(
+                                        "this arithmetic operation will overflow `{}`: a shift by {rhs}",
+                                        int.name()
+                                    );
                                     self.lint(self.lints.arithmetic_overflow, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                                 }
                             }

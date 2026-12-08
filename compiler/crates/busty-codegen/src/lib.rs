@@ -1288,27 +1288,28 @@ impl LlvmBackend {
                     Rvalue::ElementGet { base, index, checked } => {
                         let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
                         let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
-                        let inside = temps.next();
-                        ir.push_str(&format!("  %{inside} = icmp ult i64 {index_value}, {len}\n"));
-                        // An index that missed is replaced by the first element's,
-                        // so the address computed is always one the buffer has and
-                        // only the tag says whether it is the caller's.
-                        let safe = temps.next();
-                        ir.push_str(&format!(
-                            "  %{safe} = select i1 %{inside}, i64 {index_value}, i64 0\n"
-                        ));
-                        let address = temps.next();
                         let element_ty = item.llvm(elem);
-                        match element_ty == "void" {
-                            true => ir.push_str(&format!(
-                                "  %{address} = getelementptr inbounds i8, ptr {data}, i64 0\n"
-                            )),
-                            false => ir.push_str(&format!(
-                                "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 %{safe}\n"
-                            )),
-                        }
+                        let address = temps.next();
                         match checked {
                             true => {
+                                let inside = temps.next();
+                                ir.push_str(&format!("  %{inside} = icmp ult i64 {index_value}, {len}\n"));
+                                // An index that missed is replaced by the first
+                                // element's, so the address computed is always one
+                                // the buffer has and only the tag says whether it is
+                                // the caller's.
+                                let safe = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{safe} = select i1 %{inside}, i64 {index_value}, i64 0\n"
+                                ));
+                                match element_ty == "void" {
+                                    true => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds i8, ptr {data}, i64 0\n"
+                                    )),
+                                    false => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 %{safe}\n"
+                                    )),
+                                }
                                 let tagged = temps.next();
                                 ir.push_str(&format!(
                                     "  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{inside}, 0\n"
@@ -1320,6 +1321,17 @@ impl LlvmBackend {
                                 ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
                             }
                             false => {
+                                // `get_unchecked`: the caller promised the index is in
+                                // bounds, so there is no compare and no clamp — the
+                                // address is the index's own, as in rustc.
+                                match element_ty == "void" {
+                                    true => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds i8, ptr {data}, i64 0\n"
+                                    )),
+                                    false => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 {index_value}\n"
+                                    )),
+                                }
                                 ir.push_str(&format!("  store ptr %{address}, ptr %l{}\n", dest.0));
                             }
                         }
@@ -2245,21 +2257,13 @@ fn int_method(
         }
         IntMethod::CheckedDiv => {
             let arg = typed_arg.ok_or_else(|| "a checked division with no divisor".to_owned())?;
-            // A zero divisor is the case no machine instruction reports, so it is
-            // tested first and the division is given 1 in its place: the quotient
-            // of an empty option is never read.
+            // Two divisions have no quotient: by zero, and — signed — `MIN / -1`.
+            // Neither can be asked of the hardware without a trap, so both are
+            // tested first and the divisor is replaced by 1: the quotient of an
+            // empty option is never read, and nothing here can fault.
             let zero = temps.next();
             ir.push_str(&format!("  %{zero} = icmp eq {llvm_ty} {arg}, 0\n"));
-            let divisor = temps.next();
-            ir.push_str(&format!("  %{divisor} = select i1 %{zero}, {llvm_ty} 1, {llvm_ty} {arg}\n"));
-            let quotient = temps.next();
-            let step = match int.signed() {
-                true => "sdiv",
-                false => "udiv",
-            };
-            ir.push_str(&format!("  %{quotient} = {step} {llvm_ty} {value}, %{divisor}\n"));
             let empty = match int.signed() {
-                // `iN::MIN / -1` overflows the only way division can.
                 true => {
                     let neg_one = temps.next();
                     ir.push_str(&format!("  %{neg_one} = icmp eq {llvm_ty} {arg}, -1\n"));
@@ -2276,6 +2280,14 @@ fn int_method(
                 }
                 false => zero,
             };
+            let divisor = temps.next();
+            ir.push_str(&format!("  %{divisor} = select i1 %{empty}, {llvm_ty} 1, {llvm_ty} {arg}\n"));
+            let quotient = temps.next();
+            let step = match int.signed() {
+                true => "sdiv",
+                false => "udiv",
+            };
+            ir.push_str(&format!("  %{quotient} = {step} {llvm_ty} {value}, %{divisor}\n"));
             let ok = temps.next();
             ir.push_str(&format!("  %{ok} = xor i1 %{empty}, true\n"));
             wrap_option(temps, ir, &llvm_ty, &ok, &quotient)
@@ -2410,27 +2422,36 @@ fn binary_op(
         BinOp::BitOr => "or",
         BinOp::BitXor => "xor",
         BinOp::Shl | BinOp::Shr => {
-            let count = match rhs_ty == lhs_ty {
-                true => rhs,
-                false => {
+            // The count is converted to the value's width when the widths differ —
+            // `u8 << u32` is ordinary Rust — and is left alone when they agree,
+            // since a signedness-only difference needs no conversion and a
+            // same-width one (`sext i8 to i8`) is not an instruction.
+            let count = match rhs_ty {
+                Ty::Int(int) if int.bits() != lhs_bits => {
                     let temp = temps.next();
-                    let (op, from) = match rhs_ty {
-                        Ty::Int(int) if int.bits() > lhs_bits => ("trunc", format!("i{}", int.bits())),
-                        Ty::Int(int) => {
+                    let (op, from) = match int.bits() > lhs_bits {
+                        true => ("trunc", format!("i{}", int.bits())),
+                        false => {
                             let op = match int.signed() {
                                 true => "sext",
                                 false => "zext",
                             };
                             (op, format!("i{}", int.bits()))
                         }
-                        other => {
-                            return Err(format!("a shift by a `{}`", other.name()));
-                        }
                     };
                     ir.push_str(&format!("  %{temp} = {op} {from} {rhs} to {ty}\n"));
                     format!("%{temp}")
                 }
+                Ty::Int(_) => rhs,
+                other => return Err(format!("a shift by a `{}`", other.name())),
             };
+            // rustc leaves a shift at or past the width as undefined behaviour and
+            // LLVM makes it poison; this build says its arithmetic wraps, so the
+            // count wraps too and `1u8 << 8` is `1`. A constant one is refused at
+            // the checkout, exactly where rustc's `arithmetic_overflow` fires.
+            let masked = temps.next();
+            ir.push_str(&format!("  %{masked} = and {ty} {count}, {}\n", lhs_bits - 1));
+            let count = format!("%{masked}");
             let step = match (op, signed) {
                 (BinOp::Shr, true) => "ashr",
                 (BinOp::Shr, false) => "lshr",
