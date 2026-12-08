@@ -101,6 +101,9 @@ pub mod def_kind {
     pub const MOD: u8 = 7;
     /// A `trait` declaration: a type-namespace name, so a `use` can import it.
     pub const TRAIT: u8 = 8;
+    /// A module-level `const` or `static`: a value with a declared type whose
+    /// initialiser is expanded where it is read.
+    pub const CONST: u8 = 9;
 }
 
 /// A standard-library routine this build declares but does not compile: its
@@ -425,6 +428,8 @@ impl FloatTy {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ElemTy {
     Bool,
+    /// `char`: a Unicode scalar value, four bytes wide and stored as a `u32`.
+    Char,
     Int(IntTy),
     Float(FloatTy),
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
@@ -443,6 +448,7 @@ impl ElemTy {
     pub fn of(ty: Ty) -> Option<ElemTy> {
         match ty {
             Ty::Bool => Some(ElemTy::Bool),
+            Ty::Char => Some(ElemTy::Char),
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
@@ -455,6 +461,7 @@ impl ElemTy {
     pub fn ty(self) -> Ty {
         match self {
             ElemTy::Bool => Ty::Bool,
+            ElemTy::Char => Ty::Char,
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
@@ -497,6 +504,10 @@ impl ElemTy {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Bool,
+    /// `char`: one Unicode scalar value. Its layout is a `u32` and it is never
+    /// negative; equality and ordering are the operations it has here, and
+    /// arithmetic and a cast to an integer are refused by name.
+    Char,
     Int(IntTy),
     Float(FloatTy),
     Unit,
@@ -590,6 +601,7 @@ impl Ty {
     pub fn name(self) -> String {
         match self {
             Ty::Bool => "bool".to_owned(),
+            Ty::Char => "char".to_owned(),
             Ty::Int(int) => int.name().to_owned(),
             Ty::Float(float) => float.name().to_owned(),
             Ty::Unit => "()".to_owned(),
