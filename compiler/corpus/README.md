@@ -653,9 +653,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`E0277`), and `T: Sub` reaches `Super`'s associated type through it, which is
   what makes the sealed pattern — `trait Sealed: Copy { type Buffer; }` behind a
   private module, `trait Integer: private::Sealed` in front — writable. Those
-  obligations are checked once the whole crate is read, so the block that answers
-  one may be written above or below the block that owes it. Four divergences
-  follow.
+  obligations are checked once the whole crate is read, so the `impl` that answers
+  one may be written above or below the impl that owes it — unless the block that
+  owes it binds nothing of its own and *names* a type from another impl's binding,
+  which is the order refused below. Six divergences follow.
   - **A generic body is checked at each instantiation, not at its definition**, so
     `T::Buffer` there is the type the instantiation's impl binds. A body that is
     only ever instantiated with a type whose binding supports the operation
@@ -670,30 +671,40 @@ because they are runtime behaviour this layer deliberately does not implement:
     no `Copy` trait to consult; refusing them would refuse `trait Sealed: Copy` and
     every generic item a published crate writes. What a `Copy` bound promises is
     enforced where it is testable here — a body that copies a value which owns
-    something is refused by the move rules at the instantiation. The one place a
-    marker is read rather than let by is coherence, where the name is recorded on
-    the parameter and decides two impls for a subject that is the parameter itself:
-    `impl<T: Copy> Show for T` beside `impl Show for A` is accepted when `A` owns a
-    buffer (`String`, `Vec`, `Box`) and is `E0119` when `A` is a plain struct, while
-    `impl<T> Show for T` beside it is `E0119` either way. A marker that meets
-    *another* impl's parameter is a conflict rather than a distinction: nothing here
-    proves the type that parameter stands for is not one the marker admits, so the
-    pair is refused where rustc may accept it (`impl<A, B: Copy> Show for
-    Pair<A, B>` beside `impl<X> Show for Pair<X, X>` is `E0119` in both).
-  - **`'static` on an associated type is checked, not assumed.** It holds exactly
-    when the binding carries no borrow, and the check walks the binding's fields for
-    a reference: a reference binding is refused by name, and a struct holding one is
-    `E0277` on the binding. A `struct S { r: &i64 }` is itself accepted here (rustc's
-    `E0106`), which is why the bound cannot be waved through. The walk stops only at
-    a type that contains itself, which it detects, so depth is not a limit; a
-    binding that is a parameter is refused (`E0277` here, rustc's `E0310`), because
-    what the argument carries is not in the template the walk reads.
+    something is refused by the move rules at the instantiation. A marker is read
+    in two places, and nowhere else: coherence, where the name is recorded on the
+    parameter and decides two impls for a subject that is the parameter itself, and
+    the candidate query that a method call and an associated-type binding run
+    through (`bounds_hold`). What a marker decides there is a type's *shape*, since
+    this build has no `Copy` impl to read: a type that owns nothing satisfies
+    `Copy`, whether or not the crate that declares it writes `impl Copy` — so
+    `impl<T: Copy> Show for T` beside `impl Show for Owned` is accepted when
+    `Owned` holds a `String`, `Vec` or `Box`, and `E0119` when the local type owns
+    nothing, which is the pair rustc accepts and this build refuses. Working the
+    other way, `impl<T> Show for T` beside `impl Show for A` is `E0119` in both
+    compilers. A marker that meets *another* impl's parameter is a conflict rather
+    than a distinction: nothing here proves the type that parameter stands for is
+    not one the marker admits, so `impl<A, B: Copy> Show for Pair<A, B>` beside
+    `impl<X> Show for Pair<X, X>` is `E0119` in both compilers, and a pair rustc
+    rules apart this way it may refuse.
+  - **`'static` on an associated type is checked, not assumed.** The check walks the
+    binding's fields for a reference, and stops only at a type that contains itself.
+    A struct holding one is `E0277` on the binding; a binding that *is* a reference
+    is refused by name (`conformance/corpus/items/assoc_type_static_refused.rs`),
+    including `&'static i64`, which keeps the promise rustc reads but is a lifetime
+    this build cannot name; and a binding that is a parameter is `E0277` here
+    (rustc's `E0310`), because what the argument carries is not in the template the
+    walk reads. A `struct S { r: &i64 }` is itself accepted here (rustc's
+    `E0106`), which is why the bound cannot be waved through.
   - **An impl's associated types are read where the block is read.** `impl
     private::Sealed for u8 { type Buffer = Buf; }` may be written above or below the
     `impl Encode for u8` whose method signature names `Self::Buffer`, but an impl
     that *binds nothing* names a type from another impl, and that one has to be
     written first: `conformance/corpus/items/assoc_type_binding_later.rs` is the
     order this build refuses by name (`BUSTY002`), where rustc accepts either.
+    `Self::Buffer` reads the trait the block implements and its supertraits first,
+    so a type that implements two traits declaring one name is ambiguous only when
+    the block's own chain is (`conformance/corpus/items/assoc_type_self_signature.rs`).
   - Generic associated types (`type Buffer<T>;`,
     `conformance/corpus/items/assoc_type_gat.rs`), associated-type defaults
     (`type Buffer = i64;`, which rustc refuses as unstable) and an associated type
@@ -701,6 +712,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     type is an associated type** (`struct Holder<T: Sealed> { b: T::Buffer }`,
     `conformance/corpus/items/assoc_type_field.rs`): its layout exists only at an
     instantiation and this build reads a template's field types once.
+  - **A supertrait has to be a trait.** `trait Sealed: Copy` is accepted because a
+    marker is; `trait Sealed: private::Sealed` resolves; `trait Sealed: Send + Sync +
+    'static` is refused by name (`BUSTY002`), because `'static` in the supertrait
+    position is a lifetime bound and this build has no lifetimes, where rustc accepts
+    it.
   - A bound on an associated type resolves a trait by path, so `type Buffer:
     private::Show;` works. A marker is read by name: bare (`T: Copy`) and by its
     `std::marker` or `core::marker` path, matched as written: a name a `use`

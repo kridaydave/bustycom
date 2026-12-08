@@ -1759,17 +1759,40 @@ impl Resolution {
     /// applies to `Wrap<X>` only where `X: Show` — and they are followed down the
     /// argument the parameter took.
     pub fn implements(&self, ty: Ty, trait_def: DefId) -> bool {
+        self.implements_from(ty, trait_def, &[])
+    }
+
+    /// The same question with the parameter bounds of the impl that is asking in
+    /// hand: a generic impl answers an obligation on a parameter-shaped subject by
+    /// carrying it back to the bounds its caller already wrote. `impl<T: Sealed>
+    /// Sealed for Wrap<T>` answers `Wrap<T>: Sealed` for `impl<T: Sealed> Enc for
+    /// Wrap<T>`, because `T: Sealed` is on both sides — and only then.
+    pub fn implements_from(&self, ty: Ty, trait_def: DefId, own: &[GenericParam]) -> bool {
         let ty = ty_matched(self, ty);
         self.impls.iter().any(|header| {
             if header.trait_def != Some(trait_def) {
                 return false;
             }
             let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
-            if !self.match_template(header.self_ty, ty, &mut binds) {
+            // The answering impl is generic over the subject: unifying its header
+            // with the open subject is the direction that records what its own
+            // parameters stand for, so both directions are tried.
+            if !self.match_template(header.self_ty, ty, &mut binds)
+                && !self.match_template(ty, header.self_ty, &mut binds)
+            {
                 return false;
             }
             header.params.iter().enumerate().all(|(index, param)| {
                 let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
+                // An argument that is the asking impl's own parameter is answered by
+                // its header, through the supertrait chain.
+                if let Ty::Param(open) = arg {
+                    if own.get(open as usize).is_some_and(|mine| {
+                        param.bounds.iter().all(|bound| mine.bounds.iter().any(|declared| self.implies(*declared, *bound)))
+                    }) {
+                        return true;
+                    }
+                }
                 param.bounds.iter().all(|bound| self.bound_holds(arg, *bound))
             })
         })
@@ -4632,8 +4655,9 @@ fn generic_params(
                 // `T: 'static` is a promise about what an instantiation may
                 // borrow, and this build tracks no lifetimes: a parameter can be
                 // instantiated with a reference, so the bound cannot be checked and
-                // is refused by name. On an associated type it is accepted, because
-                // no binding this build accepts holds a borrow.
+                // is refused by name. On an associated type it is checked — the
+                // binding is walked for a borrow, since a reference field is
+                // accepted here (`struct S { r: &i64 }`, rustc's `E0106`).
                 BoundTree::Static => {
                     refusal(diags, param.span, "the lifetime bound `'static` on a type parameter");
                     return None;
@@ -4771,11 +4795,20 @@ fn assoc_type_of(
             diags.error(Code::SELF_OUTSIDE_IMPL, span, format!("can't use `Self` outside of an impl or trait: {what}"));
             return None;
         };
-        // In an `impl`, the binding may belong to another block of the same type:
+        // The block's own trait answers first: `Self::Buffer` in `impl Enc for A`
+        // is the binding `Enc` (or a supertrait of it) declares, and another trait
+        // that happens to declare the same name — and that `A` also implements — is
+        // not this block's to read. rustc resolves through the block's trait here.
+        if let Some(trait_def) = scope.self_trait {
+            if let Some(declaring) = res.assoc_declaring(trait_def, name) {
+                return Some(res.projection(store, self_ty, declaring, name));
+            }
+        }
+        // Otherwise the binding may belong to another block of the same type:
         // `impl Encode for u8` binds nothing, and its `Self::Buffer` is the one
         // `impl Sealed for u8` gave. The impl that answers is the answer, and two
         // that answer differently are rustc's `E0223`.
-        if scope.self_trait.is_none() && res.is_closed(self_ty) {
+        if res.is_closed(self_ty) {
             let mut found = res.assoc_bindings(store, self_ty, None, name);
             match found.len() {
                 1 => return found.pop(),
@@ -6157,7 +6190,7 @@ fn register_impl(
                     );
                     return;
                 };
-                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: None, bindings: &bindings };
+                let scope = Scope { params: &params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings };
                 let Some(ty) = ty_of(
                     store,
                     res,
@@ -6374,7 +6407,7 @@ fn register_impl(
         // The method's parameter space is the impl's, so `Self` in its signature
         // and body is the impl's type.
         let method_params = res.params(impl_def).to_vec();
-        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: None, bindings: &bindings };
+        let method_scope = Scope { params: &method_params, self_ty: Some(self_ty), self_trait: trait_def, bindings: &bindings };
         let Some(sig) = signature_of(store, res, module, f, receiver_ty, &method_scope, span, diags) else { continue };
         res.generics.push((def, params.clone()));
         res.sigs.push((def, sig.clone()));
@@ -6534,7 +6567,7 @@ fn obligation_holds(res: &Resolution, subject: Ty, bound: DefId, own: &[GenericP
             }
         }
     }
-    res.implements(subject, bound)
+    res.implements_from(subject, bound, own)
 }
 
 /// The first parameter a type names, if it names one.
