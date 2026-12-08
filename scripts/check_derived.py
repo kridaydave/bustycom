@@ -76,6 +76,13 @@ RATCHETS = {
 CORPUS_FLOOR = "compiler/corpus/floor.tsv"
 CORPUS = "compiler/corpus"
 
+# The regions that have a writer on master: one job re-renders them, so a branch
+# never carries one and the gate allows them to move only with their renderer. Every
+# other region in the repository is rendered by whoever re-measures its data (the
+# compat inventory page, the budget block, the experiment pages), where carrying the
+# page beside its artifact is the only way the work can land at all.
+WRITER_REGIONS = ("conformance:scoreboard", "corpus:programs")
+
 # A rendered region: `<!-- name:key (rendered from A by B) -->` closes at
 # `<!-- /name:key -->`.
 REGION = re.compile(r"<!--\s*(/)?([a-z0-9-]+:[a-z0-9-]+)\b([^>]*)-->")
@@ -224,12 +231,15 @@ def judged(changes):
             moved = name not in before or before[name][2] != body
             if not moved:
                 continue
-            # A rendering may move with its *renderer* and never with its data. The
-            # renderer changing means the block must be carried or it no longer
-            # matches what the tree produces; the data changing is the writer's to
-            # render on master, and a branch that renders it instead is the copy two
-            # branches then conflict over — in the worst file of the census.
-            allowed = [producer] if producer else []
+            # A region with a writer on master may move with its *renderer* and never
+            # with its data: the renderer changing means the block must be carried or
+            # it no longer matches what the tree produces, while the data changing is
+            # the writer's to render, and a branch that renders it instead is the copy
+            # two branches then conflict over — in the worst file of the census. A
+            # region with no writer is the branch's to carry beside its artifact,
+            # because nothing else will.
+            writer_owned = name in WRITER_REGIONS
+            allowed = [producer] if writer_owned else [producer, source]
             if not produced_here(changes, allowed):
                 problems.append("%s line %d-%d is the rendered `%s` region, written by %s: a branch may carry it "
                                 "only when it changes %s, and this one does not. Edit the artifact it reads, or "
@@ -552,7 +562,8 @@ def _branch_files(clone, name, seed, legacy):
 def _branch_gates(clone, head):
     """The checks CI runs on one branch, run against the simulated branch itself."""
     problems = []
-    for argv in (["scripts/compiler_corpus.py", "--check", "--json"],
+    for argv in (["scripts/compiler_corpus.py", "--check"],
+                 ["scripts/compiler_corpus.py", "--mutate"],
                  ["scripts/check_derived.py", "--check", "--base", head]):
         done = run(["python3"] + argv, cwd=clone)
         try:
@@ -625,6 +636,12 @@ def _merged_state(clone):
 def mutate():
     """Every rule, fed the change it refuses and the change it must allow."""
     region = "<!-- sim:block (rendered from sim.json by scripts/sim_render.py) -->\nx\n<!-- /sim:block -->\n"
+    scoreboard_region = ("<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by "
+                         "scripts/conformance.py) -->\nx\n<!-- /conformance:scoreboard -->\n")
+    scoreboard_other = scoreboard_region.replace("\nx\n", "\ny\n")
+    compat_region = ("<!-- compat:tree (rendered from results/inventory.json by scripts/check_compat_claims.py) "
+                     "-->\nx\n<!-- /compat:tree -->\n")
+    compat_other = compat_region.replace("\nx\n", "\ny\n")
     other = "<!-- sim:block (rendered from sim.json by scripts/sim_render.py) -->\ny\n<!-- /sim:block -->\n"
     floor = json.dumps({"min_cases": 10, "min_passed": 9})
     cases = [
@@ -634,6 +651,12 @@ def mutate():
          {"README.md": {"base_text": region, "head_text": other},
           "scripts/sim_render.py": {"base_text": "x", "head_text": "y"}}),
         ("a rendered region removed", True, {"README.md": {"base_text": region, "head_text": "nothing\n"}}),
+        ("a writer-owned region carried with its source", True,
+         {"README.md": {"base_text": scoreboard_region, "head_text": scoreboard_other},
+          "conformance/scoreboard.json": {"base_text": "{}", "head_text": '{"a": 1}'}}),
+        ("a re-measured page carried with its artifact", False,
+         {"docs/compat-inventory.md": {"base_text": compat_region, "head_text": compat_other},
+          "results/inventory.json": {"base_text": "{}", "head_text": '{"a": 1}'}}),
         ("a region whose marker names no script", True,
          {"README.md": {"base_text": "<!-- sim:block -->\nx\n<!-- /sim:block -->\n",
                         "head_text": "<!-- sim:block -->\ny\n<!-- /sim:block -->\n"}}),

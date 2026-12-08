@@ -1229,7 +1229,7 @@ def render(artifact):
 # these and differ on the rest (`host`, `measured_at`, `run_s`, `notes`, the `gate`
 # block and this module's own `changed` key, which the writer adds and the committed
 # file may not have).
-MEASUREMENT = ("subject", "compilers", "totals", "categories", "cases")
+MEASUREMENT = ("tool", "interface", "subject", "compilers", "totals", "categories", "cases")
 
 
 def same_measurement(left, right):
@@ -1244,7 +1244,18 @@ def same_measurement(left, right):
     """
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
-    pick = lambda document: {key: document.get(key) for key in MEASUREMENT}
+
+    def pick(document):
+        taken = {key: document.get(key) for key in MEASUREMENT}
+        # `detail` is diagnostic prose and can name the scratch path a case built in,
+        # which is a property of the run: a case that reports one must not make the
+        # writer commit every hour on its account.
+        rows = taken.get("cases")
+        if isinstance(rows, list):
+            taken["cases"] = [{key: value for key, value in row.items() if key != "detail"}
+                              if isinstance(row, dict) else row for row in rows]
+        return taken
+
     return pick(left) == pick(right)
 
 

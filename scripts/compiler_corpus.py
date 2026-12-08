@@ -29,6 +29,11 @@ import os
 import re
 import sys
 
+try:  # 3.11+
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - the CI image is 3.12
+    tomllib = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 CORPUS = os.path.join(ROOT, "compiler", "corpus")
@@ -143,6 +148,19 @@ def check(page_text=None, table=None, tight=True):
         problems.append("%s states rows for %s, which %s does not hold"
                         % (label(TABLE, "compiler/corpus/programs.tsv"), ", ".join(missing),
                            label(BIN, "compiler/corpus/src/bin")))
+    manifest = os.path.join(CORPUS, "Cargo.toml")
+    if tomllib is not None:
+        try:
+            with open(manifest, "rb") as f:
+                document = tomllib.load(f)
+            document.get("bin")
+        except OSError as e:
+            raise NoSubject("%s cannot be read: %s" % (label(manifest, "compiler/corpus/Cargo.toml"), e))
+        except tomllib.TOMLDecodeError as e:
+            problems.append("%s does not parse (%s). Its `[[bin]]` blocks are `merge=union`, and union is "
+                            "correct only when each side appends at the end of the file: a block inserted "
+                            "between two others merges cleanly into TOML no cargo can read"
+                            % (label(manifest, "compiler/corpus/Cargo.toml"), e))
     if page_text is None:
         try:
             with open(PAGE, encoding="utf-8") as f:
@@ -188,6 +206,8 @@ def report(ok, problems, text, extra=None):
         print("ok" if ok else "not ok")
         for problem in problems:
             print("  " + problem)
+        for note in (extra or {}).get("stale") or []:
+            print("  stale: " + note)
     else:
         out = dict(extra or {})
         out.update({"ok": ok, "problems": problems})
@@ -231,13 +251,18 @@ def main(argv=None):
                 os.replace(tmp, PAGE)
                 return report(True, [], args.text, {"written": label(PAGE, "compiler/corpus/README.md")})
             return report(True, [], args.text, {"written": None})
-        problems = check(page, table, tight=args.mutate)
+        problems = check(page, table, tight=False)
         if problems:
             return report(False, problems, args.text)
         if args.mutate:
+            # The page a branch is judged on may be an hour behind its table, so the
+            # block the mutations are taken from is the one the writer would publish:
+            # otherwise every mutation "fails" only because the whole block is stale,
+            # which proves nothing about whether a number in it is gated.
+            current = page_with(page, render(table))
             tried = 0
             escaped = []
-            for old, new, mutated in mutations(page, table):
+            for old, new, mutated in mutations(current, table):
                 tried += 1
                 if not check(mutated, table, tight=True):
                     escaped.append("%s -> %s" % (old, new))

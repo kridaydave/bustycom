@@ -92,8 +92,10 @@ The table is rendered from `programs.tsv`, one row per program, which is the fil
 branch edits: adding a program adds its row there and leaves this page alone (the
 scheduled writer re-renders, `.github/workflows/derived-write.yml`). The table states
 no total — how many programs there are is what `src/bin` holds — and both the
-bijection and the rendering are checked: `scripts/compiler_corpus.py --check --mutate`
-for the rendering, the corpus test for the rows.
+bijection and the rendering are checked: `scripts/compiler_corpus.py --check` (and
+`--mutate`) for the rendering, the corpus test for the rows. On a branch the table
+above is one row behind `programs.tsv` until the writer next runs, and `--check` says
+so in `stale`.
 
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
@@ -1321,8 +1323,12 @@ in `refusals.tsv` that a real rustc build re-checks.
 
 ## Adding a case
 
-Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, its row in
-`programs.tsv`, and — if it prints — nothing else: the test finds it by name. No count
+Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry **at the end** of
+`Cargo.toml`, its row in `programs.tsv`, and — if it prints — nothing else: the test
+finds it by name. The end of the file matters: `Cargo.toml` merges by `union`, which
+is correct only when both branches append, and a block inserted between two others
+merges cleanly into TOML no cargo can read (`compiler_corpus.py --check` parses it and
+says so). No count
 moves (`compiler/corpus/floor.tsv` states minima and the writer raises them) and the
 table above is not yours to edit: the writer re-renders it from `programs.tsv` on
 master, and for up to an hour it is one row behind its file. A crate with modules adds a

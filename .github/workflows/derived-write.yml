@@ -62,7 +62,7 @@ jobs:
       - name: Raise the corpus floors to what the corpus holds
         # Counting files needs no compiler, so this half of the ratchet is raised from
         # the directory rather than from a measurement.
-        run: ./scripts/check_derived.py --raise-floors --json > floors.json
+        run: ./scripts/check_derived.py --raise-floors > floors.json
       - name: Measure master, write the scoreboard, its block and the rungs
         # `--as-writer` is the only thing that may pass `--write`. It raises both rungs
         # to what it measured and is then held to leaving no slack, so a red exit here

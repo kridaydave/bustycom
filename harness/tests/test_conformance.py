@@ -618,6 +618,17 @@ class GateTest(unittest.TestCase):
         for fragment in fragments:
             self.assertIn(fragment, joined, problems)
 
+    def test_the_measurement_fields_cover_the_artifact(self):
+        """A key added to the artifact later must not fall silently out of `changed`."""
+        with open(ARTIFACT, encoding="utf-8") as f:
+            artifact = json.load(f)
+        run_only = {"host", "measured_at", "run_s", "notes", "gate", "ok", "problems", "changed", "reference",
+                    "stale", "mutations_caught"}
+        unclassified = set(artifact) - set(conformance.MEASUREMENT) - run_only
+        self.assertEqual(unclassified, set(),
+                         "these artifact keys are neither compared by `same_measurement` nor named as a property "
+                         "of the run: %s" % sorted(unclassified))
+
     def test_a_restamped_artifact_is_not_a_change(self):
         """The writer runs hourly; restamping alone must not be a commit."""
         live = self.artifact([self.row("a")])
