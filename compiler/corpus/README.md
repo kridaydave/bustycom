@@ -116,8 +116,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     word after `::` is a path segment, and a word that opens a brace group's field
     list is a struct-literal label. A field shorthand (`P { x }`) is both a label
     and a use, so it keeps its label and has its value renamed
-    (`P { x: x__macro… }`); telling that brace from a block is the one place this
-    reads position and not grammar. Every *use* of a
+    (`P { x: x__macro… }`). Telling that brace from a block is the one place this
+    reads position and not grammar, so a brace whose head does not decide — a
+    struct literal whose path is a metavariable, `$ty { x }` — is refused by name
+    rather than resolved to one reading (`refusals/macro_ambiguous_shorthand.rs`).
+    Every *use* of a
     binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
     filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
     bound reads the earlier binding in its initialiser. The cost of the scheme is

@@ -953,6 +953,13 @@ class ArtifactTest(unittest.TestCase):
         problems = conformance.check(self.page(), artifact, floor=self.floor())
         self.assertTrue(any("exemptions" in problem for problem in problems), problems)
 
+    def test_a_published_refusal_exemption_that_moves_fails_the_check(self):
+        """Deleting `check`'s refusal-exemption comparison leaves this green, so it is the test."""
+        artifact = self.artifact()
+        artifact["gate"]["refused_exempt"] = ["conformance/corpus/slice/hello.rs"]
+        problems = conformance.check(self.page(), artifact, floor=self.floor())
+        self.assertTrue(any("refusal exemptions" in problem for problem in problems), problems)
+
     def test_a_pass_split_that_does_not_add_up_fails_the_check(self):
         artifact = self.artifact()
         artifact["totals"]["passed_behaviour"] += 1

@@ -1441,9 +1441,11 @@ def gate(artifact, committed, floor, floor_path=FLOOR):
     live_gate, recorded_gate = artifact.get("gate") or {}, committed.get("gate") or {}
     if live_gate != recorded_gate:
         floor_moved = ((live_gate.get("min_cases"), live_gate.get("min_passed"),
-                        sorted(map(str, live_gate.get("failed_exempt") or [])))
+                        sorted(map(str, live_gate.get("failed_exempt") or [])),
+                        sorted(map(str, live_gate.get("refused_exempt") or [])))
                        != (recorded_gate.get("min_cases"), recorded_gate.get("min_passed"),
-                           sorted(map(str, recorded_gate.get("failed_exempt") or []))))
+                           sorted(map(str, recorded_gate.get("failed_exempt") or [])),
+                           sorted(map(str, recorded_gate.get("refused_exempt") or []))))
         if floor_moved:
             problems.append("this run's floor is %r/%r with %d exemption(s) and the committed scoreboard's is "
                             "%r/%r with %d: re-run `--write` after the floor moved"

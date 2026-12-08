@@ -240,6 +240,9 @@ impl Definition {
             let mut renamed = Renamer::new(invocation);
             let mut scope = Vec::new();
             let transcriber = renamed.rewrite(&arm.transcriber, &mut scope, false);
+            if let Some(message) = renamed.refused {
+                return Err(Failure::Unsupported(message));
+            }
             let mut out = Vec::new();
             transcribe(&transcriber, &bindings, &mut out)?;
             return Ok(out.into_iter().collect());
@@ -879,16 +882,23 @@ fn token_matches(pattern: &TokenTree, found: &TokenTree) -> bool {
 struct Renamer {
     invocation: u64,
     fresh: usize,
+    /// A shape this walk cannot decide, reported by the caller as a refusal rather
+    /// than resolved to whichever reading happens to be cheaper.
+    refused: Option<String>,
 }
 
 /// Whether the brace group at `at` opens a struct literal's field list rather
-/// than a block. A brace that a block keyword or a closure's `|` governs opens a
-/// block; a brace that follows a path, or that sits where an operand goes (after
-/// `=`, `,`, `;` or an arm's `=>`), opens a struct literal's body. Everything in
-/// between — a path's segments, a call's arguments, a literal — belongs to the
-/// head either way and is stepped over, and a brace that closes a preceding
-/// statement ends the search the same way a `;` does.
-fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
+/// than a block: `Some(true)` for a field list, `Some(false)` for a block, and
+/// `None` when the tokens in front of the brace do not decide it.
+///
+/// A brace that a block keyword or a closure's `|` governs opens a block. A brace
+/// that follows a path, or that sits where an operand goes (after a lone `=`, `,`,
+/// `;` or an arm's `=>`), opens a struct literal's body. A path in between — a
+/// path's segments, a call's arguments, a literal — belongs to the head either way
+/// and is stepped over. Two heads decide nothing: a metavariable, which stands for
+/// tokens this cannot see, and an operator that is neither a lone `=` nor an
+/// operand boundary.
+fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> Option<bool> {
     let mut saw_path = false;
     let mut index = at;
     let mut steps = 0;
@@ -896,8 +906,9 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
         index = back;
         steps += 1;
         if steps > 256 {
-            return false;
+            return None;
         }
+        let joined = matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(p))) if p.spacing() == proc_macro2::Spacing::Joint);
         match items.get(back) {
             Some(Transcriber::Token(TokenTree::Ident(word))) => {
                 if matches!(
@@ -905,36 +916,81 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
                     "if" | "while" | "match" | "for" | "in" | "else" | "loop" | "fn" | "unsafe" | "impl" | "trait"
                         | "const" | "static"
                 ) {
-                    return false;
+                    return Some(false);
                 }
                 // `return P { x }` is a literal in an operand: the keyword opens an
                 // operand, not a block, so the path between it and the brace decides.
                 if matches!(word.to_string().as_str(), "return" | "yield" | "break" | "continue") {
-                    return saw_path;
+                    return Some(saw_path);
                 }
                 saw_path = true;
             }
             Some(Transcriber::Token(TokenTree::Punct(p))) => {
-                let arrow = p.as_char() == '>'
-                    && matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(equal))) if equal.as_char() == '=' && equal.spacing() == proc_macro2::Spacing::Joint);
+                let arrow = p.as_char() == '>' && joined && matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(equal))) if equal.as_char() == '=');
                 if arrow {
-                    return saw_path;
+                    return Some(saw_path);
                 }
+                // A `=` or a `|` that is the second half of `==`, `!=`, `<=`, `>=` or
+                // `||` belongs to an operator, so the head goes on: it is the
+                // operator, not an operand boundary or a closure bar.
+                let operator_tail = joined && matches!(p.as_char(), '=' | '|' | '&' | '<' | '>' | '!');
                 match p.as_char() {
-                    // A closure's body opens here, so a path in front of the bar is
-                    // the literal's and a bar with nothing in front of it is not.
-                    '|' | '=' | ',' | ';' => return saw_path,
+                    '=' | '|' if operator_tail => {}
+                    '|' | '=' | ',' | ';' => return Some(saw_path),
                     _ => {}
                 }
             }
             // A brace that closes a statement before this one ends the search.
-            Some(Transcriber::Group { delim: Delimiter::Brace, .. }) => return saw_path,
-            // A metavariable or a repetition stands for tokens this cannot see.
-            Some(Transcriber::Var(_)) | Some(Transcriber::Repeat { .. }) => return false,
+            Some(Transcriber::Group { delim: Delimiter::Brace, .. }) => return Some(saw_path),
+            // A metavariable or a repetition stands for tokens this cannot see, so
+            // one standing directly in front of the brace as its head is a question
+            // this cannot answer. One that follows an operator is an operand of the
+            // head — `if $x == $y { … }` — and the head itself is further back.
+            Some(Transcriber::Var(_)) | Some(Transcriber::Repeat { .. }) => {
+                let before = items.get(back.wrapping_sub(1));
+                let operand = match before {
+                    Some(Transcriber::Token(TokenTree::Punct(p))) => {
+                        matches!(p.as_char(), '=' | '!' | '<' | '>' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '^')
+                    }
+                    // `if $a < $b { … }`: the metavariable opens the condition, so
+                    // the keyword behind it is what governs the brace.
+                    Some(Transcriber::Token(TokenTree::Ident(word))) => matches!(
+                        word.to_string().as_str(),
+                        "if" | "while" | "match" | "for" | "in" | "else"
+                    ),
+                    _ => false,
+                };
+                if !operand {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
-    saw_path
+    Some(saw_path)
+}
+
+/// The name a lone field-list element uses, when it is one this expansion bound.
+/// Only a brace whose head left the question open needs this: the element could be
+/// a struct-literal shorthand (which must keep its label) or a block's tail
+/// expression (which must be renamed), and the tokens cannot say which.
+fn ambiguous_shorthand(items: &[Transcriber], scope: &[(String, String)]) -> Option<String> {
+    let mut at = 0usize;
+    while at < items.len() {
+        if let Transcriber::Token(TokenTree::Ident(name)) = &items[at] {
+            let starts = at == 0 || matches!(items.get(at - 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ',');
+            let ends = match items.get(at + 1) {
+                None => true,
+                Some(Transcriber::Token(TokenTree::Punct(p))) => p.as_char() == ',',
+                _ => false,
+            };
+            if starts && ends && scope.iter().any(|(written, _)| written == &name.to_string()) {
+                return Some(name.to_string());
+            }
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The name a `let` inside a repetition binds, if there is one.
@@ -975,7 +1031,7 @@ fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<Strin
 
 impl Renamer {
     fn new(invocation: u64) -> Renamer {
-        Renamer { invocation, fresh: 0 }
+        Renamer { invocation, fresh: 0, refused: None }
     }
 
     fn name(&mut self, written: &proc_macro2::Ident) -> proc_macro2::Ident {
@@ -1121,7 +1177,28 @@ impl Renamer {
                 }
                 Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
                     let mut inner = scope.clone();
-                    let rewritten = self.rewrite(inside, &mut inner, opens_a_struct_literal(items, at));
+                    let literal = match opens_a_struct_literal(items, at) {
+                        Some(literal) => literal,
+                        // The head does not decide the brace. If a name this
+                        // expansion bound sits alone in it, the two readings differ
+                        // and neither is safe to pick, so the shape is refused.
+                        None => match ambiguous_shorthand(inside, scope) {
+                            Some(name) => {
+                                self.refused.get_or_insert_with(|| {
+                                    format!(
+                                        "a brace holding `{name}` alone is not implemented in this build when the \
+                                         tokens in front of it do not say whether it is a struct literal's field \
+                                         list or a block, because the two readings rename different tokens; give the \
+                                         literal a path in front of the brace, write the field out as \
+                                         `{name}: {name}`, or bind a different name"
+                                    )
+                                });
+                                false
+                            }
+                            None => false,
+                        },
+                    };
+                    let rewritten = self.rewrite(inside, &mut inner, literal);
                     out.push(Transcriber::Group { delim: Delimiter::Brace, items: rewritten });
                     at += 1;
                 }
@@ -1226,6 +1303,26 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { () => {{ let x = P { n: 5 }; x.n }} }", "").unwrap(),
             "{ let x__macro0_1 = P { n : 5 } ; x__macro0_1 . n }"
+        );
+    }
+
+    #[test]
+    fn a_brace_the_head_cannot_decide_is_refused_not_picked() {
+        // The path in front of the brace is a metavariable, so nothing says whether
+        // this is a field list or a block, and the two readings rename differently.
+        let binds = definition("macro_rules! m { ($t:ident) => {{ let n = 1; $t { n } }} }");
+        let path: TokenStream = "P".parse().expect("a path");
+        match binds.expand(path.clone(), 0) {
+            Err(Failure::Unsupported(message)) => assert!(message.contains("`n`"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        // Writing the field out answers the question, and so does a path in front.
+        assert!(definition("macro_rules! m { ($t:ident) => {{ let n = 1; $t { n: n } }} }")
+            .expand(path, 0)
+            .is_ok());
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let n = 2; P { n } }} }", "").unwrap(),
+            "{ let n__macro0_1 = 2 ; P { n : n__macro0_1 } }"
         );
     }
 
