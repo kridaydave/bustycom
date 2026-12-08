@@ -1861,6 +1861,16 @@ mod tests {
     use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
 
+    /// What the shipped `core::fmt` prelude adds to the store, so a test that
+    /// counts the rows a *source* produced can say so: the module and its two
+    /// children, the four declarations, the one `impl` and its nine method bodies.
+    /// The item pass skips the method bodies (they are intrinsics, not programs),
+    /// so they are defs and bodies but not objects.
+    const PRELUDE_DEFS: u32 = 20;
+    const PRELUDE_BODIES: u32 = 9;
+    const PRELUDE_HIR: u32 = 29;
+    const PRELUDE_IMPLS: u32 = 1;
+
     struct DryLinker {
         called: usize,
         objects: usize,
@@ -2075,7 +2085,7 @@ mod tests {
         assert_eq!(s.items_checked, 1);
         assert_eq!(s.objects, 1, "one item, one object");
         let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies, counts.hir), (1, 1, 2), "a def, a body and its item row + statement");
+        assert_eq!((counts.defs, counts.bodies, counts.hir), (1 + PRELUDE_DEFS, 1 + PRELUDE_BODIES, 2 + PRELUDE_HIR), "a def, a body and its item row + statement, plus the prelude");
         assert_eq!(s.store.get_str(s.store.body_nodes(0).unwrap()[0].def), Some("hello"));
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file.
@@ -2103,7 +2113,7 @@ mod tests {
         // `main`'s and the `use` item's — one def per item — with one body per
         // function.
         let counts = s.store.counts();
-        assert_eq!((counts.defs, counts.bodies), (4, 2), "a def per item, a body per function");
+        assert_eq!((counts.defs, counts.bodies), (4 + PRELUDE_DEFS, 2 + PRELUDE_BODIES), "a def per item, a body per function, plus the prelude");
         assert_eq!(s.objects, 2, "one object per function, both linked");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2186,7 +2196,7 @@ mod tests {
             let first = first_error(&s);
             assert_eq!(first.code, Some(Code::UNSUPPORTED), "{body}");
             assert!(first.message.contains(named), "{body}: {}", first.message);
-            assert_eq!(s.store.counts().bodies, 1, "{body}: the function is a body in the store");
+            assert_eq!(s.store.counts().bodies, 1 + PRELUDE_BODIES, "{body}: the function is a body in the store, plus the prelude");
         }
     }
 
@@ -2311,8 +2321,8 @@ mod tests {
         let inv = inv_for(&path, "--emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        assert_eq!(s.store.counts().defs, 2, "a def for the struct and one for main");
-        assert_eq!(s.store.counts().bodies, 1, "only the function has a body");
+        assert_eq!(s.store.counts().defs, 2 + PRELUDE_DEFS, "a def for the struct and one for main, plus the prelude");
+        assert_eq!(s.store.counts().bodies, 1 + PRELUDE_BODIES, "only the function has a body, plus the prelude");
     }
 
     /// Every other struct shape is refused by name, so a promise about layout is
@@ -2392,9 +2402,9 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
         let counts = s.store.counts();
-        assert_eq!(counts.defs, 6, "two types, one impl, two methods and `main`");
-        assert_eq!(counts.bodies, 3, "two methods and `main`");
-        assert_eq!(counts.impls, 1, "the impl row the coherence pass reads");
+        assert_eq!(counts.defs, 6 + PRELUDE_DEFS, "two types, one impl, two methods and `main`, plus the prelude");
+        assert_eq!(counts.bodies, 3 + PRELUDE_BODIES, "two methods and `main`, plus the prelude");
+        assert_eq!(counts.impls, 1 + PRELUDE_IMPLS, "the impl row the coherence pass reads, plus the prelude's");
         assert_eq!(s.objects, 3, "one object per body");
     }
 
@@ -2420,7 +2430,7 @@ mod tests {
         let _ = compile(&inv, &mut s);
         let rows = s.memory_rows();
         assert!(rows.iter().any(|(name, bytes)| *name == "store" && *bytes > 0));
-        assert_eq!(s.store.counts().defs, 2);
+        assert_eq!(s.store.counts().defs, 2 + PRELUDE_DEFS);
     }
 
     /// A flag that asks for an artifact this build cannot write is refused, not
