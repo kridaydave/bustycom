@@ -5315,6 +5315,7 @@ mod tests {
             builtin: &[],
             drops: &drops,
             externs: &[],
+            instance_args: &[],
         };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%l0 = alloca { ptr, ptr }"), "a trait object is two words: {text}");
