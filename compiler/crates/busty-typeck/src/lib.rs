@@ -1496,10 +1496,11 @@ impl<'a> Checker<'a> {
         }
         let Some(index) = adt.field_index(0, field) else {
             // rustc autoderefs a user `Deref` for a field it cannot find on the
-            // wrapper; this build does not, so the surface is refused by name
-            // rather than reported as E0609 on a program rustc accepts.
-            if self.res.deref_impl(ty, false).is_some() {
-                refusal(self.diags, span, "a field read through a user `Deref`");
+            // wrapper; this build does not, so a field that is really out there
+            // is refused by name rather than reported as E0609 on a program rustc
+            // accepts. A name that exists nowhere keeps the E0609 it always had.
+            if self.deref_chain(ty).into_iter().any(|target| self.field_reaches(target, field)) {
+                refusal(self.diags, span, "a field access through a user `Deref`");
                 return Err(());
             }
             self.diags.error(
@@ -2959,23 +2960,18 @@ impl<'a> Checker<'a> {
                     // A second wrapper: rustc walks as many `Deref` levels as it
                     // needs, this build walks one. The name exists, so the surface
                     // is what is missing — E0599 would name a method rustc finds.
-                    for mutable in [false, true] {
-                        let Some(target) = self.res.deref_impl(base_ty, mutable).map(|row| row.target) else {
-                            continue;
-                        };
-                        for second in [false, true] {
-                            let Some(beyond) = self.res.deref_impl(target, second).map(|row| row.target) else {
-                                continue;
-                            };
-                            if matches!(self.applicable_method(beyond, name, span, true), Lookup::Found(..)) {
-                                refusal(
-                                    self.diags,
-                                    name_span,
-                                    "a second dereference level through a user `Deref` (a method two wrappers deep)",
-                                );
-                                return Err(());
-                            }
-                        }
+                    if self
+                        .deref_chain(base_ty)
+                        .into_iter()
+                        .skip(1)
+                        .any(|beyond| matches!(self.applicable_method(beyond, name, span, true), Lookup::Found(..)))
+                    {
+                        refusal(
+                            self.diags,
+                            name_span,
+                            "a second dereference level through a user `Deref` (a method two wrappers deep)",
+                        );
+                        return Err(());
                     }
                     self.diags.error(
                         Code::NO_METHOD,
@@ -3097,6 +3093,37 @@ impl<'a> Checker<'a> {
     /// One level of the `Deref`/`DerefMut` coercion: the call to the impl's method
     /// and the type it hands back a reference to. `None` when the type has no such
     /// impl, or when the method's return type is not a reference.
+    /// Whether a field of this name is declared on the type, through its variants.
+    fn field_reaches(&self, ty: Ty, field: &FieldName) -> bool {
+        let Some((def, _)) = self.decompose(ty) else { return false };
+        let Some(adt) = self.adt(def) else { return false };
+        adt.field_index(0, field).is_some()
+    }
+
+    /// The target one user `Deref` level in, when the impl is this type's own:
+    /// `deref_impl` matches by head, so a `W<i64>` would otherwise borrow the
+    /// target of an `impl Deref for W<M>`.
+    fn deref_target(&self, ty: Ty, mutable: bool) -> Option<Ty> {
+        let row = self.res.deref_impl(ty, mutable)?;
+        (row.self_ty == ty).then_some(row.target)
+    }
+
+    /// Every target reachable through user `Deref` impls, nearest first.
+    fn deref_chain(&self, ty: Ty) -> Vec<Ty> {
+        let mut chain = Vec::new();
+        let mut current = ty;
+        while chain.len() < 16 {
+            let next = self.deref_target(current, false).or_else(|| self.deref_target(current, true));
+            let Some(next) = next else { break };
+            if next == ty || chain.contains(&next) {
+                break;
+            }
+            chain.push(next);
+            current = next;
+        }
+        chain
+    }
+
     fn deref_call(&mut self, receiver: TExpr, base_ty: Ty, span: Span, mutable: bool) -> Option<(TExpr, Ty)> {
         let row = self.res.deref_impl(base_ty, mutable)?.clone();
         let name = match row.mutable {
@@ -4147,8 +4174,8 @@ impl<'a> Checker<'a> {
             };
             let Some(adt) = self.adt(def) else { return Err(()) };
             let Some(index) = adt.field_index(0, field) else {
-                if self.res.deref_impl(self.representative(ty), false).is_some() {
-                    refusal(self.diags, place.span, "a field read through a user `Deref`");
+                if self.deref_chain(self.representative(ty)).into_iter().any(|target| self.field_reaches(target, field)) {
+                    refusal(self.diags, place.span, "a field access through a user `Deref`");
                     return Err(());
                 }
                 self.diags.error(
