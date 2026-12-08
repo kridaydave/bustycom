@@ -275,6 +275,12 @@ impl Code {
     /// A trait bound a call site does not satisfy. rustc's code, and the one a
     /// bound is checked under at the instantiation that needs it.
     pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");
+    /// A `Self` whose size is unknown where rustc demands one: rustc's E0277,
+    /// "the size for values of type `Self` cannot be known at compilation time".
+    /// A `Self` inside an applied type reaches this rather than E0038, because
+    /// what fails is the type parameter's implicit `Sized` bound, not object
+    /// safety.
+    pub const SIZED_REQUIRED: Code = Code("E0277");
     /// A trait that cannot become a trait object: rustc's E0038, "the trait
     /// `X` cannot be made into an object". This build's table holds methods and
     /// nothing else, so every rule it enforces is rustc's own or narrower.

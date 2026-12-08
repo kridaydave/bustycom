@@ -1546,33 +1546,55 @@ impl Resolution {
     /// object is the same shape. What this build cannot do is *call* one — the
     /// value's size is unknown at the call — so that is refused there, where the
     /// call is written, and the entry it would have used stays in the table.
-    pub fn object_safety_violation(&self, store: &Store, def: DefId) -> Option<String> {
+    /// Why a trait cannot become an object, with the code rustc reports for it.
+    /// Object safety is E0038; a `Self` inside an applied type is the type
+    /// parameter's implicit `Sized` bound failing, which rustc reports as E0277.
+    pub fn object_safety_violation(&self, store: &Store, def: DefId) -> Option<(Code, String)> {
         let mut seen = Vec::new();
         self.object_safety_walk(store, def, &mut seen)
     }
 
-    fn object_safety_walk(&self, store: &Store, def: DefId, seen: &mut Vec<DefId>) -> Option<String> {
+    fn object_safety_walk(&self, store: &Store, def: DefId, seen: &mut Vec<DefId>) -> Option<(Code, String)> {
         if seen.contains(&def) {
             return None;
         }
         seen.push(def);
         let Some(declared) = self.trait_of(def) else {
-            return Some("a trait this crate does not declare".to_owned());
+            return Some((Code::OBJECT_UNSAFE, "a trait this crate does not declare".to_owned()));
         };
         for method in &declared.methods {
             if method.receiver.is_none() {
-                return Some(format!("associated function `{}` has no receiver to dispatch on", method.name));
-            }
-            if names_self(store, method.ret) || method.params.iter().any(|param| names_self(store, *param)) {
-                return Some(format!(
-                    "method `{}` names `Self` outside its receiver, which is a value of unknown size at a call through a trait object",
-                    method.name
+                return Some((
+                    Code::OBJECT_UNSAFE,
+                    format!("associated function `{}` has no receiver to dispatch on", method.name),
                 ));
+            }
+            let named = self
+                .self_naming(store, method.ret)
+                .or_else(|| method.params.iter().find_map(|param| self.self_naming(store, *param)));
+            if let Some(code) = named {
+                return Some(match code {
+                    Code::SIZED_REQUIRED => (
+                        code,
+                        format!(
+                            "method `{}` names `Self` inside an applied type, and the size for values of type `Self` cannot be known at compilation time",
+                            method.name
+                        ),
+                    ),
+                    _ => (
+                        code,
+                        format!(
+                            "method `{}` names `Self` outside its receiver, which is a value of unknown size at a call through a trait object",
+                            method.name
+                        ),
+                    ),
+                });
             }
         }
         if let Some((name, _, _)) = declared.consts.first() {
-            return Some(format!(
-                "it declares the associated constant `{name}`, and a table of methods has no slot for a value"
+            return Some((
+                Code::OBJECT_UNSAFE,
+                format!("it declares the associated constant `{name}`, and a table of methods has no slot for a value"),
             ));
         }
         for supertrait in declared.supertraits.clone() {
@@ -1581,6 +1603,44 @@ impl Resolution {
             }
         }
         None
+    }
+
+    /// The code for the first `Self` a signature names, when it names one: E0277
+    /// inside an applied type, where the failing bound is the parameter's
+    /// implicit `Sized`, and E0038 for a `Self` in its own right.
+    pub fn self_naming(&self, store: &Store, ty: Ty) -> Option<Code> {
+        match ty {
+            Ty::Param(0) | Ty::ParamRef { index: 0, .. } => Some(Code::OBJECT_UNSAFE),
+            Ty::Box(id) => store.pointee_of(id).and_then(|pointee| self.self_naming(store, pointee)),
+            // An application spells the shape `Pair<Self>`, by value or behind a
+            // reference: the argument is the `Self`, and what rustc refuses is
+            // `Pair`'s implicit `Sized` bound on it — E0277, not E0038.
+            Ty::App(id) | Ty::AppRef { app: id, .. } => {
+                let (_, args) = self.apps.get(id as usize)?;
+                args.iter().any(|arg| self.self_naming(store, *arg).is_some()).then_some(Code::SIZED_REQUIRED)
+            }
+            // An address of a type a source cannot spell directly (a `&T` whose
+            // `T` is not an ADT def) is read through its pointee row.
+            Ty::Ptr(id) => store.pointee_of(id).and_then(|pointee| self.self_naming(store, pointee)),
+            // A declared type's arguments are its instantiation's, which is what
+            // `shape` reads back: `Pair<Self>` is an ADT def whose argument is
+            // `Self`, by value or behind the reference this arm matched.
+            Ty::Adt(_) | Ty::Ref { .. } => {
+                // The applied form of a reference is the one its pointee names.
+                let applied = match ty {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    other => other,
+                };
+                match self.shape(applied) {
+                    Some((_, args)) if !args.is_empty() => args
+                        .iter()
+                        .any(|arg| self.self_naming(store, *arg).is_some())
+                        .then_some(Code::SIZED_REQUIRED),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Match a template type against a concrete one, recording what each of the
@@ -1870,17 +1930,6 @@ impl Resolution {
 /// any position of a method's parameter or return type, not only bare — a
 /// `&Self`, a `&mut Self` or a `Box<Self>` is the same value of unknown size at
 /// a call through a table, so each is the same E0038 violation.
-fn names_self(store: &Store, ty: Ty) -> bool {
-    match ty {
-        Ty::Param(0) => true,
-        Ty::ParamRef { index: 0, .. } => true,
-        Ty::Box(id) => store.pointee_of(id).is_some_and(|pointee| names_self(store, pointee)),
-        // A `Ptr` is a reference to a type a source cannot spell (a closure
-        // environment's field), so nothing in one is `Self`.
-        _ => false,
-    }
-}
-
 /// The trait a `dyn Trait` names, checked in the one place every spelling of a
 /// trait object passes through: it must be a trait this build declares, and it
 /// must be one a vtable can be built for.
@@ -1909,9 +1958,9 @@ fn object_trait(
         );
         return None;
     }
-    if let Some(reason) = res.object_safety_violation(store, def) {
+    if let Some((code, reason)) = res.object_safety_violation(store, def) {
         diags.error(
-            Code::OBJECT_UNSAFE,
+            code,
             span,
             format!("the trait `{}` cannot be made into an object: {reason}", segments.join("::")),
         );

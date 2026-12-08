@@ -580,6 +580,14 @@ struct Builder<'a> {
     drops: Vec<Local>,
 }
 
+/// A value a format statement built and must release once its bytes have gone out.
+enum PendingDrop {
+    /// A local holding the value: its own glue runs.
+    Value(Local),
+    /// A `String`'s buffer, which `DropVec` hands back to the allocator.
+    Vec(Place),
+}
+
 impl Builder<'_> {
     fn new_block(&mut self) -> Bb {
         self.mir.blocks.push(BasicBlock::default());
@@ -625,6 +633,12 @@ impl Builder<'_> {
     /// sink it owns or the writer it was handed, then one call per literal or
     /// argument, then a flush (or a `take` for `format!`).
     fn lower_fmt(&mut self, expr: &TExpr, target: &TFmtTarget, parts: &[TFmtPart]) -> Result<Operand, ()> {
+        // Values this statement builds for an argument and nothing else names: a
+        // `{}` of a temporary, a `String` a call returned, a `Box<dyn Display>` an
+        // expression built. rustc releases each at the end of the statement, which
+        // is *after* the formatter has written its bytes — releasing one here, at
+        // the call, prints its destructor ahead of the text it was formatted into.
+        let mut pending: Vec<PendingDrop> = Vec::new();
         let formatter = match target {
             TFmtTarget::Writer(writer) => self.lower_expr(writer)?,
             TFmtTarget::Sink { kind, formatter, .. } => {
@@ -687,7 +701,7 @@ impl Builder<'_> {
                     let which = if *debug { Intrinsic::WriteStrDebug } else { Intrinsic::WriteStr };
                     self.intrinsic(which, vec![formatter, Operand::Copy(view)]);
                     if owned {
-                        self.emit(Statement::DropVec { base: place });
+                        pending.push(PendingDrop::Vec(place));
                     }
                 }
                 TFmtPart::StringValue { expr: value, debug } => {
@@ -708,22 +722,30 @@ impl Builder<'_> {
                             args: vec![operand, formatter],
                         },
                     );
-                    // As at a `dyn` call: an object built for this argument is this
-                    // statement's allocation, and released once it has been written.
+                    // An object this argument built is the statement's allocation,
+                    // released once its bytes have gone out.
                     if let Some(local) = owned_temp {
-                        self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                        pending.push(PendingDrop::Value(local));
                     }
                 }
+                // A type's own `{}` reaches its `fmt`, which borrows the value: a
+                // binding keeps the value it holds (`rustc` drops it where it was
+                // declared), and a temporary this statement built is released once
+                // the bytes are out. Reading a binding through the move-clearing
+                // path here cleared its drop flag and leaked the value.
                 TFmtPart::Call { callee, expr: value, ret, .. } => {
-                    let operand = self.lower_expr(value)?;
+                    let (operand, holder) = self.lower_fmt_argument(value)?;
                     let reference = self.borrow_adt(operand, value.ty)?;
                     let result = self.temp(*ret);
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
+                    if let Some(local) = holder {
+                        pending.push(PendingDrop::Value(local));
+                    }
                 }
             }
         }
-        match target {
-            TFmtTarget::Writer(_) => Ok(Operand::Unit),
+        let result = match target {
+            TFmtTarget::Writer(_) => Operand::Unit,
             // `format!`: the sink's buffer becomes this build's `String`, which is
             // the type rustc's `format!` answers.
             TFmtTarget::Sink { kind: 0, .. } => {
@@ -732,15 +754,49 @@ impl Builder<'_> {
                     value,
                     Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::TakeString), args: vec![formatter] },
                 );
-                Ok(Operand::Copy(value))
+                Operand::Copy(value)
             }
-            TFmtTarget::Sink { panic, .. } => {
+            // A print: the sink is opened for this one call, so flushing it and
+            // handing it back closes the whole of it — leaving the sink to the
+            // allocator leaked one block per `println!`.
+            TFmtTarget::Sink { panic: false, .. } => {
+                self.intrinsic(Intrinsic::Close, vec![formatter]);
+                Operand::Unit
+            }
+            // A panic writes its message and ends the process: the sink and
+            // anything this statement built go with it, and unwinding from here
+            // would run destructors rustc does not.
+            TFmtTarget::Sink { panic: true, .. } => {
                 self.intrinsic(Intrinsic::Flush, vec![formatter]);
-                if *panic {
-                    self.intrinsic(Intrinsic::Exit, Vec::new());
-                    self.terminate(Terminator::Unreachable);
+                self.intrinsic(Intrinsic::Exit, Vec::new());
+                self.terminate(Terminator::Unreachable);
+                // The block ends here: a statement after a terminator has no home.
+                return Ok(Operand::Unit);
+            }
+        };
+        for drop in pending.into_iter().rev() {
+            match drop {
+                PendingDrop::Value(local) => {
+                    self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
                 }
-                Ok(Operand::Unit)
+                PendingDrop::Vec(place) => self.emit(Statement::DropVec { base: place }),
+            }
+        }
+        Ok(result)
+    }
+
+    /// The value one `{}` of a type's own `Display`/`Debug` is handed: a binding
+    /// or a place is read without moving it, and anything else is built into a
+    /// temporary the caller releases once the formatter has written.
+    fn lower_fmt_argument(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
+        match &expr.kind {
+            TExprKind::Local(local) => Ok((Operand::Copy(Local(*local)), None)),
+            TExprKind::Read { .. } => Ok((self.lower_expr(expr)?, None)),
+            _ => {
+                let operand = self.lower_expr(expr)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Use(operand));
+                Ok((Operand::Copy(temp), Some(temp)))
             }
         }
     }

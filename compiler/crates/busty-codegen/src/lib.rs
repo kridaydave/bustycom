@@ -2396,6 +2396,10 @@ impl LlvmBackend {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         ir.push_str(&format!("  call void @busty_fmt_flush(ptr {value})\n"));
                                     }
+                                    Intrinsic::Close => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_close(ptr {value})\n"));
+                                    }
                                     Intrinsic::Append | Intrinsic::WriteStr => {
                                         let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
@@ -4507,8 +4511,11 @@ fn fmt_runtime(used: &[Intrinsic]) -> String {
     if has(Intrinsic::TakeString) {
         out.push_str(FMT_TAKE_STRING);
     }
-    if has(Intrinsic::Flush) {
+    if has(Intrinsic::Flush) || has(Intrinsic::Close) {
         out.push_str(FMT_FLUSH);
+    }
+    if has(Intrinsic::Close) {
+        out.push_str(FMT_CLOSE);
     }
     if has(Intrinsic::Append) || has(Intrinsic::WriteStr) {
         out.push_str(FMT_APPEND);
@@ -4801,6 +4808,22 @@ reset:
 }
 "#;
 
+/// The end of a one-shot sink: the bytes go out, then the sink's buffer and the
+/// sink itself go back to the allocator. `free(null)` is a no-op, so a sink whose
+/// buffer never grew is freed once.
+const FMT_CLOSE: &str = r#"define internal void @busty_fmt_close(ptr %f) {
+entry:
+  call void @busty_fmt_flush(ptr %f)
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %buf = load ptr, ptr %bufp
+  call void @free(ptr %buf)
+  call void @free(ptr %sink)
+  ret void
+}
+"#;
+
 const FMT_APPEND: &str = r#"define internal void @busty_fmt_append(ptr %f, { ptr, i64 } %s) {
 entry:
   %data = extractvalue { ptr, i64 } %s, 0
@@ -5065,6 +5088,28 @@ fn escape_c_string(text: &str) -> String {
     }
     out.push_str("\\00");
     out
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    /// A print's sink is one call's, so the module has to release it: without a
+    /// `busty_fmt_close` every `println!` left a 32-byte block (and its buffer)
+    /// to the allocator, which no output can show and no corpus case can see.
+    #[test]
+    fn a_print_module_emits_the_close_that_releases_its_sink() {
+        let text = fmt_runtime(&[Intrinsic::Open, Intrinsic::Close]);
+        assert!(text.contains("define internal void @busty_fmt_close(ptr %f)"), "{text}");
+        assert!(
+            text.contains("define internal void @busty_fmt_flush(ptr %f)"),
+            "close calls the flush, so the flush must be emitted with it: {text}"
+        );
+        let close = &text[text.find("@busty_fmt_close").expect("a close")..];
+        let flush_at = close.find("call void @busty_fmt_flush").expect("close flushes");
+        let free_at = close.find("call void @free").expect("close frees");
+        assert!(flush_at < free_at, "a sink is written out before it is released");
+    }
 }
 
 #[cfg(test)]

@@ -1769,9 +1769,9 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
-        if let Some(reason) = self.res.object_safety_violation(self.store, def) {
+        if let Some((code, reason)) = self.res.object_safety_violation(self.store, def) {
             self.diags.error(
-                Code::OBJECT_UNSAFE,
+                code,
                 span,
                 format!("the trait `{}` cannot be made into an object: {reason}", segments.join("::")),
             );
@@ -4238,9 +4238,9 @@ impl<'a> Checker<'a> {
         // still empty. This is the point where an object is actually built, and a
         // table for a trait whose method takes `self` by value would dispatch a
         // pointer where a value is called for.
-        if let Some(reason) = self.res.object_safety_violation(self.store, trait_def) {
+        if let Some((code, reason)) = self.res.object_safety_violation(self.store, trait_def) {
             self.diags.error(
-                Code::OBJECT_UNSAFE,
+                code,
                 span,
                 format!("the trait `{}` cannot be made into an object: {reason}", self.res.trait_name(self.store, trait_def)),
             );
