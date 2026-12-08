@@ -2,7 +2,7 @@
 //!
 //! The proc-macro crate is built by the real `rustc` (`--crate-type proc-macro`)
 //! because a proc macro is a separate compilation unit; the *consumer* is built by
-//! `bustyc` through rustc's own interface (`--extern name=<dylib>`), and the
+//! `bustc` through rustc's own interface (`--extern name=<dylib>`), and the
 //! executable it produces is run. What that proves, in order: the dylib's
 //! declarations were registered, the item crossed the `proc_macro` bridge, the
 //! tokens came back, this compiler parsed them, and everything after expansion
@@ -21,14 +21,14 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn bustyc() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_bustyc"))
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
 }
 
 /// The host binary beside the compiler, built on demand when the test invocation
 /// did not build the whole workspace's binaries.
 fn host_binary() -> PathBuf {
-    let exe = bustyc();
+    let exe = bustc();
     let dir = exe.parent().expect("the compiler's directory");
     let candidate = dir.join("busty-macro-host");
     if candidate.is_file() {
@@ -54,7 +54,7 @@ struct Invocation {
 impl Invocation {
     fn new(name: &str, source: &str) -> Invocation {
         let dir = std::env::temp_dir().join(format!(
-            "bustyc-derive-{}-{name}",
+            "bustc-derive-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -74,7 +74,7 @@ impl Invocation {
     }
 
     fn run(&self) -> std::process::Output {
-        let mut command = Command::new(bustyc());
+        let mut command = Command::new(bustc());
         command
             .arg("--crate-name")
             .arg("derive_case")
@@ -108,7 +108,7 @@ fn a_derive_expands_and_the_program_runs() {
     assert!(build.status.success(), "the build failed:\n{stderr}");
 
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-greeting", std::process::id()))
+        .join(format!("bustc-derive-{}-greeting", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert!(run.status.success(), "the program exited {:?}", run.status);
@@ -126,7 +126,7 @@ fn the_token_tree_api_reaches_a_derive_that_reads_its_input() {
         .run();
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-token_count", std::process::id()))
+        .join(format!("bustc-derive-{}-token_count", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "3 tokens\n");
@@ -244,7 +244,7 @@ fn a_missing_host_binary_is_a_coded_refusal_not_a_silent_fallback() {
     )
     .with_extern("hello_derive", dylib)
     .with(&["--emit=metadata"]);
-    let output = Command::new(bustyc())
+    let output = Command::new(bustc())
         .arg("--crate-name")
         .arg("derive_case")
         .arg("--edition=2024")
@@ -280,7 +280,7 @@ fn a_derive_that_returns_a_deriving_struct_is_expanded_to_a_fixpoint() {
     // succeeding is half the evidence; the printed name is the other half.
     assert!(build.status.success(), "the build failed:\n{stderr}");
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-chain", std::process::id()))
+        .join(format!("bustc-derive-{}-chain", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Inner\n");
@@ -383,7 +383,7 @@ fn a_derive_that_reads_every_literal_kind_compiles_and_prints_it() {
     let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
     assert!(build.status.success(), "the build failed:\n{stderr}");
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-quoted", std::process::id()))
+        .join(format!("bustc-derive-{}-quoted", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(
@@ -405,7 +405,7 @@ fn a_derive_that_prints_without_a_newline_still_expands() {
     // waited for an answer that had already been written: the build hung.
     assert!(build.status.success(), "the build failed:\n{stderr}");
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-partial", std::process::id()))
+        .join(format!("bustc-derive-{}-partial", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Partial\n");
@@ -425,7 +425,7 @@ fn a_derive_that_prints_to_stdout_still_expands() {
     assert!(build.status.success(), "the build failed:\n{stderr}");
     assert!(!stderr.contains("host"), "the macro's output was read as the host's answer:\n{stderr}");
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-chatty", std::process::id()))
+        .join(format!("bustc-derive-{}-chatty", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Chatty\n");
@@ -461,7 +461,7 @@ fn a_derive_that_writes_a_lot_to_stderr_does_not_hang_the_host() {
         .run();
     assert!(build.status.success(), "the build failed:\n{}", String::from_utf8_lossy(&build.stderr));
     let binary = std::env::temp_dir()
-        .join(format!("bustyc-derive-{}-noisy", std::process::id()))
+        .join(format!("bustc-derive-{}-noisy", std::process::id()))
         .join("out/derive_case-x");
     let run = Command::new(&binary).output().expect("the built program runs");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from Noisy\n");

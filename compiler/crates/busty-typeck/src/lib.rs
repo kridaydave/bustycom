@@ -44,6 +44,38 @@ pub use busty_store::BodyId;
 
 pub type LocalId = u32;
 
+/// The `Vec` methods `std` has and this build does not. Each is refused by name
+/// under `BUSTY002` — a surface not implemented yet — rather than answered with
+/// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
+/// about `std`'s own type. An item absent from this list still gets `E0599`, which
+/// is what a misspelling deserves.
+const UNIMPLEMENTED_VEC_METHODS: [&str; 24] = [
+    "is_empty",
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "insert",
+    "remove",
+    "retain",
+    "resize",
+    "truncate",
+    "extend",
+    "drain",
+    "split_off",
+    "first",
+    "last",
+    "get",
+    "get_mut",
+    "as_slice",
+    "as_mut_slice",
+    "sort",
+    "sort_by",
+    "reverse",
+    "swap",
+    "contains",
+    "dedup",
+];
+
 /// What a body's check produced, and what MIR construction consumes. It is
 /// dropped as soon as the body's MIR exists.
 pub struct CheckedBody {
@@ -173,6 +205,27 @@ pub enum TExprKind {
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
     ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
+    /// A `Vec` where one is made: `Vec::new()` allocates nothing, and
+    /// `Vec::with_capacity(n)` allocates room for exactly `n` elements. The element
+    /// type is the annotation's, because neither form carries one of its own —
+    /// rustc's E0282 is what a program without one gets here too.
+    VecNew { elem: ElemTy, capacity: Option<Box<TExpr>> },
+    /// `v.push(x)`: the value goes at the length and the buffer grows first when
+    /// the length has caught the capacity.
+    VecPush { base: TPlace, value: Box<TExpr> },
+    /// `v.capacity()`: how many elements the buffer has room for.
+    Capacity(Box<TExpr>),
+    /// `v.pop()`: the last element, and whether there was one. The result is an
+    /// `Option<T>`, which `is_some`/`is_none` reads here and nothing else does.
+    VecPop(Box<TExpr>),
+    /// `v.clear()`: the live elements' glue, and the length set to 0. The buffer
+    /// stays, so the next `push` reuses it.
+    VecClear(TPlace),
+    /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
+    OptionTag { value: Box<TExpr>, negated: bool },
+    /// `for var in vec { body }`, by value: each element moves into the binding and
+    /// the buffer goes back to the allocator when the loop ends.
+    ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
     /// A call. `callee` is the template until the body is finalised, when the
@@ -459,6 +512,23 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(slice);
             shift_block(body);
         }
+        TExprKind::VecNew { capacity, .. } => {
+            if let Some(capacity) = capacity.as_mut() {
+                shift_expr(capacity);
+            }
+        }
+        TExprKind::VecPush { base, value } => {
+            shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::Capacity(inner) | TExprKind::VecPop(inner) => shift_expr(inner),
+        TExprKind::VecClear(base) => shift_place(base),
+        TExprKind::OptionTag { value, .. } => shift_expr(value),
+        TExprKind::ForVec { var, vec, body } => {
+            shift_local(var);
+            shift_expr(vec);
+            shift_block(body);
+        }
         TExprKind::Int(_)
         | TExprKind::Float(_)
         | TExprKind::Bool(_)
@@ -731,6 +801,17 @@ struct Checker<'a> {
     /// what a sibling block needs: equal depth is not one scope.
     next_scope: usize,
     loops: Vec<LoopInfo>,
+    /// The vectors a live `for` loop is reading through a slice of their buffer,
+    /// by place: a vector in a local and one reached through a field are the same
+    /// borrow, and writing either moves the buffer under the loop. rustc refuses
+    /// that with E0502, and this build has no borrow checker to reach the same
+    /// answer any other way.
+    frozen: Vec<TPlace>,
+    /// The locals a live `for` loop borrows *part* of. A method call on one of
+    /// them takes `&mut` of the whole value — the call does not say which field it
+    /// writes — so it is refused where a direct write to a sibling field is not,
+    /// which is the granularity rustc's borrow checker reaches too.
+    frozen_roots: Vec<LocalId>,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
     closure: Option<ClosureBody>,
@@ -917,6 +998,8 @@ pub fn check_body(
         scopes: vec![0],
         next_scope: 1,
         loops: Vec::new(),
+        frozen: Vec::new(),
+        frozen_roots: Vec::new(),
         closure: None,
         inner_closures: Vec::new(),
         suppressed: false,
@@ -1416,7 +1499,9 @@ impl<'a> Checker<'a> {
             // moves the wrapper exactly as a plain struct's method does. An array
             // of a struct moves with it — `[P; N]` is not `Copy`, and rustc's
             // E0382 for a second use of it is the rule `is_copy` already states.
-            Ty::Adt(_) | Ty::App(_) | Ty::Array { elem: ElemTy::Adt(_), .. } => {
+            // A vector owns its buffer, so a whole-value read of one moves it, and
+            // so does the `Option` holding a bindable payload.
+            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -1855,6 +1940,17 @@ impl<'a> Checker<'a> {
                         }
                         Some(Ty::Adt(def))
                     }
+                    // `Vec` is built in, and like rustc's it needs its element
+                    // written: a bare `Vec` is a missing-generics error, not an
+                    // unknown type.
+                    None if name == "Vec" => {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            "missing generics for struct `Vec`: expected 1 generic argument, found 0",
+                        );
+                        None
+                    }
                     None => {
                         self.diags.error(
                             Code::TYPE_NOT_FOUND,
@@ -1895,6 +1991,48 @@ impl<'a> Checker<'a> {
                 Some(self.store.intern_box(pointee))
             }
             TySrc::App { name, args } => {
+                // `Vec<T>` is built in, beside the array and the slice: a crate
+                // declaring its own `Vec` shadows it, exactly as it shadows a
+                // prelude name of rustc's.
+                if name == "Vec" && self.res.lookup_type(self.store, self.module, name).is_none() {
+                    if args.len() != 1 {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            format!("wrong number of type arguments for `Vec`: expected 1, found {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let inner = self.ty_of(&args[0], span)?;
+                    // A zero-sized element has no byte to point at, and `std`'s
+                    // vector of one never allocates: its capacity is `usize::MAX`
+                    // and no buffer exists. Rather than carry a second layout rule
+                    // for it, the shape is refused by name.
+                    if matches!(inner, Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
+                        refusal(self.diags, span, "a vector of the zero-sized type");
+                        return None;
+                    }
+                    // An element that owns a buffer needs its own glue to give it
+                    // back — on `clear`, on `pop`, and when the vector is freed —
+                    // and this build has no drop glue. Accepting the shape would
+                    // leak one buffer per element, so it is refused by name until
+                    // the element glue is real.
+                    if matches!(inner, Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
+                        refusal(self.diags, span, "a vector of a type that holds a vector (its elements would need drop glue this build does not have)");
+                        return None;
+                    }
+                    return match ElemTy::of(inner) {
+                        Some(elem) => Some(Ty::Vec { elem }),
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", inner.name()),
+                            );
+                            None
+                        }
+                    };
+                }
                 let Some(def) = self.res.lookup_type(self.store, self.module, name) else {
                     self.diags.error(
                         Code::TYPE_NOT_FOUND,
@@ -3028,6 +3166,120 @@ impl<'a> Checker<'a> {
             },
         };
         let mut receiver_ty = self.representative(receiver_expr.ty);
+        // The receiver's own type is what the method is looked up on: a reference
+        // receiver is the pointee's type, an applied type its template.
+        let base_ty = match receiver_ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            other => other,
+        };
+        // A vector's and an option's own methods are built in, beside `len()` on
+        // an array and a slice: `Vec` is a built-in type here, so no impl declares
+        // them and no trait provides them.
+        match base_ty {
+            Ty::Vec { elem } => {
+                // A captured vector lives in the closure's environment, not in a
+                // frame slot of its own body: the same walk the path form takes.
+                let env_local = self.closure.as_ref().map(|closure| closure.env_local);
+                let (place, captured) = match &receiver_expr.kind {
+                    TExprKind::Local(local) => match self.capture_of(*local) {
+                        Some(access) => (self.capture_place(access), true),
+                        None => (TPlace { local: *local, projections: Vec::new() }, false),
+                    },
+                    // A capture read on the way in is already the environment
+                    // field, which `check_place` built: the closure's own frame slot
+                    // is not where the vector is.
+                    TExprKind::Read { place } => (place.clone(), Some(place.local) == env_local),
+                    _ => {
+                        refusal(self.diags, span, &format!("`{name}` on a `Vec` that is not a place"));
+                        return Err(());
+                    }
+                };
+                // Every one of these reads the vector's three words through the
+                // place, whether it writes them or not: none of them moves it.
+                let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
+                let arity = match name {
+                    "push" => 1,
+                    "len" | "capacity" | "pop" | "clear" => 0,
+                    _ => usize::MAX,
+                };
+                if arity != usize::MAX && arity != args.len() {
+                    let arguments = match arity {
+                        1 => "1 argument",
+                        _ => "0 arguments",
+                    };
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes {arguments} but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                // A closure's environment holds the vector's three words — copied
+                // for a by-value capture, pointed at for a by-reference one — and a
+                // method that grows it would write one of the two and leave the
+                // other stale. Reading the words through the environment is fine;
+                // changing them is refused by name rather than emitted wrongly.
+                let mut writer = |checker: &mut Self| -> Result<(), ()> {
+                    if captured {
+                        refusal(
+                            checker.diags,
+                            span,
+                            &format!(
+                                "`{name}` on a vector reached through a closure's environment (this build reads the environment's copy of the vector's words but cannot write them back)"
+                            ),
+                        );
+                        return Err(());
+                    }
+                    checker.check_place_can_write(&place, span, false)
+                };
+                match name {
+                    "len" => {
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) });
+                    }
+                    // A method `std`'s vector has and this build does not is a
+                    // surface it has not implemented, which is `BUSTY002` — a
+                    // refusal a build system reads as "not built yet" — rather than
+                    // `E0599`, which would tell the reader no such method exists.
+                    name if UNIMPLEMENTED_VEC_METHODS.contains(&name) => {
+                        refusal(self.diags, span, &format!("a `Vec` method this build does not implement (`{name}`)"));
+                        return Err(());
+                    }
+                    "capacity" => {
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Capacity(Box::new(value)) });
+                    }
+                    "push" => {
+                        writer(self)?;
+                        let value = self.check_expr(&args[0], Some(elem.ty()))?;
+                        let value = self.coerce(span, elem.ty(), value)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
+                    }
+                    "pop" => {
+                        writer(self)?;
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                    }
+                    "clear" => {
+                        writer(self)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecClear(place) });
+                    }
+                    _ => {}
+                }
+            }
+            Ty::Option { .. } => {
+                if let ("is_some" | "is_none", 0) = (name, args.len()) {
+                    return Ok(TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                    });
+                }
+            }
+            _ => {}
+        }
+
         // The method is looked up on the receiver's own type, with two
         // dereferences tried before the call is refused: a `&T` names `T`, a
         // `Box<T>` names `T`, and a `Deref` impl names its `Target`. One level of
@@ -3143,6 +3395,22 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         };
+        // A `&mut self` method takes the whole value, so a call on the owner of a
+        // field a live loop is reading is the same borrow conflict a direct write
+        // to that field is: rustc's E0502.
+        if matches!(kind, busty_syntax::ReceiverKind::MutRef) {
+            if let TExprKind::Local(local) | TExprKind::Read { place: TPlace { local, .. } } = &receiver_expr.kind {
+                if self.frozen_roots.contains(local) {
+                    let name = self.locals[*local as usize].name.clone();
+                    self.diags.error(
+                        Code::BORROW_CONFLICT,
+                        span,
+                        format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                    );
+                    return Err(());
+                }
+            }
+        }
         let shape = self.shape_of_sig(&method.sig, &inst);
         // The receiver is the callee's first parameter in the ABI, but a method
         // call's argument list never names it: this is the signature the written
@@ -3408,6 +3676,29 @@ impl<'a> Checker<'a> {
     /// an ADT: an array's length times whatever its element holds, an ADT's fields
     /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
     /// with a 40000-element field in `P` is 80000 and not 2.
+    /// Whether a struct or an enum holds a vector anywhere inside it: through a
+    /// field directly, or through a field of a struct that does.
+    fn adt_owns_a_buffer(&self, def: DefId) -> bool {
+        self.adt_owns_a_buffer_at(def, 0)
+    }
+
+    fn adt_owns_a_buffer_at(&self, def: DefId, depth: usize) -> bool {
+        // A type that contains itself is refused at registration, so the walk only
+        // has to survive a deep chain rather than a cycle.
+        if depth > 16 {
+            return false;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        for member in layout.members() {
+            match member {
+                Ty::Vec { .. } | Ty::Option { .. } => return true,
+                Ty::Adt(inner) if self.adt_owns_a_buffer_at(inner, depth + 1) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn laid_out_elements(&mut self, ty: Ty) -> u64 {
         laid_out_shape(self.res, ty)
     }
@@ -3496,9 +3787,13 @@ impl<'a> Checker<'a> {
         }
         let (place, ty) = self.check_place(base)?;
         match self.representative(ty) {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Ok((place, elem)),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem)),
             other => {
-                refusal(self.diags, span, &format!("indexing `{}`: only an array and a slice have an index", self.shown(other)));
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("indexing `{}`: only an array, a slice and a vector have an index", self.shown(other)),
+                );
                 Err(())
             }
         }
@@ -3516,9 +3811,13 @@ impl<'a> Checker<'a> {
         }
         let (place, ty) = self.check_place(base)?;
         let elem = match self.representative(ty) {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
             other => {
-                refusal(self.diags, span, &format!("slicing `{}`: only an array and a slice can be sliced", self.shown(other)));
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("slicing `{}`: only an array, a slice and a vector can be sliced", self.shown(other)),
+                );
                 return Err(());
             }
         };
@@ -3579,7 +3878,6 @@ impl<'a> Checker<'a> {
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
-        let before = self.move_flags();
         let mut kind = match &iter.kind {
             ExprKind::Range { start, end, inclusive } => {
                 let (Some(start), Some(end)) = (start, end) else {
@@ -3600,6 +3898,14 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 let slice = self.check_expr(iter, None)?;
+                // `for x in v` over a vector by value: every element moves into the
+                // binding and the buffer goes back to the allocator when the loop
+                // ends. Reading `v` here is what moves it, so a later use of it is
+                // rustc's E0382.
+                if let Ty::Vec { elem } = self.representative(slice.ty) {
+                    let var = self.open_loop_binding(binding, elem.ty(), span, false);
+                    TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                } else {
                 let elem = match self.representative(slice.ty) {
                     Ty::Slice { elem, mutable: false } => elem,
                     Ty::Slice { mutable: true, .. } => {
@@ -3634,15 +3940,55 @@ impl<'a> Checker<'a> {
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                }
             }
         };
+        // A loop reading a vector through `&v` holds a slice of the vector's
+        // buffer for as long as the body runs: a `push` inside the body would move
+        // that buffer, so the vector is frozen for the body's check.
+        let frozen = match &kind {
+            TExprKind::ForSlice { slice, .. } => match &slice.kind {
+                TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
+                    let mut ty = self.locals[place.local as usize].ty;
+                    for projection in &place.projections {
+                        let TProjection::Field(index) = projection else { break };
+                        let next = match self.representative(ty) {
+                            Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.field_ty(*index)),
+                            _ => None,
+                        };
+                        let Some(next) = next else { break };
+                        ty = next;
+                    }
+                    match matches!(self.representative(ty), Ty::Vec { .. }) {
+                        true => Some(place.clone()),
+                        false => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(place) = frozen.clone() {
+            self.frozen_roots.push(place.local);
+            self.frozen.push(place);
+        }
+        // The moves the loop's own iterator made are not back-edge moves: what the
+        // loop reads once, before its first turn, cannot be moved a second time by
+        // the second turn. A vector taken by value is exactly that case.
+        let before = self.move_flags();
         self.loops.push(LoopInfo { broken: false, break_flags: None });
         let checked = self.check_block(body, Some(Ty::Unit), span);
+        if frozen.is_some() {
+            self.frozen.pop();
+            self.frozen_roots.pop();
+        }
         let exits = self.loops.pop().and_then(|info| info.break_flags);
         self.scopes.pop();
         let checked = checked?;
         match &mut kind {
-            TExprKind::ForRange { body, .. } | TExprKind::ForSlice { body, .. } => *body = checked,
+            TExprKind::ForRange { body, .. } | TExprKind::ForSlice { body, .. } | TExprKind::ForVec { body, .. } => {
+                *body = checked
+            }
             _ => unreachable!("check_for builds a for loop"),
         }
         self.moved_across_back_edge(&before, span)?;
@@ -4095,6 +4441,8 @@ impl<'a> Checker<'a> {
             scopes: vec![0],
             next_scope: 1,
             loops: Vec::new(),
+            frozen: Vec::new(),
+            frozen_roots: Vec::new(),
             suppressed: false,
             no_move: false,
             created_closures: Vec::new(),
@@ -4832,6 +5180,20 @@ impl<'a> Checker<'a> {
             self.diags.error(code, span, message);
             return Err(());
         }
+        // A vector a live `for` loop is reading through a slice of its buffer
+        // cannot be written: growing it moves the buffer the loop is walking, which
+        // is rustc's E0502 and a read of freed memory here. The mutability codes
+        // come first, because a binding that is not `mut` is E0596 whatever it is
+        // being read for — rustc reports the same.
+        if self.frozen.iter().any(|frozen| frozen.local == place.local && frozen.projections == place.projections) {
+            let name = self.locals[place.local as usize].name.clone();
+            self.diags.error(
+                Code::BORROW_CONFLICT,
+                span,
+                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+            );
+            return Err(());
+        }
         // A borrow is E0596 and an assignment is E0594, as rustc splits them.
         if !writable {
             let message = match writing {
@@ -5488,9 +5850,86 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `Vec::new()` and `Vec::with_capacity(n)`: the two ways a vector is made.
+    /// Neither names its element type, so the annotation is where the element
+    /// comes from — rustc's E0282 is what a program without one gets, and this
+    /// build refuses the same shape with the same code.
+    fn check_vec_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity") {
+            return None;
+        }
+        // A crate's own `Vec` — a type or a binding — shadows the built-in one,
+        // exactly as it shadows a prelude name of rustc's.
+        if self.lookup_local("Vec").is_some() || self.res.lookup_type(self.store, self.module, "Vec").is_some() {
+            return None;
+        }
+        let elem = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Vec { elem }) => elem,
+            // An annotation that is not a vector is a mismatch, not a missing
+            // annotation: rustc's E0308 for `let x: i64 = Vec::new()`.
+            Some(other) => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `{}`, found `Vec<_>`", self.shown(other)),
+                );
+                return Some(Err(()));
+            }
+            None => {
+                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+                return Some(Err(()));
+            }
+        };
+        let capacity = match item.as_str() {
+            "new" => {
+                if !args.is_empty() {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this function takes 0 arguments but {} were supplied", args.len()),
+                    );
+                    return Some(Err(()));
+                }
+                None
+            }
+            _ => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this function takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Some(Err(()));
+                }
+                let cap = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
+                    Ok(cap) => cap,
+                    Err(()) => return Some(Err(())),
+                };
+                let cap = match self.coerce(span, Ty::Int(IntTy::Usize), cap) {
+                    Ok(cap) => cap,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Box::new(cap))
+            }
+        };
+        Some(Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecNew { elem, capacity } }))
+    }
+
     fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let span = expr.span;
         if let ExprKind::Call { callee, callee_span, args } = &expr.kind {
+            // A vector constructor is recognised before any path is resolved:
+            // `Vec` is a built-in type here, so nothing declares `new`.
+            if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
+                return made;
+            }
             // `Box::new(x)` is the language's allocation, not a call to a declared
             // item: the type `Box` names is a pointee row, so its constructor is
             // recognised here rather than resolved as a path.
@@ -5887,6 +6326,20 @@ impl<'a> Checker<'a> {
                             ty,
                             span,
                             kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len },
+                        });
+                    }
+                    // `&v` is a slice too, and its length is the vector's own:
+                    // the fat pointer is built from the vector's words when the
+                    // program runs, so nothing here fixes a length.
+                    Ty::Vec { elem } => {
+                        if *mutable {
+                            self.check_place_can_write(&place, inner.span, false)?;
+                        }
+                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
+                        return Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len: 0 },
                         });
                     }
                     // A place whose instantiation is still open: the borrow's type
@@ -7122,6 +7575,19 @@ impl Finalize<'_> {
             }
             TExprKind::ForSlice { slice, body, .. } => {
                 self.expr(slice, false);
+                self.block(body);
+            }
+            TExprKind::VecNew { capacity, .. } => {
+                if let Some(capacity) = capacity.as_mut() {
+                    self.expr(capacity, false);
+                }
+            }
+            TExprKind::VecPush { value, .. } => self.expr(value, false),
+            TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
+            TExprKind::OptionTag { value, .. } => self.expr(value, false),
+            TExprKind::VecClear(_) => {}
+            TExprKind::ForVec { vec, body, .. } => {
+                self.expr(vec, false);
                 self.block(body);
             }
             TExprKind::ReadField { base, .. } => self.expr(base, false),

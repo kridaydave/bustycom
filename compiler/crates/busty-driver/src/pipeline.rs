@@ -136,7 +136,7 @@ impl PhaseStamps {
         let Some(path) = &self.path else { return Ok(()) };
         let mut json = String::new();
         json.push_str("{\n");
-        json.push_str("  \"tool\": \"bustyc\",\n");
+        json.push_str("  \"tool\": \"bustc\",\n");
         json.push_str(&format!("  \"version\": \"{}\",\n", env!("CARGO_PKG_VERSION")));
         json.push_str(&format!("  \"crate\": {},\n", json_string(&inv.crate_name)));
         json.push_str(&format!("  \"crate_type\": {},\n", json_string(&crate_types(inv))));
@@ -1841,7 +1841,7 @@ mod tests {
         // empty crate that compiled successfully.
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("bustyc-{}-{}", std::process::id(), seq));
+        let dir = std::env::temp_dir().join(format!("bustc-{}-{}", std::process::id(), seq));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("lib.rs");
         std::fs::write(&path, body).unwrap();
@@ -1916,7 +1916,7 @@ mod tests {
     /// `.rmeta`, not the first name `--print file-names` lists.
     #[test]
     fn metadata_is_written_under_its_own_name() {
-        let dir = std::env::temp_dir().join(format!("bustyc-meta-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bustc-meta-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = write_crate("");
         let inv = parse_args(vec![
@@ -2052,7 +2052,7 @@ mod tests {
     /// and registration pairs every file's items with the defs lowering wrote.
     #[test]
     fn a_module_file_is_one_compilation() {
-        let dir = std::env::temp_dir().join(format!("bustyc-modules-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bustc-modules-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -2090,7 +2090,7 @@ mod tests {
     /// own module compiles.
     #[test]
     fn a_private_item_is_refused_from_outside_its_module() {
-        let dir = std::env::temp_dir().join(format!("bustyc-private-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bustc-private-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("shapes.rs"), "fn hidden() -> i32 { 1 }\npub fn shown() -> i32 { hidden() }\n").unwrap();
@@ -2469,7 +2469,7 @@ mod tests {
         let path = write_crate("fn main() { println!(\"hello\"); }\n");
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
-        let stamp_path = std::env::temp_dir().join(format!("bustyc-stamps-{}.json", std::process::id()));
+        let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
         s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()) };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
