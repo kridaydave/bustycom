@@ -23,6 +23,7 @@
 pub mod cli;
 pub mod macros;
 pub mod pipeline;
+pub mod prelude;
 
 pub use cli::{CrateType, Edition, EmitSet, Invocation, Print};
 pub use pipeline::{Phase, Session, PHASE_ORDER};

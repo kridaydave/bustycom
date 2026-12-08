@@ -616,9 +616,11 @@ pub enum ExprKind {
     Int { value: i128, suffix: Option<IntTy> },
     Float { value: f64, suffix: Option<FloatTy> },
     Bool(bool),
-    /// A string literal `"…"`. Its type is `&str`, which this build spells as the
-    /// byte slice `&[u8]`: the bytes are what a formatter writes and what a
-    /// string's length is. A byte-string literal is still refused by name.
+    /// A string literal `"…"`. Its type is `&str`, which this build carries as a
+    /// pointer and a length: the same two words a slice is, read as text. It is
+    /// what a path argument and a file's contents are read back as, what a
+    /// formatter writes, and the one place a `str` meets source. A byte-string
+    /// literal is still refused by name.
     Str(String),
     /// `()`: the unit value. The same value an empty block evaluates to, written
     /// out so that `Ok(())` and a unit-typed argument are source this parser can
@@ -676,6 +678,10 @@ pub enum ExprKind {
     Return(Option<Box<ExprTree>>),
     Break,
     Continue,
+    /// `operand?`: unwrap a `Result<T, E>`, returning its `Err` from the enclosing
+    /// body when it is one. This build has no `From` conversion, so the error type
+    /// must be the enclosing body's own.
+    Try(Box<ExprTree>),
     /// `place = value`. A place is a local with a chain of field projections;
     /// `*p = …` needs a dereference this layer does not write, and is refused at
     /// the parser.
@@ -2092,6 +2098,10 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             }
             ExprKind::StructLit { path: segments, path_span: span, fields }
         }
+        syn::Expr::Try(try_expr) => ExprKind::Try(Box::new(expr_tree(&try_expr.expr, lines, file))),
+        // `()` is the unit value, which this build has and a tuple of one or more
+        // elements it does not.
+        syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => ExprKind::Unit,
         syn::Expr::Reference(reference) => ExprKind::Ref {
             mutable: reference.mutability.is_some(),
             inner: Box::new(expr_tree(&reference.expr, lines, file)),
@@ -3021,6 +3031,8 @@ impl BuiltinExpansion {
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
             }),
+            ExprKind::Str(_) | ExprKind::Unit => keep(expr.kind.clone()),
+            ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Ref { mutable, inner } => {
                 keep(ExprKind::Ref { mutable: *mutable, inner: Box::new(self.expr(inner, diags, failed, depth)) })
             }
