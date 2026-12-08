@@ -296,7 +296,13 @@ fn is_open(ty: Ty) -> bool {
         | Ty::GenVar(_)
         | Ty::GenRef { .. }
         | Ty::IntVar(_)
-        | Ty::FloatVar(_) => true,
+        | Ty::FloatVar(_)
+        // An associated type is replaced by the binding an `impl` gave it, at the
+        // instantiation that makes its self type concrete. One still here is a
+        // projection nothing settled, and `llvm`'s fallback for an open type would
+        // emit `i32` for it rather than say so.
+        | Ty::Assoc(_)
+        | Ty::AssocRef { .. } => true,
         // An array whose element the checker left open has no length-by-element
         // to emit: it would be an `[4 x i32]` the array's own type never named.
         Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => elem.is_open(),

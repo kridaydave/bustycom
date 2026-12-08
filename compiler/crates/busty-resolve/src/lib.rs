@@ -1934,9 +1934,15 @@ impl Resolution {
                     Ty::App(app) => Some(Ty::AppRef { app, mutable }),
                     Ty::Assoc(id) => Some(Ty::AssocRef { assoc: id, mutable }),
                     Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                    // A binding that is not a reference's pointee makes this
-                    // instantiation impossible rather than silently wrong.
-                    _ => None,
+                    // `type Buffer = i64` with a `&mut T::Buffer` parameter: the
+                    // reference is to the number the binding named, which is what
+                    // `&u8` is everywhere else.
+                    other => match ElemTy::of(other) {
+                        Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable }),
+                        // A binding that is not a reference's pointee makes this
+                        // instantiation impossible rather than silently wrong.
+                        _ => None,
+                    },
                 };
             }
             _ => {}
@@ -2429,14 +2435,28 @@ fn register_items<'a>(
                 } else {
                     // The declaration is walked before any generic parameter is
                     // resolved, because a bound names it: its items are filled in
-                    // once every type it names exists.
+                    // once every type it names exists. The associated type *names*
+                    // go in now, because a struct field or an impl header written
+                    // between this pass and the trait pass may already name one
+                    // (`b: T::Buffer`); their bounds and the supertraits need
+                    // traits that may be declared below, so those wait.
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
+                    let assoc_types = t
+                        .assoc_types
+                        .iter()
+                        .map(|assoc| AssocTyDecl {
+                            name: assoc.name.clone(),
+                            bounds: Vec::new(),
+                            static_bound: false,
+                            span: assoc.name_span,
+                        })
+                        .collect();
                     res.traits.push(TraitDef {
                         def: *def,
                         name: t.name.clone(),
                         methods: Vec::new(),
                         consts: Vec::new(),
-                        assoc_types: Vec::new(),
+                        assoc_types,
                         supertraits: Vec::new(),
                         prelude: false,
                         builtin: false,
@@ -3858,6 +3878,33 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         return res;
     }
 
+    // 2c. Every declared trait's supertraits, by def. Needed before any field is
+    //     resolved, because a field of `T::Buffer` under `T: Encode` reaches the
+    //     type through `Encode: Sealed`; the supertrait may be declared below its
+    //     user, and after the imports it resolves either way.
+    for (def, item, module) in &pending {
+        let PendingItem::Trait(t) = item else { continue };
+        let mut supertraits = Vec::new();
+        for bound in &t.supertraits {
+            match bound {
+                BoundTree::Trait(name) => match res.trait_path(store, *module, name) {
+                    Some(found) => supertraits.push(found),
+                    None if marker_bound(name) => {}
+                    None => {
+                        diags.error(Code::TRAIT_NOT_FOUND, t.name_span, format!("cannot find trait `{name}` in this scope"));
+                    }
+                },
+                BoundTree::Static | BoundTree::Call { .. } => {
+                    refusal(diags, t.name_span, "a supertrait that is not a trait this build declares");
+                }
+                BoundTree::Unsupported(text) => refusal(diags, t.name_span, text),
+            }
+        }
+        if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == *def) {
+            declared.supertraits = supertraits;
+        }
+    }
+
     // 2. Every generic item's parameters, so a field, a signature or an impl
     //    header written below can name one.
     for (def, item, module) in &pending {
@@ -3877,7 +3924,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
     }
 
-    // 3. Resolve every field type now that the type namespace is complete, then
+    // 4. Resolve every field type now that the type namespace is complete, then
     //    compute every layout. A field naming a type that is not declared is
     //    rustc's E0412, not an "unsupported".
     // A field may name an instantiation of a type declared *below* it, and an
@@ -3934,21 +3981,6 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     }
     compute_layouts(&mut res.adts, &mut res.layouts, diags);
 
-    // 4. Traits, before any signature: a bound names a trait, and a signature
-    //    under that bound may name one of the trait's associated types
-    //    (`&mut T::Buffer`). A declaration's own methods are resolved here too,
-    //    with `Self` as the trait's `Self`.
-    let traits: Vec<(DefId, &TraitTree, ModuleId)> = pending
-        .iter()
-        .filter_map(|(def, item, module)| match item {
-            PendingItem::Trait(t) => Some((*def, *t, *module)),
-            _ => None,
-        })
-        .collect();
-    for (def, tree, module) in &traits {
-        register_trait(store, &mut res, *module, *def, tree, diags);
-    }
-
     // 5. Signatures, now that `Ty` can name a struct or an enum.
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
@@ -3986,7 +4018,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
     }
 
-    // 6b. A trait the crate does not declare but the prelude provides (`From`,
+    // 6c. A trait the crate does not declare but the prelude provides (`From`,
     //     `Display`) gets a row of its own, so an impl of it names a trait and
     //     the impl's methods are reachable through it.
     let mut external: Vec<(String, busty_span::FileId)> = Vec::new();
@@ -4017,6 +4049,21 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             prelude: false,
             builtin: true,
         });
+    }
+
+    // 6. Traits: the promises a bound and an impl are checked against. The
+    //    *names* of a trait's associated types were registered in pass 1, so a
+    //    field or an impl header may already name one; the bounds and the methods
+    //    are resolved here, where every type they mention exists.
+    let traits: Vec<(DefId, &TraitTree, ModuleId)> = pending
+        .iter()
+        .filter_map(|(def, item, module)| match item {
+            PendingItem::Trait(t) => Some((*def, *t, *module)),
+            _ => None,
+        })
+        .collect();
+    for (def, tree, module) in &traits {
+        register_trait(store, &mut res, *module, *def, tree, diags);
     }
 
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -4053,16 +4100,20 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // derived `impl Copy` is the same impl and meets the same check.
     copy_impls_are_plain(&mut res, diags);
 
-
-    // A supertrait is an obligation on every impl, and it is checked here rather
-    // than where the impl is read because the two may be written in either order:
-    // `impl Encode for u8` above `impl Sealed for u8` is rustc's ordinary layout,
-    // and only after every impl exists is the question answerable.
+    // Two obligations an impl carries are answered only by the whole crate — the
+    // bounds on the associated types it binds, and its trait's supertraits — so
+    // both are checked here rather than where the impl was read. `impl Encode for
+    // u8` above `impl Sealed for u8`, and a binding of a type whose `impl Show`
+    // comes later, are rustc's ordinary layouts, and neither may depend on the
+    // order the blocks were written in.
     for header in res.impls.clone() {
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
         for supertrait in &decl.supertraits {
-            if !res.implements(header.self_ty, *supertrait) {
+            // A generic impl's own parameters are where the obligation is
+            // discharged: `impl<T: Sealed> Encode for T` owes `T: Sealed` by its
+            // header, which `impl_header_bounds` has already checked.
+            if !res.implements(header.self_ty, *supertrait) && !impl_params_owe(&header, *supertrait, &res) {
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     header.span,
@@ -4073,6 +4124,23 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
                         decl.name
                     ),
                 );
+            }
+        }
+        for (name, binding) in &header.assoc {
+            let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
+            for bound in &declared.bounds {
+                if !res.implements(*binding, *bound) {
+                    diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        header.span,
+                        format!(
+                            "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
+                            res.ty_name(*binding),
+                            res.trait_name(store, *bound),
+                            name
+                        ),
+                    );
+                }
             }
         }
     }
@@ -4366,7 +4434,9 @@ fn structure_is_plain(
 /// move rules at the instantiation, which is the one place the promise is testable
 /// here. `compiler/corpus/README.md` names the divergence.
 fn marker_bound(name: &str) -> bool {
-    matches!(name.rsplit("::").next().unwrap_or(name), "Copy" | "Send" | "Sync" | "Sized" | "Unpin")
+    // A bare name only: `my::Copy` is a path through a module, and a path that
+    // does not resolve is a missing trait rather than a marker this build lets by.
+    matches!(name, "Copy" | "Send" | "Sync" | "Sized" | "Unpin")
 }
 
 fn generic_params(
@@ -5372,6 +5442,15 @@ fn resolve_fields(
             return None;
         }
         let ty = ty_of(store, res, module, &field.ty, scope, &format!("{what} `{}`", field.describe()), field.span, diags)?;
+        // A field whose type is an associated type has a layout only at an
+        // instantiation, and this build reads a template's field types once:
+        // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
+        // on the argument, which the layout computed here cannot express. Refused by
+        // name, so a read of it is not an `E0609` on a program rustc accepts.
+        if matches!(ty, Ty::Assoc(_) | Ty::AssocRef { .. }) {
+            refusal(diags, field.span, "a field whose type is an associated type (`b: T::Buffer`)");
+            return None;
+        }
         if matches!(ty, Ty::Ref { .. } | Ty::Slice { .. }) {
             // A struct or an enum field of reference type needs a lifetime
             // parameter in Rust, and this build has no lifetimes. Accepting it
@@ -5959,6 +6038,13 @@ fn register_impl(
     // read before any method's signature, because `&mut Self::Buffer` in one of
     // them is the type bound here rather than a projection.
     let mut bindings: Vec<(String, Ty)> = Vec::new();
+    if trait_def.is_none() && !tree.assoc_types.is_empty() {
+        // `impl S { type T = i64; }`: an inherent associated type. rustc refuses it
+        // as an unstable feature; a dropped binding would make `S::T` a missing
+        // name with nothing said about why.
+        refusal(diags, tree.assoc_types[0].span, "an associated type in an inherent `impl` block");
+        return;
+    }
     if let Some(trait_decl) = trait_def.and_then(|def| res.trait_of(def)).cloned() {
         // The language's own traits (`Deref`'s `Target`, `Drop`) are read into
         // their glue below, not into this list.
@@ -5996,20 +6082,22 @@ fn register_impl(
                     refusal(diags, assoc.span, &format!("a reference as an associated type binding (`type {} = …`)", assoc.name));
                     return;
                 }
-                for bound in &declared.bounds {
-                    if !res.implements(ty, *bound) {
-                        diags.error(
-                            Code::TRAIT_NOT_IMPLEMENTED,
-                            assoc.span,
-                            format!(
-                                "the trait bound `{}: {}` is not satisfied: the bound `{}` names sets it",
-                                res.ty_name(ty),
-                                res.trait_name(store, *bound),
-                                assoc.name
-                            ),
-                        );
-                        return;
-                    }
+                // A `: 'static` promise is the one bound that can be checked here
+                // and now: it holds exactly when the binding carries no borrow, and
+                // that is a fact about the type alone. Every other bound is an
+                // `implements` question, and the impl that answers it may be
+                // written below this block — checked after every impl is read.
+                if declared.static_bound && !is_static_ty(store, res, ty) {
+                    diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        assoc.span,
+                        format!(
+                            "the trait bound `{}: 'static` is not satisfied: the binding `{}` holds a reference",
+                            res.ty_name(ty),
+                            assoc.name
+                        ),
+                    );
+                    return;
                 }
                 bindings.push((assoc.name.clone(), ty));
             }
@@ -6321,6 +6409,45 @@ fn register_impl(
 /// declarations along it write: the header's own type, then the arguments it
 /// carries, down to the leaves. `false` means a bound failed and a diagnostic was
 /// reported, so the caller drops the impl.
+/// Whether an impl's own parameter bounds discharge a supertrait obligation:
+/// `impl<T: Sealed> Encode for T` owes `T: Sealed` and says so in its header,
+/// which is rustc's rule and `impl_header_bounds`' too.
+fn impl_params_owe(header: &ImplHeader, obligation: DefId, res: &Resolution) -> bool {
+    let Ty::Param(index) = header.self_ty else { return false };
+    header
+        .params
+        .get(index as usize)
+        .is_some_and(|param| param.bounds.contains(&obligation) && res.trait_of(obligation).is_some())
+}
+
+/// Whether a type this build can name holds no borrow: a `'static` promise is
+/// exactly that here, because a reference is the only borrowed thing the language
+/// has. A struct or an enum is one when every field is, which is a walk over the
+/// fields' own types — a reference field is refused as a type (`E0106`) only when
+/// the declaration writes a lifetime, and `struct S { x: &i64 }` writes none.
+fn is_static_ty(store: &Store, res: &Resolution, ty: Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::Str | Ty::AssocRef { .. } => false,
+        Ty::Adt(def) => match res.adt(def) {
+            Some(adt) => adt
+                .variants
+                .iter()
+                .flat_map(|variant| variant.fields.iter())
+                .all(|field| is_static_ty(store, res, field.ty)),
+            None => true,
+        },
+        Ty::App(id) => match res.apps.get(id as usize) {
+            Some((def, _)) => res.adt(*def).map(|adt| {
+                adt.variants.iter().flat_map(|variant| variant.fields.iter()).all(|field| is_static_ty(store, res, field.ty))
+            }).unwrap_or(true),
+            None => true,
+        },
+        Ty::Vec { elem } | Ty::Option { elem } => is_static_ty(store, res, elem.ty()),
+        Ty::Ptr(id) | Ty::Box(id) => store.pointee_of(id).map(|pointee| is_static_ty(store, res, pointee)).unwrap_or(true),
+        _ => true,
+    }
+}
+
 fn impl_header_bounds(
     store: &mut Store,
     res: &Resolution,

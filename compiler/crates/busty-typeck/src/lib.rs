@@ -1871,7 +1871,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         let source = sources.pop()?;
-        self.generic[var as usize].0 = Some(source);
+        self.generic.get_mut(var as usize)?.0 = Some(source);
         Some(self.projection(projection))
     }
 
@@ -1902,7 +1902,16 @@ impl<'a> Checker<'a> {
                 Ty::Adt(def) => Ty::Ref { def, mutable },
                 Ty::App(app) => Ty::AppRef { app, mutable },
                 Ty::Assoc(id) => Ty::AssocRef { assoc: id, mutable },
-                _ => ty,
+                // `type Buffer = i64` with a `&mut T::Buffer` parameter: the
+                // reference is to the number the binding named, which is what
+                // `&u8` is everywhere else.
+                other => match ElemTy::of(resolved) {
+                    Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                    _ => {
+                        let _ = other;
+                        ty
+                    }
+                },
             },
         }
     }
@@ -2464,15 +2473,18 @@ impl<'a> Checker<'a> {
     }
 
     /// The type an associated type names in a body: the binding the self type's
-    /// `impl` gives it. Ambiguity is rustc's `E0223` and an absent binding its
+    /// `impl` gives it. Ambiguity is rustc's `E0221` and an absent binding its
     /// `E0220`, because the two are different mistakes.
     fn assoc_type_in(&mut self, base: &str, name: &str, span: Span) -> Option<Ty> {
         let self_ty = match base {
             "Self" => self.self_ty?,
             other => self.param_ty(other)?,
         };
-        if let Some(trait_def) = self.owner_trait {
-            if self.res.declares_assoc(trait_def, name) {
+        // The enclosing impl's own trait decides first — and the trait that
+        // *declares* the name, which a supertrait may be: `impl Encode for u8` with
+        // `Encode: Sealed` binds nothing, and `Self::Buffer` is `Sealed`'s.
+        if let Some(owner) = self.owner_trait {
+            if let Some(trait_def) = self.res.assoc_declaring(owner, name) {
                 return self.assoc_binding_in(self_ty, trait_def, name, span);
             }
         }
@@ -11268,7 +11280,10 @@ impl Finalize<'_> {
             (None, binding) => binding,
             (Some(mutable), Ty::Adt(def)) => Ty::Ref { def, mutable },
             (Some(mutable), Ty::App(app)) => Ty::AppRef { app, mutable },
-            (Some(_), _) => binding,
+            (Some(mutable), other) => match ElemTy::of(other) {
+                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                _ => other,
+            },
         }
     }
 

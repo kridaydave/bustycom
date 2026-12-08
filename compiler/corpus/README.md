@@ -652,8 +652,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   declaration's bound is `E0277`. A supertrait is an obligation on the impl
   (`E0277`), and `T: Sub` reaches `Super`'s associated type through it, which is
   what makes the sealed pattern — `trait Sealed: Copy { type Buffer; }` behind a
-  private module, `trait Integer: private::Sealed` in front — writable. Three
-  divergences follow.
+  private module, `trait Integer: private::Sealed` in front — writable. Those
+  obligations are checked once the whole crate is read, so the block that answers
+  one may be written above or below the block that owes it. Four divergences
+  follow.
   - **A generic body is checked at each instantiation, not at its definition**, so
     `T::Buffer` there is the type the instantiation's impl binds. A body that is
     only ever instantiated with a type whose binding supports the operation
@@ -669,16 +671,27 @@ because they are runtime behaviour this layer deliberately does not implement:
     every generic item a published crate writes. What a `Copy` bound promises is
     enforced where it is testable here — a body that copies a value which owns
     something is refused by the move rules at the instantiation.
+  - **`'static` on an associated type is checked, not assumed.** It holds exactly
+    when the binding carries no borrow, and the check walks the binding's fields for
+    a reference: a reference binding is refused by name, and a struct holding one is
+    `E0277` on the binding. A `struct S { r: &i64 }` is itself accepted here (rustc's
+    `E0106`), which is why the bound cannot be waved through.
   - **An impl's associated types are read where the block is read.** `impl
     private::Sealed for u8 { type Buffer = Buf; }` may be written above or below the
     `impl Encode for u8` whose method signature names `Self::Buffer`, but an impl
     that *binds nothing* names a type from another impl, and that one has to be
     written first: `conformance/corpus/items/assoc_type_binding_later.rs` is the
     order this build refuses by name (`BUSTY002`), where rustc accepts either.
-  - Generic associated types (`type Buffer<T>;`) and associated-type defaults
-    (`type Buffer = i64;`) are refused by name (`BUSTY002`), and so is a reference
-    as a binding (`type Buffer = &Point;`), which would make the `: 'static`
-    promise on a declaration untrue.
+  - Generic associated types (`type Buffer<T>;`,
+    `conformance/corpus/items/assoc_type_gat.rs`), associated-type defaults
+    (`type Buffer = i64;`, which rustc refuses as unstable) and an associated type
+    in an inherent `impl` are refused by name (`BUSTY002`). So is a **field whose
+    type is an associated type** (`struct Holder<T: Sealed> { b: T::Buffer }`,
+    `conformance/corpus/items/assoc_type_field.rs`): its layout exists only at an
+    instantiation and this build reads a template's field types once.
+  - A bound on an associated type resolves a trait by path, so `type Buffer:
+    private::Show;` works; `marker_bound` accepts a *bare* marker name only, so
+    `T: my::Copy` is still `E0405`.
 
 - **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
   `name/mod.rs` beside the file that declares it (the crate root's own directory,
