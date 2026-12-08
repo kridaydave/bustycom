@@ -739,9 +739,16 @@ because they are runtime behaviour this layer deliberately does not implement:
   `E0616` first in rustc, so the corpus pins the pure-initialising shape
   (`crate/private_field_init`) where rustc's first code is `E0451`, and a program
   that does both is refused by both compilers under one code or the other.
+  A glob import (`use path::*`) brings a module's visible names — items, submodules
+  and, for an `enum`, its variants — into the scope that writes it, and rustc's
+  shadowing rules are kept: an item declared there and an explicit `use` both beat a
+  glob, a glob of the same thing twice is one binding, and two globs that bring
+  different targets under one name are rustc's `E0659` *where the name is used* and
+  nowhere else. A `use` written inside a function body belongs to that block, which
+  is where its names come into scope and where they go out of it.
   What is *not* implemented, each refused by name
-  under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
-  importing an enum variant (`use E::V`), `pub(in path)`, `#[path]` on a `mod`
+  under `BUSTY002` rather than resolved wrongly: importing an enum variant by name
+  (`use E::V`), `pub(in path)`, `#[path]` on a `mod`
   (which moves the file the module is read from), an item of `core`/`std` the floor
   has not built yet (`use core::mem::MaybeUninit;`, refused with the full path), an
   attribute this build cannot honour (`#[no_mangle]`, `#[repr(packed)]`,

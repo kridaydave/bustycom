@@ -1,10 +1,9 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = ""
 // exit = 0
 //
-// A glob import resolves a name against an unknown set, which this build has no shape
-// for: refused by name under `BUSTY002`, the code for a surface not implemented.
+// A glob import brings a module's public names into scope: `use crate::a::*;`
+// makes `f` name `a::f`.
 // ---
 mod a {
     pub fn f() {}

@@ -3073,6 +3073,10 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
                 ),
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
+            // A block's `use` names nothing at run time: it is resolved where the
+            // block's scope is built, and the row records that the statement was
+            // read rather than dropped.
+            StmtForm::Use(_) => (hir_kind::STMT, statement.span, String::new()),
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
         };
         let value = s.store.intern_str(&value);

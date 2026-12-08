@@ -40,7 +40,7 @@ use busty_span::{Footprint, Span};
 use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
 };
-use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, FmtPiece, FmtTarget, PatTree, StmtForm, StmtTree, TySrc, UnOp};
+use busty_syntax::{ArmTree, BinOp, BodyTree, ExprKind, ExprTree, FmtPiece, FmtTarget, PatTree, StmtForm, StmtTree, TySrc, UnOp, Vis};
 
 pub use busty_store::BodyId;
 
@@ -1431,6 +1431,76 @@ struct Checker<'a> {
     /// local that holds each value: a qualified constant is a place too, so
     /// `tables::TABLE[i]` indexes it.
     qualified_consts: Vec<(Vec<String>, LocalId)>,
+    /// The `use` declarations written in blocks this body is checking, innermost
+    /// block last. rustc hoists a block's `use` to the whole block, so they are
+    /// resolved when the block opens and consulted before the module's names.
+    use_scopes: Vec<BlockUse>,
+}
+
+/// The names one block's `use` declarations brought into scope.
+#[derive(Clone, Default)]
+struct BlockUse {
+    /// The scope the block opened, so a name is only visible while it is open.
+    scope: usize,
+    values: Vec<(String, DefId)>,
+    types: Vec<(String, DefId)>,
+    modules: Vec<(String, ModuleId)>,
+    /// The enum and variant index an enum glob brought in under a bare name.
+    variants: Vec<(String, DefId, u32)>,
+    /// Names two globs in this block landed on with different targets: rustc's
+    /// E0659, reported where the name is used.
+    ambiguous: Vec<(String, Namespace)>,
+}
+
+/// What a block's `use` bound one name to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockTarget {
+    Module(ModuleId),
+    Def(DefId),
+    Variant(DefId, u32),
+}
+
+/// Bind one name in one block scope, or note that two globs disagree about it. A
+/// name already bound to the same target changes nothing; a name bound to another
+/// target becomes rustc's ambiguity rather than the first binding winning.
+fn place_block(out: &mut BlockUse, name: &str, ns: Namespace, target: BlockTarget) {
+    let bound: Vec<BlockTarget> = match ns {
+        Namespace::Type => out
+            .modules
+            .iter()
+            .filter(|(seen, _)| seen == name)
+            .map(|(_, module)| BlockTarget::Module(*module))
+            .chain(out.types.iter().filter(|(seen, _)| seen == name).map(|(_, def)| BlockTarget::Def(*def)))
+            .collect(),
+        Namespace::Value => out
+            .values
+            .iter()
+            .filter(|(seen, _)| seen == name)
+            .map(|(_, def)| BlockTarget::Def(*def))
+            .chain(
+                out.variants
+                    .iter()
+                    .filter(|(seen, _, _)| seen == name)
+                    .map(|(_, def, index)| BlockTarget::Variant(*def, *index)),
+            )
+            .collect(),
+    };
+    if bound.contains(&target) {
+        return;
+    }
+    if !bound.is_empty() {
+        if !out.ambiguous.iter().any(|(seen, at)| seen == name && *at == ns) {
+            out.ambiguous.push((name.to_owned(), ns));
+        }
+        return;
+    }
+    match (ns, target) {
+        (Namespace::Type, BlockTarget::Module(module)) => out.modules.push((name.to_owned(), module)),
+        (Namespace::Type, BlockTarget::Def(def)) => out.types.push((name.to_owned(), def)),
+        (Namespace::Value, BlockTarget::Def(def)) => out.values.push((name.to_owned(), def)),
+        (Namespace::Value, BlockTarget::Variant(def, index)) => out.variants.push((name.to_owned(), def, index)),
+        _ => {}
+    }
 }
 
 /// Check one module-level constant's initialiser on its own. rustc checks every
@@ -1833,27 +1903,278 @@ impl<'a> Checker<'a> {
             failed_consts: Vec::new(),
             in_const: false,
             qualified_consts: Vec::new(),
+            use_scopes: Vec::new(),
         }
     }
 
-    /// The item a bare value name names in this body's module.
+    /// The item a bare value name names in this body: a block's own `use` first,
+    /// then the body's module.
     fn lookup_value(&self, name: &str) -> Option<DefId> {
-        self.res.lookup_value(self.store, self.module, name)
+        match self.block_value(name) {
+            Some(def) => def,
+            None => self.res.lookup_value(self.store, self.module, name),
+        }
     }
 
-    /// The item a bare type name names in this body's module.
+    /// The item a bare type name names in this body: a block's own `use` first,
+    /// then the body's module.
     fn lookup_type(&self, name: &str) -> Option<DefId> {
-        self.res.lookup_type(self.store, self.module, name)
+        match self.block_type(name) {
+            Some(def) => def,
+            None => self.res.lookup_type(self.store, self.module, name),
+        }
+    }
+
+    /// What the innermost open block's `use` declarations say `name` is, in the
+    /// value namespace: `Some(None)` when one of them shadows the module's name
+    /// without naming an item — an ambiguous glob — and `None` when no open block
+    /// has anything to say about it.
+    fn block_value(&self, name: &str) -> Option<Option<DefId>> {
+        self.block_name(name, Namespace::Value)
+    }
+
+    fn block_type(&self, name: &str) -> Option<Option<DefId>> {
+        self.block_name(name, Namespace::Type)
+    }
+
+    fn block_name(&self, name: &str, ns: Namespace) -> Option<Option<DefId>> {
+        self.block_name_scope(name, ns).map(|(_, def)| def)
+    }
+
+    /// The same, with the scope id the answer came from: an import written in a
+    /// block nested inside a binding's own block shadows that binding.
+    fn block_name_scope(&self, name: &str, ns: Namespace) -> Option<(usize, Option<DefId>)> {
+        for use_scope in self.use_scopes.iter().rev() {
+            if !self.scopes.contains(&use_scope.scope) {
+                continue;
+            }
+            if use_scope.ambiguous.iter().any(|(seen, namespace)| seen == name && *namespace == ns) {
+                return Some((use_scope.scope, None));
+            }
+            let table = match ns {
+                Namespace::Type => &use_scope.types,
+                Namespace::Value => &use_scope.values,
+            };
+            if let Some(def) = table.iter().rev().find(|(seen, _)| seen == name).map(|(_, def)| *def) {
+                return Some((use_scope.scope, Some(def)));
+            }
+        }
+        None
+    }
+
+
+
+    /// The module an open block's `use` brought in under `name`, if one did.
+    /// `Some(None)` is a name the block shadowed without binding.
+    fn block_module(&self, name: &str) -> Option<Option<ModuleId>> {
+        for use_scope in self.use_scopes.iter().rev() {
+            if !self.scopes.contains(&use_scope.scope) {
+                continue;
+            }
+            if use_scope.ambiguous.iter().any(|(seen, ns)| seen == name && *ns == Namespace::Type) {
+                return Some(None);
+            }
+            if let Some(module) = use_scope.modules.iter().rev().find(|(seen, _)| seen == name).map(|(_, module)| *module) {
+                return Some(Some(module));
+            }
+        }
+        None
+    }
+
+    /// The enum and variant index a glob brought into this body's scope under a
+    /// bare name: an open block's own glob first, then the module's.
+    fn glob_variant_of(&self, name: &str) -> Option<(DefId, u32)> {
+        if self.is_ambiguous(name, Namespace::Value) || self.is_ambiguous(name, Namespace::Type) {
+            return None;
+        }
+        for use_scope in self.use_scopes.iter().rev() {
+            if !self.scopes.contains(&use_scope.scope) {
+                continue;
+            }
+            if let Some((def, index)) =
+                use_scope.variants.iter().rev().find(|(seen, _, _)| seen == name).map(|(_, def, index)| (*def, *index))
+            {
+                return Some((def, index));
+            }
+        }
+        self.res.glob_variant(self.module, name)
+    }
+
+    /// Whether `name` is one two globs landed on with different targets.
+    ///
+    /// An open block's own `use` settles the question first: an import written in
+    /// an inner block shadows the module's name whether the module's is ambiguous
+    /// or not.
+    fn is_ambiguous(&self, name: &str, ns: Namespace) -> bool {
+        match self.block_name_scope(name, ns) {
+            Some((_, def)) => def.is_none(),
+            None => self.res.ambiguous_name(self.module, name, ns),
+        }
+    }
+
+    /// Whether `name` is one two globs landed on with different targets, in which
+    /// case using it is rustc's E0659. Reports the error and returns `true`.
+    fn ambiguous_name(&mut self, name: &str, ns: Namespace, span: Span) -> bool {
+        if !self.is_ambiguous(name, ns) {
+            return false;
+        }
+        self.diags.error(Code::AMBIGUOUS_GLOB, span, format!("`{name}` is ambiguous"));
+        true
+    }
+
+    /// The names one block's `use` declarations bring into scope, resolved where
+    /// the block opens. A leaf that does not resolve is rustc's `E0432` (or the
+    /// code the resolver gave it) at its own span.
+    fn block_uses(&mut self, block: &BodyTree, scope: usize) -> BlockUse {
+        let mut out = BlockUse { scope, ..BlockUse::default() };
+        let mut explicit: Vec<(String, Namespace)> = Vec::new();
+        let mut globs: Vec<&busty_syntax::UseLeaf> = Vec::new();
+        for stmt in &block.stmts {
+            let StmtForm::Use(leaves) = &stmt.form else { continue };
+            for leaf in leaves {
+                match leaf.glob {
+                    // An explicit `use` wins over a glob wherever the two are
+                    // written in one block, so the globs are placed after them.
+                    true => globs.push(leaf),
+                    false => self.block_use_leaf(leaf, &mut out, &mut explicit),
+                }
+            }
+        }
+        for leaf in globs {
+            self.block_glob_leaf(leaf, &mut out);
+        }
+        out
+    }
+
+    /// One named `use` inside a block: bind every item and module the path names
+    /// under the name the leaf gives it, in the namespaces the items occupy.
+    fn block_use_leaf(
+        &mut self,
+        leaf: &busty_syntax::UseLeaf,
+        out: &mut BlockUse,
+        explicit: &mut Vec<(String, Namespace)>,
+    ) {
+        let leaf = leaf.clone();
+        let target = match busty_resolve::resolve_leaf(self.res, self.store, self.module, &Vis::Private, &leaf) {
+            Ok(target) => target,
+            Err(error) => {
+                self.diags.error(error.code, leaf.span, error.message);
+                return;
+            }
+        };
+        let (target, name) = target;
+        let mut put = |checker: &mut Self, ns: Namespace, target: BlockTarget| {
+            if explicit.iter().any(|(seen, at)| *at == ns && *seen == name) {
+                checker.diags.error(
+                    Code::DUPLICATE_IMPORT,
+                    leaf.span,
+                    format!("the name `{name}` is defined multiple times"),
+                );
+                return;
+            }
+            explicit.push((name.clone(), ns));
+            place_block(out, &name, ns, target);
+        };
+        if let Some(module) = target.module {
+            put(self, Namespace::Type, BlockTarget::Module(module));
+        }
+        for def in target.defs {
+            for ns in self.block_namespaces(def) {
+                put(self, ns, BlockTarget::Def(def));
+            }
+        }
+    }
+
+    /// One glob inside a block: bring every name it reaches into the block's scope.
+    fn block_glob_leaf(&mut self, leaf: &busty_syntax::UseLeaf, out: &mut BlockUse) {
+        let source = match busty_resolve::glob_source(self.res, self.store, self.module, leaf) {
+            Ok(source) => source,
+            Err(error) => {
+                self.diags.error(error.code, leaf.span, error.message);
+                return;
+            }
+        };
+        for entry in busty_resolve::glob_entries(self.res, self.store, source, self.module) {
+            if let Some(module) = entry.module {
+                place_block(out, &entry.name, Namespace::Type, BlockTarget::Module(module));
+            }
+            if let Some((def, index)) = entry.variant {
+                place_block(out, &entry.name, Namespace::Value, BlockTarget::Variant(def, index));
+            }
+            for def in &entry.defs {
+                for ns in self.block_namespaces(*def) {
+                    place_block(out, &entry.name, ns, BlockTarget::Def(*def));
+                }
+            }
+        }
+    }
+
+    /// The namespaces an item occupies, as a block's `use` binds it: a `struct` is
+    /// a type (and a unit struct a value), a `fn` and a module-level `const` are
+    /// values, an `enum` and a `trait` are types.
+    fn block_namespaces(&self, def: DefId) -> Vec<Namespace> {
+        let mut out: Vec<Namespace> = Vec::new();
+        if self.res.sig(def).is_some() || self.res.value_item(def).is_some() {
+            out.push(Namespace::Value);
+        }
+        if self.res.adt(def).is_some() || self.res.trait_of(def).is_some() {
+            out.push(Namespace::Type);
+        }
+        if let Some(adt) = self.res.adt(def) {
+            let unit = adt.kind == AdtKind::Struct
+                && adt
+                    .variants
+                    .first()
+                    .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple && !variant.named);
+            if unit && !out.contains(&Namespace::Value) {
+                out.push(Namespace::Value);
+            }
+        }
+        out
+    }
+
+    /// Where a path starts: a block's own `use` may bring a module in, and a path
+    /// written inside that block names it as its first segment.
+    fn path_root<'s>(&self, segments: &'s [String]) -> (ModuleId, &'s [String]) {
+        if segments.len() > 1 {
+            if let Some(Some(module)) = self.block_module(&segments[0]) {
+                return (module, &segments[1..]);
+            }
+        }
+        (self.module, segments)
     }
 
     /// Resolve a path that names a type, printing what failed when nothing does.
     fn type_path_of(&mut self, segments: &[String], span: Span) -> Option<DefId> {
-        match self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span) {
+        let (from, rest) = self.path_root(segments);
+        if segments.len() == 1 {
+            return self.bare_type(segments, span);
+        }
+        match self.res.item_path(self.store, from, rest, false, Namespace::Type, span) {
             Ok(def) => Some(def),
             Err(error) => {
                 self.diags.error(error.code, span, error.message);
                 None
             }
+        }
+    }
+
+    /// A one-segment type path: the block's own `use` first, then the module's.
+    fn bare_type(&mut self, segments: &[String], span: Span) -> Option<DefId> {
+        let name = segments.first().map(String::as_str).unwrap_or_default();
+        match self.block_type(name) {
+            Some(Some(def)) => Some(def),
+            Some(None) => {
+                self.ambiguous_name(name, Namespace::Type, span);
+                None
+            }
+            None => match self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span) {
+                Ok(def) => Some(def),
+                Err(error) => {
+                    self.diags.error(error.code, span, error.message);
+                    None
+                }
+            },
         }
     }
 
@@ -1897,11 +2218,19 @@ impl<'a> Checker<'a> {
     /// another — `m::P` is a module's type, `E::V` an enum's variant — and a
     /// reading that fails is not an error until both have.
     fn try_type_path(&self, segments: &[String], span: Span) -> Option<DefId> {
-        self.res.item_path(self.store, self.module, segments, false, Namespace::Type, span).ok()
+        let (from, rest) = self.path_root(segments);
+        if segments.len() == 1 {
+            return self.lookup_type(segments.first().map(String::as_str).unwrap_or_default());
+        }
+        self.res.item_path(self.store, from, rest, false, Namespace::Type, span).ok()
     }
 
     fn try_value_path(&self, segments: &[String], span: Span) -> Option<DefId> {
-        self.res.item_path(self.store, self.module, segments, false, Namespace::Value, span).ok()
+        let (from, rest) = self.path_root(segments);
+        if segments.len() == 1 {
+            return self.lookup_value(segments.first().map(String::as_str).unwrap_or_default());
+        }
+        self.res.item_path(self.store, from, rest, false, Namespace::Value, span).ok()
     }
 
     /// Whether the reading body may see a field declared on `def`.
@@ -2391,7 +2720,8 @@ impl<'a> Checker<'a> {
     /// The binding a bare name resolves to: the most recent declaration of it in
     /// this block or any block enclosing it.
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
-        self.locals
+        let found = self
+            .locals
             .iter()
             .enumerate()
             .rev()
@@ -2403,7 +2733,18 @@ impl<'a> Checker<'a> {
                     // materialised for the body are.
                     && (!self.in_const || self.const_locals.iter().any(|(_, constant)| *constant as usize == *index))
             })
-            .map(|(index, _)| index as LocalId)
+            .map(|(index, _)| index as LocalId);
+        // A `use` written in a block inside the binding's own block is an inner
+        // scope, and an inner scope's import shadows the binding: rustc resolves
+        // `{ use a::*; f }` to `a::f` even when the body around it declares `f`.
+        if let Some(local) = found {
+            if let Some((scope, _)) = self.block_name_scope(name, Namespace::Value) {
+                if self.locals[local as usize].scope < scope {
+                    return None;
+                }
+            }
+        }
+        found
     }
 
     /// A whole-value read of a struct or an enum moves it; a second read is
@@ -2544,10 +2885,12 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.param_ty(name) {
             return Ok(ty);
         }
-        match self.res.lookup_type(self.store, self.module, name) {
+        match self.lookup_type(name) {
             Some(def) => Ok(Ty::Adt(def)),
             None => {
-                self.diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope"));
+                if !self.ambiguous_name(name, Namespace::Type, span) {
+                    self.diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope"));
+                }
                 Err(())
             }
         }
@@ -2788,7 +3131,9 @@ impl<'a> Checker<'a> {
             None if self.capture(name, span).is_some() => Ok(self.locals.len() as LocalId - 1),
             None if self.suppressed => Err(()),
             None => {
-                self.diags.error(Code::NAME_NOT_FOUND, span, format!("cannot find value `{name}` in this scope"));
+                if !self.ambiguous_name(name, Namespace::Value, span) {
+                    self.diags.error(Code::NAME_NOT_FOUND, span, format!("cannot find value `{name}` in this scope"));
+                }
                 Err(())
             }
         }
@@ -2802,13 +3147,22 @@ impl<'a> Checker<'a> {
         let scope = self.next_scope;
         self.next_scope += 1;
         self.scopes.push(scope);
+        // A block's `use` declarations are hoisted to the whole block, exactly as
+        // rustc resolves them: their names are in scope above the statements that
+        // write them, and out of scope below the block.
+        let use_scope = self.block_uses(block, scope);
+        self.use_scopes.push(use_scope);
         let mut diverged = false;
         let mut stmts = std::mem::take(&mut self.preset);
         stmts.reserve(block.stmts.len());
         for stmt in &block.stmts {
+            if matches!(stmt.form, StmtForm::Use(_)) {
+                continue;
+            }
             let stmt = match self.check_stmt(stmt) {
                 Ok(stmt) => stmt,
                 Err(()) => {
+                    self.use_scopes.pop();
                     self.scopes.pop();
                     return Err(());
                 }
@@ -2823,11 +3177,13 @@ impl<'a> Checker<'a> {
             Some(tail) => match self.check_expr(tail, expected) {
                 Ok(tail) => Some(Box::new(tail)),
                 Err(()) => {
+                    self.use_scopes.pop();
                     self.scopes.pop();
                     return Err(());
                 }
             },
         };
+        self.use_scopes.pop();
         self.scopes.pop();
         if tail.as_ref().is_some_and(|tail| self.expr_diverges(tail)) {
             diverged = true;
@@ -2883,6 +3239,16 @@ impl<'a> Checker<'a> {
 
     fn check_stmt(&mut self, stmt: &StmtTree) -> Result<TStmt, ()> {
         match &stmt.form {
+            // A block's `use` is resolved when the block opens, so this is only
+            // reachable from a body position this build does not read as a block.
+            StmtForm::Use(_) => {
+                self.diags.error(
+                    Code::NOT_BUILT,
+                    stmt.span,
+                    "a `use` statement outside a block: this build resolves a block's imports when it opens".to_owned(),
+                );
+                Err(())
+            }
             StmtForm::Let { name, mutable, ty, init, .. } => {
                 let declared = match ty {
                     None => None,
@@ -3125,7 +3491,7 @@ impl<'a> Checker<'a> {
                 if let Some(ty) = self.param_ty(name) {
                     return Some(ty);
                 }
-                match self.res.lookup_type(self.store, self.module, name) {
+                match self.lookup_type(name) {
                     Some(def) => {
                         let expected = self.res.params(def).len();
                         if expected > 0 {
@@ -3174,11 +3540,13 @@ impl<'a> Checker<'a> {
                     // compiler's heap string rather than an unknown name.
                     None if name == "String" => Some(Ty::String),
                     None => {
-                        self.diags.error(
-                            Code::TYPE_NOT_FOUND,
-                            span,
-                            format!("cannot find type `{name}` in this scope"),
-                        );
+                        if !self.ambiguous_name(name, Namespace::Type, span) {
+                            self.diags.error(
+                                Code::TYPE_NOT_FOUND,
+                                span,
+                                format!("cannot find type `{name}` in this scope"),
+                            );
+                        }
                         None
                     }
                 }
@@ -3311,12 +3679,14 @@ impl<'a> Checker<'a> {
                         }
                     };
                 }
-                let Some(def) = self.res.lookup_type(self.store, self.module, name) else {
-                    self.diags.error(
-                        Code::TYPE_NOT_FOUND,
-                        span,
-                        format!("cannot find type `{name}` in this scope"),
-                    );
+                let Some(def) = self.lookup_type(name) else {
+                    if !self.ambiguous_name(name, Namespace::Type, span) {
+                        self.diags.error(
+                            Code::TYPE_NOT_FOUND,
+                            span,
+                            format!("cannot find type `{name}` in this scope"),
+                        );
+                    }
                     return None;
                 };
                 let expected = self.res.params(def).len();
@@ -3927,6 +4297,18 @@ impl<'a> Checker<'a> {
                 None => Err(()),
             };
         }
+        // A name two globs disagree about is rustc's E0659, whatever the literal
+        // would have been.
+        if path.len() == 1 && self.ambiguous_name(&path[0], Namespace::Type, span) {
+            return Err(());
+        }
+        // A variant a glob brought into scope: `use a::E::*;` makes `V { … }` a
+        // literal of the enum's struct variant.
+        if path.len() == 1 {
+            if let Some((def, variant)) = self.glob_variant_of(&path[0]) {
+                return Ok((def, variant));
+            }
+        }
         // `Self { … }` is a literal of the type the block is implementing for.
         if path.len() == 1 && path[0] == "Self" {
             let Some((def, _inst)) = self.self_ty.and_then(|ty| self.decompose(ty)) else {
@@ -4174,6 +4556,19 @@ impl<'a> Checker<'a> {
             );
             return Err(());
         }
+        // A name two globs disagree about is rustc's E0659, before anything is
+        // said about what kind of thing it was.
+        if self.ambiguous_name(callee, Namespace::Value, callee_span) {
+            return Err(());
+        }
+        // A tuple variant a glob brought into scope is a constructor like any
+        // other: `use a::E::*;` then `V(1)`.
+        if let Some((def, variant)) = self.glob_variant_of(callee) {
+            if !type_args_ok(self, callee_span) {
+                return Err(());
+            }
+            return self.check_variant_ctor(def, Vec::new(), variant, args, hint, span);
+        }
         // A tuple `struct`'s constructor is named like a function and is not one:
         // its fields are their own types, checked positionally.
         if let Some(def) = self.lookup_type(callee) {
@@ -4228,7 +4623,9 @@ impl<'a> Checker<'a> {
                 );
                 return Err(());
             }
-            self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
+            if !self.ambiguous_name(callee, Namespace::Value, callee_span) {
+                self.diags.error(Code::NAME_NOT_FOUND, callee_span, format!("cannot find function `{callee}` in this scope"));
+            }
             return Err(());
         };
         let Some(sig) = self.sig_of(def) else {
@@ -7527,6 +7924,14 @@ impl<'a> Checker<'a> {
             failed_consts: Vec::new(),
             in_const: false,
             qualified_consts: Vec::new(),
+            // A closure body sees the `use` declarations of the blocks it is
+            // written in. Its own scope list starts again at 0, so every
+            // inherited scope is remapped to the closure's outermost one.
+            use_scopes: self
+                .use_scopes
+                .iter()
+                .map(|use_scope| BlockUse { scope: 0, ..use_scope.clone() })
+                .collect(),
             closure: Some(ClosureBody {
                 id,
                 env,
@@ -9589,6 +9994,16 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+        // A variant a glob brought into scope: `use a::E::*;` makes `P { x }` a
+        // pattern of the enum's struct variant.
+        if path.len() == 1 {
+            if let Some((def, variant)) = self.glob_variant_of(&path[0]) {
+                return Some((def, variant));
+            }
+            if self.ambiguous_name(&path[0], Namespace::Type, span) {
+                return None;
+            }
+        }
         if !qualifier.is_empty() {
             if let Some(def) = self.try_type_path(qualifier, span) {
                 if let Some(variant) = self.variant_of(def, name) {
@@ -10747,6 +11162,30 @@ impl<'a> Checker<'a> {
                             }
                             None => (self.locals[local as usize].ty, TExprKind::Local(local)),
                         }
+                    } else if let Some((variant_enum, variant)) = self.glob_variant_of(&name) {
+                        // A variant a glob brought into scope: `use a::E::*;` makes
+                        // a bare `V` a value of `E`, under the same rules the
+                        // qualified spelling follows.
+                        let Some(adt) = self.res.adt(variant_enum) else { return Err(()) };
+                        let declared = adt.variants.get(variant as usize).cloned();
+                        if declared.as_ref().is_some_and(|variant| variant.named) {
+                            self.diags.error(
+                                Code::STRUCT_VARIANT,
+                                span,
+                                format!("expected value, found struct variant `{name}`"),
+                            );
+                            return Err(());
+                        }
+                        let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
+                        if tuple || declared.as_ref().is_some_and(|variant| !variant.fields.is_empty()) {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("a variant constructor used as a value (`{name}`, a function pointer)"),
+                            );
+                            return Err(());
+                        }
+                        (Ty::Adt(variant_enum), TExprKind::Struct { def: variant_enum, inst: Vec::new(), variant: Some(variant), fields: Vec::new() })
                     } else if let Some(adt_def) = self.lookup_type(&name) {
                         // A unit struct is a value; a tuple struct and an enum are
                         // types, and rustc refuses them in value position.
@@ -12993,6 +13432,14 @@ impl Names for StmtTree {
                 }
             }
             StmtForm::Expr(expr) => expr.collect(out),
+            StmtForm::Use(leaves) => {
+                for leaf in leaves {
+                    out.extend(leaf.segments.iter().cloned());
+                    if let Some(alias) = &leaf.alias {
+                        out.push(alias.clone());
+                    }
+                }
+            }
             StmtForm::Unsupported(_) => {}
         }
     }
