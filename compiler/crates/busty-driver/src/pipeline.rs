@@ -1145,7 +1145,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 let scope = items.iter().filter_map(|item| item.scope.clone()).max_by_key(|scope| scope.seq);
                 if let Some(scope) = scope {
                     for item in &mut made {
-                        item.scope.get_or_insert(scope.clone());
+                        stamp_scope(item, &scope);
                     }
                 }
                 items.extend(made);
@@ -1153,6 +1153,29 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
         }
     }
     diags.errors() == errors_before
+}
+
+/// Stamp the items a derive wrote with the scope of the module they landed in, and
+/// their module's own items with the module they wrote: a body is expanded in its
+/// own pass, and an unstamped item would let a call resolve in any module.
+fn stamp_scope(item: &mut ItemTree, scope: &busty_syntax::MacroScope) {
+    item.scope.get_or_insert_with(|| scope.clone());
+    let outer = item.scope.clone().unwrap_or_else(|| scope.clone());
+    match &mut item.data {
+        ItemData::Mod(tree) => {
+            if let Some(nested) = &mut tree.items {
+                let inner = busty_syntax::MacroScope { modules: {
+                    let mut modules = outer.modules.clone();
+                    modules.push(tree.name.clone());
+                    modules
+                }, seq: outer.seq };
+                for item in nested.iter_mut() {
+                    stamp_scope(item, &inner);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The crate that declares `derive`, for a diagnostic that must name it even

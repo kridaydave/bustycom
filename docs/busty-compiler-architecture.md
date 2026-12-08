@@ -166,10 +166,11 @@ engines:
   its module: `macro_rules!` is textual, so a definition is in scope for the items
   and bodies after it, and a definition written in a `mod` — written or produced by
   a macro — reaches that module and the modules inside it, never the file around it;
-  a call in a body is answered from the item's own stamped scope — its module
-  path, the chain of expansions that produced it, and its place in the item walk —
-  because a body is expanded in its own pass and items a macro writes all keep the
-  invocation's span. Hygiene is a rename rather than a syntax
+  a call in a body is answered from the item's own stamped scope — its module path
+  and its place in the item walk, a counter that runs across the crate and never
+  resets, so the file check in the lookup is what keeps one file's places from
+  answering another's — because a body is expanded in its own pass and items a
+  macro writes all keep the invocation's span. Hygiene is a rename rather than a syntax
   context: the names a transcriber binds are made unique per expansion, and every
   use of one moves with it, which the resolver that follows can honour. What stays
   as written is what a name's *position* says it is not the binding — a field or a

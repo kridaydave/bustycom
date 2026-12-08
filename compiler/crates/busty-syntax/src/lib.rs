@@ -2667,8 +2667,10 @@ impl BuiltinExpansion {
             })
             .map(|(_, scope)| scope)
             .collect();
+        // A definition the caller's own module chain wrote, only later: `mod a`'s
+        // body calling a macro the file writes below it.
         let same_module = hidden.iter().any(|scope| match &self.context {
-            Some(caller) => scope.modules == caller.modules,
+            Some(caller) => caller.modules.starts_with(&scope.modules),
             None => false,
         });
         let message = match (elsewhere, hidden.is_empty(), same_module) {

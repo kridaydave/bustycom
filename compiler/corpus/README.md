@@ -191,22 +191,24 @@ because they are runtime behaviour this layer deliberately does not implement:
     type error inside an expansion points at the macro call rather than at the
     line the arm wrote, and a later phase's diagnostic says "did not implement"
     about the invocation rather than the macro's name.
-  - **Scope is a module, an expansion, and the order the walk reaches items in.**
-    A definition is in scope for the items and bodies after it, inside the module
-    that writes it and the modules inside that, and inside the expansion that
-    writes it. So a call above its definition is refused by name
+  - **Scope is a module and the order the walk reaches items in.** A definition is
+    in scope for the items and bodies after it, inside the module that writes it and
+    the modules inside that. A call above its definition is refused by name
     (`refusals/macro_before_definition.rs`); a module's `m` does not shadow the
     file's `m` (`macros/mod_scope.rs`); a module a macro writes is that module for
     this purpose (`macros/mod_written.rs`, `macros/produced_scope.rs`); and a
-    `macro_rules!` an expansion writes is in scope for the rest of that expansion,
-    not for the file around it. Every item carries that scope — its module path,
-    the chain of expansions that produced it, and its place in the walk — because
-    items a macro writes all keep the invocation's span and a span cannot order
-    them. One consequence is named rather than left to be found: a definition
-    written in *another* file is not visible at all, so a call to one is refused
-    under `BUSTY002` rather than expanded without its `use` path being understood,
-    and a module loaded from another file is that other file for this purpose. A
-    `use`d macro is not resolved either.
+    `macro_rules!` an expansion writes is in scope for the code after it in that
+    module, as a written one is, because rustc's scope is textual
+    (`macros/expansion_scope.rs`). Every item carries that scope — its module path
+    and its place in the walk — because items a macro writes all keep the
+    invocation's span, and a span cannot order them. Two consequences are named
+    rather than left to be found: a definition written in *another* file is not
+    visible at all, so a call to one is refused under `BUSTY002` rather than
+    expanded without its `use` path being understood, and a module loaded from
+    another file is that other file for this purpose; and where rustc refuses two
+    definitions of one name in one module as `E0659` — a written one and an expanded
+    one, or two expansions' — this build takes the last, which is the same direction
+    as the other over-acceptances here. A `use`d macro is not resolved either.
   - **Bounded, and the bound names the macro.** A chain of expansions bounded at
     rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
     token-volume budget are refused under `BUSTY004`, and the numbers live in
