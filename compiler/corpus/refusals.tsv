@@ -188,6 +188,8 @@ derive_eq_float_field.rs	E0277	the trait bound `f64: Eq` is not satisfied
 derive_copy_without_clone.rs	E0277	the trait bound `Tag: Clone` is not satisfied
 derive_eq_without_partial_eq.rs	E0277	can't compare `Tag` with `Tag`
 derive_generic_parameter.rs	BUSTY002	a `#[derive(Clone)]` on a type with a generic parameter
-derive_clone_option_field.rs	BUSTY002	a `#[derive(Clone)]` on a field of type
-derive_clone_box_field.rs	BUSTY002	a `#[derive(Clone)]` on a field of type
-derive_clone_array_field.rs	BUSTY002	a `#[derive(Clone)]` on a field of type
+derive_clone_option_field.rs	BUSTY002	has no clone of an `Option` yet
+derive_clone_box_field.rs	BUSTY002	has no clone of a `Box` yet
+derive_clone_array_field.rs	BUSTY002	has no clone of an array of a type it cannot copy yet
+derive_copy_unbounded_parameter.rs	E0204	the trait `Copy` cannot be implemented for this type
+derive_copy_without_clone_impl.rs	E0277	the trait bound `Tag: Clone` is not satisfied

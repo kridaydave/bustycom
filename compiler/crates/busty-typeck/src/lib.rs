@@ -2173,7 +2173,7 @@ impl<'a> Checker<'a> {
             // A struct or an enum that implements `Copy` is read rather than
             // moved: `#[derive(Copy)]` is exactly what makes the second use of a
             // value legal, and this build honours it here.
-            Ty::Adt(_) if self.res.is_copy(ty) => false,
+            Ty::Adt(_) | Ty::App(_) if self.res.is_copy(ty) => false,
             Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;

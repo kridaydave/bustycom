@@ -65,6 +65,7 @@ comparison. Neither is a discovery.
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
 | `p38_iterators` | an iterator chain over a slice, an array and a vector: `iter` and `into_iter`, the adapters `map`, `filter`, `take`, `skip` and `rev`, the consumers `collect` into a `Vec<i64>`, `count`, `sum`, `for_each`, `last` and an iterator bound to a name that `next` advances twice and then exhausts, a `for` loop over a chain, and `skip` then `take` as one window |
 | `p40_derives` | the builtin derives written from a type's own shape: `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Default` and `Hash` on named, tuple and unit-shaped structs and on a `match`-like enum — `Debug`'s shape per struct kind and per variant, `==` as field conjunction, `Ord`'s declaration order (two values that differ only in the *second* field), a `Copy` value used after being passed by value, a clone that copies a `String`'s bytes, and `Default`'s zero for a number, a `bool`, a `String`, a `Vec` and an `Option` |
+| `p41_copy_generic` | a `Copy` impl whose field is a bound parameter: `impl<T: Copy> Copy for Wrapper<T>` with its `Clone` beside it, a value handed to a function by value and used again, and the same value copied twice — rustc's accepted program for the shape `refusals/derive_copy_unbounded_parameter.rs` refuses |
 | `p39_iter_lazy` | where an adapter pulls from: `take` asks the sequence for one item at a time and stops asking, so a `map`/`filter` written above it runs exactly as often as rustc's does — twice for `take(2)`, never for `take(0)` — while `skip` pulls and discards, so a `map` above it runs for the skipped items too; every closure counts its own calls and the counts are printed beside the items they produced |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
@@ -1214,8 +1215,15 @@ Two of those the crate author can hit with a type this build *does* handle, and 
 refusal says so rather than blaming the type: `Copy` over a field whose type is
 this crate's own `Copy` struct is **not** refused — the `impl Copy` is written and
 the registration pass checks every field, so `Outer { inner: Inner }` with
-`Inner: Copy` derives `Copy` like rustc's does. A field that is not `Copy` is
-rustc's `E0204`, naming the field, from that same pass.
+`Inner: Copy` derives `Copy` like rustc's does. That pass holds rustc's own
+obligations for a hand-written impl too: a field that is not `Copy` is `E0204`
+naming the field, a `&mut` field and an unbounded parameter are `E0204` as well, a
+`Copy` impl beside no `Clone` impl is `E0277`, and an impl whose field is a
+parameter is accepted only where the impl's own bound says the parameter is `Copy`
+(`p41_copy_generic`). One shape is refused by name instead: `impl Copy for
+Wrapper<u64>`, an *instantiation* the registration pass does not carry the
+arguments of (`BUSTY002`), where refusing to guess beats an `E0204` rustc does
+not give.
 
 Three more differences are semantic rather than a refusal:
 

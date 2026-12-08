@@ -3757,6 +3757,14 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
 /// would be two owners of one allocation and a double free, so the impl is refused
 /// rather than accepted as a promise nothing keeps.
 fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
+    // The instantiation an `impl Copy for W<u64>` names: its arguments are what a
+    // parameter in the layout stands for, and a bare `impl<T> Copy for W<T>` has
+    // none, so its parameters stay parameters.
+    let args_of = |self_ty: Ty| match self_ty {
+        Ty::App(app) => res.apps.get(app as usize).map(|(_, args)| args.clone()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let clone_marker = res.builtin_trait_def("Clone");
     for header in &res.impls {
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def) else { continue };
@@ -3764,12 +3772,32 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
             continue;
         }
         let Ty::Adt(def) = res.head(header.self_ty) else { continue };
+        // `Copy` requires `Clone`: rustc's E0277 on the `Copy` impl, which a
+        // hand-written `impl Copy for S {}` beside no `Clone` impl meets here too.
+        // A `#[derive(Copy)]` without `Clone` is refused at the derive first, so
+        // this fires for the written impl alone. The question is asked by head,
+        // like the field walk below: `impl Clone for W<u64>` answers for the
+        // instantiation a `impl Copy for W<u64>` names.
+        let has_clone = clone_marker.is_some_and(|marker| {
+            res.impls.iter().any(|other| other.trait_def == Some(marker) && res.head(other.self_ty) == Ty::Adt(def))
+        });
+        if !has_clone {
+            let name = res.adt_name(def).unwrap_or("this type").to_owned();
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                header.span,
+                format!("the trait bound `{name}: Clone` is not satisfied: `Copy` requires `Clone`, and nothing implements `Clone` for `{name}`"),
+            );
+            continue;
+        }
+        let args = args_of(header.self_ty);
         let Some(adt) = res.adt(def) else { continue };
         let Some(layout) = res.layout(def) else { continue };
         let mut refused = false;
         for (variant, laid) in layout.variants.iter().enumerate() {
             for (index, field_ty) in laid.fields.iter().enumerate() {
-                if copyable_field(res, *field_ty) {
+                let copy = copyable_field(res, def, *field_ty, &args, &header.params);
+                if copy == FieldCopy::Copy {
                     continue;
                 }
                 let field = adt.field(variant as u32, index as u32);
@@ -3777,18 +3805,39 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
                     Some(name) => format!("field `{name}`"),
                     None => format!("field `{index}`"),
                 };
+                // An instantiation this pass cannot read — `impl Copy for W<u64>`,
+                // whose arguments registration does not carry — is refused by name
+                // rather than answered with a code rustc does not give it.
+                let unread = match &copy {
+                    FieldCopy::Unreadable(param) => Some(param.clone()),
+                    _ => None,
+                };
                 let shown = match *field_ty {
-                    Ty::Param(_) | Ty::GenVar(_) => "a generic parameter".to_owned(),
+                    Ty::Param(which) => match header.params.get(which as usize) {
+                        Some(param) => param.name.clone(),
+                        None => "a generic parameter".to_owned(),
+                    },
+                    Ty::GenVar(_) => "a generic parameter".to_owned(),
                     other => res.ty_name(other),
                 };
-                diags.error(
-                    Code::COPY_NOT_IMPLEMENTED,
-                    field.map_or(header.span, |field| field.span),
-                    format!(
-                        "the trait `Copy` cannot be implemented for this type: {what} of `{}` has type `{shown}`, which is not `Copy` (a `String`, a `Vec`, a `Box`, a `&mut` and a generic parameter own what they point at)",
-                        adt.name
+                match unread {
+                    Some(param) => diags.error(
+                        Code::UNSUPPORTED,
+                        field.map_or(header.span, |field| field.span),
+                        format!(
+                            "an `impl Copy` for `{}` whose {what} has type `{param}`: this build checks a `Copy` impl against the type's declared layout, and does not read the argument an instantiation like `{}<…>` names",
+                            adt.name, adt.name
+                        ),
                     ),
-                );
+                    None => diags.error(
+                        Code::COPY_NOT_IMPLEMENTED,
+                        field.map_or(header.span, |field| field.span),
+                        format!(
+                            "the trait `Copy` cannot be implemented for this type: {what} of `{}` has type `{shown}`, which is not `Copy` (a `String`, a `Vec` and a `Box` own what they point at, and a `&mut` or an unbounded generic parameter is not `Copy`)",
+                            adt.name
+                        ),
+                    ),
+                }
                 refused = true;
                 break;
             }
@@ -3808,26 +3857,64 @@ fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
 /// Whether a field of an `impl Copy` is itself copyable. A parameter is what the
 /// impl's own bound says it is, and a named type is copyable when a `Copy` impl of
 /// it exists in this crate.
-fn copyable_field(res: &Resolution, ty: Ty) -> bool {
+#[derive(PartialEq)]
+enum FieldCopy {
+    /// The field is `Copy` in this build.
+    Copy,
+    /// rustc refuses the impl too, with `E0204`.
+    NotCopy,
+    /// A parameter this build cannot resolve: the impl names an instantiation whose
+    /// arguments registration does not carry, so there is no `E0204` to answer.
+    Unreadable(String),
+}
+
+fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
     match ty {
-        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => true,
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
         // rustc either, and two `&mut` to one place is the aliasing rule the marker
         // exists to keep.
-        Ty::Ref { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } | Ty::OptRef { mutable: true, .. } => false,
-        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } => true,
-        Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => true,
-        // A parameter is `Copy` only where the impl's own bound says so, and this
-        // build reads no bound on a builtin trait: rustc answers E0204 for
-        // `impl<T> Copy for W<T>`, and so does this pass.
-        Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => false,
-        Ty::IntVar(_) | Ty::FloatVar(_) => true,
-        Ty::Adt(def) => res.implements_builtin(Ty::Adt(def), "Copy"),
-        Ty::Array { elem, .. } | Ty::Option { elem } => match elem {
-            ElemTy::Adt(def) => res.implements_builtin(Ty::Adt(def), "Copy"),
-            _ => true,
+        Ty::Ref { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } | Ty::OptRef { mutable: true, .. } => FieldCopy::NotCopy,
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } => FieldCopy::Copy,
+        Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
+        // A parameter is `Copy` where the instantiation gave it a type, and
+        // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
+        // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
+        // E0204. An impl that declares no parameter but whose layout still holds one
+        // names an instantiation this pass cannot read, and that is a refusal by
+        // name rather than a code.
+        Ty::Param(which) => match args.get(which as usize) {
+            Some(arg) => copyable_field(res, def, *arg, &[], params),
+            None => match params.get(which as usize) {
+                Some(param) => match res.builtin_trait_def("Copy") {
+                    Some(copy_marker) if param.bounds.contains(&copy_marker) => FieldCopy::Copy,
+                    _ => FieldCopy::NotCopy,
+                },
+                None => {
+                    // The name the type's own declaration gave the parameter.
+                    let named = res
+                        .generics
+                        .iter()
+                        .find(|(declared, _)| *declared == def)
+                        .and_then(|(_, params)| params.get(which as usize).map(|param| param.name.clone()));
+                    FieldCopy::Unreadable(named.unwrap_or_else(|| "a generic parameter".to_owned()))
+                }
+            },
         },
-        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => false,
+        Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => FieldCopy::NotCopy,
+        Ty::IntVar(_) | Ty::FloatVar(_) => FieldCopy::Copy,
+        Ty::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
+            true => FieldCopy::Copy,
+            false => FieldCopy::NotCopy,
+        },
+        Ty::Array { elem, .. } | Ty::Option { elem } => match elem {
+            ElemTy::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
+                true => FieldCopy::Copy,
+                false => FieldCopy::NotCopy,
+            },
+            _ => FieldCopy::Copy,
+        },
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
     }
 }
 

@@ -179,3 +179,7 @@ path = "src/bin/p39_dyn_error.rs"
 [[bin]]
 name = "p40_dyn_temp"
 path = "src/bin/p40_dyn_temp.rs"
+
+[[bin]]
+name = "p41_copy_generic"
+path = "src/bin/p41_copy_generic.rs"
