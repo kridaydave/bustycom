@@ -3076,7 +3076,9 @@ mod tests {
             // A plain closure parses now; what is still carried by name is a
             // closure with a qualifier this build does not implement.
             ("fn main() { let f = async || 1; }", "the closure"),
-            ("fn main() { let x = *p; }", "a dereference (`*`)"),
+            // `*p` parses now: the checker lowers a dereference as a place read,
+            // so the tree carries the operator rather than a named refusal.
+            ("fn main() { let x = *p; }", "Unary(Deref"),
             ("fn main() { for i in 0..1 {} }", "a `for` loop"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
