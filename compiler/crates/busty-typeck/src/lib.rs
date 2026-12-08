@@ -4107,6 +4107,20 @@ impl<'a> Checker<'a> {
                 projections.push(TProjection::Deref);
             }
         }
+        // A place here is leading stars and then fields, so `*h.b = v` and
+        // `(*h).b = v` are one tree: rustc reads the first as `*(h.b)` and the
+        // second as a write into the box's pointee's field. The two disagree, and
+        // there is no room in this tree to keep them apart, so a place that mixes
+        // them is refused by name rather than written into whichever program the
+        // walk happens to reach.
+        if place.derefs > 0 && !place.fields.is_empty() {
+            refusal(
+                self.diags,
+                place.span,
+                "a write through a place that mixes stars and fields (`*h.b = v`)",
+            );
+            return Err(());
+        }
         // The stars the source wrote before the name: `*b = v` writes the value
         // the box owns, and a write through `&mut` follows the reference's own
         // mutability rather than the binding's.
@@ -4132,25 +4146,6 @@ impl<'a> Checker<'a> {
                     if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
-                    }
-                    // `*h.b = v` writes through a box held in a field. A place here
-                    // is written as leading stars and then fields, so the source
-                    // form parses as `(*h).b` — a different program — and the type
-                    // proves it: this struct's first field is a box.
-                    if let Some(first) = place.fields.first() {
-                        let through_field_box = self
-                            .decompose(self.representative(ty))
-                            .and_then(|(def, _)| self.adt(def).and_then(|adt| adt.field_index(0, first)))
-                            .and_then(|index| self.field_of(self.representative(ty), first, place.span).ok().map(|(_, field_ty)| field_ty).map(|field_ty| (index, field_ty)))
-                            .is_some_and(|(_, field_ty)| matches!(self.representative(field_ty), Ty::Box(_)));
-                        if through_field_box {
-                            refusal(
-                                self.diags,
-                                place.span,
-                                "a write through a box held in a struct field (`*h.b = v`)",
-                            );
-                            return Err(());
-                        }
                     }
                     self.diags.error(
                         Code::CANNOT_DEREF,
@@ -5425,6 +5420,14 @@ impl<'a> Checker<'a> {
                 // pointee's glue. Anything `Copy` is an ordinary copy and the box
                 // keeps its value.
                 if !self.is_copy_ty(ty) {
+                    // Only a box can give its value away: a `*r` through a reference
+                    // is a move out of borrowed storage, which rustc refuses (E0507)
+                    // and this build declines by name.
+                    let root_is_box = matches!(self.representative(self.locals[place.local as usize].ty), Ty::Box(_));
+                    if !root_is_box {
+                        refusal(self.diags, span, "moving a value out of a reference (`let x = *r;`)");
+                        return Err(());
+                    }
                     if let [TProjection::Deref] = place.projections.as_slice() {
                         self.move_out(place.local, expr.span)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
