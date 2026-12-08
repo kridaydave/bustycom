@@ -469,7 +469,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
     for index in 0..checked.params.len() {
         let local = Local(checked.params[index]);
         if let Some(ty) = builder.mir.locals.get(local.0 as usize).copied() {
-            if owns_something(ty) {
+            if owns_something(store, ty) {
                 builder.set_flag(local, true);
             }
         }
@@ -544,8 +544,18 @@ struct LoopTarget {
 /// Whether a value of this type owns something a drop has to release. Codegen
 /// decides the same question exactly, from the layouts; this is the coarse test
 /// that puts a `Drop` where one might be needed.
-fn owns_something(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. }) || matches!(ty, Ty::Dyn { owned: true, .. })
+/// Whether a value of `ty` owns anything a drop releases. The tuple table is the
+/// store's because a tuple has no def to look its elements up by.
+fn owns_something(store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        // A tuple owns whatever its elements own: `(String, u8)` releases its
+        // first field at the end of the scope that holds it, in order.
+        Ty::Tuple(index) => store
+            .tuple_of(index)
+            .is_some_and(|elements| elements.iter().any(|element| owns_something(store, *element))),
+        _ => false,
+    }
 }
 
 /// One lexical scope's locals.
@@ -861,7 +871,7 @@ impl Builder<'_> {
                     } else {
                         let value = self.lower_expr(init)?;
                         self.assign(Local(*local), Rvalue::Use(value));
-                        if owns_something(init.ty) {
+                        if owns_something(self.store, init.ty) {
                             self.set_flag(Local(*local), true);
                         }
                     }
@@ -885,7 +895,7 @@ impl Builder<'_> {
                         let place_shaped = busty_typeck::is_place_read(init);
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
-                            if owns_something(init.ty) {
+                            if owns_something(self.store, init.ty) {
                                 let temp = self.temp(init.ty);
                                 self.assign(temp, Rvalue::Use(value));
                                 self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
@@ -934,7 +944,7 @@ impl Builder<'_> {
                     // temporary of a type that owns something is dropped at the
                     // end of its statement: `Box::new(p);` frees the allocation
                     // before the next statement runs.
-                    if owns_something(expr.ty) {
+                    if owns_something(self.store, expr.ty) {
                         let temp = self.temp(expr.ty);
                         self.assign(temp, Rvalue::Use(value));
                         self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
@@ -1042,7 +1052,7 @@ impl Builder<'_> {
     /// nothing, so the statement only needs the coarse test.
     fn drop_local(&mut self, local: Local) {
         let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { return };
-        if !owns_something(ty) {
+        if !owns_something(self.store, ty) {
             return;
         }
         let flag = self.flag_of(local);
@@ -1132,7 +1142,7 @@ impl Builder<'_> {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
                 // A type that owns nothing has no flag and nothing to clear.
-                if owns_something(expr.ty) {
+                if owns_something(self.store, expr.ty) {
                     self.set_flag(Local(*local), false);
                 }
                 Ok(Operand::Copy(Local(*local)))
@@ -1235,7 +1245,7 @@ impl Builder<'_> {
                     .locals
                     .get(target.0 as usize)
                     .copied()
-                    .is_some_and(owns_something);
+                    .is_some_and(|ty| owns_something(self.store, ty));
                 if whole_binding && target_owns {
                     // A binding that was moved out of holds nothing: its new owner
                     // drops it, and freeing it here as well is a double free
@@ -1259,7 +1269,7 @@ impl Builder<'_> {
                 // assignment wrote. Dropping in place instead would let the
                 // enclosing value's glue release the old value a second time as the
                 // panic unwinds, which is a drop of memory that is already gone.
-                if owns_something(value_ty) {
+                if owns_something(self.store, value_ty) {
                     let old = self.temp(value_ty);
                     self.assign(old, Rvalue::Read(place.clone()));
                     self.emit(Statement::Store { place, value });
@@ -1480,6 +1490,18 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ArrayLiteral(operands));
                 Ok(Operand::Copy(temp))
             }
+            // A tuple is an untagged aggregate: its fields in order, with no
+            // variant slot, which is exactly how a struct with tuple fields is
+            // built.
+            TExprKind::Tuple(elements) => {
+                let mut operands = Vec::with_capacity(elements.len());
+                for element in elements {
+                    operands.push(self.lower_expr(element)?);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Aggregate { variant: None, fields: operands });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::Repeat { value, len } => {
                 let value = self.lower_expr(value)?;
                 let temp = self.temp(expr.ty);
@@ -1631,7 +1653,7 @@ impl Builder<'_> {
                 // per temporary on every path through it — liveness this MIR does
                 // not have — so the release is sited at the read and the order is
                 // named in the README's divergence list.
-                if owns_something(base.ty) {
+                if owns_something(self.store, base.ty) {
                     self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
                 }
                 Ok(Operand::Copy(dest))
@@ -1677,16 +1699,22 @@ impl Builder<'_> {
                 let Ty::Int(int) = payload else { return Err(()) };
                 // The bounds the digits are checked against, at this type's own
                 // width: the largest value it holds over ten, and the digit that
-                // value may still end in. `u64::MAX` has no room for the whole
-                // limit, which is why the check is in two parts.
-                let (biggest, smallest) = match int.signed() {
-                    true => ((1i128 << (int.bits() - 1)) - 1, 1i128 << (int.bits() - 1)),
-                    false => ((1i128 << int.bits()) - 1, 0),
+                // value may still end in. They are magnitudes, computed in `u128`
+                // and passed as bit patterns, because the routine compares them
+                // unsigned: `i128::MIN`'s magnitude is 2^127, and `u64::MAX` has no
+                // room for the whole limit, which is why the check is in two parts.
+                let (biggest, smallest) = match int {
+                    IntTy::I128 => (i128::MAX as u128, 1u128 << 127),
+                    IntTy::U128 => (u128::MAX, 0),
+                    _ => match int.signed() {
+                        true => (((1i128 << (int.bits() - 1)) - 1) as u128, 1u128 << (int.bits() - 1)),
+                        false => (((1i128 << int.bits()) - 1) as u128, 0),
+                    },
                 };
-                let word = |value: i128| Operand::Int(value, Ty::Int(IntTy::I64));
+                let word = |value: u128| Operand::Int(value as i128, Ty::Int(int));
                 let args = vec![
                     text,
-                    word(i128::from(int.signed())),
+                    word(u128::from(int.signed())),
                     word(biggest / 10),
                     word(biggest % 10),
                     word(smallest / 10),
@@ -1865,7 +1893,7 @@ impl Builder<'_> {
                 // The callee borrowed a receiver it does not own: the value and the
                 // allocation behind it are this statement's to release.
                 if let Some(local) = borrowed_temp {
-                    if owns_something(borrowed_ty) {
+                    if owns_something(self.store, borrowed_ty) {
                         self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
                     }
                 }
@@ -2188,7 +2216,15 @@ impl Builder<'_> {
         self.assign(borrowed, Rvalue::Borrow(Place { local: flag, projections: Vec::new() }));
         let mut args = args;
         args.push(Operand::Copy(borrowed));
-        let raw = self.temp(Ty::Int(IntTy::I64));
+        // The accumulator is the destination's own width: a 128-bit parse
+        // accumulates in a 128-bit word, and the routine is told which by the type
+        // it stores.
+        let wide = matches!(payload, Ty::Int(int) if int.bits() == 128);
+        let raw_ty = match wide {
+            true => payload,
+            false => Ty::Int(IntTy::I64),
+        };
+        let raw = self.temp(raw_ty);
         self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::StrParseInt), args });
         let accepted = self.temp(Ty::Bool);
         self.assign(accepted, Rvalue::Use(Operand::Copy(flag)));
@@ -2199,7 +2235,10 @@ impl Builder<'_> {
 
         self.switch_to(ok_bb);
         let value = self.temp(payload);
-        self.assign(value, Rvalue::Cast { value: Operand::Copy(raw), to: payload });
+        match raw_ty == payload {
+            true => self.assign(value, Rvalue::Use(Operand::Copy(raw))),
+            false => self.assign(value, Rvalue::Cast { value: Operand::Copy(raw), to: payload }),
+        }
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(value)] });
         self.terminate(Terminator::Goto(join));
 
@@ -3000,7 +3039,7 @@ impl Builder<'_> {
         let mut bound: Vec<Local> = Vec::new();
         let bind = |builder: &mut Self, local: Local, value: Rvalue, bound: &mut Vec<Local>| {
             builder.assign(local, value);
-            if owns_something(builder.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit)) {
+            if owns_something(builder.store, builder.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit)) {
                 builder.set_flag(local, true);
             }
             bound.push(local);

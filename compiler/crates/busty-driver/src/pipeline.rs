@@ -1434,6 +1434,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             instances: &item_instances,
             sigs: &resolution.sigs,
             layouts: &resolution.layouts,
+            tuples: &s.store.tuples,
             closures: &s.store.closures,
             pointees: &s.store.pointees,
             fn_ptrs: &s.store.fn_ptrs,
@@ -1472,6 +1473,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 instances: &[],
                 sigs: &resolution.sigs,
                 layouts: &resolution.layouts,
+                tuples: &s.store.tuples,
                 closures: &s.store.closures,
                 pointees: &s.store.pointees,
                 fn_ptrs: &s.store.fn_ptrs,
@@ -2059,6 +2061,9 @@ fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<bus
             ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
             ElemTy::Str => Some(MetaTy::Str),
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+            // The image has no spelling for a tuple; a signature that names one is
+            // kept out of the public surface rather than written down wrong.
+            ElemTy::Tuple(_) => None,
         }
     };
     match ty {
@@ -2613,7 +2618,11 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                 let params: Vec<ParamName> = f
                     .params
                     .iter()
-                    .map(|param| ParamName { name: param.name.clone(), mutable: param.mutable, span: param.span })
+                    .map(|param| ParamName {
+                        name: param.name.clone(),
+                        mutable: param.mutable,
+                        span: param.span,
+                    })
                     .collect();
                 lower_body(s, def, Some(f.body.clone()), params);
             }

@@ -775,6 +775,9 @@ pub enum TySrc {
     /// pointee of a `&`, a `&mut` or a `Box`. `path` is the trait's name as
     /// written, which resolution walks like any other path.
     Dyn(Vec<String>),
+    /// `(A, B)`: a tuple type. `()` is [`TySrc::Unit`] and never a zero-element
+    /// tuple; `(A,)` is a one-element tuple, as rustc reads the trailing comma.
+    Tuple(Vec<TySrc>),
     Unsupported(String),
 }
 
@@ -809,6 +812,10 @@ impl TySrc {
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
             TySrc::Dyn(path) => format!("the type `dyn {}`", path.join("::")),
+            TySrc::Tuple(elements) => {
+                let listed: Vec<String> = elements.iter().map(|element| element.describe()).collect();
+                format!("the type `({})`", listed.join(", "))
+            }
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -875,6 +882,15 @@ impl TySrc {
                 format!("fn({}) -> {}", params.join(", "), ret.spelling())
             }
             TySrc::Array { elem, len } => format!("[{}; {}]", elem.spelling(), len.describe()),
+            // rustc writes a one-element tuple with the trailing comma that makes
+            // it one: `(u8,)`, never `(u8)`.
+            TySrc::Tuple(elements) => {
+                let written: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
+                match written.len() {
+                    1 => format!("({},)", written[0]),
+                    _ => format!("({})", written.join(", ")),
+                }
+            }
             TySrc::Qualified { self_ty, trait_path, name } => {
                 format!("<{} as {}>::{name}", self_ty.spelling(), trait_path.join("::"))
             }
@@ -1029,6 +1045,8 @@ pub enum ExprKind {
     Ref { mutable: bool, inner: Box<ExprTree> },
     /// `[a, b, c]`: every element written out.
     Array { elements: Vec<ExprTree> },
+    /// `(a, b, c)`: a tuple value. `()` is [`ExprKind::Unit`], not an empty tuple.
+    Tuple(Vec<ExprTree>),
     /// `[value; len]`: one value repeated. `len_span` is where the refusal names
     /// a length this build cannot fold.
     Repeat { value: Box<ExprTree>, len: Box<ExprTree>, len_span: Span },
@@ -1749,8 +1767,10 @@ fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> Par
     // `fn f(mut x: i32)` binds an assignable parameter; `fn f(x: i32)` binds one
     // rustc refuses to assign (E0384), so the flag is carried.
     let (name, mutable, mutability_span) = match pat.pat.as_ref() {
-        syn::Pat::Ident(ident) => (ident.ident.to_string(), ident.mutability.is_some(), ident.span()),
-        other => (format!("<pattern `{}`>", quote::quote!(#other)), false, other.span()),
+        syn::Pat::Ident(ident) if ident.subpat.is_none() => {
+            (ident.ident.to_string(), ident.mutability.is_some(), ident.span())
+        }
+        other => ("pattern".to_owned(), false, other.span()),
     };
     ParamTree { name, mutable, ty: ty_src(&pat.ty), span: lines.span_of(mutability_span, file) }
 }
@@ -2560,6 +2580,10 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             return named_ty(&name);
         }
         syn::Type::Tuple(tuple) if tuple.elems.is_empty() => TySrc::Unit,
+        // `(A, B)`: a tuple type. One element without a trailing comma is
+        // parenthesised and is the element's own type, which `syn` already
+        // reads that way.
+        syn::Type::Tuple(tuple) => TySrc::Tuple(tuple.elems.iter().map(ty_src).collect()),
         // `&T` / `&mut T`. What the pointee may be is registration's question: a
         // parameter and an applied type are both refutable there, an unsupported
         // type is refused by the type itself.
@@ -3487,9 +3511,11 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 body: block_tree(&for_loop.body, lines, file),
             }
         }
-        // `()` is a value; a tuple with elements is still a tuple this build has
-        // no type for.
+        // `()` is a value, and a tuple with elements is one too.
         syn::Expr::Tuple(tuple) if tuple.elems.is_empty() => ExprKind::Unit,
+        syn::Expr::Tuple(tuple) => {
+            ExprKind::Tuple(tuple.elems.iter().map(|element| expr_tree(element, lines, file)).collect())
+        }
         other => ExprKind::Unsupported(expr_name(other)),
     };
     ExprTree { span, kind }
@@ -3505,7 +3531,7 @@ fn expr_name(expr: &syn::Expr) -> String {
         syn::Expr::ForLoop(_) => "a `for` loop".to_owned(),
         syn::Expr::Reference(_) => "a borrow (`&…`)".to_owned(),
         syn::Expr::RawAddr(_) => "a raw borrow (`&raw …`)".to_owned(),
-        syn::Expr::Tuple(_) => "a tuple expression".to_owned(),
+        syn::Expr::Tuple(_) => "an expression containing a tuple".to_owned(),
         syn::Expr::Array(_) => "an array expression".to_owned(),
         syn::Expr::Repeat(_) => "an array repeat expression".to_owned(),
         syn::Expr::Index(_) => "an index expression".to_owned(),
@@ -3724,10 +3750,12 @@ fn int_suffix_and_value(lit: &syn::LitInt) -> Option<(i128, Option<IntTy>)> {
     // `base10_parse` reads the value at the literal's own radix, so `0xff` is 255
     // and never a parse failure; the suffix decides the type later.
     let value = lit.base10_parse::<u128>().ok()?;
-    // A literal too large for `i128` but legal as `u128` is still refused here
-    // rather than wrapped: the type it belongs to is decided later, and an
-    // unsigned `i128`-overflowing literal has no target type this compiler has.
-    i128::try_from(value).ok().map(|value| (value, suffix))
+    // A literal is carried as the `i128` bit pattern of its `u128` value, which is
+    // how `u128::MAX` (`-1` in that width) and its neighbours are one class with
+    // the rest: the type the literal lands in decides whether the bits read signed
+    // or unsigned. Anything above 128 bits is refused here, where the source is,
+    // rather than wrapped into a value the program never wrote.
+    Some((value as i128, suffix))
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -4267,6 +4295,9 @@ impl BuiltinExpansion {
             ExprKind::Array { elements } => keep(ExprKind::Array {
                 elements: elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
             }),
+            ExprKind::Tuple(elements) => keep(ExprKind::Tuple(
+                elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
+            )),
             ExprKind::Repeat { value, len, len_span } => keep(ExprKind::Repeat {
                 value: Box::new(self.expr(value, diags, failed, depth)),
                 len: Box::new(self.expr(len, diags, failed, depth)),
@@ -5833,7 +5864,6 @@ mod tests {
             ("fn main() { for (a, b, c) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let f = async { 1 }; }", "an `async` block"),
-            ("fn main() { let x = (1, 2); }", "a tuple expression"),
             ("fn main() { let x = 1; let y = x.await; }", "an `.await`"),
         ] {
             let parsed = parsed(src);

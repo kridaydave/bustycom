@@ -219,6 +219,10 @@ pub enum TExprKind {
     Local(LocalId),
     /// A place read through at least one projection (`p.x`, `self.inner.n`).
     Read { place: TPlace },
+    /// `(a, b, c)`: a tuple value built from its elements in order. It is an
+    /// aggregate with no tag, exactly as a struct is, and codegen builds it with
+    /// one `insertvalue` per element.
+    Tuple(Vec<TExpr>),
     /// A field read whose base is a value rather than a place: `P { x: 1 }.x`,
     /// `make().x`. The base is materialised into a temporary and the field read
     /// out of it.
@@ -861,7 +865,7 @@ fn shift_expr(expr: &mut TExpr) {
                 shift_local(&mut init.local);
             }
         }
-        TExprKind::Array(elements) => elements.iter_mut().for_each(shift_expr),
+        TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter_mut().for_each(shift_expr),
         TExprKind::Repeat { value, .. } => shift_expr(value),
         TExprKind::Deref(inner) => shift_expr(inner),
         TExprKind::DerefAssign { ptr, value } => {
@@ -1176,6 +1180,16 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
         Ty::Box(id) => match store.pointees.get(id as usize) {
             Some(ty) => format!("Box<{}>", ty_text(store, res, *ty)),
             None => "Box<{struct}>".to_owned(),
+        },
+        Ty::Tuple(index) => match store.tuple_of(index) {
+            Some(elements) => {
+                let listed: Vec<String> = elements.iter().map(|element| ty_text(store, res, *element)).collect();
+                match elements.len() {
+                    1 => format!("({},)", listed[0]),
+                    _ => format!("({})", listed.join(", ")),
+                }
+            }
+            None => "{tuple}".to_owned(),
         },
         other => res.ty_name(other),
     }
@@ -2626,6 +2640,16 @@ impl<'a> Checker<'a> {
                 Some(ty) => format!("Box<{}>", self.ty_text(*ty)),
                 None => "Box<{struct}>".to_owned(),
             },
+            Ty::Tuple(index) => match self.store.tuple_of(index) {
+                Some(elements) => {
+                    let listed: Vec<String> = elements.iter().map(|element| self.ty_text(*element)).collect();
+                    match elements.len() {
+                        1 => format!("({},)", listed[0]),
+                        _ => format!("({})", listed.join(", ")),
+                    }
+                }
+                None => "{tuple}".to_owned(),
+            },
             other => self.res.ty_name(other),
         }
     }
@@ -3008,6 +3032,38 @@ impl<'a> Checker<'a> {
     /// One field of a type this crate declares: its LLVM slot and its type, with
     /// the type's own instantiation substituted in.
     fn field_of(&mut self, ty: Ty, field: &FieldName, span: Span) -> Result<(u32, Ty), ()> {
+        // A tuple's fields are its positions: `.0` is the first element, and a
+        // name (`t.x`) is rustc's E0609 on a tuple.
+        if let Ty::Tuple(index) = self.representative(ty) {
+            let elements = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+            return match field {
+                FieldName::Index(at) => match elements.get(*at as usize) {
+                    Some(element) => Ok((*at, *element)),
+                    None => {
+                        self.diags.error(
+                            Code::NO_FIELD,
+                            span,
+                            format!(
+                                "no field `{}` on type `{}`: a tuple of {} has fields 0 to {}",
+                                at,
+                                self.shown(ty),
+                                elements.len(),
+                                elements.len().saturating_sub(1)
+                            ),
+                        );
+                        Err(())
+                    }
+                },
+                FieldName::Named(name) => {
+                    self.diags.error(
+                        Code::NO_FIELD,
+                        span,
+                        format!("no field `{name}` on type `{}`: a tuple's fields are its positions", self.shown(ty)),
+                    );
+                    Err(())
+                }
+            };
+        }
         let Some((def, args)) = self.decompose(ty) else {
             self.diags.error(
                 Code::NO_FIELD,
@@ -3159,18 +3215,18 @@ impl<'a> Checker<'a> {
             if matches!(stmt.form, StmtForm::Use(_)) {
                 continue;
             }
-            let stmt = match self.check_stmt(stmt) {
-                Ok(stmt) => stmt,
+            let checked = match self.check_stmt(stmt) {
+                Ok(checked) => checked,
                 Err(()) => {
                     self.use_scopes.pop();
                     self.scopes.pop();
                     return Err(());
                 }
             };
-            if self.stmt_diverges(&stmt) {
+            if self.stmt_diverges(&checked) {
                 diverged = true;
             }
-            stmts.push(stmt);
+            stmts.push(checked);
         }
         let tail = match &block.tail {
             None => None,
@@ -3430,6 +3486,13 @@ impl<'a> Checker<'a> {
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             TySrc::Unit => Some(Ty::Unit),
+            TySrc::Tuple(elements) => {
+                let mut members = Vec::with_capacity(elements.len());
+                for element in elements {
+                    members.push(self.ty_of(element, span)?);
+                }
+                Some(Ty::Tuple(self.store.intern_tuple(&members)))
+            }
             // `&str` is two words — a pointer and a length — and its own type, not
             // a reference to a sized pointee. `&mut str` has no write here.
             TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => Some(Ty::Str),
@@ -3868,6 +3931,9 @@ impl<'a> Checker<'a> {
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
+        if matches!(left_ty, Ty::Tuple(_)) || matches!(right_ty, Ty::Tuple(_)) {
+            return self.tuple_comparison(op, left, right, span);
+        }
         if !self.comparable_by_impl(left_ty, right_ty) {
             return None;
         }
@@ -4037,6 +4103,324 @@ impl<'a> Checker<'a> {
         )
     }
 
+
+    /// The parts one formatting argument becomes. A tuple is several: its
+    /// parentheses and one part per element, which is what rustc's builtin
+    /// `Debug` for a tuple writes.
+    fn fmt_parts(&mut self, arg: TExpr, ty: Ty, debug: bool, span: Span) -> Result<Vec<TFmtPart>, ()> {
+        let builtins = self.res.builtins.clone();
+        let mut out: Vec<TFmtPart> = Vec::new();
+    let part = match ty {
+        // A tuple's `{:?}` is its elements between parentheses, which is rustc's
+        // builtin `Debug` for a tuple.
+        Ty::Tuple(index) if debug => {
+            return self.tuple_fmt_parts(index, arg, span);
+        }
+        // `()` is its own value and has no bits: rustc prints it as `()`, and a
+        // tuple of unit elements is written by the same literal.
+        Ty::Unit => TFmtPart::Lit("()".to_owned()),
+        Ty::Int(int) => TFmtPart::Int { expr: Box::new(arg), unsigned: !int.signed() },
+        Ty::Bool => TFmtPart::Bool(Box::new(arg)),
+        Ty::IntVar(_) => {
+            // An unsuffixed literal in a display position is
+            // an integer: `println!("{}", 1)` prints `1`.
+            let int = self.fresh_var(false);
+            self.unify(arg.ty, int);
+            TFmtPart::Int { expr: Box::new(arg), unsigned: false }
+        }
+        Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => match debug {
+            true => TFmtPart::StrDebug(Box::new(arg)),
+            false => TFmtPart::Str(Box::new(arg)),
+        },
+        // A `&str` is the same two words a `&[u8]` slice is —
+        // a pointer and a length — so a formatter writes it
+        // through the same leaves rather than a second one.
+        Ty::Str => match debug {
+            true => TFmtPart::StrDebug(Box::new(arg)),
+            false => TFmtPart::Str(Box::new(arg)),
+        },
+        Ty::Adt(def) if Some(def) == builtins.string => {
+            TFmtPart::StringValue { expr: Box::new(arg), debug }
+        }
+        // This build's `String` writes its bytes straight
+        // into the sink: a `String` is a `&str` with a
+        // buffer, so `{}` and `{:?}` reach the same leaves a
+        // `&str` does. The argument is read, never moved,
+        // which is what `check_format_arg` already arranged.
+        Ty::String => TFmtPart::OwnedStr { expr: Box::new(arg), debug },
+        // A trait object: the method is a slot in the table
+        // the value carries, and which slot is the declaring
+        // trait's — a `dyn Error` has `Error`'s methods and
+        // `Display`'s in one table, and only `Display::fmt`
+        // is a formatter's.
+        // A trait object: the method is a slot in the table
+        // the value carries, and which slot is the declaring
+        // trait's — a `dyn Error` has `Error`'s methods and
+        // `Display`'s in one table, and only `Display::fmt`
+        // is a formatter's.
+        Ty::Dyn { def: object, .. } => {
+            let trait_def = match debug {
+                true => builtins.debug,
+                false => builtins.display,
+            };
+            let Some(trait_def) = trait_def else {
+                refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
+                return Err(());
+            };
+            let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") else {
+                let trait_name = match debug { true => "Debug", false => "Display" };
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    arg.span,
+                    format!(
+                        "`dyn {}` doesn't implement `{trait_name}`",
+                        self.res.trait_name(self.store, object)
+                    ),
+                );
+                return Err(());
+            };
+            let Some(method) = self.res.trait_method(trait_def, index).cloned() else {
+                refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
+                return Err(());
+            };
+            let sig = self.store.intern_fn_ptr(FnSig { params: method.params.clone(), ret: method.ret });
+            TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }
+        }
+        Ty::Adt(def) => {
+            let trait_def = match debug {
+                true => builtins.debug,
+                false => builtins.display,
+            };
+            let Some(trait_def) = trait_def else {
+                refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
+                return Err(());
+            };
+            let ret = self
+                .res
+                .trait_of(trait_def)
+                .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
+                .map(|method| method.ret)
+                .unwrap_or(Ty::Unit);
+            match self.res.impl_method(ty, trait_def, "fmt") {
+                Some((callee, inst)) => {
+                    TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }
+                }
+                None => {
+                    let trait_name = match debug { true => "Debug", false => "Display" };
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        arg.span,
+                        format!(
+                            "`{}` doesn't implement `{trait_name}`: the type needs an `impl {trait_name}` before it can be formatted with {} in this build",
+                            self.res.type_kind_name(Ty::Adt(def)),
+                            if debug { "{:?}" } else { "{}" }
+                        ),
+                    );
+                    return Err(());
+                }
+            }
+        }
+        other => {
+            let trait_name = match debug { true => "Debug", false => "Display" };
+            let name = self.ty_text(other);
+            refusal(
+                self.diags,
+                arg.span,
+                &format!(
+                    "formatting a `{name}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)",
+                ),
+            );
+            return Err(());
+        }
+    };
+    out.push(part);
+        Ok(out)
+    }
+
+    /// `{:?}` on a tuple: `(`, the elements' own debug writes separated by `, `,
+    /// and `)`. A one-element tuple keeps its trailing comma, as rustc prints it.
+    fn tuple_fmt_parts(&mut self, index: u32, arg: TExpr, span: Span) -> Result<Vec<TFmtPart>, ()> {
+        let members = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+        let mut out = vec![TFmtPart::Lit("(".to_owned())];
+        for (at, member) in members.iter().enumerate() {
+            if at > 0 {
+                out.push(TFmtPart::Lit(", ".to_owned()));
+            }
+            // Each element is read out of the tuple value: the base is a value, so
+            // the read materialises it into a temporary of its own.
+            let element = TExpr {
+                ty: *member,
+                span,
+                kind: TExprKind::ReadField { base: Box::new(arg.clone()), deref: false, index: at as u32 },
+            };
+            out.extend(self.fmt_parts(element, *member, true, span)?);
+        }
+        if members.len() == 1 {
+            out.push(TFmtPart::Lit(",".to_owned()));
+        }
+        out.push(TFmtPart::Lit(")".to_owned()));
+        Ok(out)
+    }
+
+    /// `a == b` on two tuples: rustc's builtin `PartialEq` compares the fields in
+    /// declaration order and stops at the first difference, which is the `&&` this
+    /// builds. Each side is read once into a slot of its own unless it is already
+    /// a place, so a call on either side runs exactly once.
+    ///
+    /// An ordering of two tuples is rustc's `PartialOrd`, and this build does not
+    /// lower one: refused by name rather than answered with an equality.
+    fn tuple_comparison(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let left_ty = self.representative(left.ty());
+        let right_ty = self.representative(right.ty());
+        let (Ty::Tuple(a), Ty::Tuple(b)) = (left_ty, right_ty) else { return None };
+        if a != b {
+            return None;
+        }
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            refusal(self.diags, span, "an ordering comparison (`<`, `<=`, `>`, `>=`) between two tuples");
+            return Some(Err(()));
+        }
+        let members = self.store.tuple_of(a).map(|row| row.to_vec()).unwrap_or_default();
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, left_ty, span, &mut stmts);
+        let right_place = self.materialise_operand(right, right_ty, span, &mut stmts);
+        let mut combined: Option<TExpr> = None;
+        for (at, member) in members.iter().enumerate() {
+            let pair = |place: &TPlace| TExpr {
+                ty: *member,
+                span,
+                kind: TExprKind::Read {
+                    place: TPlace {
+                        local: place.local,
+                        projections: [place.projections.clone(), vec![TProjection::Field(at as u32)]].concat(),
+                    },
+                },
+            };
+            let one = match self.element_eq(*member, left_place.clone(), right_place.clone(), at as u32, span) {
+                Ok(one) => one,
+                Err(()) => return Some(Err(())),
+            };
+            let _ = pair;
+            combined = Some(match combined {
+                None => one,
+                Some(previous) => TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Binary(BinOp::And, Box::new(previous), Box::new(one)),
+                },
+            });
+        }
+        let tail = combined.unwrap_or(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(true) });
+        let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
+        let call = TExpr { ty: Ty::Bool, span, kind: TExprKind::Block(block) };
+        let kind = match op {
+            BinOp::Ne => TExprKind::Binary(
+                BinOp::Eq,
+                Box::new(call),
+                Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+            ),
+            _ => call.kind,
+        };
+        Some(Ok((Ty::Bool, kind)))
+    }
+
+    /// One element of a tuple comparison, read from the two places' `at`-th field.
+    fn element_eq(
+        &mut self,
+        member: Ty,
+        left: TPlace,
+        right: TPlace,
+        at: u32,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let field = |place: &TPlace| TPlace {
+            local: place.local,
+            projections: [place.projections.clone(), vec![TProjection::Field(at)]].concat(),
+        };
+        let (left, right) = (field(&left), field(&right));
+        let seen = self.representative(member);
+        match seen {
+            // A nested tuple compares the same way, through the two fields.
+            Ty::Tuple(_) => match self.tuple_comparison(
+                BinOp::Eq,
+                ComparisonOperand::Place(left, seen),
+                ComparisonOperand::Place(right, seen),
+                span,
+            ) {
+                Some(Ok((_, kind))) => Ok(TExpr { ty: Ty::Bool, span, kind }),
+                Some(Err(())) => Err(()),
+                None => unreachable!("a tuple on both sides answers above"),
+            },
+            // A scalar, a `char` and a `bool` are an instruction's comparison.
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => Ok(TExpr {
+                ty: Ty::Bool,
+                span,
+                kind: TExprKind::Binary(
+                    BinOp::Eq,
+                    Box::new(TExpr { ty: seen, span, kind: TExprKind::Read { place: left } }),
+                    Box::new(TExpr { ty: seen, span, kind: TExprKind::Read { place: right } }),
+                ),
+            }),
+            // Everything else — a `&str`, a struct, an enum — is its own
+            // `PartialEq`, which the ordinary comparison path answers by borrowing
+            // the two fields as places.
+            other => match self.comparison_call(
+                BinOp::Eq,
+                ComparisonOperand::Place(left, other),
+                ComparisonOperand::Place(right, other),
+                span,
+            ) {
+                Some(Ok((_, kind))) => Ok(TExpr { ty: Ty::Bool, span, kind }),
+                Some(Err(())) => Err(()),
+                None => {
+                    // An element with no equality this build lowers — a slice, a
+                    // `String` — is named rather than compared by its address.
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("an equality comparison between two `{}`s", self.shown(other)),
+                    );
+                    Err(())
+                }
+            },
+        }
+    }
+
+    /// One comparison operand as a place: a place stays as it is, and a value is
+    /// read once into a slot of its own, which is the statement list the caller is
+    /// building.
+    fn materialise_operand(
+        &mut self,
+        operand: ComparisonOperand,
+        ty: Ty,
+        span: Span,
+        stmts: &mut Vec<TStmt>,
+    ) -> TPlace {
+        match operand {
+            ComparisonOperand::Place(place, _) => place,
+            ComparisonOperand::Value(value, _) => {
+                self.locals.push(LocalDecl {
+                    name: "<operand>".to_owned(),
+                    ty,
+                    mutable: false,
+                    param: false,
+                    span,
+                    scope: *self.scopes.last().unwrap_or(&0),
+                    moved: false,
+                });
+                let local = (self.locals.len() - 1) as LocalId;
+                stmts.push(TStmt::Let { local, init: value });
+                TPlace { local, projections: Vec::new() }
+            }
+        }
+    }
+
     fn check_binary(
         &mut self,
         op: BinOp,
@@ -4077,6 +4461,19 @@ impl<'a> Checker<'a> {
         // borrowing it did not read it; here the operand was read as a value, so
         // the *place* it read is put back. What the operand's own subexpressions
         // moved stands: `x == wrap(t)` still moves `t`, exactly as rustc's does.
+        // An `==` on two tuples is their elements' equality, and it is decided
+        // here because a tuple has no impl to look up. Each side is read once —
+        // the block this returns binds them — so a call on either side runs once.
+        if op.is_comparison() && (matches!(left_ty, Ty::Tuple(_)) || matches!(right_ty, Ty::Tuple(_))) {
+            if let Some(made) = self.tuple_comparison(
+                op,
+                ComparisonOperand::Value(left.clone(), left_ty),
+                ComparisonOperand::Value(right.clone(), right_ty),
+                span,
+            ) {
+                return made;
+            }
+        }
         if op.is_comparison() && self.comparable_by_impl(left_ty, right_ty) {
             self.restore_read_operands([&left, &right], saved_moves.as_deref());
             return self
@@ -6051,6 +6448,27 @@ impl<'a> Checker<'a> {
                 span,
                 kind: TExprKind::SliceGet { base: place, index: Box::new(index), elem, checked },
             });
+        }
+        // `clone` on a tuple is rustc's builtin `Clone`: element by element, which
+        // for a tuple whose elements are all `Copy` is the value itself. A tuple
+        // that holds something owning is refused by name, because an element's own
+        // `clone` is what this would have to call and this build has no tuple
+        // `Clone` impl to call it from.
+        if name == "clone" && args.is_empty() && matches!(base_ty, Ty::Tuple(_)) {
+            let Ty::Tuple(index) = base_ty else { unreachable!("guarded above") };
+            let members = self.store.tuple_of(index).map(|row| row.to_vec()).unwrap_or_default();
+            if members.iter().all(|member| self.copies_by_read(*member)) {
+                return Ok(receiver_expr);
+            }
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `clone` of a tuple whose elements own something (`{}`)",
+                    self.ty_text(base_ty)
+                ),
+            );
+            return Err(());
         }
         // A vector's and an option's own methods are built in, beside `len()` on
         // an array and a slice: `Vec` is a built-in type here, so no impl declares
@@ -8209,6 +8627,12 @@ impl<'a> Checker<'a> {
             // through slot 0 of its own table.
             Ty::Dyn { owned: true, .. } => true,
             Ty::Adt(def) => self.adt_owns_a_droppable(def),
+            // A tuple owns whatever its elements own, released in declaration
+            // order — the same rule a struct's glue follows.
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => elements.iter().any(|element| self.owns_a_droppable(*element)),
+                None => false,
+            },
             _ => false,
         }
     }
@@ -8237,7 +8661,13 @@ impl<'a> Checker<'a> {
             Ty::Box(_) | Ty::App(_) | Ty::Dyn { owned: true, .. } => false,
             // A struct or an enum is copyable when an `impl Copy` of it exists —
             // the marker a `#[derive(Copy)]` writes.
-            Ty::Adt(_) => self.res.is_copy(ty),
+            Ty::Adt(_) | Ty::App(_) => self.res.is_copy_with(self.store, ty),
+            // A tuple is `Copy` exactly when each of its elements is, which is
+            // rustc's builtin impl for a tuple of `Copy` types.
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => elements.iter().all(|element| self.is_copy_ty(*element)),
+                None => false,
+            },
             // A written capture makes the closure a thing with state: copying it
             // would give two values one environment, so it is moved like a struct.
             Ty::Closure(id) => self
@@ -8251,6 +8681,26 @@ impl<'a> Checker<'a> {
                 })
                 .unwrap_or(false),
             _ => true,
+        }
+    }
+
+    /// Whether reading a value of `ty` copies it rather than moving it: what a
+    /// tuple's element-wise operation and a destructuring `let` both need, written
+    /// as one predicate because `is_copy_ty` answers a wider question (a closure
+    /// capture's and a `Copy` impl's) and treats an owning type as copyable for
+    /// that one.
+    fn copies_by_read(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Never => true,
+            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::OptRef { .. } => true,
+            Ty::Slice { .. } | Ty::Str | Ty::FnPtr(_) | Ty::FnItem(_) => true,
+            Ty::Array { elem, .. } | Ty::Option { elem } => self.copies_by_read(elem.ty()),
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => elements.iter().all(|element| self.copies_by_read(*element)),
+                None => false,
+            },
+            Ty::Adt(def) => self.res.is_copy_with(self.store, Ty::Adt(def)),
+            _ => false,
         }
     }
 
@@ -9254,6 +9704,9 @@ impl<'a> Checker<'a> {
             }
             TPat::Slice { .. } => {}
             TPat::Bool(value) => covered.push(Cover::Bool(*value)),
+            // A tuple pattern binds every element, so it matches every value of
+            // its type. A tuple pattern holding a literal in a slot is refused by
+            // name below, which is what keeps this true.
             // An integer literal on an integer scrutinee covers one value, and
             // this build cannot enumerate an integer's range: the `_` arm is what
             // makes such a match exhaustive.
@@ -10974,6 +11427,28 @@ impl<'a> Checker<'a> {
                 };
                 (found.ty, found.kind)
             }
+            // `(a, b)`: each element checked against nothing in particular, then
+            // the tuple type interned from what they settled on. `()` is its own
+            // arm above, so the elements here are never empty.
+            ExprKind::Tuple(elements) => {
+                // The expected type decides what each element is where it names a
+                // tuple of the same arity: `Split { parts: (n / 2, 7) }` has a
+                // `u64` second element because the field is `(u128, u64)`.
+                let wanted = expected.map(|ty| self.representative(ty));
+                let wanted_members = match wanted {
+                    Some(Ty::Tuple(index)) => self.store.tuple_of(index).map(|row| row.to_vec()),
+                    _ => None,
+                };
+                let mut checked = Vec::with_capacity(elements.len());
+                let mut members = Vec::with_capacity(elements.len());
+                for (at, element) in elements.iter().enumerate() {
+                    let hint = wanted_members.as_ref().and_then(|list| list.get(at)).copied();
+                    let one = self.check_expr(element, hint)?;
+                    members.push(self.representative(one.ty));
+                    checked.push(one);
+                }
+                (Ty::Tuple(self.store.intern_tuple(&members)), TExprKind::Tuple(checked))
+            }
             ExprKind::Path { segments, .. } => {
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
@@ -11001,7 +11476,19 @@ impl<'a> Checker<'a> {
                         (segments.len(), busty_store::IntTy::from_name(&segments[0]), segments[1].as_str())
                     {
                         let value = if segments[1] == "MAX" { int.max() } else { int.min() };
-                        return Ok(TExpr { ty: Ty::Int(int), span, kind: TExprKind::Int(value) });
+                        // `i128::MIN` is 2^127, which no positive `i128` literal
+                        // holds: it is the negation the language spells with `-`,
+                        // so it is built as one. Every other bound is a positive
+                        // value (and `u128::MAX` is the negative bit pattern of its
+                        // own type, which the unsigned range check accepts).
+                        let kind = match int {
+                            IntTy::I128 if value < 0 => TExprKind::Unary(
+                                UnOp::Neg,
+                                Box::new(TExpr { ty: Ty::Int(int), span, kind: TExprKind::Int(value) }),
+                            ),
+                            _ => TExprKind::Int(value),
+                        };
+                        return Ok(TExpr { ty: Ty::Int(int), span, kind });
                     }
                     // `Color::Red`: a unit variant. A variant with fields, or a
                     // method reached as a value, is not a value here. A path that
@@ -11990,123 +12477,8 @@ impl<'a> Checker<'a> {
                         FmtPiece::Arg { expr, debug } => {
                             let arg = self.check_format_arg(expr)?;
                             let ty = self.representative(arg.ty);
-                            let debug = *debug;
-                            let part = match ty {
-                                Ty::Int(int) => TFmtPart::Int { expr: Box::new(arg), unsigned: !int.signed() },
-                                Ty::Bool => TFmtPart::Bool(Box::new(arg)),
-                                Ty::IntVar(_) => {
-                                    // An unsuffixed literal in a display position is
-                                    // an integer: `println!("{}", 1)` prints `1`.
-                                    let int = self.fresh_var(false);
-                                    self.unify(arg.ty, int);
-                                    TFmtPart::Int { expr: Box::new(arg), unsigned: false }
-                                }
-                                Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => match debug {
-                                    true => TFmtPart::StrDebug(Box::new(arg)),
-                                    false => TFmtPart::Str(Box::new(arg)),
-                                },
-                                // A `&str` is the same two words a `&[u8]` slice is —
-                                // a pointer and a length — so a formatter writes it
-                                // through the same leaves rather than a second one.
-                                Ty::Str => match debug {
-                                    true => TFmtPart::StrDebug(Box::new(arg)),
-                                    false => TFmtPart::Str(Box::new(arg)),
-                                },
-                                Ty::Adt(def) if Some(def) == builtins.string => {
-                                    TFmtPart::StringValue { expr: Box::new(arg), debug }
-                                }
-                                // This build's `String` writes its bytes straight
-                                // into the sink: a `String` is a `&str` with a
-                                // buffer, so `{}` and `{:?}` reach the same leaves a
-                                // `&str` does. The argument is read, never moved,
-                                // which is what `check_format_arg` already arranged.
-                                Ty::String => TFmtPart::OwnedStr { expr: Box::new(arg), debug },
-                                // A trait object: the method is a slot in the table
-                                // the value carries, and which slot is the declaring
-                                // trait's — a `dyn Error` has `Error`'s methods and
-                                // `Display`'s in one table, and only `Display::fmt`
-                                // is a formatter's.
-                                // A trait object: the method is a slot in the table
-                                // the value carries, and which slot is the declaring
-                                // trait's — a `dyn Error` has `Error`'s methods and
-                                // `Display`'s in one table, and only `Display::fmt`
-                                // is a formatter's.
-                                Ty::Dyn { def: object, .. } => {
-                                    let trait_def = match debug {
-                                        true => builtins.debug,
-                                        false => builtins.display,
-                                    };
-                                    let Some(trait_def) = trait_def else {
-                                        refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
-                                        return Err(());
-                                    };
-                                    let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") else {
-                                        let trait_name = match debug { true => "Debug", false => "Display" };
-                                        self.diags.error(
-                                            Code::TRAIT_NOT_IMPLEMENTED,
-                                            arg.span,
-                                            format!(
-                                                "`dyn {}` doesn't implement `{trait_name}`",
-                                                self.res.trait_name(self.store, object)
-                                            ),
-                                        );
-                                        return Err(());
-                                    };
-                                    let Some(method) = self.res.trait_method(trait_def, index).cloned() else {
-                                        refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
-                                        return Err(());
-                                    };
-                                    let sig = self.store.intern_fn_ptr(FnSig { params: method.params.clone(), ret: method.ret });
-                                    TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }
-                                }
-                                Ty::Adt(def) => {
-                                    let trait_def = match debug {
-                                        true => builtins.debug,
-                                        false => builtins.display,
-                                    };
-                                    let Some(trait_def) = trait_def else {
-                                        refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
-                                        return Err(());
-                                    };
-                                    let ret = self
-                                        .res
-                                        .trait_of(trait_def)
-                                        .and_then(|decl| decl.methods.iter().find(|method| method.name == "fmt"))
-                                        .map(|method| method.ret)
-                                        .unwrap_or(Ty::Unit);
-                                    match self.res.impl_method(ty, trait_def, "fmt") {
-                                        Some((callee, inst)) => {
-                                            TFmtPart::Call { callee, inst, expr: Box::new(arg), ret }
-                                        }
-                                        None => {
-                                            let trait_name = match debug { true => "Debug", false => "Display" };
-                                            self.diags.error(
-                                                Code::TRAIT_NOT_IMPLEMENTED,
-                                                arg.span,
-                                                format!(
-                                                    "`{}` doesn't implement `{trait_name}`: the type needs an `impl {trait_name}` before it can be formatted with {} in this build",
-                                                    self.res.type_kind_name(Ty::Adt(def)),
-                                                    if debug { "{:?}" } else { "{}" }
-                                                ),
-                                            );
-                                            return Err(());
-                                        }
-                                    }
-                                }
-                                other => {
-                                    let trait_name = match debug { true => "Debug", false => "Display" };
-                                    let name = self.ty_text(other);
-                                    refusal(
-                                        self.diags,
-                                        arg.span,
-                                        &format!(
-                                            "formatting a `{name}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)",
-                                        ),
-                                    );
-                                    return Err(());
-                                }
-                            };
-                            parts.push(part);
+                            let made = self.fmt_parts(arg, ty, *debug, span)?;
+                            parts.extend(made);
                         }
                     }
                 }
@@ -12386,6 +12758,16 @@ impl Finalize<'_> {
             // An array or a slice whose element the checker left open settles on
             // rustc's fallback once the body is done: `i32` for an integer, `f64`
             // for a float.
+            // A tuple settles element by element and re-interns: `let t = (1, 2)`
+            // holds `(i32, i32)` once the two literals have their fallback, and a
+            // tuple of an instantiated `App` holds the clone.
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(|elements| elements.to_vec()) {
+                Some(elements) => {
+                    let settled: Vec<Ty> = elements.into_iter().map(|element| self.resolve(element)).collect();
+                    Ty::Tuple(self.store.intern_tuple(&settled))
+                }
+                None => ty,
+            },
             Ty::Array { elem, len } => Ty::Array { elem: self.resolve_elem(elem), len },
             Ty::Slice { elem, mutable } => Ty::Slice { elem: self.resolve_elem(elem), mutable },
             Ty::PrimRef { elem, mutable } => Ty::PrimRef { elem: self.resolve_elem(elem), mutable },
@@ -12895,8 +13277,24 @@ impl Finalize<'_> {
                     self.ok = false;
                     return;
                 };
-                if *value < int.min() || *value > int.max() {
-                    let message = format!("literal out of range for `{}`: {value}", int.name());
+                // A 128-bit literal is a bit pattern: `u128` holds every one, and
+                // `i128` holds the negative patterns only when a `-` in front of
+                // the literal made them (`-170141183460469231731687303715884105728`
+                // is `i128::MIN`; the same digits unsigned are out of range).
+                let out_of_range = match int {
+                    IntTy::U128 => false,
+                    IntTy::I128 => *value < 0,
+                    _ => !int.holds_literal(*value),
+                };
+                if out_of_range {
+                    // The message prints the value the source wrote: a 128-bit one
+                    // is carried as a bit pattern, so its magnitude is the unsigned
+                    // reading of those bits.
+                    let written = match int {
+                        IntTy::I128 | IntTy::U128 => (*value as u128).to_string(),
+                        _ => value.to_string(),
+                    };
+                    let message = format!("literal out of range for `{}`: {written}", int.name());
                     self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                 }
             }
@@ -12964,7 +13362,10 @@ impl Finalize<'_> {
             }
             TExprKind::Unary(UnOp::Neg, inner) => {
                 if let TExprKind::Int(value) = &inner.kind {
-                    let negated = -(*value);
+                    // `-i128::MIN` is `i128::MIN` itself (two's complement), and it
+                    // is the one negation a 128-bit literal may take that does not
+                    // fit the positive range.
+                    let negated = value.checked_neg().unwrap_or(*value);
                     if let Ty::Int(int) = expr.ty {
                         if !int.signed() {
                             // `-1` in a `u8` is rustc's E0600, the same refusal a
@@ -12978,7 +13379,17 @@ impl Finalize<'_> {
                             self.ok = false;
                             return;
                         }
-                        if negated < int.min() || negated > int.max() {
+                        // The literal's own magnitude is what must fit: `-128i8`
+                        // is the negation of 128, and the negative range has room
+                        // for one more than the positive one. At 128 bits the
+                        // magnitude is the pattern's own bits, so only 2^127
+                        // (already `i128::MIN`) is a negation `i128` holds.
+                        let magnitude_fits = match int {
+                            IntTy::I128 => *value >= 0 || *value == i128::MIN,
+                            IntTy::U128 => true,
+                            _ => negated >= int.min() && negated <= int.max(),
+                        };
+                        if !magnitude_fits {
                             let message = format!("literal out of range for `{}`: {negated}", int.name());
                             self.lint(self.lints.overflowing_literals, Code::LITERAL_OUT_OF_RANGE, expr.span, message);
                         }
@@ -13022,9 +13433,16 @@ impl Finalize<'_> {
                                     _ => lhs.checked_mul(rhs),
                                 };
                                 let Ty::Int(int) = expr.ty else { unreachable!() };
-                                let out_of_range = match folded {
-                                    None => true,
-                                    Some(value) => value < int.min() || value > int.max(),
+                                // At 128 bits a value is a bit pattern, and the
+                                // `i128` a fold answers with is exact only for the
+                                // signed width: a `u128` fold that crosses the sign
+                                // bit is not an overflow, and `i128`'s checked
+                                // arithmetic is its own range check.
+                                let out_of_range = match (int, folded) {
+                                    (IntTy::U128, _) => false,
+                                    (IntTy::I128, value) => value.is_none(),
+                                    (_, None) => true,
+                                    (_, Some(value)) => !int.holds_literal(value),
                                 };
                                 if out_of_range {
                                     let message = format!("this arithmetic operation will overflow `{}`", int.name());
@@ -13080,7 +13498,7 @@ impl Finalize<'_> {
             TExprKind::Assign { value, .. } => self.expr(value, false),
             TExprKind::Read { .. } | TExprKind::Borrow { .. } | TExprKind::MakeSlice { .. } => {}
             TExprKind::Len(receiver) => self.expr(receiver, false),
-            TExprKind::Array(elements) => {
+            TExprKind::Array(elements) | TExprKind::Tuple(elements) => {
                 for element in elements.iter_mut() {
                     self.expr(element, false);
                 }
@@ -13348,6 +13766,10 @@ impl Finalize<'_> {
 }
 
 
+/// The span a diagnostic about a pattern points at: the pattern's own, or its
+/// first element's when the pattern is a tuple (a tuple pattern has no span of its
+/// own in this tree).
+
 /// Whether a field chain bottoms out in an index (`a[0].b`): a place this build's
 /// tree does not carry.
 fn reaches_index(expr: &ExprTree) -> bool {
@@ -13377,7 +13799,7 @@ fn not_constant(expr: &TExpr) -> Option<&'static str> {
         | TExprKind::None { .. } => None,
         TExprKind::Unary(_, inner) | TExprKind::Some(inner) => not_constant(inner),
         TExprKind::Binary(_, left, right) => not_constant(left).or_else(|| not_constant(right)),
-        TExprKind::Array(elements) => elements.iter().find_map(not_constant),
+        TExprKind::Array(elements) | TExprKind::Tuple(elements) => elements.iter().find_map(not_constant),
         TExprKind::Repeat { value, .. } => not_constant(value),
         // An index into a constant's array is a constant expression, and the
         // bound is checked when the value is built.
@@ -13484,7 +13906,9 @@ impl Names for ExprTree {
             ExprKind::Call { args, .. } => args.iter().for_each(|arg| arg.collect(out)),
             ExprKind::Field { base, .. } => base.collect(out),
             ExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, value, _)| value.collect(out)),
-            ExprKind::Array { elements } => elements.iter().for_each(|element| element.collect(out)),
+            ExprKind::Array { elements } | ExprKind::Tuple(elements) => {
+                elements.iter().for_each(|element| element.collect(out))
+            }
             ExprKind::Repeat { value, .. } => value.collect(out),
             ExprKind::Index { base, index } => {
                 base.collect(out);

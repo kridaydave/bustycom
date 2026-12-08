@@ -128,6 +128,24 @@ different surface. None of those is exercised here. The divergences that *are* n
 - **A generic function used as a value is refused** (`BUSTY002`): one address cannot
   stand for every instantiation, and the value has no type arguments to say which.
 
+## What the arithmetic and data layer does not do
+
+- **128-bit integers are first-class, and their trait surface is not.** `u128` and
+  `i128` have literals, arithmetic, comparisons, casts and `parse`; `println!`
+  writes them through the backend's own decimal routine because `printf`'s
+  varargs have no 128-bit integer. `to_string` does not exist for any width here,
+  and `size_of::<T>()` cannot be spelled with a tuple argument because this build
+  has no turbofish: a case that needs a type argument writes it where inference
+  can find it.
+- **A tuple is a value, and it is read by field rather than by pattern.**
+  Construction, `.0`, a multi-value return, a tuple in a field or a `Vec`, and
+  `Copy`/`Clone`/`Debug`/`PartialEq` on a tuple of types that have them are cases.
+  A tuple *pattern* is refused by name (`BUSTY002`, `corpus/expr/tuple_values.rs`
+  is the value surface it does not cover), as are an ordering between two tuples
+  and a `clone` of a tuple with an owning element. The pattern half belongs to the
+  pattern framework in `corpus/expr/slice_patterns.rs` and friends rather than to
+  this one; `docs/busty-compiler-architecture.md` states why.
+
 ## What the pattern and format layers do not do, and why the corpus says so
 
 Slice patterns, a refutable `let` with `else`, and inline format arguments are in;

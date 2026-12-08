@@ -66,6 +66,9 @@ pub struct CodegenItem<'a> {
     /// Every ADT's layout, keyed by def. A struct's LLVM type *is* this layout, so
     /// the module and the type checker cannot disagree about where a field is.
     pub layouts: &'a [(DefId, AdtLayout)],
+    /// Every tuple type's elements, by [`Ty::Tuple`]'s row: a tuple has no def, so
+    /// its layout and its field types are read from this table instead.
+    pub tuples: &'a [Box<[Ty]>],
     /// Every closure, by [`busty_store::Ty::Closure`]'s index: the shim a value
     /// points at and the environment it carries.
     pub closures: &'a [busty_store::ClosureRow],
@@ -176,6 +179,15 @@ impl<'a> CodegenItem<'a> {
                 Some(layout) if layout.is_zst() => "void".to_owned(),
                 _ => format!("%adt{def}"),
             },
+            // A tuple is an unpacked LLVM struct of its elements, which is the same
+            // shape rustc's tuple has: `(u128, u64)` is `{ i128, i64 }`.
+            Ty::Tuple(index) => match self.tuples.get(index as usize) {
+                Some(elements) => {
+                    let listed: Vec<String> = elements.iter().map(|element| self.llvm(*element)).collect();
+                    format!("{{ {} }}", listed.join(", "))
+                }
+                None => "void".to_owned(),
+            },
             // An inference variable here would be a body that left the checker
             // unresolved; the checker finalizes every type before MIR exists. So
             // does a parameter or an open application: monomorphisation replaces
@@ -262,6 +274,16 @@ impl<'a> CodegenItem<'a> {
         // so the pointee is a type this module names even though no local holds one.
         // An array's element is named the same way, by the `getelementptr` that
         // walks it.
+        // A tuple names every element's type: each field read through it is a
+        // `getelementptr` into a type this module declares.
+        if let Ty::Tuple(row) = ty {
+            if let Some(elements) = self.tuples.get(row as usize) {
+                for element in elements.iter() {
+                    self.collect_adts_into(*element, order, seen);
+                }
+            }
+            return;
+        }
         let ty = match ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => match elem.adt() {
@@ -1310,8 +1332,22 @@ impl LlvmBackend {
             }
         }
 
+        // A 128-bit write needs the decimal routine below rather than `snprintf`:
+        // the C vararg it would pass has no 128-bit integer type. Whether one is
+        // used is a property of the body, so it is read here.
+        let wide_int = item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|statement| {
+                let Statement::Assign(_, Rvalue::Call { callee: Callee::Intrinsic(id), args }) = statement else {
+                    return false;
+                };
+                matches!(id, Intrinsic::WriteInt | Intrinsic::WriteUint)
+                    && args.get(1).and_then(|arg| operand_ty(item, arg)).is_some_and(|ty| {
+                        matches!(ty, Ty::Int(int) if int.bits() == 128)
+                    })
+            })
+        });
         if !used_intrinsics.is_empty() {
-            ir.push_str(&fmt_runtime(&used_intrinsics));
+            ir.push_str(&fmt_runtime(&used_intrinsics, wide_int));
             ir.push('\n');
         }
         if uses_char_decode {
@@ -1506,6 +1542,28 @@ impl LlvmBackend {
                         ir.push_str(&format!("  store ptr {pointer}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Aggregate { variant, fields } => {
+                        // A tuple is an untagged aggregate whose LLVM type is its
+                        // elements': one `insertvalue` per element, in order.
+                        if let Ty::Tuple(index) = dest_ty {
+                            let elements = item.tuples.get(index as usize).cloned().unwrap_or_default();
+                            let tuple_ty = item.llvm(dest_ty);
+                            let mut current = "undef".to_owned();
+                            for (at, field) in fields.iter().enumerate() {
+                                let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
+                                if item.llvm(ty) == "void" {
+                                    continue;
+                                }
+                                let slot = format!("%{}", temps.next());
+                                ir.push_str(&format!(
+                                    "  {slot} = insertvalue {tuple_ty} {current}, {} {value}, {at}\n",
+                                    item.llvm(ty)
+                                ));
+                                current = slot;
+                            }
+                            let _ = elements;
+                            ir.push_str(&format!("  store {tuple_ty} {current}, ptr %l{}\n", dest.0));
+                            continue;
+                        }
                         let Ty::Adt(def) = dest_ty else {
                             return Err(format!("an aggregate was built into a `{}`", dest_ty.name()));
                         };
@@ -2432,6 +2490,20 @@ impl LlvmBackend {
                                     Intrinsic::WriteInt | Intrinsic::WriteUint => {
                                         let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
                                         let (value, ty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        // A 128-bit value is written by this module's
+                                        // own decimal routine: `printf`'s varargs have
+                                        // no 128-bit integer type to pass it as.
+                                        if matches!(ty, Ty::Int(int) if int.bits() == 128) {
+                                            let symbol = if matches!(id, Intrinsic::WriteInt) {
+                                                "busty_fmt_write_int128"
+                                            } else {
+                                                "busty_fmt_write_uint128"
+                                            };
+                                            ir.push_str(&format!(
+                                                "  call void @{symbol}(ptr {f}, i128 {value})\n"
+                                            ));
+                                            continue;
+                                        }
                                         let widened = widen64(&mut ir, &mut temps, value, ty);
                                         let symbol = if matches!(id, Intrinsic::WriteInt) {
                                             "busty_fmt_write_int"
@@ -2596,13 +2668,13 @@ fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
 /// `busty_store`, so a program's `core::mem::size_of` and this backend cannot
 /// disagree about one type.
 fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::align_of(ty, item.layouts)
+    busty_store::align_of(ty, item.layouts, item.tuples)
 }
 
 /// How many bytes a type's storage takes: [`busty_store::size_of`], for the same
 /// reason.
 fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    busty_store::size_of(ty, item.layouts)
+    busty_store::size_of(ty, item.layouts, item.tuples)
 }
 
 /// How far into an `Arc`'s allocation the strong count sits: past the value, at
@@ -3083,6 +3155,11 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         Ty::Dyn { owned: true, .. } => true,
         // An array releases every element that owns something.
         Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
+        // A tuple releases the elements that own something, in order.
+        Ty::Tuple(index) => item
+            .tuples
+            .get(index as usize)
+            .is_some_and(|elements| elements.iter().any(|element| needs_glue(item, *element))),
         Ty::Adt(def) => {
             if drop_method(item, def).is_some() {
                 return true;
@@ -3185,6 +3262,22 @@ fn emit_drop(
                     item.llvm(ty)
                 ));
                 emit_drop(item, elem.ty(), format!("%{address}"), temps, ir)?;
+            }
+        }
+        // A tuple releases the elements that own something, in declaration order,
+        // which is the order its fields sit in.
+        Ty::Tuple(index) => {
+            let elements = item.tuples.get(index as usize).cloned().unwrap_or_default();
+            for (at, element) in elements.iter().enumerate() {
+                if !needs_glue(item, *element) {
+                    continue;
+                }
+                let address = temps.next();
+                ir.push_str(&format!(
+                    "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {at}\n",
+                    item.llvm(ty)
+                ));
+                emit_drop(item, *element, format!("%{address}"), temps, ir)?;
             }
         }
         // A trait object that owns its value: slot 0 of the table the value carries
@@ -3820,7 +3913,7 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 /// one said an enum's tag was counted once and `size_of` counted it twice, so a
 /// program that printed `size_of::<E>()` read a number the backend never used.
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
-    (busty_store::size_of(ty, item.layouts), busty_store::align_of(ty, item.layouts))
+    (busty_store::size_of(ty, item.layouts, item.tuples), busty_store::align_of(ty, item.layouts, item.tuples))
 }
 
 fn align_up(value: u64, align: u64) -> u64 {
@@ -3888,6 +3981,18 @@ fn place_address(
                 ty = pointee;
             }
             Projection::Field(index) => {
+                // A tuple's field is its position in the tuple's own LLVM struct.
+                if let Ty::Tuple(row) = ty {
+                    let elements = item.tuples.get(row as usize).cloned().unwrap_or_default();
+                    let temp = temps.next();
+                    ir.push_str(&format!(
+                        "  %{temp} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {index}\n",
+                        item.llvm(ty)
+                    ));
+                    pointer = format!("%{temp}");
+                    ty = elements.get(*index as usize).copied().unwrap_or(Ty::Unit);
+                    continue;
+                }
                 let Ty::Adt(def) = ty else {
                     return Err(format!("a field of a `{}`", ty.name()));
                 };
@@ -4274,6 +4379,12 @@ fn promote(item: &CodegenItem<'_>, ir: &mut String, temps: &mut TempCounter, val
     match ty {
         Ty::Int(int) => {
             let bits = int.bits();
+            // `printf`'s varargs hold an `int` or a `long`: a 128-bit value has no
+            // place in them, and one that reached here would be a module `llc`
+            // rejects. The formatting floor is what prints a 128-bit integer.
+            if bits > 64 {
+                return format!("i{bits} {value}");
+            }
             if bits >= 32 {
                 return format!("i{bits} {value}");
             }
@@ -4490,7 +4601,7 @@ fn first_lines(text: &str, count: usize) -> String {
 /// `Formatter` handle, and the leaf conversions the prelude's `write_str`,
 /// `write_int` and friends call. Emitted once per module that uses any of them,
 /// because every item is its own module and there is no shared runtime library.
-fn fmt_runtime(used: &[Intrinsic]) -> String {
+fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     let has = |id: Intrinsic| used.contains(&id);
     let mut out = String::new();
     out.push_str("%fmt.sink = type { i64, ptr, i64, i64 }\n");
@@ -4546,6 +4657,12 @@ fn fmt_runtime(used: &[Intrinsic]) -> String {
     }
     if has(Intrinsic::WriteUint) {
         out.push_str(FMT_WRITE_UINT);
+    }
+    if wide_int {
+        // The routine the two share, then the signed one that calls it.
+        out.push_str("@.fmt.minus = private unnamed_addr constant [2 x i8] c\"-\\00\"\n");
+        out.push_str(FMT_WRITE_UINT128);
+        out.push_str(FMT_WRITE_INT128);
     }
     if has(Intrinsic::WriteBool) {
         out.push_str(FMT_WRITE_BOOL);
@@ -4876,6 +4993,56 @@ entry:
 }
 "#;
 
+/// One 128-bit integer in decimal: the digits are peeled off the end with a
+/// 128-bit remainder and written backwards into a stack buffer, because `printf`
+/// has no 128-bit integer to pass through its varargs. The 128-bit divide is
+/// LLVM's `udiv.i128`, which the backend turns into libgcc's `__udivti3`.
+const FMT_WRITE_UINT128: &str = r#"define internal void @busty_fmt_write_uint128(ptr %f, i128 %v) {
+entry:
+  %buf = alloca [40 x i8]
+  %end = getelementptr inbounds [40 x i8], ptr %buf, i64 0, i64 40
+  %p = alloca ptr
+  store ptr %end, ptr %p
+  br label %head
+head:
+  %v1 = phi i128 [ %v, %entry ], [ %q, %head ]
+  %pv = load ptr, ptr %p
+  %ten = urem i128 %v1, 10
+  %digit = trunc i128 %ten to i8
+  %digitc = add i8 %digit, 48
+  %next = getelementptr inbounds i8, ptr %pv, i64 -1
+  store i8 %digitc, ptr %next
+  store ptr %next, ptr %p
+  %q = udiv i128 %v1, 10
+  %zero = icmp eq i128 %q, 0
+  br i1 %zero, label %emit, label %head
+emit:
+  %start = load ptr, ptr %p
+  %starti = ptrtoint ptr %start to i64
+  %endi = ptrtoint ptr %end to i64
+  %len = sub i64 %endi, %starti
+  call void @busty_fmt_append_raw(ptr %f, ptr %start, i64 %len)
+  ret void
+}
+"#;
+
+/// The signed 128-bit write: a minus sign, then the magnitude. The magnitude of
+/// `i128::MIN` is its own two's-complement pattern, so `0 - v` is exact there too.
+const FMT_WRITE_INT128: &str = r#"define internal void @busty_fmt_write_int128(ptr %f, i128 %v) {
+entry:
+  %neg = icmp slt i128 %v, 0
+  br i1 %neg, label %minus, label %plain
+minus:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.minus, i64 1)
+  %mag = sub i128 0, %v
+  call void @busty_fmt_write_uint128(ptr %f, i128 %mag)
+  ret void
+plain:
+  call void @busty_fmt_write_uint128(ptr %f, i128 %v)
+  ret void
+}
+"#;
+
 const FMT_WRITE_BOOL: &str = r#"define internal void @busty_fmt_write_bool(ptr %f, i1 %v) {
 entry:
   br i1 %v, label %yes, label %no
@@ -5120,7 +5287,7 @@ mod close_tests {
     /// to the allocator, which no output can show and no corpus case can see.
     #[test]
     fn a_print_module_emits_the_close_that_releases_its_sink() {
-        let text = fmt_runtime(&[Intrinsic::Open, Intrinsic::Close]);
+        let text = fmt_runtime(&[Intrinsic::Open, Intrinsic::Close], false);
         assert!(text.contains("define internal void @busty_fmt_close(ptr %f)"), "{text}");
         assert!(
             text.contains("define internal void @busty_fmt_flush(ptr %f)"),
@@ -5176,6 +5343,7 @@ mod tests {
             pointees: &[],
             fn_ptrs: &[],
             vtables: &[],
+            tuples: &[],
             prefix: "busty_",
             intrinsics: &[],
             builtin: &[],
@@ -5270,7 +5438,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -5289,7 +5457,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -5310,7 +5478,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -5338,7 +5506,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], tuples: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -5386,6 +5554,7 @@ mod tests {
             pointees: &[],
             fn_ptrs: &fn_ptrs,
             vtables: &vtables,
+            tuples: &[],
             prefix: "busty_",
             intrinsics: &[],
             builtin: &[],
