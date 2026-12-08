@@ -605,6 +605,10 @@ pub enum Ty {
     /// closure's environment holds, and nothing a source can spell. It indexes
     /// [`Store::pointees`]; a `Deref` through it is the type it points at.
     Ptr(u32),
+    /// `Box<T>`: one heap address owning a `T`. The index is the pointee's row in
+    /// [`Store::pointees`], the same table [`Ty::Ptr`] uses, because both are one
+    /// address and the question a reader asks of either is what it points at.
+    Box(u32),
     /// `fn(A, B) -> C`. A function pointer is one machine word, and the signature
     /// is what a call through one is checked against.
     FnPtr(u32),
@@ -648,6 +652,7 @@ impl Ty {
             Ty::AppRef { mutable: true, .. } => "&mut {struct}".to_owned(),
             Ty::Closure(_) => "{closure}".to_owned(),
             Ty::Ptr(_) => "&{temporary}".to_owned(),
+            Ty::Box(_) => "Box<{struct}>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
         }
@@ -1078,6 +1083,18 @@ impl Store {
                 (self.pointees.len() - 1) as u32
             }
         }
+    }
+
+    /// `Box<pointee>`, with the pointee interned in the same table an address
+    /// uses: a box and a captured address are both one pointer, and what a reader
+    /// asks of either is what it points at.
+    pub fn intern_box(&mut self, pointee: Ty) -> Ty {
+        Ty::Box(self.intern_pointee(pointee))
+    }
+
+    /// What a [`Ty::Box`] or a [`Ty::Ptr`] points at.
+    pub fn pointee_of(&self, index: u32) -> Option<Ty> {
+        self.pointees.get(index as usize).copied()
     }
 
     /// The index of a `fn(..) -> ..` signature for [`Ty::FnPtr`].

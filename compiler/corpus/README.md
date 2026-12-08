@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty-three programs this compiler must compile **and run like rustc**.
+- `src/bin/` — forty-four programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -53,6 +53,7 @@ comparison. Neither is a discovery.
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
+| `p29_box_drop` | `Box::new` of a struct, a field read and a method borrowed through the box, a value moved out of it, and a `Drop` impl whose glue runs at the end of a scope, on an early `return` and at the end of a body |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
@@ -254,7 +255,100 @@ because they are runtime behaviour this layer deliberately does not implement:
   and it checks its bounds — but the failure path is a call to a small helper the
   module emits, which writes rustc's words to stderr and exits 101 rather than
   unwinding:
-
+- **Boxes and drop glue.** `Box<T>` is one `malloc`-sized allocation holding the
+  value, freed with libc's `free`; `Box::new`, `*b`, `&*b` and `&mut *b` of a
+  struct or enum pointee, `*b = v`,
+  field reads and writes through the box, a value moved out of it, and a method
+  borrowed through it are all lowered — including a field read off a `Box` that is
+  not a local place (`Box::new(P { x: 5 }).x`). Drop glue runs for a body's locals and
+  parameters, for a value in statement position (`Box::new(x);`), and for the
+  value an assignment overwrites; fields of a struct and the live variant of an
+  enum are released after the type's own `Drop::drop`, exactly in rustc's order.
+  What is narrower than rustc, and why the corpus keeps to these shapes:
+  - **Moves are tracked by a drop flag per binding.** Every binding whose type has
+    glue carries a runtime `bool` — true while it holds a value, cleared where the
+    value moves out and set again where one is stored — and every drop, at a scope
+    end or before an assignment, is guarded by it. A value moved on one branch and
+    kept on the other is released exactly once on each path, which is what rustc
+    does. A value moved out of a *field* is still the field-move refusal above: a
+    field carries no flag.
+  - **A temporary's base is released where it is read, not at the end of the
+    statement.** `H { k: 5, m: N { .. } }.k` copies the field out and then drops the
+    rest of the base, once, before the rest of the statement runs; rustc keeps it
+    alive to the end of the statement (`println!("{}", H { .. }.k)` prints the
+    value and *then* the destructor there, and here the destructor comes first).
+    Holding a temporary to a point later on only some paths needs a drop flag per
+    temporary in every block that reaches it, which this MIR does not carry. A
+    temporary that lives only as an intermediate (`Box::new(x)` passed straight
+    into a call that keeps it) is the callee's to free, and a temporary that is the
+    receiver of a method call is released by the call: a receiver that was not a
+    place (`N { .. }.get()`, `Box::new(N { .. }).get()`) is dropped where the call
+    happens — once, and including the allocation behind a `Box` receiver — which is
+    earlier in the statement than rustc's. Neither this nor the base position above
+    is pinned by a corpus case: a case has to match rustc's bytes, and a divergent
+    order cannot. The divergence is this paragraph, and the shape is checked by
+    hand against rustc.
+  - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
+    would have to substitute inside a pointee row, which this build does not do
+    yet. A **zero-sized pointee** is refused the same way, whether it is written
+    (`Box<Marker>`, `Box<()>`) or inferred (`Box::new(Marker)`): a value with no
+    bytes has no allocation to point at.
+  - **A generic `Drop` impl is refused** (`BUSTY002`): glue is one body per type,
+    and a generic impl's would have to be substituted per instantiation.
+  - **Reading a field that owns something out of a struct or a temporary is
+    refused** (`BUSTY002`, `Holder { b: Box<i64> }` then `let out = h.b;`, and the
+    same read off a temporary, `Holder { b: Box::new(1) }.b`). rustc moves the
+    field and leaves the parent partially moved — its own E0509 when the parent
+    implements `Drop`; this build copies a field out of a place and carries no
+    per-field move state, so the parent's glue would release the same allocation
+    twice. One rule covers both bases. A `Copy` field, and a field of a struct that
+    owns nothing, still copy as they always have.
+  - **A dereference of a value that is not a place is refused** (`BUSTY002`,
+    `*make_box()`). rustc materialises the temporary and reads through it; here the
+    place walk would produce its E0070, the code for a *write* to something that is
+    not a place, and an `E####` on a valid program reads as an error rather than as
+    busty declining the surface. A box held in a local, a parameter, or a `Box`
+    that is itself a temporary base (`mkb().x`, `Box::new(P { .. }).x`) is read
+    through as before.
+  - **A method with a `&self`/`&mut self` receiver may return a reference.** Its
+    elided return borrow is the receiver's, which is what makes
+    `fn deref(&self) -> &Target` lowerable at all; every *other* reference return
+    (a free function, or a method that takes `self` by value) is still refused by
+    name, because this build checks no lifetimes.
+  - **`Deref` is spelled `impl std::ops::Deref for …`.** It is not in the
+    prelude, so a bare `impl Deref` is rustc's E0405 here too, and this build's
+    import rules refuse `use std::ops::Deref;` — the qualified path in the `impl`
+    header is the spelling that both compilers accept.
+  - **A user `Deref`/`DerefMut` impl is reached by method calls, one level deep.**
+    `w.method()` on a wrapper whose `Target` has `method` runs the wrapper's own
+    `deref` first. What rustc reaches through the same impl and this build does
+    not is refused by name rather than reported as a diagnostic on a program
+    rustc accepts: field access through a user `Deref` (`w.field`, which rustc
+    autoderefs), a *place* use of `*w` (`&*w`, `&mut *w`) — which the write
+    `*w = v` shares — and a method more than one wrapper deep. A name that
+    exists on no level keeps its `E0609`/`E0599`. `Box`'s own dereference is the language's and is
+    not a `Deref` impl.
+  - **A box held in a struct field is reached, not moved out of.** Read and copy
+    (`h.b.v`, `*h.b` where the pointee is `Copy`) lower; moving the pointee out
+    (`let x = *h.b;`) is refused by name with `BUSTY002`, because it is the same
+    partial move the field read refuses — the parent would free the box and drop the
+    pointee again.
+  - **A *write* whose place mixes stars and fields is refused** (`*h.b = v`). A
+    place here is written as leading stars and then fields, so rustc's `*(h.b)` and
+    its `(*h).b` are one tree and there is nowhere to keep them apart; the write
+    declines rather than landing in whichever program the walk happens to reach.
+    The parenthesised spelling is refused earlier, by the parser, which does not
+    accept a parenthesised base as a place at all. Whole-place writes through a box
+    (`*b = v`) and field writes through a plain struct (`h.b = v`) are unaffected.
+  - **A value read through a reference is refused when it would move.** `let x = *r;`
+    and `match *r { .. }` want the value behind the reference; rustc gives E0507 for
+    the first and matches in place for the second, and this build has no lowering for
+    either — a reference owns no storage to release, so both decline by name. The
+    place forms do lower: `&*r`, `*r = v`, a field read or write through `r`, and
+    `match r { .. }`.
+  - **A by-value receiver through a box is refused** by name: moving the value on
+    the heap into a `self` parameter is a dereference-and-move this build has no
+    lowering for, and `Box`'s `Deref` cannot be called explicitly to fake one.
   `index out of bounds: the len is 3 but the index is 7`,
   `range start index 5 out of range for slice of length 3`,
   `range end index 9 out of range for slice of length 3` and

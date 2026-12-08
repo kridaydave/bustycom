@@ -98,6 +98,10 @@ path = "src/bin/p28_modules/main.rs"
 name = "p27_self_match"
 path = "src/bin/p27_self_match.rs"
 [[bin]]
+name = "p29_box_drop"
+path = "src/bin/p29_box_drop.rs"
+
+[[bin]]
 name = "p28_generics"
 path = "src/bin/p28_generics.rs"
 [[bin]]

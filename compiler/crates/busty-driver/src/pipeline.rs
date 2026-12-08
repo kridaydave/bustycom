@@ -1138,6 +1138,15 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // An instantiation is a def of its own, so its symbol is its own too.
         let prefix = symbol_prefix(inv);
         let builtin = resolution.builtin_adts();
+        // Every declared type's `Drop::drop`, keyed by the def this crate may ask
+        // for: an instantiation's glue is its template's method.
+        let drops: Vec<(busty_store::DefId, busty_store::DefId)> = resolution
+            .layouts
+            .iter()
+            .filter_map(|(def, _)| {
+                resolution.drop_method(busty_store::Ty::Adt(*def)).map(|method| (*def, method))
+            })
+            .collect();
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
             false => busty_codegen::item_symbol(&prefix, job.instance),
@@ -1155,6 +1164,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             prefix: &prefix,
             intrinsics: &intrinsics,
             builtin: &builtin,
+            drops: &drops,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -1189,6 +1199,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 prefix: &prefix,
                 intrinsics: &intrinsics,
                 builtin: &builtin,
+                drops: &drops,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
                 Some(object) => {

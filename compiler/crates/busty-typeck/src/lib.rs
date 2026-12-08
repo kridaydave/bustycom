@@ -292,6 +292,13 @@ pub enum TExprKind {
     /// that captured nothing. The value is already the address, or the first of the
     /// closure's two words.
     CoerceFnPtr(Box<TExpr>),
+    /// `Box::new(value)`: one heap allocation holding the value, whose address is
+    /// the box's whole content.
+    BoxNew(Box<TExpr>),
+    /// `*b` where the pointee is not `Copy`: the value is moved out of the
+    /// allocation and a new binding owns it, so the box is released without
+    /// running the pointee's glue a second time.
+    BoxTake { place: TPlace },
     /// A formatting macro: where it writes, and the ordered literal text and
     /// type-directed argument writes. The type checker chose each argument's part
     /// from its type — an intrinsic for a primitive, an impl's `fmt` for a type
@@ -489,7 +496,8 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(left);
             shift_expr(right);
         }
-        TExprKind::Unary(_, inner) | TExprKind::CoerceFnPtr(inner) => shift_expr(inner),
+        TExprKind::Unary(_, inner) | TExprKind::CoerceFnPtr(inner) | TExprKind::BoxNew(inner) => shift_expr(inner),
+        TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
             shift_expr(callee);
@@ -739,6 +747,10 @@ fn ty_text(store: &Store, res: &mut Resolution, ty: Ty) -> String {
         Ty::Ptr(id) => match store.pointees.get(id as usize) {
             Some(ty) => format!("&{}", ty_text(store, res, *ty)),
             None => "&{temporary}".to_owned(),
+        },
+        Ty::Box(id) => match store.pointees.get(id as usize) {
+            Some(ty) => format!("Box<{}>", ty_text(store, res, *ty)),
+            None => "Box<{struct}>".to_owned(),
         },
         other => res.ty_name(other),
     }
@@ -1480,6 +1492,7 @@ impl<'a> Checker<'a> {
             (Ty::FnPtr(a), Ty::FnPtr(b)) if a == b => Some(Ty::FnPtr(a)),
             (Ty::FnItem(a), Ty::FnItem(b)) if a == b => Some(Ty::FnItem(a)),
             (Ty::Ptr(a), Ty::Ptr(b)) if a == b => Some(Ty::Ptr(a)),
+            (Ty::Box(a), Ty::Box(b)) if a == b => Some(Ty::Box(a)),
             (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if a == b && m == n => Some(Ty::Ref { def: a, mutable: m }),
             // A reference to an instantiation that is still an application (`&w`
             // before the body is finalised) and a reference to the clone it names
@@ -1594,6 +1607,10 @@ impl<'a> Checker<'a> {
                 Some(ty) => format!("&{}", self.ty_text(*ty)),
                 None => "&{temporary}".to_owned(),
             },
+            Ty::Box(id) => match self.store.pointees.get(id as usize) {
+                Some(ty) => format!("Box<{}>", self.ty_text(*ty)),
+                None => "Box<{struct}>".to_owned(),
+            },
             other => self.res.ty_name(other),
         }
     }
@@ -1697,6 +1714,14 @@ impl<'a> Checker<'a> {
             // A vector owns its buffer, so a whole-value read of one moves it, and
             // so does the `Option` holding a bindable payload.
             Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
+                let decl = &mut self.locals[local as usize];
+                let was = decl.moved;
+                decl.moved = true;
+                was
+            }
+            // A box owns its allocation: moving the value out of it, or passing it
+            // by value, consumes the binding, and a second use is E0382.
+            Ty::Box(_) => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -1852,6 +1877,14 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let Some(index) = adt.field_index(0, field) else {
+            // rustc autoderefs a user `Deref` for a field it cannot find on the
+            // wrapper; this build does not, so a field that is really out there
+            // is refused by name rather than reported as E0609 on a program rustc
+            // accepts. A name that exists nowhere keeps the E0609 it always had.
+            if self.deref_chain(ty).into_iter().any(|target| self.field_reaches(target, field)) {
+                refusal(self.diags, span, "a field access through a user `Deref`");
+                return Err(());
+            }
             self.diags.error(
                 Code::NO_FIELD,
                 span,
@@ -1875,6 +1908,8 @@ impl<'a> Checker<'a> {
     /// Whether an expression names a place a reference or a write can start from.
     fn is_place(&self, expr: &ExprTree) -> bool {
         match &expr.kind {
+            // `*b` is a place when what it dereferences is one.
+            ExprKind::Unary(UnOp::Deref, inner) => self.is_place(inner),
             // A name this body does not declare but the body around it does is a
             // capture, and a capture is a place: `p.x` inside a closure reads a
             // field rather than moving the whole struct.
@@ -2169,6 +2204,35 @@ impl<'a> Checker<'a> {
                         None
                     }
                 }
+            }
+            // `Box<T>` is a type of the language, not of a declared item: a `let`
+            // annotation names it here, and a signature names it in registration.
+            TySrc::App { name, args } if name == "Box" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of generic arguments for `Box`: expected 1, found {}", args.len()),
+                    );
+                    return None;
+                }
+                let pointee = self.ty_of(&args[0], span)?;
+                match pointee {
+                    Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
+                        refusal(self.diags, span, "a `Box` whose pointee is a generic argument (`Box<T>`)");
+                        return None;
+                    }
+                    Ty::Unit => {
+                        refusal(self.diags, span, "a `Box` of `()`");
+                        return None;
+                    }
+                    Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                        refusal(self.diags, span, "a `Box` of a zero-sized type");
+                        return None;
+                    }
+                    other => other,
+                };
+                Some(self.store.intern_box(pointee))
             }
             TySrc::App { name, args } => {
                 // `Vec<T>` is built in, beside the array and the slice: a crate
@@ -3400,10 +3464,10 @@ impl<'a> Checker<'a> {
             }
         }
         // The receiver is read *without* moving it: whether `p.area()` moves `p`
-        // depends on the method's receiver (`&self` borrows, `self` moves), and the
-        // method is not chosen yet. A receiver that is a bare local keeps its
+        // depends on the method's receiver (`&self` borrows, `self` moves), and
+        // the method is not chosen yet. A receiver that is a bare local keeps its
         // identity so the move can be recorded once the receiver kind is known.
-        let (receiver_expr, receiver_local) = match &receiver.kind {
+        let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
             ExprKind::Path { segments, .. } if segments.len() == 1 => match self.lookup_local(&segments[0]) {
                 Some(local) => (
                     TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
@@ -3411,9 +3475,15 @@ impl<'a> Checker<'a> {
                 ),
                 None => (self.check_expr(receiver, None)?, None),
             },
-            _ => (self.check_expr(receiver, None)?, None),
+            _ => match self.is_place(receiver) {
+                true => {
+                    let (place, ty) = self.check_place(receiver)?;
+                    (TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)
+                }
+                false => (self.check_expr(receiver, None)?, None),
+            },
         };
-        let receiver_ty = self.representative(receiver_expr.ty);
+        let mut receiver_ty = self.representative(receiver_expr.ty);
         // The receiver's own type is what the method is looked up on: a reference
         // receiver is the pointee's type, an applied type its template.
         let base_ty = match receiver_ty {
@@ -3547,39 +3617,105 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
-        let (method, inst) = match self.applicable_method(base_ty, name, span, true) {
-            Lookup::Found(method, inst) => (method, inst),
-            Lookup::Ambiguous(undetermined) => {
-                let (code, message) = if undetermined {
-                    (
-                        Code::AMBIGUOUS_SELF_TYPE,
+
+        // The method is looked up on the receiver's own type, with two
+        // dereferences tried before the call is refused: a `&T` names `T`, a
+        // `Box<T>` names `T`, and a `Deref` impl names its `Target`. One level of
+        // the last is the coercion rustc applies, and the only one this build
+        // lowers.
+        let mut through_user_deref = false;
+        let (method, inst, base_ty) = 'lookup: loop {
+            let base_ty = match receiver_ty {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::Box(id) => match self.store.pointee_of(id) {
+                    Some(pointee) => pointee,
+                    None => Ty::Unit,
+                },
+                other => other,
+            };
+            match self.applicable_method(base_ty, name, span, true) {
+                Lookup::Found(method, inst) => break (method, inst, base_ty),
+                Lookup::Ambiguous(undetermined) => {
+                    let (code, message) = if undetermined {
+                        (
+                            Code::AMBIGUOUS_SELF_TYPE,
+                            format!(
+                                "type annotations needed: `{name}` on {} names more than one impl and nothing here picks one",
+                                self.res.type_kind_name(base_ty)
+                            ),
+                        )
+                    } else {
+                        (
+                            Code::MULTIPLE_APPLICABLE,
+                            format!(
+                                "multiple applicable items in scope: `{name}` is defined by more than one impl of {}",
+                                self.res.type_kind_name(base_ty)
+                            ),
+                        )
+                    };
+                    self.diags.error(code, name_span, message);
+                    return Err(());
+                }
+                Lookup::Missing => {
+                    // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
+                    // implementing `Deref` runs the wrapper's own `deref` first, and
+                    // `DerefMut` is the one that applies when the method needs a
+                    // mutable receiver.
+                    if !through_user_deref {
+                        for mutable in [false, true] {
+                            let Some((call, referent)) = self.deref_call(receiver_expr.clone(), base_ty, span, mutable) else {
+                                continue;
+                            };
+                            let Ty::Adt(referent) = referent else { continue };
+                            // Only a dereference that actually finds the method is
+                            // taken, and only one whose borrow the method's receiver
+                            // fits: `Deref` is tried before `DerefMut`, a `&mut self`
+                            // method needs the mutable one, and a wrapper with only
+                            // the second must use it.
+                            match self.applicable_method(Ty::Adt(referent), name, span, true) {
+                                Lookup::Found(found, _) => {
+                                    let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
+                                    if needs_mutable && !mutable {
+                                        continue;
+                                    }
+                                }
+                                _ => continue,
+                            }
+                            let Ty::Ref { mutable, .. } = call.ty else { continue };
+                            receiver_expr = call;
+                            receiver_ty = Ty::Ref { def: referent, mutable };
+                            receiver_local = None;
+                            through_user_deref = true;
+                            continue 'lookup;
+                        }
+                    }
+                    // A second wrapper: rustc walks as many `Deref` levels as it
+                    // needs, this build walks one. The name exists, so the surface
+                    // is what is missing — E0599 would name a method rustc finds.
+                    if self
+                        .deref_chain(base_ty)
+                        .into_iter()
+                        .skip(1)
+                        .any(|beyond| matches!(self.applicable_method(beyond, name, span, true), Lookup::Found(..)))
+                    {
+                        refusal(
+                            self.diags,
+                            name_span,
+                            "a method more than one wrapper deep through a user `Deref`",
+                        );
+                        return Err(());
+                    }
+                    self.diags.error(
+                        Code::NO_METHOD,
+                        name_span,
                         format!(
-                            "type annotations needed: `{name}` on {} names more than one impl and nothing here picks one",
+                            "no method named `{name}` found for {} in the current scope",
                             self.res.type_kind_name(base_ty)
                         ),
-                    )
-                } else {
-                    (
-                        Code::MULTIPLE_APPLICABLE,
-                        format!(
-                            "multiple applicable items in scope: `{name}` is defined by more than one impl of {}",
-                            self.res.type_kind_name(base_ty)
-                        ),
-                    )
-                };
-                self.diags.error(code, name_span, message);
-                return Err(());
-            }
-            Lookup::Missing => {
-                self.diags.error(
-                    Code::NO_METHOD,
-                    name_span,
-                    format!(
-                        "no method named `{name}` found for {} in the current scope",
-                        self.res.type_kind_name(base_ty)
-                    ),
-                );
-                return Err(());
+                    );
+                    return Err(());
+                }
             }
         };
         if !self.res.method_visible(&method, self.module) {
@@ -3648,10 +3784,42 @@ impl<'a> Checker<'a> {
                     (receiver_expr, None)
                 }
             },
+            // A boxed receiver borrows the value on the heap: the box is walked
+            // before the borrow, which MIR writes as the place's dereference.
+            Ty::Box(_) => match kind {
+                busty_syntax::ReceiverKind::Value => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a by-value method receiver on a `Box` (`{name}`)"),
+                    );
+                    return Err(());
+                }
+                busty_syntax::ReceiverKind::Ref => (receiver_expr, Some(false)),
+                busty_syntax::ReceiverKind::MutRef => {
+                    if receiver_local.is_some() && self.is_place(receiver) {
+                        let (place, _) = self.check_place(receiver)?;
+                        self.check_place_can_write(&place, span, true)?;
+                    }
+                    (receiver_expr, Some(true))
+                }
+            },
             _ => match kind {
                 busty_syntax::ReceiverKind::Value => {
-                    if let Some(local) = receiver_local {
-                        self.move_out(local, span)?;
+                    match receiver_local {
+                        Some(local) => {
+                            self.move_out(local, span)?;
+                        }
+                        // Taking the value out of a field is the partial move the
+                        // field read refuses; this build copies fields, so the
+                        // callee would own a copy the caller still drops.
+                        None if self.is_place(receiver) => {
+                            refusal(self.diags, span, "a by-value method receiver on a place that is not a local (`w.n.take()`)");
+                            return Err(());
+                        }
+                        // A temporary — `cell.lock().unwrap()` — owns nothing the
+                        // caller drops, so the callee takes it as it stands.
+                        None => {}
                     }
                     (receiver_expr, None)
                 }
@@ -3664,9 +3832,10 @@ impl<'a> Checker<'a> {
                     (receiver_expr, Some(false))
                 }
                 busty_syntax::ReceiverKind::MutRef => {
-                    // A `&mut self` receiver is a borrow of the place, not an
-                    // assignment to it: rustc's E0596, which is what the flag says.
-                    if self.is_place(receiver) {
+                    // A `&mut` borrow needs a place that may be written: a frozen
+                    // binding is E0594, a field of one is named by the place, and a
+                    // temporary gets rustc's mutable temporary.
+                    if receiver_local.is_some() && self.is_place(receiver) {
                         let (place, _) = self.check_place(receiver)?;
                         self.check_place_can_write(&place, span, false)?;
                     }
@@ -3689,6 +3858,95 @@ impl<'a> Checker<'a> {
             span,
             kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver_expr), autoref, args: checked },
         })
+    }
+
+    /// One level of the `Deref`/`DerefMut` coercion: the call to the impl's method
+    /// and the type it hands back a reference to. `None` when the type has no such
+    /// impl, or when the method's return type is not a reference.
+    /// The type the last projection applies to: the box a `*place` stars, before
+    /// the star is taken.
+    fn place_type_before_last_deref(&self, place: &TPlace) -> Option<Ty> {
+        let mut ty = self.locals.get(place.local as usize)?.ty;
+        let last = place.projections.len().checked_sub(1)?;
+        for projection in &place.projections[..last] {
+            ty = self.project_type(ty, projection.clone())?;
+        }
+        Some(ty)
+    }
+
+    /// One projection's result, for the walk above.
+    fn project_type(&self, ty: Ty, projection: TProjection) -> Option<Ty> {
+        match projection {
+            TProjection::Deref => match self.representative(ty) {
+                Ty::Box(id) => self.store.pointee_of(id),
+                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                Ty::Ptr(id) => self.store.pointee_of(id),
+                _ => None,
+            },
+            TProjection::Field(index) => {
+                let (def, _) = self.decompose(self.representative(ty))?;
+                self.res.layout(def)?.variants.first()?.fields.get(index as usize).copied()
+            }
+        }
+    }
+
+    /// Whether a field of this name is declared on the type, through its variants.
+    fn field_reaches(&self, ty: Ty, field: &FieldName) -> bool {
+        let Some((def, _)) = self.decompose(ty) else { return false };
+        let Some(adt) = self.adt(def) else { return false };
+        adt.field_index(0, field).is_some()
+    }
+
+    /// The target one user `Deref` level in, when the impl is this type's own:
+    /// `deref_impl` matches by head, so a `W<i64>` would otherwise borrow the
+    /// target of an `impl Deref for W<M>`.
+    fn deref_target(&self, ty: Ty, mutable: bool) -> Option<Ty> {
+        let row = self.res.deref_impl(ty, mutable)?;
+        (row.self_ty == ty).then_some(row.target)
+    }
+
+    /// Every target reachable through user `Deref` impls, nearest first.
+    fn deref_chain(&self, ty: Ty) -> Vec<Ty> {
+        let mut chain = Vec::new();
+        let mut current = ty;
+        loop {
+            let next = self.deref_target(current, false).or_else(|| self.deref_target(current, true));
+            let Some(next) = next else { break };
+            // A chain that comes back to a type it has already passed is a cycle,
+            // and the types it visited are the whole reachable set.
+            if next == ty || chain.contains(&next) {
+                break;
+            }
+            chain.push(next);
+            current = next;
+        }
+        chain
+    }
+
+    fn deref_call(&mut self, receiver: TExpr, base_ty: Ty, span: Span, mutable: bool) -> Option<(TExpr, Ty)> {
+        let row = self.res.deref_impl(base_ty, mutable)?.clone();
+        let name = match row.mutable {
+            true => "deref_mut",
+            false => "deref",
+        };
+        let Lookup::Found(method, inst) = self.applicable_method(base_ty, name, span, true) else {
+            return None;
+        };
+        let shape = self.shape_of_sig(&method.sig, &inst);
+        let Ty::Ref { def, .. } = shape.ret else { return None };
+        let call = TExpr {
+            ty: shape.ret,
+            span,
+            kind: TExprKind::MethodCall {
+                callee: method.def,
+                inst,
+                receiver: Box::new(receiver),
+                autoref: Some(false),
+                args: Vec::new(),
+            },
+        };
+        Some((call, Ty::Adt(def)))
     }
 
     /// Why an expression cannot be an array's element, for a refusal that names
@@ -4920,9 +5178,32 @@ impl<'a> Checker<'a> {
     /// Whether a value of this type can be used twice: a number, a `bool`, a
     /// reference and a function pointer are copies, a struct or an enum is not, and
     /// a closure is a copy exactly when everything it captured is.
+    /// Whether a value of this type owns something a drop releases: a box, or a
+    /// struct or enum that is or contains a `Drop` type. The same question codegen
+    /// asks of a type's layout, asked here of the registration tables.
+    fn owns_a_droppable(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Box(_) => true,
+            Ty::Adt(def) => self.adt_owns_a_droppable(def),
+            _ => false,
+        }
+    }
+
+    fn adt_owns_a_droppable(&self, def: DefId) -> bool {
+        if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return true;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        layout
+            .variants
+            .iter()
+            .any(|variant| variant.fields.iter().any(|field| self.owns_a_droppable(*field)))
+    }
+
     fn is_copy_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            Ty::Adt(_) | Ty::App(_) => false,
+            // A box owns an allocation: a copy would free it twice.
+            Ty::Box(_) | Ty::Adt(_) | Ty::App(_) => false,
             // A written capture makes the closure a thing with state: copying it
             // would give two values one environment, so it is moved like a struct.
             Ty::Closure(id) => self
@@ -4965,7 +5246,7 @@ impl<'a> Checker<'a> {
     /// pointer's word first: a `&T` and a captured address are already the address
     /// of the value, while `Arc<T>` and the guard a `Mutex` hands out are one word
     /// holding it.
-    fn deref_target(&mut self, ty: Ty, span: Span) -> Result<(bool, Ty), ()> {
+    fn smart_deref_target(&mut self, ty: Ty, span: Span) -> Result<(bool, Ty), ()> {
         match self.representative(ty) {
             Ty::Ref { def, .. } => Ok((false, Ty::Adt(def))),
             Ty::AppRef { app, .. } => Ok((false, Ty::App(app))),
@@ -4999,6 +5280,58 @@ impl<'a> Checker<'a> {
                 Err(())
             }
         }
+    }
+
+    /// `Box::new(value)`: one argument, the pointee of the expected type when
+    /// there is one, and an error where nothing determines it.
+    fn check_box_new(
+
+        &mut self,
+        args: &[ExprTree],
+        span: Span,
+        expected: Option<Ty>,
+        callee_span: Span,
+    ) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                callee_span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let pointee = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Box(id)) => self.store.pointee_of(id),
+            _ => None,
+        };
+        let value = self.check_expr(&args[0], pointee)?;
+        let ty = self.representative(value.ty);
+        let pointee = match (pointee, ty) {
+            (Some(pointee), _) => pointee,
+            // An unsuffixed literal with nothing to unify against falls back the
+            // way rustc's integer and float fallback does.
+            (None, Ty::IntVar(_)) => Ty::Int(IntTy::I32),
+            (None, Ty::FloatVar(_)) => Ty::Float(busty_store::FloatTy::F64),
+            (None, other) => other,
+        };
+        if matches!(pointee, Ty::Unit | Ty::Never | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_) | Ty::App(_) | Ty::AppRef { .. }) {
+            self.diags.error(
+                Code::TYPE_ANNOTATION_NEEDED,
+                span,
+                "type annotations needed: the type `Box::new` allocates is not determined here",
+            );
+            return Err(());
+        }
+        // A zero-sized pointee has no storage to allocate: the written form is
+        // refused at registration, and the inferred one (`Box::new(Marker)`) here.
+        if let Ty::Adt(def) = pointee {
+            if self.res.layout(def).is_some_and(|layout| layout.is_zst()) {
+                refusal(self.diags, span, "a `Box` of a zero-sized type");
+                return Err(());
+            }
+        }
+        let ty = self.store.intern_box(pointee);
+        Ok(TExpr { ty, span, kind: TExprKind::BoxNew(Box::new(value)) })
     }
 
     /// `Some(value)`: the payload's type is the expected option's, because
@@ -5050,16 +5383,35 @@ impl<'a> Checker<'a> {
         Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } })
     }
 
-    /// Materialise one module-level constant the body names, its dependencies
-    /// first, into a local of the body.
-    fn preset_const(&mut self, name: &str, scope: usize, span: Span) {
-        // A parameter or a local of the same name is the body's own; a constant
-        // behind it is not read here.
-        if self.lookup_local(name).is_some() {
-            return;
+    /// One module-level constant's value, at a read site. The initialiser is
+    /// checked in the constant's own module, at the type it declared, so a value
+    /// the initialiser builds — a generic tuple struct included — is checked here
+    /// exactly as it would be if the source were written at the read.
+    fn check_const(
+        &mut self,
+        def: DefId,
+        module: ModuleId,
+        ty: Ty,
+        value: &ExprTree,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        if self.expanding_consts.contains(&def) || self.failed_consts.contains(&def) {
+            // The cycle or the refused initialiser is reported where the
+            // constant is first materialised; a read is silence.
+            return Err(());
         }
-        let Some(def) = self.lookup_value(name) else { return };
-        self.materialize_const(def, name, scope);
+        self.expanding_consts.push(def);
+        let outer_module = std::mem::replace(&mut self.module, module);
+        let outer_self = self.self_ty.take();
+        let outer_in_const = std::mem::replace(&mut self.in_const, true);
+        let checked = self.check_expr(value, Some(ty));
+        self.in_const = outer_in_const;
+        self.module = outer_module;
+        self.self_ty = outer_self;
+        self.expanding_consts.pop();
+        let checked = checked?;
+        let ty = self.expect(span, checked.ty, Some(ty))?;
+        Ok(TExpr { ty, ..checked })
     }
 
     /// Materialise one constant by the def the name resolved to. `name` is what
@@ -5133,6 +5485,18 @@ impl<'a> Checker<'a> {
         self.preset.push(TStmt::Let { local, init: checked });
     }
 
+    /// Materialise one module-level constant the body names, its dependencies
+    /// first, into a local of the body.
+    fn preset_const(&mut self, name: &str, scope: usize, span: Span) {
+        // A parameter or a local of the same name is the body's own; a constant
+        // behind it is not read here.
+        if self.lookup_local(name).is_some() {
+            return;
+        }
+        let Some(def) = self.lookup_value(name) else { return };
+        self.materialize_const(def, name, scope);
+    }
+
     /// Materialise a constant the body names by a qualified path
     /// (`tables::TABLE`), so the path is a place as well as a value.
     fn preset_qualified_const(&mut self, segments: &[String], scope: usize, span: Span) {
@@ -5154,37 +5518,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// One module-level constant's value, at a read site. The initialiser is
-    /// checked in the constant's own module, at the type it declared, so a value
-    /// the initialiser builds — a generic tuple struct included — is checked here
-    /// exactly as it would be if the source were written at the read.
-    fn check_const(
-        &mut self,
-        def: DefId,
-        module: ModuleId,
-        ty: Ty,
-        value: &ExprTree,
-        span: Span,
-    ) -> Result<TExpr, ()> {
-        if self.expanding_consts.contains(&def) || self.failed_consts.contains(&def) {
-            // The cycle or the refused initialiser is reported where the
-            // constant is first materialised; a read is silence.
-            return Err(());
-        }
-        self.expanding_consts.push(def);
-        let outer_module = std::mem::replace(&mut self.module, module);
-        let outer_self = self.self_ty.take();
-        let outer_in_const = std::mem::replace(&mut self.in_const, true);
-        let checked = self.check_expr(value, Some(ty));
-        self.in_const = outer_in_const;
-        self.module = outer_module;
-        self.self_ty = outer_self;
-        self.expanding_consts.pop();
-        let checked = checked?;
-        let ty = self.expect(span, checked.ty, Some(ty))?;
-        Ok(TExpr { ty, ..checked })
-    }
-
     fn check_place(&mut self, expr: &ExprTree) -> Result<(TPlace, Ty), ()> {
         if let ExprKind::Path { segments, .. } = &expr.kind {
             if let Some((_, local)) = self.qualified_consts.iter().find(|(seen, _)| seen == segments) {
@@ -5204,9 +5537,34 @@ impl<'a> Checker<'a> {
                     None => Ok((TPlace { local, projections: Vec::new() }, ty)),
                 }
             }
+            // `*place` as a place: through a box, a reference, an address, or one
+            // of the standard library's smart pointers, whose word holds what they
+            // point at.
             ExprKind::Unary(UnOp::Deref, inner) => {
                 let (mut place, ty) = self.check_place(inner)?;
-                let (via_field, target) = self.deref_target(ty, expr.span)?;
+                let starred = self.representative(ty);
+                if let Ty::Box(id) = starred {
+                    let Some(pointee) = self.store.pointee_of(id) else {
+                        self.diags.error(
+                            Code::CANNOT_DEREF,
+                            expr.span,
+                            "type annotations needed: this dereference names no pointee",
+                        );
+                        return Err(());
+                    };
+                    place.projections.push(TProjection::Deref);
+                    return Ok((place, pointee));
+                }
+                // `*w` on a wrapper with a user `Deref`: rustc calls
+                // `Deref::deref` and yields a place inside the target, which this
+                // build lowers for method calls only.
+                if self.smart_pointer_argument(starred).is_none()
+                    && self.res.deref_impl(starred, false).is_some()
+                {
+                    refusal(self.diags, expr.span, "a place use of `*w` through a user `Deref` (`&*w`, `*w = v`)");
+                    return Err(());
+                }
+                let (via_field, target) = self.smart_deref_target(ty, expr.span)?;
                 if via_field {
                     place.projections.push(TProjection::Field(0));
                 }
@@ -5225,6 +5583,18 @@ impl<'a> Checker<'a> {
                         place.projections.push(TProjection::Deref);
                         Ty::App(app)
                     }
+                    // `b.x` on a boxed struct reads the field on the heap: the box
+                    // is dereferenced first.
+                    Ty::Box(id) => match self.store.pointee_of(id) {
+                        Some(pointee) => {
+                            place.projections.push(TProjection::Deref);
+                            pointee
+                        }
+                        None => {
+                            self.diags.error(Code::CANNOT_DEREF, expr.span, "type annotations needed: this box names no pointee");
+                            return Err(());
+                        }
+                    },
                     other => other,
                 };
                 let (llvm, ty) = self.field_of(base_ty, field, *field_span)?;
@@ -5249,8 +5619,9 @@ impl<'a> Checker<'a> {
     fn check_place_target(&mut self, place: &busty_syntax::PlaceTree) -> Result<(TPlace, Ty), ()> {
         let local = self.local_of(&place.base, place.base_span)?;
         // Assigning to the whole binding puts a new value in a moved-out one, which
-        // Rust allows; a write *into* a moved value is a use of it.
-        if !place.fields.is_empty() {
+        // Rust allows; a write *into* a moved value is a use of it, and so is a
+        // write through a box or a reference the binding holds.
+        if !place.fields.is_empty() || place.derefs > 0 {
             self.use_place(local, place.base_span)?;
         }
         // A capture is written through the closure's environment, so the place
@@ -5301,12 +5672,34 @@ impl<'a> Checker<'a> {
                 projections.push(TProjection::Deref);
             }
         }
-        // `*g = value`: the dereferences the place was written with, walked the
-        // way the fields below are. A write through a shared reference is E0596;
-        // through a `MutexGuard` it is a write through `&mut`, which needs the
-        // binding to be `mut` exactly as `*g = …` does in rustc.
+        // A place here is leading stars and then fields, so `*h.b = v` and
+        // `(*h).b = v` are one tree: rustc reads the first as `*(h.b)` and the
+        // second as a write into the box's pointee's field. The two disagree, and
+        // there is no room in this tree to keep them apart, so a place that mixes
+        // them is refused by name rather than written into whichever program the
+        // walk happens to reach.
+        if place.derefs > 0 && !place.fields.is_empty() {
+            refusal(
+                self.diags,
+                place.span,
+                "a write through a place that mixes stars and fields (`*h.b = v`)",
+            );
+            return Err(());
+        }
+        // The stars the source wrote before the name: `*b = v` writes the value
+        // the box owns, a write through `&mut` follows the reference's own
+        // mutability rather than the binding's, and a write through a `MutexGuard`
+        // is a write through `&mut`.
         for _ in 0..place.derefs {
             match self.representative(ty) {
+                Ty::Box(id) => {
+                    let Some(pointee) = self.store.pointee_of(id) else {
+                        self.diags.error(Code::CANNOT_DEREF, place.span, "type annotations needed: this dereference names no pointee");
+                        return Err(());
+                    };
+                    projections.push(TProjection::Deref);
+                    ty = pointee;
+                }
                 Ty::Ref { def, mutable } => {
                     writable = mutable;
                     through_shared |= !mutable;
@@ -5367,8 +5760,15 @@ impl<'a> Checker<'a> {
                     ty = target;
                 }
                 other => {
-                    let _ = other;
-                    refusal(self.diags, place.span, "a write through a value that is not a pointer");
+                    if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
+                        refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
+                        return Err(());
+                    }
+                    self.diags.error(
+                        Code::CANNOT_DEREF,
+                        place.span,
+                        format!("type `{}` cannot be dereferenced", self.shown(other)),
+                    );
                     return Err(());
                 }
             }
@@ -5393,6 +5793,16 @@ impl<'a> Checker<'a> {
                     projections.push(TProjection::Deref);
                     ty = Ty::App(app);
                 }
+                // A field of a boxed value is a field of the value on the heap:
+                // the box itself is walked first.
+                Ty::Box(id) => {
+                    let Some(pointee) = self.store.pointee_of(id) else {
+                        self.diags.error(Code::CANNOT_DEREF, place.span, "type annotations needed: this dereference names no pointee");
+                        return Err(());
+                    };
+                    projections.push(TProjection::Deref);
+                    ty = pointee;
+                }
                 _ => {}
             }
             let Some((def, _inst)) = self.decompose(self.representative(ty)) else {
@@ -5401,6 +5811,10 @@ impl<'a> Checker<'a> {
             };
             let Some(adt) = self.adt(def) else { return Err(()) };
             let Some(index) = adt.field_index(0, field) else {
+                if self.deref_chain(self.representative(ty)).into_iter().any(|target| self.field_reaches(target, field)) {
+                    refusal(self.diags, place.span, "a field access through a user `Deref`");
+                    return Err(());
+                }
                 self.diags.error(
                     Code::NO_FIELD,
                     place.span,
@@ -5479,23 +5893,21 @@ impl<'a> Checker<'a> {
                         through_shared |= !mutable;
                         ty = Ty::Adt(def);
                     }
-                    // A reference to an instantiation that is still an application
-                    // is a reference like any other: it was the arm this rule had
-                    // no case for.
                     Ty::AppRef { app, mutable } => {
                         writable = mutable;
                         through_shared |= !mutable;
                         ty = Ty::App(app);
                     }
+                    // A box's own mutability is its binding's: `let mut b` is what
+                    // makes `&mut *b` legal, exactly as rustc has it.
+                    Ty::Box(id) => {
+                        if let Some(pointee) = self.store.pointee_of(id) {
+                            ty = pointee;
+                        }
+                    }
                     _ => {}
                 },
                 TProjection::Field(index) => {
-                    // The field's own type decides what the next projection walks
-                    // through: `s.data` where `data: &mut [i32]` is writable even
-                    // though `s` is not `mut`. A place rooted at an instantiation
-                    // that is still an application is materialised first — the arm
-                    // this rule had no case for, which let `w.v[0] = 9` through a
-                    // `W<&[i32]>` write a shared referent.
                     if let Ty::App(id) = self.representative(ty) {
                         if let Some((def, args)) = self.res.apps.get(id as usize).cloned() {
                             let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
@@ -5623,6 +6035,9 @@ impl<'a> Checker<'a> {
         let scrutinee_place = match &scrutinee.kind {
             TExprKind::Local(local) => Some(*local),
             TExprKind::Read { place } => Some(place.local),
+            // `match *b`: the box is the place an arm that binds only a `Copy`
+            // payload leaves usable.
+            TExprKind::BoxTake { place } => Some(place.local),
             _ => None,
         };
         let mut moved_by_an_arm = false;
@@ -5704,6 +6119,15 @@ impl<'a> Checker<'a> {
         if !moved_by_an_arm {
             if let Some(local) = scrutinee_place {
                 self.locals[local as usize].moved = false;
+            }
+        }
+        // A `match *b` whose arms bind only `Copy` payloads copies out of the box,
+        // so the box keeps its value and must not be released: the scrutinee is a
+        // read, not the move a `let v = *b;` is.
+        let mut scrutinee = scrutinee;
+        if !moved_by_an_arm {
+            if let TExprKind::BoxTake { place } = &scrutinee.kind {
+                scrutinee.kind = TExprKind::Read { place: place.clone() };
             }
         }
         self.check_exhaustive(&covered, scrutinee_ty, span)?;
@@ -6273,8 +6697,18 @@ impl<'a> Checker<'a> {
             if callee.len() == 1 && callee[0] == "Some" && self.res.lookup_value(self.store, self.module, "Some").is_none() {
                 return self.check_some(args, expected, span);
             }
+            // A vector constructor is recognised before any path is resolved:
+            // `Vec` is a built-in type here, so nothing declares `new`.
             if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
                 return made;
+            }
+            // `Box::new(x)` is the language's allocation, not a call to a declared
+            // item: the type `Box` names is a pointee row, so its constructor is
+            // recognised here rather than resolved as a path.
+            if callee.len() == 2 && callee[0] == "Box" && callee[1] == "new" {
+                let call = self.check_box_new(args, span, expected, *callee_span)?;
+                let ty = self.expect(span, call.ty, expected)?;
+                return Ok(TExpr { ty, ..call });
             }
             let call = self.check_call(callee, *callee_span, args, span)?;
             let ty = self.expect(span, call.ty, expected)?;
@@ -6614,18 +7048,49 @@ impl<'a> Checker<'a> {
             ExprKind::Field { base, field, field_span } => {
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    // Reading a field whose type owns something is a *partial
+                    // move* in rustc: the parent's glue must not release it a
+                    // second time. This build copies a field out of a place and
+                    // has no per-field move state, so the one case where the copy
+                    // would be released twice is refused by name rather than
+                    // lowered into a double free.
+                    if !place.projections.is_empty() && self.owns_a_droppable(ty) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("moving a field out of a struct (`{}`)", field_text(base, field)),
+                        );
+                        return Err(());
+                    }
                     (ty, TExprKind::Read { place })
                 } else {
                     // A field of a temporary: rustc allows `P { x: 1 }.x`, so the
                     // base's value is read once and the field out of that.
+                    let read_text = field_text(base, field);
                     let base = self.check_expr(base, None)?;
                     let base_ty = self.representative(base.ty);
                     let (base_ty, deref) = match base_ty {
                         Ty::Ref { def, .. } => (Ty::Adt(def), true),
                         Ty::AppRef { app, .. } => (Ty::App(app), true),
+                        Ty::Box(id) => match self.store.pointee_of(id) {
+                            Some(pointee) => (pointee, true),
+                            None => (Ty::Unit, false),
+                        },
                         other => (other, false),
                     };
                     let (index, ty) = self.field_of(base_ty, field, *field_span)?;
+                    // The base is a temporary, so the copy is the same partial
+                    // move the place case refuses: rustc's `W { n: N { .. } }.n`
+                    // is E0509 and a `Box` field here would be freed twice (once
+                    // by this read's copy, once by the base's glue).
+                    if self.owns_a_droppable(ty) {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("moving a field out of a temporary (`{read_text}`)"),
+                        );
+                        return Err(());
+                    }
                     (ty, TExprKind::ReadField { base: Box::new(base), deref, index })
                 }
             }
@@ -6778,6 +7243,14 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 let (base, elem) = self.check_index_base(base, span)?;
+                // Reading an element that owns something out of an array is a
+                // partial move of the array in rustc; this build copies the
+                // element and would release it twice, so the shape is refused by
+                // name — the same rule as a field read of an owning value.
+                if self.owns_a_droppable(elem.ty()) {
+                    refusal(self.diags, span, "reading an element that owns something out of an array (`a[0]`)");
+                    return Err(());
+                }
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 (elem.ty(), TExprKind::Index { base, index: Box::new(index) })
             }
@@ -6878,18 +7351,72 @@ impl<'a> Checker<'a> {
                 };
                 (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
             }
+            // `*place`: reading what the place points at. The place walk does the
+            // type work, and the read itself is a copy out of that place — or a
+            // move, when the place is a box's pointee and the value is not `Copy`.
             ExprKind::Unary(UnOp::Deref, inner) => {
-                // A dereference is a projection on a place, exactly as a field is:
-                // `*g` reads through what `g` holds. When the base is not a place
-                // (`*m.lock().unwrap()`) its value goes into a temporary first, the
-                // same shape a field of a temporary takes.
                 if self.is_place(expr) {
                     let (place, ty) = self.check_place(expr)?;
+                    if !self.is_copy_ty(ty) {
+                        // Only a box can give its value away. The box is the type
+                        // the star is applied *to*, which is the whole place only
+                        // when the star is the first projection: `*h.b` stars a
+                        // field and `**b` stars another box.
+                        let starred = self.place_type_before_last_deref(&place);
+                        let starred_is_box = starred.is_some_and(|ty| matches!(self.representative(ty), Ty::Box(_)));
+                        if let [TProjection::Deref] = place.projections.as_slice() {
+                            if starred_is_box {
+                                self.move_out(place.local, expr.span)?;
+                                return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
+                            }
+                        }
+                        // A smart pointer hands out a copy through its own `Deref`,
+                        // which is a read and not a move, so it falls through to
+                        // the copy below.
+                        if !starred_is_box {
+                            let starred_ty = starred.unwrap_or(ty);
+                            if self.smart_pointer_argument(starred_ty).is_none() {
+                                refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                                return Err(());
+                            }
+                        } else {
+                            // A box reached through a field (`*h.b`) or another box
+                            // (`**b`): the box belongs to its own owner, so taking
+                            // the pointee out leaves that owner freeing and
+                            // dropping again.
+                            refusal(
+                                self.diags,
+                                span,
+                                "moving a value out of a box reached through a field or another box (`*h.b`, `**b`)",
+                            );
+                            return Err(());
+                        }
+                    }
                     (ty, TExprKind::Read { place })
                 } else {
+                    // A base that names no storage: `*m.lock().unwrap()` reads
+                    // through a temporary, which is the shape a field of a
+                    // temporary takes here. Anything else — `*make()`, `*a[0]` —
+                    // is refused by name, because rustc's answer is an E0070 code
+                    // this build has no refusal for.
                     let base = self.check_expr(inner, None)?;
-                    let (via_field, ty) = self.deref_target(base.ty, span)?;
-                    (ty, TExprKind::DerefRead { base: Box::new(base), via_field })
+                    let base_ty = self.representative(base.ty);
+                    let through_word = self.smart_pointer_argument(base_ty).is_some()
+                        || matches!(base_ty, Ty::Ptr(_) | Ty::Ref { .. } | Ty::AppRef { .. });
+                    if through_word {
+                        let (via_field, ty) = self.smart_deref_target(base_ty, span)?;
+                        (ty, TExprKind::DerefRead { base: Box::new(base), via_field })
+                    } else {
+                        refusal(
+                            self.diags,
+                            span,
+                            match reaches_index(inner) {
+                                true => "a dereference of a place reached through an index (`*a[0]`)",
+                                false => "a dereference of a value that is not a place (`*make()`)",
+                            },
+                        );
+                        return Err(());
+                    }
                 }
             }
             ExprKind::Unary(op, inner) => {
@@ -7528,6 +8055,18 @@ impl Finalize<'_> {
                     None => ty,
                 }
             }
+            // A box whose pointee was still an application settles to the box of
+            // the clone it names.
+            Ty::Box(id) => {
+                let Some(pointee) = self.store.pointee_of(id) else { return ty };
+                let settled = self.resolve(pointee);
+                match settled {
+                    Ty::Adt(_) | Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::FnPtr(_) | Ty::Box(_) => {
+                        self.store.intern_box(settled)
+                    }
+                    _ => ty,
+                }
+            }
             other => other,
         }
     }
@@ -7871,6 +8410,8 @@ impl Finalize<'_> {
             // A function item's type is its own and a coercion's is the pointer it
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
+            TExprKind::BoxNew(inner) => self.expr(inner, false),
+            TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
                 self.expr(callee, false);
@@ -8183,6 +8724,16 @@ impl Finalize<'_> {
 }
 
 
+/// Whether a field chain bottoms out in an index (`a[0].b`): a place this build's
+/// tree does not carry.
+fn reaches_index(expr: &ExprTree) -> bool {
+    let mut cursor = expr;
+    while let ExprKind::Field { base, .. } = &cursor.kind {
+        cursor = base;
+    }
+    matches!(cursor.kind, ExprKind::Index { .. })
+}
+
 /// A place as the source wrote it, for a diagnostic.
 /// The def a reference points at, when it points at one.
 /// What makes an expression not a constant value: a call, a method call, a
@@ -8360,6 +8911,18 @@ fn borrowed_pointee(ty: Ty) -> Option<DefId> {
         Ty::Ref { def, .. } => Some(def),
         _ => None,
     }
+}
+
+/// How a field read reads in a diagnostic: `b.inner`, or `….inner` when the base
+/// is not a plain path.
+fn field_text(base: &ExprTree, field: &FieldName) -> String {
+    let base_text = match &base.kind {
+        ExprKind::Path { segments, .. } => segments.join("::"),
+        ExprKind::StructLit { path, .. } => path.join("::"),
+        ExprKind::Call { callee, .. } => format!("{}()", callee.join("::")),
+        _ => "…".to_owned(),
+    };
+    format!("{base_text}.{}", field.describe())
 }
 
 fn write_text(place: &busty_syntax::PlaceTree) -> String {

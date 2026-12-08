@@ -82,6 +82,9 @@ pub struct CodegenItem<'a> {
     /// The standard library types the crate names, so a smart pointer's word can be
     /// told from an ordinary struct's.
     pub builtin: &'a [busty_store::BuiltinAdt],
+    /// Every type's `Drop::drop` method, keyed by the ADT def: the body drop glue
+    /// calls before it releases a value's fields.
+    pub drops: &'a [(DefId, DefId)],
 }
 
 impl<'a> CodegenItem<'a> {
@@ -127,7 +130,7 @@ impl<'a> CodegenItem<'a> {
             Ty::Option { elem } => format!("{{ i1, {} }}", self.llvm(elem.ty())),
             // A function pointer and a function item are one word; a captured
             // address is too.
-            Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => "ptr".to_owned(),
+            Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
             // A closure value is its shim's address beside its environment's: two
             // words, whether or not there is an environment to point at.
             Ty::Closure(_) => "{ ptr, ptr }".to_owned(),
@@ -175,11 +178,21 @@ impl<'a> CodegenItem<'a> {
     }
 
     fn collect_adts(&self, ty: Ty, order: &mut Vec<DefId>) {
+        let mut seen = Vec::new();
+        self.collect_adts_into(ty, order, &mut seen);
+    }
+
+    /// The walk itself. `seen` holds every def this walk has entered, not only the
+    /// ones it has finished: a type that reaches itself through its own box
+    /// (`struct S { next: Box<S> }`) is a legal layout, and the type graph it
+    /// makes is cyclic — the marker is what ends the walk.
+    fn collect_adts_into(&self, ty: Ty, order: &mut Vec<DefId>, seen: &mut Vec<DefId>) {
         // A captured address's pointee is named by the module too: it is a struct
-        // the environment field points at.
-        if let Ty::Ptr(pointee) = ty {
+        // the environment field points at. So is a box's: every field read
+        // through it is a `getelementptr` into a type this module declares.
+        if let Ty::Ptr(pointee) | Ty::Box(pointee) = ty {
             if let Some(target) = self.pointees.get(pointee as usize).copied() {
-                self.collect_adts(target, order);
+                self.collect_adts_into(target, order, seen);
             }
             return;
         }
@@ -196,15 +209,16 @@ impl<'a> CodegenItem<'a> {
             other => other,
         };
         let Ty::Adt(def) = ty else { return };
-        if order.contains(&def) {
+        if order.contains(&def) || seen.contains(&def) {
             return;
         }
+        seen.push(def);
         let Some(layout) = self.layout(def) else { return };
         if layout.is_zst() {
             return;
         }
         for member in layout.members() {
-            self.collect_adts(member, order);
+            self.collect_adts_into(member, order, seen);
         }
         order.push(def);
     }
@@ -288,6 +302,14 @@ pub fn codegen_item(
 /// not a linker's business.
 pub fn item_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}_{def}")
+}
+
+/// The drop-glue function of one type: `struct S { next: Box<S> }` is a legal
+/// layout, so glue that inlined a box's pointee would recurse forever at compile
+/// time. Each type that owns something gets a function of its own, and glue
+/// crosses to another type with a call.
+pub fn glue_symbol(prefix: &str, def: DefId) -> String {
+    format!("{prefix}.glue_{def}")
 }
 
 /// One `LLVMContext` per item is what the fresh-context arm measures, and the
@@ -623,7 +645,7 @@ impl LlvmBackend {
                         continue;
                     }
                     Statement::MoveVec { .. } => continue,
-                    Statement::Store { .. } | Statement::StoreIndex { .. } => continue,
+                    Statement::Store { .. } | Statement::Drop(_) | Statement::FreeBox(_) | Statement::StoreIndex { .. } => continue,
                 };
                 if matches!(
                     rvalue,
@@ -698,10 +720,12 @@ impl LlvmBackend {
                     Statement::Clear { .. }
                     | Statement::DropVec { .. }
                     | Statement::ReleaseVec { .. }
-                    | Statement::MoveVec { .. } => continue,
+                    | Statement::MoveVec { .. }
+                    | Statement::Drop(_)
+                    | Statement::FreeBox(_) => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
-                    Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) => vec![operand],
+                    Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) | Rvalue::Heap(operand) => vec![operand],
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -779,14 +803,57 @@ impl LlvmBackend {
             // because a duplicate declaration is a module `llc` refuses.
             declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
         }
-        // The `Vec` runtime and the formatter's sink both allocate, and two
-        // declarations of `malloc` in one module are a redefinition `llc` rejects:
-        // the family is declared once, for whichever of the two asked first.
-        if needs_allocator || !used_intrinsics.is_empty() {
+        // One glue function per type that owns something. A type reached only
+        // through a box is one of these too: the caller loads the address and
+        // calls in, so a cyclic layout costs a call rather than the compiler's
+        // stack.
+        let glue_defs: Vec<DefId> = {
+            let mut defs: Vec<DefId> = Vec::new();
+            for def in adts.iter().copied() {
+                if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
+                    defs.push(def);
+                }
+            }
+            defs
+        };
+        // Allocation is libc's: a box is one `malloc`, and a drop is one `free`.
+        // A glue function can call `free` in a module whose own body never does —
+        // a borrow-only accessor over a box-owning struct still emits that type's
+        // glue — so the declaration follows the glue as well as the body.
+        let glue_frees = glue_defs.iter().any(|def| adt_frees(item, *def, &mut Vec::new()));
+        let needs_heap = glue_frees || item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|statement| match statement {
+                Statement::Drop(place) => {
+                    let ty = item.mir.locals.get(place.local.0 as usize).copied();
+                    ty.is_some_and(|ty| needs_glue(item, ty))
+                }
+                Statement::Assign(_, Rvalue::Heap(_)) | Statement::FreeBox(_) => true,
+                _ => false,
+            })
+        });
+        // The `Vec` runtime, the formatter's sink and the box allocator all free
+        // what they allocate, and two declarations of `malloc` in one module are a
+        // redefinition `llc` rejects: the family is declared once, for whichever
+        // of them asked first.
+        if needs_heap || needs_allocator || !used_intrinsics.is_empty() {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
             declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
             declares.push_str("declare void @free(ptr noundef)\n");
             declares.push_str("declare void @abort()\n");
+        }
+        // One declaration per `Drop::drop` this crate has: its body is an ordinary
+        // item's, and glue calls it as a function taking `&mut self`.
+        for (_, method) in item.drops {
+            // A method already declared — or defined here — must not be declared
+            // again: LLVM refuses a module that names one function twice.
+            if *method == item.def || declared.contains(method) {
+                continue;
+            }
+            declared.push(*method);
+            declares.push_str(&format!(
+                "declare void @{}(ptr noundef)\n",
+                item_symbol(item.prefix, *method)
+            ));
         }
         needed_libc.sort_unstable();
         needed_libc.dedup();
@@ -814,6 +881,24 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
+        for def in &glue_defs {
+            let mut glue_temps = TempCounter { next: 0, scratch: Vec::new() };
+            // Private to this module: one glue function per module that names the
+            // type, so two modules emitting the same type never collide at link.
+            ir.push_str(&format!(
+                "define internal void @{}(ptr noundef %p) {{\n",
+                glue_symbol(item.prefix, *def)
+            ));
+            // The body is generated first: a slot it needs is declared in the
+            // entry block, never where it is used.
+            let mut body = String::new();
+            emit_adt_glue(item, *def, "%p", &mut glue_temps, &mut body)?;
+            ir.push_str("entry:\n");
+            let slots = glue_temps.take_scratch();
+            ir.push_str(&slots);
+            ir.push_str(&body);
+            ir.push_str("  ret void\n}\n\n");
+        }
         // The runtime checks an index and a subslice need: which panic functions
         // this module's bodies can reach, and their definitions. They are internal
         // to the module because every item is its own module here, and a program
@@ -922,8 +1007,43 @@ impl LlvmBackend {
                         }
                         continue;
                     }
+                    // The value's glue, read from the place's address: a box frees
+                    // its allocation, and owned fields are released through it.
+                    Statement::Drop(place) => {
+                        // A value with no storage — a zero-sized struct — owns
+                        // nothing: there is no address to drop and no glue to run.
+                        let root = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if item.llvm(root) == "void" {
+                            continue;
+                        }
+                        // The type dropped is the place's, not its root local's: a
+                        // field assignment drops the field.
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if !needs_glue(item, ty) {
+                            continue;
+                        }
+                        emit_drop(item, ty, pointer, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // The value was moved out of the box: its allocation is
+                    // released, and its glue belongs to the binding it moved into.
+                    Statement::FreeBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let Ty::Box(_) = ty else {
+                            return Err(format!("a box's release on a `{}`, which holds no box", ty.name()));
+                        };
+                        let allocation = temps.next();
+                        ir.push_str(&format!("  %{allocation} = load ptr, ptr {pointer}\n"));
+                        ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
+                        continue;
+                    }
                     Statement::StoreIndex { base, index, value } => {
-                        let (pointer, _) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        let (pointer, element_ty) = checked_element(item, base, index, &mut temps, &mut ir)?;
+                        // The element the store overwrites is released first, as
+                        // an assignment to a local releases what it held.
+                        if needs_glue(item, element_ty) {
+                            emit_drop(item, element_ty, pointer.clone(), &mut temps, &mut ir)?;
+                        }
                         let (written, ty) = value_of(item, value, &mut temps, &mut ir)?;
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
@@ -1070,6 +1190,19 @@ impl LlvmBackend {
                             }
                         };
                         ir.push_str(&format!("  store ptr {word}, ptr %l{}\n", dest.0));
+                    }
+                    // `Box::new(value)`: one allocation for the value, and the
+                    // address is what the box holds.
+                    Rvalue::Heap(operand) => {
+                        let (value, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let size = match item.llvm(ty).as_str() {
+                            "void" => return Err("a box of a value with no storage".to_owned()),
+                            other => format!("ptrtoint (ptr getelementptr ({other}, ptr null, i32 1) to i64)"),
+                        };
+                        let allocation = temps.next();
+                        ir.push_str(&format!("  %{allocation} = call ptr @malloc(i64 {size})\n"));
+                        ir.push_str(&format!("  store {} {value}, ptr %{allocation}\n", item.llvm(ty)));
+                        ir.push_str(&format!("  store ptr %{allocation}, ptr %l{}\n", dest.0));
                     }
                     Rvalue::Discriminant(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
@@ -1416,6 +1549,11 @@ impl LlvmBackend {
                                 "  %{temp} = xor {} {value}, -1\n",
                                 item.llvm(ty)
                             )),
+                            // The checker lowers a dereference to a place read, so
+                            // no `*` reaches this instruction.
+                            (UnOp::Deref, _) => {
+                                return Err("a dereference was lowered as an arithmetic instruction".to_owned())
+                            }
                         }
                         if item.llvm(dest_ty) != "void" {
                             ir.push_str(&format!("  store {} %{temp}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
@@ -1741,6 +1879,13 @@ pub(crate) struct TempCounter {
 impl TempCounter {
     fn next(&mut self) -> String {
         let name = format!("t{}", self.next);
+        self.next += 1;
+        name
+    }
+
+    /// A block label: `d{n}`, apart from the MIR blocks' own `b{n}`.
+    fn label(&mut self) -> String {
+        let name = format!("d{}", self.next);
         self.next += 1;
         name
     }
@@ -2157,8 +2302,183 @@ fn intrinsic_call(
     Ok(())
 }
 
-/// The address of a place, and the type living there: a local's own address, then
-/// a `load ptr` for every `&` walked and a `getelementptr` for every field.
+/// The `Drop::drop` method a value of this type runs, if the type implements it.
+fn drop_method(item: &CodegenItem<'_>, def: DefId) -> Option<DefId> {
+    item.drops.iter().find(|(id, _)| *id == def).map(|(_, method)| *method)
+}
+
+/// Whether a value of this type owns anything a drop has to release: a box, or a
+/// struct or enum with a `Drop` impl or a field that has one.
+fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
+    match ty {
+        Ty::Box(_) => true,
+        // An array releases every element that owns something.
+        Ty::Array { elem, len } => len > 0 && needs_glue(item, elem.ty()),
+        Ty::Adt(def) => {
+            if drop_method(item, def).is_some() {
+                return true;
+            }
+            match item.layout(def) {
+                Some(layout) => layout
+                    .variants
+                    .iter()
+                    .any(|variant| variant.fields.iter().any(|field| needs_glue(item, *field))),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a type's glue can release an allocation: it holds a box, or a field
+/// whose own glue can. Visited types end the walk, so a cyclic layout is a fact
+/// rather than a loop.
+fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool {
+    if seen.contains(&def) {
+        return false;
+    }
+    seen.push(def);
+    let Some(layout) = item.layout(def) else { return false };
+    for variant in &layout.variants {
+        for field in &variant.fields {
+            let frees = match *field {
+                Ty::Box(_) => true,
+                Ty::Adt(inner) => adt_frees(item, inner, seen),
+                _ => false,
+            };
+            if frees {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Run a value's drop glue, given a pointer to it. A type with no glue emits
+/// nothing, so a `Drop` statement is always safe to lower.
+fn emit_drop(
+    item: &CodegenItem<'_>,
+    ty: Ty,
+    pointer: String,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    match ty {
+        Ty::Box(id) => {
+            let Some(pointee) = item.pointees.get(id as usize).copied() else {
+                return Err(format!("a box of pointee {id}, which is not declared"));
+            };
+            let loaded = temps.next();
+            ir.push_str(&format!("  %{loaded} = load ptr, ptr {pointer}\n"));
+            if needs_glue(item, pointee) {
+                emit_drop(item, pointee, format!("%{loaded}"), temps, ir)?;
+            }
+            ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
+        }
+        // An array releases every element it holds, in order.
+        Ty::Array { elem, len } => {
+            for index in 0..len {
+                let address = temps.next();
+                ir.push_str(&format!(
+                    "  %{address} = getelementptr inbounds {}, ptr {pointer}, i64 0, i64 {index}\n",
+                    item.llvm(ty)
+                ));
+                emit_drop(item, elem.ty(), format!("%{address}"), temps, ir)?;
+            }
+        }
+        // A struct or an enum: its glue is a function of its own, so a type that
+        // contains a box of itself is a call and not a loop.
+        Ty::Adt(def) => {
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glue_symbol(item.prefix, def)
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The body of one type's own glue: the type's `Drop::drop` first, then its
+/// fields, or the live variant's payload for an enum. Every nested owner is
+/// released through `emit_drop`, which calls into another type's glue function.
+fn emit_adt_glue(
+    item: &CodegenItem<'_>,
+    def: DefId,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let ty = Ty::Adt(def);
+    let Some(layout) = item.layout(def).cloned() else {
+        return Err(format!("no layout for def {def}"));
+    };
+    if let Some(method) = drop_method(item, def) {
+        // `Drop::drop(&mut self)`: the value's own address is the receiver.
+        ir.push_str(&format!(
+            "  call void @{}(ptr noundef {pointer})\n",
+            item_symbol(item.prefix, method)
+        ));
+    }
+    if layout.is_zst() {
+        return Ok(());
+    }
+    if !layout.has_tag {
+        for (field, field_ty) in layout.variants.first().map(|variant| variant.fields.clone()).unwrap_or_default().iter().enumerate() {
+            if !needs_glue(item, *field_ty) {
+                continue;
+            }
+            let address = temps.next();
+            ir.push_str(&format!(
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
+                item.llvm(ty)
+            ));
+            emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+        }
+        return Ok(());
+    }
+    // An enum: only the live variant's payload is dropped, so the tag decides
+    // which fields run.
+    let arm_glues: Vec<bool> = layout
+        .variants
+        .iter()
+        .map(|variant| variant.fields.iter().any(|field| needs_glue(item, *field)))
+        .collect();
+    if !arm_glues.iter().any(|arm| *arm) {
+        return Ok(());
+    }
+    let tag = temps.next();
+    ir.push_str(&format!("  %{tag} = load i32, ptr {pointer}\n"));
+    let end = temps.label();
+    let labels: Vec<String> = (0..layout.variants.len()).map(|_| temps.label()).collect();
+    let arms: Vec<String> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| format!("i32 {index}, label %{label}"))
+        .collect();
+    ir.push_str(&format!("  switch i32 %{tag}, label %{end} [ {} ]\n", arms.join(" ")));
+    for (index, variant) in layout.variants.iter().enumerate() {
+        ir.push_str(&format!("{label}:\n", label = labels[index]));
+        for (field, field_ty) in variant.fields.iter().enumerate() {
+            if !needs_glue(item, *field_ty) {
+                continue;
+            }
+            let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
+                return Err(format!("no slot for field {field} of variant {index}"));
+            };
+            let address = temps.next();
+            ir.push_str(&format!(
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
+                item.llvm(ty)
+            ));
+            emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+        }
+        ir.push_str(&format!("  br label %{end}\n"));
+    }
+    ir.push_str(&format!("{end}:\n"));
+    Ok(())
+}
+
 /// One bounds-checked element address: `base[index]` after the check that the
 /// index is inside the base's length, with the failure path panicking in rustc's
 /// words and exiting 101.
@@ -2410,7 +2730,7 @@ fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
         Ty::Float(FloatTy::F32) => (4, 4),
         Ty::Float(_) => (8, 8),
         Ty::Unit | Ty::Never => (0, 1),
-        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_) => (8, 8),
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_) | Ty::Box(_) => (8, 8),
         Ty::Slice { .. } | Ty::Str => (16, 8),
         Ty::Vec { .. } => (24, 8),
         Ty::Array { elem, len } => {
@@ -2454,6 +2774,8 @@ fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
+/// The address of a place, and the type living there: a local's own address, then
+/// a `load ptr` for every `&` walked and a `getelementptr` for every field.
 fn place_address(
     item: &CodegenItem<'_>,
     place: &Place,
@@ -2473,6 +2795,18 @@ fn place_address(
     for projection in &place.projections {
         match projection {
             Projection::Deref => {
+                // A box: the local holds the allocation's address, and the value
+                // lives there.
+                if let Ty::Box(id) = ty {
+                    let Some(pointee) = item.pointees.get(id as usize).copied() else {
+                        return Err(format!("a box of pointee {id}, which is not declared"));
+                    };
+                    let temp = temps.next();
+                    ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
+                    pointer = format!("%{temp}");
+                    ty = pointee;
+                    continue;
+                }
                 // A captured place is reached through an address the type checker
                 // interned; a `&T` is reached through its own row.
                 if let Ty::Ptr(pointee) = ty {
@@ -3185,6 +3519,7 @@ mod tests {
             prefix: "busty_",
             intrinsics: &[],
             builtin: &[],
+            drops: &[],
         }
     }
 
@@ -3272,7 +3607,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -3291,7 +3626,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -3312,7 +3647,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -3340,7 +3675,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");

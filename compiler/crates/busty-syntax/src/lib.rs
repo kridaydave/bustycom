@@ -669,14 +669,24 @@ pub struct ImplTree {
     /// `type` exists at item level here, so they are counted and refused rather
     /// than dropped: a dropped `const K` makes `P::K` an unresolved name.
     pub other_items: usize,
-    /// The trait an `impl Trait for T` names. This build has no traits, so a
-    /// non-empty one is refused by name before any body runs.
+    /// The trait an `impl Trait for T` names. A trait this build does not
+    /// declare is refused by name before any body runs.
     pub trait_path: Option<String>,
     pub methods: Vec<FnTree>,
     /// The associated constants the block declares, with their initialisers.
     pub consts: Vec<ConstTree>,
+    /// The associated type bindings the block declares: `type Target = Point;`.
+    pub assoc_types: Vec<AssocTypeTree>,
     pub generics: GenericsTree,
     pub attrs: Attrs,
+}
+
+/// One associated type binding in an `impl` block: `type Target = Point;`.
+#[derive(Clone, Debug)]
+pub struct AssocTypeTree {
+    pub name: String,
+    pub ty: TySrc,
+    pub span: Span,
 }
 
 /// A type as the source wrote it.
@@ -992,10 +1002,8 @@ pub enum FmtPiece {
 pub struct PlaceTree {
     pub base: String,
     pub base_span: Span,
-    /// How many leading `*` the place was written with: `*g = 5` is the place a
-    /// binding holds a pointer to. A dereference written anywhere but the head of
-    /// the chain (`(*g).n`) is still refused, because the checker would have to
-    /// place a temporary to project out of it.
+    /// Leading `*`s: `*b = v` writes the value `b` points at, and `(*b).x` its
+    /// field. A box and a reference both dereference this way.
     pub derefs: u32,
     pub fields: Vec<FieldName>,
     pub span: Span,
@@ -1030,9 +1038,8 @@ pub enum PatTree {
 pub enum UnOp {
     Neg,
     Not,
-    /// `*place`: a read through a reference or through one of the standard
-    /// library's smart pointers. It is a projection, not an operation — the
-    /// checker turns it into a `Deref` step on a place.
+    /// `*place`: the value the place points at. The operand must be a place — a
+    /// box or a reference — which is the checker's question, not the parser's.
     Deref,
 }
 
@@ -2135,6 +2142,7 @@ fn impl_tree<S: SpanSource>(
     use syn::spanned::Spanned;
     let mut methods = Vec::new();
     let mut consts = Vec::new();
+    let mut assoc_types = Vec::new();
     let mut other_items = 0usize;
     for item in &block.items {
         match item {
@@ -2150,8 +2158,14 @@ fn impl_tree<S: SpanSource>(
                     consts.push(const_tree(constant, const_attrs, lines, file));
                 }
             }
-            // A `type` or a macro in an impl block: counted so the refusal names
-            // it, never dropped.
+            // `type Target = Point;`: an associated type binding. Registration
+            // reads it for the traits whose item it knows (`Deref`'s `Target`) and
+            // refuses the rest by name.
+            syn::ImplItem::Type(item) => assoc_types.push(AssocTypeTree {
+                name: item.ident.to_string(),
+                ty: ty_src(&item.ty),
+                span: lines.span_of(item.span(), file),
+            }),
             _ => other_items += 1,
         }
     }
@@ -2164,6 +2178,7 @@ fn impl_tree<S: SpanSource>(
         }),
         methods,
         consts,
+        assoc_types,
         generics: generics_tree(&block.generics, lines, file),
         attrs,
     }
@@ -2759,7 +2774,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 syn::UnOp::Not(_) => UnOp::Not,
                 syn::UnOp::Deref(_) => UnOp::Deref,
                 _ => {
-                    return ExprTree { span, kind: ExprKind::Unsupported("a unary operator (`!`, `-`, `*`)".to_owned()) };
+                    return ExprTree { span, kind: ExprKind::Unsupported("a borrow in an expression position".to_owned()) };
                 }
             };
             ExprKind::Unary(unop, Box::new(expr_tree(&unary.expr, lines, file)))
@@ -2981,15 +2996,26 @@ fn field_base_is_index(expr: &syn::Expr) -> bool {
     matches!(cursor, syn::Expr::Index(_))
 }
 
-/// An assignable place, read from the left side of an `=`: a local, then a chain
-/// of fields. Anything else (`*p`, `a[i]`) is not a place this layer writes, and
-/// the caller refuses it by name rather than lowering half of it.
+/// An assignable place, read from the left side of an `=`: a local, a chain of
+/// field projections, and any leading `*` dereferences. Anything else (`a[i]`)
+/// is not a place this layer writes, and the caller refuses it by name rather
+/// than lowering half of it.
 #[cfg(feature = "syn-frontend")]
 fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Option<PlaceTree> {
     use syn::spanned::Spanned;
+    let mut derefs = 0;
     let mut fields = Vec::new();
     let mut derefs = 0;
     let mut cursor = expr;
+    // `*b = v` and `(*b).x = v`: the stars come first, then the fields outside
+    // them, then the name at the root.
+    while let syn::Expr::Unary(unary) = cursor {
+        if !matches!(unary.op, syn::UnOp::Deref(_)) {
+            return None;
+        }
+        derefs += 1;
+        cursor = &unary.expr;
+    }
     loop {
         match cursor {
             syn::Expr::Path(path)
@@ -4860,6 +4886,9 @@ mod tests {
             // A plain closure parses now; what is still carried by name is a
             // closure with a qualifier this build does not implement.
             ("fn main() { let f = async || 1; }", "the closure"),
+            // `*p` parses now: the checker lowers a dereference as a place read,
+            // so the tree carries the operator rather than a named refusal.
+            ("fn main() { let x = *p; }", "Unary(Deref"),
             ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
