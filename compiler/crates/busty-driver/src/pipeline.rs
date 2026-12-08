@@ -1392,10 +1392,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 // undefined reference at the final link, and a link step cannot read
                 // an archive's symbol table to look for it.
                 let mut objects = objects;
-                let runtime_dir = match compile_map_runtime() {
+                let scratch = match compile_map_runtime() {
                     Ok(runtime) => {
                         objects.push(runtime.object);
-                        Some(runtime.dir)
+                        runtime.scratch
                     }
                     Err(message) => {
                         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
@@ -1403,11 +1403,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                     }
                 };
                 let linked = s.linker.link(&objects, &out, inv);
-                // The runtime's source and object were this link's scratch, and a
-                // build directory of the linker's own is not a place to leave them.
-                if let Some(dir) = runtime_dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
+                // The runtime's source and object were this link's scratch, and
+                // `$TMPDIR` is not a place to leave them: the guard's drop takes the
+                // directory back, here and on every path above that gave up.
+                drop(scratch);
                 linked
             }
             false => s.linker.archive(&objects, &out),
@@ -1427,11 +1426,23 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 /// directory, compiles it there, and takes the directory back after the link.
 const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
 
-/// The object a link adds for the map runtime, and the directory it was built in
-/// so the caller can take the directory back when the link is done.
+/// The object a link adds for the map runtime, and the scratch directory it was
+/// built in.
 struct MapRuntime {
     object: Object,
+    scratch: Scratch,
+}
+
+/// A directory this link created and must take back, on success, on a failed
+/// compile inside it, and on a link that fails after it.
+struct Scratch {
     dir: PathBuf,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Compile `hashmap_runtime.c` and answer the object the link wants.
@@ -1439,7 +1450,13 @@ fn compile_map_runtime() -> Result<MapRuntime, String> {
     // A C compiler, not the linker the crate names: `-C linker=ld` is a choice
     // about linking, and `ld -c` is not a compile.
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    let dir = std::env::temp_dir().join(format!("busty-map-{}", std::process::id()));
+    // The directory is the process's and the link's, never the process's alone:
+    // this compiler is called once per crate by cargo but many times over by its
+    // own tests, which link in parallel threads of one process.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("busty-map-{}-{nth}", std::process::id()));
+    let scratch = Scratch { dir: dir.clone() };
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let source = dir.join("hashmap_runtime.c");
     let object = dir.join("hashmap_runtime.o");
@@ -1459,7 +1476,7 @@ fn compile_map_runtime() -> Result<MapRuntime, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(MapRuntime { object: Object { name: object.display().to_string(), bytes: Vec::new() }, dir })
+    Ok(MapRuntime { object: Object { name: object.display().to_string(), bytes: Vec::new() }, scratch })
 }
 
 fn out_path(inv: &Invocation, stem: &str) -> PathBuf {
