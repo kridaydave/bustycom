@@ -173,6 +173,27 @@ pub enum TExprKind {
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
     ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
+    /// A `Vec` where one is made: `Vec::new()` allocates nothing, and
+    /// `Vec::with_capacity(n)` allocates room for exactly `n` elements. The element
+    /// type is the annotation's, because neither form carries one of its own —
+    /// rustc's E0282 is what a program without one gets here too.
+    VecNew { elem: ElemTy, capacity: Option<Box<TExpr>> },
+    /// `v.push(x)`: the value goes at the length and the buffer grows first when
+    /// the length has caught the capacity.
+    VecPush { base: TPlace, value: Box<TExpr> },
+    /// `v.capacity()`: how many elements the buffer has room for.
+    Capacity(Box<TExpr>),
+    /// `v.pop()`: the last element, and whether there was one. The result is an
+    /// `Option<T>`, which `is_some`/`is_none` reads here and nothing else does.
+    VecPop(Box<TExpr>),
+    /// `v.clear()`: the live elements' glue, and the length set to 0. The buffer
+    /// stays, so the next `push` reuses it.
+    VecClear(TPlace),
+    /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
+    OptionTag { value: Box<TExpr>, negated: bool },
+    /// `for var in vec { body }`, by value: each element moves into the binding and
+    /// the buffer goes back to the allocator when the loop ends.
+    ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
     /// A call. `callee` is the template until the body is finalised, when the
@@ -449,6 +470,23 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::ForSlice { var, slice, body, .. } => {
             shift_local(var);
             shift_expr(slice);
+            shift_block(body);
+        }
+        TExprKind::VecNew { capacity, .. } => {
+            if let Some(capacity) = capacity.as_mut() {
+                shift_expr(capacity);
+            }
+        }
+        TExprKind::VecPush { base, value } => {
+            shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::Capacity(inner) | TExprKind::VecPop(inner) => shift_expr(inner),
+        TExprKind::VecClear(base) => shift_place(base),
+        TExprKind::OptionTag { value, .. } => shift_expr(value),
+        TExprKind::ForVec { var, vec, body } => {
+            shift_local(var);
+            shift_expr(vec);
             shift_block(body);
         }
         TExprKind::Int(_)
@@ -1399,7 +1437,8 @@ impl<'a> Checker<'a> {
             // moves the wrapper exactly as a plain struct's method does. An array
             // of a struct moves with it — `[P; N]` is not `Copy`, and rustc's
             // E0382 for a second use of it is the rule `is_copy` already states.
-            Ty::Adt(_) | Ty::App(_) | Ty::Array { elem: ElemTy::Adt(_), .. } => {
+            // A vector owns its buffer, so a whole-value read of one moves it.
+            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -1820,6 +1859,17 @@ impl<'a> Checker<'a> {
                         }
                         Some(Ty::Adt(def))
                     }
+                    // `Vec` is built in, and like rustc's it needs its element
+                    // written: a bare `Vec` is a missing-generics error, not an
+                    // unknown type.
+                    None if name == "Vec" => {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            "missing generics for struct `Vec`: expected 1 generic argument, found 0",
+                        );
+                        None
+                    }
                     None => {
                         self.diags.error(
                             Code::TYPE_NOT_FOUND,
@@ -1831,6 +1881,31 @@ impl<'a> Checker<'a> {
                 }
             }
             TySrc::App { name, args } => {
+                // `Vec<T>` is built in, beside the array and the slice: a crate
+                // declaring its own `Vec` shadows it, exactly as it shadows a
+                // prelude name of rustc's.
+                if name == "Vec" && self.res.lookup_type(self.store, self.module, name).is_none() {
+                    if args.len() != 1 {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            format!("wrong number of type arguments for `Vec`: expected 1, found {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let inner = self.ty_of(&args[0], span)?;
+                    return match ElemTy::of(inner) {
+                        Some(elem) => Some(Ty::Vec { elem }),
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", inner.name()),
+                            );
+                            None
+                        }
+                    };
+                }
                 let Some(def) = self.res.lookup_type(self.store, self.module, name) else {
                     self.diags.error(
                         Code::TYPE_NOT_FOUND,
@@ -2965,6 +3040,60 @@ impl<'a> Checker<'a> {
             Ty::AppRef { app, .. } => Ty::App(app),
             other => other,
         };
+        // A vector's and an option's own methods are built in, beside `len()` on
+        // an array and a slice: `Vec` is a built-in type here, so no impl declares
+        // them and no trait provides them.
+        match base_ty {
+            Ty::Vec { elem } => {
+                let place = match &receiver_expr.kind {
+                    TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+                    TExprKind::Read { place } => place.clone(),
+                    _ => {
+                        refusal(self.diags, span, &format!("`{name}` on a `Vec` that is not a place"));
+                        return Err(());
+                    }
+                };
+                // Every one of these reads the vector's three words through the
+                // place, whether it writes them or not: none of them moves it.
+                let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
+                match (name, args.len()) {
+                    ("len", 0) => {
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) });
+                    }
+                    ("capacity", 0) => {
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Capacity(Box::new(value)) });
+                    }
+                    ("push", 1) => {
+                        self.check_place_can_write(&place, span, false)?;
+                        let value = self.check_expr(&args[0], Some(elem.ty()))?;
+                        let value = self.coerce(span, elem.ty(), value)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
+                    }
+                    ("pop", 0) => {
+                        self.check_place_can_write(&place, span, false)?;
+                        let value = through(&place, receiver_expr.ty);
+                        return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
+                    }
+                    ("clear", 0) => {
+                        self.check_place_can_write(&place, span, false)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecClear(place) });
+                    }
+                    (_, _) => {}
+                }
+            }
+            Ty::Option { .. } => {
+                if let ("is_some" | "is_none", 0) = (name, args.len()) {
+                    return Ok(TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::OptionTag { value: Box::new(receiver_expr), negated: name == "is_none" },
+                    });
+                }
+            }
+            _ => {}
+        }
         let (method, inst) = match self.applicable_method(base_ty, name, span, true) {
             Lookup::Found(method, inst) => (method, inst),
             Lookup::Ambiguous(undetermined) => {
@@ -3249,9 +3378,13 @@ impl<'a> Checker<'a> {
         }
         let (place, ty) = self.check_place(base)?;
         match self.representative(ty) {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Ok((place, elem)),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, elem)),
             other => {
-                refusal(self.diags, span, &format!("indexing `{}`: only an array and a slice have an index", self.shown(other)));
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("indexing `{}`: only an array, a slice and a vector have an index", self.shown(other)),
+                );
                 Err(())
             }
         }
@@ -3269,9 +3402,13 @@ impl<'a> Checker<'a> {
         }
         let (place, ty) = self.check_place(base)?;
         let elem = match self.representative(ty) {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => elem,
             other => {
-                refusal(self.diags, span, &format!("slicing `{}`: only an array and a slice can be sliced", self.shown(other)));
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("slicing `{}`: only an array, a slice and a vector can be sliced", self.shown(other)),
+                );
                 return Err(());
             }
         };
@@ -3332,7 +3469,6 @@ impl<'a> Checker<'a> {
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
-        let before = self.move_flags();
         let mut kind = match &iter.kind {
             ExprKind::Range { start, end, inclusive } => {
                 let (Some(start), Some(end)) = (start, end) else {
@@ -3353,6 +3489,14 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 let slice = self.check_expr(iter, None)?;
+                // `for x in v` over a vector by value: every element moves into the
+                // binding and the buffer goes back to the allocator when the loop
+                // ends. Reading `v` here is what moves it, so a later use of it is
+                // rustc's E0382.
+                if let Ty::Vec { elem } = self.representative(slice.ty) {
+                    let var = self.open_loop_binding(binding, elem.ty(), span, false);
+                    TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                } else {
                 let elem = match self.representative(slice.ty) {
                     Ty::Slice { elem, mutable: false } => elem,
                     Ty::Slice { mutable: true, .. } => {
@@ -3387,15 +3531,22 @@ impl<'a> Checker<'a> {
                 };
                 let var = self.open_loop_binding(binding, var_ty, span, by_ref);
                 TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
+                }
             }
         };
+        // The moves the loop's own iterator made are not back-edge moves: what the
+        // loop reads once, before its first turn, cannot be moved a second time by
+        // the second turn. A vector taken by value is exactly that case.
+        let before = self.move_flags();
         self.loops.push(LoopInfo { broken: false, break_flags: None });
         let checked = self.check_block(body, Some(Ty::Unit), span);
         let exits = self.loops.pop().and_then(|info| info.break_flags);
         self.scopes.pop();
         let checked = checked?;
         match &mut kind {
-            TExprKind::ForRange { body, .. } | TExprKind::ForSlice { body, .. } => *body = checked,
+            TExprKind::ForRange { body, .. } | TExprKind::ForSlice { body, .. } | TExprKind::ForVec { body, .. } => {
+                *body = checked
+            }
             _ => unreachable!("check_for builds a for loop"),
         }
         self.moved_across_back_edge(&before, span)?;
@@ -5040,9 +5191,74 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `Vec::new()` and `Vec::with_capacity(n)`: the two ways a vector is made.
+    /// Neither names its element type, so the annotation is where the element
+    /// comes from — rustc's E0282 is what a program without one gets, and this
+    /// build refuses the same shape with the same code.
+    fn check_vec_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity") {
+            return None;
+        }
+        // A crate's own `Vec` — a type or a binding — shadows the built-in one,
+        // exactly as it shadows a prelude name of rustc's.
+        if self.lookup_local("Vec").is_some() || self.res.lookup_type(self.store, self.module, "Vec").is_some() {
+            return None;
+        }
+        let elem = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Vec { elem }) => elem,
+            _ => {
+                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+                return Some(Err(()));
+            }
+        };
+        let capacity = match item.as_str() {
+            "new" => {
+                if !args.is_empty() {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this function takes 0 arguments but {} were supplied", args.len()),
+                    );
+                    return Some(Err(()));
+                }
+                None
+            }
+            _ => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this function takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Some(Err(()));
+                }
+                let cap = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
+                    Ok(cap) => cap,
+                    Err(()) => return Some(Err(())),
+                };
+                let cap = match self.coerce(span, Ty::Int(IntTy::Usize), cap) {
+                    Ok(cap) => cap,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Box::new(cap))
+            }
+        };
+        Some(Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecNew { elem, capacity } }))
+    }
+
     fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let span = expr.span;
         if let ExprKind::Call { callee, callee_span, args } = &expr.kind {
+            if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
+                return made;
+            }
             let call = self.check_call(callee, *callee_span, args, span)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
@@ -5400,6 +5616,20 @@ impl<'a> Checker<'a> {
                             ty,
                             span,
                             kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len },
+                        });
+                    }
+                    // `&v` is a slice too, and its length is the vector's own:
+                    // the fat pointer is built from the vector's words when the
+                    // program runs, so nothing here fixes a length.
+                    Ty::Vec { elem } => {
+                        if *mutable {
+                            self.check_place_can_write(&place, inner.span, false)?;
+                        }
+                        let ty = self.expect(span, Ty::Slice { elem, mutable: *mutable }, expected)?;
+                        return Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len: 0 },
                         });
                     }
                     // A place whose instantiation is still open: the borrow's type
@@ -6556,6 +6786,19 @@ impl Finalize<'_> {
             }
             TExprKind::ForSlice { slice, body, .. } => {
                 self.expr(slice, false);
+                self.block(body);
+            }
+            TExprKind::VecNew { capacity, .. } => {
+                if let Some(capacity) = capacity.as_mut() {
+                    self.expr(capacity, false);
+                }
+            }
+            TExprKind::VecPush { value, .. } => self.expr(value, false),
+            TExprKind::Capacity(value) | TExprKind::VecPop(value) => self.expr(value, false),
+            TExprKind::OptionTag { value, .. } => self.expr(value, false),
+            TExprKind::VecClear(_) => {}
+            TExprKind::ForVec { vec, body, .. } => {
+                self.expr(vec, false);
                 self.block(body);
             }
             TExprKind::ReadField { base, .. } => self.expr(base, false),

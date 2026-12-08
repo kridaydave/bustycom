@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — thirty-two programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-three programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -54,6 +54,7 @@ comparison. Neither is a discovery.
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
+| `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
@@ -288,6 +289,37 @@ because they are runtime behaviour this layer deliberately does not implement:
   per file builds at 33 files and is refused at 34.
   `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
   bound cannot move silently.
+- **Vectors are built in, and bounded.** `Vec<T>` is a type of this compiler's own,
+  beside the array and the slice, and not a row of `std` read from metadata: its
+  three words are laid out here (`{ ptr, i64, i64 }`), its methods are the
+  compiler's (`new`, `with_capacity`, `push`, `len`, `capacity`, `pop`, `clear`),
+  and `Vec::pop` answers an `Option<T>` that only `is_some`/`is_none` reads. An
+  element is a number, a `bool`, a `float`, a struct or an enum — the same set an
+  array's is — so a vector of vectors (`refusals/vec_of_vec.rs`) and a vector of a
+  slice or a reference are refused by name under `BUSTY002`. Its element type comes
+  from the annotation, because neither constructor names one: `let v = Vec::new();`
+  is rustc's `E0282` here as there (`refusals/vec_without_annotation.rs`).
+  The growth is `std`'s and it is observable through `capacity()`: the smallest
+  non-zero capacity is eight elements when an element is one byte, four up to 1,024
+  bytes and one above that, then doubling. `with_capacity(n)` allocates exactly `n`.
+  What a vector does *not* get is a drop flag: a vector held by a binding the body
+  never moves has its buffer freed on the way out of the frame, at the end of the
+  body and before every `return`, and a vector declared inside a loop body or an
+  inner block is freed only when the frame returns rather than per iteration — so a
+  loop that builds a vector each turn leaks the turns before the last. A binding
+  that is moved on one path and not the other is left to its new owner on every
+  path, which is the same leak with the opposite sign. `for x in v` frees the buffer
+  when the loop ends, after the last element has moved out. None of it is
+  observable on stdout, so the corpus pins the lengths and capacities and the
+  compiler's own tests pin the `free`.
+  The elements' drop glue is the identity here, and truthfully so: nothing this
+  compiler accepts has a destructor yet (no `Box`, no `Drop`, no `String`), so the
+  step that will run a vector's element glue is the first statement of the free and
+  is where the box thread's glue lands.
+  Sizing is this backend's own: `with_capacity` multiplies by the element's size as
+  the LLVM struct layout computes it, so padding is counted — the same bytes `llc`
+  reserves for one element.
+
 ## Adding a case
 
 Add a `pNN_name.rs` with a `fn main`, its `[[bin]]` entry in `Cargo.toml`, and —

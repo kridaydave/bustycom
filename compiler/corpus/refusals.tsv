@@ -129,3 +129,7 @@ enum_variant_too_long.rs	BUSTY002	a constructed instance holding
 instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_total_too_long.rs	BUSTY002	160000 elements in total
+vec_without_annotation.rs	E0282	type annotations needed
+vec_of_vec.rs	BUSTY002	a vector of `Vec<i32>`
+vec_push_immutable.rs	E0596	cannot borrow `v` as mutable
+vec_use_after_move.rs	E0382	borrow of moved value: `v`

@@ -341,6 +341,17 @@ pub enum Ty {
     /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
     /// what `&arr` coerces to and what an index is bounds-checked against.
     Slice { elem: ElemTy, mutable: bool },
+    /// `Vec<T>`: a heap buffer, the number of live elements in it, and how many it
+    /// has room for — three words in that order. The buffer is the allocator's,
+    /// so a `Vec` is not `Copy`: giving one to something else moves it, and the
+    /// value that gave it up is dead from there (rustc's `Box` rule and `Vec`'s
+    /// are the same rule).
+    Vec { elem: ElemTy },
+    /// `Option<T>`, which is what `Vec::pop` returns. A tag and a payload; `None`
+    /// is the tag alone and writes nothing into the payload. It is built by `pop`
+    /// and read by `is_some`/`is_none`, and it is not a user type here yet: a
+    /// program cannot spell `Option<T>` or match on it.
+    Option { elem: ElemTy },
     /// A generic parameter, by its position in the enclosing item's parameter
     /// list. It exists only in a *template* — a declared signature or a body
     /// before an instantiation — and monomorphisation replaces it with a
@@ -406,6 +417,8 @@ impl Ty {
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
+            Ty::Vec { elem } => format!("Vec<{}>", elem.name()),
+            Ty::Option { elem } => format!("Option<{}>", elem.name()),
             Ty::Param(_) => "{type parameter}".to_owned(),
             Ty::App(_) => "{struct}".to_owned(),
             Ty::GenVar(_) => "{generic}".to_owned(),
