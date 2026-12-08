@@ -248,14 +248,46 @@ because they are runtime behaviour this layer deliberately does not implement:
   `&[u8]` slice — a pointer and a length — so a string that is a window on
   somebody else's buffer (what `str::from_utf8` returns) prints exactly its bytes
   and cannot run to a terminator it does not have.
-- **Panics and unwinding.** There is no unwinding runtime. `panic!` exists as a
-  formatting macro — it writes its message to stderr and exits 101, which is the
-  status rustc's panic leaves behind, but the bytes on stderr are this build's
-  (`bad 3`) and not rustc's `thread 'main' panicked at …` frame, so no rig
-  compares them; `unwrap` does not exist and is a refusal. Indexing does exist,
-  and it checks its bounds — but the failure path is a call to a small helper the
-  module emits, which writes rustc's words to stderr and exits 101 rather than
-  unwinding:
+- **Panics unwind, and the frames release what they own.** `panic!` writes its
+  message to stderr, runs the drop glue of every live local in every frame above
+  it — innermost frame first, newest local first inside a frame, and a value moved
+  out on the path that panicked is not released again — and then ends the process
+  with rustc's status, 101. The message goes out before any glue runs, which is
+  also rustc's order: a destructor that prints appears after the panic text. The
+  bytes on stderr are this build's (`bad 3`) and not rustc's
+  `thread 'main' panicked at …` frame, so no rig compares them.
+
+  The mechanism is a chain of per-frame records rather than LLVM's
+  `invoke`/`landingpad`: a body that owns something pushes a record — the previous
+  frame's, its own cleanup, and the address of each droppable local and of its drop
+  flag — into one `linkonce_odr` chain head, and `busty_unwind` walks it. Three
+  consequences are worth naming, and the first two have corpus cases:
+  - **A destructor that panics while the stack is already unwinding aborts**, as
+    rustc's does: the walk stops, `abort` runs, and the process dies of `SIGABRT`
+    (`conformance/corpus/items/drop_unwind_aborts.rs` records that status as `-6`).
+    rustc's abort text is not here; the status and the stdout are.
+  - **A signed/unsigned index panic, a subslice range panic, an `assert!` and a
+    formatted `panic!` all take the same path.** The bounds helpers the module emits
+    print rustc's words and call the walker instead of `exit`. `unwrap` on an
+    `Err`/`None` reaches the same walker through `busty_fmt_exit`, though no corpus
+    case pins it because `unwrap` is refused for most receiver types.
+  - **A temporary is released where it is consumed, so a panic between its creation
+    and its consumption leaks it.** An owned temporary carries no drop flag —
+    liveness of temporaries across a statement is the one thing this MIR does not
+    have — so the unwind releases bindings and vectors and not temporaries. The
+    alternative, releasing a temporary through a slot no path has written, is a drop
+    of an uninitialised value, which is worse than a leak: it is unsound.
+  - **There is no `catch_unwind`, no `resume_unwind` and no panic hook**, so nothing
+    can stop an unwind before it reaches the top: a panic is always fatal here.
+    Nothing in this corpus catches one either; a program that would is out of reach.
+  - **The chain is one global, not one per thread.** A compiler without threads can
+    have a single head; a program that spawned one and panicked in it would unwind
+    every frame on the chain rather than that thread's, which is why this is named
+    rather than assumed.
+
+  What used to be here — a message and `exit(101)` with no glue at all — is gone,
+  and with it the unsoundness a `Drop` type relied on: a resource a binding owned at
+  the panic is released. `unwrap` remains a refusal for most receiver types.
 - **Boxes and drop glue.** `Box<T>` is one `malloc`-sized allocation holding the
   value, freed with libc's `free`; `Box::new`, `*b`, `&*b` and `&mut *b` of a
   struct or enum pointee, `*b = v`,
@@ -835,10 +867,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   references drops them explicitly; a program that expects a scope's end to release
   a handle prints a count one too high, and that is the divergence, named here
   rather than left to be discovered.
-- **`unwrap` on an `Err`/`None` exits, it does not unwind.** panics exist as a
-  refusal elsewhere in this list; `Result::unwrap` and `Option::unwrap` are the two
-  places a program can reach one, and they end the process with rustc's exit status
-  and no message. No case unwraps a failure.
+- **`unwrap` on an `Err`/`None` unwinds with no message.** `Result::unwrap` and
+  `Option::unwrap` are the two places a program can reach the prelude's panic, and
+  they run the same walker a `panic!` does and end the process with rustc's exit
+  status — but they write nothing to stderr, where rustc prints the `called
+  Result::unwrap() on an Err value` frame. No case unwraps a failure: the refusal
+  above is what stops one being written.
 
 ## Adding a case
 

@@ -661,6 +661,9 @@ impl LlvmBackend {
         // names the family. The sync prelude's primitives reach the same family, so
         // an allocation there sets the same flag.
         let mut needs_allocator = false;
+        // `unwrap` on an `Err`/`None` is the prelude's `__busty_panic`, which ends
+        // the process through the walker rather than through `exit`.
+        let mut needs_panic_intrinsic = false;
         for block in &item.mir.blocks {
             for statement in &block.statements {
                 let Statement::Assign(_, Rvalue::Call { callee: Callee::Func(def), .. }) = statement else { continue };
@@ -675,12 +678,16 @@ impl LlvmBackend {
                 ) {
                     needs_allocator = true;
                 }
+                if name == "__busty_panic" {
+                    needs_panic_intrinsic = true;
+                }
             }
         }
-        // `unwrap` on an `Err` ends the process through `@exit`, and the module's
-        // declaration of it is written here rather than inferred from the callees:
-        // the formatter's runtime declares the same symbol when it is emitted, so
-        // the two would otherwise race to be the one that named it.
+        // The panic helpers need `@exit` — the walker ends the process with it —
+        // and the module's declaration of it is written here rather than inferred
+        // from the callees: the formatter's runtime declares the same symbol when
+        // it is emitted, so the two would otherwise race to be the one that named
+        // it.
         needed_libc.push("exit");
         for block in &item.mir.blocks {
             for statement in &block.statements {
@@ -901,6 +908,59 @@ impl LlvmBackend {
             // because a duplicate declaration is a module `llc` refuses.
             declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
         }
+        // What a panic unwinding through this frame releases, and the record the
+        // walker finds it by. A local whose type has no glue has nothing to
+        // release, and a zero-sized one has no storage to point at.
+        let unwind: Vec<(Local, Option<Local>)> = item
+            .mir
+            .unwind
+            .iter()
+            .filter(|entry| {
+                let ty = item.mir.locals[entry.local.0 as usize];
+                item.llvm(ty) != "void"
+                    && match entry.flag {
+                        Some(_) => needs_glue(item, ty),
+                        None => matches!(ty, Ty::Vec { .. }),
+                    }
+            })
+            .map(|entry| (entry.local, entry.flag))
+            .collect();
+        let unwind_frees = unwind.iter().any(|(_, flag)| flag.is_none());
+        // The runtime checks an index and a subslice need: which panic functions
+        // this module's bodies can reach, and their definitions. They are internal
+        // to the module because every item is its own module here, and a program
+        // that never indexes emits none of them.
+        let mut panics: Vec<&'static str> = Vec::new();
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                match statement {
+                    Statement::Assign(_, Rvalue::Index { .. })
+                    | Statement::Assign(_, Rvalue::ElementRef { .. })
+                    | Statement::StoreIndex { .. } => panics.push("index"),
+                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
+                        panics.push("start");
+                        panics.push("end");
+                        panics.push("order");
+                    }
+                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
+                        panics.push("capacity");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panics.sort_unstable();
+        panics.dedup();
+        // A panic runs the frame records before it ends the process, so a module
+        // that can panic, or that keeps a local a panic would release, carries the
+        // walker: the head of the record chain, the guard that stops a second
+        // unwind, and the walk itself.
+        let needs_unwind = !unwind.is_empty()
+            || !panics.is_empty()
+            || needs_panic_message
+            || needs_panic_intrinsic
+            || used_intrinsics.contains(&Intrinsic::Exit);
+
         // One glue function per type that owns something. A type reached only
         // through a box is one of these too: the caller loads the address and
         // calls in, so a cyclic layout costs a call rather than the compiler's
@@ -939,10 +999,14 @@ impl LlvmBackend {
                 needed_libc.push("llvm.memcpy");
             }
         }
-        if needs_heap || needs_allocator || !used_intrinsics.is_empty() {
+        if needs_heap || needs_allocator || unwind_frees || !used_intrinsics.is_empty() {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
             declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
             declares.push_str("declare void @free(ptr noundef)\n");
+            declares.push_str("declare void @abort()\n");
+        } else if needs_unwind {
+            // The walker's guard aborts, as rustc's unwinder does: a panic inside a
+            // cleanup during a cleanup has nowhere to unwind to.
             declares.push_str("declare void @abort()\n");
         }
         // One declaration per `Drop::drop` this crate has: its body is an ordinary
@@ -1003,38 +1067,15 @@ impl LlvmBackend {
             ir.push_str(&body);
             ir.push_str("  ret void\n}\n\n");
         }
-        // The runtime checks an index and a subslice need: which panic functions
-        // this module's bodies can reach, and their definitions. They are internal
-        // to the module because every item is its own module here, and a program
-        // that never indexes emits none of them.
-        let mut panics: Vec<&'static str> = Vec::new();
-        for block in &item.mir.blocks {
-            for statement in &block.statements {
-                match statement {
-                    Statement::Assign(_, Rvalue::Index { .. })
-                    | Statement::Assign(_, Rvalue::ElementRef { .. })
-                    | Statement::StoreIndex { .. } => panics.push("index"),
-                    Statement::Assign(_, Rvalue::SliceRange { .. }) => {
-                        panics.push("start");
-                        panics.push("end");
-                        panics.push("order");
-                    }
-                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
-                        panics.push("capacity");
-                    }
-                    _ => {}
-                }
-            }
-        }
-        panics.sort_unstable();
-        panics.dedup();
+        let mut exit_declared = declares_exit;
         if !panics.is_empty() || needs_panic_message {
             ir.push_str("@stderr = external global ptr\n");
             // A duplicate declaration is a module `llc` rejects, and `exit` may
             // already be there: as a libc call this body makes, or as the
             // formatter's own.
-            if !declares_exit {
+            if !exit_declared {
                 ir.push_str("declare void @exit(i32)\n");
+                exit_declared = true;
             }
         }
         if !panics.is_empty() {
@@ -1043,6 +1084,35 @@ impl LlvmBackend {
                 ir.push_str(&panic_helper(name));
             }
             ir.push('\n');
+        }
+        if needs_unwind {
+            if !exit_declared {
+                ir.push_str("declare void @exit(i32)\n");
+            }
+            if !unwind.is_empty() {
+                // The record: the previous frame's, this frame's cleanup, then the
+                // address of each droppable local and of the flag that says it is
+                // still there.
+                ir.push_str(&format!(
+                    "%uw.rec = type {{ ptr, ptr, [{} x ptr], [{} x ptr] }}\n",
+                    unwind.len(),
+                    unwind.len()
+                ));
+            }
+            ir.push_str(UNWIND_RUNTIME);
+            ir.push('\n');
+            if !unwind.is_empty() {
+                let mut cleanup = TempCounter::default();
+                let mut body = String::new();
+                emit_unwind_cleanup(item, &unwind, &mut cleanup, &mut body)?;
+                // The record's shape is this module's, so its cleanup is internal
+                // and the walker reaches it through the pointer the record carries.
+                ir.push_str("define internal void @__busty_unwind_cleanup(ptr %record) {\n");
+                ir.push_str("entry:\n");
+                ir.push_str(&cleanup.take_scratch());
+                ir.push_str(&body);
+                ir.push_str("}\n\n");
+            }
         }
 
         if !used_intrinsics.is_empty() {
@@ -1097,6 +1167,37 @@ impl LlvmBackend {
             if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
                 ir.push_str(&format!("  store {} zeroinitializer, ptr %l{index}\n", item.llvm(ty)));
             }
+        }
+        // The record a panic finds this frame by, pushed before the first block
+        // runs: the previous frame's record, this frame's cleanup, then the address
+        // of each droppable local and of the flag that says it is still there. The
+        // header is the same two words in every module, so one walker serves every
+        // frame shape.
+        if !unwind.is_empty() {
+            ir.push_str("  %uwrec = alloca %uw.rec\n");
+            for (index, (local, flag)) in unwind.iter().enumerate() {
+                ir.push_str(&format!(
+                    "  %uwv{index} = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 2, i32 {index}\n"
+                ));
+                ir.push_str(&format!("  store ptr %l{}, ptr %uwv{index}\n", local.0));
+                ir.push_str(&format!(
+                    "  %uwf{index} = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 3, i32 {index}\n"
+                ));
+                match flag {
+                    Some(flag) => {
+                        ir.push_str(&format!("  store ptr %l{}, ptr %uwf{index}\n", flag.0));
+                        // A flag starts out false: a binding whose `let` the panic
+                        // never reached holds nothing to release.
+                        ir.push_str(&format!("  store i1 false, ptr %l{}\n", flag.0));
+                    }
+                    None => ir.push_str(&format!("  store ptr null, ptr %uwf{index}\n")),
+                }
+            }
+            ir.push_str("  %uwprev = load ptr, ptr @busty_unwind_top\n");
+            ir.push_str("  store ptr %uwprev, ptr %uwrec\n");
+            ir.push_str("  %uwfn = getelementptr inbounds %uw.rec, ptr %uwrec, i32 0, i32 1\n");
+            ir.push_str("  store ptr @__busty_unwind_cleanup, ptr %uwfn\n");
+            ir.push_str("  store ptr %uwrec, ptr @busty_unwind_top\n");
         }
         // Where a statement's own slots will be spliced in: after the last local's
         // declaration and before the branch into the first block.
@@ -1833,7 +1934,7 @@ impl LlvmBackend {
                                 ));
                                 // The block's own terminator is the `unreachable`
                                 // the MIR put after this statement.
-                                ir.push_str("  call void @exit(i32 101)\n");
+                                ir.push_str("  call void @busty_unwind()\n");
                             }
                             Callee::Println(_) => {
                                 let mut pointer = None;
@@ -2087,30 +2188,37 @@ impl LlvmBackend {
                 }
             }
             match block.terminator {
-                Some(Terminator::Return(value)) => match (is_main, value) {
-                    (true, _) => {
-                        // `main` hands the C runtime an `int`; this language's
-                        // `main` returns `()` and rustc's exits 0.
-                        ir.push_str("  ret i32 0\n");
+                Some(Terminator::Return(value)) => {
+                    // The frame is leaving, so a later panic must not walk a record
+                    // whose locals are about to be gone.
+                    if !unwind.is_empty() {
+                        ir.push_str("  store ptr %uwprev, ptr @busty_unwind_top\n");
                     }
-                    // `return;` in a function that returns a value is a path that
-                    // does not come back — `fn f() -> i64 { return 7; … }` reaches
-                    // its end only through code that cannot run — and `ret void` in
-                    // a value-returning function is a module `llc` rejects.
-                    (false, None) if ret_ty == "void" => ir.push_str("  ret void\n"),
-                    (false, None) => ir.push_str("  unreachable\n"),
-                    (false, Some(operand)) => {
-                        let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
-                        match item.llvm(ty).as_str() {
-                            // A zero-sized value returned from a function that
-                            // returns one: there is nothing to hand back, and
-                            // `ret void` is what the ABI carries. A returned
-                            // value the function does *not* have is a path that
-                            // never returns — `fn f() -> i32 { loop {} }` — and
-                            // `ret void 0` is not an instruction.
-                            "void" if ret_ty == "void" => ir.push_str("  ret void\n"),
-                            "void" => ir.push_str("  unreachable\n"),
-                            ret => ir.push_str(&format!("  ret {ret} {value}\n")),
+                    match (is_main, value) {
+                        (true, _) => {
+                            // `main` hands the C runtime an `int`; this language's
+                            // `main` returns `()` and rustc's exits 0.
+                            ir.push_str("  ret i32 0\n");
+                        }
+                        // `return;` in a function that returns a value is a path that
+                        // does not come back — `fn f() -> i64 { return 7; … }` reaches
+                        // its end only through code that cannot run — and `ret void` in
+                        // a value-returning function is a module `llc` rejects.
+                        (false, None) if ret_ty == "void" => ir.push_str("  ret void\n"),
+                        (false, None) => ir.push_str("  unreachable\n"),
+                        (false, Some(operand)) => {
+                            let (value, ty) = value_of(item, &operand, &mut temps, &mut ir)?;
+                            match item.llvm(ty).as_str() {
+                                // A zero-sized value returned from a function that
+                                // returns one: there is nothing to hand back, and
+                                // `ret void` is what the ABI carries. A returned
+                                // value the function does *not* have is a path that
+                                // never returns — `fn f() -> i32 { loop {} }` — and
+                                // `ret void 0` is not an instruction.
+                                "void" if ret_ty == "void" => ir.push_str("  ret void\n"),
+                                "void" => ir.push_str("  unreachable\n"),
+                                ret => ir.push_str(&format!("  ret {ret} {value}\n")),
+                            }
                         }
                     }
                 },
@@ -2555,11 +2663,12 @@ fn intrinsic_call(
                 store_result(ir, "ptr", &format!("%{fresh}"));
             }
         }
-        // `unwrap` on an `Err` is a panic rustc would print; this build ends the
-        // process with rustc's exit status and no message.
+        // `unwrap` on an `Err` is a panic rustc would print; this build unwinds
+        // the frames above it and ends the process with rustc's exit status and no
+        // message of its own.
         "__busty_panic" => {
             let after = label(temps);
-            ir.push_str("  call void @exit(i32 101)\n");
+            ir.push_str("  call void @busty_unwind()\n");
             ir.push_str(&format!("  br label %{after}\n"));
             ir.push_str(&format!("{after}:\n"));
         }
@@ -2742,6 +2851,63 @@ fn emit_adt_glue(
         ir.push_str(&format!("  br label %{end}\n"));
     }
     ir.push_str(&format!("{end}:\n"));
+    Ok(())
+}
+
+/// One frame's cleanup, run by the walker: every value the frame still owns,
+/// newest first, each read through the record the walker carries in. A drop flag
+/// is loaded rather than assumed, because the panic may have happened before a
+/// binding was written or after one was moved out of — and it is cleared before
+/// the glue runs, so a `Drop::drop` that panics releases its value once.
+fn emit_unwind_cleanup(
+    item: &CodegenItem<'_>,
+    unwind: &[(Local, Option<Local>)],
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    ir.push_str("  br label %u0\n");
+    for (index, (local, flag)) in unwind.iter().enumerate() {
+        let ty = item.mir.locals[local.0 as usize];
+        let next = format!("u{}", index + 1);
+        ir.push_str(&format!("u{index}:\n"));
+        let slot = temps.next();
+        ir.push_str(&format!(
+            "  %{slot} = getelementptr inbounds %uw.rec, ptr %record, i32 0, i32 2, i32 {index}\n"
+        ));
+        let address = temps.next();
+        ir.push_str(&format!("  %{address} = load ptr, ptr %{slot}\n"));
+        match flag {
+            Some(_) => {
+                let flag_slot = temps.next();
+                ir.push_str(&format!(
+                    "  %{flag_slot} = getelementptr inbounds %uw.rec, ptr %record, i32 0, i32 3, i32 {index}\n"
+                ));
+                let flag_at = temps.next();
+                ir.push_str(&format!("  %{flag_at} = load ptr, ptr %{flag_slot}\n"));
+                let held = temps.next();
+                ir.push_str(&format!("  %{held} = load i1, ptr %{flag_at}\n"));
+                ir.push_str(&format!("  br i1 %{held}, label %d{index}, label %{next}\n"));
+                ir.push_str(&format!("d{index}:\n"));
+                ir.push_str(&format!("  store i1 false, ptr %{flag_at}\n"));
+                emit_drop(item, ty, format!("%{address}"), temps, ir)?;
+                ir.push_str(&format!("  br label %{next}\n"));
+            }
+            None => {
+                // A vector's words are emptied where it is moved out of and where
+                // it is freed, so its release needs no flag: an empty vector's
+                // buffer is null, and `free` of null releases nothing.
+                let data_slot = temps.next();
+                ir.push_str(&format!(
+                    "  %{data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %{address}, i32 0, i32 0\n"
+                ));
+                let data = temps.next();
+                ir.push_str(&format!("  %{data} = load ptr, ptr %{data_slot}\n"));
+                ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+                ir.push_str(&format!("  br label %{next}\n"));
+            }
+        }
+    }
+    ir.push_str(&format!("u{}:\n  ret void\n", unwind.len()));
     Ok(())
 }
 
@@ -4391,7 +4557,54 @@ entry:
 
 const FMT_EXIT: &str = r#"define internal void @busty_fmt_exit() {
 entry:
+  call void @busty_unwind()
+  unreachable
+}
+"#;
+
+/// The walk a panic makes before the process ends: every frame that registered a
+/// record has its cleanup run, innermost first, and then the process exits with
+/// rustc's panic status. The chain head and the guard are `linkonce_odr` because
+/// every module carries them and a program must have exactly one of each —
+/// `busty_unwind` has to see the head a *different* module's frame pushed.
+///
+/// The header of a record is the same two words in every module: the previous
+/// record, then the cleanup to run for this frame. A walker typed against one
+/// frame shape could not run another's cleanup, so the header is read at fixed
+/// offsets and the rest of the record is the frame's own business.
+///
+/// A panic inside a cleanup — a `Drop::drop` that panics while unwinding — is
+/// rustc's abort, which kills the process where it stands, and the guard makes it
+/// the same signal here: the second walk aborts instead of releasing frames the
+/// first one has already released. There is no `catch_unwind` to hand an unwind to,
+/// so no path resumes after a panic.
+const UNWIND_RUNTIME: &str = r#"@busty_unwind_top = linkonce_odr global ptr null
+@busty_unwinding = linkonce_odr global i8 0
+
+define linkonce_odr void @busty_unwind() {
+entry:
+  %already = load i8, ptr @busty_unwinding
+  %restarted = icmp ne i8 %already, 0
+  store i8 1, ptr @busty_unwinding
+  %top = load ptr, ptr @busty_unwind_top
+  br i1 %restarted, label %again, label %first
+first:
+  br label %walk
+walk:
+  %record = phi ptr [ %top, %first ], [ %previous, %cleanup ]
+  %last = icmp eq ptr %record, null
+  br i1 %last, label %done, label %cleanup
+cleanup:
+  %previous = load ptr, ptr %record
+  %tail = getelementptr inbounds i8, ptr %record, i64 8
+  %run = load ptr, ptr %tail
+  call void %run(ptr %record)
+  br label %walk
+done:
   call void @exit(i32 101)
+  unreachable
+again:
+  call void @abort()
   unreachable
 }
 "#;
@@ -4414,7 +4627,7 @@ fn panic_helper(kind: &str) -> String {
              %err = load ptr, ptr @stderr\n  \
              %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.busty_panic_capacity, i64 0, i64 0\n  \
              %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt)\n  \
-             call void @exit(i32 101)\n  \
+             call void @busty_unwind()\n  \
              unreachable\n\
              }}\n"
         );
@@ -4436,7 +4649,7 @@ fn panic_helper(kind: &str) -> String {
          %err = load ptr, ptr @stderr\n  \
          %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.{symbol}, i64 0, i64 0\n  \
          %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt, i64 %first, i64 %second)\n  \
-         call void @exit(i32 101)\n  \
+         call void @busty_unwind()\n  \
          unreachable\n\
          }}\n"
     )
@@ -4475,6 +4688,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: Vec::new(),
+            unwind: Vec::new(),
         };
         let mut block = BasicBlock::default();
         block.statements.push(Statement::Assign(Local(0), Rvalue::VecNew { elem }));
@@ -4576,6 +4790,7 @@ mod tests {
             params: 0,
             blocks: Vec::new(),
             literals: vec!["hello\n".to_owned()],
+            unwind: Vec::new(),
         };
         let mut block = BasicBlock::default();
         block.statements.push(Statement::Assign(

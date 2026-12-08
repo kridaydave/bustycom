@@ -41,6 +41,31 @@ pub struct MirBody {
     pub params: u32,
     pub blocks: Vec<BasicBlock>,
     pub literals: Vec<String>,
+    /// What a panic unwinding through this frame releases, in the order it
+    /// releases them: every *binding* whose value owns something, newest first,
+    /// which is rustc's drop order. `flag` is the drop flag that says whether the
+    /// value is still there — a value moved out on the path that panicked is not —
+    /// and a vector carries none because it has no flag: its words are emptied
+    /// where it is moved out of and where it is freed, so a free of it is always
+    /// safe.
+    ///
+    /// A temporary is never here, and that is what the range this is built over
+    /// decides: the checker's locals are bindings and parameters, and a lowering
+    /// temporary is appended after them. A temporary's value is released where it
+    /// is consumed, so a panic between its creation and its consumption leaks it —
+    /// which `compiler/corpus/README.md` names, because the alternative is a
+    /// release through a slot nothing has written. A vector temporary would be
+    /// worse than a leak: `v.push(x)` and a call's argument both move a vector's
+    /// three words into one, and freeing that copy as well as the binding is a
+    /// double free (found by `conformance/corpus/vec/index_panic.rs`).
+    pub unwind: Vec<UnwindEntry>,
+}
+
+/// One local a panic releases, and the flag that says it is still live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnwindEntry {
+    pub local: Local,
+    pub flag: Option<Local>,
 }
 
 #[derive(Default)]
@@ -209,8 +234,11 @@ pub enum Callee {
     /// body's string table holds at the index.
     Println(u32),
     /// A panic: libc's `fputs` of the message this body's string table holds at
-    /// the index, to stderr, then `exit(101)`. Nothing unwinds, so the block that
-    /// holds it ends there.
+    /// the index, to stderr, then `busty_unwind`, which runs the `Drop` glue of
+    /// every live local in every frame above this one and ends the process with
+    /// rustc's panic status. The message is written before the glue runs, so the
+    /// output order is rustc's. Nothing here returns, so the block that holds the
+    /// call ends there.
     Panic(u32),
     /// An ordinary call to another item of this crate.
     Func(DefId),
@@ -374,6 +402,7 @@ impl Footprint for MirBody {
             + self.blocks.iter().map(|b| busty_span::vec_capacity_bytes(&b.statements)).sum::<u64>()
             + self.literals.iter().map(|l| l.len() as u64).sum::<u64>()
             + busty_span::vec_capacity_bytes(&self.locals)
+            + busty_span::vec_capacity_bytes(&self.unwind)
     }
 }
 
@@ -399,6 +428,7 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             params: checked.params.len() as u32,
             blocks: vec![BasicBlock::default()],
             literals: Vec::new(),
+            unwind: Vec::new(),
         },
         current: 0,
         open: true,
@@ -438,6 +468,21 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         }
     }
     let mut mir = builder.mir;
+    // What a panic unwinding through this frame releases: every local that owns
+    // something, newest first, with the flag that says it still holds it. A
+    // temporary is not here — it carries no flag, because its value is released
+    // where it is consumed rather than at the end of the statement.
+    mir.unwind = (0..checked.locals.len())
+        .rev()
+        .filter_map(|index| {
+            let local = Local(index as u32);
+            match (builder.flags.get(index).copied().flatten(), matches!(mir.locals[index], Ty::Vec { .. })) {
+                (Some(flag), _) => Some(UnwindEntry { local, flag: Some(flag) }),
+                (None, true) => Some(UnwindEntry { local, flag: None }),
+                (None, false) => None,
+            }
+        })
+        .collect();
     for (index, block) in mir.blocks.iter_mut().enumerate() {
         if block.terminator.is_none() {
             diags.error(
@@ -793,9 +838,12 @@ impl Builder<'_> {
         let join_bb = self.new_block();
         self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
         self.switch_to(drop_bb);
-        self.emit(Statement::Drop(place));
-        // The value is gone now: a later drop on the same path must not run again.
+        // The flag is cleared before the glue runs, not after it: the value is
+        // gone from the binding from the moment its `Drop::drop` is entered, so a
+        // panic inside that glue unwinds past a flag that already says so instead
+        // of releasing the same value a second time.
         self.assign(flag, Rvalue::Use(Operand::Bool(false)));
+        self.emit(Statement::Drop(place));
         self.terminate(Terminator::Goto(join_bb));
         self.switch_to(join_bb);
     }
