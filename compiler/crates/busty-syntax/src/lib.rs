@@ -51,6 +51,31 @@ pub struct ItemTree {
     /// quotes: "`#[derive(Greeting)]` from crate `hello_derive`". `None` for
     /// items written in the file, so a refusal can say which it is refusing.
     pub origin: Option<String>,
+    /// The scope the item is in: its module, the chain of expansions that produced
+    /// it, and its place among the items of its file. A `macro_rules!` definition
+    /// is in scope for what follows it in the same module and expansion, so a call
+    /// is answered from these three and never guessed from a span: items a macro
+    /// writes all carry the invocation's span, which cannot order them.
+    pub scope: Option<MacroScope>,
+}
+
+/// Where an item sits: `modules` is the path of the `mod`s around it, `chain` the
+/// expansions that produced it (empty for code written in the file), and `seq` its
+/// place among the file's items, in the order the walk reaches them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacroScope {
+    pub modules: Vec<String>,
+    pub chain: Vec<u32>,
+    pub seq: u32,
+}
+
+impl MacroScope {
+    /// Whether a definition written in `self` is visible to code in `caller`:
+    /// same module or a module outside it, an expansion outside the caller's, and
+    /// written before it.
+    fn visible_in(&self, caller: &MacroScope) -> bool {
+        caller.modules.starts_with(&self.modules) && caller.chain.starts_with(&self.chain) && self.seq <= caller.seq
+    }
 }
 
 /// The item kinds the front end distinguishes. Anything unrecognised arrives as
@@ -787,6 +812,11 @@ pub trait Expand {
     /// implement by name. A refusal returns `None`: a body with a macro this
     /// compiler cannot expand must not reach a later phase half-expanded.
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
+
+    /// Point the engine at the item whose body it is about to expand: a call in a
+    /// body is in the scope the item was written or produced in, and an item a
+    /// macro wrote carries that scope from the walk that wrote it.
+    fn set_scope(&mut self, scope: Option<MacroScope>);
 }
 
 /// The v1 front end.
@@ -1254,6 +1284,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> 
     use syn::spanned::Spanned;
     ItemTree {
         span: spans.span_of(item.span(), file),
+        scope: None,
         kind: kind_of(item),
         tokens: item.to_token_stream(),
         data: match item {
@@ -2400,6 +2431,8 @@ impl Expand for NoExpansion {
         diags.not_built(Span::DUMMY, "macro expansion");
         None
     }
+
+    fn set_scope(&mut self, _scope: Option<MacroScope>) {}
 }
 
 /// The expansion engine this build has: `println!` of a format string and one
@@ -2419,18 +2452,25 @@ pub struct BuiltinExpansion {
     /// `macro_rules!`'s textual scope means, so the list is walked in source
     /// order and a call looks back only.
     definitions: Vec<macro_rules::Definition>,
-    /// The module each definition was written in, in the same order. A definition
-    /// is in scope for its own module and the modules below it, never for a
-    /// sibling: `mod tests { macro_rules! m { … } }` does not shadow the file's
-    /// `m`.
-    definition_modules: Vec<Vec<String>>,
+    /// The scope each definition was written in, in the same order. A definition is
+    /// in scope for its own module and the modules below it, never for a sibling:
+    /// `mod tests { macro_rules! m { … } }` does not shadow the file's `m`.
+    definition_scopes: Vec<MacroScope>,
     /// The module path of the items being expanded.
     module: Vec<String>,
-    /// Where each item walked so far was written, by file and source offset, so a
-    /// call made in a body — expanded in its own pass — still knows which module
-    /// it is in. The file is part of the key because an offset is per file: two
-    /// sides of a `mod name;` would otherwise answer for each other.
-    modules_by_offset: Vec<(FileId, busty_span::BytePos, Vec<String>)>,
+    /// The expansions the items being walked were produced by, outermost first.
+    chain: Vec<u32>,
+    /// How many items the walk has reached, which is how "written before the call"
+    /// is decided — by the walk's order rather than by a source offset, because
+    /// items a macro writes share the invocation's offset.
+    position: u32,
+    /// How many invocations have produced items, which is the identity a chain's
+    /// links name.
+    expansions: u32,
+    /// The scope of the item whose body is being expanded, set by the driver from
+    /// the item's own stamp; `None` means the walk is not in a body (a unit test's
+    /// engine sees every definition).
+    context: Option<MacroScope>,
     /// How many invocations one crate may expand. The depth bound stops a macro
     /// that expands to itself; a macro that expands to two copies of itself is
     /// one level deep and doubles the work at every level, so the count is the
@@ -2469,30 +2509,31 @@ impl BuiltinExpansion {
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
     /// name written before it in the same file.
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
-        // Which module the call is written in: the nearest item at or before it, or
-        // the one being expanded when the walk is inside it.
-        // The deepest module recorded at the nearest item at or before the call:
-        // items a macro writes all carry the invocation's span, so several modules
-        // can share one offset and the innermost is the one the call is in.
-        let caller = self
-            .modules_by_offset
-            .iter()
-            .filter(|(file, lo, _)| *file == at.file && *lo <= at.lo)
-            .max_by_key(|(_, lo, module)| (*lo, module.len()))
-            .map(|(_, _, module)| module.clone())
-            .unwrap_or_else(|| self.module.clone());
         self.definitions
             .iter()
-            .zip(self.definition_modules.iter())
+            .zip(self.definition_scopes.iter())
             .rev()
-            .find(|(def, module)| {
+            .find(|(def, scope)| {
                 def.name == name
                     && def.span.file == at.file
-                    && def.span.lo <= at.lo
-                    // In scope for its own module and the modules inside it.
-                    && caller.starts_with(module)
+                    && match &self.context {
+                        Some(caller) => scope.visible_in(caller),
+                        None => true,
+                    }
             })
             .map(|(def, _)| def)
+    }
+
+    /// The place the next item the walk reaches holds.
+    fn next_position(&mut self) -> u32 {
+        self.position += 1;
+        self.position
+    }
+
+    /// The scope an item written at this point in the walk is in.
+    fn written_scope(&mut self) -> MacroScope {
+        let seq = self.next_position();
+        MacroScope { modules: self.module.clone(), chain: self.chain.clone(), seq }
     }
 
     /// Register one `macro_rules!` item. Its arms are read back out of the item's
@@ -2510,7 +2551,12 @@ impl BuiltinExpansion {
         match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
             Ok(parsed) => {
                 self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
-                self.definition_modules.push(self.module.clone());
+                self.definition_scopes
+                    .push(self.context.clone().unwrap_or_else(|| MacroScope {
+                        modules: self.module.clone(),
+                        chain: self.chain.clone(),
+                        seq: self.position,
+                    }));
             }
             Err(err) => diags.error(
                 busty_diag::Code::UNSUPPORTED,
@@ -2567,8 +2613,20 @@ impl BuiltinExpansion {
             }
         };
         let origin = format!("`{name}!`, written in this file");
-        for mut item in items {
+        self.expansions += 1;
+        let expansion = self.expansions;
+        self.chain.push(expansion);
+        let mut items = items;
+        for mut item in items.drain(..) {
             item.origin = Some(origin.clone());
+            // What a macro writes belongs to the invocation that wrote it: its scope
+            // chains this expansion, and its place in the walk is a place of its own.
+            item.scope = Some(MacroScope {
+                modules: self.module.clone(),
+                chain: self.chain.clone(),
+                seq: self.next_position(),
+            });
+            self.context = item.scope.clone();
             match item.kind {
                 ItemKind::MacroDef => self.define(&item, diags),
                 ItemKind::MacroCall => made.extend(self.expand_item(&item, diags, depth + 1)),
@@ -2600,6 +2658,7 @@ impl BuiltinExpansion {
                 _ => made.push(item),
             }
         }
+        self.chain.pop();
         made
     }
 
@@ -2608,19 +2667,40 @@ impl BuiltinExpansion {
     /// mistake from a macro that does not exist here at all.
     fn no_definition(&self, name: &str, span: Span, diags: &mut Diags, at: &str) {
         let elsewhere = self.definitions.iter().any(|def| def.name == name && def.span.file != span.file);
-        let written_later = self.definitions.iter().any(|def| def.name == name && def.span.file == span.file);
-        let message = match (elsewhere, written_later) {
+        // A definition of that name the caller cannot see, and whether it is one of
+        // its own module's — written after the call, or written into the same module
+        // by an expansion that has finished. Those are different mistakes from a
+        // definition in a module the call is not in.
+        let hidden: Vec<&MacroScope> = self
+            .definitions
+            .iter()
+            .zip(self.definition_scopes.iter())
+            .filter(|(def, scope)| {
+                def.name == name
+                    && def.span.file == span.file
+                    && !matches!(&self.context, Some(caller) if scope.visible_in(caller))
+            })
+            .map(|(_, scope)| scope)
+            .collect();
+        let same_module = hidden.iter().any(|scope| match &self.context {
+            Some(caller) => scope.modules == caller.modules,
+            None => false,
+        });
+        let message = match (elsewhere, hidden.is_empty(), same_module) {
             // The definition exists, in another file. rustc reaches it through
             // `use`/`#[macro_export]` and path-based macro resolution, which this
             // build does not read: refused by name rather than as a macro that
             // does not exist at all.
-            (true, _) => format!(
+            (true, _, _) => format!(
                 "`{name}!` is defined in another file of this crate, and this build expands a macro_rules macro only in the file that writes it: a `use` path or `#[macro_export]` that would reach it is not read"
             ),
-            (false, true) => format!(
+            (false, false, true) => format!(
                 "`{name}!` is used before its `macro_rules!` definition: a macro_rules macro is in scope only for the code after the definition that writes it"
             ),
-            (false, false) => format!("the {at}-level macro `{name}!` is not expanded in this build"),
+            (false, false, false) => format!(
+                "`{name}!` is defined in another module of this file, and a macro_rules macro is in scope only inside the module that writes it"
+            ),
+            (false, true, _) => format!("the {at}-level macro `{name}!` is not expanded in this build"),
         };
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     }
@@ -3033,14 +3113,12 @@ impl BuiltinExpansion {
     fn expand_items(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags, depth: usize) {
         let mut at = 0usize;
         while at < items.len() {
-            // Every item records where it was written, so a call in its body knows
-            // which module it is in.
-            let (file, offset) = (items[at].span.file, items[at].span.lo);
-            if self.modules_by_offset.last().map(|(seen, lo, module)| (*seen, *lo, module.clone()))
-                != Some((file, offset, self.module.clone()))
-            {
-                self.modules_by_offset.push((file, offset, self.module.clone()));
+            // Every item records the scope it is in, so a call in its body — expanded
+            // in its own pass — is answered from the item rather than from a span.
+            if items[at].scope.is_none() {
+                items[at].scope = Some(self.written_scope());
             }
+            self.context = items[at].scope.clone();
             match items[at].kind {
                 ItemKind::MacroDef => {
                     let item = items[at].clone();
@@ -3077,6 +3155,10 @@ impl BuiltinExpansion {
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
         self.expand_items(items, diags, 0)
+    }
+
+    fn set_scope(&mut self, scope: Option<MacroScope>) {
+        self.context = scope;
     }
 
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree> {
@@ -3259,6 +3341,10 @@ mod tests {
         for item in parsed.items.iter() {
             match &item.data {
                 ItemData::Fn(f) => {
+                    // The driver points the engine at the item before expanding its
+                    // body; a helper that skipped that would read every definition as
+                    // in scope.
+                    engine.set_scope(item.scope.clone());
                     if let Some(body) = engine.expand_body(&f.body, &mut diags) {
                         out.push(ItemTree {
                             span: item.span,
@@ -3266,6 +3352,7 @@ mod tests {
                             tokens: item.tokens.clone(),
                             data: ItemData::Fn(FnTree { body, ..f.clone() }),
                             origin: item.origin.clone(),
+                            scope: item.scope.clone(),
                         });
                     }
                 }

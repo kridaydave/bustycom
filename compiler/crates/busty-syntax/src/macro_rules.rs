@@ -990,6 +990,12 @@ fn opens_a_struct_literal(
                 saw_path = true;
             }
             Some(Transcriber::Token(TokenTree::Punct(p))) => {
+                // `|x: i64| -> Pair<i64, i64> { … }`: what stands between the arrow
+                // and the brace is the closure's return type, so the brace is its
+                // body. A path in front of it is not a literal's type.
+                if p.as_char() == '-' && matches!(items.get(back + 1), Some(Transcriber::Token(TokenTree::Punct(next))) if next.as_char() == '>') {
+                    return Some(false);
+                }
                 let arrow = p.as_char() == '>' && joined && matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(equal))) if equal.as_char() == '=');
                 if arrow {
                     return Some(saw_path);

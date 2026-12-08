@@ -1388,6 +1388,8 @@ fn walk_items<'a>(items: &'a [ItemTree], visit: &mut impl FnMut(&'a ItemTree)) {
 fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut Diags) -> bool {
     let mut ok = true;
     for item in items.iter_mut() {
+        // The item's place is the scope its body's calls resolve in.
+        expansion.set_scope(item.scope.clone());
         match &mut item.data {
             ItemData::Fn(f) => match expansion.expand_body(&f.body, diags) {
                 Some(body) => f.body = body,
@@ -2143,6 +2145,7 @@ mod tests {
             tokens: Default::default(),
             data: ItemData::Other,
             origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
+            scope: None,
         };
         let (span, message) = refuse_item(&produced).expect("a `union` item is refused");
         assert_eq!(span, at);

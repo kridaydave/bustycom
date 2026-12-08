@@ -191,17 +191,22 @@ because they are runtime behaviour this layer deliberately does not implement:
     type error inside an expansion points at the macro call rather than at the
     line the arm wrote, and a later phase's diagnostic says "did not implement"
     about the invocation rather than the macro's name.
-  - **Scope is the file's order, and a module bounds it.** A definition is in
-    scope for the items and bodies written after it, which is what rustc's textual
-    scope means, and a call above its definition is refused by name
-    (`refusals/macro_before_definition.rs`). A definition written inside a `mod` is
-    in scope for that module and the modules written inside it, never for the file
-    around it: a module's `m` does not shadow the file's `m`
-    (`conformance/corpus/macros/mod_scope.rs`). One consequence is named rather
-    than left to be found: a definition written in *another* file is not visible at
-    all, so a call to one is refused under `BUSTY002` rather than expanded without
-    its `use` path being understood, and a module loaded from another file is that
-    other file for this purpose. A `use`d macro is not resolved either.
+  - **Scope is a module, an expansion, and the order the walk reaches items in.**
+    A definition is in scope for the items and bodies after it, inside the module
+    that writes it and the modules inside that, and inside the expansion that
+    writes it. So a call above its definition is refused by name
+    (`refusals/macro_before_definition.rs`); a module's `m` does not shadow the
+    file's `m` (`macros/mod_scope.rs`); a module a macro writes is that module for
+    this purpose (`macros/mod_written.rs`, `macros/produced_scope.rs`); and a
+    `macro_rules!` an expansion writes is in scope for the rest of that expansion,
+    not for the file around it. Every item carries that scope — its module path,
+    the chain of expansions that produced it, and its place in the walk — because
+    items a macro writes all keep the invocation's span and a span cannot order
+    them. One consequence is named rather than left to be found: a definition
+    written in *another* file is not visible at all, so a call to one is refused
+    under `BUSTY002` rather than expanded without its `use` path being understood,
+    and a module loaded from another file is that other file for this purpose. A
+    `use`d macro is not resolved either.
   - **Bounded, and the bound names the macro.** A chain of expansions bounded at
     rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
     token-volume budget are refused under `BUSTY004`, and the numbers live in
