@@ -173,3 +173,13 @@ enumerate_item.rs	BUSTY002	`enumerate`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
 cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
 mem_take_of_struct.rs	BUSTY002	`core::mem::take` of `Counter`
+dyn_by_value.rs	E0277	the size for values of type `dyn Shape` cannot be known at compilation time
+dyn_missing_impl.rs	E0277	the trait bound `Other: Shape` is not satisfied
+dyn_not_object_safe.rs	E0038	cannot be made into an object
+dyn_self_return.rs	E0038	cannot be made into an object
+dyn_supertrait_missing.rs	E0277	the trait bound `Square: Named` is not satisfied
+dyn_self_by_value_call.rs	E0161	cannot move a value of type
+dyn_two_bounds.rs	BUSTY002	dyn Shape + Send
+dyn_wrong_type.rs	E0308	mismatched types
+dyn_use_after_move.rs	E0382	borrow of moved value
+dyn_self_param.rs	E0038	cannot be made into an object
