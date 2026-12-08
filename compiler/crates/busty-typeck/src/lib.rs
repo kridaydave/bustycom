@@ -566,8 +566,10 @@ pub fn pattern_always(pattern: &TPat) -> bool {
     match pattern {
         TPat::Wild | TPat::Bind(_) => true,
         // A slice pattern's elements are bindings or wilds only, so a length test
-        // the type already answers covers everything.
+        // the type already answers covers everything — and `[..]` matches every
+        // slice there is, whatever its length.
         TPat::Slice { test: SliceTest::Always, .. } => true,
+        TPat::Slice { test: SliceTest::AtLeast(0), .. } => true,
         _ => false,
     }
 }
@@ -941,6 +943,13 @@ fn shift_pat(pattern: &mut TPat) {
         }
         TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
     }
+}
+
+/// Whether an expression is a read of a place rather than a value: a local, or a
+/// chain of field and deref projections off one. Reading either has no side effect
+/// and moves nothing when a wildcard `let` asks for it.
+fn is_place_read(expr: &TExpr) -> bool {
+    matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. })
 }
 
 /// Every local a pattern binds.
@@ -2531,7 +2540,14 @@ impl<'a> Checker<'a> {
                 let before = self.move_flags();
                 let init = self.check_expr(init, None)?;
                 if wildcard {
-                    self.restore_move_flags(&before);
+                    // A wildcard *over a place* reads nothing and moves nothing —
+                    // rustc leaves the place usable — so the move flag that stands
+                    // for reading a place is put back. A wildcard over a value
+                    // keeps what the value's own evaluation moved: `let _ =
+                    // take(p);` moves `p`, and this must not forget it.
+                    if is_place_read(&init) {
+                        self.restore_move_flags(&before);
+                    }
                     return Ok(TStmt::LetPat { pattern: TPat::Wild, init, otherwise: None });
                 }
                 // The value is read once into one local and every binding is read

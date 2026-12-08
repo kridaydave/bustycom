@@ -2710,7 +2710,14 @@ fn as_expansion<T>(literals: Vec<String>, f: impl FnOnce() -> T) -> T {
 /// expansion in progress, as opposed to passed in through a fragment.
 #[cfg(feature = "syn-frontend")]
 fn written_in_transcriber(format: &str) -> bool {
-    TRANSCRIBER_LITERALS.with(|stack| stack.borrow().last().is_some_and(|set| set.iter().any(|text| text == format)))
+    // Every frame, not only the innermost: a literal one transcriber wrote and
+    // handed to a macro it calls is still that transcriber's, and the inner
+    // expansion's own frame does not hold it. Membership by text cannot tell two
+    // literals of one text apart, which is why the refusal is documented as
+    // broader than rustc's.
+    TRANSCRIBER_LITERALS.with(|stack| {
+        stack.borrow().iter().any(|set| set.iter().any(|text| text == format))
+    })
 }
 
 /// How deeply blocks may nest before this build refuses the program.
@@ -4043,9 +4050,12 @@ impl BuiltinExpansion {
         match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals, || expr_tree(&parsed, &SpanMap(at), at.file));
+                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap(at), at.file));
                 let mut failed = false;
-                let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
+                // The walk is inside the frame too: a macro this expansion calls
+                // parses its own output on top of it, and a literal the outer
+                // transcriber wrote must still read as that transcriber's.
+                let expanded = as_expansion(literals, || self.expr(&tree, diags, &mut failed, depth + 1));
                 match failed {
                     true => None,
                     false => Some(expanded),
@@ -4109,9 +4119,9 @@ impl BuiltinExpansion {
         match syn::parse_str::<syn::Block>(&wrapped) {
             Ok(block) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals, || block_tree(&block, &SpanMap(at), at.file));
+                let tree = as_expansion(literals.clone(), || block_tree(&block, &SpanMap(at), at.file));
                 let mut failed = false;
-                let mut body = self.block(&tree, diags, &mut failed, depth + 1);
+                let mut body = as_expansion(literals, || self.block(&tree, diags, &mut failed, depth + 1));
                 if failed {
                     return None;
                 }
@@ -4640,6 +4650,21 @@ fn format_pieces(
                 };
                 let expr = match named {
                     Some(name) => {
+                        // The spec is classified first, so a shape this build does
+                        // not read at all (`{0}`, `{a.b}`) is answered as that,
+                        // whichever side wrote the string.
+                        if !is_inline_arg(name) {
+                            let message = match name.chars().all(|c| c.is_ascii_digit()) {
+                                true => format!(
+                                    "`{macro_name}!` with the explicit argument index `{{{name}}}` is not implemented in this build: its placeholders are `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`"
+                                ),
+                                false => format!(
+                                    "`{macro_name}!` with the placeholder `{{{name}}}`: a format string here has `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`, where a name is one identifier"
+                                ),
+                            };
+                            refuse(diags, message);
+                            return None;
+                        }
                         if from_expansion {
                             // rustc resolves a name written in a transcriber in
                             // the macro's own syntax context, where a caller's
@@ -4650,21 +4675,6 @@ fn format_pieces(
                                 span,
                                 format!("cannot find value `{name}` in this scope"),
                             );
-                            return None;
-                        }
-                        if !is_inline_arg(name) {
-                            // A positional index (`{0}`) is a surface this build
-                            // does not have; anything else is a format string it
-                            // does not read.
-                            let message = match name.chars().all(|c| c.is_ascii_digit()) {
-                                true => format!(
-                                    "`{macro_name}!` with the explicit argument index `{{{name}}}` is not implemented in this build: its placeholders are `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`"
-                                ),
-                                false => format!(
-                                    "`{macro_name}!` with the placeholder `{{{name}}}`: a format string here has `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`, where a name is one identifier"
-                                ),
-                            };
-                            refuse(diags, message);
                             return None;
                         }
                         ExprTree {

@@ -832,8 +832,8 @@ A **pattern** may also be a slice — `[]`, `[a, b]`, `[a, b, ..]` with the rest
 trailing — which is one length test, a test the pattern's own type already answers
 when it is an array's, and one index read per element. Its elements are bound by
 value where rustc binds them through its default binding mode; the bytes a program
-prints are the same for a scalar, and an element that is not one is refused by
-name. A `let` binds such a pattern when it covers every value, and a refutable one
+prints are the same for a scalar, a struct or enum element is refused by name, and
+a `&str` element is accepted and binds `&str` where rustc binds `&&str`. A `let` binds such a pattern when it covers every value, and a refutable one
 needs an `else` clause whose block diverges: a refutable one without a clause is
 `E0005`, and a clause that completes is `E0308`. A **format placeholder** may name
 its argument instead of taking a slot — `println!("{key}")`, rustc's inline format

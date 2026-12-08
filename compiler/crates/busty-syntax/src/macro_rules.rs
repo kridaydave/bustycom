@@ -1231,6 +1231,15 @@ impl Renamer {
                         at += 1;
                         continue;
                     }
+                    // `_` binds no name, so there is nothing to rename: rewriting it
+                    // into a named binding would turn a discard into a move, move a
+                    // temporary's drop to the end of the block, and capture every
+                    // later bare `_` in the scope.
+                    if matches!(items.get(name_at), Some(Transcriber::Token(TokenTree::Ident(name))) if name == "_") {
+                        out.push(items[at].clone());
+                        at += 1;
+                        continue;
+                    }
                     match items.get(name_at) {
                         Some(Transcriber::Token(TokenTree::Ident(name))) => {
                             let fresh = self.name(name);

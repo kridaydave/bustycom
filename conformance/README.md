@@ -164,7 +164,10 @@ rather than approximated:
   macro's own binding or a definition-site item, both of which rustc resolves, is
   refused here as well. A format string a *call site* hands in through a fragment
   keeps the call site's context and works (`corpus/macros/inline_arg_through_fragment.rs`),
-  which is how the two are told apart: by which side wrote the literal.
+  which is how the two are told apart: by which side wrote the literal. That
+  comparison is by text over the literals every open expansion wrote, so a
+  call-site literal whose text matches one a transcriber wrote is refused as well —
+  a second shape of the same over-refusal.
 - **A `let` whose binding is a pattern, written in a transcriber, is refused**
   (`corpus/macros/pattern_binding_in_expansion.rs`): rustc renames the names such a
   pattern binds, and this build renames only the names a transcriber binds with a
@@ -172,11 +175,18 @@ rather than approximated:
   cannot be renamed without rewriting the pattern and every use of it, so the shape
   is refused by name rather than allowed to capture a binding at the call site.
 - **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
-  with a warning this build does not emit, and an array pattern with a rest is
-  irrefutable. A refutable pattern with no `else` is `E0005`, and an `else` block
-  that completes is `E0308`. A wildcard `let` binds nothing and moves nothing, so
-  `let _ = place;` leaves the place usable while `let _ = temporary;` drops the
-  temporary where the statement ends (`corpus/expr/let_underscore_place.rs`).
+  with a warning this build does not emit, and an array pattern with a rest and
+  `[..]` are irrefutable. A refutable pattern with no `else` is `E0005`, and an
+  `else` block that completes is `E0308`.
+- **A wildcard `let` over a place neither reads nor moves it**, so `let _ = place;`
+  leaves the place usable; over a value it evaluates the value and drops it where
+  the statement ends, and the moves that value's evaluation makes are kept
+  (`corpus/expr/let_underscore_place.rs` for both halves, `corpus/expr/wildcard_moves_value.rs`
+  for the move, `corpus/expr/wildcard_field_temporary.rs` for a field of a
+  temporary). The drop is the one an expression statement has: it covers a `Box`, a
+  struct and an array, and a `Vec` or `String` temporary is released where the
+  enclosing block ends — a standing difference of expression statements, not of the
+  wildcard.
 
 ## The three kinds
 

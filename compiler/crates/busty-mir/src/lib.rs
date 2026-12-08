@@ -789,13 +789,11 @@ impl Builder<'_> {
                     // any other value is a temporary that dies where the statement
                     // ends, which is what an expression statement does.
                     if matches!(pattern, TPat::Wild) && otherwise.is_none() {
-                        let place_shaped = matches!(
-                            init.kind,
-                            TExprKind::Local(_)
-                                | TExprKind::Read { .. }
-                                | TExprKind::ReadField { .. }
-                                | TExprKind::DerefRead { .. }
-                        );
+                        // Only a place *read* is side-effect free. `ReadField`
+                        // and `DerefRead` carry a base expression that may be a
+                        // call, so they are values: they are lowered and dropped
+                        // like any other.
+                        let place_shaped = matches!(init.kind, TExprKind::Local(_) | TExprKind::Read { .. });
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
                             if owns_something(init.ty) {
@@ -2762,8 +2760,12 @@ impl Builder<'_> {
         if matches!(pattern, TPat::Wild | TPat::Bind(_)) {
             return None;
         }
-        // A slice pattern the type already answered has no test either.
-        if matches!(pattern, TPat::Slice { test: SliceTest::Always, .. }) {
+        // A slice pattern the type already answered has no test either, and
+        // neither has `[..]`, which matches every length.
+        if matches!(
+            pattern,
+            TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. }
+        ) {
             return None;
         }
         let yes = self.temp(Ty::Bool);

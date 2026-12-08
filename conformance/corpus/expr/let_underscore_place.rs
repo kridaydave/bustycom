@@ -1,10 +1,12 @@
 // kind = "pass"
-// stdout = "hi kept\ndropped now\n"
+// stdout = "hi kept\ndropped now\nafter\n"
 // exit = 0
 //
-// A wildcard `let` binds nothing and moves nothing, so the place stays usable
-// afterwards; a wildcard over a temporary drops the value where the statement
-// ends. Both shapes in one program, because the two are different lowerings.
+// A wildcard `let` over a place neither reads nor moves it, so the place stays
+// usable afterwards; a wildcard over a value evaluates it and drops it where the
+// statement ends — `after` below is what tells a statement-end drop from a
+// block-end one. Both shapes in one program, because the two are different
+// lowerings.
 // ---
 struct Noisy {
     name: &'static str,
@@ -21,4 +23,5 @@ fn main() {
     let _ = s;
     println!("{s} kept");
     let _ = Noisy { name: "now" };
+    println!("after");
 }
