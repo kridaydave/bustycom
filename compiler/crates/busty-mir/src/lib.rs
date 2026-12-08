@@ -1212,7 +1212,7 @@ impl Builder<'_> {
                 );
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::StrParse { value } => {
+            TExprKind::StrParse { value, .. } => {
                 let Some(prelude) = self.store.prelude else { return Err(()) };
                 let text = self.lower_expr(value)?;
                 let Some((template, args)) = self.res.decompose(expr.ty) else { return Err(()) };

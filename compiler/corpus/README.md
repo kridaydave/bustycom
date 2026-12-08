@@ -679,7 +679,8 @@ because they are runtime behaviour this layer deliberately does not implement:
 
   **What a spawned process inherits, and what this build can and cannot say about
   it.** `output()` runs the child with `execvp` after a `fork`: it inherits the
-  caller's environment, its stdin, and the caller's own rights — the compiler
+  caller's environment and the caller's own rights, and its stdin is `/dev/null`
+  exactly as `std`'s `output` does — the compiler
   neither sandboxes it nor asks permission, exactly as `std`'s does, and a build
   script is code the user chose to run. Anything set through `Command::env` is
   applied with `setenv` in the child before the `exec`, so it replaces an inherited
@@ -688,10 +689,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   report it can make is its own exit status, so a program that is not there — or a
   file that is not executable — ends the child with status 127 and empty streams,
   and `output()` answers `Ok` with that status. rustc answers `Err(ENOENT)` and the
-  caller never sees a child. A build script that tests `output().is_ok()` therefore
-  passes here where rustc fails; one that reads the exit code sees 127 on both. A
+  caller never sees a child at all, so there is no status there to read. A build
+  script that tests `output().is_ok()` therefore passes here where rustc fails, and
+  one that only reads the exit code sees 127 against rustc's panic on the `Err`. A
   `fork` or a `pipe` that fails in the parent *is* an `Err`, with `io::Error`'s kind
   from `errno`.
+
+  **An argument with a NUL byte in it** behaves the same way in the other
+  direction: rustc refuses the call with `InvalidInput` and no child exists, and here
+  the word is cut at its NUL and the child runs, because each argument is copied to a
+  C string. A program that passes a path it built itself cannot hit this; one that
+  passes bytes from elsewhere can.
 
   The rest of the surface is bounded in the ways the corpus README names elsewhere:
 
@@ -715,7 +723,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **`str::parse` takes its width from the expectation**, the way an unsuffixed
     literal does, so `let n: u32 = s.parse().unwrap()` and `fn f() -> Option<u32>`
     both work and `"1".parse::<u32>()` is refused (`refusals/parse_turbofish.rs`).
-    A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
+    A `parse` that nothing settles is rustc's `E0284`, not a silent `i32`
+    (`conformance/corpus/errors/parse_without_width.rs`), because `FromStr`'s
+    parameter has no fallback: falling back to `i32` would build a program rustc
+    refuses. A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
     digits are checked against the width's own limit, so `"4294967296".parse::<u32>`
     is `Err` and `"4294967295"` is not.
   - **`env::var_os` answers a `&str`, not an `OsString`.** There is no `OsString`

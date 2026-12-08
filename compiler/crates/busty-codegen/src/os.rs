@@ -68,6 +68,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
             "malloc",
             "realloc",
             "llvm.memcpy",
+            "open",
             "pipe",
             "fork",
             "dup2",
@@ -1545,6 +1546,20 @@ fn emit_command_output(
     let err_write = load_pipe_end(ir, temps, &err_pipe, 1);
     ir.push_str(&format!("  call i32 @dup2(i32 {out_write}, i32 1)\n"));
     ir.push_str(&format!("  call i32 @dup2(i32 {err_write}, i32 2)\n"));
+    // stdin is `/dev/null`, which is what `output()` is: a child that reads would
+    // otherwise take the parent's own input, and rustc's `output` gives it nothing
+    // to read.
+    let devnull = temps.slot("[10 x i8]");
+    let devnull_at = temps.next();
+    ir.push_str(&format!("  %{devnull_at} = getelementptr inbounds [10 x i8], ptr %{devnull}, i64 0, i64 0\n"));
+    ir.push_str(&format!("  store i64 7815273878500238383, ptr %{devnull_at}\n"));
+    let devnull_tail = temps.next();
+    ir.push_str(&format!("  %{devnull_tail} = getelementptr i8, ptr %{devnull_at}, i64 8\n"));
+    ir.push_str(&format!("  store i16 108, ptr %{devnull_tail}\n"));
+    let null_fd = temps.next();
+    ir.push_str(&format!("  %{null_fd} = call i32 @open(ptr %{devnull_at}, i32 0, i32 0)\n"));
+    ir.push_str(&format!("  call i32 @dup2(i32 %{null_fd}, i32 0)\n"));
+    ir.push_str(&format!("  call i32 @close(i32 %{null_fd})\n"));
     for (slot, end) in [(&out_pipe, 0), (&out_pipe, 1), (&err_pipe, 0), (&err_pipe, 1)] {
         let descriptor = load_pipe_end(ir, temps, slot, end);
         ir.push_str(&format!("  call i32 @close(i32 {descriptor})\n"));

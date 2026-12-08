@@ -52,9 +52,21 @@ pub type LocalId = u32;
 /// The `std::process::Command` methods this build does not have. They are
 /// refused by name rather than as `E0599`, because rustc has every one of them
 /// and a build system reading "no such method" would be told something untrue:
-/// `spawn` starts a child this build cannot wait on, and stdin is a pipe it does
-/// not write.
-const UNIMPLEMENTED_COMMAND_METHODS: [&str; 6] = ["spawn", "spawn_and_wait", "status", "stdin", "stdout", "stderr"];
+/// `spawn` starts a child this build cannot wait on, `status` needs a wait that is
+/// not there, and the stdin/stdout/stderr, `current_dir` and environment mutators
+/// are all wire-ups `output()` does not read.
+const UNIMPLEMENTED_COMMAND_METHODS: [&str; 10] = [
+    "spawn",
+    "spawn_and_wait",
+    "status",
+    "stdin",
+    "stdout",
+    "stderr",
+    "current_dir",
+    "envs",
+    "env_remove",
+    "env_clear",
+];
 
 const UNIMPLEMENTED_VEC_METHODS: [&str; 24] = [
     "is_empty",
@@ -281,13 +293,16 @@ pub enum TExprKind {
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
     /// `s.split(c)`: the iterator whose `next` answers the segments between
-    /// occurrences of `c`. The separator is a `char`, encoded as UTF-8 by the
-    /// backend, so a multi-byte separator splits where rustc splits.
+    /// occurrences of `c`. The separator is one ASCII byte, and anything else —
+    /// a wider `char`, or one computed at run time — is refused where the method
+    /// is resolved, because the walk compares one byte per step.
     StrSplit { value: Box<TExpr>, sep: Box<TExpr> },
     /// `s.parse()`: the decimal digits as the integer the expectation names,
     /// or the `ParseIntError` that says they are not one. The width is the one
-    /// the expression's own type names, once the expectation has settled it.
-    StrParse { value: Box<TExpr> },
+    /// the expression's own type names, once the expectation has settled it —
+    /// and `width` is the inference variable that holds it, so a body that never
+    /// settles it is refused the way rustc refuses it.
+    StrParse { value: Box<TExpr>, width: u32 },
     /// `r.ok()` on this build's `Result`: the payload as an `Option`, and
     /// `None` for the error. It is its own shape because the payload moves from
     /// one enum into another, which no single instruction here does.
@@ -997,7 +1012,7 @@ pub fn build_coherence(store: &Store, res: &Resolution, _diags: &mut Diags) -> C
 /// `bool`, a `char` and a `&str` do; a struct or an `Option` of one does not,
 /// and is refused by name rather than compared wrongly.
 fn comparable_elem(elem: ElemTy) -> bool {
-    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Str)
+    matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str)
 }
 
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
@@ -3952,13 +3967,18 @@ impl<'a> Checker<'a> {
                     let Some(prelude) = self.store.prelude else { return Err(()) };
                     // The width is what the expectation asks for: `…parse().ok()`
                     // returned as an `Option<u32>` is a `u32`. Nothing here names a
-                    // width, and nothing but an integer can be one, so the open
-                    // variable falls back to `i32` exactly as an unsuffixed literal
-                    // does — rustc's E0282 where the program never settles it.
+                    // width, and nothing but an integer can be one, so the variable
+                    // stays open until the expectation binds it. `fresh_var` pushes
+                    // the cell it answers, so its index is the width to watch.
+                    let width = self.vars.len() as u32;
                     let payload = self.fresh_var(false);
                     let error = Ty::Adt(prelude.parse_error);
                     let result = self.res.app(prelude.result, vec![payload, error]);
-                    return Ok(TExpr { ty: result, span, kind: TExprKind::StrParse { value: Box::new(receiver_expr) } });
+                    return Ok(TExpr {
+                        ty: result,
+                        span,
+                        kind: TExprKind::StrParse { value: Box::new(receiver_expr), width },
+                    });
                 }
             }
             // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
@@ -9431,8 +9451,21 @@ impl Finalize<'_> {
                 self.expr(value, false);
                 self.expr(sep, false);
             }
-            TExprKind::StrParse { value, .. }
-            | TExprKind::TryOption { operand: value }
+            // `"12".parse()` with nothing naming the width is rustc's E0284, not a
+            // silent `i32`: `FromStr`'s parameter has no fallback there, and a
+            // fallback here would compile a program rustc refuses.
+            TExprKind::StrParse { value, width } => {
+                if self.vars.get(*width as usize).and_then(|cell| cell.bound).is_none() {
+                    self.diags.error(
+                        Code::TYPE_MUST_BE_KNOWN,
+                        expr.span,
+                        "type annotations needed: this `parse` answers whichever integer the place it goes to needs, and nothing here names one",
+                    );
+                    self.ok = false;
+                }
+                self.expr(value, false)
+            }
+            TExprKind::TryOption { operand: value }
             | TExprKind::Ok { value }
             | TExprKind::OptionUnwrap { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. } => {

@@ -651,15 +651,22 @@ pub mod std {
         /// arguments and the environment variables it is given on top of the
         /// inherited one.
         ///
-        /// **What a failing spawn does here.** `spawn` and `exec` cannot report a
-        /// failure back, because this build has no unwinding and no way to hand a
-        /// value from the forked child to its parent: a program that cannot be
+        /// **What a failing spawn does here.** `output` cannot report a failure
+        /// back from the child, because this build has no unwinding and no way to
+        /// hand a value from the forked child to its parent: a program that cannot be
         /// executed — a path that is not there, a file that is not executable —
-        /// ends the *child* with status 127 and an empty stdout, and `output`
+        /// ends the *child* with status 127 and empty streams, and `output`
         /// answers `Ok` with that status. rustc answers `Err` with the `ENOENT`
-        /// and the caller never sees a child at all. A build script that checks
-        /// `output().is_ok()` therefore passes here where rustc fails; one that
-        /// reads the exit code sees 127 in both.
+        /// and the caller never sees a child at all, so there is no status there to
+        /// read. A build script that checks `output().is_ok()` therefore passes
+        /// here where rustc fails, and one that only reads the exit code sees 127
+        /// against rustc's panic on the `Err`.
+        ///
+        /// An argument containing a NUL byte is another the two compilers answer
+        /// differently: rustc refuses the call with `InvalidInput` and no child
+        /// exists, and here the word is cut at its NUL and the child runs — the
+        /// description is a C string, so the byte ends it. A build script that
+        /// passes a path or a fragment it did not build itself should not.
         pub struct Command {
             spec: __ptr<Command>,
         }
@@ -689,7 +696,9 @@ pub mod std {
             }
 
             /// Run the child with stdout and stderr on pipes, read both to their
-            /// end, reap it, and answer what it wrote and how it ended.
+            /// end, reap it, and answer what it wrote and how it ended. Its stdin
+            /// is `/dev/null`, as `std`'s `output` does, so a child that reads
+            /// gets nothing rather than this process's own input.
             pub fn output(&mut self) -> Result<Output, Error> {
                 loop {}
             }

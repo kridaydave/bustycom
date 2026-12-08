@@ -3,25 +3,25 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 305,
-    "sha256": "9677ae8ec254fd615e67f7de10dbee6685dcece322b26f9480a9a62032af1583"
+    "cases": 306,
+    "sha256": "9c63843804f7a5c92e6b36aa1152cf96b822a13dc39c29865eb5b4c0dbea27ec"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "3d9dfb71f33c557f"
+    "bustc_sha256": "46a92cdb866fe59a"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T10:57:52Z",
-  "run_s": 176.5,
+  "measured_at": "2026-12-08T11:20:32Z",
+  "run_s": 107.0,
   "totals": {
-    "cases": 305,
-    "passed": 280,
+    "cases": 306,
+    "passed": 281,
     "refused": 25,
     "failed": 0,
     "passed_behaviour": 200,
-    "passed_diagnostic": 80,
+    "passed_diagnostic": 81,
     "passed_promoted": 0
   },
   "categories": [
@@ -41,8 +41,8 @@
     },
     {
       "category": "errors",
-      "cases": 26,
-      "passed": 26,
+      "cases": 27,
+      "passed": 27,
       "refused": 0,
       "failed": 0
     },
@@ -2452,6 +2452,26 @@
       "busty": {
         "status": "refused",
         "code": "E0601",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/errors/parse_without_width.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0284",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0284",
         "stdout": null,
         "stdout_sha256": null,
         "exit": null
@@ -5725,15 +5745,15 @@
       "rustc": {
         "status": "ran",
         "code": null,
-        "stdout": "rustc 1|96|1 (2fc2bb6ac 2025-09-11)|none\nminor=96\nempty=[]\nafter-empty=true\ntrailing=[a],[]\nmax=4294967295\nwide=65535\nsign=-42\njunk=true\n",
-        "stdout_sha256": "d42d03bf701354550c5c3a4a1a8cf9ba03f6f70f180316ca8b87b8b395bad6f5",
+        "stdout": "rustc 1|96|1 (2fc2bb6ac 2025-09-11)|none\nminor=96\nempty=[]\nafter-empty=true\ntrailing=[a],[]\nu8=255\nu16=65535\nu32=4294967295\nu64=18446744073709551615\nusize=18446744073709551615\ni8=-128\ni16=-32768\ni32=-2147483648\ni64=-9223372036854775808\nisize=-9223372036854775808\njunk=true\nover=true\n",
+        "stdout_sha256": "12af40008d362047cc5d2d3fa4efd59c4de574058587cbd36c09a21f300cdd7c",
         "exit": 0
       },
       "busty": {
         "status": "ran",
         "code": null,
-        "stdout": "rustc 1|96|1 (2fc2bb6ac 2025-09-11)|none\nminor=96\nempty=[]\nafter-empty=true\ntrailing=[a],[]\nmax=4294967295\nwide=65535\nsign=-42\njunk=true\n",
-        "stdout_sha256": "d42d03bf701354550c5c3a4a1a8cf9ba03f6f70f180316ca8b87b8b395bad6f5",
+        "stdout": "rustc 1|96|1 (2fc2bb6ac 2025-09-11)|none\nminor=96\nempty=[]\nafter-empty=true\ntrailing=[a],[]\nu8=255\nu16=65535\nu32=4294967295\nu64=18446744073709551615\nusize=18446744073709551615\ni8=-128\ni16=-32768\ni32=-2147483648\ni64=-9223372036854775808\nisize=-9223372036854775808\njunk=true\nover=true\n",
+        "stdout_sha256": "12af40008d362047cc5d2d3fa4efd59c4de574058587cbd36c09a21f300cdd7c",
         "exit": 0
       }
     },
@@ -6241,8 +6261,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 305,
-    "min_passed": 280,
+    "min_cases": 306,
+    "min_passed": 281,
     "failed_exempt": [],
     "refused_exempt": [
       "conformance/corpus/crate/enum_variant_payload.rs",
