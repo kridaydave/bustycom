@@ -755,13 +755,6 @@ impl Resolution {
         self.traits.iter().find(|trait_def| trait_def.def == def)
     }
 
-    /// The `Deref`/`DerefMut` impl whose self type is this type's head, if the
-    /// crate has one. A box has no impl row: its dereference is the language's.
-    pub fn deref_of(&self, ty: Ty) -> Option<&DerefImpl> {
-        let head = self.head(ty);
-        self.derefs.iter().find(|row| self.head(row.self_ty) == head)
-    }
-
     /// The impl of one of the two dereference traits for this type: `mutable`
     /// picks `DerefMut` over `Deref`.
     pub fn deref_impl(&self, ty: Ty, mutable: bool) -> Option<&DerefImpl> {
