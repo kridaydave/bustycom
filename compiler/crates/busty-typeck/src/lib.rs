@@ -185,6 +185,10 @@ pub enum TExprKind {
     /// `Box::new(value)`: one heap allocation holding the value, whose address is
     /// the box's whole content.
     BoxNew(Box<TExpr>),
+    /// `*b` where the pointee is not `Copy`: the value is moved out of the
+    /// allocation and a new binding owns it, so the box is released without
+    /// running the pointee's glue a second time.
+    BoxTake { place: TPlace },
     /// `println!`: during checking `format` is the source's format string with
     /// `{}` placeholders; [`finalize_body`] replaces it with the `printf` format
     /// this compiler calls with, which is where each argument's specifier is
@@ -352,6 +356,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(right);
         }
         TExprKind::Unary(_, inner) | TExprKind::CoerceFnPtr(inner) | TExprKind::BoxNew(inner) => shift_expr(inner),
+        TExprKind::BoxTake { place } => shift_place(place),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::CallValue { callee, args } => {
             shift_expr(callee);
@@ -5186,6 +5191,16 @@ impl<'a> Checker<'a> {
             // work, and the read itself is a copy out of that place.
             ExprKind::Unary(UnOp::Deref, _) => {
                 let (place, ty) = self.check_place(expr)?;
+                // A non-`Copy` value read out of a box moves: the allocation's
+                // owner is the new binding now, so the box is released without the
+                // pointee's glue. Anything `Copy` is an ordinary copy and the box
+                // keeps its value.
+                if !self.is_copy_ty(ty) {
+                    if let [TProjection::Deref] = place.projections.as_slice() {
+                        self.move_out(place.local, expr.span)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
+                    }
+                }
                 (ty, TExprKind::Read { place })
             }
             ExprKind::Unary(op, inner) => {
@@ -5951,6 +5966,7 @@ impl Finalize<'_> {
             // became; the value they name needs no further checking.
             TExprKind::FnItem(_) => {}
             TExprKind::BoxNew(inner) => self.expr(inner, false),
+            TExprKind::BoxTake { .. } => {}
             TExprKind::CoerceFnPtr(inner) => self.expr(inner, false),
             TExprKind::CallValue { callee, args } => {
                 self.expr(callee, false);

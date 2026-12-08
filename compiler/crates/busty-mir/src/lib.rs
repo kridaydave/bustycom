@@ -75,6 +75,9 @@ pub enum Statement {
     /// `free` a `Box` owns. A type with no glue compiles to nothing, so this
     /// statement is always safe to emit and never needs the type's layout here.
     Drop(Place),
+    /// Release a box's allocation without running the pointee's glue: the value
+    /// was moved out of it (`let p = *b;`) and a new binding owns it.
+    FreeBox(Place),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -616,6 +619,16 @@ impl Builder<'_> {
                     Ok(Operand::Copy(temp))
                 }
             },
+            // The value moves out of the box: the new binding owns it, and the
+            // allocation is released without the pointee's glue.
+            TExprKind::BoxTake { place } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Read(self.place(place)));
+                let mut box_place = self.place(place);
+                box_place.projections.pop();
+                self.emit(Statement::FreeBox(box_place));
+                Ok(Operand::Copy(temp))
+            }
             // `Box::new(value)`: one allocation holding a copy of the value, and
             // the address of it is what the box is.
             TExprKind::BoxNew(inner) => {
@@ -1002,7 +1015,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(place.local);
                     read.extend(operand_local(value));
                 }
-                Statement::Drop(place) => read.push(place.local),
+                Statement::Drop(place) | Statement::FreeBox(place) => read.push(place.local),
             }
             for local in read {
                 if local.0 >= locals {

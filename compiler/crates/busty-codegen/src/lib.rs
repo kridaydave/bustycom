@@ -528,7 +528,7 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { .. } | Statement::Drop(_) => continue,
+                    Statement::Store { .. } | Statement::Drop(_) | Statement::FreeBox(_) => continue,
                 };
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
@@ -574,7 +574,7 @@ impl LlvmBackend {
                         }
                         continue;
                     }
-                    Statement::Drop(_) => continue,
+                    Statement::Drop(_) | Statement::FreeBox(_) => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
                     Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) | Rvalue::Heap(operand) => vec![operand],
@@ -636,7 +636,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_)) => true,
+                Statement::Assign(_, Rvalue::Heap(_)) | Statement::FreeBox(_) => true,
                 _ => false,
             })
         });
@@ -713,6 +713,18 @@ impl LlvmBackend {
                     Statement::Drop(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         emit_drop(item, ty, pointer, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // The value was moved out of the box: its allocation is
+                    // released, and its glue belongs to the binding it moved into.
+                    Statement::FreeBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        let Ty::Box(_) = ty else {
+                            return Err(format!("a box's release on a `{}`, which holds no box", ty.name()));
+                        };
+                        let allocation = temps.next();
+                        ir.push_str(&format!("  %{allocation} = load ptr, ptr {pointer}\n"));
+                        ir.push_str(&format!("  call void @free(ptr %{allocation})\n"));
                         continue;
                     }
                 };
