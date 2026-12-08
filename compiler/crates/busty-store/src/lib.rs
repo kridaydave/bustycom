@@ -114,20 +114,12 @@ pub struct BodyData {
     pub stmts: u32,
 }
 
-/// The longest array this build will lay out. Measured: `llc` crashes in X86
-/// instruction selection at 65536 elements and again at 65538 and above, in both
-/// element widths tried, so 65535 is the largest length this build is known to lay
-/// out (65537 happens to assemble too, and nothing between 65538 and the next
-/// crash was tried). rustc accepts longer ones, which is why
-/// `compiler/corpus/README.md` names the bound.
+/// The longest array this build will lay out: 65536 elements crash `llc` in X86
+/// instruction selection and 65535 do not, in both element widths tried. The
+/// boundary above it is not clean — 65537 assembles — so this is the last length
+/// below the first failure found, not the largest length that works. rustc accepts
+/// longer ones, which is why `compiler/corpus/README.md` names the bound.
 pub const MAX_ARRAY_LEN: u64 = 65535;
-
-/// The longest array *literal* this build checks. A literal's elements are each
-/// compared against the first, and that comparison is quadratic in the count —
-/// 8192 elements take 19 s and 16384 take 79 s — so the literal form gets a bound
-/// of its own, far below the length `llc` could lay out. A repeat (`[v; N]`) and an
-/// array type have no such cost and keep `MAX_ARRAY_LEN`.
-pub const MAX_ARRAY_LITERAL_LEN: u64 = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TyKind {

@@ -114,3 +114,4 @@ array_type_too_long.rs	BUSTY002	an array longer than
 borrow_of_indexed_place.rs	BUSTY002	a borrow of an indexed place
 array_too_long_by_one.rs	BUSTY002	a repeat longer than
 array_literal_too_long.rs	BUSTY002	an array literal longer than
+array_field_too_long.rs	BUSTY002	an array longer than

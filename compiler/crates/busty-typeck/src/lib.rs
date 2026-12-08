@@ -2395,10 +2395,10 @@ impl<'a> Checker<'a> {
         }
         if !self.array_len_ok(
             elements.len() as u64,
-            busty_store::MAX_ARRAY_LITERAL_LEN,
+            busty_store::MAX_ARRAY_LEN,
             span,
             "an array literal",
-            "each element is checked against the first, which costs quadratic time in the count",
+            "the most this backend lays out",
         ) {
             return Err(());
         }
