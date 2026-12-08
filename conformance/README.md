@@ -75,6 +75,54 @@ edition a case's recorded stdout and exit were taken under is part of the contra
 rather than a detail. When a case needs another edition, that is a new key and a new
 line here, not an override buried in the runner.
 
+## What the closure layer does not do, and why the corpus says so
+
+A `Fn`/`FnMut`/`FnOnce` bound is checked against the closure's own kind and
+signature at the instantiation the call site names; there is no `dyn`, no
+`Box<dyn Fn>`, no iterator adapter and no `async`, and a user `impl Fn for …` is a
+different surface. None of those is exercised here. The divergences that *are* named:
+
+- **Closure parameter types must be annotated, or come from the expected signature.**
+  `let f = |x| x + 1; f(1)` compiles under rustc, which infers `x` from the call;
+  this build refuses it with `E0282` rather than guessing a parameter type from a
+  call that may not exist yet. No case leaves a closure's parameter type to its call
+  sites.
+- **A closure is not coerced at a join.** `let f = if b { |x: i64| x + 1 } else { |x: i64| x + 2 };`
+  compiles under rustc, which coerces both arms to `fn(i64) -> i64`; this build joins
+  the arms with no expected type and refuses with `E0308`. Annotating the binding
+  (`let f: fn(i64) -> i64 = if b { … } else { … };`) works, and no case leaves a
+  closure at the join of an `if` or a `match`.
+- **A call's callee must be a path.** `f(1)` is a call of a binding; `(f)(1)` and
+  `(|x: i64| x + 1)(1)` are `BUSTY002`, because the syntax layer reads a call's
+  callee from a path rather than from any expression. This is the pre-existing
+  grammar, not something the closure layer narrows.
+- **A parameter's `Copy`-ness comes from the instantiation.** A generic body is
+  checked as the concrete program it becomes, so `fn call<F: FnOnce()>(f: F) { let h =
+  f; h(); h(); }` compiles here — the closure passed in is `Copy` — where rustc
+  refuses: `F` is moved by the first use, whatever the instantiation copies. A call
+  *through* the parameter is exact (its kind comes from the bound), and a move of the
+  parameter into another binding or into a capture is not tracked. The same is true of
+  a plain generic value at master (`fn take<T>(x: T) { let y = x; }`), so no case
+  depends on either form.
+- **Capture is per variable, not per place.** rustc captures `p.x` alone; this build
+  captures the whole `p`. A program that uses one field through a closure and
+  another field directly is fine in both, but a program whose borrow checker result
+  depends on the narrower capture is not in the corpus.
+- **A capture is not borrow-checked.** The checker refuses a write through a
+  captured variable that is not `mut`, and a moved value read twice, but it does not
+  reason about the *lifetime* of a capture: two closures mutably capturing one
+  variable compile here where rustc says `E0499`, and a write to a variable a closure
+  borrowed compiles where rustc says `E0506`. The non-closure forms of both are
+  already accepted at master, so this is the borrow checker's existing reach rather
+  than something the closure layer removed; no case depends on it either way.
+- **A closure inside a closure may not capture at all** (`BUSTY002`,
+  `corpus/expr/closure_nested_capture.rs`): the name lives in the parent's
+  environment — whether it is the parent's capture, its parameter, or its own local —
+  and this build has no place to put a reference into another environment. A closure
+  inside a closure that captures nothing of the parent's is ordinary and passes.
+- **A generic function used as a value is refused** (`BUSTY002`): one address cannot
+  stand for every instantiation, and the value has no type arguments to say which.
+
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
