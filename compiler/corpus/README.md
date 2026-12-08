@@ -111,7 +111,9 @@ because they are runtime behaviour this layer deliberately does not implement:
     caller's `x` are different names. This build renames the names a transcriber
     binds — a `let` binding, a `fn` parameter and a closure parameter — per expansion
     (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
-    resolver that follows: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
+    resolver that follows. A parameter's scope ends where its list does: a closure's
+    at the next `,`, a `fn`'s at its body, so a return type's comma does not unbind
+    its parameters. The programs are: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
     `rebinding.rs` and `shorthand.rs` are the programs that need it, and all print
     what rustc prints. Three positions are exemptions, and they are positional
     rather than guessed from the name: a word after `.` is a field or a method, a
@@ -189,17 +191,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     type error inside an expansion points at the macro call rather than at the
     line the arm wrote, and a later phase's diagnostic says "did not implement"
     about the invocation rather than the macro's name.
-  - **Scope is the file's order, and the file is the crate.** A definition is in
+  - **Scope is the file's order, and a module bounds it.** A definition is in
     scope for the items and bodies written after it, which is what rustc's textual
     scope means, and a call above its definition is refused by name
-    (`refusals/macro_before_definition.rs`). Two consequences are named rather than
-    left to be found: a definition written inside a `mod` is visible to the rest of
-    the *file* here, where rustc scopes it to that module and asks for `use` or
-    `#[macro_export]` (so a program rustc rejects compiles here); and a definition
-    written in *another* file is not visible at all, so a call to one is refused
-    under `BUSTY002` rather than expanded without its `use` path being understood.
-    `compiler/corpus/src/bin/p29_macros.rs` covers the case that does work: a
-    macro defined in a module and called in that module.
+    (`refusals/macro_before_definition.rs`). A definition written inside a `mod` is
+    in scope for that module and the modules written inside it, never for the file
+    around it: a module's `m` does not shadow the file's `m`
+    (`conformance/corpus/macros/mod_scope.rs`). One consequence is named rather
+    than left to be found: a definition written in *another* file is not visible at
+    all, so a call to one is refused under `BUSTY002` rather than expanded without
+    its `use` path being understood, and a module loaded from another file is that
+    other file for this purpose. A `use`d macro is not resolved either.
   - **Bounded, and the bound names the macro.** A chain of expansions bounded at
     rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
     token-volume budget are refused under `BUSTY004`, and the numbers live in

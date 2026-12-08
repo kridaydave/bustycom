@@ -2419,6 +2419,16 @@ pub struct BuiltinExpansion {
     /// `macro_rules!`'s textual scope means, so the list is walked in source
     /// order and a call looks back only.
     definitions: Vec<macro_rules::Definition>,
+    /// The module each definition was written in, in the same order. A definition
+    /// is in scope for its own module and the modules below it, never for a
+    /// sibling: `mod tests { macro_rules! m { … } }` does not shadow the file's
+    /// `m`.
+    definition_modules: Vec<Vec<String>>,
+    /// The module path of the items being expanded.
+    module: Vec<String>,
+    /// Where each item walked so far was written, by source offset, so a call made
+    /// in a body — expanded in its own pass — still knows which module it is in.
+    modules_by_offset: Vec<(u32, Vec<String>)>,
     /// How many invocations one crate may expand. The depth bound stops a macro
     /// that expands to itself; a macro that expands to two copies of itself is
     /// one level deep and doubles the work at every level, so the count is the
@@ -2457,7 +2467,27 @@ impl BuiltinExpansion {
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
     /// name written before it in the same file.
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
-        self.definitions.iter().rev().find(|def| def.name == name && def.span.file == at.file && def.span.lo <= at.lo)
+        // Which module the call is written in: the nearest item at or before it, or
+        // the one being expanded when the walk is inside it.
+        let caller = self
+            .modules_by_offset
+            .iter()
+            .filter(|(lo, _)| *lo <= at.lo)
+            .max_by_key(|(lo, _)| *lo)
+            .map(|(_, module)| module.clone())
+            .unwrap_or_else(|| self.module.clone());
+        self.definitions
+            .iter()
+            .zip(self.definition_modules.iter())
+            .rev()
+            .find(|(def, module)| {
+                def.name == name
+                    && def.span.file == at.file
+                    && def.span.lo <= at.lo
+                    // In scope for its own module and the modules inside it.
+                    && caller.starts_with(module)
+            })
+            .map(|(def, _)| def)
     }
 
     /// Register one `macro_rules!` item. Its arms are read back out of the item's
@@ -2474,7 +2504,8 @@ impl BuiltinExpansion {
         };
         match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
             Ok(parsed) => {
-                self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens))
+                self.definitions.push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
+                self.definition_modules.push(self.module.clone());
             }
             Err(err) => diags.error(
                 busty_diag::Code::UNSUPPORTED,
@@ -2993,6 +3024,12 @@ impl BuiltinExpansion {
     fn expand_items(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags, depth: usize) {
         let mut at = 0usize;
         while at < items.len() {
+            // Every item records where it was written, so a call in its body knows
+            // which module it is in.
+            let offset = items[at].span.lo;
+            if self.modules_by_offset.last().map(|(lo, _)| *lo) != Some(offset) {
+                self.modules_by_offset.push((offset, self.module.clone()));
+            }
             match items[at].kind {
                 ItemKind::MacroDef => {
                     let item = items[at].clone();
@@ -3012,7 +3049,9 @@ impl BuiltinExpansion {
                 ItemKind::Mod => {
                     if let ItemData::Mod(tree) = &mut items[at].data {
                         if let Some(nested) = &mut tree.items {
+                            self.module.push(tree.name.clone());
                             self.expand_items(nested, diags, depth);
+                            self.module.pop();
                         }
                     }
                     at += 1;

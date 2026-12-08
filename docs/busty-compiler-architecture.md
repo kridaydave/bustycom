@@ -168,8 +168,10 @@ engines:
   as written is what a name's *position* says it is not the binding — a field or a
   method after `.`, a path segment after `::`, and a struct-literal label, whose
   shorthand value is renamed under the label it keeps. A closure parameter is a name
-  the transcriber writes and is renamed like a `let`; the one binding shape it cannot
-  rename — a name bound in a pattern, a `match` arm's or a destructuring closure
+  the transcriber writes and is renamed like a `let`, and its scope ends at the next
+  comma — where a `fn`'s parameters end at its body instead, since a return type may
+  carry a comma of its own (`fn f() -> Pair<i64, i64>` keeps its parameters bound);
+  the one binding shape it cannot rename — a name bound in a pattern, a `match` arm's or a destructuring closure
   parameter — is refused by name rather than resolved to the caller's.
 - **proc macros** are not. A proc-macro crate is a dylib linked against the
   sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.

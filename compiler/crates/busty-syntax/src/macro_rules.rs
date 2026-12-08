@@ -1148,7 +1148,9 @@ impl Renamer {
         let mut at = 0usize;
         // A binding a closure or a `fn` writes is in scope for its body and no
         // further: this is where the enclosing sequence's scope comes back.
-        let mut pop_at: Option<usize> = None;
+        // The mark, and whether a comma ends it (a closure's parameters do, a
+        // `fn`'s do not, because a return type may carry one).
+        let mut pop_at: Option<(usize, bool)> = None;
         while at < items.len() {
             match &items[at] {
                 Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
@@ -1210,7 +1212,7 @@ impl Renamer {
                             // type after its `:` is a type.
                             let mut expect_name = true;
                             if pop_at.is_none() {
-                                pop_at = Some(scope.len());
+                                pop_at = Some((scope.len(), true));
                             }
                             while cursor < close {
                                 match items.get(cursor) {
@@ -1268,8 +1270,14 @@ impl Renamer {
                 // The end of a statement or of an argument, or the body a `fn`'s
                 // parameters belong to, gives the enclosing sequence its scope back.
                 Transcriber::Token(TokenTree::Punct(p)) if p.as_char() == ';' || p.as_char() == ',' => {
-                    if let Some(mark) = pop_at.take() {
-                        scope.truncate(mark);
+                    let ends = match pop_at {
+                        Some((_, at_comma)) => p.as_char() == ';' || at_comma,
+                        None => false,
+                    };
+                    if ends {
+                        if let Some((mark, _)) = pop_at.take() {
+                            scope.truncate(mark);
+                        }
                     }
                     out.push(items[at].clone());
                     at += 1;
@@ -1289,7 +1297,9 @@ impl Renamer {
                     {
                         if let Some(Transcriber::Group { delim, items: inside }) = items.get(index) {
                             if pop_at.is_none() {
-                                pop_at = Some(scope.len());
+                                // A `fn`'s parameters end at its body, never at a
+                                // comma: a return type may carry one.
+                                pop_at = Some((scope.len(), false));
                             }
                             let mut params = Vec::with_capacity(inside.len());
                             let mut cursor = 0usize;
@@ -1426,7 +1436,7 @@ impl Renamer {
                     out.push(Transcriber::Group { delim: Delimiter::Brace, items: rewritten });
                     // A `fn`'s parameters are in scope for its body and no further,
                     // and an item-level transcriber has no `;` to end them with.
-                    if let Some(mark) = pop_at.take() {
+                    if let Some((mark, _)) = pop_at.take() {
                         scope.truncate(mark);
                     }
                     at += 1;
