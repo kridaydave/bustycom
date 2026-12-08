@@ -1411,6 +1411,19 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let path_is_dir = item(path_mod, "__busty_path_is_dir", false);
     let path_is_file = item(path_mod, "__busty_path_is_file", false);
     let process_exit = item(process_mod, "__busty_process_exit", false);
+    // The `alloc` crate's raw leaves: a module the driver splices, not part of
+    // `std`, so it is looked up from the crate root. Absent when the build used a
+    // hand-written prelude (a unit test), and the three are then simply not
+    // registered.
+    let alloc_raw = module(0, "__busty_alloc_crate")
+        .and_then(|alloc| module(alloc, "alloc"))
+        .map(|alloc_alloc| {
+            [
+                item(alloc_alloc, "__busty_raw_alloc", false),
+                item(alloc_alloc, "__busty_raw_dealloc", false),
+                item(alloc_alloc, "__busty_raw_alloc_error", false),
+            ]
+        });
     drop(item);
     if !missing.is_empty() {
         for name in missing {
@@ -1470,6 +1483,11 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (path_is_dir, Intrinsic::PathIsDir.code()),
         (path_is_file, Intrinsic::PathIsFile.code()),
     ];
+    if let Some([raw_alloc, raw_dealloc, raw_alloc_error]) = alloc_raw {
+        intrinsics.push((raw_alloc, Intrinsic::RawAlloc.code()));
+        intrinsics.push((raw_dealloc, Intrinsic::RawDealloc.code()));
+        intrinsics.push((raw_alloc_error, Intrinsic::RawAllocError.code()));
+    }
     for (self_def, name, intrinsic) in routines {
         let Some(def) = method(self_def, name) else {
             diags.not_built(span, &format!("the prelude method `{name}`, which did not register"));

@@ -104,6 +104,31 @@ The comparison is only honest if the divergences are named. These are real
 differences between this compiler and rustc that the corpus does not exercise,
 because they are runtime behaviour this layer deliberately does not implement:
 
+- **The `alloc`/`core` import surface, and what it does not carry.** `extern crate
+  alloc;` binds a shipped `alloc` module (`__busty_alloc_crate` in
+  `crates/busty-driver/src/pipeline.rs`), so `alloc::vec`, `alloc::string`,
+  `alloc::boxed` and `alloc::alloc` resolve from the crate root and from any module.
+  `Vec`, `String` and `Box` are builtins of this compiler rather than
+  declarations, so `use alloc::vec::Vec;` binds a name the prelude already
+  provides and the three keep the shapes `p32_vec` pins. `alloc::alloc` is real:
+  `Layout` is a `(size, align)` pair, `alloc`/`dealloc` are one `malloc`/`free`,
+  and `handle_alloc_error` ends the process at 101 where rustc aborts.
+  `core::fmt::Alignment` is an ordinary three-variant enum and `core::fmt::Write`
+  declares `write_str`/`write_char`; `write!` still lowers to a `&mut Formatter`,
+  so `write!` on a crate's own `Write` impl is refused where rustc accepts it, and
+  `p43_alloc_surface` sinks through the trait's methods directly.
+  `core::str::FromStr` declares `type Err` and `from_str` returns
+  `Result<Self, Self::Err>`, so an `impl FromStr` binds its own error type; the
+  integer and `String` impls bind the floor's nominal `ParseError` and delegate to
+  the `str::parse` intrinsic, which does not itself dispatch through the trait. `core::ptr::NonNull<T>` is a nominal wrapper over one `*mut u8`:
+  `new_unchecked`, `new`, `as_ptr` and `as_mut_ptr` take and answer a `*mut u8` and
+  instantiate by any `T`, so only `NonNull<u8>` is a type rustc would spell
+  identically and the pointee type parameter is not carried.
+  `core::iter::FromIterator` and `core::ops::Deref`/`DerefMut` are importable by
+  their real paths; a `Deref` whose `Target` is unsized (`str`) is the
+  unsized-type refusal, and `FromIterator`'s generic `from_iter` is the
+  generic-method refusal. An `extern crate` naming a crate this build does not ship
+  is refused by name.
 - **`HashMap`'s order, and what a key may be.** The table is open addressing
   with a runtime behind it (`compiler/crates/busty-driver/src/hashmap_runtime.c`),
   so its iteration order is the slot order of a linear probe and **not rustc's**

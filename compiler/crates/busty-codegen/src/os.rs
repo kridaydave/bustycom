@@ -100,6 +100,9 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
             "_exit",
         ],
         Intrinsic::ProcessExit => &["exit"],
+        Intrinsic::RawAlloc => &["malloc"],
+        Intrinsic::RawDealloc => &["free"],
+        Intrinsic::RawAllocError => &["exit"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
         // The `HashMap` table's calls are the map runtime's own, declared where
@@ -1225,6 +1228,27 @@ pub fn emit(
             let (code, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
             ir.push_str(&format!("  call void @exit(i32 {code})\n"));
             ir.push_str("  unreachable\n");
+            Ok(())
+        }
+        // `alloc::alloc::alloc(size)`: one `malloc`, and a null answer the caller
+        // reports through `handle_alloc_error`.
+        Intrinsic::RawAlloc => {
+            let (size, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let block = temps.next();
+            ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {size})\n"));
+            store_raw(item, dest, dest_ty, &format!("%{block}"), ir);
+            Ok(())
+        }
+        // `alloc::alloc::dealloc(ptr)`: one `free`.
+        Intrinsic::RawDealloc => {
+            let (pointer, _) = value_of(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            ir.push_str(&format!("  call void @free(ptr {pointer})\n"));
+            Ok(())
+        }
+        // `handle_alloc_error`: rustc aborts; the status a panic leaves (101) is
+        // what a caller's shell sees here.
+        Intrinsic::RawAllocError => {
+            ir.push_str("  call void @exit(i32 101)\n  unreachable\n");
             Ok(())
         }
         Intrinsic::ExitStatusCode => {

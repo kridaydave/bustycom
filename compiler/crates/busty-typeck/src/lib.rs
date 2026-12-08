@@ -11782,8 +11782,9 @@ impl<'a> Checker<'a> {
                             kind: TExprKind::Local(local),
                         });
                     }
-                    // `u64::MAX` / `i8::MIN`: a primitive's own bounds, which no
-                    // item declares and every crate writes.
+                    // `u64::MAX` / `i8::MIN` / `usize::BITS`: a primitive's own
+                    // bounds and width, which no item declares and every crate
+                    // writes.
                     if let (2, Some(int), "MAX" | "MIN") =
                         (segments.len(), busty_store::IntTy::from_name(&segments[0]), segments[1].as_str())
                     {
@@ -11801,6 +11802,15 @@ impl<'a> Checker<'a> {
                             _ => TExprKind::Int(value),
                         };
                         return Ok(TExpr { ty: Ty::Int(int), span, kind });
+                    }
+                    if let (2, Some(int), "BITS") =
+                        (segments.len(), busty_store::IntTy::from_name(&segments[0]), segments[1].as_str())
+                    {
+                        return Ok(TExpr {
+                            ty: Ty::Int(busty_store::IntTy::U32),
+                            span,
+                            kind: TExprKind::Int(int.bits() as i128),
+                        });
                     }
                     // `Color::Red`: a unit variant. A variant with fields, or a
                     // method reached as a value, is not a value here. A path that

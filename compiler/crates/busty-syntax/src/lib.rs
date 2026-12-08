@@ -147,6 +147,10 @@ pub enum ItemData {
     Macro(String),
     /// A module-level `const` or `static`: its declared type and initialiser.
     Const(ConstTree),
+    /// `extern crate name;`, with the name it binds in this crate: `krate` is the
+    /// crate named, `bind` the name a `use` reaches it through (the same, unless
+    /// the item writes `extern crate name as alias;`).
+    ExternCrate { krate: String, bind: String },
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
 }
@@ -2209,6 +2213,11 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
                 Some(name) if m.mac.path.is_ident("macro_rules") => name.to_string(),
                 _ => m.mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect::<Vec<_>>().join("::"),
             }),
+            syn::Item::ExternCrate(extern_crate) => {
+                let krate = extern_crate.ident.to_string();
+                let bind = extern_crate.rename.as_ref().map(|(_, alias)| alias.to_string()).unwrap_or_else(|| krate.clone());
+                ItemData::ExternCrate { krate, bind }
+            }
             _ => ItemData::Other,
         },
         origin: None,

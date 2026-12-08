@@ -320,6 +320,15 @@ pub enum Intrinsic {
     /// one 32-byte block (and whatever its buffer grew to). It sits last so that
     /// no existing variant's discriminant moves.
     Close,
+    /// `alloc::alloc::alloc`'s leaf: one `malloc` of the requested byte count. A
+    /// container that manages its own representation is written against this and
+    /// `RawDealloc`, and the corpus pins that the two balance.
+    RawAlloc,
+    /// `alloc::alloc::dealloc`'s leaf: one `free` of the pointer.
+    RawDealloc,
+    /// `alloc::alloc::handle_alloc_error`'s leaf: end the process with the status
+    /// a failed allocation leaves.
+    RawAllocError,
 }
 
 impl Intrinsic {
@@ -416,6 +425,9 @@ impl Intrinsic {
             63 => Intrinsic::CommandEnvRemove,
             64 => Intrinsic::ProcessExit,
             65 => Intrinsic::Close,
+            66 => Intrinsic::RawAlloc,
+            67 => Intrinsic::RawDealloc,
+            68 => Intrinsic::RawAllocError,
             _ => return None,
         })
     }

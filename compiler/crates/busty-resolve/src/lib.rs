@@ -2579,6 +2579,8 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
         "Hash" => &["hash"],
         "Eq" | "Copy" => &[],
         "Display" | "Debug" => &["fmt"],
+        "FromStr" => &["from_str"],
+        "FromIterator" => &["from_iter"],
         _ => &[],
     }
 }
@@ -2640,6 +2642,7 @@ fn register_items<'a>(
     def: &mut DefId,
     pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
     impls: &mut Vec<(DefId, &'a ImplTree, Span, bool)>,
+    extern_crates: &mut Vec<(ModuleId, String, String)>,
     diags: &mut Diags,
 ) {
     for item in items {
@@ -2781,11 +2784,17 @@ fn register_items<'a>(
                     // the store wrote a row for each of them.
                     *def += 1;
                     match child {
-                        Some(child) => register_items(store, res, nested, child, def, pending, impls, diags),
+                        Some(child) => register_items(store, res, nested, child, def, pending, impls, extern_crates, diags),
                         None => *def += count_items(nested) as DefId,
                     }
                     continue;
                 }
+            }
+            (ItemData::ExternCrate { krate, bind }, _) => {
+                // The crate's name is bound after the floor and the `--extern`
+                // crates are registered, because the module it names (`alloc`) is a
+                // spliced module that does not exist yet at this point in the walk.
+                extern_crates.push((module, krate.clone(), bind.clone()));
             }
             (ItemData::Use(tree), _) => {
                 for leaf in &tree.leaves {
@@ -2970,6 +2979,62 @@ fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> Modu
         globs: Vec::new(),
     });
     id
+}
+
+/// Mark a shipped module and everything below it as the floor, so a name this
+/// build does not declare inside it is reported as a surface it owes rather than
+/// as a name the crate mistyped.
+fn mark_floor(res: &mut Resolution, module: ModuleId) {
+    if res.floor.contains(&module) {
+        return;
+    }
+    res.floor.push(module);
+    let children: Vec<ModuleId> = res.module(module).children.iter().map(|child| child.module).collect();
+    for child in children {
+        mark_floor(res, child);
+    }
+}
+
+/// Bind the name an `extern crate` item introduces.
+///
+/// A `--extern` dependency is already a module at the crate root and a spliced
+/// `core`/`std` is too, so for those the item has nothing left to do. `alloc` is a
+/// sysroot crate this build ships as [`__busty_alloc_crate`]: the item binds its
+/// name to that module, and the module joins the floor roots so `alloc::…` starts
+/// a path from any module, exactly as rustc's extern prelude does.
+fn bind_extern_crates(
+    store: &mut Store,
+    res: &mut Resolution,
+    crates: &[(ModuleId, String, String)],
+    diags: &mut Diags,
+) {
+    for (module, krate, bind) in crates {
+        if res.child(store, *module, bind).is_some() {
+            continue;
+        }
+        let target = match krate.as_str() {
+            "alloc" => res.child(store, CRATE_ROOT, "__busty_alloc_crate").map(|child| child.module),
+            _ => None,
+        };
+        let Some(target) = target else {
+            diags.error(
+                Code::RESOLVE_FAILED,
+                Span::DUMMY,
+                format!(
+                    "can't find crate for `{krate}`: this build resolves its own crate and the sysroot crates it ships (`core`, `std`, `alloc`)"
+                ),
+            );
+            continue;
+        };
+        mark_floor(res, target);
+        res.floor_roots.push((bind.clone(), target));
+        res.modules.modules[*module as usize].children.push(Child {
+            name: store.intern_str(bind),
+            module: target,
+            vis: Vis::Public,
+            imported: true,
+        });
+    }
 }
 
 /// Register every `--extern` crate as a module at the crate root, with the
@@ -3266,6 +3331,11 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
             false => pending.push((module, vis, leaf)),
         }
     }
+    // A trait the crate implements through a name it imports (`use core::ops::Deref;`,
+    // `use core::str::FromStr;`) is not declared in the crate, so the import has to
+    // find a row before it can bind a name. Materialise those rows first, and bind
+    // each name in the module the path walks through.
+    materialise_imported_traits(store, res, &pending);
     // A `use` may name a name another `use` binds — `pub use crate::shapes::Point;`
     // in one module and `use crate::shapes::Point;` in another, in either order — so
     // the pass runs to a fixpoint: a full round that binds nothing leaves only
@@ -3668,6 +3738,107 @@ fn place_glob_name(
 
 /// Resolve one `use` leaf to the module and items it names.
 ///
+
+/// Whether a name is one of the traits this build carries without a declaration
+/// in the crate, and an import of it binds the trait the language provides.
+///
+/// `builtin_trait` is the marker set (`From`, `Clone`, `Display`, …); `FromIterator`
+/// is added here because a crate reaches it by importing the trait and implementing
+/// it. `FromStr` is declared in the floor's `core::str`, so it needs no row of its
+/// own.
+fn importable_builtin_trait(name: &str) -> bool {
+    builtin_trait(name) || name == "FromIterator"
+}
+
+/// The module a trait with no declaration of its own is reachable through, by its
+/// full path as written in a `use`.
+fn importable_trait_module(name: &str, qualifier: &str) -> bool {
+    match name {
+        "FromIterator" => matches!(qualifier, "core::iter" | "std::iter"),
+        _ => builtin_trait_module(qualifier),
+    }
+}
+
+/// Materialise the rows for traits imported by name, and bind each name in the
+/// module its path walks through.
+///
+/// A trait this build ships without a `trait` item (`From`, `Copy`, `Deref`,
+/// `FromStr`, …) has no def until something mentions it. An `impl` materialises
+/// one at registration; a `use` runs earlier, so it does here: a row, then a name
+/// in the source module, so `resolve_leaf` finds a binding like any other import.
+fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending: &[(ModuleId, Vis, UseLeaf)]) {
+    for (from, _, leaf) in pending {
+        let Some((last, path)) = leaf.segments.split_last() else { continue };
+        if path.is_empty() {
+            continue;
+        }
+        let qualifier = path.join("::");
+        // The language's own ops traits keep their own spelling: `Deref` and
+        // `DerefMut` are not in the prelude, and only `core::ops`/`std::ops`
+        // names them.
+        let full = leaf.segments.join("::");
+        // A trait the crate or the prelude *declares* (`core::fmt::Display`,
+        // `core::error::Error`) is a real item in its module and reaches a `use`
+        // through that module's own names and `pub use`s — it must not be bound
+        // here, or a re-export of it and this binding collide as E0252. Only a
+        // trait with no declaration gets a row and a name.
+        let def = if let Some(def) = prelude_trait(store, res, &full) {
+            def
+        } else if importable_builtin_trait(last)
+            && importable_trait_module(last, &qualifier)
+            && res.lookup_trait(store, last).is_none()
+        {
+            ensure_builtin_trait(store, res, last)
+        } else {
+            continue;
+        };
+        let Ok(module) = leaf_modules(res, store, *from, path, leaf.leading_colon) else { continue };
+        if res.binding(store, module, last, Namespace::Type).is_none() {
+            let name = store.intern_str(last);
+            res.modules.modules[module as usize].types.push(Name { name, def, vis: Vis::Public, imported: true });
+        }
+    }
+}
+
+/// The row a builtin trait gets when a crate mentions it: its name, and the
+/// methods an impl of it must provide, so an `impl FromStr for X {}` that forgets
+/// `from_str` is rustc's E0046 rather than an empty trait.
+fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> DefId {
+    if let Some(existing) = res.traits.iter().find(|declared| declared.name == name) {
+        return existing.def;
+    }
+    let interned = store.intern_str(name);
+    let def = store.add_def(DefRow {
+        span_lo: 0,
+        file: FileId::DUMMY,
+        name: interned,
+        kind: def_kind::OTHER,
+        sig: 0,
+        parent: 0,
+    });
+    let methods = builtin_trait_required(name)
+        .iter()
+        .map(|method| TraitMethod {
+            name: (*method).to_owned(),
+            receiver: None,
+            params: Vec::new(),
+            ret: Ty::Unit,
+            span: Span::DUMMY,
+        })
+        .collect();
+    res.traits.push(TraitDef {
+        def,
+        name: name.to_owned(),
+        methods,
+        consts: Vec::new(),
+        supertraits: Vec::new(),
+        assoc_types: Vec::new(),
+        prelude: false,
+        builtin: true,
+    });
+    def
+}
+
 /// Public because a `use` written inside a block is resolved where the block
 /// opens: its names belong to that block's scope, and the checker asks the same
 /// questions of the same resolver.
@@ -3844,6 +4015,14 @@ pub fn resolve_leaf(
         }
         return Ok((Target { module: None, defs }, name));
     }
+    // `use alloc::vec::Vec;` and its `String`/`Box` siblings: the three are
+    // builtins of this build rather than declarations, so the import binds nothing
+    // and the name keeps resolving through the same prelude fallback a bare `Vec`
+    // uses. Restricting it to the module that really carries the name keeps
+    // `use crate::vec::Vec;` on a crate's own empty module an error.
+    if builtin_type_import(res, module, last) {
+        return Ok((Target { module: None, defs: Vec::new() }, name));
+    }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
     if res.is_floor(module) {
@@ -3873,6 +4052,18 @@ pub fn resolve_leaf(
         });
     }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
+}
+
+/// Whether `use <module>::<last>;` names one of the three collection types this
+/// build provides as builtins, in the module that really carries it.
+fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
+    let module_name = res.module_name(module);
+    match last {
+        "Vec" => module_name == "std::vec" || module_name == "__busty_alloc_crate::vec",
+        "String" => module_name == "std::string" || module_name == "__busty_alloc_crate::string",
+        "Box" => module_name == "std::boxed" || module_name == "__busty_alloc_crate::boxed",
+        _ => false,
+    }
 }
 
 fn export_scope(res: &Resolution, from: ModuleId, vis: &Vis) -> Result<ModuleId, PathError> {
@@ -4105,8 +4296,12 @@ fn bind_item(
                 _ => {}
             }
             // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
-            // binds it, and rustc lets a trait be imported and re-exported.
-            if res.traits.iter().any(|decl| decl.def == def) {
+            // binds it, and rustc lets a trait be imported and re-exported. A row
+            // this pass synthesised has no `TRAIT` kind, so the trait table is what
+            // decides for it; a declared one is already in the namespace above, and
+            // pushing it twice would bind the name twice and turn the next import of
+            // it into a duplicate.
+            if !namespaces.contains(&Namespace::Type) && res.traits.iter().any(|decl| decl.def == def) {
                 namespaces.push(Namespace::Type);
             }
             if res.unit_structs.contains(&def) {
@@ -4488,8 +4683,9 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    types wait for every name to exist.
     let mut pending: Vec<(DefId, PendingItem<'_>, ModuleId)> = Vec::new();
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
+    let mut extern_crates: Vec<(ModuleId, String, String)> = Vec::new();
     let mut def: DefId = 0;
-    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, diags);
+    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, &mut extern_crates, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
     // declared is the one a path means: the floor adds the modules it lacks rather
     // than standing beside it. Before the imports, because a `use core::…` is what
@@ -4500,6 +4696,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //     can name. Before the imports, so `use dep::add;` resolves, and after
     //     the floor, so a dependency named `std` cannot shadow the shipped one.
     register_externs(store, &mut res, externs, diags);
+    bind_extern_crates(store, &mut res, &extern_crates, diags);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
@@ -6083,14 +6280,6 @@ fn ty_of(
                 None
             }
         },
-        TySrc::Str => {
-            diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                format!("the size for values of type `str` cannot be known at compilation time: {what} needs `&str`"),
-            );
-            None
-        }
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 return Some(Ty::Param(index as u32));
@@ -7259,21 +7448,40 @@ fn register_impl(
     res.generics.push((impl_def, params.clone()));
 
     let trait_def = match &tree.trait_path {
-        Some(path) => match res.lookup_trait(store, path) {
-            Some(trait_def) => Some(trait_def.def),
-            // `Deref` is not in the prelude, so a program implementing it writes
-            // `impl std::ops::Deref for …`. That path names the same trait this
-            // language declares itself, and the last segment is what decides.
-            // `impl private::Sealed for u8`: a module-qualified path, which is how
-            // a sealed trait is implemented.
-            None => match res.trait_path(store, module, path).or_else(|| prelude_trait(store, res, path)) {
+        Some(path) => {
+            // Resolve the path where the `impl` is written, so a `use` of the
+            // trait decides which one: two traits called `Write` live in this
+            // build's floor (`core::fmt`'s and `std::io`'s), and a name-only
+            // lookup would hand the impl whichever was registered first. A
+            // module-qualified path (`impl private::Sealed for u8`) is how a
+            // sealed trait is implemented.
+            let segments: Vec<String> = path.split("::").map(str::to_owned).collect();
+            let local = res
+                .item_path(store, module, &segments, false, Namespace::Type, tree.self_ty_span)
+                .ok()
+                .filter(|def| res.trait_of(*def).is_some());
+            match local {
                 Some(def) => Some(def),
-                None => {
-                    diags.error(Code::TRAIT_NOT_FOUND, tree.self_ty_span, format!("cannot find trait `{path}` in this scope"));
-                    return;
-                }
-            },
-        },
+                None => match res.lookup_trait(store, path) {
+                    Some(trait_def) => Some(trait_def.def),
+                    // `Deref` is not in the prelude, so a program implementing it
+                    // writes `impl std::ops::Deref for …`. That path names the same
+                    // trait this language declares itself, and the last segment is
+                    // what decides.
+                    None => match prelude_trait(store, res, path) {
+                        Some(def) => Some(def),
+                        None => {
+                            diags.error(
+                                Code::TRAIT_NOT_FOUND,
+                                tree.self_ty_span,
+                                format!("cannot find trait `{path}` in this scope"),
+                            );
+                            return;
+                        }
+                    },
+                },
+            }
+        }
         None => None,
     };
 
