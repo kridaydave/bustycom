@@ -87,19 +87,23 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7152 | 7152 | 0 | 0 | 0 |
-| expand | 7216 | 7216 | 0 | 0 | 0 |
-| lower | 7216 | 7216 | 54 | 55 | 1 |
-| resolve | 7484 | 7484 | 61 | 55 | 1 |
-| coherence | 7676 | 7676 | 61 | 55 | 1 |
-| typeck | 7932 | 7932 | 61 | 55 | 1 |
-| mir | 7932 | 7932 | 61 | 55 | 1 |
-| borrowck | 7932 | 7932 | 61 | 55 | 1 |
-| mono | 7932 | 7932 | 61 | 55 | 1 |
-| codegen | 8188 | 8188 | 61 | 55 | 1 |
-| link | 8188 | 8188 | 61 | 55 | 1 |
+| parse | 7100 | 7100 | 0 | 0 | 0 |
+| expand | 7292 | 7292 | 0 | 0 | 0 |
+| lower | 7292 | 7292 | 1 | 2 | 1 |
+| resolve | 7432 | 7432 | 1 | 2 | 1 |
+| coherence | 7624 | 7624 | 1 | 2 | 1 |
+| typeck | 7880 | 7880 | 1 | 2 | 1 |
+| mir | 7880 | 7880 | 1 | 2 | 1 |
+| borrowck | 7880 | 7880 | 1 | 2 | 1 |
+| mono | 7880 | 7880 | 1 | 2 | 1 |
+| codegen | 8136 | 8136 | 1 | 2 | 1 |
+| link | 8136 | 8136 | 1 | 2 | 1 |
 
-Peak over the run: **8188 kB**; 11 phases stamped once each, in the driver's order; the module was
+The defs, hir and bodies columns are the store rows of the program itself: the synthesised `std`
+prelude is spliced into the crate root before lowering and sits in the same store, so its rows are
+set aside rather than counted here (the artifact keeps the library's share as `prelude_rows`).
+
+Peak over the run: **8136 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -137,19 +141,23 @@ floor readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7176 | 7176 | 0 | 0 | 0 |
-| expand | 7176 | 7176 | 0 | 0 | 0 |
-| lower | 7304 | 7304 | 65 | 97 | 8 |
-| resolve | 7508 | 7508 | 72 | 97 | 8 |
-| coherence | 7700 | 7700 | 72 | 97 | 8 |
-| typeck | 7956 | 7956 | 72 | 97 | 8 |
-| mir | 8020 | 8020 | 72 | 97 | 8 |
-| borrowck | 8020 | 8020 | 72 | 97 | 8 |
-| mono | 8020 | 8020 | 72 | 97 | 8 |
-| codegen | 8212 | 8212 | 72 | 97 | 8 |
-| link | 8260 | 8260 | 72 | 97 | 8 |
+| parse | 7256 | 7256 | 0 | 0 | 0 |
+| expand | 7384 | 7384 | 0 | 0 | 0 |
+| lower | 7384 | 7384 | 12 | 44 | 8 |
+| resolve | 7524 | 7524 | 12 | 44 | 8 |
+| coherence | 7716 | 7716 | 12 | 44 | 8 |
+| typeck | 7972 | 7972 | 12 | 44 | 8 |
+| mir | 8036 | 8036 | 12 | 44 | 8 |
+| borrowck | 8036 | 8036 | 12 | 44 | 8 |
+| mono | 8036 | 8036 | 12 | 44 | 8 |
+| codegen | 8228 | 8228 | 12 | 44 | 8 |
+| link | 8276 | 8276 | 12 | 44 | 8 |
 
-Peak over the run: **8260 kB**; 11 phases stamped once each, in the driver's order; the module was
+The defs, hir and bodies columns are the store rows of the program itself: the synthesised `std`
+prelude is spliced into the crate root before lowering and sits in the same store, so its rows are
+set aside rather than counted here (the artifact keeps the library's share as `prelude_rows`).
+
+Peak over the run: **8276 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from

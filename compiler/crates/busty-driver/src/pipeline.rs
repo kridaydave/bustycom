@@ -110,12 +110,20 @@ pub struct Stamp {
 pub struct PhaseStamps {
     pub stamps: Vec<Stamp>,
     pub path: Option<PathBuf>,
+    /// The synthesised prelude's own `(defs, hir, bodies)`, read with the first
+    /// stamp: the library's share of a store whose rows are otherwise the
+    /// program's.
+    pub prelude_rows: Option<(u32, u32, u32)>,
 }
 
 impl PhaseStamps {
     /// The stamps a run was asked for, if it was asked at all.
     pub fn from_env() -> PhaseStamps {
-        PhaseStamps { stamps: Vec::new(), path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from) }
+        PhaseStamps {
+            stamps: Vec::new(),
+            path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
+            prelude_rows: None,
+        }
     }
 
     pub fn wanted(&self) -> bool {
@@ -123,9 +131,20 @@ impl PhaseStamps {
     }
 
     /// Read the kernel's counters and record one boundary.
-    pub fn stamp(&mut self, phase: Phase, store: &Store) {
+    ///
+    /// The rows are the *program's*: the standard library's declarations are
+    /// spliced into the crate root before lowering and sit in the same store, so a
+    /// raw `Store::counts` says how big the library is on every row and hides what
+    /// the phase did to the code being compiled. The prelude's own rows are
+    /// carried beside the reading and printed once, so nothing is merely dropped.
+    pub fn stamp(&mut self, phase: Phase, store: &Store, prelude: Option<busty_span::FileId>) {
         let (vm_hwm_kb, vm_rss_kb) = read_vm_kb();
-        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: store.counts() });
+        if let Some(file) = prelude {
+            // Recorded at the same boundary as the reading it explains: the prelude
+            // is spliced at `lower`, so an earlier boundary has nothing to set aside.
+            self.prelude_rows = Some(program_split(store, Some(file)).1);
+        }
+        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: program_split(store, prelude).0 });
     }
 
     /// Write the run's readings as one JSON object. Called on every path out of
@@ -147,6 +166,14 @@ impl PhaseStamps {
             json_string(&input.map(|p| p.display().to_string()).unwrap_or_default())
         ));
         json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status\",\n");
+        json.push_str(
+            "  \"counts\": \"the program's own store rows; the synthesised prelude's are excluded and reported as prelude_rows\",\n",
+        );
+        if let Some((defs, hir, bodies)) = self.prelude_rows {
+            json.push_str(&format!(
+                "  \"prelude_rows\": {{\"defs\": {defs}, \"hir\": {hir}, \"bodies\": {bodies}}},\n"
+            ));
+        }
         json.push_str("  \"stamps\": [\n");
         for (i, stamp) in self.stamps.iter().enumerate() {
             json.push_str(&format!(
@@ -168,6 +195,28 @@ impl PhaseStamps {
         }
         std::fs::write(path, json)
     }
+}
+
+/// The store's rows split into `(the program's, the prelude's)`.
+///
+/// A def, an HIR node and a body belong to the prelude when the file their span
+/// names is the prelude's; which file that is is the session's own answer, never
+/// a guess about a file name. A run with no prelude spliced yet reads as all
+/// program.
+fn program_split(store: &Store, prelude: Option<busty_span::FileId>) -> (Counts, (u32, u32, u32)) {
+    let totals = store.counts();
+    let Some(file) = prelude else { return (totals, (0, 0, 0)) };
+    let owner_of = |def: DefId| store.defs.get(def as usize).map(|row| row.file);
+    let prelude_defs = store.defs.iter().filter(|row| row.file == file).count() as u32;
+    let prelude_hir = store.hir.iter().filter(|row| row.span.file == file).count() as u32;
+    let prelude_bodies = store.bodies.iter().filter(|body| owner_of(body.owner) == Some(file)).count() as u32;
+    let program = Counts {
+        defs: totals.defs - prelude_defs,
+        hir: totals.hir - prelude_hir,
+        bodies: totals.bodies - prelude_bodies,
+        ..totals
+    };
+    (program, (prelude_defs, prelude_hir, prelude_bodies))
 }
 
 /// `VmHWM` and `VmRSS` in kB, or zeros where `/proc` does not exist (this is a
@@ -509,7 +558,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     //    stands for the whole crate and every later phase walks one shape.
     s.trace.push(Phase::Parse);
     let Some(mut parsed) = s.frontend.parse_file(file, &text, &mut s.diags) else {
-        s.stamps.stamp(Phase::Parse, &s.store);
+        s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
         return finish(s, inv, input_path.as_deref());
     };
     if parsed.attrs > 0 {
@@ -532,7 +581,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         .filter(|path| path.as_os_str() != "-")
         .and_then(|path| path.parent().map(Path::to_path_buf));
     if !load_modules(s, inv, &mut parsed.items, root_dir.as_deref(), 0) {
-        s.stamps.stamp(Phase::Parse, &s.store);
+        s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
         return finish(s, inv, input_path.as_deref());
     }
     // The standard library's surface is a module of the crate: the same Rust, read
@@ -543,11 +592,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     match crate::prelude::splice(sources, &**frontend, diags, &mut parsed.items) {
         Some(file) => s.prelude_file = Some(file),
         None => {
-            s.stamps.stamp(Phase::Parse, &s.store);
+            s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
             return finish(s, inv, input_path.as_deref());
         }
     }
-    s.stamps.stamp(Phase::Parse, &s.store);
+    s.stamps.stamp(Phase::Parse, &s.store, s.prelude_file);
 
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
     //    macro produces items, and everything after this phase sees the items that
@@ -559,7 +608,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // consequences (a missing function, a missing type) under a second code and
     // bury the one diagnostic the program needs.
     if s.diags.has_errors() {
-        s.stamps.stamp(Phase::Expand, &s.store);
+        s.stamps.stamp(Phase::Expand, &s.store, s.prelude_file);
         return finish(s, inv, input_path.as_deref());
     }
     // An item-level macro's output is items like any other: expansion put them in
@@ -570,7 +619,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // A refusal in expansion is the end of the phase: lowering the items that
         // exist so far would compile what a macro did not finish answering for, and
         // bury the refusal under the errors that follow from it.
-        s.stamps.stamp(Phase::Expand, &s.store);
+        s.stamps.stamp(Phase::Expand, &s.store, s.prelude_file);
         return finish(s, inv, input_path.as_deref());
     }
     {
@@ -579,7 +628,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // later phase sees it. The expansion writes each body back in place, so a
         // refusal is the only thing that can stop the phase.
         let ok = expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags);
-        s.stamps.stamp(Phase::Expand, &s.store);
+        s.stamps.stamp(Phase::Expand, &s.store, s.prelude_file);
         if !ok {
             // A body with a macro this engine cannot expand must not reach a later
             // phase half-expanded: expansion has already said which macro, with a
@@ -591,7 +640,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.trace.push(Phase::Lower);
         lower(s, &parsed.items);
     }
-    s.stamps.stamp(Phase::Lower, &s.store);
+    s.stamps.stamp(Phase::Lower, &s.store, s.prelude_file);
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
@@ -602,7 +651,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
         return finish(s, inv, input_path.as_deref());
     }
-    s.stamps.stamp(Phase::Resolve, &s.store);
+    s.stamps.stamp(Phase::Resolve, &s.store, s.prelude_file);
 
     // A signature or a declaration this build cannot register is a coded refusal,
     // and the body that names it would only repeat itself as a missing signature:
@@ -684,7 +733,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.store.impls.iter().filter(|row| row.trait_ty != 0).count(),
         "the coherence index and the store disagree on how many impls are trait impls"
     );
-    s.stamps.stamp(Phase::Coherence, &s.store);
+    s.stamps.stamp(Phase::Coherence, &s.store, s.prelude_file);
 
     // 7. The per-item pass: check → MIR → borrowck → mono → codegen → drop.
     let mut objects: Vec<Object> = Vec::new();
@@ -786,7 +835,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         };
         drop(ast);
         if position == 0 {
-            s.stamps.stamp(Phase::Typeck, &s.store);
+            s.stamps.stamp(Phase::Typeck, &s.store, s.prelude_file);
         }
         // The instantiations this body asked for join the work list: the checker
         // created one clone def per (template, arguments) tuple and left its body
@@ -815,13 +864,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             return finish(s, inv, input_path.as_deref());
         };
         if position == 0 {
-            s.stamps.stamp(Phase::Mir, &s.store);
+            s.stamps.stamp(Phase::Mir, &s.store, s.prelude_file);
         }
         if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
             return finish(s, inv, input_path.as_deref());
         }
         if position == 0 {
-            s.stamps.stamp(Phase::BorrowCheck, &s.store);
+            s.stamps.stamp(Phase::BorrowCheck, &s.store, s.prelude_file);
         }
         // A closure's body is a body of its own: its MIR is built and checked here,
         // before the `--emit` question is asked, so `--emit=metadata` — the mode
@@ -843,7 +892,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
-            s.stamps.stamp(Phase::Mono, &s.store);
+            s.stamps.stamp(Phase::Mono, &s.store, s.prelude_file);
         }
         position += 1;
         if !wants_objects {
@@ -920,7 +969,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             }
         }
         if position == 1 {
-            s.stamps.stamp(Phase::Codegen, &s.store);
+            s.stamps.stamp(Phase::Codegen, &s.store, s.prelude_file);
         }
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
@@ -1011,7 +1060,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("linking failed: {message}"));
             return finish(s, inv, input_path.as_deref());
         }
-        s.stamps.stamp(Phase::Link, &s.store);
+        s.stamps.stamp(Phase::Link, &s.store, s.prelude_file);
     }
 
     finish(s, inv, input_path.as_deref())
@@ -2515,7 +2564,7 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()) };
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), prelude_rows: None };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);
