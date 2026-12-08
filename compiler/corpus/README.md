@@ -177,6 +177,13 @@ because they are runtime behaviour this layer deliberately does not implement:
     this build does not), a *place* use of `*w` (`&*w`, `&mut *w`, `*w = v`), and
     any dereference level. `Box`'s own dereference is the language's and is
     not a `Deref` impl.
+  - **A box held in a struct field is reached, not moved or written through.** Read
+    and copy (`h.b.v`, `*h.b` where the pointee is `Copy`) lower; moving the pointee
+    out (`let x = *h.b;`) and writing through the box (`*h.b = v`) are refused by
+    name with `BUSTY002`. The move is the same partial move the field read refuses —
+    the parent would free the box and drop the pointee again — and the write is a
+    limit of this build's place grammar, which writes leading stars and then fields,
+    so `*h.b = v` would otherwise parse as `(*h).b`.
   - **A by-value receiver through a box is refused** by name: moving the value on
     the heap into a `self` parameter is a dereference-and-move this build has no
     lowering for, and `Box`'s `Deref` cannot be called explicitly to fake one.
