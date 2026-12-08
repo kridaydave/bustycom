@@ -2969,7 +2969,7 @@ impl<'a> Checker<'a> {
                         refusal(
                             self.diags,
                             name_span,
-                            "a second dereference level through a user `Deref` (a method two wrappers deep)",
+                            "a method more than one wrapper deep through a user `Deref`",
                         );
                         return Err(());
                     }
@@ -3112,9 +3112,11 @@ impl<'a> Checker<'a> {
     fn deref_chain(&self, ty: Ty) -> Vec<Ty> {
         let mut chain = Vec::new();
         let mut current = ty;
-        while chain.len() < 16 {
+        loop {
             let next = self.deref_target(current, false).or_else(|| self.deref_target(current, true));
             let Some(next) = next else { break };
+            // A chain that comes back to a type it has already passed is a cycle,
+            // and the types it visited are the whole reachable set.
             if next == ty || chain.contains(&next) {
                 break;
             }
@@ -4127,6 +4129,10 @@ impl<'a> Checker<'a> {
                     ty = Ty::Adt(def);
                 }
                 other => {
+                    if self.res.deref_impl(other, true).is_some() || self.res.deref_impl(other, false).is_some() {
+                        refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
+                        return Err(());
+                    }
                     self.diags.error(
                         Code::CANNOT_DEREF,
                         place.span,

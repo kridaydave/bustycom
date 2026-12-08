@@ -139,12 +139,21 @@ impl<'a> CodegenItem<'a> {
     }
 
     fn collect_adts(&self, ty: Ty, order: &mut Vec<DefId>) {
+        let mut seen = Vec::new();
+        self.collect_adts_into(ty, order, &mut seen);
+    }
+
+    /// The walk itself. `seen` holds every def this walk has entered, not only the
+    /// ones it has finished: a type that reaches itself through its own box
+    /// (`struct S { next: Box<S> }`) is a legal layout, and the type graph it
+    /// makes is cyclic — the marker is what ends the walk.
+    fn collect_adts_into(&self, ty: Ty, order: &mut Vec<DefId>, seen: &mut Vec<DefId>) {
         // A captured address's pointee is named by the module too: it is a struct
         // the environment field points at. So is a box's: every field read
         // through it is a `getelementptr` into a type this module declares.
         if let Ty::Ptr(pointee) | Ty::Box(pointee) = ty {
             if let Some(target) = self.pointees.get(pointee as usize).copied() {
-                self.collect_adts(target, order);
+                self.collect_adts_into(target, order, seen);
             }
             return;
         }
@@ -155,15 +164,16 @@ impl<'a> CodegenItem<'a> {
             other => other,
         };
         let Ty::Adt(def) = ty else { return };
-        if order.contains(&def) {
+        if order.contains(&def) || seen.contains(&def) {
             return;
         }
+        seen.push(def);
         let Some(layout) = self.layout(def) else { return };
         if layout.is_zst() {
             return;
         }
         for member in layout.members() {
-            self.collect_adts(member, order);
+            self.collect_adts_into(member, order, seen);
         }
         order.push(def);
     }
@@ -244,6 +254,14 @@ pub fn codegen_item(
 /// not a linker's business.
 pub fn item_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}_{def}")
+}
+
+/// The drop-glue function of one type: `struct S { next: Box<S> }` is a legal
+/// layout, so glue that inlined a box's pointee would recurse forever at compile
+/// time. Each type that owns something gets a function of its own, and glue
+/// crosses to another type with a call.
+pub fn glue_symbol(prefix: &str, def: DefId) -> String {
+    format!("{prefix}.glue_{def}")
 }
 
 /// One `LLVMContext` per item is what the fresh-context arm measures, and the
@@ -661,6 +679,32 @@ impl LlvmBackend {
         ir.push_str(&declares);
         if !declares.is_empty() {
             ir.push('\n');
+        }
+
+        // One glue function per type that owns something. A type reached only
+        // through a box is one of these too: the caller loads the address and
+        // calls in, so a cyclic layout costs a call rather than the compiler's
+        // stack.
+        let glue_defs: Vec<DefId> = {
+            let mut defs: Vec<DefId> = Vec::new();
+            for def in adts.iter().copied() {
+                if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
+                    defs.push(def);
+                }
+            }
+            defs
+        };
+        for def in &glue_defs {
+            let mut glue_temps = TempCounter { next: 0 };
+            // Private to this module: one glue function per module that names the
+            // type, so two modules emitting the same type never collide at link.
+            ir.push_str(&format!(
+                "define internal void @{}(ptr noundef %p) {{\n",
+                glue_symbol(item.prefix, *def)
+            ));
+            ir.push_str("entry:\n");
+            emit_adt_glue(item, *def, "%p", &mut glue_temps, &mut ir)?;
+            ir.push_str("  ret void\n}\n\n");
         }
 
         let is_main = item.symbol == "main";
@@ -1146,76 +1190,96 @@ fn emit_drop(
             }
             ir.push_str(&format!("  call void @free(ptr %{loaded})\n"));
         }
+        // A struct or an enum: its glue is a function of its own, so a type that
+        // contains a box of itself is a call and not a loop.
         Ty::Adt(def) => {
-            let Some(layout) = item.layout(def).cloned() else {
-                return Err(format!("no layout for def {def}"));
-            };
-            if let Some(method) = drop_method(item, def) {
-                // `Drop::drop(&mut self)`: the value's own address is the receiver.
-                ir.push_str(&format!(
-                    "  call void @{}(ptr noundef {pointer})\n",
-                    item_symbol(item.prefix, method)
-                ));
-            }
-            if layout.is_zst() {
-                return Ok(());
-            }
-            if !layout.has_tag {
-                for (field, field_ty) in layout.variants.first().map(|variant| variant.fields.clone()).unwrap_or_default().iter().enumerate() {
-                    if !needs_glue(item, *field_ty) {
-                        continue;
-                    }
-                    let address = temps.next();
-                    ir.push_str(&format!(
-                        "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
-                        item.llvm(ty)
-                    ));
-                    emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
-                }
-                return Ok(());
-            }
-            // An enum: only the live variant's payload is dropped, so the tag
-            // decides which fields run.
-            let arm_glues: Vec<bool> = layout
-                .variants
-                .iter()
-                .map(|variant| variant.fields.iter().any(|field| needs_glue(item, *field)))
-                .collect();
-            if !arm_glues.iter().any(|arm| *arm) {
-                return Ok(());
-            }
-            let tag = temps.next();
-            ir.push_str(&format!("  %{tag} = load i32, ptr {pointer}\n"));
-            let end = temps.label();
-            let labels: Vec<String> = (0..layout.variants.len()).map(|_| temps.label()).collect();
-            let arms: Vec<String> = labels
-                .iter()
-                .enumerate()
-                .map(|(index, label)| format!("i32 {index}, label %{label}"))
-                .collect();
-            ir.push_str(&format!("  switch i32 %{tag}, label %{end} [ {} ]\n", arms.join(" ")));
-            for (index, variant) in layout.variants.iter().enumerate() {
-                ir.push_str(&format!("{label}:\n", label = labels[index]));
-                for (field, field_ty) in variant.fields.iter().enumerate() {
-                    if !needs_glue(item, *field_ty) {
-                        continue;
-                    }
-                    let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
-                        return Err(format!("no slot for field {field} of variant {index}"));
-                    };
-                    let address = temps.next();
-                    ir.push_str(&format!(
-                        "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
-                        item.llvm(ty)
-                    ));
-                    emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
-                }
-                ir.push_str(&format!("  br label %{end}\n"));
-            }
-            ir.push_str(&format!("{end}:\n"));
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glue_symbol(item.prefix, def)
+            ));
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// The body of one type's own glue: the type's `Drop::drop` first, then its
+/// fields, or the live variant's payload for an enum. Every nested owner is
+/// released through `emit_drop`, which calls into another type's glue function.
+fn emit_adt_glue(
+    item: &CodegenItem<'_>,
+    def: DefId,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let ty = Ty::Adt(def);
+    let Some(layout) = item.layout(def).cloned() else {
+        return Err(format!("no layout for def {def}"));
+    };
+    if let Some(method) = drop_method(item, def) {
+        // `Drop::drop(&mut self)`: the value's own address is the receiver.
+        ir.push_str(&format!(
+            "  call void @{}(ptr noundef {pointer})\n",
+            item_symbol(item.prefix, method)
+        ));
+    }
+    if layout.is_zst() {
+        return Ok(());
+    }
+    if !layout.has_tag {
+        for (field, field_ty) in layout.variants.first().map(|variant| variant.fields.clone()).unwrap_or_default().iter().enumerate() {
+            if !needs_glue(item, *field_ty) {
+                continue;
+            }
+            let address = temps.next();
+            ir.push_str(&format!(
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {field}\n",
+                item.llvm(ty)
+            ));
+            emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+        }
+        return Ok(());
+    }
+    // An enum: only the live variant's payload is dropped, so the tag decides
+    // which fields run.
+    let arm_glues: Vec<bool> = layout
+        .variants
+        .iter()
+        .map(|variant| variant.fields.iter().any(|field| needs_glue(item, *field)))
+        .collect();
+    if !arm_glues.iter().any(|arm| *arm) {
+        return Ok(());
+    }
+    let tag = temps.next();
+    ir.push_str(&format!("  %{tag} = load i32, ptr {pointer}\n"));
+    let end = temps.label();
+    let labels: Vec<String> = (0..layout.variants.len()).map(|_| temps.label()).collect();
+    let arms: Vec<String> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| format!("i32 {index}, label %{label}"))
+        .collect();
+    ir.push_str(&format!("  switch i32 %{tag}, label %{end} [ {} ]\n", arms.join(" ")));
+    for (index, variant) in layout.variants.iter().enumerate() {
+        ir.push_str(&format!("{label}:\n", label = labels[index]));
+        for (field, field_ty) in variant.fields.iter().enumerate() {
+            if !needs_glue(item, *field_ty) {
+                continue;
+            }
+            let Some(slot) = layout.llvm_index(index as u32, field as u32) else {
+                return Err(format!("no slot for field {field} of variant {index}"));
+            };
+            let address = temps.next();
+            ir.push_str(&format!(
+                "  %{address} = getelementptr inbounds {}, ptr {pointer}, i32 0, i32 {slot}\n",
+                item.llvm(ty)
+            ));
+            emit_drop(item, *field_ty, format!("%{address}"), temps, ir)?;
+        }
+        ir.push_str(&format!("  br label %{end}\n"));
+    }
+    ir.push_str(&format!("{end}:\n"));
     Ok(())
 }
 

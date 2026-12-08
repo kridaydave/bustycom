@@ -175,7 +175,7 @@ because they are runtime behaviour this layer deliberately does not implement:
     name here rather than reported as a diagnostic on a program rustc accepts:
     field access through a user `Deref` (`w.field`, which rustc autoderefs and
     this build does not), a *place* use of `*w` (`&*w`, `&mut *w`, `*w = v`), and
-    a second dereference level. `Box`'s own dereference is the language's and is
+    any dereference level. `Box`'s own dereference is the language's and is
     not a `Deref` impl.
   - **A by-value receiver through a box is refused** by name: moving the value on
     the heap into a `self` parameter is a dereference-and-move this build has no
