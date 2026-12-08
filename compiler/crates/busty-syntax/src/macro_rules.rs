@@ -788,8 +788,10 @@ fn transcribe(
                     // delimiters, so `$e * 2` with `1 + 1` is `(1 + 1) * 2`. This
                     // has no invisible delimiter to use, so it writes the
                     // parenthesis and gets the same tree.
-                    let grouped = tokens.len() > 1
-                        && matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Ty | Fragment::Pat | Fragment::Path));
+                    // Only an expression is the same tree inside a parenthesis:
+                    // the type and pattern layers here do not accept one, and a
+                    // path needs none (rustc refuses a `$path` before `{` or `::`).
+                    let grouped = tokens.len() > 1 && matches!(kinds.get(name), Some(Fragment::Expr));
                     match grouped {
                         true => out.push(TokenTree::Group(Group::new(Delimiter::Parenthesis, tokens.iter().cloned().collect()))),
                         false => out.extend(tokens.iter().cloned()),
@@ -977,7 +979,11 @@ fn opens_a_struct_literal(
                 match p.as_char() {
                     '=' | '|' if operator_tail => {}
                     // `f: { n }` is a block and `f: Q { n }` is a literal, so the
-                    // colon leaves the answer to the path that follows it.
+                    // colon leaves the answer to the path that follows it. The
+                    // colons of a `::` are not that colon: `if m::g() { x }` keeps
+                    // looking for the condition's keyword.
+                    ':' if p.spacing() == proc_macro2::Spacing::Joint
+                        || matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(before))) if before.as_char() == ':') => {}
                     ':' => return Some(saw_path),
                     '|' | '=' | ',' | ';' => return Some(saw_path),
                     _ => {}
@@ -1008,35 +1014,6 @@ fn opens_a_struct_literal(
                     let value = matches!(items.get(back), Some(Transcriber::Var(name))
                         if matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Path)));
                     return value.then_some(true);
-                }
-            }
-            // A brace that closes a statement before this one ends the search.
-            Some(Transcriber::Group { delim: Delimiter::Brace, .. }) => return Some(saw_path),
-            // A metavariable or a repetition stands for tokens this cannot see, so
-            // one standing directly in front of the brace as its head is a question
-            // this cannot answer. One that follows an operator is an operand of the
-            // head — `if $x == $y { … }` — and the head itself is further back.
-            Some(Transcriber::Var(_)) | Some(Transcriber::Repeat { .. }) => {
-                // A `path` or an `expr` metavariable is a value, and a value
-                // followed by a brace is a struct literal's field list.
-                if matches!(items.get(back), Some(Transcriber::Var(name)) if matches!(kinds.get(name), Some(Fragment::Expr | Fragment::Path))) {
-                    return Some(true);
-                }
-                let before = items.get(back.wrapping_sub(1));
-                let operand = match before {
-                    Some(Transcriber::Token(TokenTree::Punct(p))) => {
-                        matches!(p.as_char(), '=' | '!' | '<' | '>' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '^')
-                    }
-                    // `if $a < $b { … }`: the metavariable opens the condition, so
-                    // the keyword behind it is what governs the brace.
-                    Some(Transcriber::Token(TokenTree::Ident(word))) => matches!(
-                        word.to_string().as_str(),
-                        "if" | "while" | "match" | "for" | "in" | "else"
-                    ),
-                    _ => false,
-                };
-                if !operand {
-                    return None;
                 }
             }
             _ => {}
@@ -1532,7 +1509,9 @@ mod tests {
     fn a_pattern_fragment_matches_a_pattern_a_type_fragment_a_type() {
         assert_eq!(
             expand("macro_rules! m { ($p:pat) => { match v { $p => 1, _ => 0 } } }", "Some(x)").unwrap(),
-            "match v { (Some (x)) => 1 , _ => 0 }"
+            // A pattern is spliced as written: the pattern layer here does not accept
+            // a parenthesised group where rustc's invisible delimiters would be.
+            "match v { Some (x) => 1 , _ => 0 }"
         );
         // The transcriber's own `v` is renamed per expansion: rustc's hygiene keeps
         // it away from a `v` at the call site, and so does this.

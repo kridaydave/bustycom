@@ -146,10 +146,12 @@ because they are runtime behaviour this layer deliberately does not implement:
     refuses it at the definition, so a program with a broken definition that is
     never called compiles here; and a `{ … }` matcher, which rustc accepts, is
     refused only when a call needs it.
-  - **A fragment is substituted inside a group of its own.** rustc wraps a parsed
-    fragment in invisible delimiters, so `$e * 2` with `1 + 1` is `(1 + 1) * 2`; this
-    build writes the parenthesis, which is the same tree. A one-token fragment is
-    left exactly as written, as rustc leaves it.
+  - **An `expr` fragment is substituted inside a group of its own.** rustc wraps a
+    parsed fragment in invisible delimiters, so `$e * 2` with `1 + 1` is
+    `(1 + 1) * 2`; this build writes the parenthesis, which is the same tree, and a
+    one-token fragment is left exactly as written. A `ty`, `pat` or `path` fragment
+    is spliced as written, because the type, pattern and callee layers here do not
+    take a parenthesised group where rustc's invisible delimiter sits.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.
