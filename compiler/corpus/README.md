@@ -208,7 +208,9 @@ because they are runtime behaviour this layer deliberately does not implement:
     another file is that other file for this purpose; and where rustc refuses two
     definitions of one name in one module as `E0659` — a written one and an expanded
     one, or two expansions' — this build takes the last, which is the same direction
-    as the other over-acceptances here. A `use`d macro is not resolved either.
+    as the other over-acceptances here. A `use`d macro is not resolved either, and
+    a `macro_rules!` written inside a body is not registered at all, so a call to
+    one is refused rather than expanded.
   - **Bounded, and the bound names the macro.** A chain of expansions bounded at
     rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
     token-volume budget are refused under `BUSTY004`, and the numbers live in

@@ -3179,9 +3179,18 @@ fn expand_macro(
         // refusal rather than looking like the written path.
         let written = match leading_colon {
             true => format!("::{dotted}"),
-            false => dotted,
+            false => dotted.clone(),
         };
-        refuse(diags, format!("the macro path `{written}!` is not expanded in this build"));
+        // A one-segment name that reaches here is not a path this build declines to
+        // read: nothing is in scope for it, and a `macro_rules!` written in a body is
+        // one thing this build does not register.
+        let message = match leading_colon || path.len() > 1 {
+            true => format!("the macro path `{written}!` is not expanded in this build"),
+            false => format!(
+                "`{written}!` is not defined where this build can see it: a `macro_rules!` written inside a body is not registered here"
+            ),
+        };
+        refuse(diags, message);
         return None;
     }
     let Some(format) = format else {

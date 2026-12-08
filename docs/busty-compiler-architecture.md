@@ -147,8 +147,10 @@ so one file's token buffer is bounded by the file's token count).
 
 ## 3. Expansion, and the proc-macro host
 
-A crate's macros are expanded one file at a time, on the parse phase's budget. Two
-engines:
+A crate's macros are expanded file by file, the files spliced into one item tree
+first, on the parse phase's budget; the engine serves that whole tree, so the
+invocation and token budgets are the crate's and the item walk's places run across
+it. Two engines:
 
 - **`macro_rules!`** is ours, in-process, operating on token trees. Nothing about
   it is a memory risk at file granularity: a definition is its arms' token

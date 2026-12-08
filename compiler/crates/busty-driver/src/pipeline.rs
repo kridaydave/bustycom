@@ -1139,10 +1139,15 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                     }
                 }
                 // A derive's items land in this module where the item that named the
-                // derive stood, so they take that module's scope: a body a derive
-                // writes resolves in the module it was written into, after every
-                // definition that came before it.
-                let scope = items.iter().filter_map(|item| item.scope.clone()).max_by_key(|scope| scope.seq);
+                // derive stood, so they take that item's place: a body a derive writes
+                // resolves in its module against the definitions that item could see,
+                // and not against a `macro_rules!` written below it.
+                let scope = items
+                    .iter()
+                    .filter(|item| item.span.lo <= derive.span.lo)
+                    .filter_map(|item| item.scope.clone().map(|scope| (item.span.lo, scope)))
+                    .max_by_key(|(lo, _)| *lo)
+                    .map(|(_, scope)| scope);
                 if let Some(scope) = scope {
                     for item in &mut made {
                         stamp_scope(item, &scope);
@@ -2169,6 +2174,33 @@ mod tests {
     /// item's span is the invocation's, so the origin is the only record of who
     /// wrote it — and a program whose refusal says "a `union` item" and nothing
     /// else sends its reader looking for a `union` in a file that has none.
+    #[test]
+    fn a_derive_that_writes_a_module_stamps_the_items_inside_it() {
+        let at = Span::new(busty_span::FileId(0), 0, 1);
+        let leaf = ItemTree {
+            span: at,
+            kind: busty_syntax::ItemKind::Fn,
+            tokens: Default::default(),
+            data: ItemData::Other,
+            origin: Some("`#[derive(Helpers)]`".to_owned()),
+            scope: None,
+        };
+        let mut written = ItemTree {
+            span: at,
+            kind: busty_syntax::ItemKind::Mod,
+            tokens: Default::default(),
+            data: ItemData::Mod(busty_syntax::ModTree { name: "inner".to_owned(), name_span: at, items: Some(vec![leaf]), file: None, visibility: busty_syntax::Vis::Private, attrs: 0 }),
+            origin: Some("`#[derive(Helpers)]`".to_owned()),
+            scope: None,
+        };
+        let outer = busty_syntax::MacroScope { modules: vec!["outer".to_owned()], seq: 7 };
+        stamp_scope(&mut written, &outer);
+        assert_eq!(written.scope, Some(outer.clone()));
+        let ItemData::Mod(tree) = &written.data else { panic!("a module") };
+        let inner = tree.items.as_ref().expect("items").first().expect("a fn").scope.clone().expect("a stamp");
+        assert_eq!(inner, busty_syntax::MacroScope { modules: vec!["outer".to_owned(), "inner".to_owned()], seq: 7 });
+    }
+
     #[test]
     fn a_refused_item_names_the_macro_that_produced_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
