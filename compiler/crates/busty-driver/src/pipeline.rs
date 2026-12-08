@@ -1314,7 +1314,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
-        let index = metadata_image(inv, &s.store, &resolution, &s.preludes());
+        let index = metadata_image(inv, &s.store, &resolution, &s.preludes(), &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -1508,6 +1508,7 @@ fn metadata_image(
     store: &Store,
     res: &busty_resolve::Resolution,
     preludes: &[FileId],
+    diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
     // Every module's public path, from its chain of public ancestors.
@@ -1626,6 +1627,20 @@ fn metadata_image(
             .filter_map(|extern_crate| link_name(&extern_crate.path))
             .collect(),
     };
+    // A public item the image withholds is said out loud: a dependent that names
+    // it gets "cannot find", and the crate's own build should say why before that
+    // becomes a puzzle.
+    for (def, path) in &candidates {
+        if !kept.iter().any(|(kept_def, _)| kept_def == def) {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public type `{path}` is not in this crate's metadata image: a field's type is not representable outside this crate, so a dependent cannot name it"
+                ),
+            ));
+        }
+    }
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
         let Some(adt) = res.adt(*def) else { continue };
@@ -1693,12 +1708,29 @@ fn metadata_image(
             let Some(name) = store.get_str(entry.name) else { continue };
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
+            let path = item_path.join("::");
             let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name)).collect::<Option<Vec<_>>>() else {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: a parameter's type is not representable outside this crate, so a dependent cannot call it"
+                    ),
+                ));
                 continue;
             };
-            let Some(ret) = ty_to_meta(sig.ret, &published_name) else { continue };
+            let Some(ret) = ty_to_meta(sig.ret, &published_name) else {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: its return type is not representable outside this crate, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
             index.fns.push(busty_meta::MetaFn {
-                path: item_path.join("::"),
+                path,
                 symbol: busty_codegen::item_symbol(&prefix, def),
                 params,
                 ret,

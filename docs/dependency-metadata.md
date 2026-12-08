@@ -61,6 +61,13 @@ build — would miscompile.
 A public item inside a **private module** is not in the image either, and a
 dependent that writes the path gets the same "cannot find" rustc gives as `E0603`.
 
+A published type is carried only if every type its fields name is carried too: a
+private field type, or one already left out, makes the whole type unrepresentable,
+and a public function whose signature names such a type is left out with it. The
+crate's own build warns for each public item the image withholds. rustc instead
+warns `private_interfaces` and lets dependents use the type opaquely; an opaque
+type is not a shape this image can express.
+
 ## The rlib
 
 `--emit=link` on a library writes an `ar` archive of the crate's objects, which is

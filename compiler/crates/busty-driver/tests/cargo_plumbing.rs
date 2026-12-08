@@ -462,6 +462,10 @@ fn a_function_returning_a_private_type_does_not_poison_the_image() {
         dir.join("dep.rs").as_os_str(),
     ]);
     assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    assert!(
+        stderr.contains("the public function `make` is not in this crate's metadata image"),
+        "the withheld function is said out loud in the crate's own build:\n{stderr}"
+    );
     std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", dep::ok()); }\n").expect("the dependent");
     let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
     let (code, _, stderr) = run(&[
@@ -555,6 +559,10 @@ fn a_struct_with_a_private_field_type_does_not_poison_the_image() {
         dir.join("dep.rs").as_os_str(),
     ]);
     assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    assert!(
+        stderr.contains("the public type `Pub` is not in this crate's metadata image"),
+        "the withheld type is said out loud in the crate's own build:\n{stderr}"
+    );
     std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", dep::ok()); }\n").expect("the dependent");
     let extern_arg = format!("dep={}", out.join("libdep.rlib").display());
     let (code, _, stderr) = run(&[
