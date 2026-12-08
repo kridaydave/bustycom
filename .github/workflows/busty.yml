@@ -166,6 +166,17 @@ jobs:
     runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     needs: build
     timeout-minutes: 30
+    env:
+      # `harness/tests/test_denominator.py` holds two tests that measure a live
+      # process tree against absolute thresholds: they allocate 120-200 MiB and
+      # assert an absolute tree PSS, which on a shared four-core box is a coin
+      # flip — #107 went red on the sampler test with a diff that touches no
+      # measurement code, because the box was building another tree that minute.
+      # They run on every landing (master push, schedule, dispatch) and are
+      # skipped on a pull request, so the merge bar keeps only verdicts that do
+      # not depend on the load. The page gates that re-derive the published
+      # numbers from the artifact run in both cases.
+      BUSTY_SAMPLER_TESTS: ${{ github.event_name != 'pull_request' && '1' || '' }}
     steps:
       # Full history: the derived-file gate judges this branch against its merge
       # base, and a depth-1 checkout of a pull request's merge ref carries neither
