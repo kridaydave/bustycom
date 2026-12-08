@@ -550,10 +550,14 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Push { .. } | Statement::Clear { .. } | Statement::DropVec { .. } | Statement::ReleaseVec { .. } => {
+                    Statement::Push { .. }
+                    | Statement::Clear { .. }
+                    | Statement::DropVec { .. }
+                    | Statement::ReleaseVec { .. } => {
                         needs_allocator = true;
                         continue;
                     }
+                    Statement::MoveVec { .. } => continue,
                     Statement::Store { .. } | Statement::StoreIndex { .. } => continue,
                 };
                 if matches!(
@@ -612,7 +616,10 @@ impl LlvmBackend {
                         }
                         continue;
                     }
-                    Statement::Clear { .. } | Statement::DropVec { .. } | Statement::ReleaseVec { .. } => continue,
+                    Statement::Clear { .. }
+                    | Statement::DropVec { .. }
+                    | Statement::ReleaseVec { .. }
+                    | Statement::MoveVec { .. } => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
                     Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) => vec![operand],
@@ -811,6 +818,19 @@ impl LlvmBackend {
                     }
                     Statement::ReleaseVec { base } => {
                         emit_free(item, base, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // A move: the three words, then the place they came from left
+                    // empty, so only one slot can free the buffer.
+                    Statement::MoveVec { from, to } => {
+                        let (pointer, ty) = place_address(item, from, &mut temps, &mut ir)?;
+                        if !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a move out of a `{}`, which is not a vector", ty.name()));
+                        }
+                        let moved = temps.next();
+                        ir.push_str(&format!("  %{moved} = load {}, ptr {pointer}\n", item.llvm(ty)));
+                        ir.push_str(&format!("  store {} %{moved}, ptr %l{}\n", item.llvm(ty), to.0));
+                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
                         continue;
                     }
                 };
@@ -1667,12 +1687,9 @@ fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
             Some(layout) => {
                 let mut size = 0u64;
                 let mut align = 1u64;
-                let mut members = layout.members().into_iter();
-                if layout.has_tag {
-                    size = 4;
-                    align = 4;
-                }
-                for member in members.by_ref() {
+                // `members()` carries the tag itself for an enum, so it is laid out
+                // here exactly as it is declared, once.
+                for member in layout.members() {
                     let (member_size, member_align) = ty_shape(item, member);
                     align = align.max(member_align.max(1));
                     size = align_up(size, member_align.max(1)) + member_size;

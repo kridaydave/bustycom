@@ -308,14 +308,15 @@ because they are runtime behaviour this layer deliberately does not implement:
   What a vector does *not* get is a drop flag. A vector held by a **local** the body
   never moves has its buffer freed on the way out of the frame, at the end of the
   body and before every `return`; `for x in v` frees its buffer when the loop ends,
-  including a `return` out of the loop body. Three things stay unfreed, each a leak
-  and never a double free: a vector declared inside a loop body or an inner block is
-  freed when the frame returns rather than per iteration; a vector in a **struct
-  field** is never freed, because drops are collected from locals whose own type is
-  a vector and not from the fields inside them; and a local moved on one path and not
-  the other is left to its new owner on every path. None of it is observable on
-  stdout, so the corpus pins the lengths and capacities and the compiler's own tests
-  pin the `free`.
+  including a `return` out of the loop body; and a **move** — `let w = v;`, a
+  by-value argument, a `return` — empties the binding it came from, so the frame
+  cannot free a buffer another binding owns, whether the move is on one path or on
+  an arm of a branch. Two things stay unfreed, each a leak and never a double free: a
+  vector declared inside a loop body or an inner block is freed when the frame
+  returns rather than per iteration, and a vector in a **struct field** is never
+  freed, because drops are collected from locals whose own type is a vector and not
+  from the fields inside them. Neither is observable on stdout, so the corpus pins
+  the lengths and capacities and the compiler's own tests pin the `free`.
   The elements' drop glue is the identity here, and truthfully so: nothing this
   compiler accepts has a destructor yet (no `Box`, no `Drop`, no `String`), so the
   step that will run a vector's element glue is the first statement of the free and
@@ -325,13 +326,19 @@ because they are runtime behaviour this layer deliberately does not implement:
   expressions. `&v` makes a slice, and a slice does not know it points into a
   vector's buffer, so a write to the vector after the borrow has moved that buffer:
   inside a `for` over `&v` the compiler refuses it under rustc's `E0502`
-  (`refusals/vec_write_in_borrowed_loop.rs`), and across a `let` binding it does not
+  (`refusals/vec_write_in_borrowed_loop.rs`), including through a field
+  (`for x in &t.items { t.items.push(..) }`), and across a `let` binding it does not
   — this build has no borrow checker to say how long the slice lives, which is the
   same silent acceptance the array corpus already has one level down.
   A `Vec` reached through a closure capture is read through the environment, so
-  `|| v.len()` answers the vector's own length; a method that would *write* it is
-  refused by name, because a closure here captures by value and growing its copy
-  would leave two vectors over one buffer. Sized as this backend lays a struct out:
+  `|| v.len()` answers the vector's own length (`conformance/corpus/vec/capture_read.rs`);
+  a method that would *write* it is refused by name
+  (`refusals/vec_capture_write.rs`), because the environment holds the vector's
+  three words and this build cannot write an enclosing binding back through it.
+  A **zero-sized element** is refused by name too (`refusals/vec_zero_sized_element.rs`):
+  `std`'s vector of one never allocates and reports a capacity of `usize::MAX`, and
+  this build has no second layout rule for that. Sized as this backend lays a struct
+  out:
   `with_capacity` multiplies by the element's size the way the LLVM struct layout
   computes it, so padding is counted — the same bytes `llc` reserves for one
   element. An allocation the allocator refuses aborts (`handle_alloc_error`'s

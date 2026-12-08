@@ -86,6 +86,11 @@ pub enum Statement {
     /// A `Vec` given up without running element glue — a by-value `for`, whose
     /// every element was moved out before the buffer goes.
     ReleaseVec { base: Place },
+    /// A vector handed from one binding to another: the three words move and the
+    /// place they came from is left empty. A plain copy would leave two owners of
+    /// one buffer, and a frame that drops both frees it twice — which is what a
+    /// `let w = v;` inside a branch did before this existed.
+    MoveVec { from: Place, to: Local },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -360,8 +365,12 @@ impl Builder<'_> {
             }
             match stmt {
                 TStmt::Let { local, init } => {
-                    let value = self.lower_expr(init)?;
-                    self.assign(Local(*local), Rvalue::Use(value));
+                    if let Some(from) = self.vec_place(init) {
+                        self.emit(Statement::MoveVec { from, to: Local(*local) });
+                    } else {
+                        let value = self.lower_expr(init)?;
+                        self.assign(Local(*local), Rvalue::Use(value));
+                    }
                 }
                 TStmt::Expr(expr) => {
                     self.lower_expr(expr)?;
@@ -415,6 +424,20 @@ impl Builder<'_> {
         }
     }
 
+    /// The place a vector expression names, when it names one: the shape a move
+    /// has to move *from* rather than copy. A vector built by a call or a
+    /// constructor is not one — it has no binding to empty.
+    fn vec_place(&self, expr: &TExpr) -> Option<Place> {
+        if !matches!(expr.ty, Ty::Vec { .. }) {
+            return None;
+        }
+        match &expr.kind {
+            TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
+            TExprKind::Read { place } => Some(self.place(place)),
+            _ => None,
+        }
+    }
+
     /// Lower one expression to an operand. Control-flow expressions are lowered
     /// into a temporary and returned as a copy of it.
     fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
@@ -465,7 +488,17 @@ impl Builder<'_> {
             TExprKind::Call { callee, args, .. } => {
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
-                    operands.push(self.lower_expr(arg)?);
+                    // A vector passed by value is moved into the callee: the
+                    // argument leaves the local empty, and whatever the callee does
+                    // with the buffer is the whole ownership.
+                    match self.vec_place(arg) {
+                        Some(from) => {
+                            let temp = self.temp(arg.ty);
+                            self.emit(Statement::MoveVec { from, to: temp });
+                            operands.push(Operand::Copy(temp));
+                        }
+                        None => operands.push(self.lower_expr(arg)?),
+                    }
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
@@ -805,7 +838,16 @@ impl Builder<'_> {
             TExprKind::Return(value) => {
                 let value = match value {
                     None => None,
-                    Some(value) => Some(self.lower_expr(value)?),
+                    // A returned vector leaves its binding empty, so the frame's
+                    // own drop does not free the buffer the caller now owns.
+                    Some(value) => match self.vec_place(value) {
+                        Some(from) => {
+                            let temp = self.temp(value.ty);
+                            self.emit(Statement::MoveVec { from, to: temp });
+                            Some(Operand::Copy(temp))
+                        }
+                        None => Some(self.lower_expr(value)?),
+                    },
                 };
                 self.terminate(Terminator::Return(value));
                 Ok(Operand::Unit)
@@ -1197,6 +1239,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.extend(operand_local(value));
                 }
                 Statement::Clear { base } | Statement::DropVec { base } | Statement::ReleaseVec { base } => read.push(base.local),
+                Statement::MoveVec { from, to } => {
+                    read.push(from.local);
+                    read.push(*to);
+                }
             }
             for local in read {
                 if local.0 >= locals {

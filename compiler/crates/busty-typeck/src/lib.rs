@@ -757,11 +757,12 @@ struct Checker<'a> {
     /// what a sibling block needs: equal depth is not one scope.
     next_scope: usize,
     loops: Vec<LoopInfo>,
-    /// The vectors a live `for` loop is reading through a slice of their buffer.
-    /// Writing one would move the buffer under the loop, which rustc refuses with
-    /// E0502, and this build has no borrow checker to reach the same answer any
-    /// other way.
-    frozen: Vec<LocalId>,
+    /// The vectors a live `for` loop is reading through a slice of their buffer,
+    /// by place: a vector in a local and one reached through a field are the same
+    /// borrow, and writing either moves the buffer under the loop. rustc refuses
+    /// that with E0502, and this build has no borrow checker to reach the same
+    /// answer any other way.
+    frozen: Vec<TPlace>,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
     closure: Option<ClosureBody>,
@@ -1900,6 +1901,14 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                     let inner = self.ty_of(&args[0], span)?;
+                    // A zero-sized element has no byte to point at, and `std`'s
+                    // vector of one never allocates: its capacity is `usize::MAX`
+                    // and no buffer exists. Rather than carry a second layout rule
+                    // for it, the shape is refused by name.
+                    if matches!(inner, Ty::Adt(def) if self.res.layout(def).is_some_and(|layout| layout.is_zst())) {
+                        refusal(self.diags, span, "a vector of the zero-sized type");
+                        return None;
+                    }
                     return match ElemTy::of(inner) {
                         Some(elem) => Some(Ty::Vec { elem }),
                         None => {
@@ -3088,15 +3097,19 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 }
-                // A closure here captures by value, so its environment holds a copy
-                // of the vector's three words: growing it would leave the caller's
-                // vector and the closure's pointing into one buffer twice.
+                // A closure's environment holds the vector's three words — copied
+                // for a by-value capture, pointed at for a by-reference one — and a
+                // method that grows it would write one of the two and leave the
+                // other stale. Reading the words through the environment is fine;
+                // changing them is refused by name rather than emitted wrongly.
                 let mut writer = |checker: &mut Self| -> Result<(), ()> {
                     if captured {
                         refusal(
                             checker.diags,
                             span,
-                            &format!("`{name}` on a vector a closure captured (this build captures by value, so the environment's vector is not the enclosing one)"),
+                            &format!(
+                                "`{name}` on a vector reached through a closure's environment (this build reads the environment's copy of the vector's words but cannot write them back)"
+                            ),
                         );
                         return Err(());
                     }
@@ -3586,9 +3599,18 @@ impl<'a> Checker<'a> {
         let frozen = match &kind {
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
-                    let local = place.local;
-                    match matches!(self.representative(self.locals[local as usize].ty), Ty::Vec { .. }) {
-                        true => Some(local),
+                    let mut ty = self.locals[place.local as usize].ty;
+                    for projection in &place.projections {
+                        let TProjection::Field(index) = projection else { break };
+                        let next = match self.representative(ty) {
+                            Ty::Adt(def) => self.res.layout(def).and_then(|layout| layout.field_ty(*index)),
+                            _ => None,
+                        };
+                        let Some(next) = next else { break };
+                        ty = next;
+                    }
+                    match matches!(self.representative(ty), Ty::Vec { .. }) {
+                        true => Some(place.clone()),
                         false => None,
                     }
                 }
@@ -3596,8 +3618,8 @@ impl<'a> Checker<'a> {
             },
             _ => None,
         };
-        if let Some(local) = frozen {
-            self.frozen.push(local);
+        if let Some(place) = frozen.clone() {
+            self.frozen.push(place);
         }
         // The moves the loop's own iterator made are not back-edge moves: what the
         // loop reads once, before its first turn, cannot be moved a second time by
@@ -4532,18 +4554,6 @@ impl<'a> Checker<'a> {
 
     /// `&mut place`: the same two mutability rules, with the borrow's own wording.
     fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
-        // A vector a live `for` loop is reading through a slice of its buffer
-        // cannot be written: growing it moves the buffer the loop is walking, which
-        // is rustc's E0502 and a read of freed memory here.
-        if self.frozen.contains(&place.local) {
-            let name = self.locals[place.local as usize].name.clone();
-            self.diags.error(
-                Code::BORROW_CONFLICT,
-                span,
-                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
-            );
-            return Err(());
-        }
         let local = &self.locals[place.local as usize];
         // Writability follows the projections the place walks, exactly as
         // `check_place_target` follows them for an assignment: a plain binding is
@@ -4626,6 +4636,20 @@ impl<'a> Checker<'a> {
                 ),
             };
             self.diags.error(code, span, message);
+            return Err(());
+        }
+        // A vector a live `for` loop is reading through a slice of its buffer
+        // cannot be written: growing it moves the buffer the loop is walking, which
+        // is rustc's E0502 and a read of freed memory here. The mutability codes
+        // come first, because a binding that is not `mut` is E0596 whatever it is
+        // being read for — rustc reports the same.
+        if self.frozen.iter().any(|frozen| frozen.local == place.local && frozen.projections == place.projections) {
+            let name = self.locals[place.local as usize].name.clone();
+            self.diags.error(
+                Code::BORROW_CONFLICT,
+                span,
+                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+            );
             return Err(());
         }
         // A borrow is E0596 and an assignment is E0594, as rustc splits them.
