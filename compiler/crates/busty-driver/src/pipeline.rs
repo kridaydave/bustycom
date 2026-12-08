@@ -1358,7 +1358,9 @@ fn refuse_item(item: &ItemTree) -> Option<(Span, String)> {
         | busty_syntax::ItemKind::Mod
         | busty_syntax::ItemKind::Use
         | busty_syntax::ItemKind::MacroDef
-        | busty_syntax::ItemKind::MacroCall => return None,
+        | busty_syntax::ItemKind::MacroCall
+        | busty_syntax::ItemKind::Const
+        | busty_syntax::ItemKind::Static => return None,
         _ => {}
     }
     let what = item.kind.describe();
@@ -1504,6 +1506,18 @@ fn lower(s: &mut Session, items: &[ItemTree]) {
                 if let Some(nested) = &tree.items {
                     lower(s, nested);
                 }
+            }
+            ItemData::Const(constant) => {
+                let name = s.store.intern_str(&constant.name);
+                let def = s.store.add_def(DefRow {
+                    span_lo: item.span.lo,
+                    file: item.span.file,
+                    name,
+                    kind: def_kind::CONST,
+                    sig: 0,
+                    parent: 0,
+                });
+                s.store.push_hir(HirNode { kind: hir_kind::OTHER_ITEM, span: item.span, def });
             }
             ItemData::Use(_) | ItemData::Other | ItemData::Macro(_) => {
                 let def = s.store.add_def(DefRow {
