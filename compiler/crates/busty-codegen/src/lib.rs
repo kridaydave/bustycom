@@ -554,6 +554,9 @@ impl LlvmBackend {
         // signature, because that is what the call passes.
         let mut declares = String::new();
         let mut needs_printf = false;
+        // A panic writes its message to stderr and exits 101: `fputs`, so a message
+        // carrying a `%` is printed rather than read as a format.
+        let mut needs_panic_message = false;
         // The kernel calls this module's bodies make, by libc name.
         let mut needed_libc: Vec<&'static str> = Vec::new();
         // A `bool` printed with `{}` becomes `%s` of one of two constants, so the
@@ -599,6 +602,7 @@ impl LlvmBackend {
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
+                    Callee::Panic(_) => needs_panic_message = true,
                     Callee::Intrinsic(intrinsic) => {
                         for name in os::declarations(*intrinsic) {
                             if !needed_libc.contains(name) {
@@ -666,7 +670,7 @@ impl LlvmBackend {
                         let mut all: Vec<&Operand> = args.iter().collect();
                         match callee {
                             Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
-                            Callee::Println(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
+                            Callee::Println(_) | Callee::Panic(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
                         }
                         all
                     }
@@ -773,6 +777,14 @@ impl LlvmBackend {
         for declaration in intrinsics {
             declares.push_str(&declaration);
         }
+        if needs_panic_message {
+            // A byte writer that does not read a `%` in the message as a
+            // specifier. `@stderr` and `@exit` are declared once, below, for the
+            // runtime checks and for a panic alike: a function that both
+            // bounds-checks and asserts must not declare either of them twice,
+            // because a duplicate declaration is a module `llc` refuses.
+            declares.push_str("declare i32 @fputs(ptr noundef, ptr noundef)\n");
+        }
         // The `Vec` runtime and the formatter's sink both allocate, and two
         // declarations of `malloc` in one module are a redefinition `llc` rejects:
         // the family is declared once, for whichever of the two asked first.
@@ -823,12 +835,16 @@ impl LlvmBackend {
         }
         panics.sort_unstable();
         panics.dedup();
-        if !panics.is_empty() {
+        if !panics.is_empty() || needs_panic_message {
             ir.push_str("@stderr = external global ptr\n");
-            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
+            // The formatter's sink declares its own `exit` when it is in play, and
+            // a duplicate declaration is a module `llc` rejects.
             if !used_intrinsics.contains(&Intrinsic::Exit) {
                 ir.push_str("declare void @exit(i32)\n");
             }
+        }
+        if !panics.is_empty() {
+            ir.push_str("declare i32 @fprintf(ptr, ...)\n");
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }
@@ -1499,6 +1515,24 @@ impl LlvmBackend {
                     Rvalue::Call { callee, args } => {
                         let mut rendered = Vec::with_capacity(args.len());
                         match callee {
+                            // The message is static text: the body's string table
+                            // holds it, and `fputs` writes it to stderr byte for
+                            // byte before the process ends with rustc's status.
+                            Callee::Panic(index) => {
+                                let message = temps.next();
+                                let errors = temps.next();
+                                let written = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{message} = getelementptr inbounds i8, ptr @.str.{index}, i64 0\n"
+                                ));
+                                ir.push_str(&format!("  %{errors} = load ptr, ptr @stderr\n"));
+                                ir.push_str(&format!(
+                                    "  %{written} = call i32 @fputs(ptr noundef %{message}, ptr noundef %{errors})\n"
+                                ));
+                                // The block's own terminator is the `unreachable`
+                                // the MIR put after this statement.
+                                ir.push_str("  call void @exit(i32 101)\n");
+                            }
                             Callee::Println(_) => {
                                 let mut pointer = None;
                                 for arg in args {

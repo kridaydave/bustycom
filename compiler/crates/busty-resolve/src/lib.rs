@@ -336,6 +336,18 @@ pub use busty_store::Intrinsic;
 
 pub struct Resolution {
     pub modules: ModuleTree,
+    /// The `core`/`std` modules this compiler ships, by id: the roots the driver
+    /// splices beside the crate root and every module the floor adds to them — the
+    /// crates it *is*, as opposed to the crate it compiles.
+    ///
+    /// A spliced root carries items of its own, so this is not a list of empty
+    /// modules: `core::fmt` is real source. A name inside one of these modules that
+    /// is missing is a surface this build has not built yet.
+    pub floor: Vec<ModuleId>,
+    /// The floor's roots by the first name a path may start with. The driver
+    /// splices `core` and `std`, so the root recorded here is the spliced module
+    /// and the floor adds only the children it does not have.
+    pub floor_roots: Vec<(String, ModuleId)>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -399,6 +411,36 @@ pub struct Resolution {
 impl Resolution {
     fn module(&self, id: ModuleId) -> &Module {
         &self.modules.modules[id as usize]
+    }
+
+    /// The shipped `core`/`std` root a first path segment names. The crate's own
+    /// module of that name wins, which is why this is only consulted after a
+    /// lookup in the crate has failed.
+    pub fn floor_root(&self, name: &str) -> Option<ModuleId> {
+        self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
+    }
+
+    /// Whether `module` already imports a name `name`.
+    ///
+    /// A spliced library root can provide a module by re-export rather than by
+    /// declaring it — `std` re-exports `core::fmt` — so the floor asks this before
+    /// adding a module of its own there: two definitions of one name in a module is
+    /// rustc's `E0255`, and a floor module must never shadow the real one.
+    fn imports_name(&self, module: ModuleId, name: &str) -> bool {
+        self.module(module).imports.iter().any(|import| {
+            let leaf = &import.leaf;
+            if leaf.glob {
+                return false;
+            }
+            leaf.alias.as_deref().or_else(|| leaf.segments.last().map(String::as_str)) == Some(name)
+        })
+    }
+
+    /// Whether a module is one the compiler ships rather than one the crate
+    /// declares: a name missing inside it is a surface this build has not built
+    /// yet, not a typo in the crate.
+    pub fn is_floor(&self, module: ModuleId) -> bool {
+        self.floor.contains(&module)
     }
 
     /// The module an item was declared in. An item this table does not know (a
@@ -618,16 +660,16 @@ impl Resolution {
             }
             _ => {}
         }
-        // `std` is the crate's own prelude, spliced in at the root, and rustc's
-        // `std` is reachable from every module because it is an extern crate. A
-        // path whose first name is `std` therefore starts at the root wherever it
-        // is written, unless a module here declares a `std` of its own — which
-        // shadows it, exactly as a user's module shadows nothing else rustc has.
-        if consumed == 0 && segments[0] == "std" && self.child(store, module, "std").is_none() {
-            if self.child(store, CRATE_ROOT, "std").is_some() {
-                module = CRATE_ROOT;
+        if consumed == 0 && self.child(store, module, &segments[0]).is_none() {
+            // A first segment that names no module here may name a crate this
+            // compiler ships: `core` and `std` are resolved from the floor rather
+            // than from metadata this build does not read.
+            if let Some(root) = self.floor_root(&segments[0]) {
+                module = root;
+                consumed = 1;
             }
         }
+        let _ = store;
         Ok((module, consumed))
     }
 
@@ -1578,6 +1620,10 @@ fn register_items<'a>(
         let Some(row) = store.defs.get(*def as usize).cloned() else { continue };
         match (&item.data, row.kind) {
             (ItemData::Fn(f), def_kind::FN) => {
+                // An attribute on the function is decided here, once: what remains is
+                // either honoured or reported, so a body's check never refuses a
+                // class of attributes again.
+                if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, diags) {
                 register_name(store, res, module, *def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 if f.name == "main" && module == CRATE_ROOT && res.main.is_none() {
                     res.main = Some(*def);
@@ -1594,13 +1640,17 @@ fn register_items<'a>(
                 // The signature itself is built after the type names exist, because
                 // a parameter may name a struct declared below.
                 pending.push((*def, PendingItem::Fn(f), module));
+                }
             }
             // A struct or an enum named here is a type a body can resolve against,
             // and a unit struct is also a value: `struct Unit;` builds its own
             // value, so both namespaces carry it. A second declaration of either
             // name is rustc's E0428 rather than a silent acceptance.
             (ItemData::Struct(s), def_kind::STRUCT) => {
-                if structure_is_plain(&s.generics, s.where_clause, s.attrs, item.span, diags) {
+                let shape = Shape::Struct { fields: s.fields.len() };
+                if judge_attrs(&s.attrs, shape, item.span, &s.name, diags)
+                    && structure_is_plain(&s.generics, s.where_clause, item.span, diags)
+                {
                     register_type_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
                     if s.style == FieldsStyle::Unit {
                         register_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
@@ -1615,15 +1665,16 @@ fn register_items<'a>(
                 // "an attribute" would send a reader looking for the wrong thing.
                 if e.derives > 0 {
                     refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
-                } else if structure_is_plain(&e.generics, e.where_clause, e.attrs, item.span, diags) {
+                } else if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
+                    && structure_is_plain(&e.generics, e.where_clause, item.span, diags)
+                {
                     register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
                     res.enum_variants.push((*def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
                     pending.push((*def, PendingItem::Enum(e), module));
                 }
             }
             (ItemData::Trait(t), _) => {
-                if t.attrs > 0 {
-                    refusal(diags, item.span, "an attribute on a `trait` declaration");
+                if !judge_attrs(&t.attrs, Shape::Trait, item.span, &t.name, diags) {
                 } else if !t.generics.params.is_empty() {
                     refusal(diags, item.span, "a generic `trait` declaration (a trait parameter besides `Self`)");
                 } else if let Some(text) = &t.generics.unsupported {
@@ -1644,17 +1695,20 @@ fn register_items<'a>(
             // A module-level `const`/`static` is a name in the value namespace,
             // and its declared type is read once every type exists.
             (ItemData::Const(c), def_kind::CONST) => {
-                if c.mutable {
-                    refusal(diags, item.span, "a `static mut` (only an immutable `static` is a value here)");
-                } else if c.value.is_none() {
-                    diags.error(
-                        Code::NOT_BUILT,
-                        item.span,
-                        format!("the constant `{}` has no value", c.name),
-                    );
-                } else {
-                    register_name(store, res, module, *def, &c.name, &c.visibility, item.span, diags);
-                    pending.push((*def, PendingItem::Const(c), module));
+                // A constant's attributes are judged like any other item's: now
+                // that a `const`/`static` is registered, an attribute that decides
+                // how the program is built (`#[global_allocator]`) is named here
+                // rather than dropped because the item's own shape lost the list.
+                // An attribute that refuses the item means it does not exist.
+                if judge_attrs(&c.attrs, Shape::Item, item.span, &c.name, diags) {
+                    if c.mutable {
+                        refusal(diags, item.span, "a `static mut` (only an immutable `static` is a value here)");
+                    } else if c.value.is_none() {
+                        diags.error(Code::NOT_BUILT, item.span, format!("the constant `{}` has no value", c.name));
+                    } else {
+                        register_name(store, res, module, *def, &c.name, &c.visibility, item.span, diags);
+                        pending.push((*def, PendingItem::Const(c), module));
+                    }
                 }
             }
             (ItemData::Impl(tree), def_kind::IMPL) => {
@@ -1687,11 +1741,17 @@ fn register_items<'a>(
                         .imports
                         .push(Import { vis: tree.visibility.clone(), leaf: leaf.clone() });
                 }
-                if tree.attrs > 0 {
-                    refusal(diags, item.span, "an attribute on a `use` declaration");
+                judge_attrs(&tree.attrs, Shape::Use, item.span, "use", diags);
+            }
+            _ => {
+                // An item of a shape this build does not register is refused
+                // elsewhere by name; its *attributes* are judged here, so an
+                // attribute that decides something (`#[global_allocator]` on a
+                // `static`) is named rather than lost in the item's own refusal.
+                if judge_attrs(&item.attrs, Shape::Item, item.span, "", diags) {
+                    register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags);
                 }
             }
-            _ => register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags),
         }
         // The method rows that follow an `impl` block's own row are this item's,
         // so the walk steps over them here; `register_impl` finds them by parent.
@@ -1716,10 +1776,7 @@ fn register_module(
     span: Span,
     diags: &mut Diags,
 ) -> Option<ModuleId> {
-    if tree.attrs > 0 {
-        // `#[cfg]` decides whether the module exists at all and `#[path]` moves
-        // the file it names; dropping either would compile a different crate.
-        refusal(diags, span, "an attribute on a `mod` item");
+    if !judge_attrs(&tree.attrs, Shape::Mod, span, &tree.name, diags) {
         return None;
     }
     if !visibility_is_plain(res, &tree.visibility, parent, span, diags) {
@@ -1763,6 +1820,102 @@ fn register_module(
         imported: false,
     });
     Some(id)
+}
+
+/// The modules of `core` this build ships as a floor.
+///
+/// This build resolves its own crate and reads no dependency's metadata, so a
+/// `use core::…` cannot be answered from a real crate. What it *can* answer is
+/// what the compiler itself implements, and the surface is named here one module
+/// at a time: a module in this list is a path a crate may import, and its items
+/// exist once the phase that implements them registers them (the driver's
+/// `core::fmt` floor is the first). `handoffs/std-inventory/std-inventory.md`
+/// counts what the target tree actually reaches for.
+///
+/// A crate that declares its own `core` module shadows this table, the way a
+/// crate's own `Vec` shadows the builtin.
+const CORE_FLOOR: &[&str] = &[
+    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "convert", "ffi", "fmt",
+    "hash", "hint", "iter", "marker", "mem", "num", "ops", "option", "ptr", "result", "slice", "str", "string",
+    "sync", "task", "vec",
+];
+
+/// The modules of `std` this build ships. `std` re-exports every `core` module
+/// and adds the host surface, so the list is `core`'s plus the rest — but each
+/// name is still a module of its own here, because this build has no re-export of
+/// a whole module to give it.
+const STD_FLOOR: &[&str] = &[
+    "any", "alloc", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp", "collections", "convert",
+    "env", "error", "ffi", "fmt", "fs", "hash", "hint", "io", "iter", "marker", "mem", "net", "num", "ops", "os",
+    "option", "panic", "path", "prelude", "process", "ptr", "result", "slice", "str", "string", "sync", "task",
+    "thread", "time", "vec",
+];
+
+/// Register the shipped `core` and `std` modules.
+///
+/// They hang off the crate root as *parents* without being entries in its
+/// children: a path whose first segment names no module in this crate falls back
+/// to them, so `mod core` in the crate being compiled still means the crate's own
+/// module, and `use core::fmt;` in that crate still means the shipped floor when
+/// there is no such module. Nothing here claims an item: a floor module with no
+/// items answers `use core::mem;` and refuses `core::mem::size_of` by name.
+fn register_floor(store: &mut Store, res: &mut Resolution) {
+    for (root_name, children) in [("core", CORE_FLOOR), ("std", STD_FLOOR)] {
+        // A crate's own module of that name (the driver splices one beside the crate
+        // root) is the one a path here means: the floor then only adds the modules
+        // it does not have, so a real `core::fmt` is never shadowed by an empty one.
+        let existing = res
+            .module(CRATE_ROOT)
+            .children
+            .iter()
+            .find(|child| res.modules.modules[child.module as usize].name == root_name)
+            .map(|child| child.module);
+        let root = match existing {
+            // The driver splices `core` and `std` beside the crate root, so the
+            // root that is already there *is* the shipped one — a crate cannot
+            // declare one of its own, because that name is taken (rustc's
+            // `E0428`). It is a floor root for the same reason a created one is:
+            // a name inside it that this build has not built is a surface it
+            // still owes the crate, not a name the crate mistyped.
+            Some(root) => {
+                res.floor.push(root);
+                root
+            }
+            None => {
+                let root = push_floor_module(res, CRATE_ROOT, root_name);
+                res.floor.push(root);
+                root
+            }
+        };
+        for name in children {
+            if res.child(store, root, name).is_some() || res.imports_name(root, name) {
+                continue;
+            }
+            let child = push_floor_module(res, root, name);
+            res.floor.push(child);
+            res.modules.modules[root as usize].children.push(Child {
+                name: store.intern_str(name),
+                module: child,
+                vis: Vis::Public,
+                imported: false,
+            });
+        }
+        res.floor_roots.push((root_name.to_owned(), root));
+    }
+}
+
+fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> ModuleId {
+    let id = res.modules.modules.len() as ModuleId;
+    res.modules.modules.push(Module {
+        def: None,
+        parent: Some(parent),
+        name: name.to_owned(),
+        values: Vec::new(),
+        types: Vec::new(),
+        children: Vec::new(),
+        imports: Vec::new(),
+    });
+    id
 }
 
 fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
@@ -1990,16 +2143,28 @@ fn resolve_leaf(
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
-    // A name under `std` that this build does not declare: the library here is the
-    // prelude's own (`io`, `fs`, `str`, `result`, `option`), and rustc would
-    // resolve the rest from a sysroot this build reads nothing of. Refused by name
-    // rather than reported unresolved, which would claim rustc refuses a program
-    // it accepts.
+    if res.is_floor(module) {
+        // The module is one this compiler ships and the item is one it has not
+        // built: refused by name, so the next crate's first blocker says which
+        // item the compiler is missing rather than "unresolved import".
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "an import of `{}` is not implemented in this build: `{}` ships as a module and nothing in it is built yet",
+                written.join("::"),
+                res.module_name(module)
+            ),
+        });
+    }
+    // A name under `std` that this build does not declare at all: the library here
+    // is the prelude's own plus the floor's modules, and rustc would resolve the
+    // rest from a sysroot this build reads nothing of. Refused by name rather than
+    // reported unresolved, which would claim rustc refuses a program it accepts.
     if written.len() > 1 && written[0] == "std" {
         return Err(PathError {
             code: Code::UNSUPPORTED,
             message: format!(
-                "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                "a `std` path this build does not declare is not implemented in this build: `{}`",
                 written.join("::")
             ),
         });
@@ -2061,6 +2226,19 @@ fn leaf_modules(
                     ),
                 });
             }
+            // A path that runs into a shipped module is a surface this build has
+            // not built yet, not a name the crate mistyped: said so by the full
+            // path rather than as an unresolved import rustc would accept.
+            None if res.is_floor(module) => {
+                return Err(PathError {
+                    code: Code::UNSUPPORTED,
+                    message: format!(
+                        "an import of `{}` is not implemented in this build: `{}` ships as a module and its items are not built yet",
+                        written.join("::"),
+                        res.module_name(module)
+                    ),
+                })
+            }
             None => {
                 // A name under `std` that this build does not declare: the
                 // library's surface here is the prelude's own (`io`, `fs`, `str`,
@@ -2072,7 +2250,7 @@ fn leaf_modules(
                     return Err(PathError {
                         code: Code::UNSUPPORTED,
                         message: format!(
-                            "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                            "a `std` path this build does not declare is not implemented in this build: `{}`",
                             written.join("::")
                         ),
                     });
@@ -2289,6 +2467,193 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// The item kind an attribute sits on. `#[repr]` is the one attribute whose answer
+/// depends on it: a struct's layout is the backend's field order, which is C's,
+/// while an enum here is a tag and a payload, which is not any `repr` rustc writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Fn,
+    Struct { fields: usize },
+    Enum,
+    Trait,
+    Impl,
+    Mod,
+    Use,
+    /// An item without one of the shapes above: a `static`, a `macro_rules!`, a
+    /// `type`. Its attributes are judged like any other item's, so none of them is
+    /// dropped without a verdict.
+    Item,
+}
+
+impl Shape {
+    fn describe(self) -> &'static str {
+        match self {
+            Shape::Fn => "a function",
+            Shape::Struct { .. } => "a struct",
+            Shape::Enum => "an enum",
+            Shape::Trait => "a trait",
+            Shape::Impl => "an `impl` block",
+            Shape::Mod => "a `mod` item",
+            Shape::Use => "a `use` declaration",
+            Shape::Item => "this item",
+        }
+    }
+}
+
+/// What this build does with one attribute. The rule is what the attribute
+/// *decides*, not what it is called:
+///
+/// - an attribute that decides what the program means is **honoured** when this
+///   build already is that thing (`#[repr(C)]` on a struct: the backend lays
+///   fields out in declaration order with their natural alignment), and
+///   **refused by name** when it is not;
+/// - an attribute that decides diagnostics, a lint level, a formatter's mind or a
+///   codegen hint decides nothing a single-crate build observes, so it is
+///   **accepted and said out loud** rather than dropped silently;
+/// - an attribute this build has never heard of is **refused by name**, because an
+///   attribute nobody classified is exactly the class refusal that used to stop
+///   every crate at its first `#[inline]` — and dropping one would compile a
+///   program the source did not write.
+enum Verdict {
+    Honoured,
+    Ignored(&'static str),
+    Refused(&'static str),
+}
+
+fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
+    let path = attr.path.as_str();
+    // A lint tool's own attribute (`#[clippy::has_significant_drop]`) and a
+    // formatter's (`#[rustfmt::skip]`) are instructions to that tool.
+    if path.starts_with("rustfmt::") {
+        return Verdict::Ignored("it is a formatter instruction");
+    }
+    if path.starts_with("clippy::") {
+        return Verdict::Ignored("it is a lint tool's own annotation");
+    }
+    match path {
+        // The crate's own lints: this build has none, so a level changes no
+        // diagnostic.
+        "allow" | "warn" | "deny" | "forbid" | "expect" => {
+            Verdict::Ignored("this build does not implement lint levels")
+        }
+        // Codegen hints. Each function is its own object in this build and the
+        // linker does not inline across them, so nothing here observes inlining,
+        // code placement or a caller location.
+        "inline" => Verdict::Ignored("this build emits one object per function, so inlining is not a decision it makes"),
+        "cold" => Verdict::Ignored("this build does not profile or lay out code sections"),
+        "track_caller" => Verdict::Ignored("this build's panics carry no caller location"),
+        // Diagnostic-only annotations.
+        "deprecated" | "must_use" | "diagnostic" => Verdict::Ignored("this build emits no lint or use-site warning"),
+        // Test metadata: a test harness is not part of this build, and rustc
+        // ignores a `#[test]` function in a build that does not run one.
+        "test" | "bench" | "ignore" | "should_panic" => Verdict::Ignored("this build compiles no test harness"),
+        // A crate-export annotation: one crate is compiled, and nothing outside it
+        // reads the attribute.
+        "macro_export" | "automatically_derived" | "non_exhaustive" | "doc"
+        | "allow_internal_unstable" | "rustc_std_internal_symbol" | "rustc_builtin_macro" => {
+            Verdict::Ignored("it decides nothing when one crate is compiled on its own")
+        }
+        // Layout. A struct's LLVM type here is `{ fields in declaration order }`
+        // with each field's natural alignment, which is `#[repr(C)]`'s layout; a
+        // one-field struct's layout is its field, which is `#[repr(transparent)]`'s.
+        "repr" => {
+            let terms: Vec<&str> = attr.args.split(',').map(str::trim).collect();
+            match shape {
+                Shape::Struct { fields } => {
+                    // `align(N)` is a promise about the address a value is placed
+                    // at, and nothing in this language observes an address's
+                    // alignment (there is no `align_of`, no FFI and no `transmute`),
+                    // so it is accepted and said out loud like any other hint.
+                    // `packed` is not: it promises field *offsets*, which is the
+                    // layout the backend writes.
+                    let mut aligned = false;
+                    for term in &terms {
+                        match *term {
+                            "C" => {}
+                            "transparent" if fields == 1 => {}
+                            "transparent" => {
+                                return Verdict::Refused("a `#[repr(transparent)]` on a struct that does not have exactly one field")
+                            }
+                            // The argument tokens are spaced (`align (8)`), so the
+                            // term is matched on its name and its parentheses, not
+                            // on a spelling nobody writes.
+                            _ if term.starts_with("align") && term.ends_with(')') => aligned = true,
+                            _ => {
+                                return Verdict::Refused(
+                                    "this layout: a struct's fields are laid out in declaration order with their natural alignment, so a packed field would be a different type",
+                                )
+                            }
+                        }
+                    }
+                    match aligned {
+                        true => Verdict::Ignored(
+                            "this build lays fields out with their natural alignment and nothing here observes an address's alignment",
+                        ),
+                        false => Verdict::Honoured,
+                    }
+                }
+                _ => Verdict::Refused("a `#[repr]` on this item: this build sets enum and function layout itself"),
+            }
+        }
+        // A symbol, a section, a linker name or a global allocator decides how the
+        // program is built and linked, not what it means: this build names and
+        // places its own symbols and has one allocator.
+        "no_mangle" | "export_name" | "link_section" | "link_name" | "global_allocator" | "panic_handler"
+        | "used" | "start" | "thread_local" | "target_feature" | "instruction_set" | "naked" => {
+            Verdict::Refused("a symbol, section, allocator or target feature: this build names its own symbols")
+        }
+        // Internal plumbing a compiler reads about itself.
+        "lang" | "fundamental" | "marker" | "may_dangle" | "rustc_layout_scalar_valid_range_start"
+        | "rustc_layout_scalar_valid_range_end" | "prelude_import" | "automatically_derived_" => {
+            Verdict::Refused("a compiler-internal attribute")
+        }
+        "path" => Verdict::Refused("it moves the file a module is read from, and this build looks beside the module"),
+        "macro_use" => Verdict::Refused(
+            "it decides which macros a module brings into the scope above it, and this build's `macro_rules!` scope is the file that wrote the definition",
+        ),
+        "cfg" | "cfg_attr" => Verdict::Refused(
+            "a `#[cfg]`/`#[cfg_attr]` this build could not read, so it cannot decide whether the item exists",
+        ),
+        _ => Verdict::Refused("an attribute this build has not classified"),
+    }
+}
+
+/// Decide every attribute on one item, and say what was decided: `false` when one
+/// is refused, which stops the item from being registered.
+///
+/// This is the one place item attributes are judged, so no item kind can keep a
+/// blanket refusal of its own and no accepted attribute can be dropped in silence:
+/// an ignored one is reported as a warning naming what it decided that this build
+/// does not.
+fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str, diags: &mut Diags) -> bool {
+    let mut accepted = true;
+    // An item with no name to quote (a `static`, a `macro_rules!`) is named by its
+    // shape alone, so the message reads `on this item` rather than `on this item ``.
+    let subject = match name.is_empty() {
+        true => shape.describe().to_owned(),
+        false => format!("{} `{}`", shape.describe(), name),
+    };
+    for attr in &attrs.list {
+        match classify(attr, shape) {
+            Verdict::Honoured => {}
+            Verdict::Ignored(reason) => diags.push(busty_diag::Diagnostic::warning(
+                None,
+                span,
+                format!("{} on {subject} is accepted and not applied: {}", attr.describe(), reason),
+            )),
+            Verdict::Refused(reason) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    span,
+                    format!("{} on {subject} is not implemented in this build: {}", attr.describe(), reason),
+                );
+                accepted = false;
+            }
+        }
+    }
+    accepted
+}
+
 /// The generic parameters of one item, in the flat parameter space a
 /// [`Ty::Param`] index is written in: an impl's parameters followed by the
 /// method's own, and `Self` first for a trait.
@@ -2317,6 +2682,8 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             children: Vec::new(),
             imports: Vec::new(),
         }] },
+        floor: Vec::new(),
+        floor_roots: Vec::new(),
         main: None,
         sigs: Vec::new(),
         adts: Vec::new(),
@@ -2385,6 +2752,11 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     let mut impls: Vec<(DefId, &ImplTree, Span)> = Vec::new();
     let mut def: DefId = 0;
     register_items(store, &mut res, &root.items, CRATE_ROOT, &mut def, &mut pending, &mut impls, diags);
+    // After the items, because a `core` module the crate (or the driver's prelude)
+    // declared is the one a path means: the floor adds the modules it lacks rather
+    // than standing beside it. Before the imports, because a `use core::…` is what
+    // reads it.
+    register_floor(store, &mut res);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.
@@ -2605,7 +2977,6 @@ enum PendingItem<'a> {
 fn structure_is_plain(
     generics: &busty_syntax::GenericsTree,
     where_clause: bool,
-    attrs: usize,
     span: Span,
     diags: &mut Diags,
 ) -> bool {
@@ -2615,10 +2986,6 @@ fn structure_is_plain(
     }
     if where_clause {
         refusal(diags, span, "a `where` clause");
-        return false;
-    }
-    if attrs > 0 {
-        refusal(diags, span, "an attribute on a `struct`/`enum` declaration");
         return false;
     }
     true
@@ -3652,8 +4019,7 @@ fn register_impl(
     span: Span,
     diags: &mut Diags,
 ) {
-    if tree.attrs > 0 {
-        refusal(diags, span, "an attribute on an `impl` block");
+    if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", diags) {
         return;
     }
     if let Some(text) = &tree.generics.unsupported {

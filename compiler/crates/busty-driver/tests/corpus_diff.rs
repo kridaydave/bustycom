@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds thirty-four programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds thirty-five programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -99,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 38, "the corpus is thirty-eight programs: {names:?}");
+    assert_eq!(names.len(), 39, "the corpus is thirty-nine programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -209,7 +209,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 148, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 150, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();

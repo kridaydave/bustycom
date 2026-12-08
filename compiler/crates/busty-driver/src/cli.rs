@@ -326,33 +326,14 @@ impl Invocation {
     }
 
     pub fn cfg_lines(&self) -> Vec<String> {
-        let (arch, os, env) = host_cfg();
-        let mut out = vec![
-            format!("target_arch=\"{arch}\""),
-            format!("target_os=\"{os}\""),
-            format!("target_env=\"{env}\""),
-            "target_abi=\"\"".to_owned(),
-            "target_vendor=\"unknown\"".to_owned(),
-            "target_family=\"unix\"".to_owned(),
-            "target_pointer_width=\"64\"".to_owned(),
-            "target_endian=\"little\"".to_owned(),
-            "debug_assertions".to_owned(),
-            "panic=\"unwind\"".to_owned(),
-            "unix".to_owned(),
-        ];
+        // The same table a `#[cfg]` is evaluated against, so `--print cfg` and the
+        // compiler's own reading of a predicate cannot describe two builds.
+        let mut out = busty_syntax::host_cfg_lines();
         // rustc sets this only for a `--crate-type proc-macro` build, and cargo's
         // probe asks for one; a bin build that reported it would tell a build
         // script something rustc would not.
         if self.crate_types.iter().any(|t| matches!(t, CrateType::ProcMacro)) {
             out.push("proc_macro".to_owned());
-        }
-        // The baseline x86-64 feature set rustc reports, and the atomics widths it
-        // promises: a build script probing either would otherwise see nothing.
-        if arch == "x86_64" {
-            out.extend(["target_feature=\"fxsr\"", "target_feature=\"sse\"", "target_feature=\"sse2\""].map(str::to_owned));
-            out.extend(
-                ["16", "32", "64", "8", "ptr"].map(|w| format!("target_has_atomic=\"{w}\"")),
-            );
         }
         // `--cfg` adds to what this crate is built with, and rustc echoes it here:
         // a build script that asks the compiler what it was told would otherwise see
@@ -364,32 +345,6 @@ impl Invocation {
     }
 }
 
-fn host_cfg() -> (&'static str, &'static str, &'static str) {
-    const ARCH: &str = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "unknown"
-    };
-    const OS: &str = if cfg!(target_os = "linux") {
-        "linux"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "unknown"
-    };
-    const ENV: &str = if cfg!(target_env = "gnu") {
-        "gnu"
-    } else if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_env = "msvc") {
-        "msvc"
-    } else {
-        ""
-    };
-    (ARCH, OS, ENV)
-}
 
 /// Why the arguments were refused. rustc exits 1 on a bad argument, and so does
 /// this: cargo treats any non-zero exit that is not a diagnostic as a broken
