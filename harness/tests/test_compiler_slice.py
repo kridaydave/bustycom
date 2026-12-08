@@ -236,11 +236,14 @@ class SliceBlockTest(unittest.TestCase):
         self.assertEqual(lowered["hir"], 2, "the item and its statement are two HIR rows")
         for stamp in artifact["stamps"][PHASES.index("lower"):]:
             self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
-        # The prelude is declarations: its defs and HIR rows are real and its bodies
-        # are not, because the item pass skips them and no program can call one.
+        # The prelude's rows are real: its declarations and, since `std::sync`
+        # arrived, its bodies too — `Arc::clone` is an atomic add and
+        # `Option::is_none` is a `match`, so they are programs like any other. What
+        # keeps a stub out of a build is the work list, not the store: a body no
+        # crate reaches is never checked and never emitted.
         self.assertGreater(prelude_count(artifact, "defs"), 1, "the prelude's own defs")
         self.assertGreater(prelude_count(artifact, "hir"), 1, "the prelude's own HIR rows")
-        self.assertEqual(prelude_count(artifact, "bodies"), 0, "the prelude's bodies are never lowered")
+        self.assertGreater(prelude_count(artifact, "bodies"), 1, "the prelude's own bodies")
 
     def test_an_artifact_override_is_the_file_the_check_reads(self):
         """`--artifact name=PATH` names one subject's file, and it is read.

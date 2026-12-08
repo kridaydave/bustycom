@@ -131,3 +131,19 @@ path = "src/bin/p32_io_fs.rs"
 [[bin]]
 name = "p33_fmt"
 path = "src/bin/p33_fmt.rs"
+
+[[bin]]
+name = "sync_atomic"
+path = "src/bin/sync_atomic.rs"
+
+[[bin]]
+name = "sync_arc"
+path = "src/bin/sync_arc.rs"
+
+[[bin]]
+name = "sync_mutex"
+path = "src/bin/sync_mutex.rs"
+
+[[bin]]
+name = "sync_oncelock"
+path = "src/bin/sync_oncelock.rs"

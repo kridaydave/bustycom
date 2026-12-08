@@ -10,6 +10,30 @@
 
 use busty_span::{BytePos, FileId, Footprint, Span};
 
+/// What a standard library type is, for the phases that have to treat one as more
+/// than a struct: a dereference to look through, an allocation to release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuiltinKind {
+    Ordering,
+    Arc,
+    Mutex,
+    MutexGuard,
+    OnceLock,
+    PoisonError,
+    Result,
+    Option,
+}
+
+/// One standard library type, template or instantiation. An instance carries the
+/// arguments it was built with, because `Arc<Point>` is a different value from
+/// `Arc<i64>` and codegen has to know which one it is looking at.
+#[derive(Clone, Debug)]
+pub struct BuiltinAdt {
+    pub def: DefId,
+    pub kind: BuiltinKind,
+    pub args: Vec<Ty>,
+}
+
 pub type DefId = u32;
 pub type HirId = u32;
 pub type BodyId = u32;

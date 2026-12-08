@@ -43,6 +43,7 @@ use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
 use busty_span::{FileId, Footprint, Span};
 use busty_store::{
+    BuiltinAdt, BuiltinKind,
     def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, ElemTy, FieldDef, FieldVis, FnSig, ImplRow,
     Store, StrId, Ty,
     TyData, TyId, TyKind, VariantDef, VariantLayout,
@@ -332,20 +333,57 @@ pub struct InstRow {
     pub args: Vec<Ty>,
 }
 
-/// The items of the shipped `core::fmt` floor, found once after registration.
-/// Type checking reads it to dispatch a `{}`/`{:?}` to the right impl or the right
-/// intrinsic, and to tell a `fmt::Result` from every other `Result`.
+/// The standard library items this build compiles natively, located by the path
+/// the prelude declares them at. Filled once resolution is complete; every slot is
+/// `None` for a crate built without the prelude, which is what a unit test that
+/// builds one item at a time sees.
+///
+/// Two floors live here and they are not the same library. `fmt`, `formatter`,
+/// `string`, `result` (that is `core::fmt::Result`), `error`, `display`, `debug`
+/// and `methods` are the shipped `core::fmt` a `{}` or a `{:?}` dispatches to;
+/// `ordering`, `arc`, `mutex`, `mutex_guard`, `once_lock`, `std_result`, `option`
+/// and `poison_error` are the `std::sync` surface the prelude declares. A name in
+/// both — `result` above all — keeps the two apart in the one struct.
 #[derive(Clone, Debug, Default)]
 pub struct Builtins {
+    /// `core::fmt` itself: the module a `format` call is driven through.
     pub fmt: Option<ModuleId>,
     pub formatter: Option<DefId>,
     pub string: Option<DefId>,
+    /// `core::fmt::Result`.
     pub result: Option<DefId>,
     pub error: Option<DefId>,
     pub display: Option<DefId>,
     pub debug: Option<DefId>,
     /// The prelude methods the compiler lowers, by def.
     pub methods: HashMap<DefId, Intrinsic>,
+    /// `std::sync::atomic::Ordering`.
+    pub ordering: Option<DefId>,
+    /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `OnceLock`.
+    pub arc: Option<DefId>,
+    pub mutex: Option<DefId>,
+    pub mutex_guard: Option<DefId>,
+    pub once_lock: Option<DefId>,
+    /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
+    pub std_result: Option<DefId>,
+    pub option: Option<DefId>,
+    pub poison_error: Option<DefId>,
+}
+
+impl Builtins {
+    /// The template defs, paired with what each one is.
+    pub fn templates(&self) -> [(Option<DefId>, BuiltinKind); 8] {
+        [
+            (self.ordering, BuiltinKind::Ordering),
+            (self.arc, BuiltinKind::Arc),
+            (self.mutex, BuiltinKind::Mutex),
+            (self.mutex_guard, BuiltinKind::MutexGuard),
+            (self.once_lock, BuiltinKind::OnceLock),
+            (self.std_result, BuiltinKind::Result),
+            (self.option, BuiltinKind::Option),
+            (self.poison_error, BuiltinKind::PoisonError),
+        ]
+    }
 }
 
 pub use busty_store::Intrinsic;
@@ -433,9 +471,56 @@ pub struct Resolution {
     /// The template whose instantiation turned out to be infinitely deep, once one
     /// has: the type a caller reports as `E0072`.
     pub infinite: Option<DefId>,
+    /// The standard library items this build implements itself, by the path the
+    /// prelude declares them at.
+    pub builtin: Builtins,
 }
 
 impl Resolution {
+    /// What standard library type a def names, template or instantiation. The
+    /// answer is read from the instantiation table rather than stored, because an
+    /// `Arc<Point>` comes into existence while a body is being checked and a table
+    /// written before that would not have it.
+    pub fn builtin_kind(&self, def: DefId) -> Option<(BuiltinKind, Vec<Ty>)> {
+        let (template, args) = match self.instance(def) {
+            Some(row) => (row.template, row.args.clone()),
+            None => (def, Vec::new()),
+        };
+        let (_, kind) = self.builtins.templates().into_iter().find(|(id, _)| *id == Some(template))?;
+        Some((kind, args))
+    }
+
+    /// The argument a smart pointer is of: `Arc<Point>` and `MutexGuard<i64>`
+    /// answer with it, everything else with `None`.
+    pub fn builtin_argument(&self, def: DefId) -> Option<Ty> {
+        match self.builtin_kind(def) {
+            Some((BuiltinKind::Arc | BuiltinKind::MutexGuard, args)) => args.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of this def owns an allocation that dropping it releases.
+    pub fn builtin_is_released(&self, def: DefId) -> bool {
+        matches!(self.builtin_kind(def), Some((BuiltinKind::Arc, _)))
+    }
+
+    /// Every standard library type this crate names, template and instantiation.
+    pub fn builtin_adts(&self) -> Vec<BuiltinAdt> {
+        let mut out = Vec::new();
+        for (def, kind) in self.builtins.templates() {
+            if let Some(def) = def {
+                out.push(BuiltinAdt { def, kind, args: Vec::new() });
+            }
+        }
+        let templates = self.builtins.templates();
+        for row in &self.instances {
+            if let Some((_, kind)) = templates.iter().find(|(id, _)| *id == Some(row.template)) {
+                out.push(BuiltinAdt { def: row.def, kind: *kind, args: row.args.clone() });
+            }
+        }
+        out
+    }
+
     fn module(&self, id: ModuleId) -> &Module {
         &self.modules.modules[id as usize]
     }
@@ -1004,7 +1089,7 @@ impl Resolution {
     /// becomes its argument and an applied type keeps its arguments substituted, so
     /// `Pair<T>`'s fields read as `Pair<i32>`'s fields while the arguments may
     /// still be open. This is the type a body is checked in.
-    pub fn subst_shape(&mut self, ty: Ty, args: &[Ty]) -> Ty {
+    pub fn subst_shape(&mut self, store: &mut Store, ty: Ty, args: &[Ty]) -> Ty {
         if args.is_empty() {
             return ty;
         }
@@ -1012,21 +1097,21 @@ impl Resolution {
             Ty::Param(index) => args.get(index as usize).copied().unwrap_or(ty),
             Ty::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
-                    let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(*arg, args)).collect();
+                    let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     self.app(row.template, mapped)
                 }
                 None => ty,
             },
             Ty::App(id) => match self.apps.get(id as usize).cloned() {
                 Some((def, app_args)) => {
-                    let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(*arg, args)).collect();
+                    let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     self.app(def, mapped)
                 }
                 None => ty,
             },
             Ty::Ref { def, mutable } => match self.instance(def).cloned() {
                 Some(row) => {
-                    let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(*arg, args)).collect();
+                    let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     match self.app(row.template, mapped) {
                         Ty::Adt(def) => Ty::Ref { def, mutable },
                         Ty::App(id) => Ty::AppRef { app: id, mutable },
@@ -1044,16 +1129,32 @@ impl Resolution {
             },
             Ty::AppRef { app, mutable } => match self.apps.get(app as usize).cloned() {
                 Some((def, app_args)) => {
-                    let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(*arg, args)).collect();
+                    let mapped: Vec<Ty> = app_args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
                     Ty::AppRef { app: self.app_id(def, mapped), mutable }
                 }
                 None => ty,
             },
-            // A pointer signature is interned, and interning needs the store this
-            // shape pass does not have. A generic *signature* over a parameter is
-            // substituted by `subst_ty` on the closed instantiation, which is the
-            // only place a call through the pointer is checked.
-            Ty::FnPtr(_) => ty,
+            // The address a standard library smart pointer holds: the pointee is
+            // the type argument, so `OnceLock<Config>`'s `get` returns an address of
+            // `Config` once it is checked at that instantiation.
+            Ty::Ptr(pointee) => match store.pointees.get(pointee as usize).copied() {
+                Some(target) => {
+                    let mapped = self.subst_shape(store, target, args);
+                    Ty::Ptr(store.intern_pointee(mapped))
+                }
+                None => ty,
+            },
+            // A signature over a parameter is a different signature once the
+            // parameter has one: `fn() -> T` under `T = Config` is `fn() -> Config`,
+            // which is what `OnceLock::get_or_init` is called with.
+            Ty::FnPtr(id) => match store.fn_ptrs.get(id as usize).cloned() {
+                Some(sig) => {
+                    let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
+                    let ret = self.subst_shape(store, sig.ret, args);
+                    Ty::FnPtr(store.intern_fn_ptr(FnSig { params, ret }))
+                }
+                None => ty,
+            },
             other => other,
         }
     }
@@ -1375,6 +1476,31 @@ impl Resolution {
                 }
                 None => Some(ty),
             },
+            // An open application substitutes its arguments and re-interns: a
+            // generic method's return type is `Option<__ptr<T>>` in the template, and
+            // the row that survives instantiation is `Option<__ptr<Config>>`.
+            Ty::App(id) => {
+                let (def, open) = self.apps.get(id as usize)?.clone();
+                let mapped = self.subst_all(store, &open, args)?;
+                Some(self.app(def, mapped))
+            }
+            Ty::AppRef { app, mutable } => {
+                let (def, open) = self.apps.get(app as usize)?.clone();
+                let mapped = self.subst_all(store, &open, args)?;
+                match self.app(def, mapped) {
+                    Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
+                    Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
+                    other => Some(other),
+                }
+            }
+            // An address is of its pointee: `__ptr<T>` under an instantiation is the
+            // address of the argument, which is what turns `Arc<T>`'s one word into
+            // a word pointing at a `Point`.
+            Ty::Ptr(pointee) => {
+                let target = *store.pointees.get(pointee as usize)?;
+                let mapped = self.subst_ty(store, target, args)?;
+                Some(Ty::Ptr(store.intern_pointee(mapped)))
+            }
             // A reference to a parameter is the reference its argument names — and
             // an argument this build has no reference to (a number, a bool) is not
             // a reference at all, which is what makes the instantiation impossible
@@ -2013,6 +2139,39 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
         if bound == 0 {
             for (module, vis, leaf) in deferred {
                 if let Err(error) = resolve_leaf(res, store, module, &vis, &leaf) {
+                    // `std::…` names the module this build compiles into the crate,
+                    // not a sysroot crate, so a name it does not hold is a surface
+                    // this build does not carry rather than a mistake in the
+                    // program: `use std::fmt;` is refused by name here, where rustc
+                    // finds `fmt` in the real standard library. A path that starts at
+                    // `::` is still rustc's E0432 — it names a crate, and there is
+                    // none to read.
+                    let ours = !leaf.leading_colon && leaf.segments.first().is_some_and(|first| first == "std");
+                    // Which of the two failures it is changes what a reader does
+                    // next: when the module exists, the name inside it is what this
+                    // build does not carry (`AtomicUszie`), and when it does not, the
+                    // path is asking for a sysroot module. Saying the first with the
+                    // second's sentence sent a typo's reader to a surface the
+                    // program never asked for.
+                    let module = match leaf.segments.len() {
+                        0 | 1 => None,
+                        n => leaf_modules(res, store, module, &leaf.segments[..n - 1], leaf.leading_colon).ok(),
+                    };
+                    if ours && error.code == Code::UNRESOLVED_IMPORT {
+                        let what = match module {
+                            Some(_) => format!(
+                                "the compiler's own `std` holds no `{}` in `{}` (this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
+                                leaf.segments.last().cloned().unwrap_or_default(),
+                                leaf.segments[..leaf.segments.len() - 1].join("::")
+                            ),
+                            None => format!(
+                                "an import from the compiler's own `std` (`{}`: this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
+                                leaf.segments.join("::")
+                            ),
+                        };
+                        refusal(diags, leaf.span, &what);
+                        continue;
+                    }
                     diags.error(error.code, leaf.span, error.message);
                 }
             }
@@ -2776,6 +2935,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         reported_instantiation: None,
         building: Vec::new(),
         infinite: None,
+        builtin: Builtins::default(),
     };
     if !externs.crates.is_empty() {
         diags.error(
@@ -3019,6 +3179,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
     res.builtins = find_builtins(store, &res);
+    locate_builtins(store, &mut res);
     res
 }
 
@@ -3047,6 +3208,33 @@ fn find_builtins(store: &Store, res: &Resolution) -> Builtins {
         }
     }
     builtins
+}
+
+/// Find the `std::sync` items by the path they are declared at. The prelude is
+/// compiler-owned source (`busty_driver::prelude`), so a lookup that fails means a
+/// crate was built without it — a unit test — and every slot is simply absent,
+/// which reads as a plain struct rather than as a refusal.
+fn locate_builtins(store: &Store, res: &mut Resolution) {
+    let lookup = |res: &Resolution, path: &[&str]| -> Option<DefId> {
+        let segments: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
+        res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok()
+    };
+    let ordering = lookup(res, &["std", "sync", "atomic", "Ordering"]);
+    let arc = lookup(res, &["std", "sync", "Arc"]);
+    let mutex = lookup(res, &["std", "sync", "Mutex"]);
+    let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
+    let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
+    let std_result = lookup(res, &["std", "result", "Result"]);
+    let option = lookup(res, &["std", "option", "Option"]);
+    let poison_error = lookup(res, &["std", "sync", "PoisonError"]);
+    res.builtins.ordering = ordering;
+    res.builtins.arc = arc;
+    res.builtins.mutex = mutex;
+    res.builtins.mutex_guard = mutex_guard;
+    res.builtins.once_lock = once_lock;
+    res.builtins.std_result = std_result;
+    res.builtins.option = option;
+    res.builtins.poison_error = poison_error;
 }
 
 /// One item's shape before its field types are resolved.
@@ -3413,6 +3601,23 @@ fn ty_of(
             Some(store.intern_box(pointee))
         }
         TySrc::App { name, args } => {
+            // `__ptr<T>` is the storage a standard library smart pointer holds: the
+            // address of a heap block. It is spelled only by the prelude this
+            // compiler compiles into every crate (`busty_driver::prelude`), and it
+            // exists because the language has no other way to name a pointer to a
+            // scalar, which is what `Arc<u64>` needs.
+            if name == "__ptr" {
+                let [target] = args.as_slice() else {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of type arguments for `__ptr`: expected 1, found {}", args.len()),
+                    );
+                    return None;
+                };
+                let target = ty_of(store, res, module, target, scope, what, span, diags)?;
+                return Some(Ty::Ptr(store.intern_pointee(target)));
+            }
             if scope.params.iter().any(|param| &param.name == name) {
                 refusal(diags, span, &format!("applying a type parameter to arguments (`{name}<…>`)"));
                 return None;

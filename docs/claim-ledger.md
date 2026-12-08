@@ -686,7 +686,7 @@ re-rendered from its own generator: flat-store README, store-peak README and `pe
 README and `results/pipeline.json`, frontend-1m, mono-window's `split.json`,
 `docs/typeck-per-item.md`, and the root README's budget bullet.
 
-## 13. The compiler's first slice — `compiler/slice/hello` (#59, `0dbf3689`)
+## 13. The compiler's first slice — `compiler/slice/hello` (#59, `0dbf3689`; re-measured at `bust-91-sync` 4d27e043)
 
 `docs/busty-compiler-architecture.md` is the design; this is the first commit that runs a program. The
 README's block ("The first slice: `fn main() { println!("hello"); }`, through `RUSTC=`") is rendered from
@@ -699,13 +699,13 @@ host's artifact, because two hosts do not share one process floor.
 
 | # | Claim as worded | Artifact | Status | Reproduce |
 |---|---|---|---|---|
-| HS-1 | the phase table, **11 rows × 5 columns** (parse → link): `VmHWM`/`VmRSS` 4404 kB through `mono`, 4536 kB at `codegen` and `link`; `defs`/`hir`/`bodies` 0/0/0 for the first two rows, then 1/2/1 | `compiler/slice/phase-stamps.json@0dbf3689` `stamps[]`; `--check --mutate` re-derives all 55 cells | measured — every cell re-read here | `python3 scripts/compiler_slice.py --check --mutate` (prints `peak_kb 4536`) |
-| HS-2 | "Peak over the run: **4536 kB**" | same artifact, `max(stamps[].vm_hwm_kb)` = 4536 at two rows | measured | `python3 -c "import json;d=json.load(open('compiler/slice/phase-stamps.json'));print(max(s['vm_hwm_kb'] for s in d['stamps']))"` |
+| HS-1 | the phase table, **11 rows × 5 columns** (parse → link): `VmHWM`/`VmRSS` 8724 kB at `parse`, 10208 kB at `codegen` and `link`; `defs`/`hir`/`bodies` 0/0/0 for the first two rows, then 1/2/1 at `lower` and on — **the program's own rows**, because the two spliced preludes are set aside and reported once as `prelude_rows` (172 defs / 240 hir / 84 bodies at this head), and the block says so | `compiler/slice/phase-stamps.json` at this head, `stamps[]`; `--check --mutate` re-derives every cell of the table and of the paragraph under it | measured — every cell re-read here | `python3 scripts/compiler_slice.py --check --mutate` (prints `peaks.hello 10208`, 129 mutations caught) |
+| HS-2 | "Peak over the run: **10208 kB**" | same artifact, `max(stamps[].vm_hwm_kb)` = 10208 at two rows | measured | `python3 -c "import json;d=json.load(open('compiler/slice/phase-stamps.json'));print(max(s['vm_hwm_kb'] for s in d['stamps']))"` |
 | HS-3 | "**11** phases stamped once each, in the driver's order" | same artifact: 11 `stamps[]`, phase names unique, order = `pipeline.rs`'s phase list | measured | `python3 -c "import json;d=json.load(open('compiler/slice/phase-stamps.json'));print(len(d['stamps']),[s['phase'] for s in d['stamps']])"` |
 | HS-4 | "the module was assembled by **`llc 23.1.3`** and the object linked by **`cc`**" | same artifact, `compiler.llc` `llc 23.1.3`, `compiler.cc_version` `cc (GCC) 16.2.1 20260810` | measured | same artifact, `compiler` block |
 | HS-5 | "The subject is `compiler/slice/hello/src/main.rs` at sha256 **`0955a8767e80cb2d`**" | same artifact, `subject.sha256`; the file re-hashed here reads `0955a8767e80cb2d29f2ce12ed50ac1ebf37612fc8d93ffd734029da7ba23be1` | measured | `sha256sum compiler/slice/hello/src/main.rs` |
 | HS-6 | "compiles this crate, and the executable cargo hard-links prints `hello` and exits 0" | same artifact, `program.stdout` `"hello\n"`, `program.exit` 0; `tests/rustc_contract.rs` asserts the drop-in contract in CI | measured | same artifact, `program` block; `cd compiler/slice/hello && RUSTC=<bustc> cargo build` |
-| HS-7 | the scope: "a debug build … these are process-floor readings, **not a budget claim**", "`VmHWM` is a peak the kernel may lower under reclaim", "Measured on the device `poopmachine`, not in CI" | same artifact, `notes` (verbatim source of the caveat), `host` `poopmachine`, `measured_at` `2026-12-06T12:43:22Z`, `build_s` 0.304 | measured (labels read from the artifact) | same artifact, `notes`/`host`/`measured_at` |
+| HS-7 | the scope: "a debug build … these are process-floor readings, **not a budget claim**", "`VmHWM` is a peak the kernel may lower under reclaim", "Measured on the device `poopmachine`, not in CI" | same artifact, `notes` (verbatim source of the caveat), `host` `poopmachine`, `measured_at` `2026-12-08T09:25:58Z`, `build_s` 0.179 | measured (labels read from the artifact) | same artifact, `notes`/`host`/`measured_at` |
 
 Two readers' notes the rows carry: the series is **not monotone by construction** — the driver's comment
 and the artifact's `notes` both say the kernel may lower `VmHWM` under reclaim, which is why the block

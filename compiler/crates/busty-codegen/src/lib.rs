@@ -75,12 +75,29 @@ pub struct CodegenItem<'a> {
     /// The prefix every symbol of this crate carries, which is what an address
     /// taken here is spelled with.
     pub prefix: &'a str,
+    /// The standard library primitives this crate's calls reach, by def and by the
+    /// name the prelude gave them: a call to one of these is emitted as the
+    /// instructions it names rather than as a call.
+    pub intrinsics: &'a [(DefId, String)],
+    /// The standard library types the crate names, so a smart pointer's word can be
+    /// told from an ordinary struct's.
+    pub builtin: &'a [busty_store::BuiltinAdt],
     /// Every type's `Drop::drop` method, keyed by the ADT def: the body drop glue
     /// calls before it releases a value's fields.
     pub drops: &'a [(DefId, DefId)],
 }
 
 impl<'a> CodegenItem<'a> {
+    /// The intrinsic name a callee was declared with, when it is one.
+    fn intrinsic(&self, def: DefId) -> Option<&str> {
+        self.intrinsics.iter().find(|(id, _)| *id == def).map(|(_, name)| name.as_str())
+    }
+
+    /// What standard library type a def is, if it is one.
+    fn builtin_kind(&self, def: DefId) -> Option<busty_store::BuiltinKind> {
+        self.builtin.iter().find(|row| row.def == def).map(|row| row.kind)
+    }
+
     fn layout(&self, def: DefId) -> Option<&AdtLayout> {
         self.layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout)
     }
@@ -560,6 +577,7 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
+
         for (i, text) in item.mir.literals.iter().enumerate() {
             let escaped = escape_c_string(text);
             ir.push_str(&format!(
@@ -594,9 +612,31 @@ impl LlvmBackend {
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         // A `Vec` this body grows, shrinks or frees needs the allocator, and the
-        // three entry points are declared together: a module that calls one of
-        // them names the family.
+        // entry points are declared together: a module that calls one of them
+        // names the family. The sync prelude's primitives reach the same family, so
+        // an allocation there sets the same flag.
         let mut needs_allocator = false;
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, Rvalue::Call { callee: Callee::Func(def), .. }) = statement else { continue };
+                let Some(name) = item.intrinsic(*def) else { continue };
+                if matches!(
+                    name,
+                    "__busty_arc_new"
+                        | "__busty_mutex_new"
+                        | "__busty_once_lock_store"
+                        | "__busty_once_lock_init"
+                        | "__busty_release"
+                ) {
+                    needs_allocator = true;
+                }
+            }
+        }
+        // `unwrap` on an `Err` ends the process through `@exit`, and the module's
+        // declaration of it is written here rather than inferred from the callees:
+        // the formatter's runtime declares the same symbol when it is emitted, so
+        // the two would otherwise race to be the one that named it.
+        needed_libc.push("exit");
         for block in &item.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
@@ -637,6 +677,9 @@ impl LlvmBackend {
                     }
                     // A recursive call needs no declaration: this module is where
                     // the callee is defined.
+                    // An intrinsic is emitted where it is called, so it has no
+                    // symbol to declare.
+                    Callee::Func(def) if item.intrinsic(*def).is_some() => {}
                     Callee::Func(def) if *def != item.def && !declared.contains(def) => {
                         let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
                             return Err(format!("a call to def {def} has no registered signature"));
@@ -863,11 +906,21 @@ impl LlvmBackend {
         }
         needed_libc.sort_unstable();
         needed_libc.dedup();
+        // The panic helpers below need the same `exit`, and it may already be in the
+        // module either as a libc call this body makes or as the formatter's.
+        let declares_exit = needed_libc.contains(&"exit") || used_intrinsics.contains(&Intrinsic::Exit);
         for name in needed_libc {
             // The `core::fmt` runtime declares `write`, `snprintf`, `exit` and
             // `llvm.memcpy` itself; a second declaration of any of them is a module
-            // `llc` rejects, so the spelling already in the module stands.
-            if !used_intrinsics.is_empty() && matches!(name, "llvm.memcpy" | "write" | "exit") {
+            // `llc` rejects, so the spelling already in the module stands. `exit` is
+            // the formatter's only when it asked for it: a program whose `Err`
+            // unwraps has to declare it even when it also prints.
+            let from_runtime = match name {
+                "exit" => used_intrinsics.contains(&Intrinsic::Exit),
+                "llvm.memcpy" | "write" => !used_intrinsics.is_empty(),
+                _ => false,
+            };
+            if from_runtime {
                 continue;
             }
             declares.push_str(libc_declaration(name));
@@ -922,9 +975,10 @@ impl LlvmBackend {
         panics.dedup();
         if !panics.is_empty() || needs_panic_message {
             ir.push_str("@stderr = external global ptr\n");
-            // The formatter's sink declares its own `exit` when it is in play, and
-            // a duplicate declaration is a module `llc` rejects.
-            if !used_intrinsics.contains(&Intrinsic::Exit) {
+            // A duplicate declaration is a module `llc` rejects, and `exit` may
+            // already be there: as a libc call this body makes, or as the
+            // formatter's own.
+            if !declares_exit {
                 ir.push_str("declare void @exit(i32)\n");
             }
         }
@@ -1129,9 +1183,13 @@ impl LlvmBackend {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
                                 let temp = temps.next();
+                                let member = member_llvm(item, ty);
+                                // A unit payload has no value of its own: the byte
+                                // the layout reserves for it is written as zero.
+                                let value = match member.as_str() == "void" { true => "0".to_owned(), false => value };
+                                let member = match member.as_str() { "void" => "i8".to_owned(), other => other.to_owned() };
                                 ir.push_str(&format!(
-                                    "  %{temp} = insertvalue {adt_ty} {current}, {} {value}, {slot}\n",
-                                    item.llvm(ty)
+                                    "  %{temp} = insertvalue {adt_ty} {current}, {member} {value}, {slot}\n"
                                 ));
                                 current = format!("%{temp}");
                             }
@@ -1631,6 +1689,11 @@ impl LlvmBackend {
                             (UnOp::Not, Ty::Bool) => {
                                 ir.push_str(&format!("  %{temp} = xor i1 {value}, true\n"))
                             }
+                            // A dereference is a projection the checker wrote into
+                            // a place, never an operator this loop emits.
+                            (UnOp::Deref, _) => {
+                                return Err("a dereference reached codegen as an operator rather than a place".to_owned())
+                            }
                             (UnOp::Not, _) => ir.push_str(&format!(
                                 "  %{temp} = xor {} {value}, -1\n",
                                 item.llvm(ty)
@@ -1782,6 +1845,12 @@ impl LlvmBackend {
                                 }
                             }
                             Callee::Func(def) => {
+                                // A `std` primitive: the call is the instruction, so
+                                // nothing is declared and nothing is called.
+                                if let Some(name) = item.intrinsic(*def) {
+                                    intrinsic_call(item, name, *def, args, *dest, &mut temps, &mut ir)?;
+                                    continue;
+                                }
                                 let Some(sig) = item.sigs.iter().find(|(id, _)| id == def).map(|(_, sig)| sig) else {
                                     return Err(format!("a call to def {def} has no registered signature"));
                                 };
@@ -1980,6 +2049,406 @@ impl TempCounter {
     fn take_scratch(&mut self) -> String {
         self.scratch.drain(..).collect()
     }
+}
+
+/// The LLVM type behind a reference: a `&OnceLock<T>` field is walked in the
+/// struct it points at, not in the pointer.
+fn behind_ref(item: &CodegenItem<'_>, ty: Ty) -> String {
+    match ty {
+        Ty::Ref { def, .. } => item.llvm(Ty::Adt(def)),
+        other => item.llvm(other),
+    }
+}
+
+/// The LLVM type of one member of an aggregate. A unit payload — `Result<(), T>`'s
+/// `()` — is a zero-sized value in Rust and one padding byte here, because an LLVM
+/// struct cannot have a `void` member.
+fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
+    match item.llvm(ty) {
+        text if text == "void" => "i8".to_owned(),
+        text => text,
+    }
+}
+
+/// How much a type's storage has to be aligned: what an atomic instruction requires
+/// and what a field store is written with. An aggregate is as aligned as its most
+/// aligned member, which is how LLVM lays one out.
+fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
+    match ty {
+        Ty::Bool => 1,
+        Ty::Int(int) => (int.bits() / 8).max(1) as u64,
+        Ty::Float(busty_store::FloatTy::F32) => 4,
+        Ty::Float(busty_store::FloatTy::F64) => 8,
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Slice { .. } | Ty::Closure(_) => 8,
+        Ty::Array { elem, .. } => align_of(item, elem.ty()),
+        Ty::Adt(def) => match item.layout(def) {
+            Some(layout) => layout.members().iter().map(|member| align_of(item, *member)).max().unwrap_or(1),
+            None => 8,
+        },
+        _ => 8,
+    }
+}
+
+/// How many bytes a type's storage takes, laid out as LLVM lays out an unpacked
+/// struct: each member aligned, the whole rounded up to its own alignment.
+fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
+    match ty {
+        Ty::Bool => 1,
+        Ty::Int(int) => (int.bits() / 8).max(1) as u64,
+        Ty::Float(busty_store::FloatTy::F32) => 4,
+        Ty::Float(busty_store::FloatTy::F64) => 8,
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) => 8,
+        Ty::Slice { .. } | Ty::Closure(_) => 16,
+        Ty::Array { elem, len } => size_of(item, elem.ty()) * len,
+        Ty::Adt(def) => match item.layout(def) {
+            Some(layout) => {
+                let mut offset = 0u64;
+                let mut align = 1u64;
+                for member in layout.members() {
+                    let member_align = align_of(item, member);
+                    align = align.max(member_align);
+                    offset = offset.next_multiple_of(member_align) + size_of(item, member);
+                }
+                // An enum's tag, and an empty struct's single byte, are what the
+                // layout's own declaration adds: `%adtN = type { i32, … }`.
+                let tag = u64::from(layout.has_tag) * 4;
+                let total = if tag > 0 { tag.next_multiple_of(align.max(4)) + offset } else { offset };
+                match total {
+                    0 => 0,
+                    other => other.next_multiple_of(align.max(1)),
+                }
+            }
+            None => 8,
+        },
+        _ => 8,
+    }
+}
+
+/// How far into an `Arc`'s allocation the strong count sits: past the value, at
+/// the next multiple of eight, so that `*arc` is one load of the value at offset
+/// zero.
+fn allocation_count_offset(item: &CodegenItem<'_>, value: Ty) -> u64 {
+    size_of(item, value).next_multiple_of(8)
+}
+
+/// The value type behind an `Arc` handle: the operand is either the value itself
+/// (a `drop`) or a reference to an `Arc<T>` (a clone, a count).
+fn arc_value_ty(item: &CodegenItem<'_>, ty: Ty) -> Ty {
+    let pointee = match ty {
+        Ty::Ref { def, .. } => Ty::Adt(def),
+        other => other,
+    };
+    match pointee {
+        Ty::Adt(def) => match item.builtin.iter().find(|row| row.def == def) {
+            Some(row) => row.args.first().copied().unwrap_or(Ty::Unit),
+            None => Ty::Unit,
+        },
+        _ => Ty::Unit,
+    }
+}
+
+/// The instructions a standard library primitive stands for.
+///
+/// Every one of these is a call the prelude wrote and no program reaches the body
+/// of: the name is what the backend matches, and the arguments are the values the
+/// call already computed. They are here rather than in the prelude because an
+/// atomic load, an allocation and a reference count are not things this language
+/// can say.
+fn intrinsic_call(
+    item: &CodegenItem<'_>,
+    name: &str,
+    def: DefId,
+    args: &[Operand],
+    dest: Local,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let sig = item.sigs.iter().find(|(id, _)| *id == def).map(|(_, sig)| sig.clone());
+    let param = |index: usize| -> Ty { sig.as_ref().and_then(|sig| sig.params.get(index).copied()).unwrap_or(Ty::Unit) };
+    let argument = |index: usize, temps: &mut TempCounter, ir: &mut String| -> Result<(String, Ty), String> {
+        match args.get(index) {
+            Some(operand) => value_of(item, operand, temps, ir),
+            None => Err(format!("`{name}` was called with {} arguments and needs {index}", args.len())),
+        }
+    };
+    // A label of its own for a branch an intrinsic needs. The MIR blocks are named
+    // `b{n}`, so a prefixed counter cannot collide with one.
+    let label = |temps: &mut TempCounter| -> String { format!("k{}", temps.next()) };
+    let store_result = |ir: &mut String, ty: &str, value: &str| {
+        ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
+    };
+    match name {
+        "__busty_atomic_load_usize" | "__busty_atomic_load_u64" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load atomic i64, ptr {pointer} seq_cst, align 8\n"));
+            store_result(ir, "i64", &format!("%{value}"));
+        }
+        "__busty_atomic_store_usize" | "__busty_atomic_store_u64" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            ir.push_str(&format!("  store atomic i64 {value}, ptr {pointer} seq_cst, align 8\n"));
+        }
+        "__busty_atomic_add_usize" | "__busty_atomic_add_u64" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let previous = temps.next();
+            ir.push_str(&format!("  %{previous} = atomicrmw add ptr {pointer}, i64 {value} seq_cst\n"));
+            store_result(ir, "i64", &format!("%{previous}"));
+        }
+        "__busty_atomic_compare_exchange_usize" | "__busty_atomic_compare_exchange_u64" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (current, _) = argument(1, temps, ir)?;
+            let (new, _) = argument(2, temps, ir)?;
+            let pair = temps.next();
+            let observed = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = cmpxchg ptr {pointer}, i64 {current}, i64 {new} seq_cst seq_cst\n"
+            ));
+            ir.push_str(&format!("  %{observed} = extractvalue {{ i64, i1 }} %{pair}, 0\n"));
+            store_result(ir, "i64", &format!("%{observed}"));
+        }
+        // A `bool` lives in one byte. The atomic instruction works on that byte and
+        // the value is widened and narrowed around it: an `i1` is not an operand
+        // LLVM lets an atomic touch.
+        "__busty_atomic_load_bool" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let byte = temps.next();
+            let value = temps.next();
+            ir.push_str(&format!("  %{byte} = load atomic i8, ptr {pointer} seq_cst, align 1\n"));
+            ir.push_str(&format!("  %{value} = trunc i8 %{byte} to i1\n"));
+            store_result(ir, "i1", &format!("%{value}"));
+        }
+        "__busty_atomic_store_bool" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let byte = temps.next();
+            ir.push_str(&format!("  %{byte} = zext i1 {value} to i8\n"));
+            ir.push_str(&format!("  store atomic i8 %{byte}, ptr {pointer} seq_cst, align 1\n"));
+        }
+        "__busty_atomic_compare_exchange_bool" => {
+            let (pointer, _) = argument(0, temps, ir)?;
+            let (current, _) = argument(1, temps, ir)?;
+            let (new, _) = argument(2, temps, ir)?;
+            let wanted = temps.next();
+            let replacement = temps.next();
+            let pair = temps.next();
+            let observed = temps.next();
+            let value = temps.next();
+            ir.push_str(&format!("  %{wanted} = zext i1 {current} to i8\n"));
+            ir.push_str(&format!("  %{replacement} = zext i1 {new} to i8\n"));
+            ir.push_str(&format!(
+                "  %{pair} = cmpxchg ptr {pointer}, i8 %{wanted}, i8 %{replacement} seq_cst seq_cst\n"
+            ));
+            ir.push_str(&format!("  %{observed} = extractvalue {{ i8, i1 }} %{pair}, 0\n"));
+            ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
+            store_result(ir, "i1", &format!("%{value}"));
+        }
+        // An `Arc` is one pointer to a block laid out `{ value: T, strong: i64 }`,
+        // which is what makes it one word wherever it is held.
+        "__busty_arc_new" => {
+            let value_ty = param(0);
+            let (value, _) = argument(0, temps, ir)?;
+            let block = temps.next();
+            let arc = temps.next();
+            let arc_ty = item.llvm(item.mir.ret);
+            // The value first, so that `*arc` is one load: an `Arc`'s word is the
+            // block's address, and the strong count sits after the value at a
+            // multiple of eight.
+            let count_at = allocation_count_offset(item, value_ty);
+            let bytes = (count_at + 8).next_multiple_of(align_of(item, value_ty).max(8));
+            ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
+            ir.push_str(&format!(
+                "  store {} {value}, ptr %{block}, align {}\n",
+                item.llvm(value_ty),
+                align_of(item, value_ty)
+            ));
+            let count = temps.next();
+            ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
+            ir.push_str(&format!("  store i64 1, ptr %{count}, align 8\n"));
+            ir.push_str(&format!("  %{arc} = insertvalue {arc_ty} undef, ptr %{block}, 0\n"));
+            store_result(ir, &arc_ty, &format!("%{arc}"));
+        }
+        "__busty_arc_clone" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let block = temps.next();
+            let count = temps.next();
+            let arc = temps.next();
+            let arc_ty = item.llvm(item.mir.ret);
+            let count_at = allocation_count_offset(item, arc_value_ty(item, this_ty));
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
+            ir.push_str(&format!("  atomicrmw add ptr %{count}, i64 1 seq_cst\n"));
+            ir.push_str(&format!("  %{arc} = insertvalue {arc_ty} undef, ptr %{block}, 0\n"));
+            store_result(ir, &arc_ty, &format!("%{arc}"));
+        }
+        "__busty_arc_strong_count" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let block = temps.next();
+            let slot = temps.next();
+            let count = temps.next();
+            let count_at = allocation_count_offset(item, arc_value_ty(item, this_ty));
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
+            ir.push_str(&format!("  %{count} = load atomic i64, ptr %{slot} seq_cst, align 8\n"));
+            store_result(ir, "i64", &format!("%{count}"));
+        }
+        "__busty_arc_ptr_eq" => {
+            let (left, _) = argument(0, temps, ir)?;
+            let (right, _) = argument(1, temps, ir)?;
+            let a = temps.next();
+            let b = temps.next();
+            let same = temps.next();
+            ir.push_str(&format!("  %{a} = load ptr, ptr {left}\n"));
+            ir.push_str(&format!("  %{b} = load ptr, ptr {right}\n"));
+            ir.push_str(&format!("  %{same} = icmp eq ptr %{a}, %{b}\n"));
+            store_result(ir, "i1", &format!("%{same}"));
+        }
+        // Dropping an `Arc` is one step off the count, and the block goes when the
+        // count reaches zero. A value that is not an `Arc` owns no allocation here
+        // and has nothing to release.
+        "__busty_release" => {
+            let value_ty = param(0);
+            let Ty::Adt(adt) = value_ty else { return Ok(()) };
+            if item.builtin_kind(adt) != Some(busty_store::BuiltinKind::Arc) {
+                return Ok(());
+            }
+            let (value, value_ty) = argument(0, temps, ir)?;
+            let adt_ty = item.llvm(value_ty);
+            let block = temps.next();
+            let slot = temps.next();
+            let previous = temps.next();
+            let last = temps.next();
+            let freed = label(temps);
+            let done = label(temps);
+            let count_at = allocation_count_offset(item, arc_value_ty(item, value_ty));
+            ir.push_str(&format!("  %{block} = extractvalue {adt_ty} {value}, 0\n"));
+            ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
+            ir.push_str(&format!("  %{previous} = atomicrmw sub ptr %{slot}, i64 1 seq_cst\n"));
+            ir.push_str(&format!("  %{last} = icmp eq i64 %{previous}, 1\n"));
+            ir.push_str(&format!("  br i1 %{last}, label %{freed}, label %{done}\n"));
+            ir.push_str(&format!("{freed}:\n"));
+            ir.push_str(&format!("  call void @free(ptr %{block})\n"));
+            ir.push_str(&format!("  br label %{done}\n"));
+            ir.push_str(&format!("{done}:\n"));
+        }
+        // A `Mutex` is one pointer to the value it holds. There is no exclusion to
+        // take: this build's programs are single-threaded, so `lock` hands out a
+        // guard that points at the value and dropping the guard frees nothing.
+        "__busty_mutex_new" => {
+            let value_ty = param(0);
+            let (value, _) = argument(0, temps, ir)?;
+            let block = temps.next();
+            let mutex = temps.next();
+            let mutex_ty = item.llvm(item.mir.ret);
+            let bytes = size_of(item, value_ty).max(1);
+            ir.push_str(&format!("  %{block} = call ptr @malloc(i64 {bytes})\n"));
+            ir.push_str(&format!(
+                "  store {} {value}, ptr %{block}, align {}\n",
+                item.llvm(value_ty),
+                align_of(item, value_ty)
+            ));
+            ir.push_str(&format!("  %{mutex} = insertvalue {mutex_ty} undef, ptr %{block}, 0\n"));
+            store_result(ir, &mutex_ty, &format!("%{mutex}"));
+        }
+        "__busty_mutex_lock" => {
+            let (this, _) = argument(0, temps, ir)?;
+            let result_ty = item.mir.ret;
+            let Ty::Adt(result_def) = result_ty else {
+                return Err("`lock` did not return a `Result`".to_owned());
+            };
+            let Some(layout) = item.layout(result_def) else {
+                return Err("`lock`'s `Result` has no layout".to_owned());
+            };
+            let Some(guard_ty) = layout.variants.first().and_then(|variant| variant.fields.first().copied()) else {
+                return Err("`lock`'s `Result` has no `Ok` payload".to_owned());
+            };
+            let block = temps.next();
+            let guard = temps.next();
+            let tagged = temps.next();
+            let result = temps.next();
+            let result_llvm = item.llvm(result_ty);
+            let guard_llvm = item.llvm(guard_ty);
+            ir.push_str(&format!("  %{block} = load ptr, ptr {this}\n"));
+            ir.push_str(&format!("  %{guard} = insertvalue {guard_llvm} undef, ptr %{block}, 0\n"));
+            ir.push_str(&format!("  %{tagged} = insertvalue {result_llvm} undef, i32 0, 0\n"));
+            ir.push_str(&format!(
+                "  %{result} = insertvalue {result_llvm} %{tagged}, {guard_llvm} %{guard}, 1\n"
+            ));
+            store_result(ir, &result_llvm, &format!("%{result}"));
+        }
+        // A `OnceLock` is the address of a value (null until it has one) beside a
+        // flag. Both are the struct's own storage, so `set` on a `&self` receiver is
+        // a write the type checker never sees: the primitive is where interior
+        // mutability lives in this build.
+        "__busty_once_lock_new" => {
+            let adt_ty = item.llvm(item.mir.ret);
+            ir.push_str(&format!("  store {adt_ty} zeroinitializer, ptr %l{}\n", dest.0));
+        }
+        "__busty_once_lock_ready" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let flag = temps.next();
+            let value = temps.next();
+            ir.push_str(&format!("  %{flag} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  %{value} = load i1, ptr %{flag}\n"));
+            store_result(ir, "i1", &format!("%{value}"));
+        }
+        "__busty_once_lock_ptr" => {
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let slot = temps.next();
+            let value = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            ir.push_str(&format!("  %{value} = load ptr, ptr %{slot}\n"));
+            store_result(ir, "ptr", &format!("%{value}"));
+        }
+        "__busty_once_lock_store" | "__busty_once_lock_init" => {
+            let value_ty = param(1);
+            let (this, this_ty) = argument(0, temps, ir)?;
+            let (value, _) = argument(1, temps, ir)?;
+            let adt_ty = behind_ref(item, this_ty);
+            let slot = temps.next();
+            let held = temps.next();
+            let absent = temps.next();
+            let allocated = temps.next();
+            let store_at = label(temps);
+            let filled = label(temps);
+            let bytes = size_of(item, value_ty).max(1);
+            ir.push_str(&format!("  %{slot} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 0\n"));
+            ir.push_str(&format!("  %{held} = load ptr, ptr %{slot}\n"));
+            ir.push_str(&format!("  %{absent} = icmp eq ptr %{held}, null\n"));
+            ir.push_str(&format!("  br i1 %{absent}, label %{store_at}, label %{filled}\n"));
+            ir.push_str(&format!("{store_at}:\n"));
+            ir.push_str(&format!("  %{allocated} = call ptr @malloc(i64 {bytes})\n"));
+            ir.push_str(&format!("  store ptr %{allocated}, ptr %{slot}\n"));
+            ir.push_str(&format!("  br label %{filled}\n"));
+            ir.push_str(&format!("{filled}:\n"));
+            let fresh = temps.next();
+            let flag = temps.next();
+            ir.push_str(&format!("  %{fresh} = load ptr, ptr %{slot}\n"));
+            ir.push_str(&format!(
+                "  store {} {value}, ptr %{fresh}, align {}\n",
+                item.llvm(value_ty),
+                align_of(item, value_ty)
+            ));
+            ir.push_str(&format!("  %{flag} = getelementptr {adt_ty}, ptr {this}, i32 0, i32 1\n"));
+            ir.push_str(&format!("  store i1 true, ptr %{flag}\n"));
+            if name == "__busty_once_lock_init" {
+                store_result(ir, "ptr", &format!("%{fresh}"));
+            }
+        }
+        // `unwrap` on an `Err` is a panic rustc would print; this build ends the
+        // process with rustc's exit status and no message.
+        "__busty_panic" => {
+            let after = label(temps);
+            ir.push_str("  call void @exit(i32 101)\n");
+            ir.push_str(&format!("  br label %{after}\n"));
+            ir.push_str(&format!("{after}:\n"));
+        }
+        other => return Err(format!("the intrinsic `{other}` has no emission in this backend")),
+    }
+    Ok(())
 }
 
 /// The `Drop::drop` method a value of this type runs, if the type implements it.
@@ -2457,6 +2926,8 @@ fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
+/// The address of a place, and the type living there: a local's own address, then
+/// a `load ptr` for every `&` walked and a `getelementptr` for every field.
 fn place_address(
     item: &CodegenItem<'_>,
     place: &Place,
@@ -2860,6 +3331,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "opendir" => "declare ptr @opendir(ptr noundef)\n",
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
+        "exit" => "declare void @exit(i32)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
         _ => "",
     }
@@ -3512,6 +3984,8 @@ mod tests {
             pointees: &[],
             fn_ptrs: &[],
             prefix: "busty_",
+            intrinsics: &[],
+            builtin: &[],
             drops: &[],
         }
     }
@@ -3600,7 +4074,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -3619,7 +4093,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -3640,7 +4114,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -3668,7 +4142,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", drops: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");

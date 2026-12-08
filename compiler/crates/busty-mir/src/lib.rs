@@ -250,6 +250,95 @@ pub enum Terminator {
     Unreachable,
 }
 
+/// Every operand an rvalue carries, whichever shape it has. A function address is
+/// handled in any of them — `let f = AtomicUsize::new; f(1)` names a body through
+/// an operand of a `Use`, which is as much a reference as a call's argument — so
+/// this is the set `callees` reads rather than the two shapes it used to name.
+fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
+    match rvalue {
+        Rvalue::Use(operand) => vec![operand],
+        Rvalue::Unary(_, operand) => vec![operand],
+        Rvalue::Binary(_, left, right) => vec![left, right],
+        Rvalue::Call { args, .. } => args.iter().collect(),
+        Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
+        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::Deref(operand) => vec![operand],
+        Rvalue::Cast { value, .. } => vec![value],
+        Rvalue::ElementGet { index, .. } => vec![index],
+        Rvalue::UnwrapOr { value, default } => vec![value, default],
+        Rvalue::IntMethod { value, arg, .. } => match arg {
+            Some(arg) => vec![value, arg],
+            None => vec![value],
+        },
+        Rvalue::ArrayLiteral(items) => items.iter().collect(),
+        Rvalue::ArrayRepeat { value, .. } => vec![value],
+        Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
+        Rvalue::SliceRange { start, end, .. } => vec![start, end],
+        Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+        Rvalue::OptionTag { value, .. } => vec![value],
+        Rvalue::OptionSome(operand) => vec![operand],
+        Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
+        Rvalue::Read(_)
+        | Rvalue::Borrow(_)
+        | Rvalue::Closure { .. }
+        | Rvalue::Discriminant(_)
+        | Rvalue::MakeSlice { .. }
+        | Rvalue::Len(_)
+        | Rvalue::StrLit { .. }
+        | Rvalue::MakeStr(_)
+        | Rvalue::OptionNone { .. }
+        | Rvalue::VecNew { .. }
+        | Rvalue::Capacity(_)
+        | Rvalue::Pop(_) => Vec::new(),
+    }
+}
+
+/// Every function this body calls or takes the address of, so a caller can be
+/// compiled before a callee that only it names. A generic definition is not here:
+/// its bodies exist per instantiation, and the instantiations are the checker's
+/// list, not this one.
+pub fn callees(mir: &MirBody) -> Vec<DefId> {
+    let mut out: Vec<DefId> = Vec::new();
+    let mut push = |def: DefId| {
+        if !out.contains(&def) {
+            out.push(def);
+        }
+    };
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            let operands: Vec<&Operand> = match statement {
+                Statement::Assign(_, rvalue) => match rvalue {
+                    Rvalue::Call { callee, args } => {
+                        if let Callee::Func(def) = callee {
+                            push(*def);
+                        }
+                        operands_of(rvalue).into_iter().chain(args.iter()).collect()
+                    }
+                    _ => operands_of(rvalue),
+                },
+                Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
+                Statement::Push { value, .. } => vec![value],
+                Statement::Clear { .. }
+                | Statement::DropVec { .. }
+                | Statement::ReleaseVec { .. }
+                | Statement::MoveVec { .. }
+                // A drop or a box free names a place, and the glue it runs is a
+                // symbol codegen derives, not a callee this list carries.
+                | Statement::Drop(_)
+                | Statement::FreeBox(_) => Vec::new(),
+            };
+            for operand in operands {
+                if let Operand::FnAddr(def) = operand {
+                    push(*def);
+                }
+            }
+        }
+        if let Some(Terminator::Return(Some(Operand::FnAddr(def)))) = &block.terminator {
+            push(*def);
+        }
+    }
+    out
+}
+
 impl MirBody {
     /// The labels the backend prints for the body's blocks.
     pub fn block_count(&self) -> u32 {
@@ -1047,6 +1136,22 @@ impl Builder<'_> {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Borrow(self.place(place)));
                 Ok(Operand::Copy(temp))
+            }
+            // `*value`: the base's value goes into a temporary and the read walks
+            // through it — the pointer word first when the value is a standard
+            // library smart pointer, which is one word holding an address.
+            TExprKind::DerefRead { base, via_field } => {
+                let value = self.lower_expr(base)?;
+                let temp = self.temp(base.ty);
+                self.assign(temp, Rvalue::Use(value));
+                let mut projections = Vec::new();
+                if *via_field {
+                    projections.push(Projection::Field(0));
+                }
+                projections.push(Projection::Deref);
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
+                Ok(Operand::Copy(dest))
             }
             TExprKind::ReadField { base, deref, index } => {
                 let value = self.lower_expr(base)?;

@@ -3071,6 +3071,7 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
     use syn::spanned::Spanned;
     let mut derefs = 0;
     let mut fields = Vec::new();
+    let mut derefs = 0;
     let mut cursor = expr;
     // `*b = v` and `(*b).x = v`: the stars come first, then the fields outside
     // them, then the name at the root.
@@ -3096,6 +3097,10 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
                     fields,
                     span: lines.span_of(expr.span(), file),
                 });
+            }
+            syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) && fields.is_empty() => {
+                derefs += 1;
+                cursor = &unary.expr;
             }
             syn::Expr::Field(field) => {
                 fields.push(match &field.member {

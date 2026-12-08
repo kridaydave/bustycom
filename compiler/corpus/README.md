@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty-three programs this compiler must compile **and run like rustc**.
+- `src/bin/` — forty-seven programs this compiler must compile **and run like rustc**.
   Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
   `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -64,6 +64,10 @@ comparison. Neither is a discovery.
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
+| `sync_atomic` | `AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch_add` on the two integer widths, `compare_exchange` won and lost, and all five `Ordering` values accepted |
+| `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
+| `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
+| `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -724,6 +728,70 @@ because they are runtime behaviour this layer deliberately does not implement:
   behaviour); at a capacity so large that the kernel's overcommit decides, the two
   binaries can still disagree about whether it was refused at all, and no case in
   either corpus goes near that line.
+- **The standard library is a prelude this build compiles in, not a sysroot.**
+  `core`, `alloc` and `std` are rustc's, and using them means reading rustc's
+  `.rmeta`, which this build does not decode. So the standard items a measured
+  crate needs are *written*, in the subset this compiler accepts, in
+  `crates/busty-driver/src/prelude.rs`, and parsed as a root module named `std`
+  beside the crate's own items: `use std::sync::atomic::{AtomicUsize, Ordering};`
+  resolves like any other path, and every later phase sees ordinary declarations.
+  Two consequences the corpus works with. A name this build's `std` does not carry is
+  refused by name under `BUSTY002` — `use std::fmt;` is the shape, and it says what
+  the compiler's `std` holds rather than pretending the sysroot is missing — while a
+  global path (`use ::std::fmt;`) stays `E0432`, because it names a crate. And a prelude item
+  is compiled only when the crate reaches it: the parser reads the whole prelude,
+  the item pass runs a body only once a call or a function address names it, so a
+  crate that never mentions `std` emits no standard library objects at all.
+  `Option`, `Result` and the two item `std::mem::drop` live here as well, each
+  inside the module a program writes them through.
+- **`std::sync` excludes nothing and runs no destructors.** Every program in this
+  corpus is single-threaded, so what the sync types buy here is ordering, not
+  concurrency, and the build says so rather than pretending:
+  - `AtomicUsize`, `AtomicU64` and `AtomicBool` are inline cells. `load`, `store`
+    and `compare_exchange` are emitted as `load atomic`, `store atomic` and
+    `cmpxchg`, `fetch_add` as `atomicrmw add` on the two integer widths
+    (`AtomicBool` has no `fetch_add`, as in rustc), and `bool` operations work on
+    the byte the flag occupies. Every `Ordering` is accepted and every operation is
+    emitted `seq_cst`: the strongest ordering is a legal implementation of each of
+    the five, and this build does not claim a weaker one it has not measured.
+  - `Arc<T>` is one pointer to a heap block laid out `{ value: T, strong: i64 }`,
+    so `*arc` is one load. `Arc::new` allocates, `Arc::clone` adds to a real atomic
+    count, and `std::mem::drop` subtracts and frees at zero; `strong_count` and
+    `ptr_eq` read the block back.
+  - `Mutex<T>` is one pointer to its value. `lock` hands out a guard pointing at
+    it and nothing else happens: there is no exclusion to take, no poisoning to
+    report (`PoisonError` is only ever a type that `lock` cannot produce), and
+    dropping the guard releases nothing. A program that holds two guards at once
+    deadlocks under rustc and prints here, which is why no case holds two.
+  - `OnceLock<T>` is the address of a value beside a flag. `set` writes it once and
+    refuses the second write with the value it was handed back, `get` answers with
+    the address, and `get_or_init` runs its closure only when the cell is empty.
+    `get` returns `Option<__ptr<T>>` where rustc returns `Option<&T>`: this build
+    has no reference to a scalar, so the payload is the address that reference
+    would have been, and `*cell.get().unwrap()` reads the value.
+  - `__ptr<T>` is a storage type the prelude uses and no program writes: it is how
+    a smart pointer names "the address of a `T`", which is what lets `Arc<u64>` and
+    `OnceLock<Config>` be one word each. Nothing enforces the convention — the type
+    is nameable from any crate — so it is a rule for programs, not a check.
+  - Three shapes the sync surface refuses, because there are no traits to reach
+    them: `arc.clone()` is `E0599` (a method call needs a trait in scope, so a
+    program writes `Arc::clone(&arc)`), a capturing closure passed to `get_or_init`
+    is `E0308` (the parameter is `fn() -> T`, where rustc takes any `FnOnce`), and
+    an `Ordering` value is not `Copy`, so it cannot be reused across calls — write
+    `Ordering::SeqCst` at each site instead.
+  - `std` is a root module the prelude owns, so a crate cannot declare a `mod std`
+    of its own: rustc accepts that and this build refuses it with `E0428`, which is
+    the same refusal a second `mod std` gets anywhere.
+- **A value is released when a program drops it, never at the end of a scope.**
+  This build runs no destructors. `drop(x)` releases an `Arc` and nothing else, so
+  an `Arc` that leaves its scope without being dropped leaks. Every case that counts
+  references drops them explicitly; a program that expects a scope's end to release
+  a handle prints a count one too high, and that is the divergence, named here
+  rather than left to be discovered.
+- **`unwrap` on an `Err`/`None` exits, it does not unwind.** panics exist as a
+  refusal elsewhere in this list; `Result::unwrap` and `Option::unwrap` are the two
+  places a program can reach one, and they end the process with rustc's exit status
+  and no message. No case unwraps a failure.
 
 ## Adding a case
 

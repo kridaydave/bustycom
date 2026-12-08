@@ -130,7 +130,7 @@ SUBJECTS = [
             '`while`, a Collatz chain with a `loop`, a Fibonacci number by recursion with an early '
             '`return`, and branches on a float comparison. Every row is the same instrument as the first '
             'slice\'s: '
-            '`VmHWM` at one phase boundary, from `/proc/self/status`, with the store\'s own counts beside '
+            '`VmHWM` at one phase boundary, from `/proc/self/status`, with the store\'s counts beside '
             'it, so a phase that starts retaining more than its budget shows on its row rather than a year '
             'later in a profile. These are still process-floor readings of a debug build of a few dozen '
             'lines and are not a budget claim.'

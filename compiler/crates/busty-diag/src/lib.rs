@@ -193,6 +193,8 @@ impl Code {
     pub const BAD_OPERATOR_OPERAND: Code = Code("E0277");
     /// A unary operator applied to a type it does not have.
     pub const BAD_UNARY_OPERAND: Code = Code("E0600");
+    /// `*x` where `x` has no target: rustc's own code, and its own words.
+    pub const CANNOT_DEREF: Code = Code("E0614");
     /// A name that resolves to nothing.
     pub const NAME_NOT_FOUND: Code = Code("E0425");
     /// A parameter list that binds one name twice.
@@ -229,9 +231,6 @@ impl Code {
     pub const DUPLICATE_FIELD: Code = Code("E0062");
     /// A field access on a type that has no such field.
     pub const NO_FIELD: Code = Code("E0609");
-    /// `*value` where the value's type has no dereference: rustc's "type cannot
-    /// be dereferenced".
-    pub const CANNOT_DEREF: Code = Code("E0614");
     /// A method call naming a method the self type does not have.
     pub const NO_METHOD: Code = Code("E0599");
     /// A `match` whose patterns do not cover every value.
