@@ -138,4 +138,14 @@ enum_variant_too_long.rs	BUSTY002	a constructed instance holding
 instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_total_too_long.rs	BUSTY002	160000 elements in total
+vec_without_annotation.rs	E0282	type annotations needed
+vec_of_vec.rs	BUSTY002	a vector of `Vec<i32>`
+vec_push_immutable.rs	E0596	cannot borrow `v` as mutable
+vec_use_after_move.rs	E0382	borrow of moved value: `v`
+vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
+vec_capture_write.rs	BUSTY002	a vector reached through a closure's environment
+vec_annotation_not_a_vector.rs	E0308	mismatched types
+vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
+vec_element_owns_a_buffer.rs	BUSTY002	a vector of a type that holds a vector
+vec_unimplemented_method.rs	BUSTY002	a `Vec` method this build does not implement
 deref_of_int.rs	E0614	cannot be dereferenced

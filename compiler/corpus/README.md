@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — thirty-seven programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-eight programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -56,10 +56,11 @@ comparison. Neither is a discovery.
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
-| `p32_atomic` | `AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch_add` on the two integer widths, `compare_exchange` won and lost, and all five `Ordering` values accepted |
-| `p33_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
-| `p34_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
-| `p35_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
+| `p33_atomic` | `AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch_add` on the two integer widths, `compare_exchange` won and lost, and all five `Ordering` values accepted |
+| `p34_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
+| `p35_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
+| `p36_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -422,6 +423,68 @@ because they are runtime behaviour this layer deliberately does not implement:
   per file builds at 33 files and is refused at 34.
   `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
   bound cannot move silently.
+- **Vectors are built in, and bounded.** `Vec<T>` is a type of this compiler's own,
+  beside the array and the slice, and not a row of `std` read from metadata: its
+  three words are laid out here (`{ ptr, i64, i64 }`), its methods are the
+  compiler's (`new`, `with_capacity`, `push`, `len`, `capacity`, `pop`, `clear`),
+  and `Vec::pop` answers an `Option<T>` that only `is_some`/`is_none` reads. An
+  element is a number, a `bool`, a `float`, a struct or an enum — the same set an
+  array's is — so a vector of vectors (`refusals/vec_of_vec.rs`) and a vector of a
+  slice or a reference are refused by name under `BUSTY002`. Its element type comes
+  from the annotation, because neither constructor names one: `let v = Vec::new();`
+  is rustc's `E0282` here as there (`refusals/vec_without_annotation.rs`), and an
+  annotation that is not a vector is its `E0308`.
+  The growth is `std`'s and it is observable through `capacity()`: the smallest
+  non-zero capacity is eight elements when an element is one byte, four up to 1,024
+  bytes and one above that, then doubling. `with_capacity(n)` allocates exactly `n`,
+  and a capacity this build cannot represent is rustc's `capacity overflow` panic
+  (exit 101) rather than a wrapped byte count.
+  What a vector does *not* get is a drop flag. A vector held by a **local** the body
+  never moves has its buffer freed on the way out of the frame, at the end of the
+  body and before every `return`; `for x in v` frees its buffer when the loop ends,
+  including a `return` out of the loop body; and a **move** — `let w = v;`, a
+  by-value argument, a `return` — empties the binding it came from, so the frame
+  cannot free a buffer another binding owns, whether the move is on one path or on
+  an arm of a branch. Two things stay unfreed, each a leak and never a double free: a
+  vector declared inside a loop body or an inner block is freed when the frame
+  returns rather than per iteration, and a vector in a **struct field** is never
+  freed, because drops are collected from locals whose own type is a vector and not
+  from the fields inside them. Neither is observable on stdout, so the corpus pins
+  the lengths and capacities and the compiler's own tests pin the `free`.
+  The elements' drop glue is the identity here: this build has no `Box`, no `Drop`
+  and no `String`, so the step that will run a vector's element glue is the first
+  statement of the free, and it is where the box thread's glue lands. A vector *is*
+  a destructor now, which is why an element that holds one — `struct Inner { v:
+  Vec<i64> }`, and a vector of `Inner` — is refused by name
+  (`refusals/vec_element_owns_a_buffer.rs`): giving such an element back on `clear`,
+  on `pop` or when the vector is freed would need its glue, and an element accepted
+  without it leaks one buffer each.
+  A **reference to a vector** is not a type here: `fn add(v: &mut Vec<i64>)` is
+  refused under `BUSTY002` even though `&v`, `&mut v` and `for x in &v` are
+  expressions. `&v` makes a slice, and a slice does not know it points into a
+  vector's buffer, so a write to the vector after the borrow has moved that buffer:
+  inside a `for` over `&v` the compiler refuses it under rustc's `E0502`
+  (`refusals/vec_write_in_borrowed_loop.rs`), including through a field
+  (`for x in &t.items { t.items.push(..) }`) and through a `&mut self` method called
+  on the owner (`for x in &h.items { h.add(x) }`, `conformance/corpus/vec/borrowed_loop_method.rs`),
+  and across a `let` binding it does not — this build has no borrow checker to say
+  how long the slice lives, which is the same silent acceptance the array corpus
+  already has one level down.
+  A `Vec` reached through a closure capture is read through the environment, so
+  `|| v.len()` answers the vector's own length (`conformance/corpus/vec/capture_read.rs`);
+  a method that would *write* it is refused by name
+  (`refusals/vec_capture_write.rs`), because the environment holds the vector's
+  three words and this build cannot write an enclosing binding back through it.
+  A **zero-sized element** is refused by name too (`refusals/vec_zero_sized_element.rs`):
+  `std`'s vector of one never allocates and reports a capacity of `usize::MAX`, and
+  this build has no second layout rule for that. Sized as this backend lays a struct
+  out:
+  `with_capacity` multiplies by the element's size the way the LLVM struct layout
+  computes it, so padding is counted — the same bytes `llc` reserves for one
+  element. An allocation the allocator refuses aborts (`handle_alloc_error`'s
+  behaviour); at a capacity so large that the kernel's overcommit decides, the two
+  binaries can still disagree about whether it was refused at all, and no case in
+  either corpus goes near that line.
 - **The standard library is a prelude this build compiles in, not a sysroot.**
   `core`, `alloc` and `std` are rustc's, and using them means reading rustc's
   `.rmeta`, which this build does not decode. So the standard items a measured
