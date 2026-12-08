@@ -13,8 +13,8 @@
     "bustc_sha256": "97a3cb2a9571878a"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T11:29:34Z",
-  "run_s": 132.1,
+  "measured_at": "2026-12-08T11:36:41Z",
+  "run_s": 117.1,
   "totals": {
     "cases": 317,
     "passed": 289,
@@ -6491,17 +6491,14 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 312,
-    "min_passed": 284,
+    "min_cases": 317,
+    "min_passed": 289,
     "failed_exempt": [],
     "refused_exempt": [
       "conformance/corpus/crate/enum_variant_payload.rs",
       "conformance/corpus/slice/empty_println.rs"
     ],
-    "ok": false,
-    "reasons": [
-      "the corpus holds 317 cases and the floor is 312: raise `min_cases` to 317 in the same commit, or deleting the new case later is silent",
-      "289 cases pass and the floor is 284: raise `min_passed` to 289 in the same commit, so the floor rises with the compiler"
-    ]
+    "ok": true,
+    "reasons": []
   }
 }

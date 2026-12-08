@@ -184,7 +184,7 @@ crashes on, or refuses under any other code — `BUSTY001` and a compiler error 
 asks for. Of 317 cases, 289 pass, 28 are refusals and 0 fail. The 289 passes are of two kinds: 207
 are programs that wrote the bytes rustc's binary wrote, and 82 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 284 cases passing and 312 cases in the corpus; the corpus cannot shrink, and the floor
+floor is 289 cases passing and 317 cases in the corpus; the corpus cannot shrink, and the floor
 rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
