@@ -35,6 +35,25 @@ FIXTURE = os.path.join(ROOT, "compiler", "slice", "hello", "src", "main.rs")
 CORE_FIXTURE = os.path.join(ROOT, "compiler", "slice", "core", "src", "main.rs")
 PAGE = os.path.join(ROOT, "README.md")
 
+PIPELINE = os.path.join(ROOT, "compiler", "crates", "busty-driver", "src", "pipeline.rs")
+
+
+def prelude_count(artifact, name):
+    """One of the prelude's own row counts, read from the artifact that recorded it.
+
+    Every crate is parsed with two synthesised sources beside its root — the
+    `core::fmt` floor and the std surface — so a raw store count on every row is a
+    number about the library. `PhaseStamps` sets those rows aside and records them
+    as `prelude_rows` beside the reading, which is what this reads: the intent that
+    produced the artifact, not a constant someone has to keep in step with the
+    prelude's size.
+    """
+    rows = artifact.get("prelude_rows")
+    assert rows, "the artifact records no prelude_rows: the split is missing"
+    assert name in rows, "prelude_rows carries %s" % name
+    return rows[name]
+
+
 # `busty_driver::PHASE_ORDER`, spelled out: the artifact is compared against the
 # documented order, not against whatever the driver happens to emit.
 PHASES = ["parse", "expand", "lower", "resolve", "coherence", "typeck", "mir",
@@ -128,10 +147,10 @@ class SliceBlockTest(unittest.TestCase):
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
         lowered = artifact["stamps"][PHASES.index("lower")]
         self.assertEqual(
-            (lowered["defs"] - lowered["prelude_defs"], lowered["bodies"] - lowered["prelude_bodies"]),
-            (12, 8),
+            (lowered["defs"], lowered["bodies"]), (12, 8),
             "twelve defs over nine items and three methods, and eight bodies",
         )
+        self.assertGreater(lowered["hir"], 4, "its statements are HIR rows too")
 
     def test_the_two_artifacts_are_two_runs_of_two_programs(self):
         with open(ARTIFACT) as f:
@@ -208,16 +227,23 @@ class SliceBlockTest(unittest.TestCase):
         self.assertEqual(artifact["stamps"][0]["defs"], 0, "nothing is lowered at the parse boundary")
         self.assertEqual(artifact["stamps"][0]["hir"], 0, "and no HIR row either")
         lowered = artifact["stamps"][PHASES.index("lower")]
-        # The standard library this build compiles into every crate is rows of its
-        # own, and a reading carries its share beside the total, so the slice's own
-        # rows can still be read: the intent is one def, one body and two HIR nodes.
-        own = {key: lowered[key] - lowered["prelude_" + key] for key in ("defs", "bodies", "hir")}
-        self.assertEqual((own["defs"], own["bodies"]), (1, 1), "the slice is one def and one body")
+        self.assertEqual(
+            (lowered["defs"], lowered["bodies"]), (1, 1),
+            "the slice is one def and one body; the prelude's rows are set aside",
+        )
         # The item row plus its statement row: two HIR nodes, which is what the
         # intent test must see or it cannot see the store grow at all.
-        self.assertEqual(own["hir"], 2, "the item and its statement are two HIR rows")
+        self.assertEqual(lowered["hir"], 2, "the item and its statement are two HIR rows")
         for stamp in artifact["stamps"][PHASES.index("lower"):]:
-            self.assertEqual(stamp["hir"] - stamp["prelude_hir"], 2, "%s lost a HIR row" % stamp["phase"])
+            self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
+        # The prelude's rows are real: its declarations and, since `std::sync`
+        # arrived, its bodies too — `Arc::clone` is an atomic add and
+        # `Option::is_none` is a `match`, so they are programs like any other. What
+        # keeps a stub out of a build is the work list, not the store: a body no
+        # crate reaches is never checked and never emitted.
+        self.assertGreater(prelude_count(artifact, "defs"), 1, "the prelude's own defs")
+        self.assertGreater(prelude_count(artifact, "hir"), 1, "the prelude's own HIR rows")
+        self.assertGreater(prelude_count(artifact, "bodies"), 1, "the prelude's own bodies")
 
     def test_an_artifact_override_is_the_file_the_check_reads(self):
         """`--artifact name=PATH` names one subject's file, and it is read.

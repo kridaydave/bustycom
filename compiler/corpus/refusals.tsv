@@ -149,4 +149,6 @@ vec_annotation_not_a_vector.rs	E0308	mismatched types
 vec_zero_sized_element.rs	BUSTY002	a vector of the zero-sized type
 vec_element_owns_a_buffer.rs	BUSTY002	a vector of a type that holds a vector
 vec_unimplemented_method.rs	BUSTY002	a `Vec` method this build does not implement
+try_outside_result.rs	E0277	the `?` operator can only be used in a function that returns `Result`
+try_on_integer.rs	E0277	the `?` operator can only be applied to a value of a type that implements `Try`
 deref_of_int.rs	E0614	cannot be dereferenced

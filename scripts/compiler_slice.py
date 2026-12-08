@@ -203,6 +203,13 @@ def render(subject, artifact):
             stamp["defs"], stamp["hir"], stamp["bodies"]))
     lines.append("")
     lines.extend(textwrap.wrap(
+        "The defs, hir and bodies columns are the store rows of the program itself: the synthesised "
+        "`std` prelude is spliced into the crate root before lowering and sits in the same store, so "
+        "its rows are set aside rather than counted here (the artifact keeps the library's share as "
+        "`prelude_rows`).",
+        width=100))
+    lines.append("")
+    lines.extend(textwrap.wrap(
         "Peak over the run: **%d kB**; %d phases stamped once each, in the driver's order; the module "
         "was assembled by `%s` and the object linked by `%s`. The subject is `%s` at sha256 `%s`. "
         "Measured on the device `%s`, not in CI, and re-derived by `./scripts/compiler_slice.py` from "
@@ -210,18 +217,6 @@ def render(subject, artifact):
         % (peak, len(stamps), compiler["assembler"], compiler["cc"],
            subject.path, artifact["subject"]["sha256"][:16], artifact["host"], subject.artifact),
         width=100))
-    if "prelude_defs" in stamps[-1]:
-        # The counts are the whole store's: every crate carries the standard library,
-        # spliced in as a module named `std`, so a reader who takes the last row for
-        # the crate's own size reads ~100 defs of prelude as this program's weight.
-        lines.append("")
-        lines.extend(textwrap.wrap(
-            "The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard "
-            "library is part of it: every crate is compiled with `std` spliced in, %d defs / %d hir / %d "
-            "bodies of the last row. The artifact records that share on every row as "
-            "`prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference."
-            % (stamps[-1]["prelude_defs"], stamps[-1]["prelude_hir"], stamps[-1]["prelude_bodies"]),
-            width=100))
     return "\n".join(lines)
 
 
@@ -433,6 +428,10 @@ def measure(subject):
                  "because the pass fuses them per item. A debug build of the driver compiling one "
                  "small crate: these are process-floor readings, not a budget claim.",
         "stamps": stamps.get("stamps", []),
+        # The store rows the columns leave out. Not rendered: every figure in the
+        # block is one `--check` re-derives, and a number no check reads is a claim
+        # with nothing behind it.
+        "prelude_rows": stamps.get("prelude_rows"),
     }
     shutil.rmtree(work, ignore_errors=True)
     return artifact

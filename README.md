@@ -87,29 +87,28 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7984 | 7984 | 0 | 0 | 0 |
-| expand | 8096 | 8096 | 0 | 0 | 0 |
-| lower | 8160 | 8160 | 106 | 177 | 68 |
-| resolve | 8428 | 8428 | 118 | 177 | 68 |
-| coherence | 8492 | 8492 | 118 | 177 | 68 |
-| typeck | 8812 | 8812 | 118 | 177 | 68 |
-| mir | 8876 | 8876 | 118 | 177 | 68 |
-| borrowck | 8876 | 8876 | 118 | 177 | 68 |
-| mono | 8876 | 8876 | 118 | 177 | 68 |
-| codegen | 9132 | 9132 | 118 | 177 | 68 |
-| link | 9132 | 9132 | 118 | 177 | 68 |
+| parse | 8452 | 8452 | 0 | 0 | 0 |
+| expand | 8708 | 8708 | 0 | 0 | 0 |
+| lower | 8708 | 8708 | 1 | 2 | 1 |
+| resolve | 8784 | 8784 | 1 | 2 | 1 |
+| coherence | 8976 | 8976 | 1 | 2 | 1 |
+| typeck | 9296 | 9296 | 1 | 2 | 1 |
+| mir | 9424 | 9424 | 1 | 2 | 1 |
+| borrowck | 9424 | 9424 | 1 | 2 | 1 |
+| mono | 9424 | 9424 | 1 | 2 | 1 |
+| codegen | 9808 | 9808 | 1 | 2 | 1 |
+| link | 9808 | 9808 | 1 | 2 | 1 |
 
-Peak over the run: **9132 kB**; 11 phases stamped once each, in the driver's order; the module was
+The defs, hir and bodies columns are the store rows of the program itself: the synthesised `std`
+prelude is spliced into the crate root before lowering and sits in the same store, so its rows are
+set aside rather than counted here (the artifact keeps the library's share as `prelude_rows`).
+
+Peak over the run: **9808 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
 `compiler/slice/phase-stamps.json`. A run writes that file and `--check` re-derives every figure
 above from it, so no figure here is typed.
-
-The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard library
-is part of it: every crate is compiled with `std` spliced in, 117 defs / 175 hir / 67 bodies of the
-last row. The artifact records that share on every row as
-`prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference.
 
 <!-- /compiler-slice:phase-stamps -->
 
@@ -142,29 +141,28 @@ readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 8104 | 8104 | 0 | 0 | 0 |
-| expand | 8168 | 8168 | 0 | 0 | 0 |
-| lower | 8168 | 8168 | 117 | 219 | 75 |
-| resolve | 8436 | 8436 | 129 | 219 | 75 |
-| coherence | 8628 | 8628 | 129 | 219 | 75 |
-| typeck | 8884 | 8884 | 129 | 219 | 75 |
-| mir | 8948 | 8948 | 129 | 219 | 75 |
-| borrowck | 8948 | 8948 | 129 | 219 | 75 |
-| mono | 8948 | 8948 | 129 | 219 | 75 |
-| codegen | 9268 | 9268 | 129 | 219 | 75 |
-| link | 9304 | 9304 | 129 | 219 | 75 |
+| parse | 8660 | 8660 | 0 | 0 | 0 |
+| expand | 8852 | 8852 | 0 | 0 | 0 |
+| lower | 8852 | 8852 | 12 | 44 | 8 |
+| resolve | 8992 | 8992 | 12 | 44 | 8 |
+| coherence | 9120 | 9120 | 12 | 44 | 8 |
+| typeck | 9440 | 9440 | 12 | 44 | 8 |
+| mir | 9504 | 9504 | 12 | 44 | 8 |
+| borrowck | 9504 | 9504 | 12 | 44 | 8 |
+| mono | 9504 | 9504 | 12 | 44 | 8 |
+| codegen | 9760 | 9760 | 12 | 44 | 8 |
+| link | 9880 | 9880 | 12 | 44 | 8 |
 
-Peak over the run: **9304 kB**; 11 phases stamped once each, in the driver's order; the module was
+The defs, hir and bodies columns are the store rows of the program itself: the synthesised `std`
+prelude is spliced into the crate root before lowering and sits in the same store, so its rows are
+set aside rather than counted here (the artifact keeps the library's share as `prelude_rows`).
+
+Peak over the run: **9880 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
 `compiler/slice/phase-stamps-core.json`. A run writes that file and `--check` re-derives every
 figure above from it, so no figure here is typed.
-
-The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard library
-is part of it: every crate is compiled with `std` spliced in, 117 defs / 175 hir / 67 bodies of the
-last row. The artifact records that share on every row as
-`prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference.
 
 <!-- /compiler-core:phase-stamps -->
 

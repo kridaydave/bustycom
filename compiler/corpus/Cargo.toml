@@ -121,6 +121,14 @@ name = "p32_vec"
 path = "src/bin/p32_vec.rs"
 
 [[bin]]
+name = "p32_io_fs"
+path = "src/bin/p32_io_fs.rs"
+
+[[bin]]
+name = "p33_fmt"
+path = "src/bin/p33_fmt.rs"
+
+[[bin]]
 name = "p34_atomic"
 path = "src/bin/p34_atomic.rs"
 

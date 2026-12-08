@@ -22,8 +22,9 @@
 //! anything that would need a projection before a body is built.
 
 use busty_diag::Diags;
+use busty_resolve::Resolution;
 use busty_span::Footprint;
-use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Store, Ty};
+use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
 use busty_typeck::{CheckedBody, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 
@@ -134,6 +135,8 @@ pub enum Rvalue {
     SliceRange { base: Place, start: Operand, end: Operand, inclusive: bool },
     /// The length of an array or a slice, as a `usize`.
     Len(Place),
+    /// `&str` from the bytes of a slice: the same two words, read as text.
+    MakeStr(Place),
     /// A string literal: its bytes are `literals[index]` and `len` is the number
     /// of them, so the value is the `&str` fat pointer `(ptr, len)` the type
     /// checker gave it.
@@ -165,9 +168,13 @@ pub enum Callee {
     /// A call through a closure value: the operand is the pair of words, and the
     /// closure's row names the signature and the shim the call reaches.
     Closure(Operand),
-    /// A call to one of the compiler-lowered `core::fmt` leaves. The helper it
-    /// becomes is emitted beside the module, so the signature is not a declared
-    /// one and the callee has no `DefId`.
+    /// A prelude routine the backend lowers to a kernel call, or one of the
+    /// compiler-lowered `core::fmt` leaves: [`Intrinsic`] names which. The
+    /// arguments are the call's own, the receiver first; what the operation
+    /// returns is the backend's, and a fallible one returns `-1` (or a status)
+    /// that this layer wraps in a `Result`. The helper a `core::fmt` leaf becomes
+    /// is emitted beside the module, so its signature is not a declared one and
+    /// the callee has no `DefId`.
     Intrinsic(Intrinsic),
 }
 
@@ -181,6 +188,10 @@ pub enum Operand {
     Unit,
     /// The address of a function item, `@symbol` at emission time.
     FnAddr(DefId),
+    /// A string literal, by its index in the body's literal table. It is a
+    /// pointer and a length, so the backend renders it as a constant pair rather
+    /// than as one machine value.
+    Str(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
@@ -230,6 +241,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::MakeSlice { .. }
         | Rvalue::Len(_)
         | Rvalue::StrLit { .. }
+        | Rvalue::MakeStr(_)
         | Rvalue::VecNew { .. }
         | Rvalue::Capacity(_)
         | Rvalue::Pop(_) => Vec::new(),
@@ -298,8 +310,7 @@ impl Footprint for MirBody {
 /// Build one body's MIR from its checked tree. Returns `None` with a coded
 /// diagnostic when the body's own invariants do not hold — never a silently
 /// half-built body.
-pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Diags) -> Option<MirBody> {
-    let _ = store;
+pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyId, diags: &mut Diags) -> Option<MirBody> {
     if body != checked.body {
         diags.error(
             busty_diag::Code::NOT_BUILT,
@@ -310,6 +321,7 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
     }
     let mut builder = Builder {
         store,
+        res,
         mir: MirBody {
             owner: checked.owner,
             ret: checked.sig.ret,
@@ -372,6 +384,7 @@ struct LoopTarget {
 
 struct Builder<'a> {
     store: &'a Store,
+    res: &'a Resolution,
     mir: MirBody,
     current: Bb,
     open: bool,
@@ -626,6 +639,12 @@ impl Builder<'_> {
     fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
         match &expr.kind {
             TExprKind::Int(value) => Ok(Operand::Int(*value, expr.ty)),
+            TExprKind::Unit => Ok(Operand::Unit),
+            TExprKind::Str(text) => {
+                self.mir.literals.push(text.clone());
+                Ok(Operand::Str(self.mir.literals.len() as u32 - 1))
+            }
+            TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
             TExprKind::Float(value) => Ok(Operand::Float(*value, expr.ty)),
             TExprKind::Bool(value) => Ok(Operand::Bool(*value)),
             TExprKind::Str(text) => {
@@ -690,6 +709,9 @@ impl Builder<'_> {
                         }
                         None => operands.push(self.lower_expr(arg)?),
                     }
+                }
+                if let Some(intrinsic) = self.store.intrinsic(*callee) {
+                    return self.lower_intrinsic(intrinsic, expr.ty, operands);
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
@@ -819,6 +841,9 @@ impl Builder<'_> {
                 self.lower_for_range(*var, start, end, *inclusive, body)
             }
             TExprKind::ForSlice { var, slice, by_ref, body } => self.lower_for_slice(*var, slice, *by_ref, body),
+            TExprKind::ForReadDir { var, iter, result, ok, err, body } => {
+                self.lower_for_read_dir(*var, iter, *result, *ok, *err, body)
+            }
             TExprKind::Read { place } => {
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Read(self.place(place)));
@@ -955,6 +980,9 @@ impl Builder<'_> {
                 let mut operands = vec![receiver];
                 for arg in args {
                     operands.push(self.lower_expr(arg)?);
+                }
+                if let Some(intrinsic) = self.store.intrinsic(*callee) {
+                    return self.lower_intrinsic(intrinsic, expr.ty, operands);
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
@@ -1141,6 +1169,349 @@ impl Builder<'_> {
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
         Ok(Operand::Unit)
+    }
+
+    /// A copy of an operand's value in a local of its own, so a place can name it.
+    fn materialise(&mut self, value: Operand, ty: Ty) -> Local {
+        match value {
+            Operand::Copy(local) => local,
+            other => {
+                let temp = self.temp(ty);
+                self.assign(temp, Rvalue::Use(other));
+                temp
+            }
+        }
+    }
+
+    /// `&place`, as an operand of a reference to `def`.
+    fn borrow_local(&mut self, local: Local, def: DefId, mutable: bool) -> Operand {
+        let temp = self.temp(Ty::Ref { def, mutable });
+        self.assign(temp, Rvalue::Borrow(Place { local, projections: Vec::new() }));
+        Operand::Copy(temp)
+    }
+
+    /// A string literal's place, for a routine that takes the bytes rather than
+    /// the value: the two words of the constant go into a local first.
+    fn str_place(&mut self, operand: Operand) -> Local {
+        self.materialise(operand, Ty::Str)
+    }
+
+    /// The LLVM struct slot of a variant's first payload field, from the layout
+    /// registration fixed. A `Result` payload is read through it, so the index
+    /// here and the index the backend writes come from one table.
+    fn payload_slot(&self, ty: Ty, variant: u32) -> Result<u32, ()> {
+        let Ty::Adt(def) = ty else { return Err(()) };
+        let layout = self.res.layout(def).ok_or(())?;
+        let variant_row = layout.variants.get(variant as usize).ok_or(())?;
+        Ok(variant_row.first)
+    }
+
+    /// `operand?`. The operand is a `Result`; its tag decides whether the value is
+    /// the `Ok` payload or the `Err` payload, and the `Err` one is returned from
+    /// this body — the point of the operator.
+    fn lower_try(&mut self, expr: &TExpr, operand: &TExpr, ok: u32, err: u32) -> Result<Operand, ()> {
+        let value = self.lower_expr(operand)?;
+        let local = self.materialise(value, operand.ty);
+        let place = Place { local, projections: Vec::new() };
+        let ok_slot = self.payload_slot(operand.ty, ok)?;
+        let err_slot = self.payload_slot(operand.ty, err)?;
+        let Some((ret_template, ret_args)) = self.res.decompose(self.mir.ret) else { return Err(()) };
+        let _ = ret_template;
+        let returned_err = ret_args.get(1).copied().unwrap_or(Ty::Unit);
+
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place.clone()));
+        let accepted = self.temp(Ty::Bool);
+        self.assign(accepted, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(ok as i128, Ty::Int(IntTy::I32))));
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(accepted), then_bb: ok_bb, else_bb: err_bb });
+
+        self.switch_to(ok_bb);
+        let dest = self.temp(expr.ty);
+        if expr.ty == Ty::Unit {
+            self.assign(dest, Rvalue::Use(Operand::Unit));
+        } else {
+            let payload = Place { local, projections: vec![Projection::Field(ok_slot)] };
+            self.assign(dest, Rvalue::Read(payload));
+        }
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(err_bb);
+        let error = self.temp(returned_err);
+        self.assign(error, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
+        let ret_ty = self.mir.ret;
+        let stopped = self.temp(ret_ty);
+        self.assign(stopped, Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Copy(error)] });
+        self.terminate(Terminator::Return(Some(Operand::Copy(stopped))));
+
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `for entry in read_dir(…)`. There is no `Iterator` trait here, so the loop
+    /// is lowered to the one step it needs: a `readdir` per turn, and a tag that
+    /// says whether the directory is finished. A failing read binds its `Err` for
+    /// the body one last time and then ends the loop, so a directory that fails
+    /// halfway cannot spin.
+    fn lower_for_read_dir(
+        &mut self,
+        var: busty_typeck::LocalId,
+        iter: &TExpr,
+        result: Ty,
+        ok: u32,
+        err: u32,
+        body: &TBlock,
+    ) -> Result<Operand, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let walked = self.lower_expr(iter)?;
+        let dir = self.materialise(walked, iter.ty);
+        // The entry a `readdir` writes into: a fixed 256-byte buffer with no heap
+        // behind it, which the kernel call fills with a NUL-terminated name.
+        let entry = self.temp(Ty::Adt(prelude.dir_entry));
+        let head = self.new_block();
+        let some_bb = self.new_block();
+        let empty_bb = self.new_block();
+        let failed_bb = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let status = self.temp(Ty::Int(IntTy::I32));
+        let args = vec![
+            self.borrow_local(dir, prelude.read_dir, true),
+            self.borrow_local(entry, prelude.dir_entry, true),
+        ];
+        self.assign(status, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::ReadDirNext), args });
+        let filled = self.temp(Ty::Bool);
+        self.assign(filled, Rvalue::Binary(BinOp::Gt, Operand::Copy(status), Operand::Int(0, Ty::Int(IntTy::I32))));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(filled), then_bb: some_bb, else_bb: empty_bb });
+
+        self.switch_to(empty_bb);
+        let finished = self.temp(Ty::Bool);
+        self.assign(finished, Rvalue::Binary(BinOp::Eq, Operand::Copy(status), Operand::Int(0, Ty::Int(IntTy::I32))));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(finished), then_bb: exit, else_bb: failed_bb });
+
+        self.loops.push(LoopTarget { head, exit });
+
+        // One entry: `Ok(entry)`, then the body, then the next turn.
+        self.switch_to(some_bb);
+        self.assign(
+            Local(var),
+            Rvalue::Aggregate { variant: Some(ok), fields: vec![Operand::Copy(entry)] },
+        );
+        self.lower_block(body, None)?;
+        if self.open {
+            self.terminate(Terminator::Goto(head));
+        }
+
+        // A read that failed: `Err(Error { code })` for the body's last turn. A
+        // `continue` from that turn leaves the loop rather than going back to the
+        // head, where the same failure would be read again and again.
+        self.loops.pop();
+        self.loops.push(LoopTarget { head: exit, exit });
+
+        self.switch_to(failed_bb);
+        let kind = self.temp(Ty::Int(IntTy::U8));
+        self.assign(kind, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind), args: Vec::new() });
+        let error = self.temp(Ty::Adt(prelude.error));
+        self.assign(error, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(kind)] });
+        self.assign(
+            Local(var),
+            Rvalue::Aggregate { variant: Some(err), fields: vec![Operand::Copy(error)] },
+        );
+        self.lower_block(body, None)?;
+        if self.open {
+            self.terminate(Terminator::Goto(exit));
+        }
+
+        self.loops.pop();
+        self.switch_to(exit);
+        let _ = result;
+        Ok(Operand::Unit)
+    }
+
+    /// A prelude routine's call. The backend's part is the kernel operation; what
+    /// the program wrote is a `Result`, and a fallible operation's raw `-1` is
+    /// turned into the error variant here.
+    fn lower_intrinsic(&mut self, intrinsic: Intrinsic, declared: Ty, args: Vec<Operand>) -> Result<Operand, ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        match self.res.decompose(declared) {
+            Some((template, result_args)) if template == prelude.result && result_args.len() == 2 => {
+                let (payload, error) = (result_args[0], result_args[1]);
+                self.lower_fallible(intrinsic, declared, payload, error, prelude, args)
+            }
+            _ => {
+                let temp = self.temp(declared);
+                self.assign(temp, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args });
+                Ok(Operand::Copy(temp))
+            }
+        }
+    }
+
+    /// A `SeekFrom` as the two values `lseek` takes: the offset, and the whence it
+    /// is counted from. `Start` is `SEEK_SET`, `Current` is `SEEK_CUR` and `End` is
+    /// `SEEK_END`, which is not the order the enum declares them in.
+    fn lower_seek_from(&mut self, operand: Operand) -> Result<(Operand, Operand), ()> {
+        let Some(prelude) = self.store.prelude else { return Err(()) };
+        let local = self.materialise(operand, Ty::Adt(prelude.seek_from));
+        let place = Place { local, projections: Vec::new() };
+        let offset = self.temp(Ty::Int(IntTy::I64));
+        let whence = self.temp(Ty::Int(IntTy::I32));
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place.clone()));
+        let start_bb = self.new_block();
+        let other_bb = self.new_block();
+        let current_bb = self.new_block();
+        let end_bb = self.new_block();
+        let join = self.new_block();
+        let reading = self.temp(Ty::Bool);
+        self.assign(reading, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(0, Ty::Int(IntTy::I32))));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(reading), then_bb: start_bb, else_bb: other_bb });
+        self.switch_to(start_bb);
+        self.seek_arm(place.clone(), prelude.seek_from, 0, &offset, &whence, 0);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(other_bb);
+        let ending = self.temp(Ty::Bool);
+        self.assign(ending, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(1, Ty::Int(IntTy::I32))));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(ending), then_bb: end_bb, else_bb: current_bb });
+        self.switch_to(end_bb);
+        self.seek_arm(place.clone(), prelude.seek_from, 1, &offset, &whence, 2);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(current_bb);
+        self.seek_arm(place, prelude.seek_from, 2, &offset, &whence, 1);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok((Operand::Copy(offset), Operand::Copy(whence)))
+    }
+
+    /// One `SeekFrom` arm: the payload it carries, and the `whence` it means.
+    fn seek_arm(&mut self, place: Place, def: DefId, variant: u32, offset: &Local, whence: &Local, whence_value: i32) {
+        let slot = self.payload_slot(Ty::Adt(def), variant).unwrap_or(variant + 1);
+        let payload = Place { local: place.local, projections: vec![Projection::Field(slot)] };
+        self.assign(*offset, Rvalue::Read(payload));
+        self.assign(*whence, Rvalue::Use(Operand::Int(whence_value as i128, Ty::Int(IntTy::I32))));
+    }
+
+    /// A fallible prelude routine: the raw call, then the `Result` the source
+    /// declared. The error kind is read from `errno` in the failing block itself,
+    /// before any other call can overwrite it.
+    fn lower_fallible(
+        &mut self,
+        intrinsic: Intrinsic,
+        declared: Ty,
+        payload: Ty,
+        error_ty: Ty,
+        prelude: Prelude,
+        args: Vec<Operand>,
+    ) -> Result<Operand, ()> {
+        let mut args = args;
+        // Where an operation fills a value in place, the place exists before the
+        // call and the payload is that value once the call has succeeded.
+        let mut filled: Option<Local> = None;
+        match intrinsic {
+            Intrinsic::FsMetadata => {
+                let metadata = self.temp(payload);
+                self.assign(
+                    metadata,
+                    Rvalue::Aggregate {
+                        variant: None,
+                        fields: vec![Operand::Int(0, Ty::Int(IntTy::U64)), Operand::Int(0, Ty::Int(IntTy::U32))],
+                    },
+                );
+                args.push(self.borrow_local(metadata, prelude.metadata, true));
+                filled = Some(metadata);
+            }
+            Intrinsic::FileSeek => {
+                let Some(from) = args.pop() else { return Err(()) };
+                let (offset, whence) = self.lower_seek_from(from)?;
+                args.push(offset);
+                args.push(whence);
+            }
+            _ => {}
+        }
+        // The bytes a UTF-8 check reads are the argument's own place, kept before
+        // the call consumes the operand list.
+        let checked_bytes = match intrinsic {
+            Intrinsic::StrFromUtf8 => match args.first() {
+                Some(Operand::Copy(local)) => Some(Place { local: *local, projections: Vec::new() }),
+                _ => return Err(()),
+            },
+            _ => None,
+        };
+        let raw_ty = Ty::Int(IntTy::I64);
+        let raw = self.temp(raw_ty);
+        self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), args });
+
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        let join = self.new_block();
+        let accepted = self.temp(Ty::Bool);
+        let test = match intrinsic {
+            Intrinsic::StrFromUtf8 => Rvalue::Binary(BinOp::Eq, Operand::Copy(raw), Operand::Int(0, raw_ty)),
+            _ => Rvalue::Binary(BinOp::Ge, Operand::Copy(raw), Operand::Int(0, raw_ty)),
+        };
+        self.assign(accepted, test);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(accepted), then_bb: ok_bb, else_bb: err_bb });
+
+        let dest = self.temp(declared);
+
+        self.switch_to(ok_bb);
+        let payload_value = match intrinsic {
+            Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite => Operand::Unit,
+            Intrinsic::FsReadDir => {
+                let value = self.temp(payload);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(raw)] });
+                Operand::Copy(value)
+            }
+            Intrinsic::FileOpen | Intrinsic::FileCreate => {
+                let value = self.temp(payload);
+                self.assign(value, Rvalue::Aggregate { variant: None, fields: vec![Operand::Copy(raw)] });
+                Operand::Copy(value)
+            }
+            Intrinsic::FsMetadata => Operand::Copy(filled.ok_or(())?),
+            Intrinsic::StrFromUtf8 => {
+                let value = self.temp(Ty::Str);
+                self.assign(value, Rvalue::MakeStr(checked_bytes.ok_or(())?));
+                Operand::Copy(value)
+            }
+            _ => Operand::Copy(raw),
+        };
+        let fields = match matches!(intrinsic, Intrinsic::FsCreateDirAll | Intrinsic::FsRemoveFile | Intrinsic::FsWrite) {
+            true => Vec::new(),
+            false => vec![payload_value],
+        };
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields });
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(err_bb);
+        // The error value is the kind's own type: an `io::Error` for a kernel call,
+        // and the `Utf8Error` a byte string that is not text produces.
+        let (error_ty, fields) = match intrinsic {
+            Intrinsic::StrFromUtf8 => {
+                let valid = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(
+                    valid,
+                    Rvalue::Binary(BinOp::Sub, Operand::Copy(raw), Operand::Int(1, Ty::Int(IntTy::I64))),
+                );
+                (error_ty, vec![Operand::Copy(valid)])
+            }
+            _ => {
+                let kind = self.temp(Ty::Int(IntTy::U8));
+                self.assign(
+                    kind,
+                    Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::OsErrorKind), args: Vec::new() },
+                );
+                (Ty::Adt(prelude.error), vec![Operand::Copy(kind)])
+            }
+        };
+        let error = self.temp(error_ty);
+        self.assign(error, Rvalue::Aggregate { variant: None, fields });
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![Operand::Copy(error)] });
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
     }
 
     /// `for x in slice`. The index is the loop's counter and each element is read
@@ -1435,6 +1806,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(fields.iter().filter_map(operand_local))
                         }
                         Rvalue::ClosureFnPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::MakeStr(place) => read.push(place.local),
                         Rvalue::StrLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
                         Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
@@ -1482,7 +1854,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
 fn operand_local(operand: &Operand) -> Option<Local> {
     match operand {
         Operand::Copy(local) => Some(*local),
-        Operand::Int(..) | Operand::Float(..) | Operand::Bool(_) | Operand::Unit | Operand::FnAddr(_) => None,
+        Operand::Int(..) | Operand::Float(..) | Operand::Bool(_) | Operand::Unit | Operand::FnAddr(_) | Operand::Str(_) => None,
     }
 }
 
