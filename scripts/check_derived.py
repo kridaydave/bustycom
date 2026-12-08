@@ -270,6 +270,11 @@ def check(base=None, cwd=None):
     """The gate: what this branch changed that it may not."""
     root = cwd or ROOT
     resolved = base_of(base, cwd=root)
+    # Judged from where this branch diverged, not from where the base has got to: a
+    # branch that is behind master holds none of master's newer lines, and a plain
+    # two-dot diff from master's tip would read every one of them as this branch
+    # deleting them — including the ones a generated file gained.
+    resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
     subjects = [line for line in git("log", "--format=%s", "%s..HEAD" % resolved, cwd=root,
                                      check=False).stdout.splitlines() if line.strip()]
     if subjects and all(WRITER_SUBJECT.match(line) for line in subjects):
