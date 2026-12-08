@@ -2395,6 +2395,20 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         assert!(first_error(&s).message.contains("no_panic"), "{:?}", s.diags.items());
+
+        // A `derive` written inside a `#[cfg_attr]` is a derive, not a dropped
+        // attribute: with the feature off there is none, and with it on the derive
+        // is read and reported as the derive it is (here: one no linked crate
+        // declares, which is a refusal that names it).
+        let derived = "#[cfg_attr(feature = \"dbg\", derive(Debug))]\npub struct S { pub v: u8 }\n";
+        let path = write_crate(derived);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata --cfg feature=\"dbg\"");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "the derive is read when its predicate holds");
+        assert!(first_error(&s).message.contains("Debug"), "{:?}", s.diags.items());
     }
 
     /// The prelude's other macros: an `assert!` that passes, an `assert_eq!` that

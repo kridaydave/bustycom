@@ -57,7 +57,7 @@ comparison. Neither is a discovery.
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 | `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
-| `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 and nothing on stdout |
+| `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 

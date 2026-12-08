@@ -379,8 +379,12 @@ impl CfgSet {
     /// Whether the crate is built with this predicate.
     pub fn holds(&self, cfg: &Cfg) -> bool {
         match cfg {
+            // `#[cfg(unix)]` asks whether a name is set. A key that carries a value
+            // (`target_os = "linux"`) is not a name: `#[cfg(target_os)]` is false,
+            // and answering it true keeps an item rustc drops.
             Cfg::Name(name) => {
-                self.names.iter().any(|set| set == name) || self.keys.iter().any(|(key, _)| key == name)
+                self.names.iter().any(|set| set == name)
+                    || self.keys.iter().any(|(key, value)| key == name && value.is_empty())
             }
             Cfg::Key(key, value) => self.keys.iter().any(|(set_key, set_value)| set_key == key && set_value == value),
             Cfg::All(list) => list.iter().all(|one| self.holds(one)),
@@ -1522,22 +1526,52 @@ fn fields_tree<S: SpanSource>(
 /// unknown derive points at. A derive list this build cannot read is left in the
 /// item's [`Attrs`] instead, so the refusal names the attribute it met.
 #[cfg(feature = "syn-frontend")]
-fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId) -> Vec<Derive> {
+fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, cfg: &CfgSet) -> Vec<Derive> {
     use syn::spanned::Spanned;
     let mut derives = Vec::new();
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("derive")) {
-        let parsed =
-            attr.parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated);
-        let Ok(paths) = parsed else { continue };
-        for path in paths {
-            let segments: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
-            let Some((name, qualifier)) = segments.split_last() else { continue };
-            derives.push(Derive {
-                path: segments.join("::"),
-                name: name.clone(),
-                qualifier: qualifier.to_vec(),
-                span: spans.span_of(path.span(), file),
-            });
+    {
+        let mut add = |list: &syn::MetaList, derives: &mut Vec<Derive>| {
+            let parsed =
+                list.parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated);
+            let Ok(paths) = parsed else { return };
+            for path in paths {
+                let segments: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+                let Some((name, qualifier)) = segments.split_last() else { continue };
+                derives.push(Derive {
+                    path: segments.join("::"),
+                    name: name.clone(),
+                    qualifier: qualifier.to_vec(),
+                    span: spans.span_of(path.span(), file),
+                });
+            }
+        };
+        for attr in attrs {
+            if let syn::Meta::List(list) = &attr.meta {
+                if list.path.is_ident("derive") {
+                    add(list, &mut derives);
+                }
+            }
+        }
+        // A derive may be written inside a `#[cfg_attr]` — the shape serde puts on
+        // every type. When the predicate holds it is a derive like any other, and
+        // when it does not there is none; either way it is decided here rather than
+        // dropped, which is what an unread `cfg_attr` would do.
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg_attr")) {
+            let parsed =
+                attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
+            let Ok(args) = parsed else { continue };
+            let mut written = args.iter();
+            let Some(predicate) = written.next().and_then(cfg_expr) else { continue };
+            if !cfg.holds(&predicate) {
+                continue;
+            }
+            for inner in written {
+                if let syn::Meta::List(list) = inner {
+                    if list.path.is_ident("derive") {
+                        add(list, &mut derives);
+                    }
+                }
+            }
         }
     }
     derives
@@ -1849,7 +1883,7 @@ fn struct_tree<S: SpanSource>(
     cfg: &CfgSet,
 ) -> StructTree {
     use quote::ToTokens;
-    let derives = derives_of(&s.attrs, lines, file);
+    let derives = derives_of(&s.attrs, lines, file, cfg);
     let (style, fields) = fields_tree(&s.fields, lines, file, cfg, &mut attrs);
     // What rustc passes a derive is the item without its `#[derive]` attributes;
     // keeping them in would make the derive's own input name itself.
@@ -1895,7 +1929,7 @@ fn enum_tree<S: SpanSource>(
             discriminant: variant.discriminant.is_some(),
         });
     }
-    let derives = derives_of(&e.attrs, lines, file);
+    let derives = derives_of(&e.attrs, lines, file, cfg);
     EnumTree {
         name: e.ident.to_string(),
         name_span: lines.span_of(e.ident.span(), file),
@@ -1946,13 +1980,18 @@ fn trait_tree<S: SpanSource>(
                     has_default,
                 });
             }
-            syn::TraitItem::Const(constant) => consts.push(ConstTree {
-                name: constant.ident.to_string(),
-                name_span: lines.span_of(constant.ident.span(), file),
-                ty: ty_src(&constant.ty),
-                value: None,
-                span: lines.span_of(constant.span(), file),
-            }),
+            syn::TraitItem::Const(constant) => {
+                if attrs_of(&constant.attrs, cfg).is_none() {
+                    continue;
+                }
+                consts.push(ConstTree {
+                    name: constant.ident.to_string(),
+                    name_span: lines.span_of(constant.ident.span(), file),
+                    ty: ty_src(&constant.ty),
+                    value: None,
+                    span: lines.span_of(constant.span(), file),
+                });
+            }
             // An associated type or a macro in a trait: counted so the refusal
             // names it, never dropped.
             _ => other_items += 1,
@@ -1990,7 +2029,11 @@ fn impl_tree<S: SpanSource>(
                 // resolution never looks a method up by module name.
                 methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), &function.block, lines, file));
             }
-            syn::ImplItem::Const(constant) => consts.push(const_tree(constant, lines, file)),
+            syn::ImplItem::Const(constant) => {
+                if attrs_of(&constant.attrs, cfg).is_some() {
+                    consts.push(const_tree(constant, lines, file));
+                }
+            }
             // A `type` or a macro in an impl block: counted so the refusal names
             // it, never dropped.
             _ => other_items += 1,
