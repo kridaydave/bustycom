@@ -142,10 +142,13 @@ engines:
   recursing — each `BUSTY004` naming the macro; the numbers are in
   `crates/busty-syntax/src/macro_rules.rs` and `BuiltinExpansion`, where a change
   to one is a change to the other. Hygiene is a rename rather than a syntax
-  context: the names a transcriber binds are made unique per expansion, which the
-  resolver that follows can honour, and the one binding shape it cannot rename —
-  a name bound in a pattern — is refused by name rather than resolved to the
-  caller's.
+  context: the names a transcriber binds are made unique per expansion, and every
+  use of one moves with it, which the resolver that follows can honour. What stays
+  as written is what a name's *position* says it is not the binding — a field or a
+  method after `.`, a path segment after `::`, and a struct-literal label, whose
+  shorthand value is renamed under the label it keeps. The one binding shape it
+  cannot rename — a name bound in a pattern — is refused by name rather than
+  resolved to the caller's.
 - **proc macros** are not. A proc-macro crate is a dylib linked against the
   sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.
   Kriday's ruling allows a **rustc host process**, which is the route

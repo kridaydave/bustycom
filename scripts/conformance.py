@@ -869,6 +869,12 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
     too, so the bug budget can only be paid down. A `refuse` case the compiler has
     outgrown is the same kind of debt: it passes now, so the corpus must promote it
     and the floor must rise.
+
+    `refused_exempt` does the same for a case the corpus declares `pass` and this
+    build refuses: such a row lands in the refused tally, which no floor reads, so a
+    case written against a surface that does not exist yet would be born dead and
+    the gate would stay green. Each entry names the case and the surface it waits
+    on, and an entry whose case starts passing is stale and fails the gate.
     """
     reasons = []
     what = _label(floor_path, "conformance/floor.json")
@@ -921,8 +927,28 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
         if row.get("promote"):
             reasons.append("%s now compiles and matches rustc: a refusal the compiler outgrew must be promoted "
                            "to `pass` and `min_passed` raised in the same commit" % row["case"])
-    return {"min_cases": min_cases, "min_passed": min_passed,
-            "failed_exempt": sorted(exempt), "ok": not reasons, "reasons": reasons}
+
+    allowed = {}
+    for entry in floor.get("refused_exempt") or []:
+        if isinstance(entry, dict):
+            allowed[entry["case"]] = entry.get("reason")
+        else:
+            allowed[entry] = False
+    born_dead = {row["case"]: row.get("refusal") or "no code"
+                 for row in rows if row.get("kind") == "pass" and row.get("verdict") == "refused"}
+    for case in sorted(born_dead):
+        if case not in allowed:
+            reasons.append("%s declares `pass` and this build refuses it (%s): a case written against a surface "
+                           "that does not exist yet can never fail, so name it in `refused_exempt` with the "
+                           "surface it waits on or make it a `refuse` case" % (case, born_dead[case]))
+        elif not allowed[case]:
+            reasons.append("%s is refused-exempted with no reason, so the exemption covers every refusal of it: "
+                           "name the surface it waits on" % case)
+    for case in sorted(set(allowed) - set(born_dead)):
+        reasons.append("the refusal exemption for %s is stale: it is no longer a `pass` case this build refuses, "
+                       "so remove the entry and raise `min_passed`" % case)
+    return {"min_cases": min_cases, "min_passed": min_passed, "failed_exempt": sorted(exempt),
+            "refused_exempt": sorted(allowed), "ok": not reasons, "reasons": reasons}
 
 
 def require_artifact(artifact, artifact_path=ARTIFACT):

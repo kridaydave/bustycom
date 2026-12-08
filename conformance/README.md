@@ -133,7 +133,11 @@ different failure of the same file still fails, and an exemption that stops fail
 — or starts failing for another reason — fails the gate until it is retired. A
 `refuse` case the compiler has outgrown is the same kind of debt: the scoreboard
 marks it `promote`, and the gate fails until the case is flipped to `pass` and
-`min_passed` is raised in the same commit.
+`min_passed` is raised in the same commit. `refused_exempt` is the mirror image of
+that budget: a case the corpus declares `pass` that this build refuses lands in the
+refused tally, which no floor counts, so without a rule it would be born dead and
+the gate would stay green. Each entry names the case and the surface it waits on,
+and an entry whose case starts passing is stale and fails the gate.
 
 ## Running it
 

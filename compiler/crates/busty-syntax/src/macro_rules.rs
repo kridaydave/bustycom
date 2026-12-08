@@ -230,7 +230,7 @@ impl Definition {
             }
             let mut renamed = Renamer::new(invocation);
             let mut scope = Vec::new();
-            let transcriber = renamed.rewrite(&arm.transcriber, &mut scope);
+            let transcriber = renamed.rewrite(&arm.transcriber, &mut scope, false);
             let mut out = Vec::new();
             transcribe(&transcriber, &bindings, &mut out)?;
             return Ok(out.into_iter().collect());
@@ -872,6 +872,52 @@ struct Renamer {
     fresh: usize,
 }
 
+/// Whether the brace group at `at` opens a struct literal's field list rather
+/// than a block. A brace that a block keyword or an arm's `=>` governs opens a
+/// block; a brace that follows a path, or that sits where an operand goes (after
+/// `=`, `,` or `;`), opens a struct literal's body. Everything in between — a
+/// path's segments, a call's arguments, a literal — belongs to the head either
+/// way and is stepped over.
+fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
+    let mut saw_path = false;
+    let mut index = at;
+    let mut steps = 0;
+    while let Some(back) = index.checked_sub(1) {
+        index = back;
+        steps += 1;
+        if steps > 256 {
+            return false;
+        }
+        match items.get(back) {
+            Some(Transcriber::Token(TokenTree::Ident(word))) => {
+                if matches!(
+                    word.to_string().as_str(),
+                    "if" | "while" | "match" | "for" | "else" | "loop" | "fn" | "unsafe" | "impl" | "trait"
+                        | "const" | "static"
+                ) {
+                    return false;
+                }
+                saw_path = true;
+            }
+            Some(Transcriber::Token(TokenTree::Punct(p))) => {
+                let arrow = p.as_char() == '>'
+                    && matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(equal))) if equal.as_char() == '=' && equal.spacing() == proc_macro2::Spacing::Joint);
+                if arrow {
+                    return false;
+                }
+                // An operand position ends the search, and only a path between it
+                // and the brace says the brace is a literal's body: a bare block
+                // expression after a `;` has no path in front of it.
+                if matches!(p.as_char(), '=' | ',' | ';') {
+                    return saw_path;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_path
+}
+
 impl Renamer {
     fn new(invocation: u64) -> Renamer {
         Renamer { invocation, fresh: 0 }
@@ -886,28 +932,47 @@ impl Renamer {
     /// Rewrite a transcriber, renaming every name it binds and every use of one,
     /// scope by scope: a brace group is a scope, and a repetition is transparent
     /// because it splices into the scope around it.
-    fn rewrite(&mut self, items: &[Transcriber], scope: &mut Vec<(String, String)>) -> Vec<Transcriber> {
+    fn rewrite(
+        &mut self,
+        items: &[Transcriber],
+        scope: &mut Vec<(String, String)>,
+        literal_body: bool,
+    ) -> Vec<Transcriber> {
         let depth = scope.len();
         let mut out = Vec::with_capacity(items.len());
         let mut at = 0usize;
         while at < items.len() {
             match &items[at] {
                 Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
-                    out.push(items[at].clone());
-                    at += 1;
-                    while let Some(Transcriber::Token(TokenTree::Ident(word))) = items.get(at) {
-                        if word == "mut" || word == "ref" {
+                    // `let x = x + 1` names a *new* `x`: the initialiser reads the
+                    // binding that was in scope before this statement, so the
+                    // statement is rewritten as a whole and its binding pushed only
+                    // once the initialiser is behind it.
+                    let end = (at..items.len())
+                        .find(|index| matches!(items.get(*index), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ';'))
+                        .unwrap_or(items.len());
+                    let mut name_at = at + 1;
+                    while matches!(items.get(name_at), Some(Transcriber::Token(TokenTree::Ident(word))) if word == "mut" || word == "ref")
+                    {
+                        name_at += 1;
+                    }
+                    match items.get(name_at) {
+                        Some(Transcriber::Token(TokenTree::Ident(name))) => {
+                            let fresh = self.name(name);
+                            let rest = self.rewrite(&items[name_at + 1..end], scope, literal_body);
+                            out.extend(items[at..name_at].iter().cloned());
+                            scope.push((name.to_string(), fresh.to_string()));
+                            out.push(Transcriber::Token(TokenTree::Ident(fresh)));
+                            out.extend(rest);
+                            if end < items.len() {
+                                out.push(items[end].clone());
+                            }
+                            at = end + 1;
+                        }
+                        _ => {
                             out.push(items[at].clone());
                             at += 1;
-                        } else {
-                            break;
                         }
-                    }
-                    if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(at) {
-                        let fresh = self.name(name);
-                        scope.push((name.to_string(), fresh.to_string()));
-                        out.push(Transcriber::Token(TokenTree::Ident(fresh)));
-                        at += 1;
                     }
                 }
                 Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
@@ -969,34 +1034,49 @@ impl Renamer {
                         || matches!(previous, Some((':', proc_macro2::Spacing::Joint)));
                     // A label opens a brace group's stream or follows a comma in
                     // one, and the colon after it is never part of a `::`.
-                    let starts = previous.is_none() || matches!(previous, Some(('{', _)) | Some((',', _)));
+                    let starts = previous.is_none() || matches!(previous, Some((',', _)));
                     let label = starts
                         && matches!(items.get(at + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Alone);
+                    // A field shorthand — `P { x }` — is both a label and a use.
+                    // The label keeps the name the program wrote, so the shorthand
+                    // is spelled out as `x: x__macro…` rather than renamed whole.
+                    let shorthand = literal_body
+                        && starts
+                        && match items.get(at + 1) {
+                            None => true,
+                            Some(Transcriber::Token(TokenTree::Punct(p))) => p.as_char() == ',',
+                            _ => false,
+                        };
                     let renamed = match member || label {
                         true => None,
                         false => scope.iter().rev().find(|(written, _)| written == &word.to_string()).map(|(_, fresh)| fresh.clone()),
                     };
-                    match renamed {
-                        Some(fresh) => {
+                    match (renamed, shorthand) {
+                        (Some(fresh), true) => {
+                            out.push(items[at].clone());
+                            out.push(Transcriber::Token(TokenTree::Punct(proc_macro2::Punct::new(':', proc_macro2::Spacing::Alone))));
+                            out.push(Transcriber::Token(TokenTree::Ident(proc_macro2::Ident::new(&fresh, word.span()))));
+                        }
+                        (Some(fresh), false) => {
                             out.push(Transcriber::Token(TokenTree::Ident(proc_macro2::Ident::new(&fresh, word.span()))))
                         }
-                        None => out.push(items[at].clone()),
+                        (None, _) => out.push(items[at].clone()),
                     }
                     at += 1;
                 }
                 Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
                     let mut inner = scope.clone();
-                    let rewritten = self.rewrite(inside, &mut inner);
+                    let rewritten = self.rewrite(inside, &mut inner, opens_a_struct_literal(items, at));
                     out.push(Transcriber::Group { delim: Delimiter::Brace, items: rewritten });
                     at += 1;
                 }
                 Transcriber::Group { delim, items: inside } => {
-                    let rewritten = self.rewrite(inside, scope);
+                    let rewritten = self.rewrite(inside, scope, false);
                     out.push(Transcriber::Group { delim: *delim, items: rewritten });
                     at += 1;
                 }
                 Transcriber::Repeat { items: inside, sep, op } => {
-                    let rewritten = self.rewrite(inside, scope);
+                    let rewritten = self.rewrite(inside, scope, literal_body);
                     out.push(Transcriber::Repeat { items: rewritten, sep: sep.clone(), op: *op });
                     at += 1;
                 }
@@ -1091,6 +1171,34 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { () => {{ let x = P { n: 5 }; x.n }} }", "").unwrap(),
             "{ let x__macro0_1 = P { n : 5 } ; x__macro0_1 . n }"
+        );
+    }
+
+    #[test]
+    fn a_rebinding_reads_the_binding_it_shadows() {
+        // The initialiser of the second `let` must see the first binding, not the
+        // one the same statement introduces.
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let x = 10; let x = x + 1; x }} }", "").unwrap(),
+            "{ let x__macro0_1 = 10 ; let x__macro0_2 = x__macro0_1 + 1 ; x__macro0_2 }"
+        );
+    }
+
+    #[test]
+    fn a_field_shorthand_keeps_its_label_and_renames_its_value() {
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let n = 5; P { n } }} }", "").unwrap(),
+            "{ let n__macro0_1 = 5 ; P { n : n__macro0_1 } }"
+        );
+        // The same lone name as a block's tail expression is the binding itself.
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let n = 5; { n } }} }", "").unwrap(),
+            "{ let n__macro0_1 = 5 ; { n__macro0_1 } }"
+        );
+        // A name this expansion does not bind is left exactly as written.
+        assert_eq!(
+            expand("macro_rules! m { ($v:expr) => { P { v: $v } } }", "1").unwrap(),
+            "P { v : 1 }"
         );
     }
 

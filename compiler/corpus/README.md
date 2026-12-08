@@ -109,15 +109,21 @@ because they are runtime behaviour this layer deliberately does not implement:
     caller's `x` are different names. This build renames the names a transcriber
     binds — a `let` binding and a `fn` parameter — per expansion
     (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
-    resolver that follows: `conformance/corpus/macros/hygiene.rs` and
-    `conformance/corpus/macros/shadow.rs` are the two programs that need it, and
-    both print what rustc prints. A field, a method or a path segment is not a
-    binding and is never renamed; the cost of the scheme is that a program of its
-    own named `x__macro<serial>_<n>` would be shadowed by a rename. What is not
-    renamed is a name bound in a *pattern* a transcriber writes, because renaming
-    it means rewriting the arm it belongs to; a call whose own tokens write that
-    name is refused by name instead (`refusals/macro_hygiene.rs`). The corpus
-    exercises both halves.
+    resolver that follows: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
+    `rebinding.rs` and `shorthand.rs` are the programs that need it, and all print
+    what rustc prints. Four positions are exemptions, and they are positional
+    rather than guessed from the name: a word after `.` is a field or a method, a
+    word after `::` is a path segment, a word that opens a brace group's field list
+    is a struct-literal label, and a field shorthand (`P { x }`) keeps its label
+    while the value it fills is renamed (`P { x: x__macro… }`). Every *use* of a
+    binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
+    filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
+    bound reads the earlier binding in its initialiser. The cost of the scheme is
+    that a program of its own named `x__macro<serial>_<n>` would be shadowed by a
+    rename. What is not renamed is a name bound in a *pattern* a transcriber
+    writes, because renaming it means rewriting the arm it belongs to; a call whose
+    own tokens write that name is refused by name instead
+    (`refusals/macro_hygiene.rs`). The corpus exercises both halves.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.
