@@ -6881,9 +6881,10 @@ fn printf_format(format: &str, args: &[TExpr]) -> Option<String> {
                     // A `bool` prints as `true`/`false`: codegen passes one of two
                     // string constants to this `%s`, so the text is Rust's.
                     Ty::Bool => out.push_str("%s"),
-                    // A `&str` is its bytes: `%s` reads the pointer word and stops
-                    // at the NUL every string here carries.
-                    Ty::Str => out.push_str("%s"),
+                    // A `&str` is its bytes and their length: `%.*s` takes the
+                    // length as an argument and the pointer as the next one, so a
+                    // string that is a window on a buffer cannot run past it.
+                    Ty::Str => out.push_str("%.*s"),
                     _ => return None,
                 }
                 index += 2;

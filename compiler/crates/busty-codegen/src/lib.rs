@@ -1115,13 +1115,10 @@ impl LlvmBackend {
                                             ));
                                             format!("ptr %{temp}")
                                         }
-                                        // A `&str` is a pointer and a length; `%s`
-                                        // reads the first of them and stops at the
-                                        // NUL every string here carries.
-                                        Ty::Str => {
-                                            let text = os::str_data(item, arg, &mut temps, &mut ir)?;
-                                            format!("ptr {text}")
-                                        }
+                                        // A `&str` is a pointer and a length, and
+                                        // `%.*s` reads both: a string cut out of a
+                                        // buffer has no terminator to stop at.
+                                        Ty::Str => os::str_print_args(item, arg, &mut temps, &mut ir)?,
                                         other => promote(item, &mut ir, &mut temps, value, other),
                                     });
                                 }

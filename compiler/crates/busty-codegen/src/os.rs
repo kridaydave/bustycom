@@ -496,6 +496,28 @@ fn c_path(
     Ok((format!("%{base}"), len))
 }
 
+/// A `&str` as `printf`'s `%.*s` takes it: a length and a pointer. Printing by
+/// length rather than to the first NUL is what makes a string that is a window on
+/// somebody else's buffer safe — `str::from_utf8` hands back a view of bytes whose
+/// end is a length, not a terminator.
+pub fn str_print_args(
+    item: &CodegenItem<'_>,
+    operand: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<String, String> {
+    let (data, len) = words(item, operand, temps, ir)?;
+    let width = match len.parse::<i64>() {
+        Ok(value) => format!("{value}"),
+        Err(_) => {
+            let narrow = temps.next();
+            ir.push_str(&format!("  %{narrow} = trunc i64 {len} to i32\n"));
+            format!("%{narrow}")
+        }
+    };
+    Ok(format!("i32 {width}, ptr {data}"))
+}
+
 /// Where a `&str`'s bytes start: what `printf`'s `%s` reads.
 pub fn str_data(
     item: &CodegenItem<'_>,

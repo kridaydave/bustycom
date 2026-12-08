@@ -230,10 +230,13 @@ because they are runtime behaviour this layer deliberately does not implement:
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.
-- **Float printing.** `println!` formats integers and `bool`s; a float argument
-  is refused by name (`BUSTY002`) rather than printed with a format that differs
-  from Rust's `Display`. The float programs therefore read their values through
-  comparisons.
+- **Float printing.** `println!` formats integers, `bool`s and `&str`; a float
+  argument is refused by name (`BUSTY002`) rather than printed with a format that
+  differs from Rust's `Display`. The float programs therefore read their values
+  through comparisons. A `&str` is printed with `%.*s` — its length and its
+  pointer — rather than with `%s`, so a string that is a window on somebody else's
+  buffer (what `str::from_utf8` returns) prints exactly its bytes and cannot run
+  to a terminator it does not have.
 - **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
   do not exist here at all and are refusals. Indexing does exist, and it checks
   its bounds — but the failure path is a call to a small helper the module emits,
