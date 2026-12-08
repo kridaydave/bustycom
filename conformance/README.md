@@ -128,6 +128,115 @@ different surface. None of those is exercised here. The divergences that *are* n
 - **A generic function used as a value is refused** (`BUSTY002`): one address cannot
   stand for every instantiation, and the value has no type arguments to say which.
 
+## What the pattern and format layers do not do, and why the corpus says so
+
+Slice patterns, a refutable `let` with `else`, and inline format arguments are in;
+these are the shapes around them that are not, each refused rather than
+approximated — `BUSTY002` where the surface is not implemented, and rustc's own
+`E0425` for an inline format name written in a transcriber. Where this build is
+*stricter* than rustc — the inline-argument refusal covers shapes rustc resolves —
+no case can hold it, because a `refuse` case demands `BUSTY002` and an `error` case
+demands rustc to refuse the program too: those shapes are named below and pinned by
+nothing.
+
+- **A slice pattern binds its elements by value; rustc binds them by reference.**
+  On a `match` arm or a `let`-`else` over a `&[T]`, rustc's default binding mode
+  gives `a: &i64` and this build gives `a: i64`. Every program that reads the value
+  prints the same bytes — `corpus/expr/slice_patterns.rs` and
+  `corpus/expr/let_else.rs` do exactly that — so the corpus cannot tell the two
+  modes apart, and a body that writes `*a` or passes `a` where an `&i64` is wanted
+  is a program this build does not have. That is why an element whose type is not a
+  scalar (a struct, an enum) is refused outright: binding one by value would move a
+  value out of a borrowed slice. `corpus/expr/slice_pattern_struct_element.rs`
+  pins that refusal. A `&str` element is the one non-scalar spelling this build
+  accepts, and it binds `&str` where rustc binds `&&str` — the same divergence,
+  carried by the same rule. A variant payload read through a reference has it too:
+  `let E::A(x) = &e;` binds `x: i64` where rustc's default binding mode gives
+  `x: &i64`, so a program that writes `x` where an `i64` is wanted compiles here
+  and is `E0308` there, and `*x` is `E0614` here where rustc reads through it. No
+  case can hold a program one compiler takes and the other refuses, so the
+  divergence is named here.
+- **A pattern written with a type annotation is refused** — `let [x, y]:
+  [i64; 2] = a;`, `let Some(x): Option<i64> = o else { return; };`, and the
+  wildcard spelling `let _: i64 = 5;` (`corpus/expr/typed_pattern_let.rs`) — and
+  only the annotation is missing: the same patterns without one are lowered.
+- **`[first, .., last]`, `rest @ ..`, and literals or nested patterns inside a
+  slice pattern are refused.** The first needs an index counted from the end, the
+  second a subslice value, and the third an element test the length test does not
+  make. `corpus/expr/slice_pattern_rest_middle.rs` is the first: rustc prints
+  `1 3` and this build declines the file; `corpus/expr/slice_pattern_rest_binding.rs`
+  and `corpus/expr/slice_pattern_literal_element.rs` are the other two.
+- **A `match` over a slice whose length no type fixes needs a `_` arm or
+  `[..]`.** This build tests a slice pattern's length but cannot prove that a set
+  of lengths covers every value, so a match whose arms name some lengths is `E0004` —
+  `corpus/expr/slice_pattern_exhaustive.rs`, where rustc reports the same
+  uncovered `&[]`. `[..]` asks for no length and covers every slice, so it closes
+  a match as `_` does (`corpus/expr/slice_pattern_dotdot.rs`), and
+  `corpus/expr/slice_patterns.rs` carries the `_` arm rustc calls unreachable,
+  because rustc *can* prove coverage there.
+- **An inline format argument is a bare name.** `{value}` and `{value:?}` are in;
+  `{n:>5}` (a fill, alignment or width spec) and `{0}` (an explicit argument index,
+  `corpus/fmt/inline_arg_index.rs`) are refused by name, and so is a spec rustc does
+  not read either, like `{a.b}`. So is rustc's explicit named argument,
+  `println!("{y}", y = x)`: this build takes a positional slot or an inline name
+  and nothing else.
+  A format string a `macro_rules!` *transcriber* wrote is refused under rustc's own
+  code, `E0425`: rustc resolves its inline name in the macro's syntax context,
+  where a caller's local is invisible — and this build has no contexts, so it
+  refuses rather than resolve a name rustc would not
+  (`corpus/macros/inline_arg_in_macro.rs` pins that shape, where rustc refuses too).
+  The refusal is broader than rustc's: a transcriber-written string that names the
+  macro's own binding or a definition-site item, both of which rustc resolves, is
+  refused here as well, and so is a call-site literal whose *text* matches one a
+  transcriber of the same expansion wrote. A format string a *call site* hands in through a fragment
+  keeps the call site's context and works (`corpus/macros/inline_arg_through_fragment.rs`),
+  which is how the two are told apart (`corpus/macros/inline_arg_forwarded.rs` is
+  the other side: a literal an outer transcriber wrote and forwarded to an inner
+  macro, refused `E0425` as rustc refuses it). That comparison is text over the
+  literals every open expansion wrote, so a call-site literal whose text matches one
+  a transcriber wrote is refused as well — a second shape of the same over-refusal,
+  and one no case can hold.
+- **A `let` whose binding is a pattern, written in a transcriber, is refused**
+  (`corpus/macros/pattern_binding_in_expansion.rs`): rustc renames the names such a
+  pattern binds, and this build renames only the names a transcriber binds with a
+  `let` of one name, a `fn` parameter or a closure parameter. A pattern's names
+  cannot be renamed without rewriting the pattern and every use of it, so the shape
+  is refused by name rather than allowed to capture a binding at the call site.
+- **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
+  with a warning this build does not emit. An array pattern with a rest and `[..]`
+  are irrefutable, and so is a variant pattern over an enum that has only that
+  variant (`corpus/expr/let_single_variant.rs`). The borrow expression `&a` over
+  an array carries that array's length — its type is a slice, but the place it
+  borrows still has the array's type — so `let [x, y] = &a;` is irrefutable too
+  (`corpus/expr/slice_pattern_through_ref.rs`). A slice whose length no type fixes
+  is not, and needs its `else`: `&a[..]`, `&v`, and also `let r = &a; let [x, y] =
+  r;`, because `r`'s type is the slice the borrow produced and the length is no
+  longer in the type. That last shape is one rustc accepts and this build does not,
+  so no case can hold it.
+- **A slice pattern over `&v` for a `Vec` is accepted here where rustc refuses
+  it.** `&v` is this build's slice, so `match &v { [x, y] => … }` and `let [x, y]
+  = &v else { … };` both compile and read the vector's first two elements; rustc's
+  scrutinee is `&Vec<T>`, which is not a slice, and it is `E0529` for both. A
+  `refuse` case cannot pin an acceptance, so the shape is named here and pinned by
+  nothing. A refutable pattern with
+  no `else` is `E0005`, and an `else` block that completes is `E0308`. The clause
+  sees only the scope around the statement, so a name the pattern binds is
+  `E0425` inside it (`corpus/expr/let_else_scope.rs`), and one name bound twice in
+  a single pattern is `E0416` (`corpus/expr/slice_pattern_duplicate_binding.rs`).
+  Whether a clause can run is decided by the pattern, not by the value: rustc also
+  drops a clause whose pattern can fail when it can prove the value matches, so
+  `let Some(x) = o else { let y = 10 / 0; … };` over a `Some` is `BUSTY003` here
+  and accepted there. Nothing pins a refusal rustc does not make.
+- **A wildcard `let` over a place neither reads nor moves it**, so `let _ = place;`
+  leaves the place usable; over a value it evaluates the value and drops it where
+  the statement ends, and the moves that value's evaluation makes are kept
+  (`corpus/expr/let_underscore_place.rs` for both halves, `corpus/expr/wildcard_moves_value.rs`
+  for the move, `corpus/expr/wildcard_field_temporary.rs` for a field of a
+  temporary). The drop is the one an expression statement has, which covers a `Box`,
+  a struct and an array: a `Vec` or `String` temporary is released nowhere in this
+  build, because a MIR temporary is in no scope — a standing difference of
+  expression statements that the wildcard inherits rather than introduces.
+
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,

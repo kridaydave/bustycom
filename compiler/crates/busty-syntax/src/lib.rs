@@ -862,6 +862,12 @@ pub struct StmtTree {
 pub enum StmtForm {
     /// `let [mut] name [: ty] = init;`
     Let { name: String, name_span: Span, mutable: bool, ty: Option<TySrc>, init: Option<ExprTree> },
+    /// A `let` whose binding is a pattern rather than one name: `let [a, b] = …;`,
+    /// or a refutable one with an `else` clause (`let Some(x) = … else { … };`).
+    /// The checker decides which of those it is: a pattern that does not cover
+    /// every value without an `else` is rustc's `E0005` rather than this layer's
+    /// refusal.
+    LetPat { pattern: PatTree, init: ExprTree, otherwise: Option<ExprTree> },
     /// An expression in statement position.
     Expr(ExprTree),
     /// A statement this front end will not lower yet, named so the refusal says
@@ -994,6 +1000,12 @@ pub enum ExprKind {
         /// they are not: `println!` is the one macro here whose grammar this front
         /// end reads, and it says so with this text.
         arguments_error: Option<String>,
+        /// Whether these tokens were parsed out of a `macro_rules!` expansion. An
+        /// inline format argument in them is written in the transcriber, where
+        /// rustc's hygiene puts it in the macro's own syntax context, invisible to
+        /// the caller's locals; this build has no contexts, so it refuses that
+        /// shape instead of resolving a name rustc would not.
+        from_expansion: bool,
     },
     /// A formatting macro after expansion: where it writes, and the literal text
     /// and checked arguments, in order.
@@ -1067,6 +1079,10 @@ pub enum PatTree {
     /// `0`, `1`, `true`, `false`. Anything else is [`PatTree::Unsupported`].
     Literal(ExprTree),
     Variant { path: Vec<String>, path_span: Span, args: Vec<PatTree>, parens: bool },
+    /// `[a, b]`, `[a, .., b]`, `[]`: a slice or array pattern. `elems` are the
+    /// element patterns in source order and `rest` is the index the `..` stands
+    /// at, which is the number of elements bound before it.
+    Slice { elems: Vec<PatTree>, rest: Option<usize>, span: Span },
     /// A pattern this layer does not implement, named, with the span it is at: a
     /// refusal has to point at the pattern a reader can see.
     Unsupported { what: String, span: Span },
@@ -2565,30 +2581,43 @@ fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree 
     match s {
         syn::Stmt::Local(local) => {
             // syn wraps an annotated binding in `Pat::Type`, so `let x: i32 = 1`
-            // arrives as a typed pattern around an identifier pattern.
+            // arrives as a typed pattern around an identifier pattern. Only a
+            // single name may carry an annotation: a pattern with a type is a
+            // construct this build does not have, and it is refused by name.
             let (pat, annotated) = match &local.pat {
                 syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(ty_src(&typed.ty))),
                 other => (other, None),
             };
-            let (name, name_span, mutable) = match pat {
-                syn::Pat::Ident(ident) if ident.subpat.is_none() => {
-                    (ident.ident.to_string(), lines.span_of(ident.ident.span(), file), ident.mutability.is_some())
-                }
-                other => {
-                    return StmtTree {
-                        span,
-                        form: StmtForm::Unsupported(format!("a binding pattern (`{}`)", quote::quote!(#other))),
-                    };
-                }
+            let single = match pat {
+                syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
+                    ident.ident.to_string(),
+                    lines.span_of(ident.ident.span(), file),
+                    ident.mutability.is_some(),
+                )),
+                _ => None,
             };
-            match &local.init {
-                None => StmtTree { span, form: StmtForm::Unsupported("a `let` without an initializer".to_owned()) },
-                Some(init) if init.diverge.is_some() => {
-                    StmtTree { span, form: StmtForm::Unsupported("a `let`-`else` binding".to_owned()) }
+            match (&local.init, single, annotated) {
+                (None, _, _) => {
+                    StmtTree { span, form: StmtForm::Unsupported("a `let` without an initializer".to_owned()) }
                 }
-                Some(init) => StmtTree {
+                (Some(init), Some((name, name_span, mutable)), ty) if init.diverge.is_none() => StmtTree {
                     span,
-                    form: StmtForm::Let { name, name_span, mutable, ty: annotated, init: Some(expr_tree(&init.expr, lines, file)) },
+                    form: StmtForm::Let { name, name_span, mutable, ty, init: Some(expr_tree(&init.expr, lines, file)) },
+                },
+                // A pattern binding, or any binding with an `else` clause: the
+                // shape and the refutability are the checker's question, so both
+                // halves are carried rather than judged here.
+                (Some(_), _, Some(_)) => StmtTree {
+                    span,
+                    form: StmtForm::Unsupported(format!("a pattern with a type annotation (`{}`)", quote::quote!(#pat))),
+                },
+                (Some(init), _, None) => StmtTree {
+                    span,
+                    form: StmtForm::LetPat {
+                        pattern: pat_tree(pat, lines, file),
+                        init: expr_tree(&init.expr, lines, file),
+                        otherwise: init.diverge.as_ref().map(|(_, block)| expr_tree(block, lines, file)),
+                    },
                 },
             }
         }
@@ -2631,6 +2660,7 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
                 args: Vec::new(),
                 arguments_error: Some(err.to_string()),
                 tokens: mac.tokens.clone(),
+                from_expansion: EXPANSION_DEPTH.with(|open| open.get()) > 0,
             };
         }
     };
@@ -2650,7 +2680,19 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         (None, None) => (None, None, 0),
     };
     let args: Vec<ExprTree> = exprs[rest.min(exprs.len())..].iter().map(|expr| expr_tree(expr, lines, file)).collect();
-    ExprKind::Macro { path, leading_colon, format, first, args, arguments_error: None, tokens: mac.tokens.clone() }
+    // A format string the transcriber wrote is in the macro's syntax context; one
+    // a call site handed in through a fragment keeps the call site's.
+    let from_expansion = format.as_deref().is_some_and(written_in_transcriber);
+    ExprKind::Macro {
+        path,
+        leading_colon,
+        format,
+        first,
+        args,
+        arguments_error: None,
+        tokens: mac.tokens.clone(),
+        from_expansion,
+    }
 }
 
 /// How deep an expression may nest before this build refuses it.
@@ -2672,6 +2714,46 @@ thread_local! {
     /// rather than expressions, so the expression budget above does not see them,
     /// and each level costs this build about three times the one inside it.
     static BLOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The string literals each expansion in progress was written with, innermost
+    /// last. A format string the transcriber wrote resolves its inline argument in
+    /// the macro's context, which this build does not model; one a call site passed
+    /// through `$x:literal` keeps the call site's, which is the scope the parse has.
+    static TRANSCRIBER_LITERALS: std::cell::RefCell<Vec<Vec<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// How many `macro_rules!` expansions are being parsed on this thread. An
+    /// inline format argument (`println!("{x}")`) resolves a name against the
+    /// scope it is written in, and these tokens are written in a transcriber:
+    /// rustc's hygiene puts them in the macro's own context, where a caller's
+    /// local is not visible (`E0425`), and this build has no contexts to read
+    /// that from. The count is what lets the formatter refuse that shape instead
+    /// of resolving the caller's name — a different program.
+    static EXPANSION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Parse expansion output under the expansion count, so a name the output writes
+/// in a format string is refused rather than resolved at the call site.
+#[cfg(feature = "syn-frontend")]
+fn as_expansion<T>(literals: Vec<String>, f: impl FnOnce() -> T) -> T {
+    EXPANSION_DEPTH.with(|open| open.set(open.get() + 1));
+    TRANSCRIBER_LITERALS.with(|stack| stack.borrow_mut().push(literals));
+    let out = f();
+    TRANSCRIBER_LITERALS.with(|stack| stack.borrow_mut().pop());
+    EXPANSION_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
+    out
+}
+
+/// Whether the format string being parsed was written by the transcriber of the
+/// expansion in progress, as opposed to passed in through a fragment.
+#[cfg(feature = "syn-frontend")]
+fn written_in_transcriber(format: &str) -> bool {
+    // Every frame, not only the innermost: a literal one transcriber wrote and
+    // handed to a macro it calls is still that transcriber's, and the inner
+    // expansion's own frame does not hold it. Membership by text cannot tell two
+    // literals of one text apart, which is why the refusal is documented as
+    // broader than rustc's.
+    TRANSCRIBER_LITERALS.with(|stack| {
+        stack.borrow().iter().any(|set| set.iter().any(|text| text == format))
+    })
 }
 
 /// How deeply blocks may nest before this build refuses the program.
@@ -3322,15 +3404,32 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             args: tuple.elems.iter().map(|elem| pat_tree(elem, lines, file)).collect(),
             parens: true,
         },
+        // `[a, b, ..]`: the elements in order and where the `..` stands. A rest
+        // binding (`rest @ ..`) is a subslice this build has no value for, so it is
+        // refused by name rather than read as a plain `..`.
+        syn::Pat::Slice(slice) => {
+            let mut elems = Vec::with_capacity(slice.elems.len());
+            let mut rest = None;
+            for elem in &slice.elems {
+                match elem {
+                    syn::Pat::Rest(_) => rest = Some(elems.len()),
+                    other => elems.push(pat_tree(other, lines, file)),
+                }
+            }
+            PatTree::Slice { elems, rest, span: lines.span_of(slice.span(), file) }
+        }
+        // `rest @ …`: a binding of part of a pattern, which this build cannot bind.
+        syn::Pat::Ident(ident) if ident.subpat.is_some() => PatTree::Unsupported {
+            what: format!("a binding of part of a pattern (`{}`)", quote::quote!(#ident)),
+            span: lines.span_of(ident.span(), file),
+        },
         other => {
             let what = match other {
                 syn::Pat::Struct(_) => "a struct pattern".to_owned(),
                 syn::Pat::Or(_) => "a `|` pattern".to_owned(),
                 syn::Pat::Range(_) => "a range pattern".to_owned(),
-                syn::Pat::Slice(_) => "a slice pattern".to_owned(),
                 syn::Pat::Tuple(_) => "a tuple pattern".to_owned(),
                 syn::Pat::Reference(_) => "a reference pattern (`&…`)".to_owned(),
-                syn::Pat::Ident(ident) => format!("a binding with a subpattern (`{}`)", quote::quote!(#ident)),
                 other => format!("the pattern `{}`", quote::quote!(#other)),
             };
             PatTree::Unsupported { what, span: lines.span_of(other.span(), file) }
@@ -3468,6 +3567,9 @@ pub struct BuiltinExpansion {
     /// is decided — by the walk's order rather than by a source offset, because
     /// items a macro writes share the invocation's offset.
     position: u32,
+    /// The string literals the expansion just produced was written with, for the
+    /// parse that follows it.
+    expansion_literals: Vec<String>,
     /// The scope of the item whose body is being expanded, set by the driver from
     /// the item's own stamp; `None` means the walk is not in a body (a unit test's
     /// engine sees every definition).
@@ -3608,7 +3710,11 @@ impl BuiltinExpansion {
         };
         // An expansion is items at an item-level call site, so it is parsed as a
         // file: an arm that writes a function writes a function.
-        let items = match parse_items(&expanded.to_string(), item.span, &self.cfg) {
+        // Parsed under the expansion count, for the same reason a body is: an
+        // inline format argument in a function a macro wrote is written in the
+        // macro's context, not the caller's.
+        let literals = std::mem::take(&mut self.expansion_literals);
+        let items = match as_expansion(literals, || parse_items(&expanded.to_string(), item.span, &self.cfg)) {
             Ok(items) => items,
             Err(err) => {
                 diags.error(
@@ -3748,7 +3854,8 @@ impl BuiltinExpansion {
             return None;
         }
         self.expanded += 1;
-        let expanded = match definition.expand(tokens, self.expanded as u64) {
+        let mut literals = Vec::new();
+        let expanded = match definition.expand(tokens, self.expanded as u64, &mut literals) {
             Ok(expanded) => expanded,
             Err(failure) => {
                 report_expansion(diags, name, at, failure);
@@ -3767,6 +3874,7 @@ impl BuiltinExpansion {
             );
             return None;
         }
+        self.expansion_literals = literals;
         Some(expanded)
     }
 
@@ -3777,7 +3885,7 @@ impl BuiltinExpansion {
     fn expr(&mut self, expr: &ExprTree, diags: &mut Diags, failed: &mut bool, depth: usize) -> ExprTree {
         let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
         match &expr.kind {
-            ExprKind::Macro { path, leading_colon, format, first, args, tokens, arguments_error } => {
+            ExprKind::Macro { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } => {
                 if !*leading_colon && path.len() == 1 {
                     if let Some(definition) = self.definition(&path[0], expr.span).cloned() {
                         return match self.expand_expression(&path[0], &definition, tokens.clone(), expr.span, diags, depth) {
@@ -3813,7 +3921,18 @@ impl BuiltinExpansion {
                 // other argument: `write!(make(), "…")` may hold a macro call.
                 let first = first.as_ref().map(|first| self.expr(first, diags, failed, depth));
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
-                match expand_macro(path, *leading_colon, format.as_deref(), first.as_ref(), &args, tokens, &self.cfg, expr.span, diags) {
+                match expand_macro(
+                    path,
+                    *leading_colon,
+                    format.as_deref(),
+                    first.as_ref(),
+                    &args,
+                    tokens,
+                    &self.cfg,
+                    *from_expansion,
+                    expr.span,
+                    diags,
+                ) {
                     Some(kind) => keep(kind),
                     None => {
                         *failed = true;
@@ -3966,9 +4085,13 @@ impl BuiltinExpansion {
         let expanded = self.expand_tokens(name, definition, tokens, at, depth, diags)?;
         match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
-                let tree = expr_tree(&parsed, &SpanMap(at), at.file);
+                let literals = std::mem::take(&mut self.expansion_literals);
+                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap(at), at.file));
                 let mut failed = false;
-                let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
+                // The walk is inside the frame too: a macro this expansion calls
+                // parses its own output on top of it, and a literal the outer
+                // transcriber wrote must still read as that transcriber's.
+                let expanded = as_expansion(literals, || self.expr(&tree, diags, &mut failed, depth + 1));
                 match failed {
                     true => None,
                     false => Some(expanded),
@@ -4031,9 +4154,10 @@ impl BuiltinExpansion {
         let wrapped = format!("{{ {} }}", expanded);
         match syn::parse_str::<syn::Block>(&wrapped) {
             Ok(block) => {
-                let tree = block_tree(&block, &SpanMap(at), at.file);
+                let literals = std::mem::take(&mut self.expansion_literals);
+                let tree = as_expansion(literals.clone(), || block_tree(&block, &SpanMap(at), at.file));
                 let mut failed = false;
-                let mut body = self.block(&tree, diags, &mut failed, depth + 1);
+                let mut body = as_expansion(literals, || self.block(&tree, diags, &mut failed, depth + 1));
                 if failed {
                     return None;
                 }
@@ -4067,6 +4191,14 @@ impl BuiltinExpansion {
                         init: init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
                     },
                 }),
+                StmtForm::LetPat { pattern, init, otherwise } => stmts.push(StmtTree {
+                    span: stmt.span,
+                    form: StmtForm::LetPat {
+                        pattern: self.pattern(pattern, diags, failed, depth),
+                        init: self.expr(init, diags, failed, depth),
+                        otherwise: otherwise.as_ref().map(|block| self.expr(block, diags, failed, depth)),
+                    },
+                }),
                 // A macro call that *is* a statement: its expansion may be one
                 // statement or several, so it is spliced rather than kept whole.
                 StmtForm::Expr(call @ ExprTree { kind: ExprKind::Macro { .. }, .. }) => {
@@ -4093,6 +4225,11 @@ impl BuiltinExpansion {
                 path_span: *path_span,
                 args: args.iter().map(|arg| self.pattern(arg, diags, failed, depth)).collect(),
                 parens: *parens,
+            },
+            PatTree::Slice { elems, rest, span } => PatTree::Slice {
+                elems: elems.iter().map(|elem| self.pattern(elem, diags, failed, depth)).collect(),
+                rest: *rest,
+                span: *span,
             },
             other => other.clone(),
         }
@@ -4232,6 +4369,7 @@ fn expand_macro(
     args: &[ExprTree],
     tokens: &proc_macro2::TokenStream,
     cfg: &CfgSet,
+    from_expansion: bool,
     span: Span,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
@@ -4376,7 +4514,7 @@ fn expand_macro(
         refuse(diags, format!("`{name}!` of a literal containing a NUL byte is not implemented in this build"));
         return None;
     }
-    let mut pieces = match format_pieces(format, args, name, span, diags) {
+    let mut pieces = match format_pieces(format, args, name, from_expansion, span, diags) {
         Some(pieces) => pieces,
         None => return None,
     };
@@ -4497,6 +4635,7 @@ fn format_pieces(
     format: &str,
     args: &[ExprTree],
     macro_name: &str,
+    from_expansion: bool,
     span: Span,
     diags: &mut Diags,
 ) -> Option<Vec<FmtPiece>> {
@@ -4528,29 +4667,77 @@ fn format_pieces(
                     return None;
                 }
                 let spec: String = chars[index + 1..end].iter().collect();
-                let debug = match spec.as_str() {
-                    "" => false,
-                    ":?" => true,
-                    other => {
+                // A placeholder is either positional (`{}`, `{:?}`) or it names
+                // a value itself (`{key}`, `{key:?}`), which is rustc's inline
+                // format argument: the name is an expression of its own and takes
+                // no slot in the argument list.
+                let (named, debug) = match spec.split_once(':') {
+                    None if spec.is_empty() => (None, false),
+                    None => (Some(spec.as_str()), false),
+                    Some(("", "?")) => (None, true),
+                    Some((name, "?")) => (Some(name), true),
+                    _ => {
                         refuse(
                             diags,
-                            format!("`{macro_name}!` with the format spec `{{{other}}}` is not implemented in this build: only `{{}}` and `{{:?}}` are"),
+                            format!("`{macro_name}!` with the format spec `{{{spec}}}` is not implemented in this build: only `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}` are"),
                         );
                         return None;
                     }
                 };
-                let Some(expr) = args.get(used) else {
-                    refuse(
-                        diags,
-                        format!("`{macro_name}!` has more format placeholders than the {} argument(s) it was given", args.len()),
-                    );
-                    return None;
+                let expr = match named {
+                    Some(name) => {
+                        // The spec is classified first, so a shape this build does
+                        // not read at all (`{0}`, `{a.b}`) is answered as that,
+                        // whichever side wrote the string.
+                        if !is_inline_arg(name) {
+                            let message = match name.chars().all(|c| c.is_ascii_digit()) {
+                                true => format!(
+                                    "`{macro_name}!` with the explicit argument index `{{{name}}}` is not implemented in this build: its placeholders are `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`"
+                                ),
+                                false => format!(
+                                    "`{macro_name}!` with the placeholder `{{{name}}}`: a format string here has `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`, where a name is one identifier"
+                                ),
+                            };
+                            refuse(diags, message);
+                            return None;
+                        }
+                        if from_expansion {
+                            // rustc resolves a name written in a transcriber in
+                            // the macro's own syntax context, where a caller's
+                            // local is not visible; this build has no contexts, so
+                            // the name is unresolved rather than the caller's.
+                            diags.error(
+                                busty_diag::Code::NAME_NOT_FOUND,
+                                span,
+                                format!("cannot find value `{name}` in this scope"),
+                            );
+                            return None;
+                        }
+                        ExprTree {
+                            span,
+                            kind: ExprKind::Path { segments: vec![name.to_owned()], span },
+                        }
+                    }
+                    None => {
+                        let Some(expr) = args.get(used) else {
+                            refuse(
+                                diags,
+                                format!(
+                                    "`{macro_name}!` has more format placeholders than the {n} argument{s} it was given",
+                                    n = args.len(),
+                                    s = if args.len() == 1 { "" } else { "s" }
+                                ),
+                            );
+                            return None;
+                        };
+                        used += 1;
+                        expr.clone()
+                    }
                 };
-                used += 1;
                 if !text.is_empty() {
                     pieces.push(FmtPiece::Lit(std::mem::take(&mut text)));
                 }
-                pieces.push(FmtPiece::Arg { expr: expr.clone(), debug });
+                pieces.push(FmtPiece::Arg { expr, debug });
                 index = end + 1;
             }
             '}' => {
@@ -4567,13 +4754,34 @@ fn format_pieces(
         pieces.push(FmtPiece::Lit(text));
     }
     if used != args.len() {
+        // Only positional placeholders take a slot; an inline `{name}` takes none,
+        // so the count is named as positional rather than as every placeholder.
         refuse(
             diags,
-            format!("`{macro_name}!` has {used} format placeholder(s) but {} argument(s) were supplied in this build", args.len()),
+            format!(
+                "`{macro_name}!` takes {used} positional format placeholder{} but {} argument{} {} supplied in this build",
+                if used == 1 { "" } else { "s" },
+                args.len(),
+                if args.len() == 1 { "" } else { "s" },
+                if args.len() == 1 { "was" } else { "were" }
+            ),
         );
         return None;
     }
     Some(pieces)
+}
+
+/// Whether an inline format argument is a name this build can read: one
+/// identifier. rustc allows a name and nothing more — `{a.b}` is not a format
+/// argument — so anything else is refused by name rather than parsed as a path.
+#[cfg(feature = "syn-frontend")]
+fn is_inline_arg(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first == '_' || first.is_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_alphanumeric())
 }
 
 /// The macros the prelude defines besides `println!`.
@@ -5078,6 +5286,63 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_format_argument_expands_to_a_path_of_its_own() {
+        let (body, diags) = expand("fn f(x: i32, y: i32) { println!(\"{x} {} {y:?}\", y); }");
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+        let body = body.expect("expands");
+        let StmtForm::Expr(expr) = &body.stmts[0].form else { panic!("an expression statement") };
+        match &expr.kind {
+            ExprKind::Fmt { pieces, .. } => {
+                let args: Vec<(&ExprTree, bool)> = pieces
+                    .iter()
+                    .filter_map(|piece| match piece {
+                        FmtPiece::Arg { expr, debug } => Some((expr, *debug)),
+                        FmtPiece::Lit(_) => None,
+                    })
+                    .collect();
+                assert_eq!(args.len(), 3, "one argument per placeholder, inline ones included");
+                // The inline names are paths of their own: the name is resolved by
+                // the checker, in whatever scope the macro call sits in.
+                assert!(matches!(&args[0].0.kind, ExprKind::Path { segments, .. } if segments == &["x".to_owned()]));
+                assert!(matches!(&args[1].0.kind, ExprKind::Path { segments, .. } if segments == &["y".to_owned()]));
+                assert!(!args[0].1, "the inline `x` is Display");
+                assert!(!args[1].1, "the positional placeholder is Display");
+                assert!(args[2].1, "the inline `y` with the debug spec is Debug");
+            }
+            other => panic!("expected a print, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_slice_pattern_carries_its_elements_and_where_its_rest_stands() {
+        let parsed = parsed("fn f(s: &[i64]) { match s { [a, b, ..] => {}, [] => {} } }");
+        let f = fn_of(&parsed);
+        let expr = f.body.tail.as_ref().expect("the match is the body's value");
+        let ExprKind::Match { arms, .. } = &expr.kind else { panic!("a match") };
+        assert!(matches!(&arms[0].pattern, PatTree::Slice { elems, rest: Some(2), .. } if elems.len() == 2));
+        assert!(
+            matches!(&arms[1].pattern, PatTree::Slice { elems, rest: None, .. } if elems.is_empty()),
+            "an empty pattern has no rest"
+        );
+    }
+
+    #[test]
+    fn a_let_else_is_carried_as_a_pattern_binding() {
+        let parsed = parsed("fn f() { let o = 1; let Some(x) = o else { return; }; }");
+        let f = fn_of(&parsed);
+        match &f.body.stmts[1].form {
+            StmtForm::LetPat { pattern, otherwise: Some(otherwise), .. } => {
+                assert!(
+                    matches!(pattern, PatTree::Variant { path, parens: true, .. } if path == &["Some".to_owned()]),
+                    "{pattern:?}"
+                );
+                assert!(matches!(otherwise.kind, ExprKind::Block(_)), "the `else` clause is a block");
+            }
+            other => panic!("expected a pattern binding with an `else`, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_statement_span_is_its_own_bytes_not_the_files() {
         let src = "fn main() {\n    println!(\"hello\");\n}\n";
         let f_owner = parsed(src);
@@ -5195,10 +5460,10 @@ mod tests {
             // argument count that does not match, a spec (`{:x}`) this build does
             // not implement, an unmatched brace, a writer macro with no writer, and
             // a format argument that is not a string literal.
-            ("fn main() { println!(\"a {}\"); }", "more format placeholders than the 0 argument(s)"),
+            ("fn main() { println!(\"a {}\"); }", "more format placeholders than the 0 arguments"),
             ("fn main() { println!(\"{:x}\", 1); }", "format spec"),
             ("fn main() { println!(\"\\x7d\"); }", "unmatched `}`"),
-            ("fn main() { println!(\"\\x7b\\x7d\"); }", "more format placeholders than the 0 argument(s)"),
+            ("fn main() { println!(\"\\x7b\\x7d\"); }", "more format placeholders than the 0 arguments"),
             ("fn main() { write!(\"hello\"); }", "needs a writer"),
             ("fn main() { nosuchmodule::println!(\"hello\"); }", "nosuchmodule::println!"),
             ("fn main() { println!(1); }", "string literal as its format"),

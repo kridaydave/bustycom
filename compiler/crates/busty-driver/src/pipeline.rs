@@ -3056,6 +3056,9 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
     for statement in &body.stmts {
         let (kind, span, value) = match &statement.form {
             StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
+            // A pattern binding has no single name to record, so the row carries a
+            // placeholder rather than a name it does not have.
+            StmtForm::LetPat { .. } => (hir_kind::LET_STMT, statement.span, String::from("<pattern>")),
             StmtForm::Expr(expr) => match &expr.kind {
                 ExprKind::Fmt { pieces, .. } => (
                     hir_kind::PRINTLN_STMT,
@@ -3564,13 +3567,16 @@ mod tests {
         for (body, named) in [
             // `match`, structs, methods, plain closures and the bitwise operators
             // are constructs this layer implements now, so the refused cases move
-            // one step up: a closure that captures a capture, and a binding
-            // pattern that is not a single name.
+            // one step up: a closure that captures a capture, and a pattern that
+            // is not a binding or a slice.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let a = [1, 2]; let [x, y] = a; }", "a binding pattern"),
+            (
+                "struct P { a: i32, b: i32 }\nfn main() { let p = P { a: 1, b: 2 }; let P { a, b } = p; }",
+                "a struct pattern",
+            ),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");

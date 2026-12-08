@@ -26,7 +26,7 @@ use busty_resolve::Resolution;
 use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, UnOp};
-use busty_typeck::{CheckedBody, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
+use busty_typeck::{CheckedBody, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 pub use busty_typeck::IntMethod;
 
 pub type Bb = u32;
@@ -867,6 +867,65 @@ impl Builder<'_> {
                     }
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.locals.push(Local(*local));
+                    }
+                }
+                TStmt::LetPat { pattern, init, otherwise } => {
+                    // `let _ = …;`: the wildcard binds nothing and moves nothing.
+                    // A place-shaped initialiser has no statement to emit at all
+                    // (rustc reads nothing there, so the place stays usable), and
+                    // any other value is a temporary that dies where the statement
+                    // ends, which is what an expression statement does.
+                    if matches!(pattern, TPat::Wild) && otherwise.is_none() {
+                        // Only a place *read* is side-effect free. `ReadField`
+                        // and `DerefRead` carry a base expression that may be a
+                        // call, so they are values: they are lowered and dropped
+                        // like any other. The predicate is the checker's own, so a
+                        // shape that moves flags back there cannot disagree with
+                        // the shape that emits no MIR here.
+                        let place_shaped = busty_typeck::is_place_read(init);
+                        if !place_shaped {
+                            let value = self.lower_expr(init)?;
+                            if owns_something(init.ty) {
+                                let temp = self.temp(init.ty);
+                                self.assign(temp, Rvalue::Use(value));
+                                self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                            }
+                        }
+                        continue;
+                    }
+                    // The value is read once and every binding comes out of that
+                    // one place, the way a `match` reads its scrutinee.
+                    let scrutinee_local = match self.lower_expr(init)? {
+                        Operand::Copy(local) => local,
+                        value => {
+                            let temp = self.temp(init.ty);
+                            self.assign(temp, Rvalue::Use(value));
+                            temp
+                        }
+                    };
+                    let through = match init.ty {
+                        Ty::Ref { .. } | Ty::PrimRef { .. } => vec![Projection::Deref],
+                        _ => Vec::new(),
+                    };
+                    let place = Place { local: scrutinee_local, projections: through.clone() };
+                    if let Some(cond) = self.pattern_test(pattern, &place) {
+                        let bound_bb = self.new_block();
+                        let otherwise_bb = self.new_block();
+                        self.terminate(Terminator::Switch { cond, then_bb: bound_bb, else_bb: otherwise_bb });
+                        self.switch_to(otherwise_bb);
+                        // The checker required this block to diverge, so nothing
+                        // continues past it and the binding is never read unbound.
+                        if let Some(otherwise) = otherwise {
+                            let _ = self.lower_expr(otherwise)?;
+                        }
+                        if self.open {
+                            self.terminate(Terminator::Unreachable);
+                        }
+                        self.switch_to(bound_bb);
+                    }
+                    let bound = self.bind_pattern(pattern, scrutinee_local, &through);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.locals.extend(bound);
                     }
                 }
                 TStmt::Expr(expr) => {
@@ -2831,64 +2890,14 @@ impl Builder<'_> {
         let fallthrough = self.new_block();
 
         for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
-            let test: Option<(Operand, Bb)> = match &arm.pattern {
-                TPat::Wild | TPat::Bind(_) => {
-                    // Covers everything: no test, straight to the arm.
-                    self.terminate(Terminator::Goto(block));
-                    None
+            match self.pattern_test(&arm.pattern, &scrutinee_place) {
+                // Covers everything: no test, straight to the arm.
+                None => self.terminate(Terminator::Goto(block)),
+                Some(cond) => {
+                    let next = self.new_block();
+                    self.terminate(Terminator::Switch { cond, then_bb: block, else_bb: next });
+                    self.switch_to(next);
                 }
-                TPat::Variant { variant, .. } => {
-                    let tag = self.temp(Ty::Int(IntTy::I32));
-                    self.assign(tag, Rvalue::Discriminant(scrutinee_place.clone()));
-                    let yes = self.temp(Ty::Bool);
-                    self.assign(
-                        yes,
-                        Rvalue::Binary(
-                            BinOp::Eq,
-                            Operand::Copy(tag),
-                            Operand::Int(*variant as i128, Ty::Int(IntTy::I32)),
-                        ),
-                    );
-                    Some((Operand::Copy(yes), block))
-                }
-                TPat::OptionSome(_) => {
-                    let yes = self.temp(Ty::Bool);
-                    self.assign(
-                        yes,
-                        Rvalue::OptionTag { value: Operand::Copy(scrutinee_local), negated: false },
-                    );
-                    Some((Operand::Copy(yes), block))
-                }
-                TPat::OptionNone => {
-                    let yes = self.temp(Ty::Bool);
-                    self.assign(
-                        yes,
-                        Rvalue::OptionTag { value: Operand::Copy(scrutinee_local), negated: true },
-                    );
-                    Some((Operand::Copy(yes), block))
-                }
-                TPat::Int { value, .. } => {
-                    let yes = self.temp(Ty::Bool);
-                    self.assign(
-                        yes,
-                        Rvalue::Binary(
-                            BinOp::Eq,
-                            Operand::Copy(scrutinee_local),
-                            Operand::Int(*value, scrutinee.ty),
-                        ),
-                    );
-                    Some((Operand::Copy(yes), block))
-                }
-                TPat::Bool(value) => {
-                    let yes = self.temp(Ty::Bool);
-                    self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(scrutinee_local), Operand::Bool(*value)));
-                    Some((Operand::Copy(yes), block))
-                }
-            };
-            if let Some((cond, then_bb)) = test {
-                let next = self.new_block();
-                self.terminate(Terminator::Switch { cond, then_bb, else_bb: next });
-                self.switch_to(next);
             }
         }
         if self.open {
@@ -2903,36 +2912,7 @@ impl Builder<'_> {
             // not move out of is dropped where the arm ends, exactly as rustc has
             // it (`Slot::Full(n) => …` drops `n`).
             self.scopes.push(Scope { locals: Vec::new() });
-            let mut bound: Vec<Local> = Vec::new();
-            match &arm.pattern {
-                TPat::Bind(local) => {
-                    self.assign(Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
-                    if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
-                        self.set_flag(Local(*local), true);
-                    }
-                    bound.push(Local(*local));
-                }
-                TPat::Variant { bindings, .. } => {
-                    for (index, local) in bindings {
-                        let mut projections = through.clone();
-                        projections.push(Projection::Field(*index));
-                        let place = Place { local: scrutinee_local, projections };
-                        self.assign(Local(*local), Rvalue::Read(place));
-                        if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
-                            self.set_flag(Local(*local), true);
-                        }
-                        bound.push(Local(*local));
-                    }
-                }
-                TPat::OptionSome(local) => {
-                    self.assign(Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)));
-                    if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
-                        self.set_flag(Local(*local), true);
-                    }
-                    bound.push(Local(*local));
-                }
-                TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::Bool(_) => {}
-            }
+            let bound = self.bind_pattern(&arm.pattern, scrutinee_local, &through);
             if let Some(scope) = self.scopes.last_mut() {
                 scope.locals.extend(bound);
             }
@@ -2949,6 +2929,106 @@ impl Builder<'_> {
         self.terminate(Terminator::Unreachable);
         self.switch_to(join);
         Ok(Operand::Copy(dest))
+    }
+
+    /// The test one pattern makes against the value in `place`, emitted into the
+    /// current block: the operand that is true where the pattern matches, or
+    /// `None` for a pattern that covers everything. `match` and a `let`-`else`
+    /// both branch on it.
+    fn pattern_test(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
+        if matches!(pattern, TPat::Wild | TPat::Bind(_)) {
+            return None;
+        }
+        // A slice pattern the type already answered has no test either, and
+        // neither has `[..]`, which matches every length.
+        if matches!(
+            pattern,
+            TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. }
+        ) {
+            return None;
+        }
+        let yes = self.temp(Ty::Bool);
+        match pattern {
+            TPat::Wild | TPat::Bind(_) => return None,
+            TPat::Variant { variant, .. } => {
+                let tag = self.temp(Ty::Int(IntTy::I32));
+                self.assign(tag, Rvalue::Discriminant(place.clone()));
+                self.assign(
+                    yes,
+                    Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(*variant as i128, Ty::Int(IntTy::I32))),
+                );
+            }
+            TPat::OptionSome(_) => {
+                self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: false });
+            }
+            TPat::OptionNone => {
+                self.assign(yes, Rvalue::OptionTag { value: Operand::Copy(place.local), negated: true });
+            }
+            TPat::Int { value, .. } => {
+                let ty = self.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Int(*value, ty)));
+            }
+            TPat::Bool(value) => {
+                self.assign(yes, Rvalue::Binary(BinOp::Eq, Operand::Copy(place.local), Operand::Bool(*value)));
+            }
+            // The length is the whole test: `[a, b]` matches a slice of two and
+            // `[a, b, ..]` a slice of at least two, and against an array the type
+            // already decided it, so there is no test to make.
+            TPat::Slice { test, .. } => {
+                let (compare, len) = match test {
+                    SliceTest::Always => return None,
+                    SliceTest::Exact(len) => (BinOp::Eq, *len),
+                    SliceTest::AtLeast(len) => (BinOp::Ge, *len),
+                };
+                let got = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(got, Rvalue::Len(place.clone()));
+                self.assign(
+                    yes,
+                    Rvalue::Binary(compare, Operand::Copy(got), Operand::Int(len as i128, Ty::Int(IntTy::Usize))),
+                );
+            }
+        }
+        Some(Operand::Copy(yes))
+    }
+
+    /// A pattern's bindings, read out of the value at `scrutinee_local` (behind
+    /// `through`'s projections): the locals it bound, for the scope to drop.
+    fn bind_pattern(&mut self, pattern: &TPat, scrutinee_local: Local, through: &[Projection]) -> Vec<Local> {
+        let mut bound: Vec<Local> = Vec::new();
+        let bind = |builder: &mut Self, local: Local, value: Rvalue, bound: &mut Vec<Local>| {
+            builder.assign(local, value);
+            if owns_something(builder.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit)) {
+                builder.set_flag(local, true);
+            }
+            bound.push(local);
+        };
+        match pattern {
+            TPat::Bind(local) => {
+                bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)), &mut bound);
+            }
+            TPat::Variant { bindings, .. } => {
+                for (index, local) in bindings {
+                    let mut projections = through.to_vec();
+                    projections.push(Projection::Field(*index));
+                    let place = Place { local: scrutinee_local, projections };
+                    bind(self, Local(*local), Rvalue::Read(place), &mut bound);
+                }
+            }
+            TPat::OptionSome(local) => {
+                bind(self, Local(*local), Rvalue::OptionPayload(Operand::Copy(scrutinee_local)), &mut bound);
+            }
+            TPat::Slice { bindings, .. } => {
+                // The length test has already passed, so each index is in bounds
+                // and the read is the element the pattern named.
+                for (index, local) in bindings {
+                    let place = Place { local: scrutinee_local, projections: through.to_vec() };
+                    let value = Rvalue::Index { base: place, index: Operand::Int(*index as i128, Ty::Int(IntTy::Usize)) };
+                    bind(self, Local(*local), value, &mut bound);
+                }
+            }
+            TPat::Wild | TPat::OptionNone | TPat::Int { .. } | TPat::Bool(_) => {}
+        }
+        bound
     }
 
     /// A block's value as an operand: its tail's, or the unit value.
