@@ -2321,6 +2321,10 @@ mod tests {
             "pub fn one() -> u8 { 1 }\n",
             "#[repr(C)]\n",
             "pub struct Pair { a: u8, b: u32 }\n",
+            // An explicit alignment is a promise about an address, and nothing in
+            // this language observes one: accepted and said out loud.
+            "#[repr(C, align(8))]\n",
+            "pub struct Aligned { a: u8, b: u32 }\n",
             "#[rustfmt::skip]\n",
             "pub fn two() -> u8 { two_one() }\n",
             "#[inline(always)]\n",
@@ -2330,7 +2334,7 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
-        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]"] {
+        for named in ["#[inline]", "#[allow(unused)]", "#[rustfmt::skip]", "#[repr(C , align (8))]"] {
             assert!(
                 s.diags.items().iter().any(|d| d.level == busty_diag::Level::Warning && d.message.contains(named)),
                 "{named} is accepted and said out loud: {:?}",

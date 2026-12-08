@@ -2348,7 +2348,13 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
             let terms: Vec<&str> = attr.args.split(',').map(str::trim).collect();
             match shape {
                 Shape::Struct { fields } => {
-                    let mut honoured = true;
+                    // `align(N)` is a promise about the address a value is placed
+                    // at, and nothing in this language observes an address's
+                    // alignment (there is no `align_of`, no FFI and no `transmute`),
+                    // so it is accepted and said out loud like any other hint.
+                    // `packed` is not: it promises field *offsets*, which is the
+                    // layout the backend writes.
+                    let mut aligned = false;
                     for term in &terms {
                         match *term {
                             "C" => {}
@@ -2356,14 +2362,19 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
                             "transparent" => {
                                 return Verdict::Refused("a `#[repr(transparent)]` on a struct that does not have exactly one field")
                             }
-                            _ => honoured = false,
+                            _ if term.starts_with("align(") && term.ends_with(')') => aligned = true,
+                            _ => {
+                                return Verdict::Refused(
+                                    "this layout: a struct's fields are laid out in declaration order with their natural alignment, so a packed field would be a different type",
+                                )
+                            }
                         }
                     }
-                    match honoured {
-                        true => Verdict::Honoured,
-                        false => Verdict::Refused(
-                            "this layout: a struct's fields are laid out in declaration order with their natural alignment, so a packed field or an explicit alignment would be a different type",
+                    match aligned {
+                        true => Verdict::Ignored(
+                            "this build lays fields out with their natural alignment and nothing here observes an address's alignment",
                         ),
+                        false => Verdict::Honoured,
                     }
                 }
                 _ => Verdict::Refused("a `#[repr]` on this item: this build sets enum and function layout itself"),
