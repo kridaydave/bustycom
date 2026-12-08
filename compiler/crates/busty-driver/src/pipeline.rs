@@ -103,6 +103,32 @@ pub struct Stamp {
     /// What the store held at the boundary, so a phase that grows an arena shows
     /// it on its own row rather than only in a total.
     pub counts: Counts,
+    /// The share of those rows that belongs to the standard library this build
+    /// carries rather than to the crate: a crate's own rows are `counts -
+    /// prelude`.
+    pub prelude: Counts,
+}
+
+/// The defs, HIR rows and bodies a given file owns. A body belongs to the file its
+/// owning def sits in, and its HIR rows are its own extent — so the standard
+/// library's share is exact rather than estimated.
+fn prelude_rows(store: &Store, file: busty_span::FileId) -> Counts {
+    let mut counts = Counts::default();
+    for def in &store.defs {
+        if def.file == file {
+            counts.defs += 1;
+        }
+    }
+    for body in &store.bodies {
+        if store.defs.get(body.owner as usize).map(|def| def.file == file).unwrap_or(false) {
+            counts.bodies += 1;
+        }
+    }
+    // A HIR row knows the file it came from, an item's row as much as a statement's
+    // — a body's extent accounts for the statements and misses the item that owns
+    // them.
+    counts.hir = store.hir.iter().filter(|node| node.span.file == file).count() as u32;
+    counts
 }
 
 /// The per-phase readings of one invocation, and where to write them.
@@ -110,12 +136,21 @@ pub struct Stamp {
 pub struct PhaseStamps {
     pub stamps: Vec<Stamp>,
     pub path: Option<PathBuf>,
+    /// The file the standard library was parsed from, when one was spliced in. A
+    /// reading counts the rows that file owns beside the total, so a consumer can
+    /// tell the crate's own rows from the ones every crate carries: `hello` is one
+    /// def and one body *of its own* whatever the prelude holds.
+    pub prelude: Option<busty_span::FileId>,
 }
 
 impl PhaseStamps {
     /// The stamps a run was asked for, if it was asked at all.
     pub fn from_env() -> PhaseStamps {
-        PhaseStamps { stamps: Vec::new(), path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from) }
+        PhaseStamps {
+            stamps: Vec::new(),
+            path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
+            prelude: None,
+        }
     }
 
     pub fn wanted(&self) -> bool {
@@ -125,7 +160,8 @@ impl PhaseStamps {
     /// Read the kernel's counters and record one boundary.
     pub fn stamp(&mut self, phase: Phase, store: &Store) {
         let (vm_hwm_kb, vm_rss_kb) = read_vm_kb();
-        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: store.counts() });
+        let prelude = self.prelude.map(|file| prelude_rows(store, file)).unwrap_or_default();
+        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: store.counts(), prelude });
     }
 
     /// Write the run's readings as one JSON object. Called on every path out of
@@ -150,13 +186,16 @@ impl PhaseStamps {
         json.push_str("  \"stamps\": [\n");
         for (i, stamp) in self.stamps.iter().enumerate() {
             json.push_str(&format!(
-                "    {{\"phase\": \"{}\", \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
+                "    {{\"phase\": \"{}\", \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}, \"prelude_defs\": {}, \"prelude_hir\": {}, \"prelude_bodies\": {}}}",
                 stamp.phase.name(),
                 stamp.vm_hwm_kb,
                 stamp.vm_rss_kb,
                 stamp.counts.defs,
                 stamp.counts.hir,
-                stamp.counts.bodies
+                stamp.counts.bodies,
+                stamp.prelude.defs,
+                stamp.prelude.hir,
+                stamp.prelude.bodies
             ));
             json.push_str(if i + 1 == self.stamps.len() { "\n" } else { ",\n" });
         }
@@ -555,6 +594,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         match s.frontend.parse_file(file, text, &mut s.diags) {
             Some(prelude) if !s.diags.has_errors() => {
                 s.prelude_file = Some(file);
+                s.stamps.prelude = Some(file);
                 // The prelude is one item; a change that makes it more is still
                 // spliced in order, ahead of the crate's own.
                 let mut items = prelude.items;
@@ -2621,7 +2661,7 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustyc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()) };
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), prelude: None };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);

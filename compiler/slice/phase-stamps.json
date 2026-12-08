@@ -21,97 +21,130 @@
     "clang": "clang 23.1.3"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T04:53:56Z",
-  "build_s": 0.172,
+  "measured_at": "2026-12-08T05:00:25Z",
+  "build_s": 0.304,
   "notes": "VmHWM and VmRSS are kB readings from /proc/self/status at each phase boundary; VmHWM is a peak the kernel may lower under reclaim. The five per-item phases (typeck, mir, borrowck, mono, codegen) are stamped at the first item's boundary, because the pass fuses them per item. A debug build of the driver compiling one small crate: these are process-floor readings, not a budget claim.",
   "stamps": [
     {
       "phase": "parse",
-      "vm_hwm_kb": 7756,
-      "vm_rss_kb": 7756,
+      "vm_hwm_kb": 7848,
+      "vm_rss_kb": 7848,
       "defs": 0,
       "hir": 0,
-      "bodies": 0
+      "bodies": 0,
+      "prelude_defs": 0,
+      "prelude_hir": 0,
+      "prelude_bodies": 0
     },
     {
       "phase": "expand",
-      "vm_hwm_kb": 7756,
-      "vm_rss_kb": 7756,
+      "vm_hwm_kb": 7912,
+      "vm_rss_kb": 7912,
       "defs": 0,
       "hir": 0,
-      "bodies": 0
+      "bodies": 0,
+      "prelude_defs": 0,
+      "prelude_hir": 0,
+      "prelude_bodies": 0
     },
     {
       "phase": "lower",
-      "vm_hwm_kb": 7820,
-      "vm_rss_kb": 7820,
+      "vm_hwm_kb": 7912,
+      "vm_rss_kb": 7912,
       "defs": 87,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 86,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "resolve",
-      "vm_hwm_kb": 8088,
-      "vm_rss_kb": 8088,
+      "vm_hwm_kb": 8180,
+      "vm_rss_kb": 8180,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "coherence",
-      "vm_hwm_kb": 8280,
-      "vm_rss_kb": 8280,
+      "vm_hwm_kb": 8244,
+      "vm_rss_kb": 8244,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "typeck",
-      "vm_hwm_kb": 8472,
-      "vm_rss_kb": 8472,
+      "vm_hwm_kb": 8564,
+      "vm_rss_kb": 8564,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "mir",
-      "vm_hwm_kb": 8536,
-      "vm_rss_kb": 8536,
+      "vm_hwm_kb": 8564,
+      "vm_rss_kb": 8564,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "borrowck",
-      "vm_hwm_kb": 8536,
-      "vm_rss_kb": 8536,
+      "vm_hwm_kb": 8564,
+      "vm_rss_kb": 8564,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "mono",
-      "vm_hwm_kb": 8536,
-      "vm_rss_kb": 8536,
+      "vm_hwm_kb": 8564,
+      "vm_rss_kb": 8564,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "codegen",
-      "vm_hwm_kb": 8728,
-      "vm_rss_kb": 8728,
+      "vm_hwm_kb": 8820,
+      "vm_rss_kb": 8820,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     },
     {
       "phase": "link",
-      "vm_hwm_kb": 8728,
-      "vm_rss_kb": 8728,
+      "vm_hwm_kb": 8820,
+      "vm_rss_kb": 8820,
       "defs": 99,
       "hir": 149,
-      "bodies": 59
+      "bodies": 59,
+      "prelude_defs": 98,
+      "prelude_hir": 147,
+      "prelude_bodies": 58
     }
   ]
 }

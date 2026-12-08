@@ -127,7 +127,7 @@ class SliceBlockTest(unittest.TestCase):
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
         lowered = artifact["stamps"][PHASES.index("lower")]
         self.assertEqual(
-            (lowered["defs"], lowered["bodies"]),
+            (lowered["defs"] - lowered["prelude_defs"], lowered["bodies"] - lowered["prelude_bodies"]),
             (12, 8),
             "twelve defs over nine items and three methods, and eight bodies",
         )
@@ -208,12 +208,16 @@ class SliceBlockTest(unittest.TestCase):
         self.assertEqual(artifact["stamps"][0]["defs"], 0, "nothing is lowered at the parse boundary")
         self.assertEqual(artifact["stamps"][0]["hir"], 0, "and no HIR row either")
         lowered = artifact["stamps"][PHASES.index("lower")]
-        self.assertEqual((lowered["defs"], lowered["bodies"]), (1, 1), "the slice is one def and one body")
+        # The standard library this build compiles into every crate is rows of its
+        # own, and a reading carries its share beside the total, so the slice's own
+        # rows can still be read: the intent is one def, one body and two HIR nodes.
+        own = {key: lowered[key] - lowered["prelude_" + key] for key in ("defs", "bodies", "hir")}
+        self.assertEqual((own["defs"], own["bodies"]), (1, 1), "the slice is one def and one body")
         # The item row plus its statement row: two HIR nodes, which is what the
         # intent test must see or it cannot see the store grow at all.
-        self.assertEqual(lowered["hir"], 2, "the item and its statement are two HIR rows")
+        self.assertEqual(own["hir"], 2, "the item and its statement are two HIR rows")
         for stamp in artifact["stamps"][PHASES.index("lower"):]:
-            self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
+            self.assertEqual(stamp["hir"] - stamp["prelude_hir"], 2, "%s lost a HIR row" % stamp["phase"])
 
     def test_an_artifact_override_is_the_file_the_check_reads(self):
         """`--artifact name=PATH` names one subject's file, and it is read.
