@@ -1496,6 +1496,7 @@ pub(crate) fn value_of(
 /// for; a call passes exactly these.
 fn libc_declaration(name: &str) -> &'static str {
     match name {
+        "llvm.umin" => "declare i64 @llvm.umin.i64(i64, i64)\n",
         "llvm.memcpy" => "declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n",
         "open" => "declare i32 @open(ptr noundef, i32 noundef, i32 noundef)\n",
         "close" => "declare i32 @close(i32 noundef)\n",

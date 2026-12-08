@@ -26,12 +26,12 @@ use crate::{CodegenItem, TempCounter, value_of};
 /// these exactly once, in the module that uses it.
 pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
     match intrinsic {
-        Intrinsic::FsMetadata => &["stat", "llvm.memcpy"],
-        Intrinsic::FsCreateDirAll => &["mkdir", "llvm.memcpy", "__errno_location"],
-        Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy"],
-        Intrinsic::FsWrite => &["open", "write", "close", "llvm.memcpy"],
-        Intrinsic::FsReadDir => &["opendir", "llvm.memcpy"],
-        Intrinsic::FileOpen | Intrinsic::FileCreate => &["open", "llvm.memcpy"],
+        Intrinsic::FsMetadata => &["stat", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::FsCreateDirAll => &["mkdir", "llvm.memcpy", "llvm.umin", "__errno_location"],
+        Intrinsic::FsRemoveFile => &["unlink", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::FsWrite => &["open", "write", "close", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::FsReadDir => &["opendir", "llvm.memcpy", "llvm.umin"],
+        Intrinsic::FileOpen | Intrinsic::FileCreate => &["open", "llvm.memcpy", "llvm.umin"],
         Intrinsic::FileRead => &["read"],
         Intrinsic::FileWrite => &["write"],
         Intrinsic::FileSeek => &["lseek"],
@@ -298,13 +298,11 @@ pub fn emit(
                     ir.push_str(&format!("  %{result} = icmp eq i32 %{kind}, {want}\n"));
                 }
             }
+            // The destination's own width: a `u64` for the length and the `i1` a
+            // `bool` is, which is what `store_raw` writes through.
             let written = match intrinsic {
                 Intrinsic::MetadataLen => format!("i64 %{result}"),
-                _ => {
-                    let wide = temps.next();
-                    ir.push_str(&format!("  %{wide} = zext i1 %{result} to i8\n"));
-                    format!("i8 %{wide}")
-                }
+                _ => format!("i1 %{result}"),
             };
             ir.push_str(&format!("  store {written}, ptr %l{}\n", dest.0));
             Ok(())
@@ -486,9 +484,14 @@ fn c_path(
     let buffer = temps.slot(&format!("[{} x i8]", PATH_BUF));
     let base = temps.next();
     ir.push_str(&format!("  %{base} = getelementptr inbounds [{} x i8], ptr %{buffer}, i64 0, i64 0\n", PATH_BUF));
-    ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{base}, ptr {data}, i64 {len}, i1 false)\n"));
+    // A path longer than the buffer is cut to fit rather than copied past its end:
+    // the copy length is clamped, so the kernel is handed a shorter path and
+    // answers `ENOENT`, which the caller reads as an error like any other.
+    let copy = temps.next();
+    ir.push_str(&format!("  %{copy} = call i64 @llvm.umin.i64(i64 {len}, i64 {})", PATH_BUF - 1));
+    ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{base}, ptr {data}, i64 %{copy}, i1 false)\n"));
     let end = temps.next();
-    ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{base}, i64 {len}\n"));
+    ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{base}, i64 %{copy}\n"));
     ir.push_str(&format!("  store i8 0, ptr %{end}\n"));
     Ok((format!("%{base}"), len))
 }
