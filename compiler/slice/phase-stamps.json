@@ -5,7 +5,7 @@
     "source": "fn main() { println!(\"hello\"); }\n",
     "sha256": "0955a8767e80cb2d29f2ce12ed50ac1ebf37612fc8d93ffd734029da7ba23be1"
   },
-  "interface": "cargo build with RUSTC naming bustyc",
+  "interface": "cargo build with RUSTC naming bustc",
   "program": {
     "stdout": "hello\n",
     "exit": 0
@@ -21,14 +21,14 @@
     "clang": "clang 23.1.3"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T05:00:25Z",
-  "build_s": 0.304,
+  "measured_at": "2026-12-08T05:10:16Z",
+  "build_s": 0.176,
   "notes": "VmHWM and VmRSS are kB readings from /proc/self/status at each phase boundary; VmHWM is a peak the kernel may lower under reclaim. The five per-item phases (typeck, mir, borrowck, mono, codegen) are stamped at the first item's boundary, because the pass fuses them per item. A debug build of the driver compiling one small crate: these are process-floor readings, not a budget claim.",
   "stamps": [
     {
       "phase": "parse",
-      "vm_hwm_kb": 7848,
-      "vm_rss_kb": 7848,
+      "vm_hwm_kb": 7792,
+      "vm_rss_kb": 7792,
       "defs": 0,
       "hir": 0,
       "bodies": 0,
@@ -38,8 +38,8 @@
     },
     {
       "phase": "expand",
-      "vm_hwm_kb": 7912,
-      "vm_rss_kb": 7912,
+      "vm_hwm_kb": 7856,
+      "vm_rss_kb": 7856,
       "defs": 0,
       "hir": 0,
       "bodies": 0,
@@ -49,8 +49,8 @@
     },
     {
       "phase": "lower",
-      "vm_hwm_kb": 7912,
-      "vm_rss_kb": 7912,
+      "vm_hwm_kb": 7920,
+      "vm_rss_kb": 7920,
       "defs": 87,
       "hir": 149,
       "bodies": 59,
@@ -60,8 +60,8 @@
     },
     {
       "phase": "resolve",
-      "vm_hwm_kb": 8180,
-      "vm_rss_kb": 8180,
+      "vm_hwm_kb": 8188,
+      "vm_rss_kb": 8188,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -71,8 +71,8 @@
     },
     {
       "phase": "coherence",
-      "vm_hwm_kb": 8244,
-      "vm_rss_kb": 8244,
+      "vm_hwm_kb": 8252,
+      "vm_rss_kb": 8252,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -82,8 +82,8 @@
     },
     {
       "phase": "typeck",
-      "vm_hwm_kb": 8564,
-      "vm_rss_kb": 8564,
+      "vm_hwm_kb": 8508,
+      "vm_rss_kb": 8508,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -93,8 +93,8 @@
     },
     {
       "phase": "mir",
-      "vm_hwm_kb": 8564,
-      "vm_rss_kb": 8564,
+      "vm_hwm_kb": 8508,
+      "vm_rss_kb": 8508,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -104,8 +104,8 @@
     },
     {
       "phase": "borrowck",
-      "vm_hwm_kb": 8564,
-      "vm_rss_kb": 8564,
+      "vm_hwm_kb": 8508,
+      "vm_rss_kb": 8508,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -115,8 +115,8 @@
     },
     {
       "phase": "mono",
-      "vm_hwm_kb": 8564,
-      "vm_rss_kb": 8564,
+      "vm_hwm_kb": 8508,
+      "vm_rss_kb": 8508,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -126,8 +126,8 @@
     },
     {
       "phase": "codegen",
-      "vm_hwm_kb": 8820,
-      "vm_rss_kb": 8820,
+      "vm_hwm_kb": 8764,
+      "vm_rss_kb": 8764,
       "defs": 99,
       "hir": 149,
       "bodies": 59,
@@ -137,8 +137,8 @@
     },
     {
       "phase": "link",
-      "vm_hwm_kb": 8820,
-      "vm_rss_kb": 8820,
+      "vm_hwm_kb": 8764,
+      "vm_rss_kb": 8764,
       "defs": 99,
       "hir": 149,
       "bodies": 59,

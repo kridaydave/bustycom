@@ -3532,7 +3532,7 @@ mod tests {
 
     /// Expand on a thread with the driver's worker stack: a chain of expansions
     /// this build permits is 128 deep, and a test thread's two megabyte stack is
-    /// not the stack a compilation runs on (`bustyc` gives its worker 64 MiB).
+    /// not the stack a compilation runs on (`bustc` gives its worker 64 MiB).
     fn expand_on_a_worker_stack(src: &'static str) -> Vec<(Option<busty_diag::Code>, String)> {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)

@@ -20,5 +20,5 @@ busty-syntax.workspace = true
 busty-typeck.workspace = true
 
 [[bin]]
-name = "bustyc"
+name = "bustc"
 path = "src/main.rs"

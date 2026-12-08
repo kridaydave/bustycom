@@ -347,7 +347,7 @@ impl Assembler {
     }
 
     /// The LLVM release this assembler is, read from its own `--version`. It is
-    /// what `bustyc -vV` reports: this compiler links no LLVM, so the honest
+    /// what `bustc -vV` reports: this compiler links no LLVM, so the honest
     /// version to claim is the one of the tool that lowers its modules.
     pub fn llvm_version(&self) -> Option<String> {
         let output = Command::new(&self.program).arg("--version").output().ok()?;
@@ -411,7 +411,7 @@ fn flavour_of(program: &Path) -> Flavour {
     }
 }
 
-/// The LLVM release `bustyc -vV` reports: the system assembler's, since this
+/// The LLVM release `bustc -vV` reports: the system assembler's, since this
 /// compiler's IR is lowered by a child and never by a linked LLVM.
 pub fn assembler_llvm_version() -> String {
     match Assembler::probe() {
@@ -2001,8 +2001,8 @@ fn assemble(assembler: &Assembler, module: &str, opt_level: u8, triple: &str) ->
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir();
-    let input = dir.join(format!("bustyc-{}-{seq}.ll", std::process::id()));
-    let output = dir.join(format!("bustyc-{}-{seq}.o", std::process::id()));
+    let input = dir.join(format!("bustc-{}-{seq}.ll", std::process::id()));
+    let output = dir.join(format!("bustc-{}-{seq}.o", std::process::id()));
     std::fs::write(&input, module).map_err(|e| format!("could not write {}: {e}", input.display()))?;
 
     let mut command = Command::new(&assembler.program);

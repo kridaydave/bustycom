@@ -1,6 +1,6 @@
 //! The drop-in `RUSTC` contract, end to end, through the interface cargo uses.
 //!
-//! A bespoke `bustyc file.rs` proves nothing about the contract this compiler is
+//! A bespoke `bustc file.rs` proves nothing about the contract this compiler is
 //! meant to fill: cargo probes the compiler, learns its artifact names, and then
 //! compiles one crate with the full flag set. This test drives all three steps
 //! with `RUSTC` pointing at the built binary and then **runs the executable cargo
@@ -20,12 +20,12 @@ const PHASES: [&str; 11] = [
     "parse", "expand", "lower", "resolve", "coherence", "typeck", "mir", "borrowck", "mono", "codegen", "link",
 ];
 
-fn bustyc() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_bustyc"))
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bustyc-rustc-contract-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bustc-rustc-contract-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).expect("a scratch directory");
     dir
@@ -50,7 +50,7 @@ fn cargo_build(dir: &Path, stamps: Option<&Path>) -> std::process::Output {
         .arg("build")
         .arg("--offline")
         .current_dir(dir)
-        .env("RUSTC", bustyc())
+        .env("RUSTC", bustc())
         .env("CARGO_TARGET_DIR", dir.join("target"))
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -100,10 +100,10 @@ fn objects_named(root: &Path, matches: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     found
 }
 
-/// The requirement, in one test: `RUSTC=<bustyc> cargo build` produces a working
+/// The requirement, in one test: `RUSTC=<bustc> cargo build` produces a working
 /// executable, and the executable prints what the program prints.
 #[test]
-fn hello_compiles_through_cargo_with_rustc_pointing_at_bustyc_and_runs() {
+fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
     let dir = scratch("hello");
     write_crate(&dir, "hello", "fn main() { println!(\"hello\"); }\n");
     let stamp_path = dir.join("stamps.json");
@@ -178,11 +178,11 @@ fn a_bad_argument_is_a_coded_refusal() {
     std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("a source file");
 
     for format in ["human", "json"] {
-        let out = Command::new(bustyc())
+        let out = Command::new(bustc())
             .current_dir(&dir)
             .args(["--error-format", format, "-Zunpretty=hir", "main.rs"])
             .output()
-            .expect("bustyc runs");
+            .expect("bustc runs");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "rustc's status for a refused argument\n{stderr}");
         assert!(stderr.contains("BUSTY002"), "the refusal carries its code in {format}: {stderr}");
@@ -206,7 +206,7 @@ fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
     let dir = scratch("fresh-out-dir");
     std::fs::write(dir.join("b.rs"), "fn main() { println!(\"hello\"); }\n").expect("a source file");
 
-    let status = Command::new(bustyc())
+    let status = Command::new(bustc())
         .current_dir(&dir)
         .args([
             "--crate-name",
@@ -220,7 +220,7 @@ fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
             "b.rs",
         ])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     assert_eq!(
         status.status.code(),
         Some(0),
@@ -245,7 +245,7 @@ fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     // keeps testing the stream rather than the language.
     std::fs::write(dir.join("bad.rs"), "fn main() {\n    struct S;\n}\n").expect("a source file");
 
-    let output = Command::new(bustyc())
+    let output = Command::new(bustc())
         .current_dir(&dir)
         .args([
             "--crate-name",
@@ -258,7 +258,7 @@ fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
             "bad.rs",
         ])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     assert_eq!(output.status.code(), Some(1));
     // rustc writes this stream to stderr, and so does this.
     let text = String::from_utf8_lossy(&output.stderr);
@@ -292,24 +292,24 @@ fn dash_o_names_the_object_and_the_dep_info() {
     let dir = scratch("dash-o");
     std::fs::write(dir.join("o.rs"), "fn main() { println!(\"hi\"); }\n").expect("a source file");
 
-    let object = Command::new(bustyc())
+    let object = Command::new(bustc())
         .current_dir(&dir)
         .args([
             "--crate-name", "o", "--edition=2024", "--crate-type", "bin", "--emit=obj", "-o", "named.o", "o.rs",
         ])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     assert_eq!(object.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&object.stderr));
     assert!(dir.join("named.o").is_file(), "`-o named.o` wrote no such object");
 
     std::fs::create_dir_all(dir.join("sub")).expect("a subdirectory");
-    let linked = Command::new(bustyc())
+    let linked = Command::new(bustc())
         .current_dir(&dir)
         .args([
             "--crate-name", "o2", "--edition=2024", "--crate-type", "bin", "--emit=link,dep-info", "-o", "sub/y", "o.rs",
         ])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     assert_eq!(linked.status.code(), Some(0), "stderr:\n{}", String::from_utf8_lossy(&linked.stderr));
     let dep = std::fs::read_to_string(dir.join("sub/y.d")).expect("a dep-info beside `-o`");
     assert!(dep.starts_with("sub/y: "), "the dep-info does not name the artifact it was written for: {dep}");
@@ -327,11 +327,11 @@ fn two_functions_of_one_name_are_refused_with_e0428() {
     std::fs::write(dir.join("d.rs"), "fn main() { println!(\"a\"); }\nfn main() { println!(\"b\"); }\n")
         .expect("a source file");
 
-    let output = Command::new(bustyc())
+    let output = Command::new(bustc())
         .current_dir(&dir)
         .args(["--crate-name", "d", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "d.rs"])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     assert_eq!(output.status.code(), Some(1), "a duplicate definition built");
     assert!(String::from_utf8_lossy(&output.stderr).contains("\"code\":\"E0428\""), "no E0428 in the refusal");
 
@@ -352,11 +352,11 @@ fn a_span_after_non_ascii_text_is_a_byte_offset() {
     std::fs::write(dir.join("u.rs"), source).expect("a source file");
     let expected = source.rfind("struct").expect("the refused statement");
 
-    let output = Command::new(bustyc())
+    let output = Command::new(bustc())
         .current_dir(&dir)
         .args(["--crate-name", "u", "--edition=2024", "--crate-type", "bin", "--emit=link", "--error-format=json", "u.rs"])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let first = stderr
         .lines()
@@ -380,14 +380,14 @@ fn a_constant_overflow_follows_its_lint_level() {
     std::fs::write(dir.join("over.rs"), "fn main() {\n    let a: i8 = 100;\n    let b: i8 = 100;\n    println!(\"{}\", a + b);\n}\n")
         .expect("a source file");
     let build = |flag: &str| {
-        Command::new(bustyc())
+        Command::new(bustc())
             .current_dir(&dir)
             .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
             .arg("over")
             .args(flag.split_whitespace())
             .arg("over.rs")
             .output()
-            .expect("bustyc runs")
+            .expect("bustc runs")
     };
 
     let denied = build("-Aallow_unused");
@@ -432,7 +432,7 @@ fn the_slice_invocation_from_the_architecture_document_compiles_and_runs() {
     let dir = scratch("argv");
     std::fs::write(dir.join("main.rs"), "fn main() { println!(\"hello\"); }\n").expect("a source file");
 
-    let status = Command::new(bustyc())
+    let status = Command::new(bustc())
         .current_dir(&dir)
         .args([
             "--crate-name",
@@ -448,7 +448,7 @@ fn the_slice_invocation_from_the_architecture_document_compiles_and_runs() {
             "main.rs",
         ])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     assert_eq!(
         status.status.code(),
         Some(0),
@@ -472,13 +472,13 @@ fn reachability_decides_whether_a_folded_overflow_is_refused() {
     let dir = scratch("reachability");
     let build = |name: &str, source: &str| {
         std::fs::write(dir.join(format!("{name}.rs")), source).expect("a source file");
-        let output = Command::new(bustyc())
+        let output = Command::new(bustc())
             .current_dir(&dir)
             .args(["--crate-name", name, "--edition=2024", "--crate-type", "bin", "--emit=link", "-o"])
             .arg(name)
             .arg(format!("{name}.rs"))
             .output()
-            .expect("bustyc runs");
+            .expect("bustc runs");
         (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
     };
 
@@ -515,24 +515,24 @@ fn a_forced_warning_survives_every_later_level() {
         ["-D", "arithmetic_overflow"],
         ["-F", "arithmetic_overflow"],
     ] {
-        let output = Command::new(bustyc())
+        let output = Command::new(bustc())
             .current_dir(&dir)
             .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
             .args(["--force-warn", "arithmetic_overflow"])
             .args(later)
             .arg("over.rs")
             .output()
-            .expect("bustyc runs");
+            .expect("bustc runs");
         let text = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "after {later:?}:\n{text}");
         assert!(text.contains("warning[BUSTY003]"), "the forced warning is missing after {later:?}:\n{text}");
     }
-    let capped = Command::new(bustyc())
+    let capped = Command::new(bustc())
         .current_dir(&dir)
         .args(["--crate-name", "over", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "over"])
         .args(["--force-warn=arithmetic_overflow", "--cap-lints", "allow", "over.rs"])
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     let text = String::from_utf8_lossy(&capped.stderr);
     assert_eq!(capped.status.code(), Some(0), "{text}");
     assert!(text.contains("warning[BUSTY003]"), "the cap lowered a forced warning:\n{text}");
@@ -553,13 +553,13 @@ fn a_bracket_free_recursion_is_refused_rather_than_aborting() {
     source.push_str(&"- ".repeat(20_000));
     source.push_str("1;\n    println!(\"{}\", deep);\n}\n");
     std::fs::write(dir.join("deep.rs"), source).expect("a source file");
-    let output = Command::new(bustyc())
+    let output = Command::new(bustc())
         .current_dir(&dir)
         .args(["--crate-name", "deep", "--edition=2024", "--crate-type", "bin", "--emit=link", "-o", "deep"])
         .arg("--error-format=json")
         .arg("deep.rs")
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     let text = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "a refusal, not an abort:\n{text}");
     assert!(text.contains("BUSTY002"), "{text}");

@@ -2,7 +2,7 @@
 
 Does busty produce the same program as rustc, on the same source? Every case in
 `corpus/` asks that, and `../scripts/conformance.py` answers it by building the
-case twice — once with the system `rustc`, once with `bustyc` behind `RUSTC=` — and
+case twice — once with the system `rustc`, once with `bustc` behind `RUSTC=` — and
 running both executables.
 
 Adding a case is adding a file (or a directory), and raising `min_cases` to the new

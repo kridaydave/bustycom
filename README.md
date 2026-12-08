@@ -7,7 +7,7 @@ lines, plus the prototypes built from those answers. `compiler/` holds the repla
 compiles one program.
 
 One program compiles end to end, and it is one program. `compiler/` takes
-`fn main() { println!("hello"); }` through `cargo build` with `RUSTC=` naming `bustyc`, and the binary
+`fn main() { println!("hello"); }` through `cargo build` with `RUSTC=` naming `bustc`, and the binary
 prints hello. Every other construct stops at a coded refusal, by name: BUSTY002, or rustc's own code
 where it has one. There is no type inference beyond that shape, no trait selection, no borrow check
 over borrows, no monomorphiser and no macro engine. The 10x claim is not made, and will not be made
@@ -76,7 +76,7 @@ commit that adds it.
 
 ### The first slice: `fn main() { println!("hello"); }`, through `RUSTC=`
 
-`cargo build` with `RUSTC` naming `bustyc` compiles this crate, and the executable cargo hard-links
+`cargo build` with `RUSTC` naming `bustc` compiles this crate, and the executable cargo hard-links
 prints `hello` and exits 0. Each row below is the kernel's peak resident set (`VmHWM`) at one phase
 boundary, read from `/proc/self/status` by the driver when the build is asked for
 `BUSTY_PHASE_STAMPS`: the instrument, on the phase order the design document fixes, from the first
@@ -87,24 +87,24 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7848 | 7848 | 0 | 0 | 0 |
-| expand | 7912 | 7912 | 0 | 0 | 0 |
-| lower | 7912 | 7912 | 87 | 149 | 59 |
-| resolve | 8180 | 8180 | 99 | 149 | 59 |
-| coherence | 8244 | 8244 | 99 | 149 | 59 |
-| typeck | 8564 | 8564 | 99 | 149 | 59 |
-| mir | 8564 | 8564 | 99 | 149 | 59 |
-| borrowck | 8564 | 8564 | 99 | 149 | 59 |
-| mono | 8564 | 8564 | 99 | 149 | 59 |
-| codegen | 8820 | 8820 | 99 | 149 | 59 |
-| link | 8820 | 8820 | 99 | 149 | 59 |
+| parse | 7792 | 7792 | 0 | 0 | 0 |
+| expand | 7856 | 7856 | 0 | 0 | 0 |
+| lower | 7920 | 7920 | 87 | 149 | 59 |
+| resolve | 8188 | 8188 | 99 | 149 | 59 |
+| coherence | 8252 | 8252 | 99 | 149 | 59 |
+| typeck | 8508 | 8508 | 99 | 149 | 59 |
+| mir | 8508 | 8508 | 99 | 149 | 59 |
+| borrowck | 8508 | 8508 | 99 | 149 | 59 |
+| mono | 8508 | 8508 | 99 | 149 | 59 |
+| codegen | 8764 | 8764 | 99 | 149 | 59 |
+| link | 8764 | 8764 | 99 | 149 | 59 |
 
-Peak over the run: **8820 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **8764 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
-`compiler/slice/phase-stamps.json`. A run writes that file and no one edits it, so no figure above
-is typed.
+`compiler/slice/phase-stamps.json`. A run writes that file and `--check` re-derives every figure
+above from it, so no figure here is typed.
 
 <!-- /compiler-slice:phase-stamps -->
 
@@ -125,7 +125,7 @@ float identity holds
 ```
 
 The same interface on a program that is no longer one shape: the block above is what this crate
-prints and 0 is what it exits, through `cargo build` with `RUSTC` naming `bustyc`. It declares a
+prints and 0 is what it exits, through `cargo build` with `RUSTC` naming `bustc`. It declares a
 named-field struct with an `impl` block whose methods take `&self`, `&mut self` and no receiver, a
 tuple struct read by index, and an enum whose `match` binds a payload and takes its other arm from
 `_`; and on that it still computes a greatest common divisor with a `while`, a Collatz chain with a
@@ -137,24 +137,24 @@ floor readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7896 | 7896 | 0 | 0 | 0 |
-| expand | 7960 | 7960 | 0 | 0 | 0 |
-| lower | 8024 | 8024 | 98 | 191 | 66 |
-| resolve | 8292 | 8292 | 110 | 191 | 66 |
-| coherence | 8356 | 8356 | 110 | 191 | 66 |
-| typeck | 8612 | 8612 | 110 | 191 | 66 |
-| mir | 8612 | 8612 | 110 | 191 | 66 |
-| borrowck | 8612 | 8612 | 110 | 191 | 66 |
-| mono | 8612 | 8612 | 110 | 191 | 66 |
-| codegen | 8868 | 8868 | 110 | 191 | 66 |
-| link | 8868 | 8868 | 110 | 191 | 66 |
+| parse | 7928 | 7928 | 0 | 0 | 0 |
+| expand | 7992 | 7992 | 0 | 0 | 0 |
+| lower | 7992 | 7992 | 98 | 191 | 66 |
+| resolve | 8260 | 8260 | 110 | 191 | 66 |
+| coherence | 8452 | 8452 | 110 | 191 | 66 |
+| typeck | 8708 | 8708 | 110 | 191 | 66 |
+| mir | 8772 | 8772 | 110 | 191 | 66 |
+| borrowck | 8772 | 8772 | 110 | 191 | 66 |
+| mono | 8772 | 8772 | 110 | 191 | 66 |
+| codegen | 8964 | 8964 | 110 | 191 | 66 |
+| link | 8964 | 8964 | 110 | 191 | 66 |
 
-Peak over the run: **8868 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **8964 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
-`compiler/slice/phase-stamps-core.json`. A run writes that file and no one edits it, so no figure
-above is typed.
+`compiler/slice/phase-stamps-core.json`. A run writes that file and `--check` re-derives every
+figure above from it, so no figure here is typed.
 
 <!-- /compiler-core:phase-stamps -->
 
@@ -167,7 +167,7 @@ bytes per phase at one million lines and says which rows are measured and which 
 
 ### Conformance: does busty produce the program rustc does?
 
-Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind
+Each case is one crate, built twice — once with the system rustc and once with `bustc` behind
 `RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. A
 case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
@@ -192,11 +192,11 @@ rises on the commit that implements more of the language.
 
 The corpus is `conformance/corpus` at sha256 `d84fd2d82bf682b9`, 213 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
-the source. This scoreboard was written with `bustyc` (which answers `rustc 1.99.0 (busty compiler
+the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against
 whichever rustc it runs on and names a different reference in its own output rather than trusting
 the one recorded here. Re-derived by `./scripts/conformance.py` from `conformance/scoreboard.json` —
-which a run writes and no one edits, so no figure above is typed.
+which a run writes and `--check` re-derives every figure above from, so no figure here is typed.
 
 <!-- /conformance:scoreboard -->
 
