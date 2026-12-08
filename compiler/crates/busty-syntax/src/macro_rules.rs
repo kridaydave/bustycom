@@ -23,7 +23,8 @@
 //!   opaque parser and no backtracking; this module backtracks, which accepts
 //!   some ambiguous matchers rustc rejects and never rejects one it accepts.
 //! - **Hygiene**: a rename rather than a syntax context. The names a transcriber
-//!   *binds* (a `let` binding, a `fn` parameter) are made unique per expansion, so
+//!   *binds* (a `let` binding, a `fn` parameter, a closure parameter) are made
+//!   unique per expansion, so
 //!   they cannot be shadowed by — or shadow — a name at the call site, which is
 //!   what rustc's mixed-site hygiene gives those same names. Field, method and
 //!   path names are not renamed (they are not bindings), and a name bound in a
@@ -1142,6 +1143,9 @@ impl Renamer {
         let depth = scope.len();
         let mut out = Vec::with_capacity(items.len());
         let mut at = 0usize;
+        // A binding a closure or a `fn` writes is in scope for its body and no
+        // further: this is where the enclosing sequence's scope comes back.
+        let mut pop_at: Option<usize> = None;
         while at < items.len() {
             match &items[at] {
                 Transcriber::Token(TokenTree::Ident(word)) if word == "let" => {
@@ -1202,6 +1206,9 @@ impl Renamer {
                             // Only the name that opens a parameter is a binding: the
                             // type after its `:` is a type.
                             let mut expect_name = true;
+                            if pop_at.is_none() {
+                                pop_at = Some(scope.len());
+                            }
                             while cursor < close {
                                 match items.get(cursor) {
                                     Some(Transcriber::Token(TokenTree::Ident(word))) if word == "mut" => {
@@ -1226,11 +1233,16 @@ impl Renamer {
                                         cursor += 1;
                                     }
                                     Some(item @ Transcriber::Group { .. }) => {
-                                        self.refused.get_or_insert_with(|| {
-                                            "a closure whose parameter destructures is not implemented in this build: \
-                                             the pattern it writes would need renaming with it"
-                                                .to_owned()
-                                        });
+                                        // Only a group where the *name* belongs is a
+                                        // destructuring pattern; after a `:` it is the
+                                        // parameter's type.
+                                        if expect_name {
+                                            self.refused.get_or_insert_with(|| {
+                                                "a closure whose parameter destructures is not implemented in this build: \
+                                                 the pattern it writes would need renaming with it"
+                                                    .to_owned()
+                                            });
+                                        }
                                         out.push(item.clone());
                                         cursor += 1;
                                     }
@@ -1250,6 +1262,15 @@ impl Renamer {
                         }
                     }
                 }
+                // The end of a statement, or the body a `fn`'s parameters belong to,
+                // gives the enclosing sequence its scope back.
+                Transcriber::Token(TokenTree::Punct(p)) if p.as_char() == ';' => {
+                    if let Some(mark) = pop_at.take() {
+                        scope.truncate(mark);
+                    }
+                    out.push(items[at].clone());
+                    at += 1;
+                }
                 Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
                     out.push(items[at].clone());
                     at += 1;
@@ -1264,6 +1285,9 @@ impl Renamer {
                         .find(|index| matches!(items.get(*index), Some(Transcriber::Group { delim: Delimiter::Parenthesis, .. })))
                     {
                         if let Some(Transcriber::Group { delim, items: inside }) = items.get(index) {
+                            if pop_at.is_none() {
+                                pop_at = Some(scope.len());
+                            }
                             let mut params = Vec::with_capacity(inside.len());
                             let mut cursor = 0usize;
                             while cursor < inside.len() {

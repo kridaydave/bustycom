@@ -107,7 +107,7 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **Hygiene is a rename, and one shape is a refusal.** rustc gives a local
     written in a transcriber its own syntax context, so a macro's `x` and the
     caller's `x` are different names. This build renames the names a transcriber
-    binds — a `let` binding and a `fn` parameter — per expansion
+    binds — a `let` binding, a `fn` parameter and a closure parameter — per expansion
     (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
     resolver that follows: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
     `rebinding.rs` and `shorthand.rs` are the programs that need it, and all print
