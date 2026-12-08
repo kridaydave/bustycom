@@ -326,8 +326,8 @@ impl Session {
                 symbol_prefix(inv),
             )),
             linker: Box::new(CcLinker),
-            frontend: Box::new(busty_syntax::SynFrontend),
-            expansion: Box::new(busty_syntax::BuiltinExpansion::default()),
+            frontend: Box::new(busty_syntax::SynFrontend::new(&inv.cfgs)),
+            expansion: Box::new(busty_syntax::BuiltinExpansion::for_target(&inv.cfgs)),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
             items_checked: 0,
@@ -1097,6 +1097,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
         return false;
     }
     let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return false };
+    let cfg = busty_syntax::CfgSet::for_target(&inv.cfgs);
     let mut expanded = 0usize;
     while let Some(Pending { derives, input, depth }) = worklist.pop_front() {
         for derive in derives {
@@ -1125,7 +1126,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                 return false;
             }
             expanded += 1;
-            if let Some(mut made) = expand_one(&mut macros, &derive, &input, diags) {
+            if let Some(mut made) = expand_one(&mut macros, &derive, &input, &cfg, diags) {
                 for item in &made {
                     if let Some((derives, input)) = carried(item) {
                         worklist.push_back(Pending { derives, input, depth: depth + 1 });
@@ -1187,6 +1188,7 @@ fn expand_one(
     macros: &mut crate::macros::ProcMacros,
     derive: &Derive,
     input: &str,
+    cfg: &busty_syntax::CfgSet,
     diags: &mut Diags,
 ) -> Option<Vec<ItemTree>> {
     let resolved = match macros.resolve(derive) {
@@ -1203,7 +1205,7 @@ fn expand_one(
             return None;
         }
     };
-    match busty_syntax::parse_items(&tokens, derive.span) {
+    match busty_syntax::parse_items(&tokens, derive.span, cfg) {
         Ok(mut items) => {
             let origin = format!("`#[derive({})]` from crate `{}`", derive.path, resolved.krate);
             for item in &mut items {
@@ -1556,15 +1558,15 @@ fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: 
     for item in items.iter_mut() {
         let ItemData::Mod(tree) = &mut item.data else { continue };
         let name = tree.name.clone();
-        if tree.attrs > 0 {
-            // `#[path]` moves the file this `mod` names and `#[cfg]` decides whether
-            // it exists, so neither can be read before the attribute is understood:
-            // refused here, where the loader would otherwise look in the wrong place
-            // and report a missing file rustc would have found.
+        if tree.attrs.has("path") {
+            // `#[path]` moves the file this `mod` names, so the loader cannot look
+            // for it the same way: refused here, where the alternative is reading
+            // the wrong file. Every other attribute is the resolver's to judge,
+            // because `#[cfg]` was already decided when the item was parsed.
             s.diags.error(
                 Code::UNSUPPORTED,
                 item.span,
-                "an attribute on a `mod` item is not implemented in this build",
+                "`#[path]` on a `mod` item is not implemented in this build: it moves the file the module is read from",
             );
             ok = false;
             continue;
@@ -1682,7 +1684,6 @@ fn sig_bits(f: &busty_syntax::FnTree) -> u8 {
         (!f.params.is_empty(), def_sig::PARAMS),
         (!f.generics.params.is_empty() || f.where_clause || f.generics.unsupported.is_some(), def_sig::GENERICS),
         (f.ret != busty_syntax::TySrc::Unit, def_sig::RET),
-        (f.attrs > 0, def_sig::ATTRS),
         (f.unsafety, def_sig::UNSAFE),
         (f.abi, def_sig::ABI),
         (f.constness, def_sig::CONST),
@@ -2237,7 +2238,7 @@ mod tests {
             span: at,
             kind: busty_syntax::ItemKind::Mod,
             tokens: Default::default(),
-            data: ItemData::Mod(busty_syntax::ModTree { name: "inner".to_owned(), name_span: at, items: Some(vec![leaf]), file: None, visibility: busty_syntax::Vis::Private, attrs: 0 }),
+            data: ItemData::Mod(busty_syntax::ModTree { name: "inner".to_owned(), name_span: at, items: Some(vec![leaf]), file: None, visibility: busty_syntax::Vis::Private, attrs: Default::default() }),
             origin: Some("`#[derive(Helpers)]`".to_owned()),
             scope: None,
         };

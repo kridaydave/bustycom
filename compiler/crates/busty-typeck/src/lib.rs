@@ -896,7 +896,6 @@ pub fn check_body(
     // calling the function means, so discarding either compiles a program rustc
     // rejects.
     for (bit, what) in [
-        (def_sig::ATTRS, "a function attribute (`#[…]`)"),
         (def_sig::UNSAFE, "an `unsafe fn`"),
         (def_sig::ABI, "an `extern` function"),
         (def_sig::CONST, "a `const fn`"),

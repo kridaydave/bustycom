@@ -1438,6 +1438,10 @@ fn register_items<'a>(
         let Some(row) = store.defs.get(*def as usize).cloned() else { continue };
         match (&item.data, row.kind) {
             (ItemData::Fn(f), def_kind::FN) => {
+                // An attribute on the function is decided here, once: what remains is
+                // either honoured or reported, so a body's check never refuses a
+                // class of attributes again.
+                if judge_attrs(&f.attrs, Shape::Fn, item.span, &f.name, diags) {
                 register_name(store, res, module, *def, &f.name, &f.visibility, Span::new(row.file, row.span_lo, 0), diags);
                 if f.name == "main" && module == CRATE_ROOT && res.main.is_none() {
                     res.main = Some(*def);
@@ -1454,13 +1458,17 @@ fn register_items<'a>(
                 // The signature itself is built after the type names exist, because
                 // a parameter may name a struct declared below.
                 pending.push((*def, PendingItem::Fn(f), module));
+                }
             }
             // A struct or an enum named here is a type a body can resolve against,
             // and a unit struct is also a value: `struct Unit;` builds its own
             // value, so both namespaces carry it. A second declaration of either
             // name is rustc's E0428 rather than a silent acceptance.
             (ItemData::Struct(s), def_kind::STRUCT) => {
-                if structure_is_plain(&s.generics, s.where_clause, s.attrs, item.span, diags) {
+                let shape = Shape::Struct { fields: s.fields.len() };
+                if judge_attrs(&s.attrs, shape, item.span, &s.name, diags)
+                    && structure_is_plain(&s.generics, s.where_clause, item.span, diags)
+                {
                     register_type_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
                     if s.style == FieldsStyle::Unit {
                         register_name(store, res, module, *def, &s.name, &s.visibility, item.span, diags);
@@ -1475,15 +1483,16 @@ fn register_items<'a>(
                 // "an attribute" would send a reader looking for the wrong thing.
                 if e.derives > 0 {
                     refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
-                } else if structure_is_plain(&e.generics, e.where_clause, e.attrs, item.span, diags) {
+                } else if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
+                    && structure_is_plain(&e.generics, e.where_clause, item.span, diags)
+                {
                     register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
                     res.enum_variants.push((*def, e.variants.iter().map(|variant| variant.name.clone()).collect()));
                     pending.push((*def, PendingItem::Enum(e), module));
                 }
             }
             (ItemData::Trait(t), _) => {
-                if t.attrs > 0 {
-                    refusal(diags, item.span, "an attribute on a `trait` declaration");
+                if !judge_attrs(&t.attrs, Shape::Trait, item.span, &t.name, diags) {
                 } else if !t.generics.params.is_empty() {
                     refusal(diags, item.span, "a generic `trait` declaration (a trait parameter besides `Self`)");
                 } else if let Some(text) = &t.generics.unsupported {
@@ -1531,9 +1540,7 @@ fn register_items<'a>(
                         .imports
                         .push(Import { vis: tree.visibility.clone(), leaf: leaf.clone() });
                 }
-                if tree.attrs > 0 {
-                    refusal(diags, item.span, "an attribute on a `use` declaration");
-                }
+                judge_attrs(&tree.attrs, Shape::Use, item.span, "use", diags);
             }
             _ => register_name(store, res, module, *def, "", &Vis::Private, Span::DUMMY, diags),
         }
@@ -1560,10 +1567,7 @@ fn register_module(
     span: Span,
     diags: &mut Diags,
 ) -> Option<ModuleId> {
-    if tree.attrs > 0 {
-        // `#[cfg]` decides whether the module exists at all and `#[path]` moves
-        // the file it names; dropping either would compile a different crate.
-        refusal(diags, span, "an attribute on a `mod` item");
+    if !judge_attrs(&tree.attrs, Shape::Mod, span, &tree.name, diags) {
         return None;
     }
     if !visibility_is_plain(res, &tree.visibility, parent, span, diags) {
@@ -2099,6 +2103,163 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// The item kind an attribute sits on. `#[repr]` is the one attribute whose answer
+/// depends on it: a struct's layout is the backend's field order, which is C's,
+/// while an enum here is a tag and a payload, which is not any `repr` rustc writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Fn,
+    Struct { fields: usize },
+    Enum,
+    Trait,
+    Impl,
+    Mod,
+    Use,
+}
+
+impl Shape {
+    fn describe(self) -> &'static str {
+        match self {
+            Shape::Fn => "a function",
+            Shape::Struct { .. } => "a struct",
+            Shape::Enum => "an enum",
+            Shape::Trait => "a trait",
+            Shape::Impl => "an `impl` block",
+            Shape::Mod => "a `mod` item",
+            Shape::Use => "a `use` declaration",
+        }
+    }
+}
+
+/// What this build does with one attribute. The rule is what the attribute
+/// *decides*, not what it is called:
+///
+/// - an attribute that decides what the program means is **honoured** when this
+///   build already is that thing (`#[repr(C)]` on a struct: the backend lays
+///   fields out in declaration order with their natural alignment), and
+///   **refused by name** when it is not;
+/// - an attribute that decides diagnostics, a lint level, a formatter's mind or a
+///   codegen hint decides nothing a single-crate build observes, so it is
+///   **accepted and said out loud** rather than dropped silently;
+/// - an attribute this build has never heard of is **refused by name**, because an
+///   attribute nobody classified is exactly the class refusal that used to stop
+///   every crate at its first `#[inline]` — and dropping one would compile a
+///   program the source did not write.
+enum Verdict {
+    Honoured,
+    Ignored(&'static str),
+    Refused(&'static str),
+}
+
+fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
+    let path = attr.path.as_str();
+    // A lint tool's own attribute (`#[clippy::has_significant_drop]`) and a
+    // formatter's (`#[rustfmt::skip]`) are instructions to that tool.
+    if path.starts_with("rustfmt::") {
+        return Verdict::Ignored("it is a formatter instruction");
+    }
+    if path.starts_with("clippy::") {
+        return Verdict::Ignored("it is a lint tool's own annotation");
+    }
+    match path {
+        // The crate's own lints: this build has none, so a level changes no
+        // diagnostic.
+        "allow" | "warn" | "deny" | "forbid" | "expect" => {
+            Verdict::Ignored("this build does not implement lint levels")
+        }
+        // Codegen hints. Each function is its own object in this build and the
+        // linker does not inline across them, so nothing here observes inlining,
+        // code placement or a caller location.
+        "inline" => Verdict::Ignored("this build emits one object per function, so inlining is not a decision it makes"),
+        "cold" => Verdict::Ignored("this build does not profile or lay out code sections"),
+        "track_caller" => Verdict::Ignored("this build's panics carry no caller location"),
+        // Diagnostic-only annotations.
+        "deprecated" | "must_use" | "diagnostic" => Verdict::Ignored("this build emits no lint or use-site warning"),
+        // Test metadata: a test harness is not part of this build, and rustc
+        // ignores a `#[test]` function in a build that does not run one.
+        "test" | "bench" | "ignore" | "should_panic" => Verdict::Ignored("this build compiles no test harness"),
+        // A crate-export annotation: one crate is compiled, and nothing outside it
+        // reads the attribute.
+        "macro_export" | "macro_use" | "automatically_derived" | "non_exhaustive" | "doc"
+        | "allow_internal_unstable" | "rustc_std_internal_symbol" | "rustc_builtin_macro" => {
+            Verdict::Ignored("it decides nothing when one crate is compiled on its own")
+        }
+        // Layout. A struct's LLVM type here is `{ fields in declaration order }`
+        // with each field's natural alignment, which is `#[repr(C)]`'s layout; a
+        // one-field struct's layout is its field, which is `#[repr(transparent)]`'s.
+        "repr" => {
+            let terms: Vec<&str> = attr.args.split(',').map(str::trim).collect();
+            match shape {
+                Shape::Struct { fields } => {
+                    let mut honoured = true;
+                    for term in &terms {
+                        match *term {
+                            "C" => {}
+                            "transparent" if fields == 1 => {}
+                            "transparent" => {
+                                return Verdict::Refused("a `#[repr(transparent)]` on a struct that does not have exactly one field")
+                            }
+                            _ => honoured = false,
+                        }
+                    }
+                    match honoured {
+                        true => Verdict::Honoured,
+                        false => Verdict::Refused("this layout (a packed field, an explicit alignment or a tag type)",),
+                    }
+                }
+                _ => Verdict::Refused("a `#[repr]` on this item: this build sets enum and function layout itself"),
+            }
+        }
+        // A symbol, a section, a linker name or a global allocator decides how the
+        // program is built and linked, not what it means: this build names and
+        // places its own symbols and has one allocator.
+        "no_mangle" | "export_name" | "link_section" | "link_name" | "global_allocator" | "panic_handler"
+        | "used" | "start" | "thread_local" | "target_feature" | "instruction_set" | "naked" => {
+            Verdict::Refused("a symbol, section, allocator or target feature: this build names its own symbols")
+        }
+        // Internal plumbing a compiler reads about itself.
+        "lang" | "fundamental" | "marker" | "may_dangle" | "rustc_layout_scalar_valid_range_start"
+        | "rustc_layout_scalar_valid_range_end" | "prelude_import" | "automatically_derived_" => {
+            Verdict::Refused("a compiler-internal attribute")
+        }
+        "path" => Verdict::Refused("it moves the file a module is read from, and this build looks beside the module"),
+        "cfg" | "cfg_attr" => Verdict::Refused(
+            "a `#[cfg]`/`#[cfg_attr]` this build could not read, so it cannot decide whether the item exists",
+        ),
+        _ => Verdict::Refused("an attribute this build has not classified"),
+    }
+}
+
+/// Decide every attribute on one item, and say what was decided: `false` when one
+/// is refused, which stops the item from being registered.
+///
+/// This is the one place item attributes are judged, so no item kind can keep a
+/// blanket refusal of its own and no accepted attribute can be dropped in silence:
+/// an ignored one is reported as a warning naming what it decided that this build
+/// does not.
+fn judge_attrs(attrs: &busty_syntax::Attrs, shape: Shape, span: Span, name: &str, diags: &mut Diags) -> bool {
+    let mut accepted = true;
+    for attr in &attrs.list {
+        match classify(attr, shape) {
+            Verdict::Honoured => {}
+            Verdict::Ignored(reason) => diags.push(busty_diag::Diagnostic::warning(
+                None,
+                span,
+                format!("{} on {} `{}` is accepted and not applied: {}", attr.describe(), shape.describe(), name, reason),
+            )),
+            Verdict::Refused(reason) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    span,
+                    format!("{} on {} `{}` is not implemented in this build: {}", attr.describe(), shape.describe(), name, reason),
+                );
+                accepted = false;
+            }
+        }
+    }
+    accepted
+}
+
 /// The generic parameters of one item, in the flat parameter space a
 /// [`Ty::Param`] index is written in: an impl's parameters followed by the
 /// method's own, and `Self` first for a trait.
@@ -2335,7 +2496,6 @@ enum PendingItem<'a> {
 fn structure_is_plain(
     generics: &busty_syntax::GenericsTree,
     where_clause: bool,
-    attrs: usize,
     span: Span,
     diags: &mut Diags,
 ) -> bool {
@@ -2345,10 +2505,6 @@ fn structure_is_plain(
     }
     if where_clause {
         refusal(diags, span, "a `where` clause");
-        return false;
-    }
-    if attrs > 0 {
-        refusal(diags, span, "an attribute on a `struct`/`enum` declaration");
         return false;
     }
     true
@@ -3298,8 +3454,7 @@ fn register_impl(
     span: Span,
     diags: &mut Diags,
 ) {
-    if tree.attrs > 0 {
-        refusal(diags, span, "an attribute on an `impl` block");
+    if !judge_attrs(&tree.attrs, Shape::Impl, span, "impl", diags) {
         return;
     }
     if let Some(text) = &tree.generics.unsupported {
