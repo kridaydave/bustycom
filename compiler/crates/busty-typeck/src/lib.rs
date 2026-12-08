@@ -2899,10 +2899,6 @@ impl<'a> Checker<'a> {
         for (arg, ty) in args.iter().zip(field_tys) {
             fields.push(self.check_expr(arg, Some(ty))?);
         }
-        let built = self.res.app(def, inst.clone());
-        if !self.instance_len_ok(built, span, "a constructed instance") {
-            return Err(());
-        }
         Ok(TExpr {
             ty: self.res.app(def, inst.clone()),
             span,
@@ -5590,14 +5586,7 @@ impl<'a> Checker<'a> {
                     AdtKind::Struct => None,
                     AdtKind::Enum => Some(variant),
                 };
-                // Inference settles a generic's arguments at the construction, so
-                // this is where an inferred instance is composed: `Pair { a: [0;
-                // 40000], b: [0; 40000] }` writes no type at all and is 80000.
-                let built = self.res.app(def, inst.clone());
-                if !self.instance_len_ok(built, span, "a constructed instance") {
-                    return Err(());
-                }
-                (built, TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
+                (self.res.app(def, inst.clone()), TExprKind::Struct { def, inst, variant: variant_kind, fields: checked })
             }
             ExprKind::Unary(op, inner) => {
                 let inner = self.check_expr(inner, None)?;
@@ -6105,32 +6094,6 @@ impl Finalize<'_> {
             return;
         }
         let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
-        // A callee's arguments are settled by its call, so the instance a call
-        // names is composed here: `Pair::new([0; 40000], [1; 40000])` writes no
-        // type and is 80000 elements. Measured over the arguments' own shapes,
-        // because this pass holds no `Checker` to borrow the measure from.
-        let fields: Vec<Ty> = self
-            .res
-            .adt(*callee)
-            .map(|adt| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
-            .unwrap_or_default();
-        let mut elements = 0u64;
-        for field in fields {
-            let ty = self.res.subst_shape(field, &args);
-            elements = elements.saturating_add(laid_out_shape(self.res, ty));
-        }
-        if elements > busty_store::MAX_ARRAY_LEN {
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
-                    busty_store::MAX_ARRAY_LEN
-                ),
-            );
-            self.ok = false;
-            return;
-        }
         let params = self.res.params(*callee).to_vec();
         if let Some((kind, message)) = call_bound_failure(self.store, self.res, &params, &args) {
             let code = match kind {
@@ -6775,10 +6738,8 @@ fn laid_out_shape(res: &mut Resolution, ty: Ty) -> u64 {
         }
         Ty::Adt(def) => {
             let fields: Vec<Ty> = res
-                .adts
-                .iter()
-                .find(|(id, _)| *id == def)
-                .map(|(_, adt)| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
+                .adt(def)
+                .map(|adt| adt.variants.iter().flat_map(|variant| variant.fields.iter()).map(|field| field.ty).collect())
                 .unwrap_or_default();
             let mut total = 0u64;
             for field in fields {
