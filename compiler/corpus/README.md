@@ -100,7 +100,9 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`crates/busty-syntax/src/macro_rules.rs`): matchers and transcribers, the
   `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and `lifetime` fragments,
   `$( … )*`/`+`/`?` with separators and nesting, and invocations in item,
-  statement and expression position. An expansion is tokens the front end parses
+  statement and expression position — an invocation inside an `impl` or `trait`
+  body is refused by the resolver, so a macro that writes methods is not yet usable
+  where most real ones are called. An expansion is tokens the front end parses
   again, so an item a macro writes is an ordinary item for every phase after it,
   and a statement arm may write several statements. What is *not* there is named
   here rather than left to be found:

@@ -1030,6 +1030,9 @@ fn opens_a_struct_literal(
             }
             // A brace that closes a statement before this one ends the search.
             Some(Transcriber::Group { delim: Delimiter::Brace, .. }) => return Some(saw_path),
+            // A parameter list in front of the brace is a `fn`'s: what follows it is
+            // the body, not a field list.
+            Some(Transcriber::Group { delim: Delimiter::Parenthesis, .. }) => return Some(false),
             // A metavariable or a repetition stands for tokens this cannot see.
             // One that follows an operator or a condition's keyword is an operand of
             // the head, not the head — `if $a == $b { … }` — and the search goes on.
@@ -1421,6 +1424,11 @@ impl Renamer {
                     };
                     let rewritten = self.rewrite(inside, &mut inner, literal);
                     out.push(Transcriber::Group { delim: Delimiter::Brace, items: rewritten });
+                    // A `fn`'s parameters are in scope for its body and no further,
+                    // and an item-level transcriber has no `;` to end them with.
+                    if let Some(mark) = pop_at.take() {
+                        scope.truncate(mark);
+                    }
                     at += 1;
                 }
                 Transcriber::Group { delim, items: inside } => {
