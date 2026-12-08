@@ -3608,6 +3608,9 @@ mod tests {
             "#![doc(html_root_url = \"https://docs.rs/x/1.0.0\")]\n",
             "#![no_std]\n",
             "#![allow(clippy::must_use_candidate, unused_comparisons)]\n",
+            // semver's first line: with the feature off the predicate holds and the
+            // header is `no_std`; with it on the attribute contributes nothing.
+            "#![cfg_attr(not(feature = \"std\"), no_std)]\n",
             "\n",
             "pub fn one() -> u8 { 1 }\n",
         );
@@ -3626,7 +3629,9 @@ mod tests {
 
         for (source, named) in [
             ("#![cfg(any())]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![cfg]`"),
-            ("#![cfg_attr(feature = \"std\", no_std)]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![cfg_attr]`"),
+            // `cfg_attr` is evaluated, not refused: its predicate decides which of
+            // its attributes exist, so the one it contributes is judged by name.
+            ("#![cfg_attr(not(feature = \"std\"), no_main)]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![no_main]`"),
             // A header attribute nobody has classified is refused by name rather
             // than guessed at: silence about one this build dropped is the class of
             // bug the whole `attrs` field exists to prevent.
