@@ -1265,9 +1265,9 @@ impl Renamer {
                         }
                     }
                 }
-                // The end of a statement, or the body a `fn`'s parameters belong to,
-                // gives the enclosing sequence its scope back.
-                Transcriber::Token(TokenTree::Punct(p)) if p.as_char() == ';' => {
+                // The end of a statement or of an argument, or the body a `fn`'s
+                // parameters belong to, gives the enclosing sequence its scope back.
+                Transcriber::Token(TokenTree::Punct(p)) if p.as_char() == ';' || p.as_char() == ',' => {
                     if let Some(mark) = pop_at.take() {
                         scope.truncate(mark);
                     }
@@ -1571,6 +1571,17 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { () => {{ let n = 1; if n > 0 { n } else { 0 } }} }", "").unwrap(),
             "{ let n__macro0_1 = 1 ; if n__macro0_1 > 0 { n__macro0_1 } else { 0 } }"
+        );
+    }
+
+    #[test]
+    fn a_closure_parameter_ends_at_the_argument_it_belongs_to() {
+        // The closure's `x` is its own; the `x` in the next argument is the one the
+        // statement bound, so the two fresh names must differ and the argument must
+        // not take the parameter's.
+        assert_eq!(
+            expand("macro_rules! m { ($e:expr) => {{ let x = 10; g(|x: i64| x + 1, x + $e) }} }", "1").unwrap(),
+            "{ let x__macro0_1 = 10 ; g (| x__macro0_2 : i64 | x__macro0_2 + 1 , x__macro0_1 + 1) }"
         );
     }
 
