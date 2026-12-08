@@ -2674,9 +2674,14 @@ fn ty_of(
                     return None;
                 }
                 // There is no storage for a pointer to nothing: `Box<()>` would
-                // allocate zero bytes and deref to a value that has no bytes.
+                // allocate zero bytes and deref to a value that has no bytes, and so
+                // would a box of a zero-sized struct.
                 Ty::Unit => {
                     refusal(diags, span, "a `Box` of `()`");
+                    return None;
+                }
+                Ty::Adt(def) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                    refusal(diags, span, "a `Box` of a zero-sized type");
                     return None;
                 }
                 other => other,

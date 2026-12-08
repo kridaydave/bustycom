@@ -200,7 +200,7 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         current: 0,
         open: true,
         loops: Vec::new(),
-        scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect(), dropped: false }],
+        scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
         moved: vec![false; checked.locals.len()],
     };
     let value = builder.lower_scoped_block(&checked.block, None, false).ok().flatten();
@@ -257,10 +257,9 @@ fn owns_something(ty: Ty) -> bool {
     matches!(ty, Ty::Box(_) | Ty::Adt(_))
 }
 
-/// One lexical scope's locals, and whether a `return`/`break` already unwound it.
+/// One lexical scope's locals.
 struct Scope {
     locals: Vec<Local>,
-    dropped: bool,
 }
 
 struct Builder<'a> {
@@ -271,9 +270,9 @@ struct Builder<'a> {
     loops: Vec<LoopTarget>,
     /// The locals each open block declares, outermost first. A block's locals are
     /// dropped when it ends, innermost and reverse declaration order, which is the
-    /// order rustc drops them in. A scope an early exit already unwound is flagged
-    /// rather than removed: the blocks lexically inside it keep lowering, into
-    /// code no path reaches, and must not drop those locals a second time.
+    /// order rustc drops them in. A drop is emitted at the code point that reaches
+    /// it, so an early exit drops what it leaves behind and the block it left
+    /// keeps lowering into a block nothing branches to.
     scopes: Vec<Scope>,
     /// Whether a local's value was moved into something else. A moved value is
     /// not dropped: its new owner is. The flag is set on a whole-value use of the
@@ -338,7 +337,7 @@ impl Builder<'_> {
     /// parameters, in one reverse-declaration walk.
     fn lower_scoped_block(&mut self, block: &TBlock, dest: Option<Local>, own_scope: bool) -> Result<Option<Operand>, ()> {
         if own_scope {
-            self.scopes.push(Scope { locals: Vec::new(), dropped: false });
+            self.scopes.push(Scope { locals: Vec::new() });
         }
         for stmt in &block.stmts {
             if !self.open {
@@ -393,9 +392,6 @@ impl Builder<'_> {
     /// dropped, newest first.
     fn drop_scope(&mut self) {
         let Some(scope) = self.scopes.pop() else { return };
-        if scope.dropped {
-            return;
-        }
         for local in scope.locals.into_iter().rev() {
             self.drop_local(local);
         }
@@ -416,15 +412,11 @@ impl Builder<'_> {
 
     /// What an early exit leaves behind: every scope opened inside the loop (for
     /// a `break`/`continue`) or the whole function (for a `return`). The scopes
-    /// stay on the stack, flagged: the blocks inside them keep lowering, and a
-    /// block that ends after its locals were unwound emits nothing more.
+    /// stay on the stack — the blocks lexically inside them keep lowering — and
+    /// their drops are emitted here, at the exit.
     fn drop_down_to(&mut self, depth: usize) {
         for index in (depth..self.scopes.len()).rev() {
-            let Some(scope) = self.scopes.get_mut(index) else { continue };
-            if scope.dropped {
-                continue;
-            }
-            scope.dropped = true;
+            let Some(scope) = self.scopes.get(index) else { continue };
             let locals = scope.locals.clone();
             for local in locals.into_iter().rev() {
                 self.drop_local(local);
@@ -626,7 +618,12 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Read(self.place(place)));
                 let mut box_place = self.place(place);
                 box_place.projections.pop();
+                let box_local = box_place.local.0 as usize;
                 self.emit(Statement::FreeBox(box_place));
+                // The box is released here, so the scope end must not drop it.
+                if let Some(moved) = self.moved.get_mut(box_local) {
+                    *moved = true;
+                }
                 Ok(Operand::Copy(temp))
             }
             // `Box::new(value)`: one allocation holding a copy of the value, and
