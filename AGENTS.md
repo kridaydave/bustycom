@@ -43,8 +43,10 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 - `conformance/` — the differential rig: `corpus/` is one file per case (stdout, exit code and,
   for a refusal, the code busty must emit), `scoreboard.json` is what a run of them wrote, and
   `floor.json` is the gate (`scripts/conformance.py --gate`). **Adding a case is adding a file
-  and nothing else**: the two rungs are minima, and the scheduled writer
-  (`.github/workflows/derived-write.yml`) raises them, rewrites the scoreboard and re-renders
+  and nothing else**: the two rungs are minima, no branch may touch the scoreboard or either
+  floor (they are written on master only, and a branch's `--gate` reads master's copy through
+  `git show`), and the writer
+  (the `derive` job of `.github/workflows/busty.yml`) raises them, rewrites the scoreboard and re-renders
   the README block on master. `--write` refuses to run without `--as-writer`, and
   `scripts/check_derived.py` fails a branch that changes a generated file without changing its
   generator — see `docs/derived-artifacts.md` for why (20 concurrent landings, 50 of 64

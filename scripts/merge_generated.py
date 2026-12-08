@@ -13,7 +13,7 @@ or `at`), and writes it to `%A` with exit 0, which is an ordinary clean merge as
 as git is concerned.
 
 Choosing a side is not choosing the truth: the scheduled writer
-(`.github/workflows/derived-write.yml`) re-measures master and replaces the file on
+(the `derive` job of `.github/workflows/busty.yml`) re-measures master and replaces the file on
 every run, and `scripts/check_derived.py` fails a branch that had to merge one of
 these at all. The driver's job is that the merge never stops for a person.
 """

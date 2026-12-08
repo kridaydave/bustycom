@@ -90,7 +90,7 @@ comparison. Neither is a discovery.
 
 The table is rendered from `programs.tsv`, one row per program, which is the file a
 branch edits: adding a program adds its row there and leaves this page alone (the
-scheduled writer re-renders, `.github/workflows/derived-write.yml`). The table states
+push job on master re-renders, the `derive` job of `.github/workflows/busty.yml`). The table states
 no total — how many programs there are is what `src/bin` holds — and both the
 bijection and the rendering are checked: `scripts/compiler_corpus.py --check` (and
 `--mutate`) for the rendering, the corpus test for the rows. On a branch the table

@@ -441,6 +441,141 @@ jobs:
             rm -f -- "$BUSTY_BUILD_TAR"
           fi
           df -h "$(dirname "$BUSTY_TMP_ROOT")"
+  derive:
+    # The one writer, and it is the push job — and it must read the build the way
+    # `selftest` does: on a master push both run hosted, so the handoff is the cache
+    # keyed by this run, not the self-hosted tar (which `selftest` leaves alone on a
+    # hosted runner because it never made one).
+    # The one writer, and it is the push job: `conformance/scoreboard.json`, the
+    # block rendered from it, both floors and the corpus page's table are written
+    # here and nowhere else. They used to be written by whichever branch had just
+    # changed a case, which is why a landing made every other open branch conflict:
+    # the branch carried a measurement of a tree that had moved. A branch now states
+    # no count and edits none of these files — `scripts/check_derived.py` fails one
+    # that tries — and is judged against master's floor and record through
+    # `git show origin/master:`, so it never needs them current to go green.
+    #
+    # Only after `selftest` is green on this landing: a red master does not get its
+    # artifacts rewritten, and `--write` is its own gate (tight floors, host failures
+    # refused, the block re-rendered and checked).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [build, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-env
+        with:
+          shared-key: compiler
+          workspaces: compiler -> target
+          ir-assembler: true
+
+      - name: Take this run's build
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/target
+          key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Make the build newer than the checkout
+        run: |
+          test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
+          find compiler/target -exec touch {} +
+
+      - name: Render the corpus page's table from its rows
+        run: ./scripts/compiler_corpus.py --write --as-writer --json > corpus.json
+
+      - name: Raise the corpus floors to what the corpus holds
+        # Counting files needs no compiler, so this half of the ratchet is raised from
+        # the directory rather than from a measurement.
+        run: ./scripts/check_derived.py --raise-floors > floors.json
+
+      - name: Measure master, write the scoreboard, its block and the rungs
+        # No pipe, and `pipefail` if there ever is one: `--write` persists the artifact
+        # *before* it decides its exit code, so a step whose status is `tee`'s would
+        # commit a run that failed the floor.
+        run: |
+          set -o pipefail
+          ./scripts/conformance.py --write --as-writer --json > write.json
+          test -s write.json
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derived-write-${{ github.run_id }}
+          path: |
+            write.json
+            corpus.json
+            floors.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Commit and push, or say nothing moved
+        run: |
+          set -euo pipefail
+          # "Nothing moved" is a property of each measurement, not of a file: every run
+          # restamps `host`, `measured_at` and `run_s`, so `git diff` is never quiet.
+          # Each writer step says whether it changed anything, and the paths it owns are
+          # reverted when it did not — per group, because a change to the corpus moves
+          # the corpus page and its floor without moving the conformance scoreboard.
+          python3 - <<'PY'
+          import json, subprocess
+
+          def said(name, key, default=None):
+              try:
+                  return json.load(open(name)).get(key, default)
+              except (OSError, ValueError):
+                  return default
+
+          groups = [
+              (["conformance/scoreboard.json", "conformance/floor.json", "README.md"],
+               said("write.json", "changed", False) is True),
+              (["compiler/corpus/README.md"], said("corpus.json", "written") is not None),
+              (["compiler/corpus/floor.tsv"], said("floors.json", "raised", False) is True),
+          ]
+          for paths, moved in groups:
+              if not moved:
+                  subprocess.run(["git", "checkout", "--"] + paths, check=True)
+                  print("reverted %s: nothing moved" % ", ".join(paths))
+          PY
+          if git diff --quiet && git diff --cached --quiet; then
+            echo 'nothing moved: master is what this run measured' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add conformance/scoreboard.json conformance/floor.json README.md compiler/corpus/floor.tsv \
+                  compiler/corpus/README.md
+          git commit -m 'chore(derived): re-measure the conformance corpus and raise the floors'
+          # A push made with the default GITHUB_TOKEN does not trigger workflows, so this
+          # commit is not itself CI-verified: the `--write` above is its gate, and the
+          # next ordinary push to master runs `busty.yml` on a tree that includes it.
+          git push origin master
+          test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$(git rev-parse HEAD)"
+
+      - name: Summarize
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -s write.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
+          import json
+          document = json.load(open("write.json"))
+          totals, gate = document.get("totals") or {}, document.get("gate") or {}
+          print("### derived-write")
+          print("- %s cases, %s passed, %s refused, %s failed"
+                % (totals.get("cases"), totals.get("passed"), totals.get("refused"), totals.get("failed")))
+          print("- floor %s passed of %s cases, slack %s"
+                % (gate.get("min_passed"), gate.get("min_cases"), gate.get("slack")))
+          print("- ok: %s" % gate.get("ok"))
+          for reason in gate.get("reasons") or []:
+              print("  - %s" % reason)
+          PY
+          fi
 
   compat:
     # What the rewrite has to compile before anything else can be claimed: the
