@@ -867,13 +867,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     // `main`: the crate's function stays callable, and the harness gets the `main`
     // symbol. Registration found the crate's `main` first, so it is replaced here.
     if inv.test {
-        if let Some(harness) = resolution.lookup_value(&s.store, busty_resolve::CRATE_ROOT, "__busty_test_main") {
+        if let Some(harness) = resolution.lookup_value(&s.store, busty_resolve::CRATE_ROOT, "busty_test_harness_main") {
             resolution.main = Some(harness);
         } else {
             s.diags.error(
                 Code::NOT_BUILT,
                 Span::DUMMY,
-                "the test harness did not register: `__busty_test_main` is missing",
+                "the test harness did not register: `busty_test_harness_main` is missing",
             );
             return finish(s, inv, input_path.as_deref());
         }
@@ -1909,9 +1909,9 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
         for depth in (0..=segments.len()).rev() {
             let body = match depth == segments.len() {
                 true => format!("{name}();"),
-                false => format!("{}::__busty_test_{index}_{}();", segments[depth], depth + 1),
+                false => format!("{}::busty_test_harness_{index}_{}();", segments[depth], depth + 1),
             };
-            let source = format!("pub fn __busty_test_{index}_{depth}() {{\n    {body}\n}}\n");
+            let source = format!("pub fn busty_test_harness_{index}_{depth}() {{\n    {body}\n}}\n");
             let Some(file) = s.sources.add(format!("<test-wrapper-{index}-{depth}>"), source.clone()) else {
                 s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
                 return false;
@@ -1924,14 +1924,14 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
                 return false;
             }
             if depth == 0 {
-                calls.push(format!("__busty_test_{index}_0"));
+                calls.push(format!("busty_test_harness_{index}_0"));
             }
         }
     }
     // The harness has a name of its own and is made the entry point after
     // registration: a binary's `main` stays an ordinary function (rustc keeps it
     // too, so a test may call it), and only the entry differs.
-    let mut source = String::from("fn __busty_test_main() {\n");
+    let mut source = String::from("fn busty_test_harness_main() {\n");
     source.push_str(&format!("    println!(\"running {} tests\");\n", tests.len()));
     let mut ignored = 0usize;
     for ((_, name, skip), wrapper) in tests.iter().zip(calls.iter()) {
