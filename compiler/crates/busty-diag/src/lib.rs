@@ -241,8 +241,14 @@ impl Code {
     pub const NON_EXHAUSTIVE_MATCH: Code = Code("E0004");
     /// A slice pattern that names more elements than the array it matches.
     pub const PATTERN_SLICE_LENGTH: Code = Code("E0527");
+    /// A slice pattern with a rest that names more elements than the array has,
+    /// which rustc states as "requires at least" rather than "requires".
+    pub const PATTERN_SLICE_AT_LEAST: Code = Code("E0528");
     /// A slice pattern against a value that is neither an array nor a slice.
     pub const PATTERN_NOT_A_SLICE: Code = Code("E0529");
+    /// One name bound twice in a single pattern, so the second binding would
+    /// quietly win: rustc's "identifier is bound more than once".
+    pub const PATTERN_BOUND_TWICE: Code = Code("E0416");
     /// A `let` whose pattern does not cover every value and which has no `else`
     /// clause: rustc's "refutable pattern in local binding".
     pub const REFUTABLE_LET: Code = Code("E0005");

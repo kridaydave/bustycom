@@ -152,12 +152,14 @@ nothing.
   make. `corpus/expr/slice_pattern_rest_middle.rs` is the first: rustc prints
   `1 3` and this build declines the file; `corpus/expr/slice_pattern_rest_binding.rs`
   and `corpus/expr/slice_pattern_literal_element.rs` are the other two.
-- **A `match` over a slice needs a `_` arm.** This build tests a slice pattern's
-  length but cannot prove that a set of lengths covers every value, so a match whose
-  arms name some lengths is `E0004` — `corpus/expr/slice_pattern_exhaustive.rs`,
-  where rustc reports the same uncovered `&[]`. `corpus/expr/slice_patterns.rs`
-  carries the `_` arm rustc calls unreachable, because rustc *can* prove coverage
-  there.
+- **A `match` over a slice needs a `_` arm or `[..]`.** This build tests a slice
+  pattern's length but cannot prove that a set of lengths covers every value, so a
+  match whose arms name some lengths is `E0004` —
+  `corpus/expr/slice_pattern_exhaustive.rs`, where rustc reports the same
+  uncovered `&[]`. `[..]` asks for no length and covers every slice, so it closes
+  a match as `_` does (`corpus/expr/slice_pattern_dotdot.rs`), and
+  `corpus/expr/slice_patterns.rs` carries the `_` arm rustc calls unreachable,
+  because rustc *can* prove coverage there.
 - **An inline format argument is a bare name.** `{value}` and `{value:?}` are in;
   `{n:>5}` (a fill, alignment or width spec) and `{0}` (an explicit argument index,
   `corpus/fmt/inline_arg_index.rs`) are refused by name, and so is a spec rustc does
@@ -185,9 +187,17 @@ nothing.
   cannot be renamed without rewriting the pattern and every use of it, so the shape
   is refused by name rather than allowed to capture a binding at the call site.
 - **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
-  with a warning this build does not emit, and an array pattern with a rest and
-  `[..]` are irrefutable. A refutable pattern with no `else` is `E0005`, and an
-  `else` block that completes is `E0308`.
+  with a warning this build does not emit. An array pattern with a rest and `[..]`
+  are irrefutable, and so is a variant pattern over an enum that has only that
+  variant (`corpus/expr/let_single_variant.rs`). A reference to an array keeps the
+  length it borrowed — the borrow is typed as a slice but carries that length — so
+  `let [x, y] = &a;` is irrefutable too
+  (`corpus/expr/slice_pattern_through_ref.rs`), where a slice whose length no type
+  fixes, `&a[..]` or `&v`, is not and needs its `else`. A refutable pattern with
+  no `else` is `E0005`, and an `else` block that completes is `E0308`. The clause
+  sees only the scope around the statement, so a name the pattern binds is
+  `E0425` inside it (`corpus/expr/let_else_scope.rs`), and one name bound twice in
+  a single pattern is `E0416` (`corpus/expr/slice_pattern_duplicate_binding.rs`).
 - **A wildcard `let` over a place neither reads nor moves it**, so `let _ = place;`
   leaves the place usable; over a value it evaluates the value and drops it where
   the statement ends, and the moves that value's evaluation makes are kept

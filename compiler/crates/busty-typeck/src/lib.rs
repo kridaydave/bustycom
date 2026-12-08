@@ -2556,6 +2556,22 @@ impl<'a> Checker<'a> {
                 // out of it, which is the shape a `match` has: re-evaluating the
                 // initialiser per binding would run its side effects twice.
                 let whole_ty = self.representative(init.ty);
+                // `&arr` is typed as a slice, and the borrow still carries the
+                // array's length, so a pattern over it is as fixed as the array's.
+                let known_len = match &init.kind {
+                    TExprKind::MakeSlice { len, .. } if *len > 0 => Some(*len),
+                    _ => None,
+                };
+                // The clause runs when the pattern did *not* match, so the names
+                // that pattern binds are not in its scope: checking it before the
+                // pattern is what gives it rustc's `E0425` rather than a read of a
+                // local this path never initialised. Checked against `!`, which is
+                // what the clause must be: a block that completes is rustc's
+                // `E0308` here rather than an inference failure somewhere later.
+                let otherwise = match otherwise {
+                    Some(block) => Some((block.span, self.check_expr(block, Some(Ty::Never))?)),
+                    None => None,
+                };
                 let scrutinee = self.locals.len() as LocalId;
                 self.locals.push(LocalDecl {
                     name: "<scrutinee>".to_owned(),
@@ -2566,13 +2582,14 @@ impl<'a> Checker<'a> {
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
                 });
-                let checked = self.check_pattern(pattern, whole_ty, whole_ty, scrutinee, false)?;
+                let checked = self.check_pattern(pattern, whole_ty, whole_ty, scrutinee, false, known_len)?;
+                self.check_pattern_bindings_unique(&checked)?;
                 let otherwise = match otherwise {
                     None => {
                         // rustc's `E0005`: a `let` binds only a pattern that covers
                         // every value, and one that does not is a program that
                         // silently skips its own binding.
-                        if !pattern_always(&checked) {
+                        if !self.pattern_irrefutable(&checked, whole_ty) {
                             self.diags.error(
                                 Code::REFUTABLE_LET,
                                 stmt.span,
@@ -2583,17 +2600,13 @@ impl<'a> Checker<'a> {
                         }
                         None
                     }
-                    Some(block) => {
-                        // Checked against `!`, which is what the clause must be:
-                        // a block that completes is rustc's `E0308` here rather
-                        // than an inference failure somewhere later.
-                        let checked_block = self.check_expr(block, Some(Ty::Never))?;
+                    Some((clause_span, checked_block)) => {
                         // rustc requires the `else` clause to diverge: a block that
                         // falls through would leave the binding unbound.
                         if !self.expr_diverges(&checked_block) {
                             self.diags.error(
                                 Code::TYPE_MISMATCH,
-                                block.span,
+                                clause_span,
                                 format!(
                                     "`else` clause of `let...else` must diverge: expected `!`, found `{}`",
                                     self.shown(checked_block.ty)
@@ -7431,6 +7444,12 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let mut moved_by_an_arm = false;
+        // `match &arr`: the borrow carries the array's length even though its
+        // type is a slice, so an arm's length test can be decided here.
+        let known_len = match (&scrutinee.kind, scrutinee_ty) {
+            (TExprKind::MakeSlice { len, .. }, Ty::Slice { .. }) if *len > 0 => Some(*len),
+            _ => None,
+        };
 
         let mut covered: Vec<Cover> = Vec::new();
         let mut checked_arms = Vec::with_capacity(arms.len());
@@ -7442,13 +7461,24 @@ impl<'a> Checker<'a> {
             let scope = self.next_scope;
             self.next_scope += 1;
             self.scopes.push(scope);
-            let pattern = match self.check_pattern(&arm.pattern, scrutinee_ty, whole_ty, scrutinee_local, deref) {
+            let pattern = match self.check_pattern(
+                &arm.pattern,
+                scrutinee_ty,
+                whole_ty,
+                scrutinee_local,
+                deref,
+                known_len,
+            ) {
                 Ok(pattern) => pattern,
                 Err(()) => {
                     self.scopes.pop();
                     return Err(());
                 }
             };
+            if self.check_pattern_bindings_unique(&pattern).is_err() {
+                self.scopes.pop();
+                return Err(());
+            }
             self.note_cover(&mut covered, &pattern);
             // The arm's body sees the scrutinee whether or not this pattern moved
             // something out of it.
@@ -7595,6 +7625,7 @@ impl<'a> Checker<'a> {
         whole_ty: Ty,
         scrutinee_local: LocalId,
         deref: bool,
+        known_len: Option<u64>,
     ) -> Result<TPat, ()> {
         match pattern {
             PatTree::Wild => Ok(TPat::Wild),
@@ -8037,8 +8068,11 @@ impl<'a> Checker<'a> {
             // subslice, and a rest with elements after it needs an index counted
             // from the end; both are refused by name rather than approximated.
             PatTree::Slice { elems, rest, span } => {
+                // A slice whose length the expression fixed — `&arr` over an array
+                // of known size — tests as an array does; `&vec` and `&arr[..]`
+                // carry no length and stay refutable.
                 let (elem, array_len) = match self.representative(scrutinee_ty) {
-                    Ty::Slice { elem, .. } => (elem, None),
+                    Ty::Slice { elem, .. } => (elem, known_len),
                     Ty::Array { elem, len } => (elem, Some(len)),
                     other => {
                         self.diags.error(
@@ -8069,7 +8103,7 @@ impl<'a> Checker<'a> {
                     }
                     (Some(len), Some(_)) if count > len => {
                         self.diags.error(
-                            Code::PATTERN_SLICE_LENGTH,
+                            Code::PATTERN_SLICE_AT_LEAST,
                             *span,
                             format!("pattern requires at least {count} elements but array has {len}"),
                         );
@@ -8121,6 +8155,40 @@ impl<'a> Checker<'a> {
                 Ok(TPat::Slice { test, bindings })
             }
         }
+    }
+
+    /// rustc's `E0416`: a pattern that binds one name twice has no single
+    /// meaning, and the second binding would quietly win — `[x, x]` would read
+    /// the last element through a name the reader takes for the first.
+    fn check_pattern_bindings_unique(&mut self, pattern: &TPat) -> Result<(), ()> {
+        let mut seen: Vec<String> = Vec::new();
+        for local in pattern_locals(pattern) {
+            let decl = &self.locals[local as usize];
+            if seen.iter().any(|name| *name == decl.name) {
+                let (name, span) = (decl.name.clone(), decl.span);
+                self.diags.error(
+                    Code::PATTERN_BOUND_TWICE,
+                    span,
+                    format!("identifier `{name}` is bound more than once in the same pattern"),
+                );
+                return Err(());
+            }
+            seen.push(decl.name.clone());
+        }
+        Ok(())
+    }
+
+    /// Whether a `let` may bind this pattern with no `else` clause: every shape
+    /// `pattern_always` accepts, and a variant pattern over an enum that has only
+    /// that variant — its payloads are bindings, so it covers every value.
+    fn pattern_irrefutable(&self, pattern: &TPat, ty: Ty) -> bool {
+        if pattern_always(pattern) {
+            return true;
+        }
+        let TPat::Variant { variant, .. } = pattern else { return false };
+        let Some((def, _)) = self.decompose(ty) else { return false };
+        let Some(adt) = self.res.adt(def) else { return false };
+        adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
     }
 
     fn check_exhaustive(&mut self, covered: &[Cover], scrutinee_ty: Ty, span: Span) -> Result<(), ()> {
