@@ -4133,6 +4133,25 @@ impl<'a> Checker<'a> {
                         refusal(self.diags, place.span, "a write through a user `Deref`/`DerefMut` (`*w = v`)");
                         return Err(());
                     }
+                    // `*h.b = v` writes through a box held in a field. A place here
+                    // is written as leading stars and then fields, so the source
+                    // form parses as `(*h).b` — a different program — and the type
+                    // proves it: this struct's first field is a box.
+                    if let Some(first) = place.fields.first() {
+                        let through_field_box = self
+                            .decompose(self.representative(ty))
+                            .and_then(|(def, _)| self.adt(def).and_then(|adt| adt.field_index(0, first)))
+                            .and_then(|index| self.field_of(self.representative(ty), first, place.span).ok().map(|(_, field_ty)| field_ty).map(|field_ty| (index, field_ty)))
+                            .is_some_and(|(_, field_ty)| matches!(self.representative(field_ty), Ty::Box(_)));
+                        if through_field_box {
+                            refusal(
+                                self.diags,
+                                place.span,
+                                "a write through a box held in a struct field (`*h.b = v`)",
+                            );
+                            return Err(());
+                        }
+                    }
                     self.diags.error(
                         Code::CANNOT_DEREF,
                         place.span,
@@ -5409,6 +5428,18 @@ impl<'a> Checker<'a> {
                     if let [TProjection::Deref] = place.projections.as_slice() {
                         self.move_out(place.local, expr.span)?;
                         return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
+                    }
+                    // A box reached through a field — `let x = *h.b;` — is the same
+                    // partial move: the box belongs to the parent, so taking the
+                    // pointee out of it leaves the parent holding a box it will
+                    // free and drop again.
+                    if place.projections.last() == Some(&TProjection::Deref) {
+                        refusal(
+                            self.diags,
+                            span,
+                            "moving a value out of a box held in a struct field (`*h.b`)",
+                        );
+                        return Err(());
                     }
                 }
                 (ty, TExprKind::Read { place })
