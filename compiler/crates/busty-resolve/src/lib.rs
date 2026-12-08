@@ -240,6 +240,12 @@ pub struct TraitDef {
     /// the prelude's name and is not the lang item, exactly as rustc reads it, so
     /// the glue lookup and the deref lookup need the difference.
     pub prelude: bool,
+    /// Whether this row was synthesised for a *prelude* trait the crate never
+    /// declared (`Copy`, `Clone`, `PartialEq`): a row an `impl` of the name
+    /// produced, not a `trait` item. It is what a query about the marker's meaning
+    /// must key on — a crate that declares its own `trait Copy {}` has a row of the
+    /// same name and is not this one.
+    pub builtin: bool,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -435,6 +441,10 @@ pub struct Resolution {
     pub methods: Vec<Method>,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
+    /// The types a `Copy` impl covers, by head def: what `move_out` and `is_copy_ty`
+    /// ask on every read, answered in one lookup rather than a scan of every impl
+    /// in the crate.
+    pub copies: std::collections::HashSet<DefId>,
     /// Every `Deref`/`DerefMut` impl: the type it is for, the `Target` it names
     /// and the method that produces the reference. Method lookup walks one of
     /// these when the receiver's own type has no such method, which is the
@@ -999,6 +1009,43 @@ impl Resolution {
         self.trait_of(def).map(|declared| declared.name.clone()).unwrap_or_else(|| "{trait}".to_owned())
     }
 
+    /// Whether `ty` implements one of the prelude's traits by name — `Copy`,
+    /// `Clone`, `PartialEq` — which is what a `#[derive(…)]` writes and what a
+    /// value's copy, comparison and clone are keyed by.
+    pub fn implements_builtin(&self, ty: Ty, name: &str) -> bool {
+        // Keyed on the synthesised row, not the name: a crate that declares its own
+        // `trait Copy {}` has a row of the same name and is not the marker.
+        match self.traits.iter().find(|decl| decl.builtin && decl.name == name) {
+            Some(decl) => self.implements(ty, decl.def),
+            None => false,
+        }
+    }
+
+    /// The synthesised row of a prelude trait, when an `impl` of the name exists —
+    /// what a comparison is keyed on, because a crate's own `trait PartialEq` is a
+    /// different trait with the same name.
+    pub fn builtin_trait_def(&self, name: &str) -> Option<DefId> {
+        self.traits.iter().find(|decl| decl.builtin && decl.name == name).map(|decl| decl.def)
+    }
+
+    /// Whether a value of `ty` is copied rather than moved: the `Copy` marker's
+    /// impl *for this instantiation*.
+    ///
+    /// `copies` answers by head — an impl exists at all — and the head is not
+    /// enough: `impl<T: Copy> Copy for W<T>` covers `W<u64>` and not
+    /// `W<String>`, and reading the template alone would copy a `String` twice.
+    /// The bound is what `implements` checks, so the second question is asked
+    /// there.
+    pub fn is_copy(&self, ty: Ty) -> bool {
+        match self.head(ty) {
+            Ty::Adt(def) => match self.builtin_trait_def("Copy") {
+                Some(copy_marker) => self.copies.contains(&def) && self.implements(ty, copy_marker),
+                None => false,
+            },
+            _ => true,
+        }
+    }
+
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
         self.traits.iter().find(|trait_def| trait_def.def == def)
     }
@@ -1328,6 +1375,12 @@ impl Resolution {
             })
     }
 
+    /// The row of the method whose own def is `def` — `impl_method` answers with
+    /// one, and `self_def` is the *self type's* def rather than the method's.
+    pub fn method_by_def(&self, def: DefId) -> Option<&Method> {
+        self.methods.iter().find(|method| method.def == def)
+    }
+
     /// The self type of the body being checked: the impl's type for a method, with
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
@@ -1358,6 +1411,39 @@ impl Resolution {
         None
     }
 
+    /// Whether an argument satisfies a template's bound. A scalar satisfies one of
+    /// the prelude's markers without an impl row of its own — `u64: Copy` is true
+    /// because the primitive is copyable, and nothing writes `impl Copy for u64` —
+    /// and everything else is asked of the impls.
+    fn bound_holds(&self, arg: Ty, bound: DefId) -> bool {
+        let marker = self.trait_of(bound).is_some_and(|decl| decl.builtin);
+        if marker && self.scalar(arg) {
+            return true;
+        }
+        self.implements(arg, bound)
+    }
+
+    /// Whether a value of this type is one of the primitives: a shape that
+    /// satisfies a marker without an impl of its own.
+    fn scalar(&self, ty: Ty) -> bool {
+        matches!(
+            self.head(ty),
+            Ty::Bool
+                | Ty::Char
+                | Ty::Int(_)
+                | Ty::Float(_)
+                // An unsettled number is a number: `Wrapper { inner: 41 }` has not
+                // chosen its integer type yet when its `Copy` is asked for.
+                | Ty::IntVar(_)
+                | Ty::FloatVar(_)
+                | Ty::Unit
+                | Ty::Never
+                | Ty::Str
+                | Ty::Ref { mutable: false, .. }
+                | Ty::PrimRef { mutable: false, .. }
+        )
+    }
+
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
     /// query is *matched* against each impl's self type, not compared by head: an
     /// impl for `Wrap<i64>` does not answer for `Wrap<bool>`. An impl's own
@@ -1376,7 +1462,7 @@ impl Resolution {
             }
             header.params.iter().enumerate().all(|(index, param)| {
                 let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
-                param.bounds.iter().all(|bound| self.implements(arg, *bound))
+                param.bounds.iter().all(|bound| self.bound_holds(arg, *bound))
             })
         })
     }
@@ -1910,7 +1996,20 @@ impl Footprint for Resolution {
 pub fn builtin_trait(name: &str) -> bool {
     matches!(
         name,
-        "From" | "Into" | "TryFrom" | "TryInto" | "Default" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Display" | "Debug"
+        "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "Default"
+            | "Clone"
+            | "Copy"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Display"
+            | "Debug"
     )
 }
 
@@ -1920,7 +2019,8 @@ pub fn builtin_trait_module(qualifier: &str) -> bool {
     matches!(
         qualifier,
         "core" | "std" | "core::fmt" | "std::fmt" | "core::convert" | "std::convert" | "core::default"
-            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp"
+            | "std::default" | "core::clone" | "std::clone" | "core::cmp" | "std::cmp" | "core::hash"
+            | "std::hash" | "std::marker" | "core::marker"
     )
 }
 
@@ -1935,6 +2035,13 @@ pub fn builtin_trait_required(name: &str) -> &'static [&'static str] {
         "Default" => &["default"],
         "Clone" => &["clone"],
         "PartialEq" => &["eq"],
+        // `Ord` is one method. `PartialOrd` is four here and not rustc's
+        // `partial_cmp`: this build has no `Option<Ordering>` to answer in (an
+        // `Option` payload is a scalar, a reference or a `bool`), so the derived
+        // impl writes the four comparisons that do not need one.
+        "Ord" => &["cmp"],
+        "PartialOrd" => &["lt", "le", "gt", "ge"],
+        "Hash" => &["hash"],
         "Eq" | "Copy" => &[],
         "Display" | "Debug" => &["fmt"],
         _ => &[],
@@ -2045,12 +2152,11 @@ fn register_items<'a>(
                 }
             }
             (ItemData::Enum(e), def_kind::ENUM) => {
-                // A derive is expanded for a struct and not for an enum, so the
-                // enum's own derive list is refused as the derive it is: calling it
-                // "an attribute" would send a reader looking for the wrong thing.
-                if e.derives > 0 {
-                    refusal(diags, item.span, "a `#[derive(…)]` on an `enum` (only a struct's derives are expanded)");
-                } else if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
+                // The derive list was expanded before this phase ran: a name the
+                // compiler declares was written into an `impl` from the enum's own
+                // variants, and a name it does not went to the proc-macro path and
+                // was refused there if it could not be answered.
+                if judge_attrs(&e.attrs, Shape::Enum, item.span, &e.name, diags)
                     && structure_is_plain(&e.generics, e.where_clause, item.span, diags)
                 {
                     register_type_name(store, res, module, *def, &e.name, &e.visibility, item.span, diags);
@@ -2073,7 +2179,15 @@ fn register_items<'a>(
                     // resolved, because a bound names it: its items are filled in
                     // once every type it names exists.
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
-                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new(), supertraits: Vec::new(), prelude: false });
+                    res.traits.push(TraitDef {
+                        def: *def,
+                        name: t.name.clone(),
+                        methods: Vec::new(),
+                        consts: Vec::new(),
+                        supertraits: Vec::new(),
+                        prelude: false,
+                        builtin: false,
+                    });
                     pending.push((*def, PendingItem::Trait(t), module));
                 }
             }
@@ -3398,6 +3512,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         methods: Vec::new(),
         traits: Vec::new(),
         impls: Vec::new(),
+        copies: std::collections::HashSet::new(),
         derefs: Vec::new(),
         drops: Vec::new(),
         consts: Vec::new(),
@@ -3617,7 +3732,15 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for name in external {
         let interned = store.intern_str(&name);
         let def = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId(0), name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
-        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new(), supertraits: Vec::new(), prelude: false });
+        res.traits.push(TraitDef {
+            def,
+            name: name.clone(),
+            methods: Vec::new(),
+            consts: Vec::new(),
+            supertraits: Vec::new(),
+            prelude: false,
+            builtin: true,
+        });
     }
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -3648,6 +3771,12 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         }
     }
 
+    // `impl Copy` obliges every field to be `Copy` — rustc's E0204 on the field that
+    // is not — and this runs after every impl exists, because the field's own type
+    // may be a struct whose `Copy` impl is declared further down the file. A
+    // derived `impl Copy` is the same impl and meets the same check.
+    copy_impls_are_plain(&mut res, diags);
+
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
     // whether the reading impl's bound can hold for the arguments it took is a fact
     // about the whole crate, and reading it as each impl arrived made the answer —
@@ -3662,6 +3791,177 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     res.builtins = find_builtins(store, &res);
     locate_builtins(store, &mut res);
     res
+}
+
+/// Every field of an `impl Copy` is `Copy`, which is what makes the marker true.
+///
+/// rustc's E0204 names the field that is not; a copy of a value that owns a buffer
+/// would be two owners of one allocation and a double free, so the impl is refused
+/// rather than accepted as a promise nothing keeps.
+fn copy_impls_are_plain(res: &mut Resolution, diags: &mut Diags) {
+    // The instantiation an `impl Copy for W<u64>` names: its arguments are what a
+    // parameter in the layout stands for, and a bare `impl<T> Copy for W<T>` has
+    // none, so its parameters stay parameters.
+    let args_of = |self_ty: Ty| match self_ty {
+        Ty::App(app) => res.apps.get(app as usize).map(|(_, args)| args.clone()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let clone_marker = res.builtin_trait_def("Clone");
+    for header in &res.impls {
+        let Some(trait_def) = header.trait_def else { continue };
+        let Some(decl) = res.trait_of(trait_def) else { continue };
+        if !decl.builtin || decl.name != "Copy" {
+            continue;
+        }
+        let Ty::Adt(def) = res.head(header.self_ty) else { continue };
+        // `Copy` requires `Clone`: rustc's E0277 on the `Copy` impl, which a
+        // hand-written `impl Copy for S {}` beside no `Clone` impl meets here too.
+        // A `#[derive(Copy)]` without `Clone` is refused at the derive first, so
+        // this fires for the written impl alone. The question is asked by head,
+        // like the field walk below: `impl Clone for W<u64>` answers for the
+        // instantiation a `impl Copy for W<u64>` names.
+        let has_clone = clone_marker.is_some_and(|marker| {
+            res.impls.iter().any(|other| other.trait_def == Some(marker) && res.head(other.self_ty) == Ty::Adt(def))
+        });
+        if !has_clone {
+            let name = res.adt_name(def).unwrap_or("this type").to_owned();
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                header.span,
+                format!("the trait bound `{name}: Clone` is not satisfied: `Copy` requires `Clone`, and nothing implements `Clone` for `{name}`"),
+            );
+            continue;
+        }
+        let args = args_of(header.self_ty);
+        let Some(adt) = res.adt(def) else { continue };
+        let Some(layout) = res.layout(def) else { continue };
+        let mut refused = false;
+        for (variant, laid) in layout.variants.iter().enumerate() {
+            for (index, field_ty) in laid.fields.iter().enumerate() {
+                let copy = copyable_field(res, def, *field_ty, &args, &header.params);
+                if copy == FieldCopy::Copy {
+                    continue;
+                }
+                let field = adt.field(variant as u32, index as u32);
+                let what = match field.and_then(|field| field.name.clone()) {
+                    Some(name) => format!("field `{name}`"),
+                    None => format!("field `{index}`"),
+                };
+                // An instantiation this pass cannot read — `impl Copy for W<u64>`,
+                // whose arguments registration does not carry — is refused by name
+                // rather than answered with a code rustc does not give it.
+                let unread = match &copy {
+                    FieldCopy::Unreadable(param) => Some(param.clone()),
+                    _ => None,
+                };
+                let shown = match *field_ty {
+                    Ty::Param(which) => match header.params.get(which as usize) {
+                        Some(param) => param.name.clone(),
+                        None => "a generic parameter".to_owned(),
+                    },
+                    Ty::GenVar(_) => "a generic parameter".to_owned(),
+                    other => res.ty_name(other),
+                };
+                match unread {
+                    Some(param) => diags.error(
+                        Code::UNSUPPORTED,
+                        field.map_or(header.span, |field| field.span),
+                        format!(
+                            "an `impl Copy` for `{}` whose {what} has type `{param}`: this build checks a `Copy` impl against the type's declared layout, and does not read the argument an instantiation like `{}<…>` names",
+                            adt.name, adt.name
+                        ),
+                    ),
+                    None => diags.error(
+                        Code::COPY_NOT_IMPLEMENTED,
+                        field.map_or(header.span, |field| field.span),
+                        format!(
+                            "the trait `Copy` cannot be implemented for this type: {what} of `{}` has type `{shown}`, which is not `Copy` (a `String`, a `Vec` and a `Box` own what they point at, and a `&mut` or an unbounded generic parameter is not `Copy`)",
+                            adt.name
+                        ),
+                    ),
+                }
+                refused = true;
+                break;
+            }
+            if refused {
+                break;
+            }
+        }
+        // Only an impl whose every field checked out makes the type copyable: a
+        // refused one is a diagnostic the phase carries, not a marker a later pass
+        // may read.
+        if !refused {
+            res.copies.insert(def);
+        }
+    }
+}
+
+/// Whether a field of an `impl Copy` is itself copyable. A parameter is what the
+/// impl's own bound says it is, and a named type is copyable when a `Copy` impl of
+/// it exists in this crate.
+#[derive(PartialEq)]
+enum FieldCopy {
+    /// The field is `Copy` in this build.
+    Copy,
+    /// rustc refuses the impl too, with `E0204`.
+    NotCopy,
+    /// A parameter this build cannot resolve: the impl names an instantiation whose
+    /// arguments registration does not carry, so there is no `E0204` to answer.
+    Unreadable(String),
+}
+
+fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[GenericParam]) -> FieldCopy {
+    match ty {
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Unit | Ty::Never | Ty::Str => FieldCopy::Copy,
+        // A shared borrow is a value with no owner; a mutable one is not `Copy` in
+        // rustc either, and two `&mut` to one place is the aliasing rule the marker
+        // exists to keep.
+        Ty::Ref { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } | Ty::OptRef { mutable: true, .. } => FieldCopy::NotCopy,
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::OptRef { .. } => FieldCopy::Copy,
+        Ty::Slice { .. } | Ty::RawPtr { .. } | Ty::FnPtr(_) | Ty::FnItem(_) => FieldCopy::Copy,
+        // A parameter is `Copy` where the instantiation gave it a type, and
+        // otherwise only where the impl's own bound says so: `impl<T: Copy> Copy
+        // for W<T>` is rustc's accepted program, and `impl<T> Copy for W<T>` is its
+        // E0204. An impl that declares no parameter but whose layout still holds one
+        // names an instantiation this pass cannot read, and that is a refusal by
+        // name rather than a code.
+        Ty::Param(which) => match args.get(which as usize) {
+            Some(arg) => copyable_field(res, def, *arg, &[], params),
+            None => match params.get(which as usize) {
+                Some(param) => match res.builtin_trait_def("Copy") {
+                    Some(copy_marker) if param.bounds.contains(&copy_marker) => FieldCopy::Copy,
+                    _ => FieldCopy::NotCopy,
+                },
+                None => {
+                    // The name the type's own declaration gave the parameter.
+                    let named = res
+                        .generics
+                        .iter()
+                        .find(|(declared, _)| *declared == def)
+                        .and_then(|(_, params)| params.get(which as usize).map(|param| param.name.clone()));
+                    FieldCopy::Unreadable(named.unwrap_or_else(|| "a generic parameter".to_owned()))
+                }
+            },
+        },
+        Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::App(_) | Ty::AppRef { .. } => FieldCopy::NotCopy,
+        Ty::IntVar(_) | Ty::FloatVar(_) => FieldCopy::Copy,
+        Ty::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
+            true => FieldCopy::Copy,
+            false => FieldCopy::NotCopy,
+        },
+        Ty::Array { elem, .. } | Ty::Option { elem } => match elem {
+            ElemTy::Adt(def) => match res.implements_builtin(Ty::Adt(def), "Copy") {
+                true => FieldCopy::Copy,
+                false => FieldCopy::NotCopy,
+            },
+            _ => FieldCopy::Copy,
+        },
+        // A trait object is unsized behind its pointer: an owning one is a box by
+        // another name, and a borrow of one is a borrow.
+        Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
+        Ty::Dyn { .. } => FieldCopy::Copy,
+        Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
+    }
 }
 
 /// Find the shipped `core::fmt` floor in the registered tree. Absent when the
@@ -4872,6 +5172,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         consts: Vec::new(),
         supertraits: Vec::new(),
         prelude: true,
+        builtin: false,
     });
     res.generics.push((def, Vec::new()));
     Some(def)
@@ -4997,6 +5298,7 @@ fn register_trait(
             consts,
             supertraits,
             prelude: false,
+            builtin: false,
         }),
     }
 }

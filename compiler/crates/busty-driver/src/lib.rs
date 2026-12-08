@@ -21,6 +21,7 @@
 //! only something the document claims.
 
 pub mod cli;
+pub mod derive;
 pub mod macros;
 pub mod pipeline;
 pub mod prelude;
