@@ -120,3 +120,6 @@ aggregate_too_long.rs	BUSTY002	a struct whose arrays hold
 enum_aggregate_too_long.rs	BUSTY002	an enum whose arrays hold
 array_of_aggregate_too_long.rs	BUSTY002	an array holding
 array_return_too_long.rs	BUSTY002	an array holding
+array_literal_of_aggregate_too_long.rs	BUSTY002	an array literal holding
+array_annotation_of_aggregate_too_long.rs	BUSTY002	an array holding
+type_arg_too_long.rs	BUSTY002	an instance holding

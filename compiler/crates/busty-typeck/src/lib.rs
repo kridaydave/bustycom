@@ -1460,7 +1460,24 @@ impl<'a> Checker<'a> {
             return None;
         }
         match self.res.instantiate(self.store, template, args) {
-            Some(clone) => Some(clone),
+            Some(clone) => {
+                // Substitution composes: `Pair<[i64; 40000]>` writes a length of 2
+                // per field and is 80000 elements once the argument is in place.
+                let elements = self.laid_out_elements(Ty::Adt(clone));
+                if elements > busty_store::MAX_ARRAY_LEN {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "an instance holding {} elements in total (more than the {} this backend lays out)",
+                            elements,
+                            busty_store::MAX_ARRAY_LEN
+                        ),
+                    );
+                    return None;
+                }
+                Some(clone)
+            }
             None => {
                 busty_resolve::report_instantiation_failure(self.store, self.res, template, span, self.diags);
                 None
@@ -3205,7 +3222,24 @@ impl<'a> Checker<'a> {
                 }
                 checked.push(checked_one);
             }
-            Ok((Ty::Array { elem, len: checked.len() as u64 }, TExprKind::Array(checked)))
+            // The literal is a place a length is written: `[P { .. }, P { .. }]`
+            // with a 40000-element field in `P` is 80000 elements to the backend
+            // however small the count of its elements is.
+            let ty = Ty::Array { elem, len: checked.len() as u64 };
+            let elements = self.laid_out_elements(ty);
+            if elements > busty_store::MAX_ARRAY_LEN {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an array literal holding {} elements in total (more than the {} this backend lays out)",
+                        elements,
+                        busty_store::MAX_ARRAY_LEN
+                    ),
+                );
+                return Err(());
+            }
+            Ok((ty, TExprKind::Array(checked)))
         } else {
             let what = self.element_refusal(checked[0].ty);
             refusal(self.diags, span, what);

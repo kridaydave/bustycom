@@ -2638,7 +2638,25 @@ fn ty_of(
                 concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
             }
             match res.instantiate(store, def, &concrete) {
-                Some(clone) => Some(Ty::Adt(clone)),
+                Some(clone) => {
+                    // Substitution composes, so the bound is measured on the
+                    // instance: `Pair<[i64; 40000]>` is 80000 elements although
+                    // every length in the source is small.
+                    let elements = aggregate_elements(res, Ty::Adt(clone));
+                    if elements > busty_store::MAX_ARRAY_LEN {
+                        refusal(
+                            diags,
+                            span,
+                            &format!(
+                                "an instance holding {} elements in total (more than the {} this backend lays out)",
+                                elements,
+                                busty_store::MAX_ARRAY_LEN
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(Ty::Adt(clone))
+                }
                 None => {
                     report_instantiation_failure(store, res, def, span, diags);
                     None
