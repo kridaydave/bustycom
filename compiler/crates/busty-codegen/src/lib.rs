@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use busty_diag::{Code, Diags};
-use busty_mir::{Callee, Local, MirBody, Operand, Place, Projection, Rvalue, Statement, Terminator};
+use busty_mir::{Callee, IntMethod, Local, MirBody, Operand, Place, Projection, Rvalue, Statement, Terminator};
 use busty_mono::Instance;
 use busty_span::Span;
 use busty_store::{AdtLayout, DefId, ElemTy, FloatTy, FnSig, IntTy, Intrinsic, Ty};
@@ -131,6 +131,10 @@ impl<'a> CodegenItem<'a> {
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) | Ty::Box(_) => "ptr".to_owned(),
+            // A raw pointer, and a reference to a number, are one word; the
+            // option `get` returns is that word beside its tag.
+            Ty::RawPtr { .. } | Ty::PrimRef { .. } => "ptr".to_owned(),
+            Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
             // A closure value is its shim's address beside its environment's: two
             // words, whether or not there is an environment to point at.
             Ty::Closure(_) => "{ ptr, ptr }".to_owned(),
@@ -743,6 +747,15 @@ impl LlvmBackend {
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+                    Rvalue::OptionTag { value, .. } => vec![value],
+                    Rvalue::Deref(operand) => vec![operand],
+                    Rvalue::Cast { value, .. } => vec![value],
+                    Rvalue::ElementGet { index, .. } => vec![index],
+                    Rvalue::UnwrapOr { value, default } => vec![value, default],
+                    Rvalue::IntMethod { value, arg, .. } => match arg {
+                        Some(arg) => vec![value, arg],
+                        None => vec![value],
+                    },
                     Rvalue::OptionTag { value, .. } | Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::Read(_)
@@ -794,6 +807,42 @@ impl LlvmBackend {
         }
         if needs_printf {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
+        }
+        // The intrinsics an integer method calls. A body that uses none declares
+        // none, and one that uses two widths declares both.
+        let mut intrinsics: Vec<String> = Vec::new();
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, Rvalue::IntMethod { op, value, .. }) = statement else {
+                    continue;
+                };
+                let Some(Ty::Int(int)) = operand_ty(item, value) else { continue };
+                let bits = int.bits();
+                let declaration = match op {
+                    IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
+                        let step = match (op, int.signed()) {
+                            (IntMethod::CheckedAdd, true) => "sadd",
+                            (IntMethod::CheckedAdd, false) => "uadd",
+                            (IntMethod::CheckedSub, true) => "ssub",
+                            (IntMethod::CheckedSub, false) => "usub",
+                            (IntMethod::CheckedMul, true) => "smul",
+                            _ => "umul",
+                        };
+                        format!(
+                            "declare {{ i{bits}, i1 }} @llvm.{step}.with.overflow.i{bits}(i{bits}, i{bits})\n"
+                        )
+                    }
+                    IntMethod::TrailingZeros => format!("declare i{bits} @llvm.cttz.i{bits}(i{bits}, i1)\n"),
+                    IntMethod::LeadingZeros => format!("declare i{bits} @llvm.ctlz.i{bits}(i{bits}, i1)\n"),
+                    _ => continue,
+                };
+                if !intrinsics.contains(&declaration) {
+                    intrinsics.push(declaration);
+                }
+            }
+        }
+        for declaration in intrinsics {
+            declares.push_str(&declaration);
         }
         if needs_panic_message {
             // A byte writer that does not read a `%` in the message as a
@@ -1296,10 +1345,13 @@ impl LlvmBackend {
                     }
                     Rvalue::OptionTag { value, negated } => {
                         let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
-                        let Ty::Option { elem } = ty else {
-                            return Err("a tag read from a value that is not an option".to_owned());
+                        let option_ty = match ty {
+                            Ty::Option { elem } => format!("{{ i1, {} }}", item.llvm(elem.ty())),
+                            Ty::OptRef { .. } => "{ i1, ptr }".to_owned(),
+                            other => {
+                                return Err(format!("a tag read from a `{}`, which is not an option", other.name()));
+                            }
                         };
-                        let option_ty = format!("{{ i1, {} }}", item.llvm(elem.ty()));
                         let tag = temps.next();
                         ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
                         if *negated {
@@ -1474,6 +1526,103 @@ impl LlvmBackend {
                             let loaded = temps.next();
                             ir.push_str(&format!("  %{loaded} = load {}, ptr {element}\n", item.llvm(elem)));
                             ir.push_str(&format!("  store {} %{loaded}, ptr %l{}\n", item.llvm(elem), dest.0));
+                        }
+                    }
+                    Rvalue::Deref(pointer) => {
+                        let (address, _) = value_of(item, pointer, &mut temps, &mut ir)?;
+                        let value_ty = item.llvm(dest_ty);
+                        if value_ty != "void" {
+                            let loaded = temps.next();
+                            ir.push_str(&format!("  %{loaded} = load {value_ty}, ptr {address}\n"));
+                            ir.push_str(&format!("  store {value_ty} %{loaded}, ptr %l{}\n", dest.0));
+                        }
+                    }
+                    Rvalue::Cast { value, to } => {
+                        let (text, from) = value_of(item, value, &mut temps, &mut ir)?;
+                        let converted = cast_value(&mut temps, &mut ir, item, &text, from, *to)?;
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} {converted}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                        }
+                    }
+                    Rvalue::ElementGet { base, index, checked } => {
+                        let (index_value, _) = value_of(item, index, &mut temps, &mut ir)?;
+                        let (data, len, elem) = sequence_parts(item, base, &mut temps, &mut ir)?;
+                        let element_ty = item.llvm(elem);
+                        let address = temps.next();
+                        match checked {
+                            true => {
+                                let inside = temps.next();
+                                ir.push_str(&format!("  %{inside} = icmp ult i64 {index_value}, {len}\n"));
+                                // An index that missed is replaced by the first
+                                // element's, so the address computed is always one
+                                // the buffer has and only the tag says whether it is
+                                // the caller's.
+                                let safe = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{safe} = select i1 %{inside}, i64 {index_value}, i64 0\n"
+                                ));
+                                match element_ty == "void" {
+                                    true => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds i8, ptr {data}, i64 0\n"
+                                    )),
+                                    false => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 %{safe}\n"
+                                    )),
+                                }
+                                let tagged = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{tagged} = insertvalue {{ i1, ptr }} undef, i1 %{inside}, 0\n"
+                                ));
+                                let full = temps.next();
+                                ir.push_str(&format!(
+                                    "  %{full} = insertvalue {{ i1, ptr }} %{tagged}, ptr %{address}, 1\n"
+                                ));
+                                ir.push_str(&format!("  store {{ i1, ptr }} %{full}, ptr %l{}\n", dest.0));
+                            }
+                            false => {
+                                // `get_unchecked`: the caller promised the index is in
+                                // bounds, so there is no compare and no clamp — the
+                                // address is the index's own, as in rustc.
+                                match element_ty == "void" {
+                                    true => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds i8, ptr {data}, i64 0\n"
+                                    )),
+                                    false => ir.push_str(&format!(
+                                        "  %{address} = getelementptr inbounds {element_ty}, ptr {data}, i64 {index_value}\n"
+                                    )),
+                                }
+                                ir.push_str(&format!("  store ptr %{address}, ptr %l{}\n", dest.0));
+                            }
+                        }
+                    }
+                    Rvalue::UnwrapOr { value, default } => {
+                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let (default, _) = value_of(item, default, &mut temps, &mut ir)?;
+                        // `Option<&T>` only: an `Option<T>` is master's own
+                        // `OptionUnwrapOr`, which reads the payload at the element's
+                        // own type.
+                        let option_ty = match ty {
+                            Ty::OptRef { .. } => "{ i1, ptr }",
+                            other => {
+                                return Err(format!("`unwrap_or` on a `{}`, which is not an `Option<&T>`", other.name()));
+                            }
+                        };
+                        let payload_ty = "ptr";
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
+                        let payload = temps.next();
+                        ir.push_str(&format!("  %{payload} = extractvalue {option_ty} {value}, 1\n"));
+                        let chosen = temps.next();
+                        ir.push_str(&format!(
+                            "  %{chosen} = select i1 %{tag}, {payload_ty} %{payload}, {payload_ty} {default}\n"
+                        ));
+                        ir.push_str(&format!("  store {payload_ty} %{chosen}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::IntMethod { op, value, arg } => {
+                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let rendered = int_method(item, &mut temps, &mut ir, *op, &value, ty, arg.as_ref())?;
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {} {rendered}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
                         }
                     }
                     Rvalue::Use(operand) => {
@@ -2731,6 +2880,9 @@ fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
         Ty::Float(_) => (8, 8),
         Ty::Unit | Ty::Never => (0, 1),
         Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_) | Ty::Box(_) => (8, 8),
+        Ty::RawPtr { .. } | Ty::PrimRef { .. } => (8, 8),
+        Ty::OptRef { .. } => (16, 8),
+        Ty::Slice { .. } => (16, 8),
         Ty::Slice { .. } | Ty::Str => (16, 8),
         Ty::Vec { .. } => (24, 8),
         Ty::Array { elem, len } => {
@@ -2819,13 +2971,17 @@ fn place_address(
                     ty = target;
                     continue;
                 }
-                let Ty::Ref { def, .. } = ty else {
-                    return Err(format!("a dereference of a `{}`", ty.name()));
+                let pointee = match ty {
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => elem.ty(),
+                    // A captured address is the environment's own type.
+                    Ty::Ptr(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+                    other => return Err(format!("a dereference of a `{}`", other.name())),
                 };
                 let temp = temps.next();
                 ir.push_str(&format!("  %{temp} = load ptr, ptr {pointer}\n"));
                 pointer = format!("%{temp}");
-                ty = Ty::Adt(def);
+                ty = pointee;
             }
             Projection::Field(index) => {
                 let Ty::Adt(def) = ty else {
@@ -2894,6 +3050,267 @@ pub(crate) fn value_of(
             Ok((format!("%{temp}"), ty))
         }
     }
+}
+
+/// One `as` conversion, over the pairs the checker admits. The operand's text is
+/// already a value of `from`'s LLVM type; the result is an SSA name of `to`'s.
+fn cast_value(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    item: &CodegenItem<'_>,
+    text: &str,
+    from: Ty,
+    to: Ty,
+) -> Result<String, String> {
+    // An inference variable is the fallback the checker's final pass wrote; it
+    // never survives to here, and naming its width keeps this total anyway.
+    let settle = |ty: Ty| match ty {
+        Ty::IntVar(_) => Ty::Int(busty_store::IntTy::I32),
+        Ty::FloatVar(_) => Ty::Float(FloatTy::F64),
+        other => other,
+    };
+    let (from, to) = (settle(from), settle(to));
+    if from == to {
+        return Ok(text.to_owned());
+    }
+    let from_llvm = item.llvm(from);
+    let to_llvm = item.llvm(to);
+    let temp = temps.next();
+    match (from, to) {
+        (Ty::Int(a), Ty::Int(b)) => {
+            let op = match a.bits().cmp(&b.bits()) {
+                std::cmp::Ordering::Greater => "trunc",
+                std::cmp::Ordering::Less if a.signed() => "sext",
+                std::cmp::Ordering::Less => "zext",
+                std::cmp::Ordering::Equal => return Ok(text.to_owned()),
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
+        (Ty::Bool, Ty::Int(_)) => ir.push_str(&format!("  %{temp} = zext i1 {text} to {to_llvm}\n")),
+        (Ty::Char, Ty::Int(int)) => {
+            // A `char` is a `u32`: truncated into a narrower integer, zero-extended
+            // into a wider one, and unchanged at its own width.
+            let op = match 32u32.cmp(&int.bits()) {
+                std::cmp::Ordering::Greater => "trunc",
+                std::cmp::Ordering::Less => "zext",
+                std::cmp::Ordering::Equal => return Ok(text.to_owned()),
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
+        (Ty::Int(int), Ty::Float(_)) => {
+            let op = match int.signed() {
+                true => "sitofp",
+                false => "uitofp",
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
+        (Ty::Float(_), Ty::Int(int)) => {
+            let op = match int.signed() {
+                true => "fptosi",
+                false => "fptoui",
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
+        (Ty::Float(a), Ty::Float(b)) => {
+            let narrow = |ty: FloatTy| match ty {
+                FloatTy::F32 => 32u32,
+                FloatTy::F64 => 64,
+            };
+            let op = match narrow(a) > narrow(b) {
+                true => "fptrunc",
+                false => "fpext",
+            };
+            ir.push_str(&format!("  %{temp} = {op} {from_llvm} {text} to {to_llvm}\n"));
+        }
+        (Ty::Int(_), Ty::RawPtr { .. }) => {
+            ir.push_str(&format!("  %{temp} = inttoptr {from_llvm} {text} to ptr\n"))
+        }
+        (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::Int(_)) => {
+            ir.push_str(&format!("  %{temp} = ptrtoint ptr {text} to {to_llvm}\n"))
+        }
+        (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::Bool) => {
+            ir.push_str(&format!("  %{temp} = icmp ne ptr {text}, null\n"))
+        }
+        // Every pointer is one opaque word here, so these casts move nothing.
+        (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
+            return Ok(text.to_owned())
+        }
+        (from, to) => {
+            return Err(format!(
+                "the cast `{}` as `{}`, which the checker admits and this backend has no lowering for",
+                from.name(),
+                to.name()
+            ))
+        }
+    }
+    Ok(format!("%{temp}"))
+}
+
+/// One integer method. `wrapping_*` is the arithmetic at the type's own width —
+/// the width is the definition, so no `nsw`/`nuw` is set — `checked_*` reports
+/// the overflow LLVM's own intrinsics see, and the zero counts are `cttz`/`ctlz`.
+fn int_method(
+    item: &CodegenItem<'_>,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    op: IntMethod,
+    value: &str,
+    ty: Ty,
+    arg: Option<&Operand>,
+) -> Result<String, String> {
+    let Ty::Int(int) = ty else {
+        return Err(format!("an integer method on `{}`", ty.name()));
+    };
+    let llvm_ty = item.llvm(ty);
+    let bits = int.bits();
+    let typed_arg = match arg {
+        Some(arg) => Some(value_of(item, arg, temps, ir)?.0),
+        None => None,
+    };
+    let temp = temps.next();
+    match op {
+        IntMethod::WrappingAdd | IntMethod::WrappingSub | IntMethod::WrappingMul => {
+            let step = match op {
+                IntMethod::WrappingAdd => "add",
+                IntMethod::WrappingSub => "sub",
+                _ => "mul",
+            };
+            let arg = typed_arg.ok_or_else(|| "a binary integer method with no argument".to_owned())?;
+            ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, {arg}\n"));
+            Ok(format!("%{temp}"))
+        }
+        IntMethod::WrappingShl | IntMethod::WrappingShr => {
+            let arg = typed_arg.ok_or_else(|| "a shift with no count".to_owned())?;
+            // rustc defines a wrapping shift as one by the count masked to the
+            // type's width, which is also what keeps LLVM out of its own
+            // undefined behaviour for a count at or above the width.
+            // LLVM wants both sides of a shift at one width, and the count is a
+            // `u32` whatever the receiver is.
+            let count = match bits.cmp(&32) {
+                std::cmp::Ordering::Equal => arg.clone(),
+                std::cmp::Ordering::Less => {
+                    let narrowed = temps.next();
+                    ir.push_str(&format!("  %{narrowed} = trunc i32 {arg} to {llvm_ty}\n"));
+                    format!("%{narrowed}")
+                }
+                std::cmp::Ordering::Greater => {
+                    let widened = temps.next();
+                    ir.push_str(&format!("  %{widened} = zext i32 {arg} to {llvm_ty}\n"));
+                    format!("%{widened}")
+                }
+            };
+            let masked = temps.next();
+            ir.push_str(&format!("  %{masked} = and {llvm_ty} {count}, {}\n", bits - 1));
+            let step = match (op, int.signed()) {
+                (IntMethod::WrappingShl, _) => "shl",
+                (_, true) => "ashr",
+                (_, false) => "lshr",
+            };
+            ir.push_str(&format!("  %{temp} = {step} {llvm_ty} {value}, %{masked}\n"));
+            Ok(format!("%{temp}"))
+        }
+        IntMethod::WrappingNeg => {
+            ir.push_str(&format!("  %{temp} = sub {llvm_ty} 0, {value}\n"));
+            Ok(format!("%{temp}"))
+        }
+        IntMethod::CheckedAdd | IntMethod::CheckedSub | IntMethod::CheckedMul => {
+            let arg = typed_arg.ok_or_else(|| "a checked binary method with no argument".to_owned())?;
+            let step = match (op, int.signed()) {
+                (IntMethod::CheckedAdd, true) => "sadd",
+                (IntMethod::CheckedAdd, false) => "uadd",
+                (IntMethod::CheckedSub, true) => "ssub",
+                (IntMethod::CheckedSub, false) => "usub",
+                (IntMethod::CheckedMul, true) => "smul",
+                _ => "umul",
+            };
+            let pair = temps.next();
+            ir.push_str(&format!(
+                "  %{pair} = call {{ {llvm_ty}, i1 }} @llvm.{step}.with.overflow.i{bits}({llvm_ty} {value}, {llvm_ty} {arg})\n"
+            ));
+            let result = temps.next();
+            ir.push_str(&format!("  %{result} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 0\n"));
+            let overflowed = temps.next();
+            ir.push_str(&format!("  %{overflowed} = extractvalue {{ {llvm_ty}, i1 }} %{pair}, 1\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = xor i1 %{overflowed}, true\n"));
+            wrap_option(temps, ir, &llvm_ty, &ok, &result)
+        }
+        IntMethod::CheckedDiv => {
+            let arg = typed_arg.ok_or_else(|| "a checked division with no divisor".to_owned())?;
+            // Two divisions have no quotient: by zero, and — signed — `MIN / -1`.
+            // Neither can be asked of the hardware without a trap, so both are
+            // tested first and the divisor is replaced by 1: the quotient of an
+            // empty option is never read, and nothing here can fault.
+            let zero = temps.next();
+            ir.push_str(&format!("  %{zero} = icmp eq {llvm_ty} {arg}, 0\n"));
+            let empty = match int.signed() {
+                true => {
+                    let neg_one = temps.next();
+                    ir.push_str(&format!("  %{neg_one} = icmp eq {llvm_ty} {arg}, -1\n"));
+                    let lowest = temps.next();
+                    ir.push_str(&format!(
+                        "  %{lowest} = icmp eq {llvm_ty} {value}, {}\n",
+                        int.min()
+                    ));
+                    let both = temps.next();
+                    ir.push_str(&format!("  %{both} = and i1 %{neg_one}, %{lowest}\n"));
+                    let failed = temps.next();
+                    ir.push_str(&format!("  %{failed} = or i1 %{zero}, %{both}\n"));
+                    failed
+                }
+                false => zero,
+            };
+            let divisor = temps.next();
+            ir.push_str(&format!("  %{divisor} = select i1 %{empty}, {llvm_ty} 1, {llvm_ty} {arg}\n"));
+            let quotient = temps.next();
+            let step = match int.signed() {
+                true => "sdiv",
+                false => "udiv",
+            };
+            ir.push_str(&format!("  %{quotient} = {step} {llvm_ty} {value}, %{divisor}\n"));
+            let ok = temps.next();
+            ir.push_str(&format!("  %{ok} = xor i1 %{empty}, true\n"));
+            wrap_option(temps, ir, &llvm_ty, &ok, &quotient)
+        }
+        IntMethod::TrailingZeros | IntMethod::LeadingZeros => {
+            let name = match op {
+                IntMethod::TrailingZeros => "cttz",
+                _ => "ctlz",
+            };
+            let counted = temps.next();
+            ir.push_str(&format!(
+                "  %{counted} = call {llvm_ty} @llvm.{name}.i{bits}({llvm_ty} {value}, i1 false)\n"
+            ));
+            // `trailing_zeros` is a `u32` whatever the receiver's width is.
+            if bits == 32 {
+                return Ok(format!("%{counted}"));
+            }
+            let widened = temps.next();
+            let op = match bits > 32 {
+                true => "trunc",
+                false => "zext",
+            };
+            ir.push_str(&format!("  %{widened} = {op} {llvm_ty} %{counted} to i32\n"));
+            Ok(format!("%{widened}"))
+        }
+    }
+}
+
+/// The `{ i1, T }` an `Option<T>` is, built from a tag and a payload.
+fn wrap_option(
+    temps: &mut TempCounter,
+    ir: &mut String,
+    payload_ty: &str,
+    tag: &str,
+    payload: &str,
+) -> Result<String, String> {
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {{ i1, {payload_ty} }} undef, i1 %{tag}, 0\n"));
+    let full = temps.next();
+    ir.push_str(&format!(
+        "  %{full} = insertvalue {{ i1, {payload_ty} }} %{tagged}, {payload_ty} %{payload}, 1\n"
+    ));
+    Ok(format!("%{full}"))
 }
 
 /// The declaration one libc function is called through. The signatures are the
@@ -2981,6 +3398,10 @@ fn binary_op(
         Ty::Int(int) => int.signed(),
         _ => false,
     };
+    let lhs_bits = match lhs_ty {
+        Ty::Int(int) => int.bits(),
+        _ => 0,
+    };
     let ty = item.llvm(lhs_ty);
     let instruction = match op {
         BinOp::Add if float => "fadd",
@@ -2997,6 +3418,52 @@ fn binary_op(
         BinOp::Rem => "urem",
         BinOp::And | BinOp::Or => {
             return Err("`&&`/`||` must be lowered to control flow, never to a binary op".to_owned());
+        }
+        // The bit operators, over integers only. A shift's count arrives at a
+        // width of its own — rustc lets `u8 << u32` be written — so it is converted
+        // to the value's width first, which is what the instruction requires.
+        BinOp::BitAnd => "and",
+        BinOp::BitOr => "or",
+        BinOp::BitXor => "xor",
+        BinOp::Shl | BinOp::Shr => {
+            // The count is converted to the value's width when the widths differ —
+            // `u8 << u32` is ordinary Rust — and is left alone when they agree,
+            // since a signedness-only difference needs no conversion and a
+            // same-width one (`sext i8 to i8`) is not an instruction.
+            let count = match rhs_ty {
+                Ty::Int(int) if int.bits() != lhs_bits => {
+                    let temp = temps.next();
+                    let (op, from) = match int.bits() > lhs_bits {
+                        true => ("trunc", format!("i{}", int.bits())),
+                        false => {
+                            let op = match int.signed() {
+                                true => "sext",
+                                false => "zext",
+                            };
+                            (op, format!("i{}", int.bits()))
+                        }
+                    };
+                    ir.push_str(&format!("  %{temp} = {op} {from} {rhs} to {ty}\n"));
+                    format!("%{temp}")
+                }
+                Ty::Int(_) => rhs,
+                other => return Err(format!("a shift by a `{}`", other.name())),
+            };
+            // rustc leaves a shift at or past the width as undefined behaviour and
+            // LLVM makes it poison; this build says its arithmetic wraps, so the
+            // count wraps too and `1u8 << 8` is `1`. A constant one is refused at
+            // the checkout, exactly where rustc's `arithmetic_overflow` fires.
+            let masked = temps.next();
+            ir.push_str(&format!("  %{masked} = and {ty} {count}, {}\n", lhs_bits - 1));
+            let count = format!("%{masked}");
+            let step = match (op, signed) {
+                (BinOp::Shr, true) => "ashr",
+                (BinOp::Shr, false) => "lshr",
+                _ => "shl",
+            };
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = {step} {ty} {lhs}, {count}\n"));
+            return Ok(format!("%{temp}"));
         }
         comparison => {
             let predicate = match (comparison, float, signed) {

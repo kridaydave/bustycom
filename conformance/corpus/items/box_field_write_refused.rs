@@ -1,12 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "4\n"
 // exit = 0
 //
-// Writing through a box held in a struct field: the source `*h.b` there is `*(h.b)` in
-// rustc, and this build's place grammar writes leading stars and then fields, so the
-// form parses as `(*h).b` — a different program. The types prove it (the struct's
-// field is a box), so the surface is refused by name instead of taking E0614.
+// Writing through a box held in a struct field: `*h.b` on the left of an assignment
+// is `*(h.b)` in rustc, and it is the same program here now that a `*`-write is its
+// own expression: the store goes through the box's pointee, and `h.b.v` reads the
+// value that was written.
 // ---
 struct P {
     v: i64,

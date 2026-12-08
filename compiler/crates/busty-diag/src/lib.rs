@@ -175,6 +175,16 @@ impl Code {
     pub const RETURN_STATEMENT_WITHOUT_VALUE: Code = Code("E0069");
     /// An assignment to a binding that was not declared `mut`.
     pub const ASSIGN_TO_IMMUTABLE: Code = Code("E0384");
+    /// An operation rustc requires an `unsafe` block for: a raw-pointer read or
+    /// write, or a call to one of the `unsafe` methods this build has.
+    pub const UNSAFE_OP: Code = Code("E0133");
+    /// A `*x` on a type that is not an address, and an `as` between types that
+    /// have no conversion.
+    pub const INVALID_DEREF: Code = Code("E0614");
+    pub const INVALID_CAST: Code = Code("E0605");
+    /// A cast from a reference to a number, which rustc asks to be written
+    /// through a raw pointer first (`&v as *const T as usize`).
+    pub const CAST_REF_TO_INT: Code = Code("E0606");
     /// `break`/`continue` with no enclosing loop.
     pub const BREAK_OUTSIDE_LOOP: Code = Code("E0268");
     /// An `if` with no `else` where the `then` arm's type is not `()`.
