@@ -834,6 +834,90 @@ impl Ty {
     }
 }
 
+/// How many bytes a value of `ty` occupies, laid out as LLVM lays out an unpacked
+/// struct: each member aligned, the whole rounded up to its own alignment.
+///
+/// **One function, because two answers would be two compilers.** The backend
+/// allocates by this number and `core::mem::size_of` is a *program asking the same
+/// question*: a crate that allocates `size_of::<T>()` bytes and a backend that
+/// allocates `size_of(T)` have to agree, or the program writes past its own
+/// buffer. It replaced three tables that had drifted apart — an allocation-size
+/// table in the backend, a `size_of` in the same file that double-counted an
+/// enum's tag, and a `core::mem` that answered for itself.
+///
+/// The builtin types are sized by their representation rather than by an `Adt`
+/// row, because no registration row describes them: a `Vec` is its three words, a
+/// `String` the same three, and the builtin `Option<T>` is a one-byte tag beside a
+/// payload. An enum *declared in source* is an `i32` tag beside every variant's
+/// payload, which `AdtLayout::members` already carries — once.
+pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
+    match ty {
+        Ty::Unit | Ty::Never => 0,
+        Ty::Bool => 1,
+        Ty::Char => 4,
+        Ty::Int(int) => (int.bits() / 8).max(1) as u64,
+        Ty::Float(FloatTy::F32) => 4,
+        Ty::Float(FloatTy::F64) => 8,
+        Ty::Ref { .. }
+        | Ty::PrimRef { .. }
+        | Ty::RawPtr { .. }
+        | Ty::Ptr(_)
+        | Ty::Box(_)
+        | Ty::FnPtr(_)
+        | Ty::FnItem(_)
+        | Ty::Closure(_) => 8,
+        // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
+        Ty::OptRef { .. } => 16,
+        Ty::Slice { .. } | Ty::Str => 16,
+        Ty::Vec { .. } | Ty::String => 24,
+        Ty::Array { elem, len } => size_of(elem.ty(), layouts).saturating_mul(len),
+        // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
+        // alignment, which is 2 bytes for an `Option<u8>`.
+        Ty::Option { elem } => {
+            let align = align_of(elem.ty(), layouts).max(1);
+            let at = 1u64.next_multiple_of(align);
+            (at + size_of(elem.ty(), layouts)).next_multiple_of(align)
+        }
+        Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
+            // `members()` carries an enum's tag as its first member, so the layout
+            // is walked exactly as it is declared and the tag is counted once.
+            Some(layout) => {
+                let mut offset = 0u64;
+                let mut align = 1u64;
+                for member in layout.members() {
+                    let member_align = align_of(member, layouts).max(1);
+                    align = align.max(member_align);
+                    offset = offset.next_multiple_of(member_align) + size_of(member, layouts);
+                }
+                offset.next_multiple_of(align)
+            }
+            None => 0,
+        },
+        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) | Ty::App(_) | Ty::GenVar(_) => 8,
+        Ty::ParamRef { .. } | Ty::GenRef { .. } | Ty::AppRef { .. } => 8,
+    }
+}
+
+/// How much a value of `ty` has to be aligned: an aggregate is as aligned as its
+/// most aligned member, and a reference, a pointer and a function is a word.
+pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
+    match ty {
+        Ty::Unit | Ty::Never => 1,
+        Ty::Bool => 1,
+        Ty::Char => 4,
+        Ty::Int(int) => (int.bits() / 8).max(1) as u64,
+        Ty::Float(FloatTy::F32) => 4,
+        Ty::Float(FloatTy::F64) => 8,
+        Ty::Array { elem, .. } => align_of(elem.ty(), layouts).max(1),
+        Ty::Option { elem } => align_of(elem.ty(), layouts).max(1),
+        Ty::Adt(def) => match layouts.iter().find(|(id, _)| *id == def).map(|(_, layout)| layout) {
+            Some(layout) => layout.members().iter().map(|member| align_of(*member, layouts).max(1)).max().unwrap_or(1),
+            None => 1,
+        },
+        _ => 8,
+    }
+}
+
 /// One function's signature: what a call is checked against, and what codegen
 /// declares. Built by registration, before any body is checked, which is what
 /// makes a call to a later item and a recursive call both ordinary.

@@ -888,7 +888,11 @@ pub enum ExprKind {
     Path { segments: Vec<String>, span: Span },
     Unary(UnOp, Box<ExprTree>),
     Binary(BinOp, Box<ExprTree>, Box<ExprTree>),
-    Call { callee: Vec<String>, callee_span: Span, args: Vec<ExprTree> },
+    /// `f(args)`, and `f::<T>(args)` when the caller names the type arguments
+    /// itself. `type_args` is what the turbofish wrote: a crate that needs one
+    /// specific instantiation of a generic it cannot infer from the arguments —
+    /// `size_of::<[u8; 24]>()`, `f::<u8>()` — has no other way to say so.
+    Call { callee: Vec<String>, callee_span: Span, type_args: Vec<TySrc>, args: Vec<ExprTree> },
     /// `base.field`. `base` may be a field access itself: `p.inner.x` reads the
     /// inner struct by value first, which is what this build's copy semantics say.
     Field { base: Box<ExprTree>, field: FieldName, field_span: Span },
@@ -1226,7 +1230,15 @@ impl Default for SynFrontend {
 
 #[cfg(feature = "syn-frontend")]
 impl SynFrontend {
-    /// A front end for a crate built with these `--cfg` values.
+    /// A front end whose cfg table is exactly the lines it is handed:
+    /// `--print cfg`'s list for the crate being built. No host table is prepended,
+    /// because the list is the whole answer — a `-C debug-assertions=off` build has
+    /// removed a key from it, and re-adding the host's would put it back.
+    pub fn from_lines(lines: &[String]) -> SynFrontend {
+        SynFrontend { cfg: CfgSet::new(lines) }
+    }
+
+    /// A front end for a crate built with these `--cfg` values on this host.
     pub fn new(specs: &[String]) -> SynFrontend {
         SynFrontend { cfg: CfgSet::for_target(specs) }
     }
@@ -1691,7 +1703,7 @@ fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, 
                 attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
             let Ok(args) = parsed else { continue };
             let mut written = args.iter();
-            let Some(predicate) = written.next().and_then(cfg_expr) else { continue };
+            let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(String::new())) else { continue };
             if !cfg.holds(&predicate) {
                 continue;
             }
@@ -1730,14 +1742,14 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
         let path = dotted(&attr.path());
         match path.as_str() {
             "doc" | "derive" => continue,
-            "cfg" => match attr.parse_args::<syn::Meta>().ok().as_ref().and_then(cfg_expr) {
-                Some(predicate) => {
+            "cfg" => match attr.parse_args::<syn::Meta>().map_err(|_| String::new()).and_then(|meta| cfg_expr(&meta)) {
+                Ok(predicate) => {
                     if !cfg.holds(&predicate) {
                         return None;
                     }
                 }
                 // Unreadable: carried so the judgement refuses it by name.
-                None => list.push(attr_of_meta(&attr.meta)),
+                Err(_) => list.push(attr_of_meta(&attr.meta)),
             },
             "cfg_attr" => {
                 let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
@@ -1746,7 +1758,7 @@ fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> O
                     continue;
                 };
                 let mut written = args.iter();
-                let Some(predicate) = written.next().and_then(cfg_expr) else {
+                let Ok(predicate) = written.next().map(cfg_expr).unwrap_or(Err(String::new())) else {
                     list.push(attr_of_meta(&attr.meta));
                     continue;
                 };
@@ -1793,35 +1805,53 @@ fn meta_path(meta: &syn::Meta) -> &syn::Path {
     }
 }
 
-/// A `cfg` predicate, read from the meta the source wrote. `None` is a shape this
-/// build cannot evaluate, which becomes a refusal rather than an assumption.
+/// A `cfg` predicate, read from the meta the source wrote. `Err` is a predicate
+/// this build cannot evaluate, carrying why: it becomes a refusal naming the
+/// reason rather than an assumption, because a predicate decided wrongly picks
+/// the wrong arm of a program and says nothing.
 #[cfg(feature = "syn-frontend")]
-fn cfg_expr(meta: &syn::Meta) -> Option<Cfg> {
+fn cfg_expr(meta: &syn::Meta) -> Result<Cfg, String> {
     use syn::punctuated::Punctuated;
     match meta {
-        syn::Meta::Path(path) => Some(Cfg::Name(dotted(path))),
+        syn::Meta::Path(path) => Ok(Cfg::Name(dotted(path))),
         syn::Meta::NameValue(pair) => {
             let key = dotted(&pair.path);
+            // `version = "1.60"` asks which reference compiler is compiling this.
+            // This build cannot answer for rustc's releases, and rustc's own answer
+            // is a nightly-only feature rather than a `true` or a `false`, so the
+            // predicate is refused instead of folded to the `false` a wrong answer
+            // would take.
+            if key == "version" {
+                return Err(
+                    "`version` asks which reference compiler this is, which a build cannot answer about itself"
+                        .to_owned(),
+                );
+            }
             match &pair.value {
                 syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }) => {
-                    Some(Cfg::Key(key, text.value()))
+                    Ok(Cfg::Key(key, text.value()))
                 }
-                syn::Expr::Path(path) if path.qself.is_none() => Some(Cfg::Key(key, dotted(&path.path))),
-                _ => None,
+                syn::Expr::Path(path) if path.qself.is_none() => Ok(Cfg::Key(key, dotted(&path.path))),
+                other => Err(format!("the value `{}` is not a string or a name", quote::ToTokens::to_token_stream(other))),
             }
         }
         syn::Meta::List(list) => {
-            let args =
-                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?;
-            let parts: Vec<Cfg> = args.iter().map(cfg_expr).collect::<Option<Vec<_>>>()?;
-            match dotted(&list.path).as_str() {
-                "all" => Some(Cfg::All(parts)),
-                "any" => Some(Cfg::Any(parts)),
+            let name = dotted(&list.path);
+            let args = list
+                .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                .map_err(|err| format!("`{name}(…)` could not be read, because {err}"))?;
+            let mut parts = Vec::with_capacity(args.len());
+            for argument in &args {
+                parts.push(cfg_expr(argument)?);
+            }
+            match name.as_str() {
+                "all" => Ok(Cfg::All(parts)),
+                "any" => Ok(Cfg::Any(parts)),
                 "not" => match parts.as_slice() {
-                    [one] => Some(Cfg::Not(Box::new(one.clone()))),
-                    _ => None,
+                    [one] => Ok(Cfg::Not(Box::new(one.clone()))),
+                    _ => Err(format!("`not(…)` takes exactly one predicate and {} were written", parts.len())),
                 },
-                _ => None,
+                other => Err(format!("`{other}(…)` is not a predicate this build reads (`all`, `any` and `not` are)")),
             }
         }
     }
@@ -2865,14 +2895,69 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             )
         }
         syn::Expr::Call(call) => {
+            // A turbofish names the instantiation: `size_of::<[u8; 24]>()` is a
+            // call whose whole answer depends on the type it names, and a
+            // program has no other way to say it. The list is read off the last
+            // segment, which is the one a function's type arguments belong to;
+            // an argument list on an earlier segment (`a::<T>::b()`) is not a
+            // shape this build reads.
+            let mut type_args = Vec::new();
             let callee = match call.func.as_ref() {
                 // A call's callee is any path this layer can resolve: `f`,
                 // `Point::new`, `shapes::area`, `crate::shapes::area`.
-                syn::Expr::Path(path)
-                    if path.qself.is_none()
-                        && !path.path.segments.is_empty()
-                        && path.path.segments.iter().all(|seg| matches!(seg.arguments, syn::PathArguments::None)) =>
-                {
+                syn::Expr::Path(path) if path.qself.is_none() && !path.path.segments.is_empty() => {
+                    let func = &path.path;
+                    let (last, leading) = match path.path.segments.iter().next_back() {
+                        Some(last) => (last, path.path.segments.iter().rev().skip(1).collect::<Vec<_>>()),
+                        None => {
+                            return ExprTree {
+                                span,
+                                kind: ExprKind::Unsupported(format!("a call of `{}`", quote::quote!(#func))),
+                            };
+                        }
+                    };
+                    if leading.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
+                        // `MaybeUninit::<[u8; 4]>::uninit()`: the type arguments
+                        // belong to a *type* in the middle of the path, and this
+                        // build settles type arguments for the function at its
+                        // end. Refused by name with the spelling that works,
+                        // rather than read as the function's own.
+                        return ExprTree {
+                            span,
+                            kind: ExprKind::Unsupported(format!(
+                                "a call whose path writes type arguments on a type (`{}`) rather than on the function: this build reads them on the function, so write the type where the binding is declared",
+                                quote::quote!(#func)
+                            )),
+                        };
+                    }
+                    match &last.arguments {
+                        syn::PathArguments::None => {}
+                        syn::PathArguments::AngleBracketed(arguments) => {
+                            for argument in &arguments.args {
+                                match argument {
+                                    syn::GenericArgument::Type(ty) => type_args.push(ty_src(ty)),
+                                    // A lifetime or a const argument is not a type
+                                    // this build has: refused by name, because
+                                    // dropping it would call the wrong function.
+                                    _other => {
+                                        return ExprTree {
+                                            span,
+                                            kind: ExprKind::Unsupported(format!(
+                                                "a call whose type arguments include `{}`",
+                                                quote::quote!(#argument)
+                                            )),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        syn::PathArguments::Parenthesized(_) => {
+                            return ExprTree {
+                                span,
+                                kind: ExprKind::Unsupported(format!("a call of `{}`", quote::quote!(#func))),
+                            };
+                        }
+                    }
                     path_segments(&path.path)
                 }
                 other => {
@@ -2885,6 +2970,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             ExprKind::Call {
                 callee,
                 callee_span: lines.span_of(call.func.span(), file),
+                type_args,
                 args: call.args.iter().map(|arg| expr_tree(arg, lines, file)).collect(),
             }
         }
@@ -3390,6 +3476,11 @@ impl BuiltinExpansion {
         BuiltinExpansion { cfg: CfgSet::for_target(specs), ..BuiltinExpansion::default() }
     }
 
+    /// Expansion against a complete cfg table: `--print cfg`'s list for the crate.
+    pub fn from_lines(lines: &[String]) -> BuiltinExpansion {
+        BuiltinExpansion { cfg: CfgSet::new(lines), ..BuiltinExpansion::default() }
+    }
+
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
     /// name written before it in the same file.
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
@@ -3686,7 +3777,7 @@ impl BuiltinExpansion {
                 // other argument: `write!(make(), "…")` may hold a macro call.
                 let first = first.as_ref().map(|first| self.expr(first, diags, failed, depth));
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
-                match expand_macro(path, *leading_colon, format.as_deref(), first.as_ref(), &args, tokens, expr.span, diags) {
+                match expand_macro(path, *leading_colon, format.as_deref(), first.as_ref(), &args, tokens, &self.cfg, expr.span, diags) {
                     Some(kind) => keep(kind),
                     None => {
                         *failed = true;
@@ -3700,9 +3791,10 @@ impl BuiltinExpansion {
                 Box::new(self.expr(left, diags, failed, depth)),
                 Box::new(self.expr(right, diags, failed, depth)),
             )),
-            ExprKind::Call { callee, callee_span, args } => keep(ExprKind::Call {
+            ExprKind::Call { callee, callee_span, type_args, args } => keep(ExprKind::Call {
                 callee: callee.clone(),
                 callee_span: *callee_span,
+                type_args: type_args.clone(),
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             }),
             // A closure's body is expanded like the block it is, and its
@@ -4103,6 +4195,7 @@ fn expand_macro(
     first: Option<&ExprTree>,
     args: &[ExprTree],
     tokens: &proc_macro2::TokenStream,
+    cfg: &CfgSet,
     span: Span,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
@@ -4123,6 +4216,35 @@ fn expand_macro(
         // `panic!("bad {}", code)` needs. A refusal already reported ends here.
         if diags.has_errors() || path[0] != "panic" {
             return None;
+        }
+    }
+    // `cfg!(predicate)` is a `bool` literal, decided before the program runs:
+    // rustc's expansion is `true` or `false` in place of the invocation, and a
+    // build script that picks a code path from `cfg!(target_pointer_width = "64")`
+    // needs that path chosen here rather than at run time. The predicate is read
+    // by the same [`cfg_expr`] a `#[cfg]` attribute goes through and decided
+    // against the same [`CfgSet`], so an item and an expression cannot disagree
+    // about one build.
+    //
+    // **A predicate this build cannot read is refused, never folded to `false`.**
+    // A wrong `false` silently compiles the other arm of the program, and the
+    // result is a binary that differs from rustc's without any diagnostic saying
+    // so; a refusal names the shape that is missing.
+    if !leading_colon && path.len() == 1 && path[0] == "cfg" {
+        let read = syn::parse2::<syn::Meta>(tokens.clone())
+            .map_err(|err| format!("`cfg!({tokens})` is not a predicate, because {err}"))
+            .and_then(|meta| cfg_expr(&meta));
+        match read {
+            Ok(predicate) => return Some(ExprKind::Bool(cfg.holds(&predicate))),
+            Err(reason) => {
+                refuse(
+                    diags,
+                    format!(
+                        "`cfg!({tokens})` is a predicate this build cannot evaluate ({reason}): it is refused rather than folded to `false`, because a wrong `false` compiles the other arm of the program"
+                    ),
+                );
+                return None;
+            }
         }
     }
     // The compile-time literal macros. `env!` is how a `cargo:rustc-env` value

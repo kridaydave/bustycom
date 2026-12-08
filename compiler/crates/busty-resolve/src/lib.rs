@@ -1515,14 +1515,20 @@ impl Resolution {
                 Some(Ty::Ptr(store.intern_pointee(mapped)))
             }
             // A reference to a parameter is the reference its argument names — and
-            // an argument this build has no reference to (a number, a bool) is not
+            // an argument this build has no reference to (a slice, a `str`) is not
             // a reference at all, which is what makes the instantiation impossible
             // rather than silently wrong.
+            //
+            // A number and a `bool` *are* referenceable here, as [`Ty::PrimRef`]:
+            // `mem::swap(&mut x, &mut y)` instantiates at `u64` and the call is a
+            // load and a store of that scalar, so dropping this case made every
+            // `&mut T` generic item unusable for the type a program is most likely
+            // to pass it.
             Ty::ParamRef { index, mutable } => match args.get(index as usize).copied()? {
                 Ty::Adt(def) => Some(Ty::Ref { def, mutable }),
                 Ty::App(id) => Some(Ty::AppRef { app: id, mutable }),
                 Ty::Param(index) => Some(Ty::ParamRef { index, mutable }),
-                _ => None,
+                other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable }),
             },
             // `fn(T) -> T` under an instantiation is a different signature, so it
             // is substituted inside and interned as its own row. A closure and a

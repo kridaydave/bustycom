@@ -63,6 +63,118 @@ use crate::Status;
 /// to keep.
 const CORE_PRELUDE: &str = r#"
 pub mod core {
+    /// `core::mem`: the leaves that read, write and forget a value's bytes.
+    ///
+    /// Three of these are source and two are not. `size_of` and
+    /// `size_of_val` answer a question only the instantiation knows — the size of
+    /// the `T` it was built with — and `swap`, `replace` and `take` move bytes
+    /// with no Rust expression for the move, so those are `loop {}` markers whose
+    /// names the backend matches, like every other intrinsic in the prelude.
+    /// `forget` is a marker too, and the marker is an empty emission on purpose:
+    /// the value left its scope by being passed here.
+    pub mod mem {
+        pub fn size_of<T>() -> usize {
+            __busty_size_of::<T>()
+        }
+
+        pub fn size_of_val<T>(value: &T) -> usize {
+            __busty_size_of_val(value)
+        }
+
+        pub fn align_of<T>() -> usize {
+            __busty_align_of::<T>()
+        }
+
+        pub fn swap<T>(a: &mut T, b: &mut T) {
+            __busty_swap(a, b)
+        }
+
+        pub fn replace<T>(dest: &mut T, src: T) -> T {
+            __busty_replace(dest, src)
+        }
+
+        pub fn take<T>(dest: &mut T) -> T {
+            __busty_take(dest)
+        }
+
+        pub fn forget<T>(value: T) {
+            __busty_forget(value)
+        }
+
+        /// `mem::drop` runs the destructor a scope's end would have run. The value
+        /// moves into `__busty_release`, which is where this build emits it: an
+        /// empty body would drop it as a live local of *this* frame, one call too
+        /// late for the caller to have given it up.
+        pub fn drop<T>(value: T) {
+            __busty_release(value)
+        }
+
+        /// A slot a value is written into after the slot itself exists, which is
+        /// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
+        /// program owns and has not written yet.
+        ///
+        /// The field is a plain `T` because this build has no union and no
+        /// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
+        /// field out. Nothing here suppresses a drop that rustc would too — this
+        /// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
+        /// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
+        /// does not. `compiler/corpus/README.md` names that divergence; no case
+        /// depends on it.
+        pub struct MaybeUninit<T> {
+            value: T,
+        }
+
+        impl<T> MaybeUninit<T> {
+            pub fn uninit() -> Self {
+                __busty_uninit()
+            }
+
+            pub fn write(&mut self, value: T) {
+                self.value = value;
+            }
+
+            pub fn assume_init(self) -> T {
+                self.value
+            }
+        }
+
+        fn __busty_size_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_size_of_val<T>(value: &T) -> usize {
+            loop {}
+        }
+
+        fn __busty_align_of<T>() -> usize {
+            loop {}
+        }
+
+        fn __busty_swap<T>(a: &mut T, b: &mut T) {
+            loop {}
+        }
+
+        fn __busty_replace<T>(dest: &mut T, src: T) -> T {
+            loop {}
+        }
+
+        fn __busty_take<T>(dest: &mut T) -> T {
+            loop {}
+        }
+
+        fn __busty_forget<T>(value: T) {
+            loop {}
+        }
+
+        fn __busty_release<T>(value: T) {
+            loop {}
+        }
+
+        fn __busty_uninit<T>() -> T {
+            loop {}
+        }
+    }
+
     pub mod fmt {
         // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
         // the generic `Result`, so a `std::io::Result` — a differently-declared
@@ -586,8 +698,12 @@ impl Session {
                 symbol_prefix(inv),
             )),
             linker: Box::new(CcLinker),
-            frontend: Box::new(busty_syntax::SynFrontend::new(&inv.cfgs)),
-            expansion: Box::new(busty_syntax::BuiltinExpansion::for_target(&inv.cfgs)),
+            // The cfgs are `--print cfg`'s list rather than `--cfg` alone: the
+            // build a program's `#[cfg]` and `cfg!` are decided against has to be
+            // the build a build script was told about, or a crate gated on
+            // `proc_macro` sees the item in one and not the other.
+            frontend: Box::new(busty_syntax::SynFrontend::from_lines(&inv.cfg_lines())),
+            expansion: Box::new(busty_syntax::BuiltinExpansion::from_lines(&inv.cfg_lines())),
             error_format_hint: ErrorFormat::Human,
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
@@ -1106,6 +1222,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             &mut s.diags,
             inv.lints,
             &refused_consts,
+            &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
         );
         let Some(mut checked) = checked else {
             return finish(s, inv, input_path.as_deref());
@@ -1211,6 +1328,12 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // An instantiation is a def of its own, so its symbol is its own too.
         let prefix = symbol_prefix(inv);
         let builtin = resolution.builtin_adts();
+        // The type arguments every instantiation this compilation has built was
+        // made with, by def. An intrinsic is emitted at its call site, and
+        // `size_of::<T>()` reads the type it was instantiated at here: one
+        // signature, two sizes.
+        let instance_args: Vec<(busty_store::DefId, Vec<Ty>)> =
+            resolution.instances.iter().map(|row| (row.def, row.args.clone())).collect();
         // Every declared type's `Drop::drop`, keyed by the def this crate may ask
         // for: an instantiation's glue is its template's method.
         let drops: Vec<(busty_store::DefId, busty_store::DefId)> = resolution
@@ -1239,6 +1362,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             builtin: &builtin,
             drops: &drops,
             externs: &resolution.extern_symbols,
+            instance_args: &instance_args,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -1275,6 +1399,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 builtin: &builtin,
                 drops: &drops,
                 externs: &resolution.extern_symbols,
+                instance_args: &instance_args,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
                 Some(object) => {
@@ -2132,7 +2257,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
         return false;
     }
     let Some(mut macros) = crate::macros::ProcMacros::open(inv, diags) else { return false };
-    let cfg = busty_syntax::CfgSet::for_target(&inv.cfgs);
+    let cfg = busty_syntax::CfgSet::new(&inv.cfg_lines());
     let mut expanded = 0usize;
     while let Some(Pending { derives, input, depth }) = worklist.pop_front() {
         for derive in derives {
@@ -3582,18 +3707,149 @@ mod tests {
     /// imported anything at all.
     #[test]
     fn the_core_floor_resolves_a_module_and_refuses_an_item() {
-        let path = write_crate("use core::mem;\nuse core::{ptr, hint};\nuse std::env;\npub fn f() -> u8 { 1 }\n");
+        let path = write_crate(
+            "use core::mem;\nuse core::mem::{size_of, size_of_val, align_of, swap, replace, take, forget, MaybeUninit};\nuse core::{ptr, hint};\nuse std::env;\npub fn f() -> u8 { 1 }\n",
+        );
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        let path = write_crate("use core::mem::MaybeUninit;\npub fn f() -> u8 { 1 }\n");
+        // `core::mem` is a module with items now, so a name it does not ship is
+        // the ordinary unresolved import rustc reports rather than the "this build
+        // still owes the crate" refusal an empty floor module gives: the crate said
+        // `use core::mem::discriminant`, and there is no such item.
+        let path = write_crate("use core::mem::discriminant;\npub fn f() -> u8 { 1 }\n");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNRESOLVED_IMPORT), "{}", first.message);
+        assert!(first.message.contains("core::mem::discriminant"), "{}", first.message);
+    }
+
+    /// `cfg!(…)` is a `bool` literal, decided before the program runs — a build
+    /// script that picks a code path from `cfg!(target_pointer_width = "64")` needs
+    /// that path chosen here rather than at run time. It is decided from the *same*
+    /// table `#[cfg]` is, so the two cannot disagree about one build, and a
+    /// predicate this build cannot evaluate is refused rather than folded to
+    /// `false`: a wrong `false` compiles the other arm of the program in silence.
+    #[test]
+    fn a_cfg_bang_is_folded_from_the_table_an_attribute_is_judged_by() {
+        let source = concat!(
+            "#[cfg(target_pointer_width = \"64\")]\n",
+            "fn word() -> u8 { 64 }\n",
+            "#[cfg(target_pointer_width = \"32\")]\n",
+            "fn word() -> u8 { 32 }\n",
+            "pub fn wide() -> u8 { word() }\n",
+            "pub fn folded() -> bool { cfg!(all(unix, not(windows))) }\n",
+            "pub fn unanswered() -> bool { cfg!(target_os) }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        // The same predicate as a feature the invocation sets: the item appears and
+        // the expression follows it in the same build, which is the property a
+        // build script depends on.
+        let source = concat!(
+            "pub fn gated() -> bool { cfg!(feature = \"fast\") }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata --cfg feature=\"fast\"");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        // A predicate with no answer here is refused at the invocation that wrote
+        // it, not folded.
+        for (source, named) in [
+            ("pub fn f() -> bool { cfg!(foo = 1) }\n", "cannot evaluate"),
+            ("pub fn f() -> bool { cfg!(not(a, b)) }\n", "cannot evaluate"),
+            ("pub fn f() -> bool { cfg!(version = \"1.60\") }\n", "version"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// Three rules that keep `core::mem` from answering something it cannot know:
+    /// `size_of` and `align_of` are the backend's own numbers, a built-in
+    /// constructor has no instantiation for written type arguments to settle, and
+    /// `take`'s rule is the prelude's `take` — not a crate's function that happens
+    /// to share its name.
+    #[test]
+    fn a_mem_surface_answers_from_the_backends_own_numbers() {
+        let source = concat!(
+            "use core::mem;\n",
+            "enum Shape { Dot, Line(u64) }\n",
+            "pub fn sizes() -> usize { mem::size_of::<Shape>() + mem::align_of::<u64>() }\n",
+            // A crate's own `take<T>` is its own: the prelude's rule is keyed on the
+            // prelude's definition, so this compiles as it does under rustc.
+            "fn take<T>(slot: &mut T) -> u64 { 1 }\n",
+            "pub fn mine() -> u64 { let mut v = 7u64; take(&mut v) }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        // A written type argument on a built-in constructor is refused by name
+        // rather than dropped: rustc computes the same program and rejects it.
+        for source in [
+            "pub fn f() -> Option<u8> { Some::<u64>(3u8) }\n",
+            "pub fn f() -> u8 { Vec::new::<u64>().len() as u8 }\n",
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
+            assert!(first.message.contains("explicit type arguments"), "{source}: {}", first.message);
+        }
+    }
+
+    /// `core::mem` is a surface a crate calls, and the two facts that make it
+    /// trustworthy are that every name exists and that the one call whose answer
+    /// this build cannot give exactly — `take`, which rustc fills with
+    /// `T::default()` and this build fills with zeros — is refused by name for a
+    /// pointee whose default is not zeros.
+    #[test]
+    fn core_mem_is_a_surface_and_take_is_refused_where_zeros_are_not_default() {
+        let source = concat!(
+            "use core::mem;\n",
+            "use core::mem::MaybeUninit;\n",
+            "struct Pair { small: u8, large: u64 }\n",
+            "pub fn sizes() -> usize { mem::size_of::<u64>() + mem::size_of::<[u8; 24]>() + mem::size_of::<Pair>() }\n",
+            "pub fn measured(v: &u64) -> usize { mem::size_of_val(v) }\n",
+            "pub fn swapped(a: &mut u64, b: &mut u64) { mem::swap(a, b) }\n",
+            "pub fn replaced(dest: &mut u64, v: u64) -> u64 { mem::replace(dest, v) }\n",
+            "pub fn emptied(dest: &mut u64) -> u64 { mem::take(dest) }\n",
+            "pub fn forgotten(b: Box<u64>) { mem::forget(b) }\n",
+            "pub fn slot() -> MaybeUninit<[u8; 4]> { MaybeUninit::uninit() }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        let source = concat!(
+            "use core::mem;\n",
+            "struct Counter { n: u64 }\n",
+            "pub fn emptied(dest: &mut Counter) -> Counter { mem::take(dest) }\n",
+        );
+        let path = write_crate(source);
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
         assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
-        assert!(first.message.contains("core::mem::MaybeUninit"), "{}", first.message);
+        assert!(first.message.contains("core::mem::take` of `Counter`"), "{}", first.message);
     }
 
     /// A published crate's root opens with its own header, and the attributes in

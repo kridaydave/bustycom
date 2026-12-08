@@ -90,9 +90,20 @@ pub struct CodegenItem<'a> {
     /// dependency exported each under. A symbol cannot be derived here: it was
     /// chosen when the dependency was compiled, from that crate's own def ids.
     pub externs: &'a [(DefId, String)],
+    /// The type arguments each instantiation was built with, by the instantiated
+    /// def. A crate intrinsic is emitted at its call site, so the size of a `T`
+    /// is not a number a signature can carry — `size_of::<[u8; 24]>` and
+    /// `size_of::<u8>` have the same shape — and the argument the instantiation
+    /// recorded is where the type is written down.
+    pub instance_args: &'a [(DefId, Vec<Ty>)],
 }
 
 impl<'a> CodegenItem<'a> {
+    /// The type arguments an instantiation was built with, when the def is one.
+    fn instance_types(&self, def: DefId) -> Option<&[Ty]> {
+        self.instance_args.iter().find(|(id, _)| *id == def).map(|(_, args)| args.as_slice())
+    }
+
     /// The intrinsic name a callee was declared with, when it is one.
     fn intrinsic(&self, def: DefId) -> Option<&str> {
         self.intrinsics.iter().find(|(id, _)| *id == def).map(|(_, name)| name.as_str())
@@ -2341,58 +2352,18 @@ fn member_llvm(item: &CodegenItem<'_>, ty: Ty) -> String {
     }
 }
 
-/// How much a type's storage has to be aligned: what an atomic instruction requires
-/// and what a field store is written with. An aggregate is as aligned as its most
-/// aligned member, which is how LLVM lays one out.
+/// How much a type's storage has to be aligned: what an atomic instruction
+/// requires and what a field store is written with. The layout itself lives in
+/// `busty_store`, so a program's `core::mem::size_of` and this backend cannot
+/// disagree about one type.
 fn align_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    match ty {
-        Ty::Bool => 1,
-        Ty::Int(int) => (int.bits() / 8).max(1) as u64,
-        Ty::Float(busty_store::FloatTy::F32) => 4,
-        Ty::Float(busty_store::FloatTy::F64) => 8,
-        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Slice { .. } | Ty::Closure(_) => 8,
-        Ty::Array { elem, .. } => align_of(item, elem.ty()),
-        Ty::Adt(def) => match item.layout(def) {
-            Some(layout) => layout.members().iter().map(|member| align_of(item, *member)).max().unwrap_or(1),
-            None => 8,
-        },
-        _ => 8,
-    }
+    busty_store::align_of(ty, item.layouts)
 }
 
-/// How many bytes a type's storage takes, laid out as LLVM lays out an unpacked
-/// struct: each member aligned, the whole rounded up to its own alignment.
+/// How many bytes a type's storage takes: [`busty_store::size_of`], for the same
+/// reason.
 fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
-    match ty {
-        Ty::Bool => 1,
-        Ty::Int(int) => (int.bits() / 8).max(1) as u64,
-        Ty::Float(busty_store::FloatTy::F32) => 4,
-        Ty::Float(busty_store::FloatTy::F64) => 8,
-        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) => 8,
-        Ty::Slice { .. } | Ty::Closure(_) | Ty::Str => 16,
-        Ty::Array { elem, len } => size_of(item, elem.ty()) * len,
-        Ty::Adt(def) => match item.layout(def) {
-            Some(layout) => {
-                let mut offset = 0u64;
-                let mut align = 1u64;
-                for member in layout.members() {
-                    let member_align = align_of(item, member);
-                    align = align.max(member_align);
-                    offset = offset.next_multiple_of(member_align) + size_of(item, member);
-                }
-                // An enum's tag, and an empty struct's single byte, are what the
-                // layout's own declaration adds: `%adtN = type { i32, … }`.
-                let tag = u64::from(layout.has_tag) * 4;
-                let total = if tag > 0 { tag.next_multiple_of(align.max(4)) + offset } else { offset };
-                match total {
-                    0 => 0,
-                    other => other.next_multiple_of(align.max(1)),
-                }
-            }
-            None => 8,
-        },
-        _ => 8,
-    }
+    busty_store::size_of(ty, item.layouts)
 }
 
 /// How far into an `Arc`'s allocation the strong count sits: past the value, at
@@ -2425,6 +2396,29 @@ fn arc_value_ty(item: &CodegenItem<'_>, ty: Ty) -> Ty {
 /// call already computed. They are here rather than in the prelude because an
 /// atomic load, an allocation and a reference count are not things this language
 /// can say.
+/// What a reference or a pointer points at, when this build can name it: the
+/// pointee a `size_of_val`, a `swap` or a `replace` writes through.
+fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
+    match ty {
+        Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+        Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } | Ty::OptRef { elem, .. } => Some(elem.ty()),
+        Ty::Ptr(row) => item.pointees.get(row as usize).copied(),
+        Ty::Box(row) => item.pointees.get(row as usize).copied(),
+        _ => None,
+    }
+}
+
+/// The LLVM type and alignment a load or a store of `ty` is written with, and
+/// `None` for a value with no bytes: an `i8`-less `void` is not a type LLVM will
+/// load, and a zero-sized value has nothing to move.
+fn sized_llvm(item: &CodegenItem<'_>, ty: Ty) -> Option<(String, u64)> {
+    let text = item.llvm(ty);
+    match text.as_str() {
+        "void" => None,
+        _ => Some((text, align_of(item, ty))),
+    }
+}
+
 fn intrinsic_call(
     item: &CodegenItem<'_>,
     name: &str,
@@ -2575,11 +2569,23 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{same} = icmp eq ptr %{a}, %{b}\n"));
             store_result(ir, "i1", &format!("%{same}"));
         }
-        // Dropping an `Arc` is one step off the count, and the block goes when the
-        // count reaches zero. A value that is not an `Arc` owns no allocation here
-        // and has nothing to release.
+        // `core::mem::drop`: the value was moved here and nothing else will release
+        // it, so this is where its destructor runs. Two things release: the glue a
+        // scope's end would have run (a `Box`, an array, a struct or an enum with
+        // its own `Drop`), and an `Arc`'s reference count, which is not a `Drop`
+        // impl here but the one allocation this build counts.
         "__busty_release" => {
             let value_ty = param(0);
+            if needs_glue(item, value_ty) {
+                let (value, _) = argument(0, temps, ir)?;
+                let text = item.llvm(value_ty);
+                if size_of(item, value_ty) > 0 {
+                    let slot = temps.next();
+                    ir.push_str(&format!("  %{slot} = alloca {text}, align {}\n", align_of(item, value_ty)));
+                    ir.push_str(&format!("  store {text} {value}, ptr %{slot}\n"));
+                    emit_drop(item, value_ty, format!("%{slot}"), temps, ir)?;
+                }
+            }
             let Ty::Adt(adt) = value_ty else { return Ok(()) };
             if item.builtin_kind(adt) != Some(busty_store::BuiltinKind::Arc) {
                 return Ok(());
@@ -2707,6 +2713,105 @@ fn intrinsic_call(
             ir.push_str(&format!("  store i1 true, ptr %{flag}\n"));
             if name == "__busty_once_lock_init" {
                 store_result(ir, "ptr", &format!("%{fresh}"));
+            }
+        }
+        // `core::mem`. Every arm below is a load or a store of the value the
+        // call already named: this build has no unions, no `ManuallyDrop` and no
+        // provenance, so "move the bytes" is the instruction the operation means,
+        // and a type with no bytes emits nothing at all.
+        "__busty_size_of" => {
+            // The type argument is the whole of the answer: `size_of::<[u8; 24]>`
+            // and `size_of::<u8>` have one signature and two sizes, so the
+            // question is answered from the instantiation that recorded it.
+            let ty = item
+                .instance_types(def)
+                .and_then(|args| args.first().copied())
+                .ok_or_else(|| "`size_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            store_result(ir, "i64", &size_of(item, ty).to_string());
+        }
+        "__busty_align_of" => {
+            // Same instantiation, the other half of a type's layout: the number a
+            // buffer is aligned by, which is what `align_of::<T>()` asks for.
+            let ty = item
+                .instance_types(def)
+                .and_then(|args| args.first().copied())
+                .ok_or_else(|| "`align_of` was called with no type argument: the instantiation and the call disagree".to_owned())?;
+            store_result(ir, "i64", &align_of(item, ty).to_string());
+        }
+        "__busty_size_of_val" => {
+            // The parameter is `&T`, and this build's `&T` is always a reference to
+            // a *sized* type: a slice and a `str` have no pointee type here, so the
+            // type checker never hands this arm one. That is rustc's `size_of_val`
+            // on every sized type and a refusal, not a wrong number, on the rest.
+            let (_, ty) = argument(0, temps, ir)?;
+            let Some(pointee) = pointee_of(item, ty) else {
+                return Err(format!(
+                    "`size_of_val` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree",
+                    ty.name()
+                ));
+            };
+            store_result(ir, "i64", &size_of(item, pointee).to_string());
+        }
+        "__busty_swap" => {
+            let (a, a_ty) = argument(0, temps, ir)?;
+            let (b, _) = argument(1, temps, ir)?;
+            let Some(payload) = pointee_of(item, a_ty) else {
+                return Err(format!(
+                    "`swap` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree",
+                    a_ty.name()
+                ));
+            };
+            if let Some((text, align)) = sized_llvm(item, payload) {
+                let hold_a = temps.next();
+                let hold_b = temps.next();
+                ir.push_str(&format!("  %{hold_a} = load {text}, ptr {a}, align {align}\n"));
+                ir.push_str(&format!("  %{hold_b} = load {text}, ptr {b}, align {align}\n"));
+                ir.push_str(&format!("  store {text} %{hold_b}, ptr {a}, align {align}\n"));
+                ir.push_str(&format!("  store {text} %{hold_a}, ptr {b}, align {align}\n"));
+            }
+        }
+        "__busty_replace" | "__busty_take" => {
+            let (dest, dest_ty) = argument(0, temps, ir)?;
+            let Some(payload) = pointee_of(item, dest_ty) else {
+                return Err(format!(
+                    "`{name}` was handed `{}`, which is not a reference: the prelude's declaration and this call disagree",
+                    dest_ty.name()
+                ));
+            };
+            if let Some((text, align)) = sized_llvm(item, payload) {
+                let old = temps.next();
+                ir.push_str(&format!("  %{old} = load {text}, ptr {dest}, align {align}\n"));
+                match name {
+                    // The caller's value goes in where the old one was, and the
+                    // old one is the answer: a swap with a temporary that never
+                    // exists.
+                    "__busty_replace" => {
+                        let (value, _) = argument(1, temps, ir)?;
+                        ir.push_str(&format!("  store {text} {value}, ptr {dest}, align {align}\n"));
+                    }
+                    // `take` leaves the destination as `uninit()` does, so the two
+                    // agree about what an empty slot holds.
+                    _ => {
+                        ir.push_str(&format!("  store {text} zeroinitializer, ptr {dest}, align {align}\n"));
+                    }
+                }
+                store_result(ir, &text, &format!("%{old}"));
+            }
+        }
+        // `forget` hands the value over and nothing releases it: the call emits
+        // no instruction at all, which is the point. This build's drop glue runs
+        // where a value leaves its scope, and the value was moved out of that
+        // scope into this call.
+        "__busty_forget" => {}
+        // `MaybeUninit::uninit()` writes zero bytes. rustc leaves the storage as
+        // it found it; nothing may read those bytes before writing them either
+        // way, so the two are the same program to every program that is not
+        // already relying on undefined behaviour.
+        "__busty_uninit" => {
+            if let Some(sig) = sig.as_ref() {
+                if let Some((text, _)) = sized_llvm(item, sig.ret) {
+                    ir.push_str(&format!("  store {text} zeroinitializer, ptr %l{}\n", dest.0));
+                }
             }
         }
         // `unwrap` on an `Err` is a panic rustc would print; this build unwinds
@@ -3428,58 +3533,15 @@ fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
 }
 
 /// The size and alignment of a type as this backend lays it out: the non-packed
-/// struct layout LLVM gives every `%adtN` here, since the allocator's byte count
-/// is this number and a byte short is a heap overflow.
+/// struct layout LLVM gives every `%adtN` here, since the allocator's byte count is
+/// this number and a byte short is a heap overflow.
+///
+/// The table itself lives in `busty_store`, because `core::mem::size_of` is a
+/// program asking the same question and two tables had already drifted apart: this
+/// one said an enum's tag was counted once and `size_of` counted it twice, so a
+/// program that printed `size_of::<E>()` read a number the backend never used.
 fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
-    match ty {
-        Ty::Bool => (1, 1),
-        Ty::Char => (4, 4),
-        Ty::Int(int) => {
-            let bytes = u64::from(int.bits() / 8);
-            (bytes, bytes)
-        }
-        Ty::Float(FloatTy::F32) => (4, 4),
-        Ty::Float(_) => (8, 8),
-        Ty::Unit | Ty::Never => (0, 1),
-        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_) | Ty::Box(_) => (8, 8),
-        Ty::RawPtr { .. } | Ty::PrimRef { .. } => (8, 8),
-        Ty::OptRef { .. } => (16, 8),
-        Ty::Slice { .. } => (16, 8),
-        Ty::Slice { .. } | Ty::Str => (16, 8),
-        Ty::Vec { .. } => (24, 8),
-        Ty::String => (24, 8),
-        Ty::Array { elem, len } => {
-            let (size, align) = ty_shape(item, elem.ty());
-            (size.saturating_mul(len), align.max(1))
-        }
-        Ty::Option { elem } => {
-            let (size, align) = ty_shape(item, elem.ty());
-            let align = align.max(1);
-            let at = align_up(1, align);
-            (align_up(at + size, align), align)
-        }
-        Ty::Adt(def) => match item.layout(def) {
-            None => (0, 1),
-            Some(layout) if layout.is_zst() => (0, 1),
-            Some(layout) => {
-                let mut size = 0u64;
-                let mut align = 1u64;
-                // `members()` carries the tag itself for an enum, so it is laid out
-                // here exactly as it is declared, once.
-                for member in layout.members() {
-                    let (member_size, member_align) = ty_shape(item, member);
-                    align = align.max(member_align.max(1));
-                    size = align_up(size, member_align.max(1)) + member_size;
-                }
-                (align_up(size, align), align)
-            }
-        },
-        // Every open type is gone by codegen; a body that reaches here with one is
-        // refused before a module is written.
-        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::ParamRef { .. } | Ty::GenRef { .. } | Ty::AppRef { .. } => {
-            (8, 8)
-        }
-    }
+    (busty_store::size_of(ty, item.layouts), busty_store::align_of(ty, item.layouts))
 }
 
 fn align_up(value: u64, align: u64) -> u64 {
@@ -4797,6 +4859,7 @@ mod tests {
             builtin: &[],
             drops: &[],
             externs: &[],
+            instance_args: &[],
         }
     }
 
@@ -4885,7 +4948,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -4904,7 +4967,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -4925,7 +4988,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -4953,7 +5016,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[], instance_args: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
