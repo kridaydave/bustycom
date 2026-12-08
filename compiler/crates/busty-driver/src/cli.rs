@@ -334,6 +334,14 @@ impl Invocation {
         // The same table a `#[cfg]` is evaluated against, so `--print cfg` and the
         // compiler's own reading of a predicate cannot describe two builds.
         let mut out = busty_syntax::host_cfg_lines();
+        // `-C debug-assertions=off` is the release profile's flag, and rustc answers
+        // `cfg!(debug_assertions)` with it *unset*. The table carried the key
+        // unconditionally, so a release build folded it true and took the debug arm
+        // of the program — the wrong-answer failure `cfg!` exists to avoid, in the
+        // one direction a `#[cfg]` had already been living with.
+        if !self.codegen.debug_assertions {
+            out.retain(|line| line != "debug_assertions");
+        }
         // rustc sets this only for a `--crate-type proc-macro` build, and cargo's
         // probe asks for one; a bin build that reported it would tell a build
         // script something rustc would not.

@@ -1140,6 +1140,17 @@ pub struct ParamName {
     pub span: Span,
 }
 
+/// Whether `T::default()` and a zeroed `T` are the same value: the types whose
+/// empty value is all bits zero. `core::mem::take` writes the empty value, so this
+/// is the set of pointees it can be called on and still agree with rustc.
+fn zero_is_default(ty: Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) => true,
+        Ty::Array { elem, .. } => zero_is_default(elem.ty()),
+        _ => false,
+    }
+}
+
 struct Checker<'a> {
     store: &'a mut Store,
     res: &'a mut Resolution,
@@ -1159,6 +1170,10 @@ struct Checker<'a> {
     self_ty: Option<Ty>,
     /// The clone def whose body this is, which is what names its parameters.
     owner: DefId,
+    /// The synthesised prelude files: `core`'s floor and the `std` surface. A name
+    /// in one of them is the standard library's, which is what tells a rule about
+    /// `core::mem::take` apart from a crate's own function of that name.
+    prelude: Vec<busty_span::FileId>,
     /// Whose generic parameters a written type resolves against: this body's own
     /// item, or — for a closure body — the item the closure was written in. A shim
     /// has no parameters of its own, and `let y: T = t;` inside a closure written in
@@ -1261,7 +1276,7 @@ pub fn check_item_const(
 ) -> bool {
     let Some(item) = res.value_item(def) else { return true };
     let (name, module, ty, span) = (item.name.clone(), item.module, item.ty, item.span);
-    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None);
+    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None, Vec::new());
     checker.preset_const(&name, 0, span);
     !checker.diags.has_errors()
 }
@@ -1332,6 +1347,7 @@ pub fn check_body(
     diags: &mut Diags,
     lints: busty_diag::Lints,
     refused_consts: &[DefId],
+    prelude: &[busty_span::FileId],
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -1412,7 +1428,7 @@ pub fn check_body(
     }
 
     let module = res.module_of(row.owner);
-    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty);
+    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
     // A constant the item pass refused is already reported: reading it here is
     // the same error, so it stays silent.
     checker.failed_consts.extend_from_slice(refused_consts);
@@ -1567,6 +1583,7 @@ impl<'a> Checker<'a> {
         ret: Ty,
         subst: Vec<Ty>,
         self_ty: Option<Ty>,
+        prelude: Vec<busty_span::FileId>,
     ) -> Self {
         Checker {
             store,
@@ -1579,6 +1596,7 @@ impl<'a> Checker<'a> {
             self_ty,
             owner,
             param_owner: owner,
+            prelude,
             written_params: Vec::new(),
             generic: Vec::new(),
             vars: Vec::new(),
@@ -1705,6 +1723,14 @@ impl<'a> Checker<'a> {
                 let pointee = match other {
                     Ty::Ref { def, mutable: mutability } if mutability == mutable => Ty::Adt(def),
                     Ty::AppRef { app, mutable: mutability } if mutability == mutable => Ty::App(app),
+                    // A reference to a number is what `mem::swap(&mut x, &mut y)`
+                    // hands a `&mut T`: the pointee is the number, not the
+                    // reference, so `T` settles on it and the instantiation is
+                    // `swap::<u64>`. A slice and a `str` have no pointee type of
+                    // their own here, so a `&mut T` written for one stays open and
+                    // the call is refused rather than instantiated wrongly.
+                    Ty::PrimRef { elem, mutable: mutability } if mutability == mutable => elem.ty(),
+                    Ty::Ptr(row) => *self.store.pointees.get(row as usize)?,
                     _ => return None,
                 };
                 match self.generic[var as usize].0 {
@@ -3077,9 +3103,30 @@ impl<'a> Checker<'a> {
         &mut self,
         callee: &[String],
         callee_span: Span,
+        type_args: &[TySrc],
         args: &[ExprTree],
         span: Span,
     ) -> Result<TExpr, ()> {
+        // A turbofish names the instantiation of a function item, which is the
+        // one shape this build checks it against. A constructor, an associated
+        // function and a call through a value have their own instantiation rules,
+        // so a written one there is refused by name rather than handed over and
+        // ignored.
+        let type_args_ok = |checker: &mut Self, at: Span| -> bool {
+            if type_args.is_empty() {
+                return true;
+            }
+            let written = type_args.iter().map(TySrc::describe).collect::<Vec<_>>().join(", ");
+            checker.diags.error(
+                Code::UNSUPPORTED,
+                at,
+                format!(
+                    "`{}` is called with explicit type arguments ({written}), and this build settles type arguments only for a function item",
+                    callee.join("::")
+                ),
+            );
+            false
+        };
         // A name bound to a value is called through that value: a closure, a
         // function pointer, or a function item held in a local. A name bound to no
         // local is resolved as an item path below, which is what keeps `f(…)` for a
@@ -3089,6 +3136,9 @@ impl<'a> Checker<'a> {
                 let callee_expr = ExprTree { span: callee_span, kind: ExprKind::Path { segments: callee.to_vec(), span: callee_span } };
                 // The callee is checked here rather than through `check_expr`, so a
                 // local that is both a value and a type name still calls its value.
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
                 return self.check_value_call(&callee_expr, args, span);
             }
         }
@@ -3106,6 +3156,9 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 };
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
                 return self.check_assoc_on(self_ty, "Self", item, callee_span, args, span);
             }
             // `T::method(…)` where `T` is a generic parameter: the parameter stands
@@ -3113,10 +3166,16 @@ impl<'a> Checker<'a> {
             // through it like any other type's.
             if qualifier.len() == 1 {
                 if let Some(ty) = self.param_ty(&qualifier[0]) {
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, span);
                 }
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
                 if let Some(variant) = self.variant_of(def, item) {
                     return self.check_variant_ctor(def, Vec::new(), variant, args, span);
                 }
@@ -3134,6 +3193,9 @@ impl<'a> Checker<'a> {
                     // where a function of that name exists, the call is that
                     // function's, exactly as the bare spelling does it.
                     Some((AdtKind::Struct, true)) => {
+                        if !type_args_ok(self, callee_span) {
+                            return Err(());
+                        }
                         return self.check_variant_ctor(def, Vec::new(), 0, args, span);
                     }
                     Some((AdtKind::Struct, false)) => {
@@ -3179,8 +3241,8 @@ impl<'a> Checker<'a> {
                     refusal(self.diags, callee_span, &format!("calling `{}`, which is not a function", callee.join("::")));
                     return Err(());
                 };
-                let checked = self.check_args(&sig, args, span, &[])?;
-                return Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst: Vec::new(), args: checked } });
+                let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
+                return Ok(TExpr { ty: shape.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } });
             }
             // A path that names a private type is that type's privacy error, not
             // "cannot find value": rustc reports the constructor of a private tuple
@@ -3220,6 +3282,9 @@ impl<'a> Checker<'a> {
             // no fields (`struct P(); P()`), while `struct P;` is a value that
             // cannot be called.
             if adt.kind == AdtKind::Struct && adt.variants[0].tuple {
+                if !type_args_ok(self, callee_span) {
+                    return Err(());
+                }
                 return self.check_variant_ctor(def, Vec::new(), 0, args, span);
             }
             // A braced struct or an enum is not a constructor, so `x()` may still be
@@ -3267,7 +3332,7 @@ impl<'a> Checker<'a> {
             refusal(self.diags, callee_span, &format!("calling `{callee}`, which is not a function"));
             return Err(());
         };
-        let (sig, checked, inst) = self.bind_generics(&sig, def, args, span)?;
+        let (sig, checked, inst) = self.bind_generics(&sig, def, type_args, args, span)?;
         Ok(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
     }
 
@@ -3275,14 +3340,143 @@ impl<'a> Checker<'a> {
     /// per parameter, substituted into the signature the arguments are checked
     /// against, so `fn twice<T>(x: T) -> T` unifies T with the argument's type — and
     /// with the type the caller's expectation asks of the result.
+    /// A call's generic arguments, settled, and the rule a settled one has to
+    /// keep. The two are one function so no call site can instantiate an
+    /// intrinsic without judging it.
     fn bind_generics(
         &mut self,
         sig: &FnSig,
         def: DefId,
+        written: &[TySrc],
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
+        let settled = self.bind_generics_inner(sig, def, written, args, span)?;
+        if !self.judge_intrinsic_call(def, &settled.0, span) {
+            return Err(());
+        }
+        Ok(settled)
+    }
+
+    /// Whether a call is one of the constructors this build reads itself rather
+    /// than resolving to an item: `Some`, `Ok`/`Err`, `String::new`/`from`, and a
+    /// `Vec`, `HashMap` or `Box` constructor. Each is shadowed by a crate's own
+    /// declaration of the same name, which is why each test is "no item of that
+    /// name exists here".
+    fn is_builtin_ctor(&mut self, callee: &[String]) -> bool {
+        let declared = |checker: &mut Self, name: &str| checker.res.lookup_value(checker.store, checker.module, name).is_some();
+        match callee {
+            [name] if matches!(name.as_str(), "Some" | "None" | "Ok" | "Err") => {
+                let name = name.clone();
+                !declared(self, &name)
+            }
+            [qualifier, item] => match qualifier.as_str() {
+                "String" => {
+                    let declared_type = self.res.lookup_type(self.store, self.module, "String").is_some();
+                    !declared_type && matches!(item.as_str(), "new" | "from")
+                }
+                "Vec" => matches!(item.as_str(), "new" | "with_capacity"),
+                "Box" => item == "new",
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The rules an intrinsic's *instantiation* has to keep, which a signature
+    /// cannot state here: `core::mem::take` is rustc's
+    /// `replace(dest, T::default())`, and this build has no `Default` to call — it
+    /// writes zeros. Those are the same value for a number, a `bool`, a `char` and
+    /// an array of them, and they are not for a struct or an enum whose own
+    /// `Default` is something else, so that is the line the call is accepted on.
+    fn judge_intrinsic_call(&mut self, def: DefId, shape: &FnSig, span: Span) -> bool {
+        let name = self.store.def_name(def).unwrap_or_default();
+        // The prelude's own `take<T>` — the one whose body is the intrinsic — and
+        // not a formatter's `take(&mut self)` and not a crate's own `fn take<T>`.
+        // The file says which library a def belongs to, the name says which
+        // function, and one generic parameter says it is the `mem` one. Judged here
+        // rather than at the intrinsic it expands to, because this is the call the
+        // program wrote and the span that names it.
+        let in_prelude = self.store.defs.get(def as usize).is_some_and(|row| self.prelude.contains(&row.file));
+        if name != "take" || !in_prelude || self.res.params(def).len() != 1 {
+            return true;
+        }
+        let Some(first) = shape.params.first().copied() else { return true };
+        // A `&mut T` this build spells another way stays open here: the call is
+        // then refused (or settled) elsewhere, and `take` has nothing to say.
+        let Some(pointee) = self.reference_pointee(first) else { return true };
+        if zero_is_default(pointee) {
+            return true;
+        }
+        let shown = self.shown(pointee);
+        self.diags.error(
+            Code::UNSUPPORTED,
+            span,
+            format!(
+                "`core::mem::take` of `{shown}`: this build fills the destination with zeros rather than calling `T::default()`, and only a number, a `bool`, a `char` and an array of them have zeros for their default — `core::mem::replace` writes the value you choose instead"
+            ),
+        );
+        false
+    }
+
+    /// What a reference names, with an open generic argument read through the
+    /// variable it was settled on: the pointee a call's instantiation is judged by.
+    fn reference_pointee(&self, ty: Ty) -> Option<Ty> {
+        match self.representative(ty) {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty()),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::GenRef { var, .. } => self
+                .generic
+                .get(var as usize)
+                .and_then(|(bound, _)| *bound)
+                .map(|bound| self.representative(bound)),
+            _ => None,
+        }
+    }
+
+    fn bind_generics_inner(
+        &mut self,
+        sig: &FnSig,
+        def: DefId,
+        written: &[TySrc],
         args: &[ExprTree],
         span: Span,
     ) -> Result<(FnSig, Vec<TExpr>, Vec<Ty>), ()> {
         let params = self.res.params(def).to_vec();
+        if !written.is_empty() {
+            // A turbofish names every parameter itself: rustc's E0107 is the
+            // arity, and an instantiation from the source is used as written
+            // rather than inferred from the arguments.
+            if written.len() != params.len() {
+                self.diags.error(
+                    Code::GENERIC_ARGS,
+                    span,
+                    format!(
+                        "this function takes {} type argument{} but {} {} supplied",
+                        params.len(),
+                        if params.len() == 1 { "" } else { "s" },
+                        written.len(),
+                        if written.len() == 1 { "was" } else { "were" }
+                    ),
+                );
+                return Err(());
+            }
+            let mut inst = Vec::with_capacity(written.len());
+            for src in written {
+                match self.ty_of(src, span) {
+                    Some(ty) => inst.push(ty),
+                    None => return Err(()),
+                }
+            }
+            let mut shape = FnSig { params: Vec::with_capacity(sig.params.len()), ret: sig.ret };
+            for param in &sig.params {
+                shape.params.push(self.res.subst_shape(&mut *self.store, *param, &inst));
+            }
+            shape.ret = self.res.subst_shape(&mut *self.store, sig.ret, &inst);
+            let checked = self.check_args(&shape, args, span, &[])?;
+            return Ok((shape, checked, inst));
+        }
         if params.is_empty() {
             let checked = self.check_args(sig, args, span, &[])?;
             return Ok((sig.clone(), checked, Vec::new()));
@@ -5934,6 +6128,7 @@ impl<'a> Checker<'a> {
             subst: self.subst.clone(),
             self_ty: self.self_ty,
             owner: shim,
+            prelude: self.prelude.clone(),
             param_owner: self.param_owner,
             written_params: written.clone(),
             generic: outer_generic,
@@ -8341,7 +8536,23 @@ impl<'a> Checker<'a> {
             self.unsafe_depth -= 1;
             return checked;
         }
-        if let ExprKind::Call { callee, callee_span, args } = &expr.kind {
+        if let ExprKind::Call { callee, callee_span, type_args, args } = &expr.kind {
+            // A built-in constructor has no item whose instantiation the written
+            // arguments could settle, so they are refused by name rather than
+            // dropped: `Some::<u64>(3u8)` and `Vec::new::<u64>()` compiled here and
+            // are `E0308`/`E0107` under rustc, which is a program built from an
+            // answer this compiler invented.
+            if !type_args.is_empty() && self.is_builtin_ctor(callee) {
+                self.diags.error(
+                    Code::UNSUPPORTED,
+                    *callee_span,
+                    format!(
+                        "`{}` with explicit type arguments (`::<…>`) is not implemented in this build: a built-in constructor is read at the expected type, so it has no instantiation for them to settle",
+                        callee.join("::")
+                    ),
+                );
+                return Err(());
+            }
             // `Some(value)` is the built-in option's constructor: it is not an
             // item, so it is read here, at the expected type.
             if callee.len() == 1 && callee[0] == "Some" && self.res.lookup_value(self.store, self.module, "Some").is_none() {
@@ -8381,12 +8592,12 @@ impl<'a> Checker<'a> {
             // `Box::new(x)` is the language's allocation, not a call to a declared
             // item: the type `Box` names is a pointee row, so its constructor is
             // recognised here rather than resolved as a path.
-            if callee.len() == 2 && callee[0] == "Box" && callee[1] == "new" {
+            if callee.len() == 2 && callee[0] == "Box" && callee[1] == "new" && type_args.is_empty() {
                 let call = self.check_box_new(args, span, expected, *callee_span)?;
                 let ty = self.expect(span, call.ty, expected)?;
                 return Ok(TExpr { ty, ..call });
             }
-            let call = self.check_call(callee, *callee_span, args, span)?;
+            let call = self.check_call(callee, *callee_span, type_args, args, span)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }

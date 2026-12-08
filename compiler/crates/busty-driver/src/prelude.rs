@@ -39,6 +39,8 @@ pub mod std {
     pub use crate::core::fmt;
 
     pub mod mem {
+        /// `drop` releases the value the way a scope's end would: this build emits
+        /// that glue where the call is, so the moved argument is not released twice.
         pub fn drop<T>(value: T) {
             __busty_release(value)
         }

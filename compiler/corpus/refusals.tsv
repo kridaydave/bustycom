@@ -171,3 +171,5 @@ hashmap_owned_value.rs	BUSTY002	a value that owns a buffer
 iter_mut_item.rs	BUSTY002	`iter_mut`
 enumerate_item.rs	BUSTY002	`enumerate`
 next_not_mut.rs	E0596	cannot borrow `over` as mutable
+cfg_unreadable_predicate.rs	BUSTY002	is a predicate this build cannot evaluate
+mem_take_of_struct.rs	BUSTY002	`core::mem::take` of `Counter`

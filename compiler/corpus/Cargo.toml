@@ -155,3 +155,11 @@ path = "src/bin/sync_mutex.rs"
 [[bin]]
 name = "sync_oncelock"
 path = "src/bin/sync_oncelock.rs"
+
+[[bin]]
+name = "mem_ops"
+path = "src/bin/mem_ops.rs"
+
+[[bin]]
+name = "cfg_macro"
+path = "src/bin/cfg_macro.rs"

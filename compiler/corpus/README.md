@@ -72,6 +72,9 @@ comparison. Neither is a discovery.
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
 | `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
+>>>>>>> 3c31d556c (Answer the review round: one layout table, a drop that drops, and no invented instantiations)
+| `mem_ops` | `core::mem`: `size_of` on a scalar, a `char`, a struct, an array, a `Vec`, a `String`, an enum with a payload and an `Option`; `align_of` on a scalar and an array; `size_of_val` on a borrow; `swap` on two scalars and on two structs; `replace` on a scalar and a struct; `take` on a scalar; `forget` on a `Box`; `drop` on a value with its own `Drop` impl; and `MaybeUninit` through `uninit`, `write` and `assume_init`. Every number is compared with rustc's, so the program is a claim that this build's layout and rustc's agree on these shapes |
+| `cfg_macro` | `cfg!(…)` folded at compile time: the target's pointer width and OS, `unix` and `windows`, `all`/`any`/`not`, a key written without a value, the same predicate deciding an item's `#[cfg]` and an `if` at run time, and `debug_assertions` |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -1028,6 +1031,52 @@ because they are runtime behaviour this layer deliberately does not implement:
     an item is a copy a write would not reach the sequence through, the second
     because a pair is a tuple, which this build has no type for. `zip`, `flat_map`,
     `fold`, `any`, `all`, `find` and `position` are not implemented.
+- **`cfg!` is decided from this compiler's own table, not from rustc's release.**
+  It is folded against the same `CfgSet` a `#[cfg]` attribute is judged by, so an
+  item and an expression cannot disagree about one build, and the set is
+  `--print cfg`'s list rather than `--cfg` alone — a crate gated on `proc_macro`
+  sees what a build script was told. A key the table does not carry folds to
+  `false`, which is what rustc answers for a cfg that is not set. Three predicates
+  are *refused* rather than folded (`BUSTY002`, `refusals/cfg_unreadable_predicate.rs`):
+  one whose value is not a string or a name (`cfg!(foo = 1)`, where rustc says
+  `E0539`), one whose shape is not `all`/`any`/`not`, and `version = "…"`, which
+  asks which reference compiler is compiling this — a question a build cannot
+  answer about itself and one rustc gates behind a nightly feature (`E0658`).
+  Folding a wrong `false` there would compile the other arm of a program rustc
+  never builds, which is the one failure a compile-time predicate must not have.
+- **A struct's size is this build's field order, not rustc's.** `size_of` agrees with
+  rustc for every scalar, array, `Vec`, `String`, reference, `Option` and enum the
+  corpus names — an enum is an `i32` tag beside every variant's payload on both
+  sides of this build now that the tag is counted once — but `repr(Rust)` lets rustc
+  **reorder** a struct's fields, and this build lays them out in the order they are
+  written: `struct Tight { a: u8, b: u64, c: u8 }` is 16 bytes under rustc and 24
+  here. Fields still read correctly through their own offsets; the number is what
+  differs, so no case asks for a size whose order the two compilers disagree about.
+  `size_of_val` takes `&T` for a *sized* `T` only: a `&str` or a `&[u8]` argument
+  is `E0308`, because an unsized pointee has no type in this build and a slice's
+  length lives in its fat pointer rather than in `T`.
+- **`drop` runs a value's destructor; nothing else is released implicitly.** A
+  `Drop` impl, a `Box`, an array and an `Arc`'s count are released by the glue a
+  scope's end runs, and `core::mem::drop(value)` runs that same glue where the call
+  is. A `Vec`'s buffer and a `String`'s are the allocator's and are not tracked.
+- **`take` writes zeros where rustc writes `T::default()`.** This build has no
+  `Default` to call, so `take` fills the destination with zeros — the same value for
+  a number, a `bool`, a `char` and an array of them, and not the same for a struct or
+  an enum whose own `Default` is something else. Those are refused by name
+  (`BUSTY002`, `refusals/mem_take_of_struct.rs`) rather than filled with a value
+  their type does not call default; `replace` is the call that writes what you
+  choose. `MaybeUninit` follows the same rule: `uninit()` writes zeros, and it does
+  not suppress a drop the way rustc's `ManuallyDrop` inside it does — a
+  `MaybeUninit<Box<T>>` that is dropped releases its payload here and does not under
+  rustc. `assume_init` is a safe call in this build, because `unsafe` is a scope
+  this compiler does not police; the `unsafe { … }` that rustc requires compiles
+  unchanged.
+- **A call's type arguments are read on the function, not on a type in the path.**
+  `mem::size_of::<[u8; 24]>()` and `f::<u64>(x)` are how a program names an
+  instantiation it cannot infer, and both work. `MaybeUninit::<[u8; 4]>::uninit()`
+  is refused by name (`BUSTY002`) with the spelling that works — the type on the
+  binding — because the argument list sits on a *type* in the middle of the path,
+  and this build settles type arguments for the function at its end.
 
 ## Adding a case
 
