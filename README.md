@@ -181,16 +181,16 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 253 cases, 238 pass, 15 are refusals and 0 fail. The 238 passes are of two kinds: 161
+asks for. Of 253 cases, 239 pass, 14 are refusals and 0 fail. The 239 passes are of two kinds: 162
 are programs that wrote the bytes rustc's binary wrote, and 77 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 238 cases passing and 253 cases in the corpus; the corpus cannot shrink, and the floor
+floor is 239 cases passing and 253 cases in the corpus; the corpus cannot shrink, and the floor
 rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
 | arrays | 20 | 19 | 1 | 0 |
-| crate | 74 | 68 | 6 | 0 |
+| crate | 74 | 69 | 5 | 0 |
 | errors | 23 | 23 | 0 | 0 |
 | expr | 26 | 25 | 1 | 0 |
 | fmt | 10 | 9 | 1 | 0 |
@@ -199,9 +199,9 @@ rises on the commit that implements more of the language.
 | slice | 11 | 10 | 1 | 0 |
 | unsafe | 8 | 8 | 0 | 0 |
 | vec | 17 | 16 | 1 | 0 |
-| **total** | **253** | **238** | **15** | **0** |
+| **total** | **253** | **239** | **14** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `62ebae33327784af`, 253 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `966b94b7ac334331`, 253 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against

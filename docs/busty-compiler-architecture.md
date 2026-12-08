@@ -683,8 +683,9 @@ Three properties of that set are the design, not style:
 The shape this section was written for is a crate that links and exits with a code
 the shell can read. That sketch is kept below because it is what the phase list
 was argued against — and it is **not** what the workspace compiles: the build
-refuses a crate-level attribute, an `unsafe fn` and an `extern` function by name,
-so this exact program stops at the first of them. What exists instead is the
+refuses a header attribute that decides what the file means (`#![no_main]` here), an
+`unsafe fn` and an `extern` function by name, so this exact program stops at the
+first of them. What exists instead is the
 second slice's exit criterion, `fn main() { println!("hello"); }`, which reaches
 an executable without any sysroot metadata; the last paragraph of this section
 says what that path covers.
@@ -711,8 +712,9 @@ def and a body in the store, an object from one module in one context, and `cc`
 linking it. The sketch above would exercise the same path plus MIR for a constant
 return, and would deliberately touch **no sysroot metadata**, which is what keeps
 it small: `#![no_std]` means the first slice does not need `busty-meta`'s reader to
-work. It is not built; the attribute on its first line is the first thing the
-build refuses.
+work. It is not built; `#![no_std]` on its first line is accepted (this build's
+prelude is present either way, so there is nothing to remove) and the program stops
+at `#![no_main]` on the next line.
 
 The second slice is the one that matters, and its exit criterion is
 `println!("hello")` on stdout. As built, it reaches stdout without the rest of
