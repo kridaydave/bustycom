@@ -181,16 +181,17 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 240 cases, 222 pass, 18 are refusals and 0 fail. The 222 passes are of two kinds: 147
-are programs that wrote the bytes rustc's binary wrote, and 75 are invalid programs both compilers
-refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 222 cases passing and 240 cases in the corpus; the corpus cannot shrink, and the floor
-rises on the commit that implements more of the language.
+asks for. Of 240 cases, 223 pass, 17 are refusals and 0 fail. Of the 223 passes, 222 are of the two
+kinds that count — 147 programs that wrote the bytes rustc's binary wrote and 75 invalid programs
+both compilers refused with the same code — and 1 is a refusal the compiler has outgrown, which
+counts as a pass and fails the gate until it is promoted. The floor is 223 cases passing and 240
+cases in the corpus; the corpus cannot shrink, and the floor rises on the commit that implements
+more of the language.
 
 | category | cases | passed | refused | failed |
 |---|---:|---:|---:|---:|
 | arrays | 20 | 19 | 1 | 0 |
-| crate | 74 | 68 | 6 | 0 |
+| crate | 74 | 69 | 5 | 0 |
 | errors | 23 | 23 | 0 | 0 |
 | expr | 26 | 24 | 2 | 0 |
 | fmt | 10 | 9 | 1 | 0 |
@@ -198,7 +199,7 @@ rises on the commit that implements more of the language.
 | macros | 34 | 32 | 2 | 0 |
 | slice | 8 | 7 | 1 | 0 |
 | vec | 17 | 16 | 1 | 0 |
-| **total** | **240** | **222** | **18** | **0** |
+| **total** | **240** | **223** | **17** | **0** |
 
 The corpus is `conformance/corpus` at sha256 `7e9ee26cdfca5af2`, 240 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then

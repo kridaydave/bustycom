@@ -428,9 +428,10 @@ because they are runtime behaviour this layer deliberately does not implement:
   under `BUSTY002` rather than resolved wrongly: a glob import (`use path::*`),
   importing an enum variant (`use E::V`), a name imported from another crate
   (`use std::fmt;` — this build reads no crate's metadata), `pub(in path)`,
-  `#[path]`/`#[cfg]` on a `mod` — any attribute on a `mod` or on a `use`, and any
-  non-doc inner attribute of a crate root — an inner attribute in a module file, and
-  a macro path that starts with `::` (`::println!("x")`, which rustc answers with
+  `#[path]`/`#[cfg]` on a `mod` — any attribute on a `mod` or on a `use`, a header
+  attribute that decides what the file means (`#![cfg(…)`, `#![cfg_attr(…)`,
+  `#![no_main]`, and any path this build has not classified) in a crate root or in a
+  module file, and a macro path that starts with `::` (`::println!("x")`, which rustc answers with
   `E0433` because it names an external crate). An import from another crate is
   refused by name when it is written `use std::fmt;`; written as a global path
   (`use ::std::fmt;`) it is an unresolved import, `E0432`, because the global path
@@ -445,6 +446,16 @@ because they are runtime behaviour this layer deliberately does not implement:
   and not a count: seventy modules beside the root build, a chain of 65 files builds
   and a 66th file in the chain is refused, and a chain wrapped in one inline `mod`
   per file builds at 33 files and is refused at 34.
+
+  A header attribute that decides nothing is accepted, and the build says so out
+  loud on stderr rather than dropping it: `#![allow(…)` and its lint-level
+  siblings (this build has no lint levels), `#![doc(…)` (documentation), and
+  `#![feature(…)` (no gating). `#![no_std]` is the one that diverges in the
+  permissive direction: this build's prelude is present in every crate — `Vec`,
+  `String` and `println!` are builtins here, not `std` items — so there is nothing
+  for it to remove and a `no_std` program that reaches for one of them compiles
+  here where rustc answers `E0433`. It is accepted and warned about for that
+  reason, not honoured.
   `crates/busty-driver/tests/module_depth.rs` builds each of those four facts, so the
   bound cannot move silently.
 - **The file surface, and where it stops.** `std` is not read from a sysroot here:
