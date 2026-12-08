@@ -38,22 +38,20 @@ PAGE = os.path.join(ROOT, "README.md")
 PIPELINE = os.path.join(ROOT, "compiler", "crates", "busty-driver", "src", "pipeline.rs")
 
 
-def prelude_counts():
-    """The `core::fmt` prelude's rows, read from the driver's own constants.
+def prelude_count(artifact, name):
+    """One of the prelude's own row counts, read from the artifact that recorded it.
 
-    The prelude is parsed beside every crate root, so each subject's store grows
-    by these amounts before its own program is lowered. Reading them here instead
-    of writing the numbers a second time is what keeps this test about the intent
-    that produced the artifact rather than about a stale copy of it.
+    Every crate is parsed with two synthesised sources beside its root — the
+    `core::fmt` floor and the std surface — so a raw store count on every row is a
+    number about the library. `PhaseStamps` sets those rows aside and records them
+    as `prelude_rows` beside the reading, which is what this reads: the intent that
+    produced the artifact, not a constant someone has to keep in step with the
+    prelude's size.
     """
-    with open(PIPELINE) as f:
-        source = f.read()
-    counts = {}
-    for name in ("PRELUDE_DEFS", "PRELUDE_BODIES", "PRELUDE_HIR"):
-        found = re.search(r"const %s: u32 = (\d+);" % name, source)
-        assert found, "%s is not a constant in pipeline.rs" % name
-        counts[name] = int(found.group(1))
-    return counts
+    rows = artifact.get("prelude_rows")
+    assert rows, "the artifact records no prelude_rows: the split is missing"
+    assert name in rows, "prelude_rows carries %s" % name
+    return rows[name]
 
 
 # `busty_driver::PHASE_ORDER`, spelled out: the artifact is compared against the
@@ -147,16 +145,12 @@ class SliceBlockTest(unittest.TestCase):
         for stamp in artifact["stamps"]:
             self.assertGreater(stamp["vm_hwm_kb"], 0, "%s stamped no peak resident set" % stamp["phase"])
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
-        prelude = prelude_counts()
         lowered = artifact["stamps"][PHASES.index("lower")]
         self.assertEqual(
-            (lowered["defs"], lowered["bodies"]),
-            (12 + prelude["PRELUDE_DEFS"], 8 + prelude["PRELUDE_BODIES"]),
-            "twelve defs over nine items and three methods, and eight bodies, plus the prelude",
+            (lowered["defs"], lowered["bodies"]), (12, 8),
+            "twelve defs over nine items and three methods, and eight bodies",
         )
-        self.assertGreater(
-            lowered["hir"], 4 + prelude["PRELUDE_HIR"], "its statements are HIR rows too, on top of the prelude's"
-        )
+        self.assertGreater(lowered["hir"], 4, "its statements are HIR rows too")
 
     def test_the_two_artifacts_are_two_runs_of_two_programs(self):
         with open(ARTIFACT) as f:
@@ -232,19 +226,21 @@ class SliceBlockTest(unittest.TestCase):
             self.assertGreater(stamp["vm_rss_kb"], 0, "%s stamped no resident set" % stamp["phase"])
         self.assertEqual(artifact["stamps"][0]["defs"], 0, "nothing is lowered at the parse boundary")
         self.assertEqual(artifact["stamps"][0]["hir"], 0, "and no HIR row either")
-        prelude = prelude_counts()
         lowered = artifact["stamps"][PHASES.index("lower")]
         self.assertEqual(
-            (lowered["defs"], lowered["bodies"]),
-            (1 + prelude["PRELUDE_DEFS"], 1 + prelude["PRELUDE_BODIES"]),
-            "the slice is one def and one body, plus the prelude every crate carries",
+            (lowered["defs"], lowered["bodies"]), (1, 1),
+            "the slice is one def and one body; the prelude's rows are set aside",
         )
         # The item row plus its statement row: two HIR nodes, which is what the
         # intent test must see or it cannot see the store grow at all.
-        own_hir = 2 + prelude["PRELUDE_HIR"]
-        self.assertEqual(lowered["hir"], own_hir, "the item and its statement are two HIR rows, plus the prelude")
+        self.assertEqual(lowered["hir"], 2, "the item and its statement are two HIR rows")
         for stamp in artifact["stamps"][PHASES.index("lower"):]:
-            self.assertEqual(stamp["hir"], own_hir, "%s lost a HIR row" % stamp["phase"])
+            self.assertEqual(stamp["hir"], 2, "%s lost a HIR row" % stamp["phase"])
+        # The prelude is declarations: its defs and HIR rows are real and its bodies
+        # are not, because the item pass skips them and no program can call one.
+        self.assertGreater(prelude_count(artifact, "defs"), 1, "the prelude's own defs")
+        self.assertGreater(prelude_count(artifact, "hir"), 1, "the prelude's own HIR rows")
+        self.assertEqual(prelude_count(artifact, "bodies"), 0, "the prelude's bodies are never lowered")
 
     def test_an_artifact_override_is_the_file_the_check_reads(self):
         """`--artifact name=PATH` names one subject's file, and it is read.

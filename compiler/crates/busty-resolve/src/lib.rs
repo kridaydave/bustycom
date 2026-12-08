@@ -618,7 +618,16 @@ impl Resolution {
             }
             _ => {}
         }
-        let _ = store;
+        // `std` is the crate's own prelude, spliced in at the root, and rustc's
+        // `std` is reachable from every module because it is an extern crate. A
+        // path whose first name is `std` therefore starts at the root wherever it
+        // is written, unless a module here declares a `std` of its own — which
+        // shadows it, exactly as a user's module shadows nothing else rustc has.
+        if consumed == 0 && segments[0] == "std" && self.child(store, module, "std").is_none() {
+            if self.child(store, CRATE_ROOT, "std").is_some() {
+                module = CRATE_ROOT;
+            }
+        }
         Ok((module, consumed))
     }
 
@@ -1981,6 +1990,20 @@ fn resolve_leaf(
     }
     let mut written: Vec<String> = path.to_vec();
     written.push(last.clone());
+    // A name under `std` that this build does not declare: the library here is the
+    // prelude's own (`io`, `fs`, `str`, `result`, `option`), and rustc would
+    // resolve the rest from a sysroot this build reads nothing of. Refused by name
+    // rather than reported unresolved, which would claim rustc refuses a program
+    // it accepts.
+    if written.len() > 1 && written[0] == "std" {
+        return Err(PathError {
+            code: Code::UNSUPPORTED,
+            message: format!(
+                "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                written.join("::")
+            ),
+        });
+    }
     Err(PathError { code: Code::UNRESOLVED_IMPORT, message: format!("unresolved import `{}`", written.join("::")) })
 }
 
@@ -2039,6 +2062,21 @@ fn leaf_modules(
                 });
             }
             None => {
+                // A name under `std` that this build does not declare: the
+                // library's surface here is the prelude's own (`io`, `fs`, `str`,
+                // `result`, `option`), and rustc would resolve the rest from a
+                // sysroot this build reads nothing of. Refused by name rather than
+                // reported unresolved, which would claim rustc refuses a program it
+                // accepts.
+                if written.len() > 1 && written[0] == "std" {
+                    return Err(PathError {
+                        code: Code::UNSUPPORTED,
+                        message: format!(
+                            "a `std` path this build does not declare is not implemented in this build: `{}` (the prelude declares `std::io`, `std::fs`, `std::str`, `std::result` and `std::option`)",
+                            written.join("::")
+                        ),
+                    });
+                }
                 return Err(PathError {
                     code: Code::UNRESOLVED_IMPORT,
                     message: format!("unresolved import `{}`", written.join("::")),
@@ -2179,7 +2217,7 @@ fn bind_item(
             // every one of them, as rustc does.
             let mut namespaces: Vec<Namespace> = Vec::new();
             match kind_of(store, def) {
-                def_kind::STRUCT | def_kind::ENUM => namespaces.push(Namespace::Type),
+                def_kind::STRUCT | def_kind::ENUM | def_kind::TRAIT => namespaces.push(Namespace::Type),
                 def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
                 _ => {}
             }
@@ -2796,6 +2834,14 @@ fn ty_of(
                 None
             }
         },
+        TySrc::Str => {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the size for values of type `str` cannot be known at compilation time: {what} needs `&str`"),
+            );
+            None
+        }
         TySrc::Named(name) => {
             if let Some(index) = scope.params.iter().position(|param| &param.name == name) {
                 return Some(Ty::Param(index as u32));
@@ -2970,11 +3016,15 @@ fn ty_of(
                 }
             }
         }
-        // `&str` is the slice of bytes the string is, which is the type this
-        // compiler already has for `&[u8]`: a pointer and a length over UTF-8
-        // bytes, which is what rustc's `&str` is too.
-        TySrc::Ref { mutable, of } if matches!(**of, TySrc::Str) => {
-            Some(Ty::Slice { elem: ElemTy::Int(busty_store::IntTy::U8), mutable: *mutable })
+        // `&str` is a value of two words — a pointer and a length — and not a
+        // reference to a sized pointee, so it is its own type. A `&mut str` is
+        // refused: nothing here can write one.
+        TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
+            Some(Ty::Str)
+        }
+        TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => {
+            refusal(diags, span, "a `&mut str`");
+            None
         }
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),

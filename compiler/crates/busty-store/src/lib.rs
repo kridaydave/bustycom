@@ -99,29 +99,66 @@ pub mod def_kind {
     /// A `mod` item: one row for the module itself, whose items are rows of their
     /// own with this module as the tree they hang in.
     pub const MOD: u8 = 7;
+    /// A `trait` declaration: a type-namespace name, so a `use` can import it.
+    pub const TRAIT: u8 = 8;
     /// A module-level `const` or `static`: a value with a declared type whose
     /// initialiser is expanded where it is read.
-    pub const CONST: u8 = 8;
+    pub const CONST: u8 = 9;
 }
 
-/// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
-/// against the budget's 87.3 B per body, which is the prototype's measured row
-/// for a body's *whole* data and not this header's size.
-#[derive(Clone, Debug, Default)]
-pub struct BodyData {
-    pub owner: DefId,
-    pub first_hir: HirId,
-    /// One past the body's last HIR row. The body's nodes are `first_hir..end_hir`
-    /// and are dropped together by [`Store::truncate`].
-    pub end_hir: HirId,
-    pub stmts: u32,
-}
-
-/// The methods of the shipped `core::fmt` floor that the compiler lowers itself.
-/// Everything else in that module is source; these are the leaves that touch
-/// memory or a file descriptor and cannot be written in the language yet.
+/// A standard-library routine this build declares but does not compile: its
+/// body is a stub, and a call to it is lowered to the kernel call it names.
+///
+/// The surface lives in the synthesised `std` prelude (see
+/// `compiler/crates/busty-driver/src/prelude.rs`), so a program spells
+/// `std::fs::read_dir` exactly as rustc's does; the id here is what tells the
+/// backend which of the operations below a def is. The numbering is part of the
+/// stored state a body's MIR carries, so a variant is appended, never reordered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Intrinsic {
+    /// `fs::metadata(path) -> Result<Metadata, Error>` — one `stat`.
+    FsMetadata,
+    /// `fs::create_dir_all(path) -> Result<(), Error>`.
+    FsCreateDirAll,
+    /// `fs::remove_file(path) -> Result<(), Error>` — one `unlink`.
+    FsRemoveFile,
+    /// `fs::write(path, contents) -> Result<(), Error>` — an open, the writes, a close.
+    FsWrite,
+    /// `fs::read_dir(path) -> Result<ReadDir, Error>` — one `opendir`.
+    FsReadDir,
+    /// `File::open(path) -> Result<File, Error>` — `O_RDONLY`.
+    FileOpen,
+    /// `File::create(path) -> Result<File, Error>` — `O_WRONLY|O_CREAT|O_TRUNC`.
+    FileCreate,
+    /// `File::read(&mut self, buf) -> Result<usize, Error>`.
+    FileRead,
+    /// `File::write(&mut self, buf) -> Result<usize, Error>`.
+    FileWrite,
+    /// `File::seek(&mut self, from) -> Result<u64, Error>` — one `lseek`.
+    FileSeek,
+    /// `Metadata::len(&self) -> u64`.
+    MetadataLen,
+    /// `Metadata::is_file(&self) -> bool`.
+    MetadataIsFile,
+    /// `Metadata::is_dir(&self) -> bool`.
+    MetadataIsDir,
+    /// `DirEntry::file_name(&self) -> &str`.
+    DirEntryFileName,
+    /// The `for` loop's own step: one `readdir`, wrapped as `Option<Result<DirEntry, Error>>`.
+    ReadDirNext,
+    /// `str::from_utf8(bytes) -> Result<&str, Utf8Error>`.
+    StrFromUtf8,
+    /// The kind of the last failed kernel call, from `errno`: the code an
+    /// `io::Error` carries.
+    OsErrorKind,
+    /// `io::Error::kind(&self) -> ErrorKind`: the kind code as the enum's tag.
+    ErrorKindOf,
+    /// `io::Utf8Error::valid_up_to(&self) -> usize`: its one field.
+    Utf8ValidUpTo,
+
+    // The `core::fmt` floor's leaves, appended after the kernel surface so no
+    // existing id moves. `core::fmt` is source except for these: they are what
+    // touches memory or a file descriptor.
     /// `Formatter::raw_open(kind) -> i64`: allocate a sink of kind 1 (stdout),
     /// 2 (stderr) or 0 (an in-memory buffer).
     Open,
@@ -157,7 +194,49 @@ pub enum Intrinsic {
 }
 
 impl Intrinsic {
-    /// The intrinsic a prelude method's name selects, or `None` for source.
+    /// The id a def row and a MIR callee carry.
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Intrinsic> {
+        Some(match code {
+            0 => Intrinsic::FsMetadata,
+            1 => Intrinsic::FsCreateDirAll,
+            2 => Intrinsic::FsRemoveFile,
+            3 => Intrinsic::FsWrite,
+            4 => Intrinsic::FsReadDir,
+            5 => Intrinsic::FileOpen,
+            6 => Intrinsic::FileCreate,
+            7 => Intrinsic::FileRead,
+            8 => Intrinsic::FileWrite,
+            9 => Intrinsic::FileSeek,
+            10 => Intrinsic::MetadataLen,
+            11 => Intrinsic::MetadataIsFile,
+            12 => Intrinsic::MetadataIsDir,
+            13 => Intrinsic::DirEntryFileName,
+            14 => Intrinsic::ReadDirNext,
+            15 => Intrinsic::StrFromUtf8,
+            16 => Intrinsic::OsErrorKind,
+            17 => Intrinsic::ErrorKindOf,
+            18 => Intrinsic::Utf8ValidUpTo,
+            19 => Intrinsic::Open,
+            20 => Intrinsic::Take,
+            21 => Intrinsic::Append,
+            22 => Intrinsic::Flush,
+            23 => Intrinsic::WriteStr,
+            24 => Intrinsic::WriteInt,
+            25 => Intrinsic::WriteUint,
+            26 => Intrinsic::WriteBool,
+            27 => Intrinsic::WriteStrDebug,
+            28 => Intrinsic::WriteString,
+            29 => Intrinsic::WriteStringDebug,
+            30 => Intrinsic::Exit,
+            _ => return None,
+        })
+    }
+
+    /// The intrinsic a `core::fmt` method's name selects, or `None` for source.
     pub fn of(method: &str) -> Option<Intrinsic> {
         Some(match method {
             "open" => Intrinsic::Open,
@@ -173,6 +252,45 @@ impl Intrinsic {
         })
     }
 }
+
+/// The standard-library types a later phase has to know by identity rather than
+/// by name: `?` must recognise a `Result`, a `for` loop a `ReadDir`, and codegen
+/// the `DirEntry` a directory read fills in.
+///
+/// Filled by the driver once the synthesised prelude is registered, which is why
+/// it is a table of resolved def ids and not a set of lookups by string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prelude {
+    pub result: DefId,
+    pub option: DefId,
+    pub file: DefId,
+    pub metadata: DefId,
+    pub dir_entry: DefId,
+    pub read_dir: DefId,
+    pub error: DefId,
+    pub error_kind: DefId,
+    pub seek_from: DefId,
+    pub utf8_error: DefId,
+    /// The variant indices of `Ok` and `Err` in `Result` and of `Some` in
+    /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
+    pub ok: u32,
+    pub err: u32,
+    pub some: u32,
+}
+
+/// A body row: its def, its HIR extent, and its statement count. Sixteen bytes,
+/// against the budget's 87.3 B per body, which is the prototype's measured row
+/// for a body's *whole* data and not this header's size.
+#[derive(Clone, Debug, Default)]
+pub struct BodyData {
+    pub owner: DefId,
+    pub first_hir: HirId,
+    /// One past the body's last HIR row. The body's nodes are `first_hir..end_hir`
+    /// and are dropped together by [`Store::truncate`].
+    pub end_hir: HirId,
+    pub stmts: u32,
+}
+
 
 
 /// The longest array this build will lay out: 65536 elements crash `llc` in X86
@@ -410,6 +528,11 @@ pub enum Ty {
     /// `&[T]` / `&mut [T]`: a pointer to the first element and a length, which is
     /// what `&arr` coerces to and what an index is bounds-checked against.
     Slice { elem: ElemTy, mutable: bool },
+    /// `&str`: a pointer to UTF-8 bytes and a length, the same two words a slice
+    /// is. `str` never appears bare — an unsized value has nothing to be a place
+    /// of — so this type is always the reference, and a `&mut str` is refused
+    /// rather than given a write it cannot carry.
+    Str,
     /// `Vec<T>`: a heap buffer, the number of live elements in it, and how many it
     /// has room for — three words in that order. The buffer is the allocator's,
     /// so a `Vec` is not `Copy`: giving one to something else moves it, and the
@@ -487,6 +610,7 @@ impl Ty {
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.name()),
             Ty::Slice { elem, mutable: false } => format!("&[{}]", elem.name()),
             Ty::Slice { elem, mutable: true } => format!("&mut [{}]", elem.name()),
+            Ty::Str => "&str".to_owned(),
             Ty::Vec { elem } => format!("Vec<{}>", elem.name()),
             Ty::Option { elem } => format!("Option<{}>", elem.name()),
             Ty::Param(_) => "{type parameter}".to_owned(),
@@ -824,6 +948,12 @@ pub struct Store {
     pub pointees: Vec<Ty>,
     /// Every `fn(..) -> ..` signature, by [`Ty::FnPtr`]'s index.
     pub fn_ptrs: Vec<FnSig>,
+    /// The prelude routines a call lowers to a kernel call, by the def the path
+    /// named. Filled by the driver right after registration and read by MIR
+    /// (which callee variant a call becomes) and codegen (which call it is).
+    pub intrinsics: Vec<(DefId, u8)>,
+    /// The prelude's own types, once registration has resolved them.
+    pub prelude: Option<Prelude>,
     strings: StringInterner,
 }
 
@@ -892,6 +1022,12 @@ impl Store {
     pub fn body_nodes(&self, body: BodyId) -> Option<&[HirNode]> {
         let row = self.bodies.get(body as usize)?;
         self.hir.get(row.first_hir as usize..row.end_hir as usize)
+    }
+
+    /// The [`Intrinsic`] a def names, or `None` for an item with a body of its own.
+    pub fn intrinsic(&self, def: DefId) -> Option<Intrinsic> {
+        let (_, code) = self.intrinsics.iter().find(|(id, _)| *id == def).copied()?;
+        Intrinsic::from_code(code)
     }
 
     /// One def's name, as lowering interned it.

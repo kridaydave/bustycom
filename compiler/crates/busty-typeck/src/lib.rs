@@ -172,11 +172,6 @@ pub enum TExprKind {
     Bool(bool),
     /// A `char` literal, by its scalar value.
     Char(u32),
-    /// A string literal: its bytes, as a `&str` this build spells `&[u8]`. MIR
-    /// puts the bytes in the module's string table and holds the fat pointer.
-    Str(String),
-    /// `()`, the unit value.
-    Unit,
     Local(LocalId),
     /// A place read through at least one projection (`p.x`, `self.inner.n`).
     Read { place: TPlace },
@@ -205,6 +200,14 @@ pub enum TExprKind {
     /// ends checked against the base's length at run time. A missing end is the
     /// base's own length.
     SliceRange { base: TPlace, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool, elem: ElemTy },
+    /// A string literal: its text, which the backend writes as one constant.
+    Str(String),
+    /// `()`, the unit value.
+    Unit,
+    /// `operand?`: the operand's `Ok` payload, or its `Err` returned from the
+    /// enclosing body. The error type is the body's own — this build has no
+    /// `From` conversion — and the checker is where that is enforced.
+    Try { operand: Box<TExpr>, ok: u32, err: u32 },
     /// `for var in start..end { body }`: the counter is a local, incremented at
     /// the head so a `continue` still steps it.
     ForRange { var: LocalId, start: Box<TExpr>, end: Box<TExpr>, inclusive: bool, body: TBlock },
@@ -212,6 +215,13 @@ pub enum TExprKind {
     /// element (a struct's binding, as rustc's is) rather than a copy of it (a
     /// scalar's, which a copy reads the same and which this build has no `&T` for).
     ForSlice { var: LocalId, slice: Box<TExpr>, by_ref: bool, body: TBlock },
+    /// `for var in read_dir(…)`. There is no `Iterator` trait in this build, so a
+    /// directory is the one non-sequence a `for` loop walks: the loop reads one
+    /// entry per turn through the `ReadDirNext` intrinsic and ends when it reports
+    /// the directory is finished. `result` is the `Result<DirEntry, Error>` the
+    /// binding holds, which the checker built because the backend cannot
+    /// instantiate a type.
+    ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
     /// A `Vec` where one is made: `Vec::new()` allocates nothing, and
     /// `Vec::with_capacity(n)` allocates room for exactly `n` elements. The element
     /// type is the annotation's, because neither form carries one of its own —
@@ -529,6 +539,8 @@ fn shift_expr(expr: &mut TExpr) {
             }
             args.iter_mut().for_each(shift_expr);
         }
+        TExprKind::Str(_) | TExprKind::Unit => {}
+        TExprKind::Try { operand, .. } => shift_expr(operand),
         TExprKind::Closure { captures, .. } => {
             for init in captures.iter_mut() {
                 shift_local(&mut init.local);
@@ -546,6 +558,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::Len(inner) => shift_expr(inner),
+        TExprKind::ForReadDir { iter, body, .. } => {
+            shift_expr(iter);
+            shift_block(body);
+        }
         TExprKind::MakeSlice { place, .. } => shift_place(place),
         TExprKind::SliceRange { base, start, end, .. } => {
             shift_place(base);
@@ -1580,6 +1596,17 @@ impl<'a> Checker<'a> {
                 // ask for a type, that type is the expression's answer: an annotated
                 // `let` stores what it declared, not `!`. (A struct field's operand is
                 // a separate, pre-existing defect: KRI-156.)
+                // A `&str` where a `&[u8]` is expected is the same two words, so it
+                // is accepted rather than refused: `core::fmt`'s `write_str` takes the
+                // bytes, and a literal is how source writes them.
+                if matches!(self.representative(ty), Ty::Str)
+                    && matches!(
+                        self.representative(expected),
+                        Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }
+                    )
+                {
+                    return Ok(self.representative(expected));
+                }
                 let diverges = matches!(self.representative(ty), Ty::Never);
                 let open = matches!(
                     self.representative(expected),
@@ -2040,6 +2067,13 @@ impl<'a> Checker<'a> {
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             TySrc::Unit => Some(Ty::Unit),
+            // `&str` is two words — a pointer and a length — and its own type, not
+            // a reference to a sized pointee. `&mut str` has no write here.
+            TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => Some(Ty::Str),
+            TySrc::Ref { mutable: true, of } if matches!(of.as_ref(), TySrc::Str) => {
+                refusal(self.diags, span, "a `&mut str`");
+                None
+            }
             TySrc::Int(int) => Some(Ty::Int(*int)),
             TySrc::Float(float) => Some(Ty::Float(*float)),
             TySrc::Bool => Some(Ty::Bool),
@@ -2840,6 +2874,12 @@ impl<'a> Checker<'a> {
                 );
                 Err(())
             }
+            // A `&str` is the same two words a `&[u8]` slice is, so it passes where
+            // a slice of bytes is wanted: `core::fmt`'s own `write_str` takes the
+            // bytes, and a literal is source's way of writing them.
+            (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, Ty::Str) => {
+                Ok(TExpr { ty: expected, ..found })
+            }
             _ => Ok(found),
         }
     }
@@ -3318,7 +3358,7 @@ impl<'a> Checker<'a> {
                 }
                 false => self.check_expr(receiver, None)?,
             };
-            if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. }) {
+            if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str) {
                 return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(receiver_expr)) });
             }
         }
@@ -3885,7 +3925,109 @@ impl<'a> Checker<'a> {
 
     /// `for x in … { … }`, over a range or over a slice. Both are lowered with the
     /// loop machinery `while` already uses; what is new is the step at the head
-    /// (a counter, or the next element) and that `continue` runs it.
+    /// `operand?`: the operand must be a `Result<T, E>` whose `E` is the enclosing
+    /// body's own error type, and the expression's type is `T`.
+    ///
+    /// rustc reaches this through the `Try` trait and converts the error with
+    /// `From`; this build has no trait impls for a std type, so the two error types
+    /// have to be the same one and a program that would have converted is refused
+    /// with the code rustc gives a `?` whose error does not convert.
+    fn check_try(&mut self, inner: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let operand = self.check_expr(inner, None)?;
+        let ty = self.representative(operand.ty);
+        let not_a_result = |diags: &mut Diags| {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the `?` operator can only be applied to a value of a type that implements `Try`: `{}` does not",
+                    ty.name()
+                ),
+            );
+        };
+        let Some(prelude) = self.store.prelude else {
+            refusal(self.diags, span, "the `?` operator in a crate compiled without the prelude");
+            return Err(());
+        };
+        let Some((template, args)) = self.res.decompose(ty) else {
+            not_a_result(self.diags);
+            return Err(());
+        };
+        if template == prelude.option {
+            // rustc propagates an `Option`'s `None` through the same operator,
+            // through `FromResidual`. This build has the one shape, so a program
+            // rustc accepts is refused by *name* rather than with the code that says
+            // `?` cannot be used at all.
+            refusal(self.diags, span, "the `?` operator on an `Option`");
+            return Err(());
+        }
+        if template != prelude.result || args.len() != 2 {
+            not_a_result(self.diags);
+            return Err(());
+        }
+        let (value_ty, error_ty) = (args[0], args[1]);
+        let ret = self.representative(self.ret);
+        let Some((ret_template, ret_args)) = self.res.decompose(ret) else {
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                "the `?` operator can only be used in a function that returns `Result`".to_owned(),
+            );
+            return Err(());
+        };
+        // The body's return type is a type with variants that is not this build's
+        // `Result` — an `Option`, say, which rustc propagates through the same
+        // operator. Refused by name: `E0277` here would say rustc refuses a program
+        // it compiles.
+        if ret_template != prelude.result || ret_args.len() != 2 {
+            refusal(self.diags, span, "the `?` operator in a body whose return type is not this build's `Result`");
+            return Err(());
+        }
+        // The error types are compared as types, not unified: an open variable on
+        // either side is a program whose error type the source has not written,
+        // which is the `From` conversion this build does not have.
+        if self.representative(error_ty) != self.representative(ret_args[1]) {
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the `?` operator could not convert the error: this build has no `From` impl, so the `Err` type must be the body's own (found `{}`, the body returns `{}`)",
+                    self.shown(error_ty),
+                    self.shown(ret_args[1])
+                ),
+            );
+            return Err(());
+        }
+        let ok = self.variant_index(prelude.result, "Ok").unwrap_or(0);
+        let err = self.variant_index(prelude.result, "Err").unwrap_or(1);
+        let kind = TExprKind::Try { operand: Box::new(operand), ok, err };
+        let ty = self.expect(span, value_ty, None)?;
+        Ok(TExpr { ty, span, kind })
+    }
+
+    /// What a `for` loop over `ty` binds, when `ty` is a `ReadDir`: the
+    /// `Result<DirEntry, Error>` its turns produce, and the two variant indices
+    /// that tell the two apart.
+    fn read_dir_result(&mut self, ty: Ty) -> Option<(Ty, u32, u32)> {
+        let prelude = self.store.prelude?;
+        let Ty::Adt(def) = ty else { return None };
+        if def != prelude.read_dir {
+            return None;
+        }
+        let args = [Ty::Adt(prelude.dir_entry), Ty::Adt(prelude.error)];
+        let result = Ty::Adt(self.res.instantiate(self.store, prelude.result, &args)?);
+        let ok = self.variant_index(prelude.result, "Ok")?;
+        let err = self.variant_index(prelude.result, "Err")?;
+        Some((result, ok, err))
+    }
+
+    /// The index of a variant in an enum, by name: the tag a `match` compares and
+    /// the backend writes.
+    fn variant_index(&self, def: DefId, name: &str) -> Option<u32> {
+        let adt = self.res.adt(def)?;
+        adt.variants.iter().position(|variant| variant.name == name).map(|index| index as u32)
+    }
+
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
@@ -3893,6 +4035,7 @@ impl<'a> Checker<'a> {
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
+        let mut before = self.move_flags();
         let mut kind = match &iter.kind {
             ExprKind::Range { start, end, inclusive } => {
                 let (Some(start), Some(end)) = (start, end) else {
@@ -3913,11 +4056,19 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 let slice = self.check_expr(iter, None)?;
+                if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
+                    // A directory is consumed by its loop, once: the iterator is
+                    // moved before the first turn rather than borrowed, so what the
+                    // back edge may not do is move something *after* that point.
+                    before = self.move_flags();
+                    let var = self.open_loop_binding(binding, result, span, false);
+                    let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+                    TExprKind::ForReadDir { var, iter: Box::new(slice), result, ok, err, body }
                 // `for x in v` over a vector by value: every element moves into the
                 // binding and the buffer goes back to the allocator when the loop
                 // ends. Reading `v` here is what moves it, so a later use of it is
                 // rustc's E0382.
-                if let Ty::Vec { elem } = self.representative(slice.ty) {
+                } else if let Ty::Vec { elem } = self.representative(slice.ty) {
                     let var = self.open_loop_binding(binding, elem.ty(), span, false);
                     TExprKind::ForVec { var, vec: Box::new(slice), body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 } else {
@@ -4001,9 +4152,10 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
         let checked = checked?;
         match &mut kind {
-            TExprKind::ForRange { body, .. } | TExprKind::ForSlice { body, .. } | TExprKind::ForVec { body, .. } => {
-                *body = checked
-            }
+            TExprKind::ForRange { body, .. }
+            | TExprKind::ForSlice { body, .. }
+            | TExprKind::ForVec { body, .. }
+            | TExprKind::ForReadDir { body, .. } => *body = checked,
             _ => unreachable!("check_for builds a for loop"),
         }
         self.moved_across_back_edge(&before, span)?;
@@ -6007,10 +6159,9 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
             ExprKind::Char(value) => (Ty::Char, TExprKind::Char(*value)),
-            ExprKind::Str(text) => (
-                Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
-                TExprKind::Str(text.clone()),
-            ),
+            // A literal is a `&str`: the two words a `&[u8]` slice is, read as text.
+            // `coerce` and `expect` both accept it where the bytes are wanted.
+            ExprKind::Str(text) => (Ty::Str, TExprKind::Str(text.clone())),
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
             ExprKind::Path { segments, .. } => {
                 // `None` is the built-in option's other constructor, and its
@@ -6700,6 +6851,7 @@ impl<'a> Checker<'a> {
                 let block = self.check_block(body, expected, span)?;
                 (block.ty, TExprKind::Block(block))
             }
+            ExprKind::Try(inner) => return self.check_try(inner, span),
             ExprKind::Return(value) => {
                 let mut ret = self.representative(self.ret);
                 // A closure that declared no return type holds an open slot, and a
@@ -6792,6 +6944,13 @@ impl<'a> Checker<'a> {
                                     TFmtPart::Int { expr: Box::new(arg), unsigned: false }
                                 }
                                 Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => match debug {
+                                    true => TFmtPart::StrDebug(Box::new(arg)),
+                                    false => TFmtPart::Str(Box::new(arg)),
+                                },
+                                // A `&str` is the same two words a `&[u8]` slice is —
+                                // a pointer and a length — so a formatter writes it
+                                // through the same leaves rather than a second one.
+                                Ty::Str => match debug {
                                     true => TFmtPart::StrDebug(Box::new(arg)),
                                     false => TFmtPart::Str(Box::new(arg)),
                                 },
@@ -7464,6 +7623,8 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
+            TExprKind::Str(_) | TExprKind::Unit => {}
+            TExprKind::Try { operand, .. } => self.expr(operand, false),
             TExprKind::Int(value) => {
                 if negated_literal {
                     // `-128i8` is a negation of the literal 128: the range that
@@ -7650,6 +7811,11 @@ impl Finalize<'_> {
             }
             TExprKind::ForSlice { slice, body, .. } => {
                 self.expr(slice, false);
+                self.block(body);
+            }
+            TExprKind::ForReadDir { iter, result, body, .. } => {
+                self.expr(iter, false);
+                *result = self.resolve(*result);
                 self.block(body);
             }
             TExprKind::VecNew { capacity, .. } => {
@@ -7959,6 +8125,7 @@ impl Names for ExprTree {
                     value.collect(out);
                 }
             }
+            ExprKind::Try(value) => value.collect(out),
             ExprKind::Assign { value, .. } => value.collect(out),
             ExprKind::Macro { args, .. } => args.iter().for_each(|arg| arg.collect(out)),
             // `println!`/`format!` after expansion: one expression per argument.
