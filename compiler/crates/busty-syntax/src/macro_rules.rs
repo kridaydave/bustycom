@@ -1211,6 +1211,9 @@ impl Renamer {
                             // Only the name that opens a parameter is a binding: the
                             // type after its `:` is a type.
                             let mut expect_name = true;
+                            // A comma separates parameters only outside a generic
+                            // list: `|p: Pair<i64, i64>|` has one parameter.
+                            let mut angles = 0usize;
                             if pop_at.is_none() {
                                 pop_at = Some((scope.len(), true));
                             }
@@ -1220,7 +1223,21 @@ impl Renamer {
                                         out.push(items[cursor].clone());
                                         cursor += 1;
                                     }
-                                    Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ',' => {
+                                    Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '<' => {
+                                        angles += 1;
+                                        out.push(items[cursor].clone());
+                                        cursor += 1;
+                                    }
+                                    Some(Transcriber::Token(TokenTree::Punct(p)))
+                                        if p.as_char() == '>' && angles > 0 =>
+                                    {
+                                        angles -= 1;
+                                        out.push(items[cursor].clone());
+                                        cursor += 1;
+                                    }
+                                    Some(Transcriber::Token(TokenTree::Punct(p)))
+                                        if p.as_char() == ',' && angles == 0 =>
+                                    {
                                         expect_name = true;
                                         out.push(items[cursor].clone());
                                         cursor += 1;
@@ -1260,6 +1277,17 @@ impl Renamer {
                             }
                             out.push(items[close].clone());
                             at = close + 1;
+                            // `|x: i64| -> Pair<i64, i64> { … }`: the arrow's type is
+                            // not a parameter list, so its commas do not separate
+                            // parameters; the body's brace ends their scope, and the
+                            // brace arm below rewrites that body with them in scope.
+                            if let Some((mark, _)) = pop_at {
+                                if matches!(items.get(at), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '-')
+                                    && matches!(items.get(at + 1), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == '>')
+                                {
+                                    pop_at = Some((mark, false));
+                                }
+                            }
                         }
                         _ => {
                             out.push(items[at].clone());
@@ -1592,6 +1620,21 @@ mod tests {
         assert_eq!(
             expand("macro_rules! m { ($e:expr) => {{ let x = 10; g(|x: i64| x + 1, x + $e) }} }", "1").unwrap(),
             "{ let x__macro0_1 = 10 ; g (| x__macro0_2 : i64 | x__macro0_2 + 1 , x__macro0_1 + 1) }"
+        );
+    }
+
+    #[test]
+    fn a_closure_parameter_survives_the_types_around_it() {
+        // A comma inside a generic type is not a separator between parameters, and
+        // the comma in a return type is not the end of them: the body's `x` is the
+        // parameter's, and the parameter's type keeps its own names.
+        assert_eq!(
+            expand(
+                "macro_rules! m { () => {{ let f = |x: Pair<i64, i64>| -> Pair<i64, i64> { Pair { a: x, b: 2 } }; f(3) }} }",
+                ""
+            )
+            .unwrap(),
+            "{ let f__macro0_1 = | x__macro0_2 : Pair < i64 , i64 >| -> Pair < i64 , i64 > { Pair { a : x__macro0_2 , b : 2 } } ; f__macro0_1 (3) }"
         );
     }
 

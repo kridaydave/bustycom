@@ -3,24 +3,24 @@
   "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 187,
-    "sha256": "cb37cea1f6211dd2fdddb1124d216595b616be7ca19d1116f1284a88f0f3d7e1"
+    "cases": 190,
+    "sha256": "b3343f523474075fdc1ced3abcc9b21015dad1ecc43e0101cf38f2669e34b9df"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "330a71bcf8a2e737"
+    "bustyc_sha256": "51876d4d90df3ad9"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T02:31:46Z",
-  "run_s": 69.0,
+  "measured_at": "2026-12-08T03:11:43Z",
+  "run_s": 54.1,
   "totals": {
-    "cases": 187,
-    "passed": 169,
+    "cases": 190,
+    "passed": 172,
     "refused": 18,
     "failed": 0,
-    "passed_behaviour": 97,
+    "passed_behaviour": 100,
     "passed_diagnostic": 72,
     "passed_promoted": 0
   },
@@ -55,8 +55,8 @@
     },
     {
       "category": "macros",
-      "cases": 28,
-      "passed": 24,
+      "cases": 31,
+      "passed": 27,
       "refused": 4,
       "failed": 0
     },
@@ -3124,6 +3124,26 @@
       }
     },
     {
+      "case": "conformance/corpus/macros/closure_types.rs",
+      "category": "macros",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "3 2\n3\n7\n",
+        "stdout_sha256": "5cf132b22cfdd8b8f6054a9a722250aca132a3f3274616bea892f5bfb66fdc54",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "3 2\n3\n7\n",
+        "stdout_sha256": "5cf132b22cfdd8b8f6054a9a722250aca132a3f3274616bea892f5bfb66fdc54",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/macros/escaped_braces.rs",
       "category": "macros",
       "kind": "refuse",
@@ -3383,6 +3403,46 @@
         "code": null,
         "stdout": "1 2\n1\n",
         "stdout_sha256": "a5687b5ea7e52470c569cd841e6e681128f1e6e49e3274c8061d97b4a708a11a",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/macros/mod_two_files",
+      "category": "macros",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1 2\n",
+        "stdout_sha256": "f251ddc12234e0da8d3b778bd0f7463fb477f16f47757f5617dc8b4ff4d4f14a",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1 2\n",
+        "stdout_sha256": "f251ddc12234e0da8d3b778bd0f7463fb477f16f47757f5617dc8b4ff4d4f14a",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/macros/mod_written.rs",
+      "category": "macros",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1 2\n",
+        "stdout_sha256": "f251ddc12234e0da8d3b778bd0f7463fb477f16f47757f5617dc8b4ff4d4f14a",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1 2\n",
+        "stdout_sha256": "f251ddc12234e0da8d3b778bd0f7463fb477f16f47757f5617dc8b4ff4d4f14a",
         "exit": 0
       }
     },
@@ -3832,8 +3892,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 187,
-    "min_passed": 169,
+    "min_cases": 190,
+    "min_passed": 172,
     "failed_exempt": [],
     "refused_exempt": [
       "conformance/corpus/crate/enum_variant_payload.rs",

@@ -2426,9 +2426,11 @@ pub struct BuiltinExpansion {
     definition_modules: Vec<Vec<String>>,
     /// The module path of the items being expanded.
     module: Vec<String>,
-    /// Where each item walked so far was written, by source offset, so a call made
-    /// in a body — expanded in its own pass — still knows which module it is in.
-    modules_by_offset: Vec<(u32, Vec<String>)>,
+    /// Where each item walked so far was written, by file and source offset, so a
+    /// call made in a body — expanded in its own pass — still knows which module
+    /// it is in. The file is part of the key because an offset is per file: two
+    /// sides of a `mod name;` would otherwise answer for each other.
+    modules_by_offset: Vec<(FileId, busty_span::BytePos, Vec<String>)>,
     /// How many invocations one crate may expand. The depth bound stops a macro
     /// that expands to itself; a macro that expands to two copies of itself is
     /// one level deep and doubles the work at every level, so the count is the
@@ -2469,12 +2471,15 @@ impl BuiltinExpansion {
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
         // Which module the call is written in: the nearest item at or before it, or
         // the one being expanded when the walk is inside it.
+        // The deepest module recorded at the nearest item at or before the call:
+        // items a macro writes all carry the invocation's span, so several modules
+        // can share one offset and the innermost is the one the call is in.
         let caller = self
             .modules_by_offset
             .iter()
-            .filter(|(lo, _)| *lo <= at.lo)
-            .max_by_key(|(lo, _)| *lo)
-            .map(|(_, module)| module.clone())
+            .filter(|(file, lo, _)| *file == at.file && *lo <= at.lo)
+            .max_by_key(|(_, lo, module)| (*lo, module.len()))
+            .map(|(_, _, module)| module.clone())
             .unwrap_or_else(|| self.module.clone());
         self.definitions
             .iter()
@@ -2574,7 +2579,11 @@ impl BuiltinExpansion {
                     // name rather than left as a module with no items.
                     match &mut item.data {
                         ItemData::Mod(tree) => match &mut tree.items {
-                            Some(nested) => self.expand_items(nested, diags, depth + 1),
+                            Some(nested) => {
+                                self.module.push(tree.name.clone());
+                                self.expand_items(nested, diags, depth + 1);
+                                self.module.pop();
+                            }
                             None => diags.error(
                                 busty_diag::Code::UNSUPPORTED,
                                 item.span,
@@ -3026,9 +3035,11 @@ impl BuiltinExpansion {
         while at < items.len() {
             // Every item records where it was written, so a call in its body knows
             // which module it is in.
-            let offset = items[at].span.lo;
-            if self.modules_by_offset.last().map(|(lo, _)| *lo) != Some(offset) {
-                self.modules_by_offset.push((offset, self.module.clone()));
+            let (file, offset) = (items[at].span.file, items[at].span.lo);
+            if self.modules_by_offset.last().map(|(seen, lo, module)| (*seen, *lo, module.clone()))
+                != Some((file, offset, self.module.clone()))
+            {
+                self.modules_by_offset.push((file, offset, self.module.clone()));
             }
             match items[at].kind {
                 ItemKind::MacroDef => {
