@@ -2658,6 +2658,14 @@ fn ty_of(
                     }
                     Some(Ty::Adt(def))
                 }
+                None if name == "Vec" => {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("missing generics for struct `Vec`: expected 1 generic argument, found 0: {what}"),
+                    );
+                    None
+                }
                 None => {
                     diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
                     None
@@ -2700,6 +2708,30 @@ fn ty_of(
             if scope.params.iter().any(|param| &param.name == name) {
                 refusal(diags, span, &format!("applying a type parameter to arguments (`{name}<…>`)"));
                 return None;
+            }
+            // `Vec<T>` is built in, beside the array and the slice, and a crate
+            // declaring its own `Vec` shadows it the way it shadows a prelude name.
+            if name == "Vec" && res.lookup_type(store, module, name).is_none() {
+                if args.len() != 1 {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of type arguments for `Vec`: expected 1, found {}", args.len()),
+                    );
+                    return None;
+                }
+                let inner = ty_of(store, res, module, &args[0], scope, what, span, diags)?;
+                return match ElemTy::of(inner) {
+                    Some(elem) => Some(Ty::Vec { elem }),
+                    None => {
+                        refusal(
+                            diags,
+                            span,
+                            &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", inner.name()),
+                        );
+                        None
+                    }
+                };
             }
             let Some(def) = res.lookup_type(store, module, name) else {
                 diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
