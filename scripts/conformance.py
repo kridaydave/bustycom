@@ -931,9 +931,9 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
     allowed = {}
     for entry in floor.get("refused_exempt") or []:
         if isinstance(entry, dict):
-            allowed[entry["case"]] = entry.get("reason")
+            allowed[entry["case"]] = (entry.get("code"), entry.get("reason"))
         else:
-            allowed[entry] = False
+            allowed[entry] = (None, None)
     born_dead = {row["case"]: row.get("refusal") or "no code"
                  for row in rows if row.get("kind") == "pass" and row.get("verdict") == "refused"}
     for case in sorted(born_dead):
@@ -941,9 +941,14 @@ def gate_of(floor, totals, rows=(), floor_path=FLOOR):
             reasons.append("%s declares `pass` and this build refuses it (%s): a case written against a surface "
                            "that does not exist yet can never fail, so name it in `refused_exempt` with the "
                            "surface it waits on or make it a `refuse` case" % (case, born_dead[case]))
-        elif not allowed[case]:
-            reasons.append("%s is refused-exempted with no reason, so the exemption covers every refusal of it: "
-                           "name the surface it waits on" % case)
+            continue
+        code, why = allowed[case]
+        if not why or not code:
+            reasons.append("%s is refused-exempted without both a code and a surface, so the exemption covers "
+                           "every refusal of it: name the surface it waits on" % case)
+        elif code != born_dead[case]:
+            reasons.append("%s refuses as %r and its exemption covers only %r: a different refusal of the same "
+                           "case is a different defect" % (case, born_dead[case], code))
     for case in sorted(set(allowed) - set(born_dead)):
         reasons.append("the refusal exemption for %s is stale: it is no longer a `pass` case this build refuses, "
                        "so remove the entry and raise `min_passed`" % case)
@@ -1346,6 +1351,10 @@ def check(page_text, artifact, corpus=CORPUS, floor=None, page_path=PAGE, floor_
         problems.append("the artifact publishes the exemptions %r and %s holds %r"
                         % (sorted(published_gate.get("failed_exempt") or []),
                            _label(floor_path, "conformance/floor.json"), expected_gate["failed_exempt"]))
+    if sorted(published_gate.get("refused_exempt") or []) != expected_gate["refused_exempt"]:
+        problems.append("the artifact publishes the refusal exemptions %r and %s holds %r"
+                        % (sorted(published_gate.get("refused_exempt") or []),
+                           _label(floor_path, "conformance/floor.json"), expected_gate["refused_exempt"]))
     if published_gate.get("ok") != expected_gate["ok"]:
         problems.append("the artifact says the floor is %s and re-deriving it from the rows says %s"
                         % ("met" if published_gate.get("ok") else "unmet",
@@ -1613,6 +1622,15 @@ def load_floor(path=FLOOR):
         if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
                 or not isinstance(entry.get("reason"), str) or not entry["reason"]:
             raise NoSubject("%s exempts %r: every exemption must name its case and its reason" % (what, entry))
+        if entry["case"] in seen:
+            raise NoSubject("%s exempts %s twice: the second entry would win silently" % (what, entry["case"]))
+        seen.add(entry["case"])
+    for entry in floor.get("refused_exempt") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not entry["case"] \
+                or not isinstance(entry.get("code"), str) or not entry["code"] \
+                or not isinstance(entry.get("reason"), str) or not entry["reason"]:
+            raise NoSubject("%s refuses-exempts %r: every exemption must name its case, the code it refuses "
+                            "with and the surface it waits on" % (what, entry))
         if entry["case"] in seen:
             raise NoSubject("%s exempts %s twice: the second entry would win silently" % (what, entry["case"]))
         seen.add(entry["case"])

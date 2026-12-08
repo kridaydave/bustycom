@@ -6,11 +6,13 @@
   "refused_exempt": [
     {
       "case": "conformance/corpus/crate/enum_variant_payload.rs",
-      "reason": "an enum variant that carries a payload is not implemented in this build (BUSTY002)"
+      "code": "BUSTY002",
+      "reason": "a qualified variant path is not implemented in this build"
     },
     {
       "case": "conformance/corpus/slice/empty_println.rs",
-      "reason": "`println!()` with no arguments is not implemented in this build (BUSTY002)"
+      "code": "BUSTY002",
+      "reason": "`println!` needs a string literal as its format argument in this build"
     }
   ]
 }

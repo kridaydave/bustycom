@@ -139,9 +139,11 @@ engines:
   Three bounds make a pathological program a refusal rather than unbounded work —
   rustc's own `recursion_limit` for a chain of expansions, and a per-crate
   invocation count and token-volume budget for a macro that multiplies instead of
-  recursing — each `BUSTY004` naming the macro; the numbers are in
-  `crates/busty-syntax/src/macro_rules.rs` and `BuiltinExpansion`, where a change
-  to one is a change to the other. Hygiene is a rename rather than a syntax
+  recursing — each `BUSTY004` naming the macro. The depth bound is
+  `RECURSION_LIMIT` in `crates/busty-syntax/src/macro_rules.rs`; the invocation
+  and token budgets are `EXPANSION_LIMIT` and `EXPANDED_TOKENS_LIMIT` in
+  `crates/busty-syntax/src/lib.rs`, where the diagnostic that reports them is
+  raised, so a number and its refusal are read together. Hygiene is a rename rather than a syntax
   context: the names a transcriber binds are made unique per expansion, and every
   use of one moves with it, which the resolver that follows can honour. What stays
   as written is what a name's *position* says it is not the binding — a field or a

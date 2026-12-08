@@ -228,6 +228,15 @@ impl Definition {
             if let Some(name) = pattern_clash(&arm.transcriber, &bindings) {
                 return Err(Failure::Hygiene { name });
             }
+            // A repetition is transcribed once per iteration from one template, so
+            // a name its body binds would have to be fresh in each of them; refused
+            // rather than bound once and reused across the iterations.
+            if let Some(name) = binding_in_repetition(&arm.transcriber, false) {
+                return Err(Failure::Unsupported(format!(
+                    "a repetition whose transcriber binds `{name}` with `let` is not implemented in this build, \
+                     because every iteration would need its own binding of that name"
+                )));
+            }
             let mut renamed = Renamer::new(invocation);
             let mut scope = Vec::new();
             let transcriber = renamed.rewrite(&arm.transcriber, &mut scope, false);
@@ -873,11 +882,12 @@ struct Renamer {
 }
 
 /// Whether the brace group at `at` opens a struct literal's field list rather
-/// than a block. A brace that a block keyword or an arm's `=>` governs opens a
+/// than a block. A brace that a block keyword or a closure's `|` governs opens a
 /// block; a brace that follows a path, or that sits where an operand goes (after
-/// `=`, `,` or `;`), opens a struct literal's body. Everything in between — a
-/// path's segments, a call's arguments, a literal — belongs to the head either
-/// way and is stepped over.
+/// `=`, `,`, `;` or an arm's `=>`), opens a struct literal's body. Everything in
+/// between — a path's segments, a call's arguments, a literal — belongs to the
+/// head either way and is stepped over, and a brace that closes a preceding
+/// statement ends the search the same way a `;` does.
 fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
     let mut saw_path = false;
     let mut index = at;
@@ -892,8 +902,8 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
             Some(Transcriber::Token(TokenTree::Ident(word))) => {
                 if matches!(
                     word.to_string().as_str(),
-                    "if" | "while" | "match" | "for" | "else" | "loop" | "fn" | "unsafe" | "impl" | "trait"
-                        | "const" | "static"
+                    "if" | "while" | "match" | "for" | "in" | "else" | "loop" | "fn" | "unsafe" | "impl" | "trait"
+                        | "const" | "static" | "return" | "yield" | "break"
                 ) {
                     return false;
                 }
@@ -903,19 +913,55 @@ fn opens_a_struct_literal(items: &[Transcriber], at: usize) -> bool {
                 let arrow = p.as_char() == '>'
                     && matches!(items.get(back.wrapping_sub(1)), Some(Transcriber::Token(TokenTree::Punct(equal))) if equal.as_char() == '=' && equal.spacing() == proc_macro2::Spacing::Joint);
                 if arrow {
-                    return false;
-                }
-                // An operand position ends the search, and only a path between it
-                // and the brace says the brace is a literal's body: a bare block
-                // expression after a `;` has no path in front of it.
-                if matches!(p.as_char(), '=' | ',' | ';') {
                     return saw_path;
                 }
+                match p.as_char() {
+                    // A closure's body is a block, whatever stands in front of it.
+                    '|' => return false,
+                    '=' | ',' | ';' => return saw_path,
+                    _ => {}
+                }
             }
+            // A brace that closes a statement before this one ends the search.
+            Some(Transcriber::Group { delim: Delimiter::Brace, .. }) => return saw_path,
+            // A metavariable or a repetition stands for tokens this cannot see.
+            Some(Transcriber::Var(_)) | Some(Transcriber::Repeat { .. }) => return false,
             _ => {}
         }
     }
     saw_path
+}
+
+/// The name a `let` inside a repetition binds, if there is one.
+fn binding_in_repetition(items: &[Transcriber], in_repeat: bool) -> Option<String> {
+    let mut at = 0usize;
+    while at < items.len() {
+        match &items[at] {
+            Transcriber::Token(TokenTree::Ident(word)) if in_repeat && word == "let" => {
+                let mut name_at = at + 1;
+                while matches!(items.get(name_at), Some(Transcriber::Token(TokenTree::Ident(w))) if w == "mut" || w == "ref")
+                {
+                    name_at += 1;
+                }
+                if let Some(Transcriber::Token(TokenTree::Ident(name))) = items.get(name_at) {
+                    return Some(name.to_string());
+                }
+            }
+            Transcriber::Group { items: inside, .. } => {
+                if let Some(name) = binding_in_repetition(inside, in_repeat) {
+                    return Some(name);
+                }
+            }
+            Transcriber::Repeat { items: inside, .. } => {
+                if let Some(name) = binding_in_repetition(inside, true) {
+                    return Some(name);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 impl Renamer {
@@ -1172,6 +1218,18 @@ mod tests {
             expand("macro_rules! m { () => {{ let x = P { n: 5 }; x.n }} }", "").unwrap(),
             "{ let x__macro0_1 = P { n : 5 } ; x__macro0_1 . n }"
         );
+    }
+
+    #[test]
+    fn a_binding_inside_a_repetition_is_refused_by_name() {
+        let call: TokenStream = "1, 2".parse().expect("a call");
+        let binds = definition("macro_rules! m { ($($v:expr),*) => { $( let x = $v; )* x } }");
+        match binds.expand(call.clone(), 0) {
+            Err(Failure::Unsupported(message)) => assert!(message.contains("`x`"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        // A repetition that binds nothing is untouched.
+        assert!(definition("macro_rules! m { ($($v:expr),*) => { $( $v )* } }").expand(call, 0).is_ok());
     }
 
     #[test]

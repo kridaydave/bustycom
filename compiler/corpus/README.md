@@ -123,7 +123,11 @@ because they are runtime behaviour this layer deliberately does not implement:
     rename. What is not renamed is a name bound in a *pattern* a transcriber
     writes, because renaming it means rewriting the arm it belongs to; a call whose
     own tokens write that name is refused by name instead
-    (`refusals/macro_hygiene.rs`). The corpus exercises both halves.
+    (`refusals/macro_hygiene.rs`). A name a repetition's body binds is refused by
+    name too (`refusals/macro_repeat_binding.rs`): a repetition is transcribed once
+    per iteration from one template, so the binding would have to be fresh in each
+    of them, and binding it once reads the wrong value without saying so. The corpus
+    exercises every half.
   - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
     something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
     which this build has no crate-relative path for.

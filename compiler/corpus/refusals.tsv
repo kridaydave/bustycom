@@ -105,3 +105,4 @@ macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
 macro_item_fragment.rs	BUSTY002	the fragment specifier `item`
 macro_dollar_crate.rs	BUSTY002	`$crate` in a transcriber
 macro_hygiene.rs	BUSTY002	no macro hygiene
+macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
