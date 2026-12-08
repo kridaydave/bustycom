@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — forty-eight programs this compiler must compile **and run like rustc**.
+- `src/bin/` — fifty programs this compiler must compile **and run like rustc**.
   Two of them, `p28_modules` and `p36_use_consts`, are directories: a crate root
   `main.rs` and the modules its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -63,6 +63,8 @@ comparison. Neither is a discovery.
 | `p38_hashmap` | `HashMap`: `new` from the annotation, `insert` replacing an existing key, `get`/`get_mut` through the `Option` their lookups answer, `contains_key`, `remove` with the value it took out, `len`, `entry().or_insert()` writing through the reference it returns, iteration over `&map` and over `map.iter()`, a map in a struct field, a map passed to a function, and 200 integer keys with a third of them removed — every printed number independent of the table's order |
 | `p35_prelude` | `Option` named as a return type, `Some`/`None` built at the expected type, `unwrap_or` on both tags, `is_some`/`is_none`, `impl From<u32>` and `From::from` called through the type, and `&str` as an annotated type whose `len()` is read |
 | `p36_use_consts` | a `const` and a `static` imported from another module as one name, through a group, under an alias and by a `pub use` re-export through a third file; a constant whose initialiser reads one it imported; the same values read through `tables::LEAF`, `crate::tables::…` and `crate::reader::…` |
+| `p38_iterators` | an iterator chain over a slice, an array and a vector: `iter` and `into_iter`, the adapters `map`, `filter`, `take`, `skip` and `rev`, the consumers `collect` into a `Vec<i64>`, `count`, `sum`, `for_each`, `last` and an iterator bound to a name that `next` advances twice and then exhausts, a `for` loop over a chain, and `skip` then `take` as one window |
+| `p39_iter_lazy` | where an adapter pulls from: `take` asks the sequence for one item at a time and stops asking, so a `map`/`filter` written above it runs exactly as often as rustc's does — twice for `take(2)`, never for `take(0)` — while `skip` pulls and discards, so a `map` above it runs for the skipped items too; every closure counts its own calls and the counts are printed beside the items they produced |
 | `p33_fmt` | `core::fmt`: `Display` and `Debug` on a user type, dispatched by `{}` and `{:?}`, written through `write!` and `Formatter::write_str`, ending in the nominal `fmt::Result::Ok(())`, plus `{{`/`}}` literal braces, `format!` into a `String` (raw through `{}`, quoted through `{:?}`), the `\0`/`\u{..}` escapes `{:?}` puts on a `str`'s control bytes, and `eprintln!` off stdout |
 | `p33_assert` | the prelude's other macros: `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`, `assert!(cond, "message")` and `matches!`, every passing check as a print, an index read checked and asserted on in one function, and a failing `assert_eq!` at the end that ends the program with rustc's status 101 after those lines have been written |
 | `sync_atomic` | `AtomicUsize`, `AtomicU64` and `AtomicBool`: `load`, `store`, `fetch_add` on the two integer widths, `compare_exchange` won and lost, and all five `Ordering` values accepted |
@@ -920,6 +922,41 @@ because they are runtime behaviour this layer deliberately does not implement:
   status — but they write nothing to stderr, where rustc prints the `called
   Result::unwrap() on an Err value` frame. No case unwraps a failure: the refusal
   above is what stops one being written.
+
+- **An iterator chain is loops, and its item is a copy.** There is no `Iterator`
+  trait in this build (`type Item` is an associated type, which resolve refuses by
+  name), so `iter`/`into_iter` over a slice, an array or a vector, the adapters
+  `map`, `filter`, `take`, `skip` and `rev`, and the consumers `collect`, `count`,
+  `sum`, `for_each`, `last` and `next` are the checker's own surface
+  (`crates/busty-typeck/src/iter.rs`): a chain written at one expression is lowered
+  to one loop with the adapters inlined — three loops and an intermediate vector
+  when `rev` appears, since a reversal cannot be walked forwards — and a chain
+  bound to a name is a `Vec` the binding holds. Three consequences are real
+  divergences, named here rather than left to be found:
+  - **An item is a value, not a `&T`.** `v.iter()` over a `Vec<u8>` hands a closure
+    `u8` where rustc hands `&u8`, so a closure written for rustc as `|c| *c == b' '`
+    is `|c| c == b' '` here and `*x` on an item is `E0614`. The corpus writes only
+    closures valid in both — `x * 2` over an item is an operator both define.
+  - **Three things are materialised: a binding, a `rev`, and anything after one.**
+    `let it = v.iter().map(f);` runs `f` over the whole sequence there, so a later
+    `take` (or a `break` out of a `for` over it) has already run the closures on
+    elements it will not yield. `v.iter().map(f).rev().take(2)` is the same inside
+    one expression: `rev` reverses a vector it built, so `f` has run for every
+    element and prints what rustc would not have evaluated. Written at one
+    expression *without* a `rev` the chain is one loop and `take` cuts it exactly
+    where rustc's does; `p39_iter_lazy` is the case that holds that.
+  - **A `Vec` is this build's iterator value**, so the adapters and consumers are
+    also methods of `Vec` and consume it where rustc borrows: `v.next()` takes the
+    first element out of `v` and shifts the rest down, `v.iter()` copies the
+    elements into a new vector, and `vec.map(f)` compiles here where rustc has no
+    such method. `into_iter` moves a vector that is a *name* and is refused by name
+    for a vector held in a field (`self.items.into_iter()`): moving one out of a
+    field needs the field emptied, which this build has no place to do. `iter_mut`
+    and `enumerate` are refused by name instead of answered wrongly
+    (`refusals/iter_mut_item.rs`, `refusals/enumerate_item.rs`): the first because
+    an item is a copy a write would not reach the sequence through, the second
+    because a pair is a tuple, which this build has no type for. `zip`, `flat_map`,
+    `fold`, `any`, `all`, `find` and `position` are not implemented.
 
 ## Adding a case
 

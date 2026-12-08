@@ -133,6 +133,14 @@ name = "p33_fmt"
 path = "src/bin/p33_fmt.rs"
 
 [[bin]]
+name = "p38_iterators"
+path = "src/bin/p38_iterators.rs"
+
+[[bin]]
+name = "p39_iter_lazy"
+path = "src/bin/p39_iter_lazy.rs"
+
+[[bin]]
 name = "sync_atomic"
 path = "src/bin/sync_atomic.rs"
 
