@@ -726,7 +726,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     A `parse` that nothing settles is rustc's `E0284`, not a silent `i32`
     (`conformance/corpus/errors/parse_without_width.rs`), because `FromStr`'s
     parameter has no fallback: falling back to `i32` would build a program rustc
-    refuses. A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
+    refuses. The widths are the ten integers: a `parse` whose expectation is a
+    float is refused (`f64: FromStr` exists in rustc, and the decimal walk here is
+    an integer's), so the diagnostic on that program is a type mismatch rather
+    than a name. A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
     digits are checked against the width's own limit, so `"4294967296".parse::<u32>`
     is `Err` and `"4294967295"` is not.
   - **`env::var_os` answers a `&str`, not an `OsString`.** There is no `OsString`
