@@ -4714,9 +4714,16 @@ fn format_pieces(
         pieces.push(FmtPiece::Lit(text));
     }
     if used != args.len() {
+        // Only positional placeholders take a slot; an inline `{name}` takes none,
+        // so the count is named as positional rather than as every placeholder.
         refuse(
             diags,
-            format!("`{macro_name}!` has {used} format placeholder(s) but {} argument(s) were supplied in this build", args.len()),
+            format!(
+                "`{macro_name}!` takes {used} positional format placeholder{} but {} argument{} were supplied in this build",
+                if used == 1 { "" } else { "s" },
+                args.len(),
+                if args.len() == 1 { "" } else { "s" }
+            ),
         );
         return None;
     }

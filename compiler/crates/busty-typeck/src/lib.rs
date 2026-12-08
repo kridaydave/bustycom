@@ -2556,11 +2556,28 @@ impl<'a> Checker<'a> {
                 // out of it, which is the shape a `match` has: re-evaluating the
                 // initialiser per binding would run its side effects twice.
                 let whole_ty = self.representative(init.ty);
-                // `&arr` is typed as a slice, and the borrow still carries the
-                // array's length, so a pattern over it is as fixed as the array's.
+                // `&arr` is typed as a slice, and the place it borrows still has
+                // the array's type, so a pattern over it is as fixed as the
+                // array's. `&v` borrows a vector and `&arr[..]` a range: neither
+                // type fixes a length, and a zero-length array does.
                 let known_len = match &init.kind {
-                    TExprKind::MakeSlice { len, .. } if *len > 0 => Some(*len),
+                    TExprKind::MakeSlice { place, .. } => {
+                        match self.place_ty(place).map(|ty| self.representative(ty)) {
+                            Some(Ty::Array { len, .. }) => Some(len),
+                            _ => None,
+                        }
+                    }
                     _ => None,
+                };
+                // A reference is read through, as a `match`'s scrutinee is: rustc's
+                // default binding mode derefs it, so `let E::A(x) = &e;` binds the
+                // payload. A bare binding or wildcard is not: `let x = &e;` binds
+                // the reference, which is a different type.
+                let binds_the_reference = matches!(pattern, PatTree::Wild | PatTree::Binding { .. });
+                let (pattern_ty, deref) = match &whole_ty {
+                    Ty::Ref { def, .. } => (Ty::Adt(*def), !binds_the_reference),
+                    Ty::AppRef { app, .. } => (Ty::App(*app), !binds_the_reference),
+                    other => (*other, false),
                 };
                 // The clause runs when the pattern did *not* match, so the names
                 // that pattern binds are not in its scope: checking it before the
@@ -2582,14 +2599,21 @@ impl<'a> Checker<'a> {
                     scope: *self.scopes.last().unwrap_or(&0),
                     moved: false,
                 });
-                let checked = self.check_pattern(pattern, whole_ty, whole_ty, scrutinee, false, known_len)?;
+                let checked = self.check_pattern(pattern, pattern_ty, whole_ty, scrutinee, deref, known_len)?;
                 self.check_pattern_bindings_unique(&checked)?;
+                // A payload that copies consumes nothing, so the place the
+                // initialiser read is still there to read again — rustc binds
+                // `E::A(x)` twice over and complains about neither. What the
+                // pattern does move stays moved.
+                if is_place_read(&init) && !self.pattern_moves(&checked) {
+                    self.restore_move_flags(&before);
+                }
                 let otherwise = match otherwise {
                     None => {
                         // rustc's `E0005`: a `let` binds only a pattern that covers
                         // every value, and one that does not is a program that
                         // silently skips its own binding.
-                        if !self.pattern_irrefutable(&checked, whole_ty) {
+                        if !self.pattern_irrefutable(&checked, pattern_ty) {
                             self.diags.error(
                                 Code::REFUTABLE_LET,
                                 stmt.span,
@@ -5114,6 +5138,16 @@ impl<'a> Checker<'a> {
         Some(ty)
     }
 
+    /// The type of a place, projection by projection: what a borrow of it points
+    /// at, which is how `&arr` keeps the array's length while `&vec` has none.
+    fn place_ty(&self, place: &TPlace) -> Option<Ty> {
+        let mut ty = self.locals.get(place.local as usize)?.ty;
+        for projection in &place.projections {
+            ty = self.project_type(ty, projection.clone())?;
+        }
+        Some(ty)
+    }
+
     /// One projection's result, for the walk above.
     fn project_type(&self, ty: Ty, projection: TProjection) -> Option<Ty> {
         match projection {
@@ -7447,7 +7481,12 @@ impl<'a> Checker<'a> {
         // `match &arr`: the borrow carries the array's length even though its
         // type is a slice, so an arm's length test can be decided here.
         let known_len = match (&scrutinee.kind, scrutinee_ty) {
-            (TExprKind::MakeSlice { len, .. }, Ty::Slice { .. }) if *len > 0 => Some(*len),
+            (TExprKind::MakeSlice { place, .. }, Ty::Slice { .. }) => {
+                match self.place_ty(place).map(|ty| self.representative(ty)) {
+                    Some(Ty::Array { len, .. }) => Some(len),
+                    _ => None,
+                }
+            }
             _ => None,
         };
 
@@ -8097,7 +8136,10 @@ impl<'a> Checker<'a> {
                         self.diags.error(
                             Code::PATTERN_SLICE_LENGTH,
                             *span,
-                            format!("pattern requires {count} elements but array has {len}"),
+                            format!(
+                                "pattern requires {count} element{} but array has {len}",
+                                if count == 1 { "" } else { "s" }
+                            ),
                         );
                         return Err(());
                     }
@@ -8105,7 +8147,10 @@ impl<'a> Checker<'a> {
                         self.diags.error(
                             Code::PATTERN_SLICE_AT_LEAST,
                             *span,
-                            format!("pattern requires at least {count} elements but array has {len}"),
+                            format!(
+                                "pattern requires at least {count} element{} but array has {len}",
+                                if count == 1 { "" } else { "s" }
+                            ),
                         );
                         return Err(());
                     }
@@ -10322,6 +10367,24 @@ struct Finalize<'a> {
 }
 
 impl Finalize<'_> {
+    /// Whether a `let` pattern covers every value of the type it binds, which the
+    /// checker also asks: the shapes `pattern_always` accepts, and a variant
+    /// pattern over an enum that has only that variant.
+    fn pattern_irrefutable(&self, pattern: &TPat, ty: Ty) -> bool {
+        if pattern_always(pattern) {
+            return true;
+        }
+        let TPat::Variant { variant, .. } = pattern else { return false };
+        let ty = match self.representative(ty) {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            other => other,
+        };
+        let Ty::Adt(def) = self.representative(ty) else { return false };
+        let Some(adt) = self.res.adt(def) else { return false };
+        adt.kind == AdtKind::Enum && adt.variants.len() == 1 && *variant == 0
+    }
+
     /// One `BUSTY002` for an instance too large to lay out, at the line that wrote
     /// it. One per body: a value that nests two instances is one fact about what
     /// the backend lays out, and a reader is owed one place to start.
@@ -10776,8 +10839,18 @@ impl Finalize<'_> {
                         self.values[local as usize] = None;
                         self.bools[local as usize] = None;
                     }
+                    // The clause runs only when the pattern fails, so a pattern
+                    // that covers every value reaches none of it: rustc folds the
+                    // block away with the arm it cannot take, and a `10/0` in one
+                    // is not a bug it reports. The walk still happens, so the types
+                    // written inside the block settle; only the reporting stops.
                     if let Some(otherwise) = otherwise {
+                        let outer = self.reachable;
+                        if self.pattern_irrefutable(pattern, init.ty) {
+                            self.reachable = false;
+                        }
                         self.expr(otherwise, false);
+                        self.reachable = outer;
                     }
                     if self.diverges(init) {
                         self.reachable = false;

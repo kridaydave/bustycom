@@ -836,11 +836,13 @@ prints are the same for a scalar, a struct or enum element is refused by name, a
 a `&str` element is accepted and binds `&str` where rustc binds `&&str`. A `let` binds such a pattern when it covers every value, and a refutable one
 needs an `else` clause whose block diverges: a refutable one without a clause is
 `E0005`, and a clause that completes is `E0308`. Which it is follows the length the
-pattern's type carries — an array's, or a reference to one, which keeps the length it
-borrowed — so `let [x, y] = &a;` is irrefutable, as a variant pattern over an enum
-with a single variant is; the clause sees only the scope around the statement, so a
-name the pattern binds is `E0425` inside it, and one name bound twice in a single
-pattern is `E0416`. A **format placeholder** may name
+pattern's type carries — an array's, or the borrow expression `&a` over one, whose
+place still has the array's type — so `let [x, y] = &a;` is irrefutable, as a
+variant pattern over an enum with a single variant is; `let r = &a;` binds the slice
+the borrow produced and loses the length with it. The clause sees only the scope
+around the statement, so a name the pattern binds is `E0425` inside it, one name
+bound twice in a single pattern is `E0416`, and a clause no pattern path can reach
+is not analysed for constants, as rustc drops it with the arm it cannot take. A **format placeholder** may name
 its argument instead of taking a slot — `println!("{key}")`, rustc's inline format
 argument — which is a path resolved in the scope the macro call sits in, one
 argument of the same formatter. A format string a `macro_rules!` transcriber wrote

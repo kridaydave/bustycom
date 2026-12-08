@@ -152,9 +152,9 @@ nothing.
   make. `corpus/expr/slice_pattern_rest_middle.rs` is the first: rustc prints
   `1 3` and this build declines the file; `corpus/expr/slice_pattern_rest_binding.rs`
   and `corpus/expr/slice_pattern_literal_element.rs` are the other two.
-- **A `match` over a slice needs a `_` arm or `[..]`.** This build tests a slice
-  pattern's length but cannot prove that a set of lengths covers every value, so a
-  match whose arms name some lengths is `E0004` —
+- **A `match` over a slice whose length no type fixes needs a `_` arm or
+  `[..]`.** This build tests a slice pattern's length but cannot prove that a set
+  of lengths covers every value, so a match whose arms name some lengths is `E0004` —
   `corpus/expr/slice_pattern_exhaustive.rs`, where rustc reports the same
   uncovered `&[]`. `[..]` asks for no length and covers every slice, so it closes
   a match as `_` does (`corpus/expr/slice_pattern_dotdot.rs`), and
@@ -189,11 +189,19 @@ nothing.
 - **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
   with a warning this build does not emit. An array pattern with a rest and `[..]`
   are irrefutable, and so is a variant pattern over an enum that has only that
-  variant (`corpus/expr/let_single_variant.rs`). A reference to an array keeps the
-  length it borrowed — the borrow is typed as a slice but carries that length — so
-  `let [x, y] = &a;` is irrefutable too
-  (`corpus/expr/slice_pattern_through_ref.rs`), where a slice whose length no type
-  fixes, `&a[..]` or `&v`, is not and needs its `else`. A refutable pattern with
+  variant (`corpus/expr/let_single_variant.rs`). The borrow expression `&a` over
+  an array carries that array's length — its type is a slice, but the place it
+  borrows still has the array's type — so `let [x, y] = &a;` is irrefutable too
+  (`corpus/expr/slice_pattern_through_ref.rs`). A slice whose length no type fixes
+  is not, and needs its `else`: `&a[..]`, `&v`, and also `let r = &a; let [x, y] =
+  r;`, because `r`'s type is the slice the borrow produced and the length is no
+  longer in the type. That last shape is one rustc accepts and this build does not,
+  so no case can hold it.
+- **A `match` over `&v` for a `Vec` is accepted here where rustc refuses it.**
+  `&v` is this build's slice, so `match &v { [x, y] => … }` compiles and reads the
+  vector's first two elements; rustc's scrutinee is `&Vec<T>`, which is not a
+  slice, and it is `E0529`. A `refuse` case cannot pin an acceptance, so the shape
+  is named here and pinned by nothing. A refutable pattern with
   no `else` is `E0005`, and an `else` block that completes is `E0308`. The clause
   sees only the scope around the statement, so a name the pattern binds is
   `E0425` inside it (`corpus/expr/let_else_scope.rs`), and one name bound twice in
