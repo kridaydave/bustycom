@@ -139,10 +139,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   `Ty` carries an element without indirection and a `[N x void]` is not a type
   anything lays out. An array's length must be an integer literal: `[T; LEN]`
   naming a constant is refused rather than folded. It must also be at most
-  65535 elements (`refusals/array_too_long.rs`, and the same bound through a type
-  in `refusals/array_type_too_long.rs`): `llc` survives that many elements and
-  crashes in instruction selection on one more, whatever the element's width, and
-  rustc accepts a longer array. The bound is a ceiling on the type, not on this
+  65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
+  and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
+  `llc` crashes in X86 instruction selection at 65536 elements and again at 65538
+  and above, in both element widths tried, so 65535 is the largest length this
+  build has been seen to lay out and 65537 happens to work. rustc accepts all of
+  them. The bound is a ceiling on the type, not on this
   backend's text: within it the array is filled element by element into its stack
   slot, a repeat in a loop, so the length costs codegen a constant number of
   instructions. A `&[T]` is a field or a

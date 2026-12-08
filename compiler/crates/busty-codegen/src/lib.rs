@@ -32,8 +32,9 @@
 //!
 //! ## The IR this backend generates
 //!
-//! Every local is an `alloca` in the function's entry block and every MIR block is
-//! an LLVM block; a call's arguments are the callee's own parameter types, and a
+//! Every `alloca` is in the function's entry block — each local's, and every slot a
+//! statement needs for itself, so one copy serves every turn of an enclosing loop —
+//! and every MIR block is an LLVM block; a call's arguments are the callee's own parameter types, and a
 //! `println!` is a `printf` call with one specifier per argument, chosen from the
 //! argument's width and signedness (the type checker built that format). One
 //! symbol is exported — `main` — and every other item is a plain external symbol

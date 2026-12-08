@@ -2578,7 +2578,7 @@ fn ty_of(
                 refusal(
                     diags,
                     span,
-                    &format!("an array longer than {} elements (an array is a stack slot in this build)", busty_store::MAX_ARRAY_LEN),
+                    &format!("an array longer than {} elements (the most this backend lays out)", busty_store::MAX_ARRAY_LEN),
                 );
             }
             match ElemTy::of(inner) {
