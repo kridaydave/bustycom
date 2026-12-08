@@ -647,8 +647,25 @@ impl LlvmBackend {
         if needs_printf {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
         }
+        // One glue function per type that owns something. A type reached only
+        // through a box is one of these too: the caller loads the address and
+        // calls in, so a cyclic layout costs a call rather than the compiler's
+        // stack.
+        let glue_defs: Vec<DefId> = {
+            let mut defs: Vec<DefId> = Vec::new();
+            for def in adts.iter().copied() {
+                if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
+                    defs.push(def);
+                }
+            }
+            defs
+        };
         // Allocation is libc's: a box is one `malloc`, and a drop is one `free`.
-        let needs_heap = item.mir.blocks.iter().any(|block| {
+        // A glue function can call `free` in a module whose own body never does —
+        // a borrow-only accessor over a box-owning struct still emits that type's
+        // glue — so the declaration follows the glue as well as the body.
+        let glue_frees = glue_defs.iter().any(|def| adt_frees(item, *def, &mut Vec::new()));
+        let needs_heap = glue_frees || item.mir.blocks.iter().any(|block| {
             block.statements.iter().any(|statement| match statement {
                 Statement::Drop(place) => {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
@@ -681,19 +698,6 @@ impl LlvmBackend {
             ir.push('\n');
         }
 
-        // One glue function per type that owns something. A type reached only
-        // through a box is one of these too: the caller loads the address and
-        // calls in, so a cyclic layout costs a call rather than the compiler's
-        // stack.
-        let glue_defs: Vec<DefId> = {
-            let mut defs: Vec<DefId> = Vec::new();
-            for def in adts.iter().copied() {
-                if !defs.contains(&def) && needs_glue(item, Ty::Adt(def)) {
-                    defs.push(def);
-                }
-            }
-            defs
-        };
         for def in &glue_defs {
             let mut glue_temps = TempCounter { next: 0 };
             // Private to this module: one glue function per module that names the
@@ -1167,6 +1171,30 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a type's glue can release an allocation: it holds a box, or a field
+/// whose own glue can. Visited types end the walk, so a cyclic layout is a fact
+/// rather than a loop.
+fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool {
+    if seen.contains(&def) {
+        return false;
+    }
+    seen.push(def);
+    let Some(layout) = item.layout(def) else { return false };
+    for variant in &layout.variants {
+        for field in &variant.fields {
+            let frees = match *field {
+                Ty::Box(_) => true,
+                Ty::Adt(inner) => adt_frees(item, inner, seen),
+                _ => false,
+            };
+            if frees {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Run a value's drop glue, given a pointer to it. A type with no glue emits
