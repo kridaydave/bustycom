@@ -96,7 +96,7 @@ cheap: both stages are charged to the compiler's peak.
 
 `compiler/slice/derive` is a real proc-macro crate — built by the real rustc, as any
 proc-macro crate must be — with one working derive and the failure modes below.
-This program compiles, links and runs through `bustyc`:
+This program compiles, links and runs through `bustc`:
 
 ```rust
 #[derive(Greeting)]
@@ -106,7 +106,7 @@ struct Greeter;
 `Greeting` reads the struct's name out of the input token stream and returns a `fn
 main()` that prints it. The name in the program's output is the evidence: the item
 crossed the bridge as tokens, the macro read it, and the compiler compiled what came
-back. `tests/proc_macro_derive.rs` builds the dylib with rustc, invokes `bustyc` with
+back. `tests/proc_macro_derive.rs` builds the dylib with rustc, invokes `bustc` with
 rustc's own `--extern name=<dylib>` shape, and runs the executable.
 
 The same fixture carries the literal path, because a literal is where the bridge's
@@ -253,7 +253,7 @@ errors with a `code.code`, so cargo classifies on them rather than on prose.
 - **The consumer fixture is `compiler/slice/derive`.** Adding a derive means adding a
   `#[proc_macro_derive]` there and a case in `tests/proc_macro_derive.rs`; the
   compiler itself does not change.
-- **Cargo cannot build the dylib with `bustyc` yet.** A proc-macro crate compiles
+- **Cargo cannot build the dylib with `bustc` yet.** A proc-macro crate compiles
   with rustc, and this build invokes the consumer with rustc's `--extern
   name=<dylib>` shape. A `cargo build` whose dependency *is* a proc-macro crate is the
   next thing the transition needs, and it is the proc-macro compilation path, not the

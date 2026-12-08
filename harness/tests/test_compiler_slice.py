@@ -3,7 +3,7 @@
 Two subjects, each with its own artifact: `compiler/slice/phase-stamps.json` for
 `fn main() { println!("hello"); }` and `compiler/slice/phase-stamps-core.json` for
 the language core's program. Each artifact is what a run wrote — `cargo build`
-with `RUSTC` naming `bustyc`, the executable it produced, and the driver's `VmHWM`
+with `RUSTC` naming `bustc`, the executable it produced, and the driver's `VmHWM`
 readings at every phase boundary — and the README blocks are rendered from those
 files. These tests hold the two properties the crew's rules ask of a published
 measurement: the page re-derives from the artifacts character for character, and

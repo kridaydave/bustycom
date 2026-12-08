@@ -308,13 +308,16 @@ with those two readings as its only anchors.
 ## 8. The driver: a drop-in `RUSTC`
 
 Kriday's decision is a compiler that stands in rustc's place — `cargo build` with
-`RUSTC=bustyc`. That makes the CLI contract a phase with a budget rather than an
-afterthought, and the surface is exactly what cargo does, in order:
+`RUSTC=bustc`. The binary is `bustc`; it shipped as `bustyc` until the rename, and
+the new name is the only one — no alias binary, no compatibility shim, so `RUSTC`
+names one executable and every script builds and looks for that one. That makes the
+CLI contract a phase with a budget rather than an afterthought, and the surface is
+exactly what cargo does, in order:
 
-| cargo's step | invocation | what bustyc must do |
+| cargo's step | invocation | what bustc must do |
 |---|---|---|
-| probe the compiler | `bustyc -vV` | print `host:` and `release:`, plus the `LLVM version:` line |
-| learn the artifact names | `bustyc - --crate-name ___ --print=file-names ... -C metadata -C extra-filename` | apply rustc's naming rule, one name per line |
+| probe the compiler | `bustc -vV` | print `host:` and `release:`, plus the `LLVM version:` line |
+| learn the artifact names | `bustc - --crate-name ___ --print=file-names ... -C metadata -C extra-filename` | apply rustc's naming rule, one name per line |
 | compile one crate | the full flag set below | compile, emit, exit 0 / 1 / 101 |
 
 The compile line, verbatim from a `cargo build -v` on edition 2024, is the
@@ -357,7 +360,7 @@ usually blows the budget: **`-C incremental`**. Cargo passes it by default for d
 profiles, and rustc answers with a dep-graph and a query cache that stay resident
 across the build. v1 **accepts the flag and ignores it**: correct, and a full
 recompile per touch. It is never silently dropped — the driver records it in the
-invocation, `bustyc` warns once, and the budget table has no incremental row
+invocation, `bustc` warns once, and the budget table has no incremental row
 because there is no incremental state. The cost of adding it later is the
 dep-graph itself, which is judgement in the tens of megabytes and is not in this
 budget.
@@ -371,7 +374,7 @@ that already pins a native library keeps it.
 
 ## 9. The link step
 
-Objects, then the system `cc`. `bustyc` produces one object per item, writes it
+Objects, then the system `cc`. `bustc` produces one object per item, writes it
 under `--out-dir`, and hands the set to the linker driver; for an `rlib` the
 objects are archived beside this compiler's metadata. Native libraries from
 `-L native=` and `-l` reach `cc` untouched. `-C linker=` is honoured and
@@ -559,7 +562,7 @@ cites, and moving them is out of scope.
 | `busty-mono` | the instance set, one item's instantiation | the collector's replacement |
 | `busty-codegen` | the `Backend` trait, `ContextPool`, the LLVM backend behind `feature = "llvm"` | a build without LLVM still compiles the compiler |
 | `busty-macro-host` | the proc-macro host binary | a separate process, by decision |
-| `busty-driver` | the CLI, the phase order, the link; bin `bustyc` | the only crate that knows the order |
+| `busty-driver` | the CLI, the phase order, the link; bin `bustc` | the only crate that knows the order |
 
 The LLVM binding is a feature, not a dependency: `cargo test` is green on a
 machine with no `llvm-sys`, and the driver refuses at codegen with `BUSTY001`
@@ -619,7 +622,7 @@ Three properties of that set are the design, not style:
    Parse, expand and codegen see one file or one item and cannot accidentally
    accumulate.
 2. **`Footprint` is on every crate-wide structure**, so the budget's rows can be
-   asked of a running compiler (`bustyc --print=busty-memory`) rather than only
+   asked of a running compiler (`bustc --print=busty-memory`) rather than only
    read out of a document.
 3. **Every refusal is a `Diags` diagnostic with a code**, so the phase threads
    cannot express "not implemented" as a silent pass.
@@ -646,7 +649,7 @@ pub extern "C" fn main() -> i32 { 7 }
 Built through the interface cargo uses —
 
 ```
-bustyc --crate-name hello --edition=2024 --crate-type bin \
+bustc --crate-name hello --edition=2024 --crate-type bin \
        --emit=link -C extra-filename=-1 -o hello src/main.rs
 ./hello; echo $?   # 7
 ```
@@ -809,7 +812,7 @@ has no such diagnostic, so what it matches is the folding.
 | the proc-macro bridge ABI | it is unstable and we are not rustc | the first crate with a `derive` (blueline's clap and serde) |
 | trait coverage against a real tree | 30 direct dependencies exercise corners a fixture does not | the first blueline item that fails to check; the instrument is items-checked over items-total |
 | borrow-check weakness | a false accept is a miscompile, a false reject is a broken build | the design's rule is reject, so the signal is a rejected-but-valid crate in the conformance set |
-| the codegen row with real IR | no prototype prices LLVM with real MIR | `bustyc --print=busty-memory` on the first crate with a function in it |
+| the codegen row with real IR | no prototype prices LLVM with real MIR | `bustc --print=busty-memory` on the first crate with a function in it |
 | `std` linkage | objects, unwinding and the sysroot's `.rlib`s all have to agree | the first binary that does not use `#![no_std]` |
 | incremental absence | dev builds recompile everything | `cargo build` time on the fixture, from the first crate that builds |
 

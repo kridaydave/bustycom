@@ -1,4 +1,4 @@
-//! `bustyc` — the binary cargo calls when it is told `RUSTC=bustyc`.
+//! `bustc` — the binary cargo calls when it is told `RUSTC=bustc`.
 
 use std::process::ExitCode;
 
@@ -14,7 +14,7 @@ const COMPILE_STACK: usize = 64 * 1024 * 1024;
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let worker = std::thread::Builder::new().name("bustyc".to_owned()).stack_size(COMPILE_STACK).spawn(move || {
+    let worker = std::thread::Builder::new().name("bustc".to_owned()).stack_size(COMPILE_STACK).spawn(move || {
         busty_driver::run(args)
     });
     let code = match worker {
