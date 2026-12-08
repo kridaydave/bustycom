@@ -324,9 +324,10 @@ cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
   width for a scalar, the string's content for a `&str`. The driver compiles it
   with the `cc` the link step already requires and links it into **every** binary
   — not only one that names a map, because a library crate that uses one archives
-  calls the final link cannot see through an archive's symbol table. Measured on
-  the device under load, one `cc -c -O2 -fPIC` of it is 0.20–0.23 s per binary
-  link; a library link is an `ar` and pays nothing. A build that links this
+  calls the final link cannot see through an archive's symbol table. So every
+  binary link pays one `cc -c -O2 -fPIC` of this file; the PR body carries the
+  device measurement of that compile, which this page does not re-derive, and a
+  library link is an `ar` and pays nothing. A build that links this
   compiler's objects itself — `--emit=obj`, or an rlib carried somewhere else —
   has to link `hashmap_runtime.c` beside them: the runtime's definitions are not in
   any object this compiler emits. The algorithm is unit-tested
