@@ -291,12 +291,19 @@ jobs:
         with:
           shared-key: memory
           # One entry per line, `manifest -> target`: the store's crate and the
-          # bench crate's build are what this job repeats every run, and the
-          # `.rmeta` the ingest reads comes out of the second.
+          # bench crate are what this job builds.
           workspaces: |
             experiments/flat-store -> target
             bench/app -> target
-          cache-targets: "true"
+          # Registry only, and not `true` as it was: restoring `bench/app/target`
+          # gave `cargo build` a dep-info file whose build-script output was gone
+          # ("could not parse/generate dep info at .../build/serde_derive/.../out",
+          # run 48101672757), which fails the job rather than rebuilding. The
+          # build is 30 s from cold (5.14 s of it the bench crate) and caching it
+          # saves less than the class of failure it opens. It also closes the
+          # reviewer's finding that a restored `.rmeta` is an input to
+          # `metadata.bytes_per_item_on_disk` — the file is built here now.
+          cache-targets: "false"
           ir-assembler: false
 
       - name: Ask the host
