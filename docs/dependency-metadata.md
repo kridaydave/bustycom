@@ -62,11 +62,19 @@ A public item inside a **private module** is not in the image either, and a
 dependent that writes the path gets the same "cannot find" rustc gives as `E0603`.
 
 A published type is carried only if every type its fields name is carried too: a
-private field type, or one already left out, makes the whole type unrepresentable,
-and a public function whose signature names such a type is left out with it. The
-crate's own build warns for each public item the image withholds. rustc instead
-warns `private_interfaces` and lets dependents use the type opaquely; an opaque
-type is not a shape this image can express.
+private field type, a type from another crate, or one already left out makes the
+whole type unrepresentable, and a public function whose signature names such a
+type is left out with it. The crate's own build warns for each public type or
+function it withholds **for that reason**; a `pub const`, an impl method or an
+item in a private module is withheld without a warning (and is named separately
+above).
+
+rustc carries a `pub struct Pub { helper: Helper }` in full even when `Helper`
+is private — a private *field* type is not a `private_interfaces` lint — so a
+dependent may name `Pub`; where rustc does lint (`pub fn worse() -> Helper`), the
+dependent gets a hard "type is private" error. This image carries neither shape:
+it omits the type and any function whose signature names one, so a dependent gets
+"cannot find". That divergence is stated here rather than papered over.
 
 ## The rlib
 

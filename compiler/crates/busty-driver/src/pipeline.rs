@@ -1636,7 +1636,7 @@ fn metadata_image(
                 None,
                 Span::DUMMY,
                 format!(
-                    "the public type `{path}` is not in this crate's metadata image: a field's type is not representable outside this crate, so a dependent cannot name it"
+                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
                 ),
             ));
         }
@@ -1714,7 +1714,7 @@ fn metadata_image(
                     None,
                     Span::DUMMY,
                     format!(
-                        "the public function `{path}` is not in this crate's metadata image: a parameter's type is not representable outside this crate, so a dependent cannot call it"
+                        "the public function `{path}` is not in this crate's metadata image: a parameter's type is not a type this image can spell, so a dependent cannot call it"
                     ),
                 ));
                 continue;
@@ -1724,7 +1724,7 @@ fn metadata_image(
                     None,
                     Span::DUMMY,
                     format!(
-                        "the public function `{path}` is not in this crate's metadata image: its return type is not representable outside this crate, so a dependent cannot call it"
+                        "the public function `{path}` is not in this crate's metadata image: its return type is not a type this image can spell, so a dependent cannot call it"
                     ),
                 ));
                 continue;
