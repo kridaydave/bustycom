@@ -1,0 +1,1130 @@
+//! Iterator chains: `iter`/`into_iter`, the adapters over them, and the consumers
+//! that end one.
+//!
+//! ## What an iterator is here
+//!
+//! There is no `Iterator` trait in this build and no associated type to give it an
+//! `Item`: `trait Iterator { type Item; … }` is a construct resolve refuses by name.
+//! What a chain *is*, then, is not a value holding a cursor — it is the sequence an
+//! adapter names, lowered to the loops this build already has (a `for` over a slice
+//! or a vector, a `while` over an index, an index read, a `Vec::push`) built from the
+//! `TExpr` kinds the corpus already pins. MIR and codegen learned nothing for this
+//! file, which is the point: a chain lowered to a new runtime shape would be a
+//! second implementation of every one of those loops.
+//!
+//! The item of a chain is a **value**, not a `&T`. `v.iter()` over a `Vec<u8>` hands
+//! the closures `u8`, where rustc's hands `&u8`: a closure written for rustc as
+//! `|c| *c == b' '` is `|c| c == b' '` here. `compiler/corpus/README.md` names this
+//! and the two other divergences, with the reason for each.
+//!
+//! ## The pieces
+//!
+//! A chain is a [`Source`], the [`Step`]s applied in the order written, and one
+//! [`Ask`] — what the consumer wants from each item. The whole of it becomes one
+//! [`TBlock`]: a loop with the steps inlined into its body (`map` a call whose
+//! result the next step reads, `filter` a `continue`, `take` a `break`, `skip` a
+//! `continue`) and the consumer's own statement at the end of that body. `rev` is
+//! the one step that cannot be inlined into a forward loop, so it materialises what
+//! came before it into a vector and reverses that.
+//!
+//! A chain written at one expression is checked from the syntax down, so its
+//! closures run where `take` says rather than where they were written — the
+//! laziness rustc has. A chain bound to a name (`let it = v.iter();`) is
+//! materialised where it is bound, which is the boundary the README names.
+
+use busty_diag::Code;
+use busty_span::Span;
+use busty_store::{ElemTy, FloatTy, FnSig, IntTy, Ty};
+use busty_syntax::{BinOp, ExprKind, ExprTree};
+
+use crate::{refusal, Checker, LocalDecl, LocalId, TBlock, TExpr, TExprKind, TPlace, TStmt};
+
+/// The calls that name a sequence: the sources.
+const SOURCES: [&str; 2] = ["iter", "into_iter"];
+/// The calls that transform a sequence into another one.
+const ADAPTERS: [&str; 5] = ["map", "filter", "take", "skip", "rev"];
+/// The calls that end a sequence with a value.
+const CONSUMERS: [&str; 6] = ["collect", "count", "sum", "for_each", "last", "next"];
+
+/// Where a chain's elements come from.
+enum Source {
+    /// A slice value — `&v`, `&arr`, a subslice, a `&[T]` parameter — read by index.
+    Slice { value: TExpr, elem: ElemTy },
+    /// A vector taken by value: `v.into_iter()`. The loop owns the buffer and
+    /// releases it at its end, exactly as `for x in v` already does.
+    Vec { value: TExpr, elem: ElemTy },
+}
+
+impl Source {
+    fn elem(&self) -> ElemTy {
+        match self {
+            Source::Slice { elem, .. } | Source::Vec { elem, .. } => *elem,
+        }
+    }
+}
+
+/// One adapter, with its argument checked against the item type the step before it
+/// hands over.
+enum Step {
+    Map { f: TExpr, to: ElemTy },
+    Filter { f: TExpr },
+    Take(TExpr),
+    Skip(TExpr),
+    Rev,
+}
+
+/// A source and the steps written over it.
+struct Chain {
+    source: Source,
+    steps: Vec<Step>,
+    /// The statements the source needs before its loop: the binding of a temporary
+    /// an array or vector value had to be read out of. They travel with the chain
+    /// so the block that lowers it is the block that declares them.
+    prelude: Vec<TStmt>,
+    /// The binding an iterator value was read from, when the receiver named one.
+    /// `next` advances it — the one consumer whose answer depends on what the last
+    /// call left behind.
+    bound: Option<TPlace>,
+}
+
+impl Chain {
+    fn elem(&self) -> ElemTy {
+        self.elems().last().copied().unwrap_or_else(|| self.source.elem())
+    }
+
+    /// The item types the chain passes through: one before the first step and one
+    /// after each, which is what its loops and the vectors between them are typed by.
+    fn elems(&self) -> Vec<ElemTy> {
+        let mut elems = vec![self.source.elem()];
+        for step in &self.steps {
+            let next = match step {
+                Step::Map { to, .. } => *to,
+                _ => *elems.last().unwrap_or(&self.source.elem()),
+            };
+            elems.push(next);
+        }
+        elems
+    }
+}
+
+/// What a consumer wants from each item.
+enum Ask {
+    /// Push it into a vector.
+    Collect,
+    /// Count it.
+    Count,
+    /// Add it.
+    Sum,
+    /// Call this closure with it.
+    ForEach(TExpr),
+    /// Remember the last one.
+    Last,
+    /// Remember the first one.
+    Next,
+}
+
+/// One step after the block's declarations are laid down: each closure and each
+/// bound is read from the local that holds it, so neither is evaluated per item.
+enum Prepared {
+    Map { f: LocalId, f_ty: Ty, to: ElemTy },
+    Filter { f: LocalId, f_ty: Ty },
+    Take { n: LocalId, count: LocalId },
+    Skip { n: LocalId, count: LocalId },
+    Rev,
+}
+
+/// The consumer, once its result has a local.
+enum Terminal {
+    Collect { out: LocalId },
+    Count { n: LocalId },
+    Sum { acc: LocalId },
+    ForEach { f: LocalId, f_ty: Ty },
+    Last { r: LocalId },
+    Next { r: LocalId },
+}
+
+/// What a loop walks: the chain's own source, or the vector `rev` materialised.
+enum Input {
+    Source(Source),
+    Vec { local: LocalId, elem: ElemTy },
+}
+
+impl<'a> Checker<'a> {
+    /// One iterator call whose receiver is a chain written at this expression.
+    ///
+    /// This is the fused path: `v.iter().map(f).take(2).sum()` is one loop and `f`
+    /// runs twice. It is entered only when the chain is rooted at a name whose type
+    /// is a sequence, so a user type with a method called `map` is never read as an
+    /// adapter: the root is probed from the binding's own type, which reports
+    /// nothing and evaluates nothing.
+    pub(crate) fn iter_chain_call(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        // A chain's receiver is a call, never a bare name: `v.count()` on a plain
+        // vector is not an iterator call, and is left to the surface that owns `Vec`.
+        if !is_iter_name(name) || !matches!(receiver.kind, ExprKind::MethodCall { .. }) || !self.chain_rooted(receiver) {
+            return Ok(None);
+        }
+        let mut prelude = Vec::new();
+        let Some(mut chain) = self.chain_of(&mut prelude, receiver)? else { return Ok(None) };
+        chain.prelude = prelude;
+        self.apply_iter(name, chain, args, span, expected).map(Some)
+    }
+
+    /// One iterator call on a receiver already checked: `iter`/`into_iter` over a
+    /// sequence value, or an adapter or a consumer over this build's iterator — a
+    /// vector, or the materialised chain a name was bound to.
+    pub(crate) fn iter_value_call(
+        &mut self,
+        receiver: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        // Two adapters on a sequence are refused by name rather than answered
+        // wrongly: the item of a chain is a copy, so a write through `iter_mut` would
+        // not reach the sequence, and `enumerate`'s item is a pair this build has no
+        // type for. A method of the same name on the program's own type is not one
+        // of these, which is why the refusal asks what the receiver is first.
+        let sequence = matches!(
+            self.representative(receiver.ty),
+            Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
+        );
+        if sequence {
+            if let Some(reason) = refusing_adapter(name) {
+                refusal(self.diags, span, reason);
+                return Err(());
+            }
+        }
+        let mut prelude = Vec::new();
+        let chain = match name {
+            "iter" | "into_iter" => match self.sequence_source(&mut prelude, receiver, name == "into_iter", span)? {
+                Some(source) => Chain { source, steps: Vec::new(), prelude, bound: None },
+                // Not a sequence: the ordinary method lookup reports whatever it is.
+                None => return Ok(None),
+            },
+            _ if is_adapter(name) || is_consumer(name) => match self.representative(receiver.ty) {
+                Ty::Vec { elem } => {
+                    let source = self.vec_source(&mut prelude, &receiver, elem, false, span)?;
+                    let bound = match &receiver.kind {
+                        TExprKind::Local(local) => Some(place(*local)),
+                        TExprKind::Read { place } => Some(place.clone()),
+                        _ => None,
+                    };
+                    Chain { source, steps: Vec::new(), prelude, bound }
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        self.apply_iter(name, chain, args, span, expected).map(Some)
+    }
+
+    /// Whether this expression is a chain rooted at a name whose type is a sequence.
+    ///
+    /// Read from the bindings' types only: nothing is evaluated and no diagnostic is
+    /// reported here, so a chain that turns out not to be one costs nothing.
+    fn chain_rooted(&self, expr: &ExprTree) -> bool {
+        match &expr.kind {
+            ExprKind::MethodCall { receiver, name, .. } => match name.as_str() {
+                "iter" | "into_iter" | "iter_mut" | "enumerate" => self.sequence_root(receiver),
+                _ if is_adapter(name) || is_consumer(name) => self.chain_rooted(receiver),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether a name's own type is a sequence — a slice, an array or a vector.
+    fn sequence_root(&self, expr: &ExprTree) -> bool {
+        let ExprKind::Path { segments, .. } = &expr.kind else { return false };
+        if segments.len() != 1 {
+            return false;
+        }
+        match self.lookup_local(&segments[0]) {
+            Some(local) => matches!(
+                self.representative(self.locals[local as usize].ty),
+                Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
+            ),
+            None => false,
+        }
+    }
+
+    /// A chain read from the syntax down. `None` when the receiver is not a chain
+    /// this build reads as one — the caller's cue to try the ordinary surface.
+    fn chain_of(&mut self, prelude: &mut Vec<TStmt>, expr: &ExprTree) -> Result<Option<Chain>, ()> {
+        let ExprKind::MethodCall { receiver, name, name_span: span, args } = &expr.kind else { return Ok(None) };
+        match name.as_str() {
+            "iter" | "into_iter" => {
+                let source = self.check_sequence(prelude, receiver, name == "into_iter", *span)?;
+                Ok(source.map(|source| Chain {
+                    source,
+                    steps: Vec::new(),
+                    prelude: Vec::new(),
+                    bound: None,
+                }))
+            }
+            _ if is_adapter(name) || is_consumer(name) => {
+                let Some(mut chain) = self.chain_of(prelude, receiver)? else { return Ok(None) };
+                // A consumer under another call is not a chain: `v.iter().count().map(..)`
+                // has an `usize` where an iterator would have to be.
+                self.push_step(&mut chain, name, args, *span)?;
+                Ok(Some(chain))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A sequence read as a value rather than as the root of a chain: a slice, an
+    /// array or a vector, by its place when it has one and by a temporary when it is
+    /// written in place.
+    fn check_sequence(
+        &mut self,
+        prelude: &mut Vec<TStmt>,
+        expr: &ExprTree,
+        by_move: bool,
+        span: Span,
+    ) -> Result<Option<Source>, ()> {
+        if self.is_place(expr) {
+            let (place, ty) = self.check_place(expr)?;
+            let value = TExpr { ty, span: expr.span, kind: TExprKind::Read { place } };
+            return self.sequence_source(prelude, value, by_move, span);
+        }
+        let value = self.check_expr(expr, None)?;
+        self.sequence_source(prelude, value, by_move, span)
+    }
+
+    /// The source a checked value stands for: a slice read where it is, an array
+    /// read through a made slice, a vector borrowed through one — or, for
+    /// `into_iter` on a name, the vector itself, moved into the loop.
+    fn sequence_source(
+        &mut self,
+        prelude: &mut Vec<TStmt>,
+        value: TExpr,
+        by_move: bool,
+        span: Span,
+    ) -> Result<Option<Source>, ()> {
+        match self.representative(value.ty) {
+            Ty::Slice { elem, .. } => Ok(Some(Source::Slice { value, elem })),
+            Ty::Array { elem, len } => {
+                let place = self.temp_place(prelude, value, span)?;
+                Ok(Some(Source::Slice {
+                    value: TExpr {
+                        ty: Ty::Slice { elem, mutable: false },
+                        span,
+                        kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                    },
+                    elem,
+                }))
+            }
+            Ty::Vec { elem } => self.vec_source(prelude, &value, elem, by_move, span).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// A vector as a source: borrowed through a slice, so a chain never takes the
+    /// vector away from the name it was written on — or, for `into_iter` on a name,
+    /// moved into the loop that owns its buffer.
+    fn vec_source(
+        &mut self,
+        prelude: &mut Vec<TStmt>,
+        value: &TExpr,
+        elem: ElemTy,
+        by_move: bool,
+        span: Span,
+    ) -> Result<Source, ()> {
+        if by_move {
+            // A vector that is a field has no binding to empty, and the loop would
+            // free a buffer the field still names. A name is the one place a move is
+            // the move rustc makes.
+            let TExprKind::Local(local) = value.kind else {
+                refusal(self.diags, span, "iterating a vector that is not a name, by value");
+                return Err(());
+            };
+            self.move_out(local, span)?;
+            return Ok(Source::Vec { value: read(local, Ty::Vec { elem }, span), elem });
+        }
+        let place = self.temp_place(prelude, value.clone(), span)?;
+        Ok(Source::Slice {
+            value: TExpr {
+                ty: Ty::Slice { elem, mutable: false },
+                span,
+                kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+            },
+            elem,
+        })
+    }
+
+    /// The place a value is read from: its own when it is a place, and a temporary
+    /// holding it otherwise. A temporary is declared where it is minted, so the
+    /// block that declares the chain's names has to be the one that is being built.
+    fn temp_place(&mut self, prelude: &mut Vec<TStmt>, value: TExpr, span: Span) -> Result<TPlace, ()> {
+        match &value.kind {
+            TExprKind::Read { place } => Ok(place.clone()),
+            TExprKind::Local(local) => Ok(place(*local)),
+            _ => {
+                let local = self.mint(value.ty, false, span);
+                prelude.push(TStmt::Let { local, init: value });
+                Ok(place(local))
+            }
+        }
+    }
+
+    /// One adapter, checked against the item type the chain hands it.
+    fn push_step(&mut self, chain: &mut Chain, name: &str, args: &[ExprTree], span: Span) -> Result<(), ()> {
+        let item = chain.elem().ty();
+        if name == "rev" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
+            chain.steps.push(Step::Rev);
+            return Ok(());
+        }
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this method takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        match name {
+            "map" => {
+                let want = FnSig { params: vec![item], ret: self.fresh_generic(span) };
+                let (f, ret) = self.iter_closure(&args[0], &want, span)?;
+                let Some(to) = ElemTy::of(ret) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `map` to `{}`: the item of a chain is held in a vector, whose element is a number, a `bool`, a `char` or a struct",
+                            self.shown(ret)
+                        ),
+                    );
+                    return Err(());
+                };
+                chain.steps.push(Step::Map { f, to });
+                Ok(())
+            }
+            "filter" => {
+                let want = FnSig { params: vec![item], ret: Ty::Bool };
+                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                chain.steps.push(Step::Filter { f });
+                Ok(())
+            }
+            "take" | "skip" => {
+                let n = self.check_expr(&args[0], Some(usize_ty()))?;
+                let n = self.coerce(span, usize_ty(), n)?;
+                chain.steps.push(match name {
+                    "take" => Step::Take(n),
+                    _ => Step::Skip(n),
+                });
+                Ok(())
+            }
+            _ => unreachable!("push_step takes an adapter only"),
+        }
+    }
+
+    /// A closure — or a name, a function item or a function pointer — checked
+    /// against the signature the chain calls it with. The item type is what the
+    /// closure's parameter is: without it `|x| x * 2` would have nothing to infer
+    /// from, which is why rustc's `Map` carries the same signature.
+    fn iter_closure(&mut self, arg: &ExprTree, want: &FnSig, span: Span) -> Result<(TExpr, Ty), ()> {
+        if let ExprKind::Closure { params, body, by_move, ret } = &arg.kind {
+            let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(want))?;
+            self.apply_call_hint(closure.ty, want);
+            let Some(id) = closure_id(self.representative(closure.ty)) else {
+                self.diags.error(Code::TYPE_MISMATCH, span, "mismatched types: this closure is not one of this build's");
+                return Err(());
+            };
+            let have = match self.store.closures.get(id as usize) {
+                Some(row) => row.sig.clone(),
+                None => return Err(()),
+            };
+            // The closure's own answer is the step's item type; a `filter` asks for
+            // `bool` and a body that answers anything else is rustc's E0308.
+            let ret = self.settle(have.ret, span)?;
+            let asked = self.settle(want.ret, span)?;
+            if asked != ret {
+                return self.mismatch(span, asked, ret);
+            }
+            return Ok((closure, ret));
+        }
+        // A name, a function item or a function pointer: its own signature is what
+        // the call is checked against.
+        let value = self.check_expr(arg, None)?;
+        let Some(sig) = self.callable_sig(value.ty) else {
+            self.diags.error(
+                Code::NOT_CALLABLE,
+                span,
+                format!("expected a closure, found `{}`", self.shown(value.ty)),
+            );
+            return Err(());
+        };
+        if sig.params.len() != want.params.len() {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes {} argument but {} were supplied", sig.params.len(), want.params.len()),
+            );
+            return Err(());
+        }
+        for (found, wanted) in sig.params.iter().zip(want.params.iter()) {
+            self.unify(*found, *wanted);
+        }
+        self.unify(sig.ret, want.ret);
+        let ret = self.settle(sig.ret, span)?;
+        let asked = self.settle(want.ret, span)?;
+        if asked != ret {
+            return self.mismatch(span, asked, ret);
+        }
+        Ok((value, ret))
+    }
+
+    /// The signature a value is called with, when it is something callable.
+    fn callable_sig(&self, ty: Ty) -> Option<FnSig> {
+        match self.representative(ty) {
+            Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.sig.clone()),
+            Ty::FnPtr(id) => self.store.fn_ptrs.get(id as usize).cloned(),
+            Ty::FnItem(def) => self.res.sig(def).cloned(),
+            _ => None,
+        }
+    }
+
+    /// An element with every inference variable settled: what the loops' locals and
+    /// the vectors between them are typed by. rustc's fallback (`i32`, `f64`) is
+    /// what an element nothing constrained becomes.
+    fn settle_elem(&mut self, elem: ElemTy) -> ElemTy {
+        if !elem.is_open() {
+            return elem;
+        }
+        match ElemTy::of(self.representative(elem.ty())) {
+            Some(settled) if !settled.is_open() => settled,
+            _ => match elem {
+                ElemTy::FloatVar(_) => ElemTy::Float(FloatTy::F64),
+                _ => ElemTy::Int(IntTy::I32),
+            },
+        }
+    }
+
+    /// A call's answer type, once inference has had its say: a literal variable
+    /// falls back as rustc's does, and a generic argument nothing determined is
+    /// E0282 — the closure was written with no way to know what it returns.
+    fn settle(&mut self, ty: Ty, span: Span) -> Result<Ty, ()> {
+        match self.representative(ty) {
+            Ty::GenVar(_) => {
+                self.diags.error(
+                    Code::TYPE_ANNOTATION_NEEDED,
+                    span,
+                    "type annotations needed: this closure's return type is not determined by its body",
+                );
+                Err(())
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// What an iterator call means: an adapter or a source hands back the sequence
+    /// it made, and a consumer hands back what it read from it.
+    fn apply_iter(
+        &mut self,
+        name: &str,
+        mut chain: Chain,
+        args: &[ExprTree],
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<TExpr, ()> {
+        if let Some(reason) = refusing_adapter(name) {
+            refusal(self.diags, span, reason);
+            return Err(());
+        }
+        let elem = chain.elem().ty();
+        if is_adapter(name) {
+            self.push_step(&mut chain, name, args, span)?;
+            return self.chain_block(chain, Ask::Collect, span, expected);
+        }
+        if name == "iter" || name == "into_iter" {
+            // A source call written on a value rather than at the root of a chain:
+            // its sequence is already built, and it has no adapter to apply.
+            return self.chain_block(chain, Ask::Collect, span, expected);
+        }
+        match name {
+            "collect" => {
+                self.iter_no_args(args, span)?;
+                self.chain_block(chain, Ask::Collect, span, expected)
+            }
+            "count" => {
+                self.iter_no_args(args, span)?;
+                self.chain_block(chain, Ask::Count, span, expected)
+            }
+            "sum" => {
+                self.iter_no_args(args, span)?;
+                // An integer or float variable is a number too: `xs.iter().sum()` with
+                // an element nothing has settled yet is rustc's fallback, not a refusal.
+                if !self.representative(elem).is_numeric() {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `sum` of `{}`: this build adds numbers and has no `Sum` trait", self.shown(elem)),
+                    );
+                    return Err(());
+                }
+                self.chain_block(chain, Ask::Sum, span, expected)
+            }
+            "for_each" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                let want = FnSig { params: vec![elem], ret: Ty::Unit };
+                let (f, _) = self.iter_closure(&args[0], &want, span)?;
+                self.chain_block(chain, Ask::ForEach(f), span, expected)
+            }
+            "last" => {
+                self.iter_no_args(args, span)?;
+                self.chain_block(chain, Ask::Last, span, expected)
+            }
+            "next" => {
+                self.iter_no_args(args, span)?;
+                // An iterator bound to a name is advanced, not re-read: rustc's
+                // `next` takes an element *out* of it. One written at an expression
+                // has nothing to advance, so its answer is its first item.
+                if chain.steps.is_empty() {
+                    if let Some(bound) = chain.bound.clone() {
+                        let elem = chain.elem();
+                        self.check_place_can_write(&bound, span, false)?;
+                        return Ok(TExpr {
+                            ty: Ty::Option { elem },
+                            span,
+                            kind: TExprKind::Block(self.take_first(bound, elem, span)),
+                        });
+                    }
+                }
+                self.chain_block(chain, Ask::Next, span, expected)
+            }
+            _ => unreachable!("apply_iter takes an iterator name only"),
+        }
+    }
+
+    /// A consumer that takes nothing: `collect`, `count`, `sum`, `last`, `next`.
+    fn iter_no_args(&mut self, args: &[ExprTree], span: Span) -> Result<(), ()> {
+        if args.is_empty() {
+            return Ok(());
+        }
+        self.diags.error(
+            Code::WRONG_ARG_COUNT,
+            span,
+            format!("this method takes 0 arguments but {} were supplied", args.len()),
+        );
+        Err(())
+    }
+
+    /// One chain lowered: the block that walks it and answers with the consumer's
+    /// value.
+    fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+        // The type the position asks for is what settles an item nothing else did:
+        // `let v: Vec<i64> = xs.iter().map(|x| x * 2).collect();` reads the `Vec<i64>`
+        // the way rustc's `collect` does, through the elements.
+        if let Some(want) = expected.map(|ty| self.representative(ty)) {
+            let item = chain.elem().ty();
+            let target = match (want, &ask) {
+                (Ty::Vec { elem }, Ask::Collect) => Some(elem.ty()),
+                (Ty::Int(_) | Ty::Float(_), Ask::Sum) => Some(want),
+                _ => None,
+            };
+            if let Some(target) = target {
+                self.unify(item, target);
+            }
+        }
+        // Everything still open settles on rustc's fallback before a loop is built:
+        // a loop's locals and vectors carry the element type, not a variable.
+        let mut settled = Vec::with_capacity(chain.steps.len());
+        for step in std::mem::take(&mut chain.steps) {
+            settled.push(match step {
+                Step::Map { f, to } => Step::Map { f, to: self.settle_elem(to) },
+                other => other,
+            });
+        }
+        chain.steps = settled;
+        let elems = chain.elems();
+        let item = chain.elem();
+        let mut block = chain.prelude.clone();
+        let prepared = self.prepare(&chain, &mut block, span);
+        let (terminal, ty) = match ask {
+            Ask::Collect => {
+                let out = self.mint(Ty::Vec { elem: item }, true, span);
+                block.push(TStmt::Let { local: out, init: vec_new(item, span) });
+                // The block's tail is this local, so its buffer leaves the block with
+                // the value: the frame must not free it a second time.
+                self.locals[out as usize].moved = true;
+                (Terminal::Collect { out }, Ty::Vec { elem: item })
+            }
+            Ask::Count => {
+                let n = self.mint(usize_ty(), true, span);
+                block.push(TStmt::Let { local: n, init: int(0, usize_ty(), span) });
+                (Terminal::Count { n }, usize_ty())
+            }
+            Ask::Sum => {
+                let acc = self.mint(item.ty(), true, span);
+                block.push(TStmt::Let { local: acc, init: zero(item.ty(), span) });
+                (Terminal::Sum { acc }, item.ty())
+            }
+            Ask::ForEach(f) => {
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: f });
+                (Terminal::ForEach { f: local, f_ty }, Ty::Unit)
+            }
+            Ask::Last | Ask::Next => {
+                let r = self.mint(Ty::Option { elem: item }, true, span);
+                let none = TExpr { ty: Ty::Option { elem: item }, span, kind: TExprKind::None { elem: item } };
+                block.push(TStmt::Let { local: r, init: none });
+                let terminal = match ask {
+                    Ask::Last => Terminal::Last { r },
+                    _ => Terminal::Next { r },
+                };
+                (terminal, Ty::Option { elem: item })
+            }
+        };
+        self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+        let tail = match ty {
+            Ty::Unit => None,
+            _ => {
+                let result = match &terminal {
+                    Terminal::Collect { out } => *out,
+                    Terminal::Count { n } => *n,
+                    Terminal::Sum { acc } => *acc,
+                    Terminal::Last { r } | Terminal::Next { r } => *r,
+                    Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
+                };
+                Some(Box::new(read(result, ty, span)))
+            }
+        };
+        Ok(TExpr { ty, span, kind: TExprKind::Block(TBlock { stmts: block, tail, ty, diverges: false }) })
+    }
+
+    /// The block's own declarations. Every closure, bound and counter is held in a
+    /// local of the block, so a closure is built once and an argument is evaluated
+    /// once — rustc evaluates `take(n)` once too.
+    fn prepare(&mut self, chain: &Chain, block: &mut Vec<TStmt>, span: Span) -> Vec<Prepared> {
+        let mut prepared = Vec::with_capacity(chain.steps.len());
+        for step in &chain.steps {
+            prepared.push(match step {
+                Step::Map { f, to } => {
+                    let local = self.mint(f.ty, true, span);
+                    block.push(TStmt::Let { local, init: f.clone() });
+                    Prepared::Map { f: local, f_ty: f.ty, to: *to }
+                }
+                Step::Filter { f } => {
+                    let local = self.mint(f.ty, true, span);
+                    block.push(TStmt::Let { local, init: f.clone() });
+                    Prepared::Filter { f: local, f_ty: f.ty }
+                }
+                Step::Take(n) | Step::Skip(n) => {
+                    let bound = self.mint(usize_ty(), false, span);
+                    block.push(TStmt::Let { local: bound, init: n.clone() });
+                    let count = self.mint(usize_ty(), true, span);
+                    block.push(TStmt::Let { local: count, init: int(0, usize_ty(), span) });
+                    match step {
+                        Step::Take(_) => Prepared::Take { n: bound, count },
+                        _ => Prepared::Skip { n: bound, count },
+                    }
+                }
+                Step::Rev => Prepared::Rev,
+            });
+        }
+        prepared
+    }
+
+    /// The loops of one chain. `rev` is the boundary: everything before it is
+    /// materialised into a vector and reversed, and everything after walks that
+    /// reversal.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        input: Input,
+        steps: &[Prepared],
+        elems: &[ElemTy],
+        item: ElemTy,
+        terminal: &Terminal,
+        span: Span,
+        out: &mut Vec<TStmt>,
+    ) -> Result<(), ()> {
+        if let Some(at) = steps.iter().position(|step| matches!(step, Prepared::Rev)) {
+            let here = elems[at];
+            let mid = self.mint(Ty::Vec { elem: here }, true, span);
+            out.push(TStmt::Let { local: mid, init: vec_new(here, span) });
+            let forward = Terminal::Collect { out: mid };
+            self.run(input, &steps[..at], &elems[..=at], here, &forward, span, out)?;
+            let reversed = self.reverse(mid, here, span, out);
+            let next = Input::Vec { local: reversed, elem: here };
+            return self.run(next, &steps[at + 1..], &elems[at + 1..], item, terminal, span, out);
+        }
+        self.emit_loop(&input, steps, elems, item, terminal, span, out)
+    }
+
+    /// The one loop of a stage: the source's turn, the steps inline in its body, and
+    /// the consumer's statement at the end of that body.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_loop(
+        &mut self,
+        input: &Input,
+        steps: &[Prepared],
+        elems: &[ElemTy],
+        item: ElemTy,
+        terminal: &Terminal,
+        span: Span,
+        out: &mut Vec<TStmt>,
+    ) -> Result<(), ()> {
+        let first = elems.first().copied().unwrap_or(item);
+        let var = self.mint(first.ty(), false, span);
+        let mut body: Vec<TStmt> = Vec::new();
+        let mut cur = var;
+        let mut cur_ty = first.ty();
+        for (step, next) in steps.iter().zip(elems.iter().skip(1)) {
+            match step {
+                Prepared::Map { f, f_ty, .. } => {
+                    let called = call(read(*f, *f_ty, span), read(cur, cur_ty, span), next.ty(), span);
+                    let y = self.mint(next.ty(), false, span);
+                    body.push(TStmt::Let { local: y, init: called });
+                    cur = y;
+                    cur_ty = next.ty();
+                }
+                Prepared::Filter { f, f_ty } => {
+                    // `if !f(x) { continue; }` — written as an `if` whose *else*
+                    // continues, so the build's negation of a closure's `bool` is
+                    // never a second construct.
+                    let cond = call(read(*f, *f_ty, span), read(cur, cur_ty, span), Ty::Bool, span);
+                    body.push(if_stmt(
+                        cond,
+                        TBlock {
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Continue, span))],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: true,
+                        },
+                        true,
+                        span,
+                    ));
+                }
+                Prepared::Take { n, count } => {
+                    body.push(assign(*count, add(read(*count, usize_ty(), span), int(1, usize_ty(), span), span), span));
+                    let over = compare(BinOp::Gt, read(*count, usize_ty(), span), read(*n, usize_ty(), span), span);
+                    body.push(if_stmt(
+                        over,
+                        TBlock {
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: true,
+                        },
+                        false,
+                        span,
+                    ));
+                }
+                Prepared::Skip { n, count } => {
+                    body.push(assign(*count, add(read(*count, usize_ty(), span), int(1, usize_ty(), span), span), span));
+                    let within = compare(BinOp::Le, read(*count, usize_ty(), span), read(*n, usize_ty(), span), span);
+                    body.push(if_stmt(
+                        within,
+                        TBlock {
+                            stmts: vec![TStmt::Expr(diverging(TExprKind::Continue, span))],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: true,
+                        },
+                        false,
+                        span,
+                    ));
+                }
+                Prepared::Rev => unreachable!("`run` splits the chain at every `rev`"),
+            }
+        }
+        let value = read(cur, cur_ty, span);
+        match terminal {
+            Terminal::Collect { out: target } => {
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::VecPush { base: place(*target), value: Box::new(value) },
+                }));
+            }
+            Terminal::Count { n } => {
+                body.push(assign(*n, add(read(*n, usize_ty(), span), int(1, usize_ty(), span), span), span));
+            }
+            Terminal::Sum { acc } => {
+                let sum = add(read(*acc, cur_ty, span), value, span);
+                body.push(assign(*acc, sum, span));
+            }
+            Terminal::ForEach { f, f_ty } => {
+                body.push(TStmt::Expr(call(read(*f, *f_ty, span), value, Ty::Unit, span)));
+            }
+            Terminal::Last { r } => {
+                body.push(assign(*r, some(value, item, span), span));
+            }
+            Terminal::Next { r } => {
+                body.push(assign(*r, some(value, item, span), span));
+                body.push(TStmt::Expr(diverging(TExprKind::Break, span)));
+            }
+        }
+        let block = TBlock { stmts: body, tail: None, ty: Ty::Unit, diverges: false };
+        let kind = match input {
+            Input::Source(Source::Slice { value, .. }) => {
+                TExprKind::ForSlice { var, slice: Box::new(value.clone()), by_ref: false, body: block }
+            }
+            Input::Source(Source::Vec { value, .. }) => {
+                TExprKind::ForVec { var, vec: Box::new(value.clone()), body: block }
+            }
+            Input::Vec { local, elem } => {
+                self.locals[*local as usize].moved = true;
+                TExprKind::ForVec { var, vec: Box::new(read(*local, Ty::Vec { elem: *elem }, span)), body: block }
+            }
+        };
+        out.push(TStmt::Expr(TExpr { ty: Ty::Unit, span, kind }));
+        Ok(())
+    }
+
+    /// The block `it.next()` lowers to for an iterator bound to a name: the first
+    /// element taken *out* of the vector, so the next call answers with the one
+    /// after it. The rest shift down, which keeps the binding in its own order for
+    /// anything that reads it afterwards — that is what a name is for.
+    fn take_first(&mut self, it: TPlace, elem: ElemTy, span: Span) -> TBlock {
+        let vec_ty = Ty::Vec { elem };
+        let option = Ty::Option { elem };
+        let len = TExpr { ty: usize_ty(), span, kind: TExprKind::Len(Box::new(read_place(&it, vec_ty, span))) };
+        let empty = compare(BinOp::Eq, len.clone(), int(0, usize_ty(), span), span);
+        let nothing = TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr { ty: option, span, kind: TExprKind::None { elem } })),
+            ty: option,
+            diverges: false,
+        };
+        let first = self.mint(elem.ty(), false, span);
+        let i = self.mint(usize_ty(), true, span);
+        let element = TExpr {
+            ty: elem.ty(),
+            span,
+            kind: TExprKind::Index { base: it.clone(), index: Box::new(int(0, usize_ty(), span)) },
+        };
+        let next = add(read(i, usize_ty(), span), int(1, usize_ty(), span), span);
+        let more = compare(BinOp::Lt, next.clone(), len.clone(), span);
+        let moved = TExpr { ty: elem.ty(), span, kind: TExprKind::Index { base: it.clone(), index: Box::new(next) } };
+        let shift = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::IndexAssign {
+                base: it.clone(),
+                index: Box::new(read(i, usize_ty(), span)),
+                value: Box::new(moved),
+            },
+        };
+        let step_it = assign(i, add(read(i, usize_ty(), span), int(1, usize_ty(), span), span), span);
+        let shift_body = TBlock {
+            stmts: vec![TStmt::Expr(shift), step_it],
+            tail: None,
+            ty: Ty::Unit,
+            diverges: false,
+        };
+        let shifted = TExpr { ty: Ty::Unit, span, kind: TExprKind::While { cond: Box::new(more), body: shift_body } };
+        let popped = TExpr {
+            ty: Ty::Option { elem },
+            span,
+            kind: TExprKind::VecPop(Box::new(read_place(&it, vec_ty, span))),
+        };
+        let taken = TBlock {
+            stmts: vec![
+                TStmt::Let { local: first, init: element },
+                TStmt::Let { local: i, init: int(0, usize_ty(), span) },
+                TStmt::Expr(shifted),
+                TStmt::Expr(popped),
+            ],
+            tail: Some(Box::new(TExpr {
+                ty: option,
+                span,
+                kind: TExprKind::Some(Box::new(read(first, elem.ty(), span))),
+            })),
+            ty: option,
+            diverges: false,
+        };
+        TBlock {
+            stmts: Vec::new(),
+            tail: Some(Box::new(TExpr {
+                ty: option,
+                span,
+                kind: TExprKind::If {
+                    cond: Box::new(empty),
+                    then: nothing,
+                    otherwise: Some(Box::new(TExpr { ty: option, span, kind: TExprKind::Block(taken) })),
+                },
+            })),
+            ty: option,
+            diverges: false,
+        }
+    }
+
+    /// A vector holding `from`'s elements in the other order.
+    fn reverse(&mut self, from: LocalId, elem: ElemTy, span: Span, out: &mut Vec<TStmt>) -> LocalId {
+        let to = self.mint(Ty::Vec { elem }, true, span);
+        out.push(TStmt::Let { local: to, init: vec_new(elem, span) });
+        let i = self.mint(usize_ty(), true, span);
+        out.push(TStmt::Let { local: i, init: int(0, usize_ty(), span) });
+        let len = TExpr {
+            ty: usize_ty(),
+            span,
+            kind: TExprKind::Len(Box::new(read(from, Ty::Vec { elem }, span))),
+        };
+        let cond = compare(BinOp::Lt, read(i, usize_ty(), span), len.clone(), span);
+        let last = sub(len, int(1, usize_ty(), span), span);
+        let index = sub(last, read(i, usize_ty(), span), span);
+        let value = TExpr {
+            ty: elem.ty(),
+            span,
+            kind: TExprKind::Index { base: place(from), index: Box::new(index) },
+        };
+        let push = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::VecPush { base: place(to), value: Box::new(value) },
+        };
+        let body = TBlock {
+            stmts: vec![
+                TStmt::Expr(push),
+                assign(i, add(read(i, usize_ty(), span), int(1, usize_ty(), span), span), span),
+            ],
+            tail: None,
+            ty: Ty::Unit,
+            diverges: false,
+        };
+        out.push(TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::While { cond: Box::new(cond), body } }));
+        to
+    }
+
+    /// A local of the body, unnamed so that no source name can reach it.
+    fn mint(&mut self, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        let scope = *self.scopes.last().unwrap_or(&0);
+        self.locals.push(LocalDecl { name: String::new(), ty, mutable, param: false, span, scope, moved: false });
+        (self.locals.len() - 1) as LocalId
+    }
+}
+
+fn is_iter_name(name: &str) -> bool {
+    SOURCES.contains(&name)
+        || ADAPTERS.contains(&name)
+        || CONSUMERS.contains(&name)
+        || name == "iter_mut"
+        || name == "enumerate"
+}
+
+/// The two adapters a sequence refuses by name, with the reason each is refused:
+/// an item is a copy here, so `iter_mut`'s write through one would be lost, and a
+/// pair is the tuple shape this build has no type for.
+fn refusing_adapter(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "iter_mut" => {
+            "`iter_mut`: this build reads an item out of a sequence as a copy, so a write through one would not reach the sequence"
+        }
+        "enumerate" => "`enumerate`: its item is a pair, and this build has no tuple type to hold one in",
+        _ => return None,
+    })
+}
+
+fn is_adapter(name: &str) -> bool {
+    ADAPTERS.contains(&name)
+}
+
+fn is_consumer(name: &str) -> bool {
+    CONSUMERS.contains(&name)
+}
+
+fn closure_id(ty: Ty) -> Option<u32> {
+    match ty {
+        Ty::Closure(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn usize_ty() -> Ty {
+    Ty::Int(IntTy::Usize)
+}
+
+fn read_place(place: &TPlace, ty: Ty, span: Span) -> TExpr {
+    TExpr { ty, span, kind: TExprKind::Read { place: place.clone() } }
+}
+fn read(local: LocalId, ty: Ty, span: Span) -> TExpr {
+    TExpr { ty, span, kind: TExprKind::Local(local) }
+}
+
+fn place(local: LocalId) -> TPlace {
+    TPlace { local, projections: Vec::new() }
+}
+
+fn int(value: i128, ty: Ty, span: Span) -> TExpr {
+    TExpr { ty, span, kind: TExprKind::Int(value) }
+}
+
+fn zero(ty: Ty, span: Span) -> TExpr {
+    match ty {
+        Ty::Float(_) => TExpr { ty, span, kind: TExprKind::Float(0.0) },
+        _ => int(0, ty, span),
+    }
+}
+
+fn some(value: TExpr, elem: ElemTy, span: Span) -> TExpr {
+    TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) }
+}
+
+fn vec_new(elem: ElemTy, span: Span) -> TExpr {
+    TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecNew { elem, capacity: None } }
+}
+
+fn add(left: TExpr, right: TExpr, span: Span) -> TExpr {
+    let ty = left.ty;
+    TExpr { ty, span, kind: TExprKind::Binary(BinOp::Add, Box::new(left), Box::new(right)) }
+}
+
+fn sub(left: TExpr, right: TExpr, span: Span) -> TExpr {
+    let ty = left.ty;
+    TExpr { ty, span, kind: TExprKind::Binary(BinOp::Sub, Box::new(left), Box::new(right)) }
+}
+
+fn compare(op: BinOp, left: TExpr, right: TExpr, span: Span) -> TExpr {
+    TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(op, Box::new(left), Box::new(right)) }
+}
+
+fn call(callee: TExpr, arg: TExpr, ret: Ty, span: Span) -> TExpr {
+    TExpr { ty: ret, span, kind: TExprKind::CallValue { callee: Box::new(callee), args: vec![arg] } }
+}
+
+/// `if cond { body }`, or `if cond { } else { body }` — the shape a `continue`
+/// under a test takes without needing a negation.
+fn if_stmt(cond: TExpr, body: TBlock, invert: bool, span: Span) -> TStmt {
+    let empty = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+    let (then, otherwise) = match invert {
+        true => (empty, Some(Box::new(TExpr { ty: Ty::Unit, span, kind: TExprKind::Block(body) }))),
+        false => (body, None),
+    };
+    TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::If { cond: Box::new(cond), then, otherwise } })
+}
+
+fn assign(local: LocalId, value: TExpr, span: Span) -> TStmt {
+    TStmt::Expr(TExpr {
+        ty: Ty::Unit,
+        span,
+        kind: TExprKind::Assign { place: place(local), value: Box::new(value) },
+    })
+}
+
+fn diverging(kind: TExprKind, span: Span) -> TExpr {
+    TExpr { ty: Ty::Never, span, kind }
+}
