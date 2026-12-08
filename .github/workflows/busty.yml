@@ -51,15 +51,97 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - name: Give this job scratch and a build tree of its own
+        id: scratch
+        # `/tmp` on the worker is a 3.8 GB tmpfs shared with every other job on the
+        # box: the conformance lane stages a crate per corpus case plus a cargo
+        # target under `tempfile.TemporaryDirectory`, which reads `TMPDIR`, and run
+        # 48109943711 died there with `OSError: [Errno 122] Disk quota exceeded`
+        # while staging, with the compiler lane green. And `compiler/target` inside
+        # the checkout is one directory for whoever lands on the workspace — two
+        # pods writing it produced `could not parse/generate dep info at ...
+        # /compiler/target/debug/deps/proc_macro2-*.d: No such file or directory`
+        # (run 48110270390), cargo reading a dep-info another process had removed.
+        #
+        # So both live under the runner's own work directory, beside the checkout,
+        # in a path that names the run. Not `~/.capy/work` itself: that is shared
+        # crew scratch, and a tree put there lost its workspace crates between the
+        # two jobs twice tonight (run 48120434068: 411M at 17:49:52, 36M at
+        # 18:03:28, only the registry deps surviving).
+        #
+        # The compiler workspace reaches the run's tree through `compiler/target`,
+        # a symlink to it — which is also why `CARGO_TARGET_DIR` is *not* exported:
+        # it would redirect every cargo in the job, and `harness/tests/
+        # test_roundtrip.py` builds `experiments/flat-store` and runs the binary at
+        # `experiments/flat-store/target/release/`, so all five of its tests errored
+        # (run 48126435739). The symlink scopes exactly the one workspace this is
+        # about, and the slice and the corpus name `compiler/target/debug/bustc`
+        # literally.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          base="$(dirname "$GITHUB_WORKSPACE")/gha-work"
+          mkdir -p "$base" "$RUNNER_TEMP"
+          # A cancelled run never reaches its cleanup step. Three hours is six
+          # times the longest job timeout, so anything this old is dead; the globs
+          # keep the sweep to paths this workflow made, and it lists before
+          # removing so the log says what it took.
+          find "$base" -mindepth 1 -maxdepth 1 \
+            \( -name 'busty-target-*' -o -name 'busty-build-*.tar' \) -mmin +180 -print -exec rm -rf {} +
+          find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -name 'busty-tmp-*' -mmin +180 -print -exec rm -rf {} +
+          run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scratch="$RUNNER_TEMP/busty-tmp-$run-$GITHUB_JOB"
+          target="$base/busty-target-$run"
+          mkdir -p "$scratch" "$target"
+          {
+            echo "TMPDIR=$scratch"
+            echo "TMP=$scratch"
+            echo "TEMP=$scratch"
+            echo "BUSTY_TMP_ROOT=$scratch"
+            echo "BUSTY_TARGET_ROOT=$target"
+            echo "BUSTY_BUILD_TAR=$base/busty-build-$run.tar"
+          } >> "$GITHUB_ENV"
+          if [ -e compiler/target ] && [ ! -L compiler/target ]; then rm -rf compiler/target; fi
+          ln -sfn "$target" compiler/target
+          echo "scratch: $scratch"
+          echo "target:  $target"
+          echo "handoff: $base/busty-build-$run.tar"
+          df -h "$scratch"
+
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
           workspaces: compiler -> target
           ir-assembler: true
+          # A cached `compiler/target` is the shared build directory this job just
+          # moved out of the checkout, and on a self-hosted worker it does not hit
+          # anyway (`No cache found`, run 48110270390 attempt 4). The registry
+          # still caches; the tree does not.
+          cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
       - name: Compile the driver and the tests once
         run: (cd compiler && cargo build -p busty-driver --bin bustc && cargo test --no-run)
 
+      - name: Package this run's build for the gate
+        # A tar, not the directory: a tree left for the next job to pick up lost
+        # its workspace crates but kept its registry deps between the two jobs
+        # twice tonight (run 48120434068, 411M → 36M), while a file this job wrote
+        # and the gate unpacks is one this run made and nothing else touches.
+        # `-C` plus a bare basename keeps the archive free of absolute paths.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          tar -cf "$BUSTY_BUILD_TAR" -C "$(dirname "$BUSTY_TARGET_ROOT")" "$(basename "$BUSTY_TARGET_ROOT")"
+          echo "handoff: $(du -h "$BUSTY_BUILD_TAR" | cut -f1), $(tar -tf "$BUSTY_BUILD_TAR" | wc -l) entries"
+          tar -tf "$BUSTY_BUILD_TAR" | grep -qx "$(basename "$BUSTY_TARGET_ROOT")/debug/bustc" \
+            || { echo '::error::the handoff carries no bustc'; exit 2; }
+
       - name: Keep the build for the gate that runs it
+        # Not on a self-hosted worker: there the gate unpacks this run's tar from
+        # the box's own disk, so a cache round-trip would move the same bytes over
+        # the network to reach one machine. On a hosted runner the two jobs are
+        # different machines and this is the handoff.
+        if: runner.environment != 'self-hosted'
         uses: actions/cache/save@v4
         with:
           path: compiler/target
@@ -67,6 +149,34 @@ jobs:
           # gate can only ever run the binaries this run built. A snapshot from
           # another commit is not addressable from here.
           key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove this job's scratch
+        # Two workers share one 237 GB disk, so a job that walks away from its
+        # object files and staged crates fills it. `always()` because a red job
+        # cleans up too, and the `du`/`df` lines are the readings a reviewer asks
+        # for: how much this job staged, and what the disk looked like after. The
+        # build tree goes too — the tar above is what the gate reads, so nothing
+        # here has to survive this job.
+        if: always() && steps.scratch.outcome == 'success'
+        shell: bash
+        run: |
+          for root in "$BUSTY_TMP_ROOT" "$BUSTY_TARGET_ROOT"; do
+            echo "== $root"
+            df -h "$root"
+            du -sh "$root" || true
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            case "$root" in
+              */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
+              *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
+            esac
+          done
+          if [ -f "$BUSTY_BUILD_TAR" ]; then
+            echo "handoff kept for the gate: $(du -h "$BUSTY_BUILD_TAR" | cut -f1)"
+          elif [ "${{ job.status }}" = "success" ]; then
+            echo "::error::this job succeeded and left no handoff at $BUSTY_BUILD_TAR"
+            exit 2
+          fi
+          df -h "$(dirname "$BUSTY_TMP_ROOT")"
 
   selftest:
     # The merge bar, in one job and three lanes: the harness's own tests and the
@@ -77,6 +187,17 @@ jobs:
     runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
     needs: build
     timeout-minutes: 30
+    env:
+      # `harness/tests/test_denominator.py` holds two tests that measure a live
+      # process tree against absolute thresholds: they allocate 120-200 MiB and
+      # assert an absolute tree PSS, which on a shared four-core box is a coin
+      # flip — #107 went red on the sampler test with a diff that touches no
+      # measurement code, because the box was building another tree that minute.
+      # They run on every landing (master push, schedule, dispatch) and are
+      # skipped on a pull request, so the merge bar keeps only verdicts that do
+      # not depend on the load. The page gates that re-derive the published
+      # numbers from the artifact run in both cases.
+      BUSTY_SAMPLER_TESTS: ${{ github.event_name != 'pull_request' && '1' || '' }}
     steps:
       # Full history: the derived-file gate judges this branch against its merge
       # base, and a depth-1 checkout of a pull request's merge ref carries neither
@@ -84,27 +205,81 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Give this job scratch and a build tree of its own
+        id: scratch
+        # The same roots `build` computed, and they matter here for a different
+        # reason: the lanes need scratch on the 237 GB disk rather than in `/tmp`
+        # (a 3.8 GB tmpfs shared with every other job here — the conformance lane
+        # staged into it and died with `Errno 122`, run 48109943711), and the build
+        # arrives as a tar this run wrote, which the next step unpacks into a tree
+        # that is this job's alone.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          base="$(dirname "$GITHUB_WORKSPACE")/gha-work"
+          mkdir -p "$base" "$RUNNER_TEMP"
+          find "$base" -mindepth 1 -maxdepth 1 \
+            \( -name 'busty-target-*' -o -name 'busty-build-*.tar' \) -mmin +180 -print -exec rm -rf {} +
+          find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -name 'busty-tmp-*' -mmin +180 -print -exec rm -rf {} +
+          run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scratch="$RUNNER_TEMP/busty-tmp-$run-$GITHUB_JOB"
+          target="$base/busty-target-$run"
+          mkdir -p "$scratch" "$target"
+          {
+            echo "TMPDIR=$scratch"
+            echo "TMP=$scratch"
+            echo "TEMP=$scratch"
+            echo "BUSTY_TMP_ROOT=$scratch"
+            echo "BUSTY_TARGET_ROOT=$target"
+            echo "BUSTY_BUILD_TAR=$base/busty-build-$run.tar"
+          } >> "$GITHUB_ENV"
+          if [ -e compiler/target ] && [ ! -L compiler/target ]; then rm -rf compiler/target; fi
+          ln -sfn "$target" compiler/target
+          echo "scratch: $scratch"
+          echo "target:  $target"
+          echo "handoff: $base/busty-build-$run.tar"
+          df -h "$scratch"
       - uses: ./.github/actions/rust-env
         with:
           shared-key: compiler
           workspaces: compiler -> target
           ir-assembler: true
+          cache-targets: ${{ runner.environment == 'self-hosted' && 'false' || 'true' }}
 
       - name: Take this run's build
+        # A hosted runner gets it through the cache; a self-hosted worker unpacks
+        # the tar `build` wrote into this run's own target root. Unpacking rather
+        # than reusing a directory left behind is deliberate: the tar is one file
+        # this run named, and the directory `build` left in shared scratch lost its
+        # workspace crates twice tonight (411M → 36M between the two jobs while the
+        # registry deps survived), so nothing survives the gap but a file.
+        if: runner.environment != 'self-hosted'
         uses: actions/cache/restore@v4
         with:
           path: compiler/target
           key: compiler-target-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Unpack this run's build
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          du -h "$BUSTY_BUILD_TAR"
+          rm -rf "$BUSTY_TARGET_ROOT"
+          tar -xf "$BUSTY_BUILD_TAR" -C "$(dirname "$BUSTY_TARGET_ROOT")"
+          echo "unpacked $(tar -tf "$BUSTY_BUILD_TAR" | wc -l) entries into $BUSTY_TARGET_ROOT"
+          du -sh "$BUSTY_TARGET_ROOT"
 
       - name: Make the build newer than the checkout
         # cargo compares mtimes and a fresh checkout writes every source now, so
         # a restored artifact looks older than the tree and cargo rebuilds all of
         # it — paying a download *and* a build. The `bustc` check is the same
         # rule one level up: a restore that carried no binary must fail here, not
-        # be rebuilt quietly.
+        # be rebuilt quietly. `-L` because on a self-hosted worker `compiler/target`
+        # is a symlink to this run's tree.
         run: |
           test -x compiler/target/debug/bustc || { echo '::error::the restored build carries no bustc'; exit 2; }
-          find compiler/target -exec touch {} +
+          find -L compiler/target -exec touch {} +
 
       - name: Gate the published conformance pair against itself
         # `--gate` on the branch no longer compares the live run to the committed
@@ -240,6 +415,32 @@ jobs:
           # 710a1d13 this step went green with "No files were found".
           if-no-files-found: error
           retention-days: 90
+
+      - name: Remove this job's scratch
+        # Two workers share one 237 GB disk, so a job that walks away from its
+        # object files and staged crates fills it. `always()` because a red job
+        # cleans up too — the conformance lane is the one that ran out of room —
+        # and the `du`/`df` lines are the readings a reviewer asks for: how much
+        # this job staged, and what the disk looked like after. This job is the last
+        # consumer of the run's build, so the tar goes with it.
+        if: always() && steps.scratch.outcome == 'success'
+        shell: bash
+        run: |
+          for root in "$BUSTY_TMP_ROOT" "$BUSTY_TARGET_ROOT"; do
+            echo "== $root"
+            df -h "$root"
+            du -sh "$root" || true
+            find "$root" -mindepth 1 -maxdepth 1 -printf '   %f\n' | head -20
+            case "$root" in
+              */busty-tmp-*|*/busty-target-*) rm -rf -- "$root" ;;
+              *) echo "::error::refusing to remove '$root': not a scratch root this job made"; exit 2 ;;
+            esac
+          done
+          if [ -f "$BUSTY_BUILD_TAR" ]; then
+            ls -l "$BUSTY_BUILD_TAR"
+            rm -f -- "$BUSTY_BUILD_TAR"
+          fi
+          df -h "$(dirname "$BUSTY_TMP_ROOT")"
 
   compat:
     # What the rewrite has to compile before anything else can be claimed: the
