@@ -260,23 +260,41 @@ because they are runtime behaviour this layer deliberately does not implement:
   The mechanism is a chain of per-frame records rather than LLVM's
   `invoke`/`landingpad`: a body that owns something pushes a record — the previous
   frame's, its own cleanup, and the address of each droppable local and of its drop
-  flag — into one `linkonce_odr` chain head, and `busty_unwind` walks it. Three
-  consequences are worth naming, and the first two have corpus cases:
+  flag — into one `linkonce_odr` chain head, and `busty_unwind` walks it. What a
+  frame releases is exactly what its own return would, without the one case a
+  return cannot have: a destructor that panics. Six consequences are worth naming,
+  and the first four have corpus cases:
   - **A destructor that panics while the stack is already unwinding aborts**, as
     rustc's does: the walk stops, `abort` runs, and the process dies of `SIGABRT`
     (`conformance/corpus/items/drop_unwind_aborts.rs` records that status as `-6`).
     rustc's abort text is not here; the status and the stdout are.
-  - **A signed/unsigned index panic, a subslice range panic, an `assert!` and a
-    formatted `panic!` all take the same path.** The bounds helpers the module emits
-    print rustc's words and call the walker instead of `exit`. `unwrap` on an
-    `Err`/`None` reaches the same walker through `busty_fmt_exit`, though no corpus
-    case pins it because `unwrap` is refused for most receiver types.
-  - **A temporary is released where it is consumed, so a panic between its creation
-    and its consumption leaks it.** An owned temporary carries no drop flag —
-    liveness of temporaries across a statement is the one thing this MIR does not
-    have — so the unwind releases bindings and vectors and not temporaries. The
-    alternative, releasing a temporary through a slot no path has written, is a drop
-    of an uninitialised value, which is worse than a leak: it is unsound.
+  - **A destructor that panics while a field is overwritten is not run a second
+    time.** `p.first = x` releases the old `p.first`, and a field carries no drop
+    flag, so a panic inside that release would otherwise meet the value again as
+    the enclosing value's glue runs. The new value is stored before the old one's
+    glue runs instead, and what the glue then releases is the value the assignment
+    wrote — which is what rustc does with the expression's temporary
+    (`items/drop_unwind_field_assign.rs`, `items/drop_unwind_field_assign_kept.rs`).
+  - **A vector a binding has given away is not released a second time.** `for x in
+    v` and `v = w` copy the three words and leave the binding's copy stale, so the
+    frame's unwind trusts the checker's move record, exactly as the frame's return
+    does (`vec/drop_unwind_after_for.rs`, `vec/drop_unwind_after_assign.rs`).
+  - **A signed/unsigned index panic, a subslice range panic, a capacity overflow,
+    an `assert!` and a formatted `panic!` all take the same path.** The bounds
+    helpers the module emits print rustc's words and call the walker instead of
+    `exit`. `unwrap` on an `Err`/`None` reaches the walker through the prelude's
+    `__busty_panic`, and the formatter's own exit — the one a formatted `panic!`
+    reaches after its flush — calls the same walker; no corpus case pins the
+    `unwrap` path because `unwrap` is refused for most receiver types.
+  - **A value released where it is consumed is not released again, but a temporary
+    that is still live at the panic leaks.** An owned temporary carries no drop
+    flag — liveness of temporaries across a statement is the one thing this MIR
+    does not have — so the unwind releases bindings only. The window is wider than
+    one statement in one place: a by-value `for` moves its buffer into a loop local
+    that is live for the whole body. A vector binding the checker has marked moved
+    but whose move has not run yet leaks the same way. The alternative, releasing a
+    temporary through a slot no path has written, is a drop of an uninitialised
+    value, which is worse than a leak: it is unsound.
   - **There is no `catch_unwind`, no `resume_unwind` and no panic hook**, so nothing
     can stop an unwind before it reaches the top: a panic is always fatal here.
     Nothing in this corpus catches one either; a program that would is out of reach.

@@ -375,7 +375,8 @@ pub mod std {
         }
 
         // The three a caller reads a `Result` with, and the same `unwrap` rule an
-        // `Option`'s has: an `Err` ends the process rather than unwinding.
+        // `Option`'s has: an `Err` unwinds the frames above it and ends the process
+        // with no message of its own.
         impl<T, E> Result<T, E> {
             pub fn is_ok(&self) -> bool {
                 match self {
@@ -411,7 +412,7 @@ pub mod std {
         }
 
         // The three a `std` caller reads an `Option` with. `unwrap` on a `None`
-        // ends the process with rustc's exit status rather than unwinding.
+        // unwinds and ends the process with rustc's exit status, without a message.
         impl<T> Option<T> {
             pub fn is_some(&self) -> bool {
                 match self {

@@ -1067,15 +1067,13 @@ impl LlvmBackend {
             ir.push_str(&body);
             ir.push_str("  ret void\n}\n\n");
         }
-        let mut exit_declared = declares_exit;
         if !panics.is_empty() || needs_panic_message {
             ir.push_str("@stderr = external global ptr\n");
-            // A duplicate declaration is a module `llc` rejects, and `exit` may
-            // already be there: as a libc call this body makes, or as the
-            // formatter's own.
-            if !exit_declared {
+            // A duplicate declaration is a module `llc` rejects, and `exit` is
+            // declared once above: as a libc call this body makes, or by the
+            // formatter's runtime.
+            if !declares_exit {
                 ir.push_str("declare void @exit(i32)\n");
-                exit_declared = true;
             }
         }
         if !panics.is_empty() {
@@ -1086,9 +1084,6 @@ impl LlvmBackend {
             ir.push('\n');
         }
         if needs_unwind {
-            if !exit_declared {
-                ir.push_str("declare void @exit(i32)\n");
-            }
             if !unwind.is_empty() {
                 // The record: the previous frame's, this frame's cleanup, then the
                 // address of each droppable local and of the flag that says it is
@@ -4571,7 +4566,9 @@ entry:
 /// The header of a record is the same two words in every module: the previous
 /// record, then the cleanup to run for this frame. A walker typed against one
 /// frame shape could not run another's cleanup, so the header is read at fixed
-/// offsets and the rest of the record is the frame's own business.
+/// offsets — `i64 8` is the size of one pointer word on the only targets this
+/// backend emits for, the host's — and the rest of the record is the frame's own
+/// business.
 ///
 /// A panic inside a cleanup — a `Drop::drop` that panics while unwinding — is
 /// rustc's abort, which kills the process where it stands, and the guard makes it

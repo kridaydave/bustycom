@@ -57,7 +57,7 @@ modules live in, and nothing else, not even a `README.md`. An unknown key, a key
 |---|---|---|
 | `kind` | yes | `pass`, `refuse`, or `error` |
 | `stdout` | `pass`, `refuse` | the exact bytes rustc's binary writes, JSON-escaped |
-| `exit` | `pass`, `refuse` | the exit code rustc's binary returns |
+| `exit` | `pass`, `refuse` | the status rustc's binary returns: a non-negative exit code, or the negative number a run reports for a signal (`-6` for `SIGABRT`, which a panic inside a destructor during unwinding produces) |
 | `code` | `refuse`, `error` | the diagnostic code busty must emit: `BUSTY002` for a `refuse`, or the code rustc emits (`E0601`, …) for an `error` |
 | `rustc_code` | no | `error` only: the code rustc must emit, when it differs from `code` |
 | `notes` | no | a sentence for the reader; never read by the rig |
