@@ -171,6 +171,12 @@ pub struct PathError {
 pub struct GenericParam {
     pub name: String,
     pub bounds: Vec<DefId>,
+    /// The marker bounds written on the parameter (`Copy`, `Send`, `Sync`,
+    /// `Sized`, `Unpin`), by name. Nothing checks them at a call, where they are
+    /// accepted as no restriction; coherence does see them, because an impl
+    /// `impl<T: Copy> Show for T` covers fewer types than one that writes no
+    /// bound, and reading the two as the same reported an `E0119` rustc does not.
+    pub markers: Vec<String>,
     /// `F: Fn(i64) -> i64`: which call trait, and the signature it must have. A
     /// closure satisfies it when its own kind is at least as strong and its
     /// signature is the same; nothing else in this build does.
@@ -1215,7 +1221,22 @@ impl Resolution {
     /// still open may yet satisfy the bound, so it is not refused here.
     pub fn bounds_hold(&self, params: &[GenericParam], args: &[Ty]) -> bool {
         params.iter().enumerate().all(|(index, param)| {
-            let Some(arg) = args.get(index).copied() else { return param.bounds.is_empty() };
+            let Some(arg) = args.get(index).copied() else { return param.bounds.is_empty() && param.markers.is_empty() };
+            // An open argument satisfies a marker only by declaring it: coherence
+            // has to tell `impl<T: Copy> Show for T` from `impl<T> Show for T`, and
+            // a parameter that wrote no marker is not one of the types it covers.
+            if !param.markers.is_empty() {
+                let declared = match arg {
+                    Ty::Param(open) => params
+                        .get(open as usize)
+                        .is_some_and(|mine| param.markers.iter().all(|marker| mine.markers.contains(marker))),
+                    Ty::GenVar(_) => true,
+                    _ => true,
+                };
+                if !declared {
+                    return false;
+                }
+            }
             if !self.is_closed(arg) {
                 return true;
             }
@@ -1560,16 +1581,12 @@ impl Resolution {
             if let Some(ty) = self.assoc_unique(store, self_ty, trait_def, name) {
                 return Some(ty);
             }
-            diags.error(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                span,
-                format!(
-                    "the trait bound `{}: {}` is not satisfied: the associated type `{name}` has no binding without it: {what}",
-                    self.ty_name(self_ty),
-                    self.trait_name(store, trait_def)
-                ),
-            );
-            return None;
+            // No impl has been read yet — a field's type and a signature are both
+            // resolved before the impls are — so the projection is carried and
+            // read again at the instantiation. A field that still holds one is
+            // refused by name where fields are read.
+            let _ = what;
+            let _ = diags;
         }
         Some(self.projection(store, self_ty, trait_def, name))
     }
@@ -2095,7 +2112,7 @@ impl Resolution {
                 let params: Vec<GenericParam> = self
                     .params(template)
                     .iter()
-                    .map(|param| GenericParam { bounds: Vec::new(), ..param.clone() })
+                    .map(|param| GenericParam { bounds: Vec::new(), markers: Vec::new(), ..param.clone() })
                     .collect();
                 self.generics.push((def, params));
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
@@ -3912,7 +3929,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             PendingItem::Fn(f) => generic_params(store, &mut res, *module, &f.generics, diags),
             PendingItem::Struct(s) => generic_params(store, &mut res, *module, &s.generics, diags),
             PendingItem::Enum(e) => generic_params(store, &mut res, *module, &e.generics, diags),
-            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), call: None, span: Span::DUMMY }]),
+            PendingItem::Trait(_) => Some(vec![GenericParam { name: "Self".to_owned(), bounds: Vec::new(), markers: Vec::new(), call: None, span: Span::DUMMY }]),
             // A constant has no parameters of its own: a generic constant is a
             // construct this build refuses by name rather than guesses.
             PendingItem::Const(_) => None,
@@ -4110,16 +4127,13 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         let Some(trait_def) = header.trait_def else { continue };
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
         for supertrait in &decl.supertraits {
-            // A generic impl's own parameters are where the obligation is
-            // discharged: `impl<T: Sealed> Encode for T` owes `T: Sealed` by its
-            // header, which `impl_header_bounds` has already checked.
-            if !res.implements(header.self_ty, *supertrait) && !impl_params_owe(&header, *supertrait, &res) {
+            if !obligation_holds(&res, header.self_ty, *supertrait, &header.params) {
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
                     header.span,
                     format!(
                         "the trait bound `{}: {}` is not satisfied: `{}` requires it",
-                        res.ty_name(header.self_ty),
+                        obligation_name(&res, header.self_ty, &header.params),
                         res.trait_name(store, *supertrait),
                         decl.name
                     ),
@@ -4129,13 +4143,13 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         for (name, binding) in &header.assoc {
             let Some(declared) = decl.assoc_types.iter().find(|declared| &declared.name == name) else { continue };
             for bound in &declared.bounds {
-                if !res.implements(*binding, *bound) {
+                if !obligation_holds(&res, *binding, *bound, &header.params) {
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         header.span,
                         format!(
                             "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            res.ty_name(*binding),
+                            obligation_name(&res, *binding, &header.params),
                             res.trait_name(store, *bound),
                             name
                         ),
@@ -4434,9 +4448,21 @@ fn structure_is_plain(
 /// move rules at the instantiation, which is the one place the promise is testable
 /// here. `compiler/corpus/README.md` names the divergence.
 fn marker_bound(name: &str) -> bool {
-    // A bare name only: `my::Copy` is a path through a module, and a path that
-    // does not resolve is a missing trait rather than a marker this build lets by.
-    matches!(name, "Copy" | "Send" | "Sync" | "Sized" | "Unpin")
+    // A bare name, or the path the standard library declares it at: `Copy` and
+    // friends are `std::marker`/`core::marker` traits, and any other qualifier is a
+    // module of the reader's — a path that does not resolve is a missing trait
+    // rather than a marker this build lets by.
+    let (qualifier, bare) = match name.rsplit_once("::") {
+        Some((qualifier, bare)) => (Some(qualifier), bare),
+        None => (None, name),
+    };
+    matches!(bare, "Copy" | "Send" | "Sync" | "Sized" | "Unpin")
+        && qualifier.is_none_or(|head| head == "std::marker" || head == "core::marker")
+}
+
+/// The marker's own name, without a module path in front of it.
+fn marker_name(name: &str) -> &str {
+    name.rsplit_once("::").map(|(_, bare)| bare).unwrap_or(name)
 }
 
 fn generic_params(
@@ -4457,17 +4483,21 @@ fn generic_params(
     let all: Vec<GenericParam> = generics
         .params
         .iter()
-        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), call: None, span: param.span })
+        .map(|param| GenericParam { name: param.name.clone(), bounds: Vec::new(), markers: Vec::new(), call: None, span: param.span })
         .collect();
     let mut params: Vec<GenericParam> = Vec::with_capacity(generics.params.len());
     for param in &generics.params {
         let mut bounds = Vec::new();
+        let mut markers = Vec::new();
         let mut call = None;
         for bound in &param.bounds {
             match bound {
                 BoundTree::Trait(name) => match res.trait_path(store, module, name) {
                     Some(def) => bounds.push(def),
-                    None if marker_bound(name) => {}
+                    // A marker bound is not enforced at a call, but coherence has to
+                    // see it: the parameter carries the name so that `bounds_hold`
+                    // can tell `impl<T: Copy> Show for T` from `impl<T> Show for T`.
+                    None if marker_bound(name) => markers.push(marker_name(name).to_owned()),
                     None => {
                         // The parameter is still registered, with the bounds that
                         // resolved: losing it would turn one mistake into a second
@@ -4521,7 +4551,7 @@ fn generic_params(
                 }
             }
         }
-        params.push(GenericParam { name: param.name.clone(), bounds, call, span: param.span });
+        params.push(GenericParam { name: param.name.clone(), bounds, markers, call, span: param.span });
     }
     Some(params)
 }
@@ -5447,7 +5477,7 @@ fn resolve_fields(
         // `struct Holder<T: Sealed> { b: T::Buffer }` is a struct whose size depends
         // on the argument, which the layout computed here cannot express. Refused by
         // name, so a read of it is not an `E0609` on a program rustc accepts.
-        if matches!(ty, Ty::Assoc(_) | Ty::AssocRef { .. }) {
+        if names_projection(store, ty) {
             refusal(diags, field.span, "a field whose type is an associated type (`b: T::Buffer`)");
             return None;
         }
@@ -5783,42 +5813,18 @@ fn register_trait(
         }
         assoc_types.push(AssocTyDecl { name: assoc.name.clone(), bounds, static_bound, span: assoc.name_span });
     }
-    let mut supertraits = Vec::with_capacity(tree.supertraits.len());
-    for bound in &tree.supertraits {
-        match bound {
-            BoundTree::Trait(name) => match res.trait_path(store, module, name) {
-                Some(def) => supertraits.push(def),
-                None if marker_bound(name) => {}
-                None => {
-                    diags.error(Code::TRAIT_NOT_FOUND, tree.name_span, format!("cannot find trait `{name}` in this scope"));
-                    return;
-                }
-            },
-            BoundTree::Static | BoundTree::Call { .. } => {
-                refusal(diags, tree.name_span, "a supertrait that is not a trait this build declares");
-                return;
-            }
-            BoundTree::Unsupported(text) => {
-                refusal(diags, tree.name_span, text);
-                return;
-            }
-        }
-    }
     // The declarations go into the trait's row before any method is resolved: a
     // method's signature may name one (`&mut Self::Buffer`), and a name the row
     // does not carry yet would be rustc's E0220 on the declaration's own method.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => {
-            declared.assoc_types = assoc_types;
-            declared.supertraits = supertraits;
-        }
+        Some(declared) => declared.assoc_types = assoc_types,
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
             methods: Vec::new(),
             consts: Vec::new(),
             assoc_types,
-            supertraits,
+            supertraits: Vec::new(),
             prelude: false,
             builtin: false,
         }),
@@ -6088,11 +6094,19 @@ fn register_impl(
                 // `implements` question, and the impl that answers it may be
                 // written below this block — checked after every impl is read.
                 if declared.static_bound && !is_static_ty(store, res, ty) {
+                    // The two reasons a binding cannot be shown `'static`, said
+                    // apart: it holds a borrow, or it is still a parameter, and a
+                    // parameter cannot carry a `'static` bound in this build.
+                    let why = if names_parameter(res, ty) {
+                        "names a type parameter"
+                    } else {
+                        "holds a reference"
+                    };
                     diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         assoc.span,
                         format!(
-                            "the trait bound `{}: 'static` is not satisfied: the binding `{}` holds a reference",
+                            "the trait bound `{}: 'static` is not satisfied: the binding `{}` {why}",
                             res.ty_name(ty),
                             assoc.name
                         ),
@@ -6409,15 +6423,61 @@ fn register_impl(
 /// declarations along it write: the header's own type, then the arguments it
 /// carries, down to the leaves. `false` means a bound failed and a diagnostic was
 /// reported, so the caller drops the impl.
-/// Whether an impl's own parameter bounds discharge a supertrait obligation:
-/// `impl<T: Sealed> Encode for T` owes `T: Sealed` and says so in its header,
-/// which is rustc's rule and `impl_header_bounds`' too.
-fn impl_params_owe(header: &ImplHeader, obligation: DefId, res: &Resolution) -> bool {
-    let Ty::Param(index) = header.self_ty else { return false };
-    header
-        .params
-        .get(index as usize)
-        .is_some_and(|param| param.bounds.contains(&obligation) && res.trait_of(obligation).is_some())
+/// Whether an obligation an impl owes holds there. A closed subject has to be
+/// answered by an impl of the trait; an *open* one — the impl's own parameter, or a
+/// type built from it — is discharged by the impl's header instead, which is
+/// rustc's rule and `impl_header_bounds`' too: `impl<T: Sealed> Encode for T` and
+/// `impl<T: Show> Sealed for Wrap<T> { type Buffer = T; }` both say so themselves.
+fn obligation_holds(res: &Resolution, subject: Ty, bound: DefId, own: &[GenericParam]) -> bool {
+    if !res.is_closed(subject) {
+        if let Some(param) = first_param(res, subject) {
+            if own.get(param as usize).is_some_and(|mine| mine.bounds.contains(&bound)) {
+                return true;
+            }
+        }
+    }
+    res.implements(subject, bound)
+}
+
+/// The first parameter a type names, if it names one.
+fn first_param(res: &Resolution, ty: Ty) -> Option<u32> {
+    match ty {
+        Ty::Param(index) => Some(index),
+        Ty::Adt(_) | Ty::App(_) => match res.shape_of(ty) {
+            Some((_, args)) => args.iter().find_map(|arg| first_param(res, *arg)),
+            None => None,
+        },
+        Ty::Ref { def, .. } => first_param(res, Ty::Adt(def)),
+        Ty::AppRef { app, .. } => first_param(res, Ty::App(app)),
+        _ => None,
+    }
+}
+
+/// How an obligation names its subject: a parameter by the name the impl gave it,
+/// anything else by the type's own spelling.
+fn obligation_name(res: &Resolution, subject: Ty, own: &[GenericParam]) -> String {
+    match first_param(res, subject) {
+        Some(index) if matches!(subject, Ty::Param(_)) => own
+            .get(index as usize)
+            .map(|param| param.name.clone())
+            .unwrap_or_else(|| res.ty_name(subject)),
+        _ => res.ty_name(subject),
+    }
+}
+
+/// Whether a type still names a parameter of the item it is written in.
+fn names_parameter(res: &Resolution, ty: Ty) -> bool {
+    first_param(res, ty).is_some()
+}
+
+/// Whether a type is, or points at, an associated type: a field of one — or of a
+/// `Box` of one — has a layout only at an instantiation.
+fn names_projection(store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Assoc(_) | Ty::AssocRef { .. } => true,
+        Ty::Box(id) | Ty::Ptr(id) => store.pointee_of(id).is_some_and(|pointee| names_projection(store, pointee)),
+        _ => false,
+    }
 }
 
 /// Whether a type this build can name holds no borrow: a `'static` promise is
@@ -6426,24 +6486,43 @@ fn impl_params_owe(header: &ImplHeader, obligation: DefId, res: &Resolution) -> 
 /// fields' own types — a reference field is refused as a type (`E0106`) only when
 /// the declaration writes a lifetime, and `struct S { x: &i64 }` writes none.
 fn is_static_ty(store: &Store, res: &Resolution, ty: Ty) -> bool {
+    is_static_seen(store, res, ty, &mut Vec::new())
+}
+
+fn is_static_seen(store: &Store, res: &Resolution, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
-        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::Str | Ty::AssocRef { .. } => false,
-        Ty::Adt(def) => match res.adt(def) {
-            Some(adt) => adt
-                .variants
-                .iter()
-                .flat_map(|variant| variant.fields.iter())
-                .all(|field| is_static_ty(store, res, field.ty)),
-            None => true,
-        },
+        Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::Slice { .. } | Ty::Str => false,
+        Ty::Adt(def) => {
+            // A type that contains itself through a `Box` is the shape every linked
+            // list is, and asking again is how this walk would never end.
+            if seen.contains(&def) || seen.len() > 64 {
+                return true;
+            }
+            seen.push(def);
+            let answer = match res.adt(def) {
+                Some(adt) => adt
+                    .variants
+                    .iter()
+                    .flat_map(|variant| variant.fields.iter())
+                    .all(|field| is_static_seen(store, res, field.ty, seen)),
+                None => true,
+            };
+            seen.pop();
+            answer
+        }
         Ty::App(id) => match res.apps.get(id as usize) {
-            Some((def, _)) => res.adt(*def).map(|adt| {
-                adt.variants.iter().flat_map(|variant| variant.fields.iter()).all(|field| is_static_ty(store, res, field.ty))
-            }).unwrap_or(true),
+            Some((def, _)) => is_static_seen(store, res, Ty::Adt(*def), seen),
             None => true,
         },
-        Ty::Vec { elem } | Ty::Option { elem } => is_static_ty(store, res, elem.ty()),
-        Ty::Ptr(id) | Ty::Box(id) => store.pointee_of(id).map(|pointee| is_static_ty(store, res, pointee)).unwrap_or(true),
+        // A binding that still names a type parameter: whether it is `'static`
+        // depends on the instantiation, and a parameter cannot carry a `'static`
+        // bound here, so nothing can show the promise holds.
+        Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::ParamRef { .. } | Ty::AssocRef { .. } => false,
+        Ty::Vec { elem } | Ty::Option { elem } => is_static_seen(store, res, elem.ty(), seen),
+        Ty::Ptr(id) | Ty::Box(id) => store
+            .pointee_of(id)
+            .map(|pointee| is_static_seen(store, res, pointee, seen))
+            .unwrap_or(true),
         _ => true,
     }
 }

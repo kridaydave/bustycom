@@ -1862,6 +1862,7 @@ impl<'a> Checker<'a> {
             Some(mutable) => match concrete {
                 Ty::Ref { def, mutable: found } if found == mutable => Ty::Adt(def),
                 Ty::AppRef { app, mutable: found } if found == mutable => Ty::App(app),
+                Ty::PrimRef { elem, mutable: found } if found == mutable => elem.ty(),
                 _ => return None,
             },
         };
@@ -1904,13 +1905,12 @@ impl<'a> Checker<'a> {
                 Ty::Assoc(id) => Ty::AssocRef { assoc: id, mutable },
                 // `type Buffer = i64` with a `&mut T::Buffer` parameter: the
                 // reference is to the number the binding named, which is what
-                // `&u8` is everywhere else.
-                other => match ElemTy::of(resolved) {
+                // `&u8` is everywhere else. Any other binding is a type no
+                // reference here points at, and the projection stays for the
+                // finalisation to refuse by name.
+                other => match ElemTy::of(other) {
                     Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
-                    _ => {
-                        let _ = other;
-                        ty
-                    }
+                    _ => ty,
                 },
             },
         }
@@ -11266,11 +11266,11 @@ impl Finalize<'_> {
         };
         let Some(binding) = binding else {
             if self.ok {
-                refusal(
-                    self.diags,
-                    self.span,
-                    &format!("the associated type `{name}`, which this instantiation does not settle"),
-                );
+                let what = match reference {
+                    Some(_) => format!("a reference to the associated type `{name}` (a reference here is to a struct, an enum or a number)"),
+                    None => format!("the associated type `{name}`, which this instantiation does not settle"),
+                };
+                refusal(self.diags, self.span, &what);
                 self.ok = false;
             }
             return fallback;
