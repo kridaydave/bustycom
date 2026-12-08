@@ -154,6 +154,10 @@ pub struct TBlock {
 #[derive(Clone, Debug)]
 pub enum TStmt {
     Let { local: LocalId, init: TExpr },
+    /// A `let` that binds a pattern: `let [a, b] = …;`, or a refutable one with
+    /// an `else` clause. `otherwise` is that clause, which the checker required
+    /// to diverge when the pattern does not cover every value.
+    LetPat { pattern: TPat, init: TExpr, otherwise: Option<TExpr> },
     Expr(TExpr),
 }
 
@@ -534,11 +538,38 @@ pub enum TPat {
     Int { value: i128, span: Span },
     /// An enum variant, with the projection each bound field was read from.
     Variant { variant: u32, bindings: Vec<(u32, LocalId)> },
+    /// `[a, b, ..]`: a length test, and the elements it binds by their index from
+    /// the start of the slice.
+    Slice { test: SliceTest, bindings: Vec<(u64, LocalId)> },
     /// `Some(x)` on an `Option`, which is a tag beside a payload rather than a
     /// variant of an `Adt`: the tag is an `i1` and the payload is member one.
     OptionSome(LocalId),
     /// `None`.
     OptionNone,
+}
+
+/// What a slice pattern tests before it binds: rustc's length check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SliceTest {
+    /// The type fixes the length (an array's), so every value of that type matches.
+    Always,
+    /// The length must be exactly this: `[a, b]`.
+    Exact(u64),
+    /// The length must be at least this: `[a, b, ..]`.
+    AtLeast(u64),
+}
+
+/// Whether a pattern covers every value of its scrutinee's type, so a `let` may
+/// bind it without an `else` clause. A `match` does not ask this: it asks the
+/// exhaustive question over all its arms.
+pub fn pattern_always(pattern: &TPat) -> bool {
+    match pattern {
+        TPat::Wild | TPat::Bind(_) => true,
+        // A slice pattern's elements are bindings or wilds only, so a length test
+        // the type already answers covers everything.
+        TPat::Slice { test: SliceTest::Always, .. } => true,
+        _ => false,
+    }
 }
 
 /// Lay out a closure's environment: one field per capture, holding either the value
@@ -649,6 +680,13 @@ fn shift_block(block: &mut TBlock) {
             TStmt::Let { local, init } => {
                 shift_local(local);
                 shift_expr(init);
+            }
+            TStmt::LetPat { pattern, init, otherwise } => {
+                shift_pat(pattern);
+                shift_expr(init);
+                if let Some(otherwise) = otherwise.as_mut() {
+                    shift_expr(otherwise);
+                }
             }
             TStmt::Expr(expr) => shift_expr(expr),
         }
@@ -896,8 +934,25 @@ fn shift_pat(pattern: &mut TPat) {
             }
         }
         TPat::OptionSome(local) => shift_local(local),
+        TPat::Slice { bindings, .. } => {
+            for (_, local) in bindings.iter_mut() {
+                shift_local(local);
+            }
+        }
         TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
     }
+}
+
+/// Every local a pattern binds.
+fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
+    let mut out = Vec::new();
+    match pattern {
+        TPat::Bind(local) | TPat::OptionSome(local) => out.push(*local),
+        TPat::Variant { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
+        TPat::Slice { bindings, .. } => out.extend(bindings.iter().map(|(_, local)| *local)),
+        TPat::Wild | TPat::OptionNone | TPat::Bool(_) | TPat::Int { .. } => {}
+    }
+    out
 }
 
 /// The `as` conversions this build lowers: every pair of numbers, a number to a
@@ -2401,6 +2456,10 @@ impl<'a> Checker<'a> {
         match stmt {
             TStmt::Expr(expr) => self.expr_diverges(expr),
             TStmt::Let { init, .. } => self.expr_diverges(init),
+            // A `let`-`else` diverges where its `else` clause does — and the
+            // checker made that clause diverge, so a statement with one never
+            // falls through.
+            TStmt::LetPat { otherwise, .. } => otherwise.as_ref().is_some_and(|block| self.expr_diverges(block)),
         }
     }
 
@@ -2459,6 +2518,68 @@ impl<'a> Checker<'a> {
                     moved: false,
                 });
                 Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init })
+            }
+            StmtForm::LetPat { pattern, init, otherwise } => {
+                // `let _ = expr;` binds nothing, and rustc gives it an expression
+                // statement's semantics: the value is dropped where the statement
+                // ends rather than living to the end of the block.
+                if matches!(pattern, PatTree::Wild) && otherwise.is_none() {
+                    return Ok(TStmt::Expr(self.check_expr(init, None)?));
+                }
+                let init = self.check_expr(init, None)?;
+                // The value is read once into one local and every binding is read
+                // out of it, which is the shape a `match` has: re-evaluating the
+                // initialiser per binding would run its side effects twice.
+                let whole_ty = self.representative(init.ty);
+                let scrutinee = self.locals.len() as LocalId;
+                self.locals.push(LocalDecl {
+                    name: "<scrutinee>".to_owned(),
+                    ty: whole_ty,
+                    mutable: false,
+                    param: false,
+                    span: stmt.span,
+                    scope: *self.scopes.last().unwrap_or(&0),
+                    moved: false,
+                });
+                let checked = self.check_pattern(pattern, whole_ty, whole_ty, scrutinee, false)?;
+                let otherwise = match otherwise {
+                    None => {
+                        // rustc's `E0005`: a `let` binds only a pattern that covers
+                        // every value, and one that does not is a program that
+                        // silently skips its own binding.
+                        if !pattern_always(&checked) {
+                            self.diags.error(
+                                Code::REFUTABLE_LET,
+                                stmt.span,
+                                "refutable pattern in local binding: `let` bindings require an irrefutable pattern"
+                                    .to_owned(),
+                            );
+                            return Err(());
+                        }
+                        None
+                    }
+                    Some(block) => {
+                        // Checked against `!`, which is what the clause must be:
+                        // a block that completes is rustc's `E0308` here rather
+                        // than an inference failure somewhere later.
+                        let checked_block = self.check_expr(block, Some(Ty::Never))?;
+                        // rustc requires the `else` clause to diverge: a block that
+                        // falls through would leave the binding unbound.
+                        if !self.expr_diverges(&checked_block) {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                block.span,
+                                format!(
+                                    "`else` clause of `let...else` must diverge: expected `!`, found `{}`",
+                                    self.shown(checked_block.ty)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        Some(checked_block)
+                    }
+                };
+                Ok(TStmt::LetPat { pattern: checked, init, otherwise })
             }
             StmtForm::Expr(expr) => Ok(TStmt::Expr(self.check_expr(expr, None)?)),
             StmtForm::Unsupported(what) => {
@@ -7391,6 +7512,9 @@ impl<'a> Checker<'a> {
             TPat::Bind(local) => !self.is_copy(*local),
             TPat::Bool(_) | TPat::Int { .. } => false,
             TPat::Variant { bindings, .. } => bindings.iter().any(|(_, local)| !self.is_copy(*local)),
+            // A slice pattern's elements are scalars (anything else is refused
+            // above), so binding one copies instead of moving.
+            TPat::Slice { .. } => false,
             TPat::OptionSome(local) => !self.is_copy(*local),
             TPat::OptionNone => false,
         }
@@ -7418,6 +7542,12 @@ impl<'a> Checker<'a> {
             TPat::Variant { variant, .. } => covered.push(Cover::Variant(*variant)),
             TPat::OptionSome(_) => covered.push(Cover::Variant(0)),
             TPat::OptionNone => covered.push(Cover::Variant(1)),
+            // A slice pattern covers everything only when its type fixes the
+            // length and the pattern names every element possible — an array with
+            // a rest. Against a slice the length is a runtime value, so an arm
+            // covers one length and never all of them.
+            TPat::Slice { test: SliceTest::Always, .. } => covered.push(Cover::All),
+            TPat::Slice { .. } => {}
             TPat::Bool(value) => covered.push(Cover::Bool(*value)),
             // An integer literal on an integer scrutinee covers one value, and
             // this build cannot enumerate an integer's range: the `_` arm is what
@@ -7874,6 +8004,94 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Ok(TPat::Variant { variant, bindings })
+            }
+            // `[a, b, ..]`: the length is the test, and each element is read out
+            // of the slice at its own index. A rest binding (`rest @ ..`) is a
+            // subslice, and a rest with elements after it needs an index counted
+            // from the end; both are refused by name rather than approximated.
+            PatTree::Slice { elems, rest, span } => {
+                let (elem, array_len) = match self.representative(scrutinee_ty) {
+                    Ty::Slice { elem, .. } => (elem, None),
+                    Ty::Array { elem, len } => (elem, Some(len)),
+                    other => {
+                        self.diags.error(
+                            Code::PATTERN_NOT_A_SLICE,
+                            *span,
+                            format!("expected an array or slice, found `{}`", self.shown(other)),
+                        );
+                        return Err(());
+                    }
+                };
+                if let Some(at) = rest {
+                    if *at != elems.len() {
+                        refusal(self.diags, *span, "a slice pattern with elements after `..`");
+                        return Err(());
+                    }
+                }
+                let count = elems.len() as u64;
+                let test = match (array_len, rest) {
+                    (None, None) => SliceTest::Exact(count),
+                    (None, Some(_)) => SliceTest::AtLeast(count),
+                    (Some(len), None) if count != len => {
+                        self.diags.error(
+                            Code::PATTERN_SLICE_LENGTH,
+                            *span,
+                            format!("pattern requires {count} elements but array has {len}"),
+                        );
+                        return Err(());
+                    }
+                    (Some(len), Some(_)) if count > len => {
+                        self.diags.error(
+                            Code::PATTERN_SLICE_LENGTH,
+                            *span,
+                            format!("pattern requires at least {count} elements but array has {len}"),
+                        );
+                        return Err(());
+                    }
+                    (Some(_), _) => SliceTest::Always,
+                };
+                // A slice pattern binds its elements by value here, and rustc
+                // binds them by reference (its default binding mode). For the
+                // scalars that agrees on every program that reads the value; for
+                // an ADT it would move a value out of a borrowed slice, so that
+                // shape is refused by name rather than compiled as a copy.
+                if matches!(elem, ElemTy::Adt(_)) {
+                    refusal(self.diags, *span, "a slice pattern over elements that are not scalars");
+                    return Err(());
+                }
+                let elem_ty = elem.ty();
+                let mut bindings = Vec::new();
+                for (index, element) in elems.iter().enumerate() {
+                    match element {
+                        PatTree::Wild => {}
+                        PatTree::Binding { name, mutable, span } => {
+                            if deref && !self.is_scalar(elem_ty) {
+                                refusal(self.diags, *span, "a payload bound through a reference");
+                                return Err(());
+                            }
+                            self.locals.push(LocalDecl {
+                                name: name.clone(),
+                                ty: elem_ty,
+                                mutable: *mutable,
+                                param: false,
+                                span: *span,
+                                scope: *self.scopes.last().unwrap_or(&0),
+                                moved: false,
+                            });
+                            let local = (self.locals.len() - 1) as LocalId;
+                            bindings.push((index as u64, local));
+                        }
+                        other => {
+                            let (what, span) = match other {
+                                PatTree::Unsupported { what, span } => (what.clone(), *span),
+                                _ => ("a nested pattern inside a slice pattern".to_owned(), *span),
+                            };
+                            refusal(self.diags, span, &what);
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(TPat::Slice { test, bindings })
             }
         }
     }
@@ -10272,6 +10490,9 @@ impl Finalize<'_> {
             let diverges = match stmt {
                 TStmt::Expr(expr) => self.diverges(expr),
                 TStmt::Let { init, .. } => self.diverges(init),
+                TStmt::LetPat { init, otherwise, .. } => {
+                    self.diverges(init) || otherwise.as_ref().is_some_and(|block| self.diverges(block))
+                }
             };
             if diverges {
                 return true;
@@ -10325,6 +10546,12 @@ impl Finalize<'_> {
             let (breaks, diverges) = match stmt {
                 TStmt::Expr(expr) => (self.expr_breaks(expr), self.diverges(expr)),
                 TStmt::Let { init, .. } => (self.expr_breaks(init), self.diverges(init)),
+                TStmt::LetPat { init, otherwise, .. } => (
+                    self.expr_breaks(init)
+                        || otherwise.as_ref().is_some_and(|block| self.expr_breaks(block)),
+                    self.diverges(init)
+                        || otherwise.as_ref().is_some_and(|block| self.diverges(block)),
+                ),
             };
             if breaks {
                 return true;
@@ -10445,6 +10672,21 @@ impl Finalize<'_> {
                     if self.diverges(init) {
                         // A statement that diverges (`return`, `break`, a call to
                         // a diverging tail) ends the run of code that can execute.
+                        self.reachable = false;
+                    }
+                }
+                // A pattern binding's names hold whatever the pattern read out
+                // of the value, which is not a constant this folder knows.
+                TStmt::LetPat { pattern, init, otherwise } => {
+                    self.expr(init, false);
+                    for local in pattern_locals(pattern) {
+                        self.values[local as usize] = None;
+                        self.bools[local as usize] = None;
+                    }
+                    if let Some(otherwise) = otherwise {
+                        self.expr(otherwise, false);
+                    }
+                    if self.diverges(init) {
                         self.reachable = false;
                     }
                 }
@@ -10997,6 +11239,12 @@ impl Names for StmtTree {
             StmtForm::Let { init, .. } => {
                 if let Some(init) = init {
                     init.collect(out);
+                }
+            }
+            StmtForm::LetPat { init, otherwise, .. } => {
+                init.collect(out);
+                if let Some(otherwise) = otherwise {
+                    otherwise.collect(out);
                 }
             }
             StmtForm::Expr(expr) => expr.collect(out),

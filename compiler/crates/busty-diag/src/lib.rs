@@ -239,6 +239,13 @@ impl Code {
     pub const NO_METHOD: Code = Code("E0599");
     /// A `match` whose patterns do not cover every value.
     pub const NON_EXHAUSTIVE_MATCH: Code = Code("E0004");
+    /// A slice pattern that names more elements than the array it matches.
+    pub const PATTERN_SLICE_LENGTH: Code = Code("E0527");
+    /// A slice pattern against a value that is neither an array nor a slice.
+    pub const PATTERN_NOT_A_SLICE: Code = Code("E0529");
+    /// A `let` whose pattern does not cover every value and which has no `else`
+    /// clause: rustc's "refutable pattern in local binding".
+    pub const REFUTABLE_LET: Code = Code("E0005");
     /// A method or associated function defined twice for one type. rustc reports
     /// an inherent duplicate under `E0592` (`E0201` is the trait-impl case).
     pub const DUPLICATE_METHOD: Code = Code("E0592");

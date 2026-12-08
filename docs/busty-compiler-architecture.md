@@ -828,6 +828,20 @@ this build can carry: a type that contains itself with no indirection has no siz
 and is `E0072`, and a reference *field* needs a lifetime parameter, which is a
 generics feature above this layer and is `E0106` by name.
 
+A **pattern** may also be a slice — `[]`, `[a, b]`, `[a, b, ..]` with the rest
+trailing — which is one length test, a test the pattern's own type already answers
+when it is an array's, and one index read per element. Its elements are bound by
+value where rustc binds them through its default binding mode; the bytes a program
+prints are the same for a scalar, and an element that is not one is refused by
+name. A `let` binds such a pattern when it covers every value, and a refutable one
+needs an `else` clause whose block diverges: a refutable one without a clause is
+`E0005`, and a clause that completes is `E0308`. A **format placeholder** may name
+its argument instead of taking a slot — `println!("{key}")`, rustc's inline format
+argument — which is a path resolved in the scope the macro call sits in, one
+argument of the same formatter. A name written in a `macro_rules!` transcriber is
+`E0425`, the code rustc gives it, because this build's renames are not syntax
+contexts and it will not resolve a caller's local where rustc sees none.
+
 **Generics and traits** are inside that list as of this layer: generic parameters
 on items and impls with bounds in the parameter list, `trait` declarations, trait
 impls and dispatch by receiver with inherent methods first, associated functions
@@ -877,7 +891,9 @@ executables, and compares stdout and exit status; the same test compiles each
 refusal and requires its code. That test runs in the `selftest` job, so a
 regression is a red check and not a discovery.
 
-Four divergences from rustc are named here rather than left to be found: integer
+The divergences from rustc this layer carries are named rather than left to be
+found — four here, and the shapes the pattern and format layers refuse or read
+differently in `conformance/README.md`: integer
 arithmetic **wraps** where rustc's debug build panics on overflow (the driver
 warns on every build that asks for overflow checks), division by zero traps
 instead of panicking, `println!` formats integers and booleans only — a float

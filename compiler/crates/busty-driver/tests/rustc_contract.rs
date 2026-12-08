@@ -153,16 +153,21 @@ fn hello_compiles_through_cargo_with_rustc_pointing_at_bustc_and_runs() {
 #[test]
 fn an_unsupported_construct_is_a_coded_refusal_through_cargo() {
     let dir = scratch("refusal");
-    // One construct above this compiler's surface: this build binds a single
-    // name, not a pattern, and the refusal has to name it.
-    write_crate(&dir, "refusal", "fn main() {\n    let a = [1, 2];\n    let [x, y] = a;\n}\n");
+    // One construct above this compiler's surface: this build binds a name or a
+    // slice pattern, not a destructuring of a struct, and the refusal has to name
+    // it.
+    write_crate(
+        &dir,
+        "refusal",
+        "struct P { a: i64, b: i64 }\nfn main() {\n    let p = P { a: 1, b: 2 };\n    let P { a, b } = p;\n}\n",
+    );
 
     let build = cargo_build(&dir, None);
     let stderr = String::from_utf8_lossy(&build.stderr);
     assert!(!build.status.success(), "a refused crate must not build\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal carries its code; cargo prints it as error[BUSTY002]:\n{stderr}");
     assert!(
-        stderr.contains("a binding pattern"),
+        stderr.contains("a struct pattern"),
         "the refusal names the construct it met, not a generic message:\n{stderr}"
     );
     assert!(!dir.join("target/debug/refusal").exists(), "a refused crate produces no executable");

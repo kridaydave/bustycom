@@ -123,6 +123,39 @@ different surface. None of those is exercised here. The divergences that *are* n
 - **A generic function used as a value is refused** (`BUSTY002`): one address cannot
   stand for every instantiation, and the value has no type arguments to say which.
 
+## What the pattern and format layers do not do, and why the corpus says so
+
+Slice patterns, a refutable `let` with `else`, and inline format arguments are in;
+these are the shapes around them that are not, each refused by name (`BUSTY002`)
+rather than approximated:
+
+- **A slice pattern binds its elements by value; rustc binds them by reference.**
+  `let [a, b] = &arr[..]` gives `a: &i64` under rustc — its default binding mode —
+  and `a: i64` here. Every program that reads the value prints the same bytes, and
+  the corpus cases do exactly that; a body that writes `*a`, or that passes `a`
+  where an `&i64` is wanted, is a program this build does not have. Elements that
+  are not scalars are refused outright, because binding one by value would move a
+  value out of a borrowed slice.
+- **`[first, .., last]`, `rest @ ..`, and literals or nested patterns inside a
+  slice pattern are refused.** The first needs an index counted from the end, the
+  second a subslice value, and the third an element test the length test does not
+  make. `corpus/expr/slice_pattern_rest_middle.rs` is the first: rustc prints
+  `1 3` and this build declines the file.
+- **A `match` over a slice needs a `_` arm.** This build tests a slice pattern's
+  length but cannot prove a set of lengths covers every value, so four arms that
+  rustc accepts as exhaustive are `E0004` here without one. The corpus case carries
+  the `_` arm rustc calls unreachable.
+- **An inline format argument is a bare name.** `{value}` and `{value:?}` are in;
+  `{a.b}` and `{n:>5}` are refused by name — rustc rejects the first itself and
+  pads the second. A name written in a `macro_rules!` transcriber is refused under
+  rustc's own code, `E0425`: rustc resolves it in the macro's syntax context where
+  the caller's local is invisible, and this build has no contexts to reproduce that
+  with, so it refuses rather than resolve the caller's name.
+- **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
+  with a warning this build does not emit, and an array pattern with a rest is
+  irrefutable. A refutable pattern with no `else` is `E0005`, and an `else` block
+  that completes is `E0308`.
+
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
