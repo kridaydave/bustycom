@@ -758,7 +758,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             &mut s.diags,
             inv.lints,
         );
-        let Some(checked) = checked else {
+        let Some(mut checked) = checked else {
             return finish(s, inv, input_path.as_deref());
         };
         drop(ast);
@@ -800,6 +800,24 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if position == 0 {
             s.stamps.stamp(Phase::BorrowCheck, &s.store);
         }
+        // A closure's body is a body of its own: its MIR is built and checked here,
+        // before the `--emit` question is asked, so `--emit=metadata` — the mode
+        // `cargo check` uses — sees the same structural audit a linked build does.
+        let mut closure_bodies: Vec<(busty_typeck::CheckedBody, busty_mir::MirBody)> = Vec::new();
+        let mut closure_queue: std::collections::VecDeque<busty_typeck::CheckedBody> =
+            std::mem::take(&mut checked.closures).into();
+        while let Some(mut closure) = closure_queue.pop_front() {
+            for inner in std::mem::take(&mut closure.closures) {
+                closure_queue.push_back(inner);
+            }
+            let Some(mut closure_mir) = busty_mir::build(&s.store, &closure, closure.body, &mut s.diags) else {
+                return finish(s, inv, input_path.as_deref());
+            };
+            if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
+                return finish(s, inv, input_path.as_deref());
+            }
+            closure_bodies.push((closure, closure_mir));
+        }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
             s.stamps.stamp(Phase::Mono, &s.store);
@@ -814,9 +832,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // Rust name: `fn puts()` redefined libc's, `fn café()` is not an LLVM
         // identifier, and a Rust identifier's meaning is not a linker's business.
         // An instantiation is a def of its own, so its symbol is its own too.
+        let prefix = symbol_prefix(inv);
         let symbol = match resolution.main == Some(job.instance) {
             true => "main".to_owned(),
-            false => busty_codegen::item_symbol(&symbol_prefix(inv), job.instance),
+            false => busty_codegen::item_symbol(&prefix, job.instance),
         };
         let codegen_item = CodegenItem {
             def: job.instance,
@@ -825,6 +844,10 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             instances: &item_instances,
             sigs: &resolution.sigs,
             layouts: &resolution.layouts,
+            closures: &s.store.closures,
+            pointees: &s.store.pointees,
+            fn_ptrs: &s.store.fn_ptrs,
+            prefix: &prefix,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -836,6 +859,42 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 items_with_objects.push(owner);
             }
             None => return finish(s, inv, input_path.as_deref()),
+        }
+        // A closure's body is a body of its own, emitted as its own item: the shim
+        // is what a closure value's first word points at, and it is a function like
+        // any other. Its signature is concrete by construction — a closure is only
+        // created inside a body that was already instantiated — so it needs no
+        // monomorphisation of its own.
+        for (closure, closure_mir) in closure_bodies.iter() {
+            let symbol = busty_codegen::item_symbol(&prefix, closure.owner);
+            let codegen_item = CodegenItem {
+                def: closure.owner,
+                symbol: &symbol,
+                mir: &closure_mir,
+                instances: &[],
+                sigs: &resolution.sigs,
+                layouts: &resolution.layouts,
+                closures: &s.store.closures,
+                pointees: &s.store.pointees,
+                fn_ptrs: &s.store.fn_ptrs,
+                prefix: &prefix,
+            };
+            match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
+                Some(object) => {
+                    s.objects += 1;
+                    let object = write_object(
+                        inv,
+                        &format!("{}{}", inv.crate_name, inv.codegen.extra_filename),
+                        closure.owner,
+                        &object,
+                        &mut s.diags,
+                    );
+                    let _ = wrote_object(s, &object);
+                    objects.push(object);
+                    items_with_objects.push(closure.owner);
+                }
+                None => return finish(s, inv, input_path.as_deref()),
+            }
         }
         if position == 1 {
             s.stamps.stamp(Phase::Codegen, &s.store);
@@ -1850,6 +1909,20 @@ mod tests {
         assert_eq!(s.items_checked, 1);
     }
 
+    /// `--emit=metadata` is the mode `cargo check` uses, and a closure's body is a
+    /// body of its own: an error inside one must surface there as well as in a
+    /// linked build, or the closure layer is a hole in every `cargo check`.
+    #[test]
+    fn a_closure_bodys_error_surfaces_in_check_mode() {
+        let path = write_crate(
+            "fn takes(x: i64) {}\n\nfn main() {\n    let f = || {\n        takes(true);\n    };\n    f();\n}\n",
+        );
+        let inv = inv_for(&path, "--emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "{:?}", s.diags.items());
+        assert_eq!(first_error(&s).code, Some(Code::TYPE_MISMATCH));
+    }
+
     /// A variadic parameter list is a fact the def row's signature byte has no
     /// room for, and it changes what a call means: dropped, `fn main(...)` built
     /// and printed. It is refused by name instead.
@@ -2006,10 +2079,14 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs and methods are constructs this layer implements
-            // now, so the refused cases move one step up: a closure, and an
-            // operator this build does not have.
-            ("fn main() { let f = |x: i32| x; }", "a closure"),
+            // `match`, structs, methods and plain closures are constructs this
+            // layer implements now, so the refused cases move one step up: a
+            // closure that captures a capture, and an operator this build does not
+            // have.
+            (
+                "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
+                "a closure that captures",
+            ),
             ("fn main() { let x = 1; let y = x << 2; }", "the operator `<<`"),
         ] {
             let path = write_crate(body);
