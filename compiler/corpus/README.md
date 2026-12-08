@@ -670,7 +670,10 @@ because they are runtime behaviour this layer deliberately does not implement:
     no `Copy` trait to consult; refusing them would refuse `trait Sealed: Copy` and
     every generic item a published crate writes. What a `Copy` bound promises is
     enforced where it is testable here — a body that copies a value which owns
-    something is refused by the move rules at the instantiation.
+    something is refused by the move rules at the instantiation. The one place a
+    marker is read rather than let by is coherence: the name is recorded on the
+    parameter, so `impl<T: Copy> Show for T` beside `impl Show for A` is accepted
+    while `impl<T> Show for T` beside it is still `E0119`.
   - **`'static` on an associated type is checked, not assumed.** It holds exactly
     when the binding carries no borrow, and the check walks the binding's fields for
     a reference: a reference binding is refused by name, and a struct holding one is
