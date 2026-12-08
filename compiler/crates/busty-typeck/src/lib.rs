@@ -949,7 +949,9 @@ fn shift_pat(pattern: &mut TPat) {
 /// chain of field and deref projections off one. Reading either has no side effect
 /// and moves nothing when a wildcard `let` asks for it.
 fn is_place_read(expr: &TExpr) -> bool {
-    matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. })
+    // `*b` on a box is a read of the box's pointee, not a value: a wildcard over
+    // it leaves the box alone, exactly as it leaves a local alone.
+    matches!(expr.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. })
 }
 
 /// Every local a pattern binds.
@@ -7567,9 +7569,11 @@ impl<'a> Checker<'a> {
             TPat::OptionNone => covered.push(Cover::Variant(1)),
             // A slice pattern covers everything only when its type fixes the
             // length and the pattern names every element possible — an array with
-            // a rest. Against a slice the length is a runtime value, so an arm
-            // covers one length and never all of them.
-            TPat::Slice { test: SliceTest::Always, .. } => covered.push(Cover::All),
+            // a rest — or when it asks for no particular length (`[..]`, which is
+            // `AtLeast(0)`). Any other arm covers one length and never all of them.
+            TPat::Slice { test: SliceTest::Always, .. } | TPat::Slice { test: SliceTest::AtLeast(0), .. } => {
+                covered.push(Cover::All)
+            }
             TPat::Slice { .. } => {}
             TPat::Bool(value) => covered.push(Cover::Bool(*value)),
             // An integer literal on an integer scrutinee covers one value, and

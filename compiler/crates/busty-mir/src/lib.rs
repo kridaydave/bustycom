@@ -793,7 +793,8 @@ impl Builder<'_> {
                         // and `DerefRead` carry a base expression that may be a
                         // call, so they are values: they are lowered and dropped
                         // like any other.
-                        let place_shaped = matches!(init.kind, TExprKind::Local(_) | TExprKind::Read { .. });
+                        let place_shaped =
+                            matches!(init.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::BoxTake { .. });
                         if !place_shaped {
                             let value = self.lower_expr(init)?;
                             if owns_something(init.ty) {

@@ -126,8 +126,13 @@ different surface. None of those is exercised here. The divergences that *are* n
 ## What the pattern and format layers do not do, and why the corpus says so
 
 Slice patterns, a refutable `let` with `else`, and inline format arguments are in;
-these are the shapes around them that are not, each refused by name (`BUSTY002`)
-rather than approximated:
+these are the shapes around them that are not, each refused rather than
+approximated — `BUSTY002` where the surface is not implemented, and rustc's own
+`E0425` for an inline format name written in a transcriber. Where this build is
+*stricter* than rustc — the inline-argument refusal covers shapes rustc resolves —
+no case can hold it, because a `refuse` case demands `BUSTY002` and an `error` case
+demands rustc to refuse the program too: those shapes are named below and pinned by
+nothing.
 
 - **A slice pattern binds its elements by value; rustc binds them by reference.**
   On a `match` arm or a `let`-`else` over a `&[T]`, rustc's default binding mode
@@ -145,7 +150,8 @@ rather than approximated:
   slice pattern are refused.** The first needs an index counted from the end, the
   second a subslice value, and the third an element test the length test does not
   make. `corpus/expr/slice_pattern_rest_middle.rs` is the first: rustc prints
-  `1 3` and this build declines the file.
+  `1 3` and this build declines the file; `corpus/expr/slice_pattern_rest_binding.rs`
+  and `corpus/expr/slice_pattern_literal_element.rs` are the other two.
 - **A `match` over a slice needs a `_` arm.** This build tests a slice pattern's
   length but cannot prove that a set of lengths covers every value, so a match whose
   arms name some lengths is `E0004` — `corpus/expr/slice_pattern_exhaustive.rs`,
@@ -153,21 +159,25 @@ rather than approximated:
   carries the `_` arm rustc calls unreachable, because rustc *can* prove coverage
   there.
 - **An inline format argument is a bare name.** `{value}` and `{value:?}` are in;
-  `{n:>5}` (a fill, alignment or width spec) and `{0}` (an explicit argument index)
-  are refused by name, and so is a spec rustc does not read either, like `{a.b}`.
+  `{n:>5}` (a fill, alignment or width spec) and `{0}` (an explicit argument index,
+  `corpus/fmt/inline_arg_index.rs`) are refused by name, and so is a spec rustc does
+  not read either, like `{a.b}`.
   A format string a `macro_rules!` *transcriber* wrote is refused under rustc's own
   code, `E0425`: rustc resolves its inline name in the macro's syntax context,
   where a caller's local is invisible — and this build has no contexts, so it
   refuses rather than resolve a name rustc would not
   (`corpus/macros/inline_arg_in_macro.rs` pins that shape, where rustc refuses too).
-  The refusal is broader than rustc's: a transcriber-written string names the
+  The refusal is broader than rustc's: a transcriber-written string that names the
   macro's own binding or a definition-site item, both of which rustc resolves, is
-  refused here as well. A format string a *call site* hands in through a fragment
+  refused here as well, and so is a call-site literal whose *text* matches one a
+  transcriber of the same expansion wrote. A format string a *call site* hands in through a fragment
   keeps the call site's context and works (`corpus/macros/inline_arg_through_fragment.rs`),
-  which is how the two are told apart: by which side wrote the literal. That
-  comparison is by text over the literals every open expansion wrote, so a
-  call-site literal whose text matches one a transcriber wrote is refused as well —
-  a second shape of the same over-refusal.
+  which is how the two are told apart (`corpus/macros/inline_arg_forwarded.rs` is
+  the other side: a literal an outer transcriber wrote and forwarded to an inner
+  macro, refused `E0425` as rustc refuses it). That comparison is text over the
+  literals every open expansion wrote, so a call-site literal whose text matches one
+  a transcriber wrote is refused as well — a second shape of the same over-refusal,
+  and one no case can hold.
 - **A `let` whose binding is a pattern, written in a transcriber, is refused**
   (`corpus/macros/pattern_binding_in_expansion.rs`): rustc renames the names such a
   pattern binds, and this build renames only the names a transcriber binds with a
@@ -183,10 +193,10 @@ rather than approximated:
   the statement ends, and the moves that value's evaluation makes are kept
   (`corpus/expr/let_underscore_place.rs` for both halves, `corpus/expr/wildcard_moves_value.rs`
   for the move, `corpus/expr/wildcard_field_temporary.rs` for a field of a
-  temporary). The drop is the one an expression statement has: it covers a `Box`, a
-  struct and an array, and a `Vec` or `String` temporary is released where the
-  enclosing block ends — a standing difference of expression statements, not of the
-  wildcard.
+  temporary). The drop is the one an expression statement has, which covers a `Box`,
+  a struct and an array: a `Vec` or `String` temporary is released nowhere in this
+  build, because a MIR temporary is in no scope — a standing difference of
+  expression statements that the wildcard inherits rather than introduces.
 
 ## The three kinds
 
