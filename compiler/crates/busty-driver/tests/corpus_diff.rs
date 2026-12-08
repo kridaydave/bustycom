@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds forty-seven programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds forty-nine programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early

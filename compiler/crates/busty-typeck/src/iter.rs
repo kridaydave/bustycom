@@ -165,8 +165,9 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        // A chain's receiver is a call, never a bare name: `v.count()` on a plain
-        // vector is not an iterator call, and is left to the surface that owns `Vec`.
+        // A chain's receiver is a call, never a bare name: `v.iter().map(f)` is one
+        // loop, while `it.count()` on a name is the value path below, where a `Vec`
+        // this build's iterator is has the consumer as a method of its own.
         if !is_iter_name(name) || !matches!(receiver.kind, ExprKind::MethodCall { .. }) || !self.chain_rooted(receiver) {
             return Ok(None);
         }
@@ -270,10 +271,11 @@ impl<'a> Checker<'a> {
                     bound: None,
                 }))
             }
-            _ if is_adapter(name) || is_consumer(name) => {
+            // A consumer ends a chain: `v.iter().count().map(..)` has an `usize`
+            // where an iterator would have to be, so the call above it is checked
+            // against what `count` answered, by the ordinary surface.
+            _ if is_adapter(name) => {
                 let Some(mut chain) = self.chain_of(prelude, receiver)? else { return Ok(None) };
-                // A consumer under another call is not a chain: `v.iter().count().map(..)`
-                // has an `usize` where an iterator would have to be.
                 self.push_step(&mut chain, name, args, *span)?;
                 Ok(Some(chain))
             }
@@ -340,12 +342,15 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<Source, ()> {
         if by_move {
-            // A vector that is a field has no binding to empty, and the loop would
-            // free a buffer the field still names. A name is the one place a move is
-            // the move rustc makes.
-            let TExprKind::Local(local) = value.kind else {
-                refusal(self.diags, span, "iterating a vector that is not a name, by value");
-                return Err(());
+            let local = match &value.kind {
+                TExprKind::Local(local) => *local,
+                TExprKind::Read { place } if place.projections.is_empty() => place.local,
+                // A vector that is a field has no binding to empty, and the loop
+                // would free a buffer the field still names.
+                _ => {
+                    refusal(self.diags, span, "iterating a vector held in a field of a place, by value");
+                    return Err(());
+                }
             };
             self.move_out(local, span)?;
             return Ok(Source::Vec { value: read(local, Ty::Vec { elem }, span), elem });
@@ -790,6 +795,25 @@ impl<'a> Checker<'a> {
         let first = elems.first().copied().unwrap_or(item);
         let var = self.mint(first.ty(), false, span);
         let mut body: Vec<TStmt> = Vec::new();
+        // A `take` stops the loop *before* the steps upstream of it run for another
+        // item: rustc's `Take::next` asks whether there is room and returns `None`
+        // without pulling the sequence, so no closure above it runs one extra time.
+        for step in steps {
+            if let Prepared::Take { n, count } = step {
+                let spent = compare(BinOp::Ge, read(*count, usize_ty(), span), read(*n, usize_ty(), span), span);
+                body.push(if_stmt(
+                    spent,
+                    TBlock {
+                        stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: true,
+                    },
+                    false,
+                    span,
+                ));
+            }
+        }
         let mut cur = var;
         let mut cur_ty = first.ty();
         for (step, next) in steps.iter().zip(elems.iter().skip(1)) {
@@ -818,20 +842,10 @@ impl<'a> Checker<'a> {
                         span,
                     ));
                 }
-                Prepared::Take { n, count } => {
+                // `take` was already asked whether there is room, at the head of
+                // the body: all it does here is count the item it let through.
+                Prepared::Take { count, .. } => {
                     body.push(assign(*count, add(read(*count, usize_ty(), span), int(1, usize_ty(), span), span), span));
-                    let over = compare(BinOp::Gt, read(*count, usize_ty(), span), read(*n, usize_ty(), span), span);
-                    body.push(if_stmt(
-                        over,
-                        TBlock {
-                            stmts: vec![TStmt::Expr(diverging(TExprKind::Break, span))],
-                            tail: None,
-                            ty: Ty::Unit,
-                            diverges: true,
-                        },
-                        false,
-                        span,
-                    ));
                 }
                 Prepared::Skip { n, count } => {
                     body.push(assign(*count, add(read(*count, usize_ty(), span), int(1, usize_ty(), span), span), span));

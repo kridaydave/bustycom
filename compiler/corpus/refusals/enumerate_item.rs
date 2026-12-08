@@ -2,7 +2,5 @@
 // Refused by name. (rustc compiles this: `BUSTY002` is "not built yet".)
 fn main() {
     let v: [i64; 3] = [1, 2, 3];
-    for pair in v.iter().enumerate() {
-        println!("{}", pair);
-    }
+    println!("{}", v.iter().enumerate().count());
 }
