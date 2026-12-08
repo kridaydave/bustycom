@@ -240,6 +240,8 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::SliceRange { start, end, .. } => vec![start, end],
         Rvalue::VecWithCapacity { cap, .. } => vec![cap],
         Rvalue::OptionTag { value, .. } => vec![value],
+        Rvalue::OptionSome(operand) => vec![operand],
+        Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
         Rvalue::Read(_)
         | Rvalue::Borrow(_)
         | Rvalue::Closure { .. }
@@ -248,6 +250,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::Len(_)
         | Rvalue::StrLit { .. }
         | Rvalue::MakeStr(_)
+        | Rvalue::OptionNone { .. }
         | Rvalue::VecNew { .. }
         | Rvalue::Capacity(_)
         | Rvalue::Pop(_) => Vec::new(),
