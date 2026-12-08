@@ -29,8 +29,10 @@
 //!
 //! A chain written at one expression is checked from the syntax down, so its
 //! closures run where `take` says rather than where they were written — the
-//! laziness rustc has. A chain bound to a name (`let it = v.iter();`) is
-//! materialised where it is bound, which is the boundary the README names.
+//! laziness rustc has, for every chain without a `rev`: a `rev` materialises what
+//! came before it, and the closures above one run for the whole sequence. A chain
+//! bound to a name (`let it = v.iter();`) is materialised where it is bound, which
+//! is the other boundary the README names.
 
 use busty_diag::Code;
 use busty_span::Span;
@@ -263,6 +265,7 @@ impl<'a> Checker<'a> {
         let ExprKind::MethodCall { receiver, name, name_span: span, args } = &expr.kind else { return Ok(None) };
         match name.as_str() {
             "iter" | "into_iter" => {
+                self.iter_source_args(name, args, *span)?;
                 let source = self.check_sequence(prelude, receiver, name == "into_iter", *span)?;
                 Ok(source.map(|source| Chain {
                     source,
@@ -443,6 +446,19 @@ impl<'a> Checker<'a> {
     /// from, which is why rustc's `Map` carries the same signature.
     fn iter_closure(&mut self, arg: &ExprTree, want: &FnSig, span: Span) -> Result<(TExpr, Ty), ()> {
         if let ExprKind::Closure { params, body, by_move, ret } = &arg.kind {
+            if params.len() != want.params.len() {
+                let (takes, wants) = (params.len(), want.params.len());
+                self.diags.error(
+                    Code::CLOSURE_WRONG_PARAMS,
+                    arg.span,
+                    format!(
+                        "closure is expected to take {wants} argument{}, but it takes {takes} argument{}",
+                        if wants == 1 { "" } else { "s" },
+                        if takes == 1 { "" } else { "s" },
+                    ),
+                );
+                return Err(());
+            }
             let closure = self.check_closure(arg.span, params, body, *by_move, ret, Some(want))?;
             self.apply_call_hint(closure.ty, want);
             let Some(id) = closure_id(self.representative(closure.ty)) else {
@@ -558,6 +574,7 @@ impl<'a> Checker<'a> {
         if name == "iter" || name == "into_iter" {
             // A source call written on a value rather than at the root of a chain:
             // its sequence is already built, and it has no adapter to apply.
+            self.iter_source_args(name, args, span)?;
             return self.chain_block(chain, Ask::Collect, span, expected);
         }
         match name {
@@ -620,6 +637,22 @@ impl<'a> Checker<'a> {
             }
             _ => unreachable!("apply_iter takes an iterator name only"),
         }
+    }
+
+    /// A source takes nothing either: `v.iter(1)` is rustc's E0061 for this method
+    /// with one argument supplied.
+    fn iter_source_args(&mut self, name: &str, args: &[ExprTree], span: Span) -> Result<(), ()> {
+        if args.is_empty() {
+            return Ok(());
+        }
+        let plural = if args.len() == 1 { "argument was" } else { "arguments were" };
+        let _ = name;
+        self.diags.error(
+            Code::WRONG_ARG_COUNT,
+            span,
+            format!("this method takes 0 arguments but {} {plural} supplied", args.len()),
+        );
+        Err(())
     }
 
     /// A consumer that takes nothing: `collect`, `count`, `sum`, `last`, `next`.

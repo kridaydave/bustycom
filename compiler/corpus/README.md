@@ -937,11 +937,14 @@ because they are runtime behaviour this layer deliberately does not implement:
     `u8` where rustc hands `&u8`, so a closure written for rustc as `|c| *c == b' '`
     is `|c| c == b' '` here and `*x` on an item is `E0614`. The corpus writes only
     closures valid in both — `x * 2` over an item is an operator both define.
-  - **A chain bound to a name is materialised where it is bound.** `let it =
-    v.iter().map(f);` runs `f` over the whole sequence there, so a later `take` (or
-    a `break` out of a `for` over it) has already run the closures on elements it
-    will not yield. Written at one expression the chain is one loop and `take` cuts
-    it exactly where rustc's does; only the binding is eager.
+  - **Three things are materialised: a binding, a `rev`, and anything after one.**
+    `let it = v.iter().map(f);` runs `f` over the whole sequence there, so a later
+    `take` (or a `break` out of a `for` over it) has already run the closures on
+    elements it will not yield. `v.iter().map(f).rev().take(2)` is the same inside
+    one expression: `rev` reverses a vector it built, so `f` has run for every
+    element and prints what rustc would not have evaluated. Written at one
+    expression *without* a `rev` the chain is one loop and `take` cuts it exactly
+    where rustc's does; `p39_iter_lazy` is the case that holds that.
   - **A `Vec` is this build's iterator value**, so the adapters and consumers are
     also methods of `Vec` and consume it where rustc borrows: `v.next()` takes the
     first element out of `v` and shifts the rest down, `v.iter()` copies the
