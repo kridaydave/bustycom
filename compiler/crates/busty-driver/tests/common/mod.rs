@@ -16,7 +16,7 @@ pub fn repo_root() -> PathBuf {
 pub fn fixture() -> &'static Path {
     static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("bustyc-derive-fixture-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bustc-derive-fixture-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let out = dir.join("libhello_derive.so");
         let output = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()))

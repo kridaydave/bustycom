@@ -4,7 +4,7 @@
 Every slice of the compiler past the first one needs the same question answered —
 does busty produce the same observable behaviour as rustc on the same source? This
 script is that question as an instrument. For each case it builds one crate twice,
-once with the system `rustc` and once with `bustyc` through `RUSTC=`, runs both
+once with the system `rustc` and once with `bustc` through `RUSTC=`, runs both
 executables, and compares stdout and the exit code byte for byte.
 
 A case is one file. Its header is a handful of `// key = value` lines, then a
@@ -74,7 +74,7 @@ PAGE = os.path.join(ROOT, "README.md")
 CORPUS = os.path.join(ROOT, "conformance", "corpus")
 ARTIFACT = os.path.join(ROOT, "conformance", "scoreboard.json")
 FLOOR = os.path.join(ROOT, "conformance", "floor.json")
-BUSTYC = os.path.join(ROOT, "compiler", "target", "debug", "bustyc")
+BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
 
 BEGIN = "<!-- conformance:scoreboard (rendered from conformance/scoreboard.json by scripts/conformance.py) -->"
 END = "<!-- /conformance:scoreboard -->"
@@ -582,7 +582,7 @@ path = "src/main.rs"
 
 
 def build(crate_dir, name, rustc=None, timeout=None):
-    """`cargo build` one staged crate, with rustc or with bustyc behind RUSTC=.
+    """`cargo build` one staged crate, with rustc or with bustc behind RUSTC=.
 
     The diagnostics are read from `--message-format=json` and never from the human
     text cargo writes to stderr: cargo classifies on `code.code`, and so must we.
@@ -661,7 +661,7 @@ def observe(crate_dir, name, instead_of_rustc):
 
     `instead_of_rustc=None` means the system rustc; anything else names the
     compiler that replaces it through `RUSTC=`. The name is the whole instrument:
-    both sides built with `bustyc` would compare the compiler to itself and every
+    both sides built with `bustc` would compare the compiler to itself and every
     verdict would still read right.
     """
     build_obs = build(crate_dir, name, rustc=instead_of_rustc)
@@ -812,10 +812,10 @@ def classify(kind, expect_code, expect_stdout, expect_exit, rustc_obs, busty_obs
     return "failed", {"reason": busty_obs["status"], "detail": busty_obs.get("detail", "")}
 
 
-def run_case(case, work, bustyc):
+def run_case(case, work, bustc):
     crate_dir = stage(case, work)
     rustc_obs = observe(crate_dir, crate_name(case), None)
-    busty_obs = observe(crate_dir, crate_name(case), bustyc)
+    busty_obs = observe(crate_dir, crate_name(case), bustc)
     verdict, extra = classify(case["kind"], case["expect_code"], case["expect_stdout"],
                               case["expect_exit"], rustc_obs, busty_obs, case["rustc_code"])
     row = {
@@ -989,8 +989,8 @@ def require_artifact(artifact, artifact_path=ARTIFACT):
         raise NoArtifact("%s carries no `subject` with a corpus path, a case count and a "
                          "digest: %r" % (label, subject))
     if not isinstance(compilers, dict) or not isinstance(compilers.get("rustc"), str) \
-            or not isinstance(compilers.get("bustyc"), str):
-        raise NoArtifact("%s carries no `compilers` block naming rustc and bustyc: %r"
+            or not isinstance(compilers.get("bustc"), str):
+        raise NoArtifact("%s carries no `compilers` block naming rustc and bustc: %r"
                          % (label, compilers))
     if not isinstance(categories, list) or not categories:
         raise NoArtifact("%s carries no `categories` table: %r" % (label, categories))
@@ -1040,7 +1040,7 @@ def derive_categories(rows):
     return categories
 
 
-def measure(corpus=CORPUS, bustyc=BUSTYC):
+def measure(corpus=CORPUS, bustc=BUSTC):
     # Both limits are read before anything is staged, so a typo in one costs nothing
     # rather than 62 cargo invocations before the message arrives.
     _seconds("CONFORMANCE_BUILD_TIMEOUT_S", 180)
@@ -1052,13 +1052,13 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
     if not cases:
         raise NoSubject("%s holds no case: an empty corpus is not a corpus that passed"
                         % repo_path(corpus))
-    if not os.path.exists(bustyc):
-        raise NoSubject("no bustyc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
-                        "-p busty-driver --bin bustyc` — a gate that skips is not a gate"
-                        % _label(bustyc, "compiler/target/debug/bustyc"))
+    if not os.path.exists(bustc):
+        raise NoSubject("no bustc at %s: build it with `cargo build --manifest-path compiler/Cargo.toml "
+                        "-p busty-driver --bin bustc` — a gate that skips is not a gate"
+                        % _label(bustc, "compiler/target/debug/bustc"))
     with tempfile.TemporaryDirectory(prefix="conformance-") as work:
         started = time.time()
-        rows = [run_case(case, work, bustyc) for case in cases]
+        rows = [run_case(case, work, bustc) for case in cases]
         elapsed = time.time() - started
 
     # Two ways to pass, and the prose has to say which: a `pass` case agrees on the
@@ -1067,10 +1067,10 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
     rows = sorted(rows, key=lambda row: row["case"])
     totals = derive_totals(rows)
     categories = derive_categories(rows)
-    probe = version([bustyc, "-vV"]).splitlines()
+    probe = version([bustc, "-vV"]).splitlines()
     return {
         "tool": "scripts/conformance.py",
-        "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
+        "interface": "cargo build with RUSTC naming bustc, then run both binaries",
         "subject": {
             "corpus": repo_path(corpus),
             "cases": len(cases),
@@ -1079,8 +1079,8 @@ def measure(corpus=CORPUS, bustyc=BUSTYC):
         "compilers": {
             "rustc": version(["rustc", "--version"]),
             "cargo": version(["cargo", "--version"]),
-            "bustyc": probe[0] if probe else "absent",
-            "bustyc_sha256": (digest_of(bustyc) or "absent")[:16],
+            "bustc": probe[0] if probe else "absent",
+            "bustc_sha256": (digest_of(bustc) or "absent")[:16],
         },
         "host": platform.node(),
         "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1144,7 +1144,7 @@ def render(artifact):
     lines.append("### Conformance: does busty produce the program rustc does?")
     lines.append("")
     lines.extend(textwrap.wrap(
-        "Each case is one crate, built twice — once with the system rustc and once with `bustyc` behind "
+        "Each case is one crate, built twice — once with the system rustc and once with `bustc` behind "
         "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. "
         "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
         "`refused`: a result, not a failure. A `pass` case that busty compiles into a different program, "
@@ -1185,13 +1185,13 @@ def render(artifact):
     lines.extend(textwrap.wrap(
         "The corpus is `%s` at sha256 `%s`, %d cases — one file each, or a directory of files for a crate with "
         "modules: a header naming the behaviour the case demands, then the source. This scoreboard was written "
-        "with `bustyc` (which answers `%s`) against `%s`; "
+        "with `bustc` (which answers `%s`) against `%s`; "
         "the gate re-derives every case against whichever rustc it runs on and names a different reference in "
         "its own output rather than trusting the one recorded here. Re-derived by "
         "`./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one edits, so "
         "no figure above is typed."
         % (subject["corpus"], subject["sha256"][:16], subject["cases"],
-           artifact["compilers"]["bustyc"], artifact["compilers"]["rustc"]), width=100))
+           artifact["compilers"]["bustc"], artifact["compilers"]["rustc"]), width=100))
     return "\n".join(lines)
 
 
@@ -1425,7 +1425,7 @@ def gate(artifact, committed, floor, floor_path=FLOOR):
                         % (artifact["subject"].get("cases"), (committed.get("subject") or {}).get("cases")))
     # The compiler under test is built from this commit, so its identity must agree:
     # `RUSTC_COMPAT` and the package version, which move when the compiler does. The
-    # binary's sha256 is recorded in `compilers.bustyc_sha256` and deliberately not
+    # binary's sha256 is recorded in `compilers.bustc_sha256` and deliberately not
     # compared — a rebuild on another host is different bytes for the same commit, so
     # comparing it would fail every gate on a runner and demand a `--write` per host,
     # which is the defect the reference rustc string had before round 5.
@@ -1434,10 +1434,10 @@ def gate(artifact, committed, floor, floor_path=FLOOR):
     # longer does what the corpus says is `corpus-invalid`. A runner whose rustc
     # differs is named in the gate's `reference` output instead of failing here,
     # because the scoreboard is written on one machine and gated on another.
-    if (artifact["compilers"] or {}).get("bustyc") != (committed.get("compilers") or {}).get("bustyc"):
-        problems.append("this run used bustyc %r and the committed scoreboard records %r: re-run `--write`"
-                        % ((artifact["compilers"] or {}).get("bustyc"),
-                           (committed.get("compilers") or {}).get("bustyc")))
+    if (artifact["compilers"] or {}).get("bustc") != (committed.get("compilers") or {}).get("bustc"):
+        problems.append("this run used bustc %r and the committed scoreboard records %r: re-run `--write`"
+                        % ((artifact["compilers"] or {}).get("bustc"),
+                           (committed.get("compilers") or {}).get("bustc")))
     live_gate, recorded_gate = artifact.get("gate") or {}, committed.get("gate") or {}
     if live_gate != recorded_gate:
         floor_moved = ((live_gate.get("min_cases"), live_gate.get("min_passed"),
@@ -1484,7 +1484,7 @@ REFERENCE_FAILURES = ("timeout", "unavailable", "unrunnable", "nocode")
 def host_failures(artifact):
     """The rows where the reference compiler never produced a result.
 
-    Keyed on the reference's own status, not the row's reason: a `bustyc` hang is
+    Keyed on the reference's own status, not the row's reason: a `bustc` hang is
     this toolchain's defect and the row says so, while a reference that timed out or
     stopped with no coded diagnostic (a host without a linker) measured the host. In
     neither case is the answer `--write`, which would record the host as the corpus.
@@ -1498,7 +1498,7 @@ def host_failures(artifact):
                             "case — this is not a `--write`, and the committed scoreboard must not be replaced"
                             % (row["case"], reference, (row.get("rustc") or {}).get("detail")
                                or row.get("detail") or "no detail"))
-    # The other side of the same doctrine: a host that cannot generate code with `bustyc`
+    # The other side of the same doctrine: a host that cannot generate code with `bustc`
     # (no `llc`, no `clang`, an unwritable temp dir) makes every program this corpus
     # expects to run fail, and the rows blame the compiler. If not one program that must
     # run did run while the reference built it, the run measured the host.
@@ -1659,7 +1659,7 @@ def main(argv=None):
     ap.add_argument("--artifact", default=ARTIFACT)
     ap.add_argument("--floor", default=FLOOR)
     ap.add_argument("--page", default=PAGE)
-    ap.add_argument("--bustyc", default=BUSTYC)
+    ap.add_argument("--bustc", default=BUSTC)
     ap.add_argument("--text", action="store_true", help="human output; JSON is the default")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the default")
     args = ap.parse_args(argv)
@@ -1673,7 +1673,7 @@ def main(argv=None):
             if args.gate:
                 committed = require_artifact(load_json(args.artifact, _label(args.artifact, "conformance/scoreboard.json")),
                                              args.artifact)
-            artifact = measure(args.corpus, args.bustyc)
+            artifact = measure(args.corpus, args.bustc)
             floor = load_floor(args.floor)
             artifact["gate"] = gate_of(floor, artifact["totals"], artifact["cases"], args.floor)
             if args.write:

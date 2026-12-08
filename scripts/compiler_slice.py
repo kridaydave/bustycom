@@ -12,7 +12,7 @@ Two subjects, one instrument:
   `match` binds a payload — as one program that computes and prints.
 
 Both are built the way any crate is built — `cargo build` with `RUSTC` naming
-`bustyc` — and what this script produces is not a benchmark result and says so:
+`bustc` — and what this script produces is not a benchmark result and says so:
 at a handful of lines the phase stamps are the process floor of a debug build.
 They are here because the instrument has to exist before the compiler is big
 enough to need it, and because a phase that starts retaining more than its budget
@@ -56,7 +56,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PAGE = os.path.join(ROOT, "README.md")
-BUSTYC = os.path.join(ROOT, "compiler", "target", "debug", "bustyc")
+BUSTC = os.path.join(ROOT, "compiler", "target", "debug", "bustc")
 
 # The driver's documented order (`busty_driver::PHASE_ORDER`), spelled out so the
 # check compares the artifact against the document rather than against itself.
@@ -101,7 +101,7 @@ SUBJECTS = [
         path="compiler/slice/hello/src/main.rs",
         heading='### The first slice: `fn main() { println!("hello"); }`, through `RUSTC=`',
         intro=(
-            '`cargo build` with `RUSTC` naming `bustyc` compiles this crate, and the executable cargo '
+            '`cargo build` with `RUSTC` naming `bustc` compiles this crate, and the executable cargo '
             'hard-links prints `{stdout}` and exits {exit}. Each row below is the kernel\'s peak resident set '
             '(`VmHWM`) at one phase boundary, read from `/proc/self/status` by the driver when the build '
             'is asked for `BUSTY_PHASE_STAMPS`: the instrument, on the phase order the design document '
@@ -123,7 +123,7 @@ SUBJECTS = [
         heading="### The language core: structs, enums, `match`, inherent methods, on the arithmetic core",
         intro=(
             'The same interface on a program that is no longer one shape: the block above is what this '
-            'crate prints and {exit} is what it exits, through `cargo build` with `RUSTC` naming `bustyc`. '
+            'crate prints and {exit} is what it exits, through `cargo build` with `RUSTC` naming `bustc`. '
             'It declares a named-field struct with an `impl` block whose methods take `&self`, `&mut self` '
             'and no receiver, a tuple struct read by index, and an enum whose `match` binds a payload and '
             'takes its other arm from `_`; and on that it still computes a greatest common divisor with a '
@@ -308,20 +308,20 @@ def mutations(page_text):
 
 def measure(subject):
     """Build the driver, build one fixture through cargo, run it, read the stamps."""
-    if not os.path.exists(BUSTYC):
+    if not os.path.exists(BUSTC):
         build = subprocess.run(["cargo", "build", "--manifest-path",
                                 os.path.join(ROOT, "compiler", "Cargo.toml"), "-p", "busty-driver"],
                                capture_output=True, text=True)
         if build.returncode != 0:
-            raise SystemExit("could not build bustyc:\n%s\n%s" % (build.stdout, build.stderr))
-    if not os.path.exists(BUSTYC):
-        raise NoSubject("no driver binary at compiler/target/debug/bustyc after a build")
+            raise SystemExit("could not build bustc:\n%s\n%s" % (build.stdout, build.stderr))
+    if not os.path.exists(BUSTC):
+        raise NoSubject("no driver binary at compiler/target/debug/bustc after a build")
 
     work = tempfile.mkdtemp(prefix="busty-slice-")
     stamps_path = os.path.join(work, "stamps.json")
     env = dict(os.environ)
     env.update({
-        "RUSTC": BUSTYC,
+        "RUSTC": BUSTC,
         "CARGO_TARGET_DIR": os.path.join(work, "target"),
         "BUSTY_PHASE_STAMPS": stamps_path,
     })
@@ -333,7 +333,7 @@ def measure(subject):
     elapsed = time.time() - started
     if build.returncode != 0:
         raise NoSubject("cargo build of %s failed with RUSTC=%s:\n%s\n%s"
-                        % (subject.name, BUSTYC, build.stdout, build.stderr))
+                        % (subject.name, BUSTC, build.stdout, build.stderr))
     binary = os.path.join(env["CARGO_TARGET_DIR"], "debug", subject.crate)
     if not os.path.exists(binary):
         raise NoSubject("cargo reported success and wrote no binary at %s" % binary)
@@ -390,7 +390,7 @@ def measure(subject):
             if assembler != "absent":
                 break
 
-    probe = subprocess.run([BUSTYC, "-vV"], capture_output=True, text=True).stdout.splitlines()
+    probe = subprocess.run([BUSTC, "-vV"], capture_output=True, text=True).stdout.splitlines()
     llvm = next((line for line in probe if line.startswith("LLVM version:")), "LLVM version: absent")
 
     artifact = {
@@ -400,7 +400,7 @@ def measure(subject):
             "source": source_bytes.decode("utf-8", "replace"),
             "sha256": hashlib.sha256(source_bytes).hexdigest(),
         },
-        "interface": "cargo build with RUSTC naming bustyc",
+        "interface": "cargo build with RUSTC naming bustc",
         "program": {"stdout": ran.stdout, "exit": ran.returncode},
         "compiler": {
             "version": stamps.get("version", "?"),

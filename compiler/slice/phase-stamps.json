@@ -5,7 +5,7 @@
     "source": "fn main() { println!(\"hello\"); }\n",
     "sha256": "0955a8767e80cb2d29f2ce12ed50ac1ebf37612fc8d93ffd734029da7ba23be1"
   },
-  "interface": "cargo build with RUSTC naming bustyc",
+  "interface": "cargo build with RUSTC naming bustc",
   "program": {
     "stdout": "hello\n",
     "exit": 0

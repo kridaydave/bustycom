@@ -18,7 +18,7 @@ experiments/flat-bundle/out/
 experiments/ast-window/raw/
 experiments/ast-window/rep/raw/
 
-# Objects a direct bustyc run leaves beside its input
+# Objects a direct bustc run leaves beside its input
 *.o
 # a device ladder run keeps its own artifact; the published ladder is CI-only
 /experiments/forge/results/device-ladder.json
@@ -26,7 +26,7 @@ experiments/ast-window/rep/raw/
 # The gate's own artifact, written into the checkout by the CI step and by a local --gate
 conformance-run.json
 
-# a bare `bustyc file.rs` writes its binary here
+# a bare `bustc file.rs` writes its binary here
 busty_out
 # compiler scratch: a build that writes its metadata beside the crate
 *.rmeta

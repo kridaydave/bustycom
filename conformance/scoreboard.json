@@ -1,6 +1,6 @@
 {
   "tool": "scripts/conformance.py",
-  "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
+  "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 213,
@@ -9,8 +9,8 @@
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
-    "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "87be7595ba137000"
+    "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
+    "bustc_sha256": "87be7595ba137000"
   },
   "host": "poopmachine",
   "measured_at": "2026-12-08T04:01:40Z",
