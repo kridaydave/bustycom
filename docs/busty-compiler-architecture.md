@@ -845,13 +845,19 @@ instantiation chain that *repeats* a template is refused with `BUSTY005` after 1
 repeats, while a long chain of distinct templates — ordinary code, and well-formed
 in both compilers — is not a recursion and is not refused. Out of scope, and
 refused by name:
-lifetimes and const generics, a `where` clause, a generic `trait`, a blanket
-`impl<T> Trait for T`, and `dyn Trait` (a trait object needs a vtable and a data
-pointer — a second object layout this build has no other pass to agree with).
+lifetimes and const generics, a `where` clause, a generic `trait`, and a blanket
+`impl<T> Trait for T`.
+
+A trait object is in scope, and it is one more object layout: `dyn Trait` is the
+fat pointer a slice already is — a data word beside a second word — with this
+backend's own table in the second slot rather than a length. The table's layout,
+the slots it holds and what this build refuses instead of guessing are written
+down in `compiler/corpus/README.md`; nothing outside this backend reads one, so it
+is not rustc's vtable ABI and the two compilers' objects are not interchangeable.
 
 A construct outside that list is a **coded refusal naming it** — `BUSTY002` for
 something this compiler does not implement (a `where` clause, a struct or
-tuple-struct pattern, a `match` guard, a `Box` field, a `dyn Trait`),
+tuple-struct pattern, a `match` guard, a `Box` field, a `dyn Trait + Send`),
 and rustc's own code where the error is rustc's (a mismatch, a wrong arity, an
 unknown name, a missing or unknown field, a field a type does not have, a method
 a type does not have, a non-exhaustive match, a duplicate method, a write through

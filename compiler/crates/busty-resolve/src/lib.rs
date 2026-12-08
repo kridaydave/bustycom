@@ -231,6 +231,10 @@ pub struct TraitDef {
     pub name: String,
     pub methods: Vec<TraitMethod>,
     pub consts: Vec<(String, Ty, Span)>,
+    /// The traits this one requires (`trait Error: Display`), resolved in the
+    /// order the declaration wrote them. A trait object's vtable flattens them,
+    /// so this is what says which methods a `dyn` value has beyond its own.
+    pub supertraits: Vec<DefId>,
     /// Whether this is one of the language's own traits (`Drop`, `Deref`,
     /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
     /// the prelude's name and is not the lang item, exactly as rustc reads it, so
@@ -695,6 +699,17 @@ impl Resolution {
             // spellings `Ty::name` gives them.
             Ty::Ref { def, mutable: false } => format!("&{}", self.adt_name(def).unwrap_or("{struct}")),
             Ty::Ref { def, mutable: true } => format!("&mut {}", self.adt_name(def).unwrap_or("{struct}")),
+            // A trait object is named by the trait it carries: `&dyn Error`, not
+            // `&dyn {trait}`, because the trait is the whole of what the diagnostic
+            // is telling a reader about.
+            Ty::Dyn { def, mutable, owned } => {
+                let trait_name = self.trait_name_of(def);
+                match (owned, mutable) {
+                    (true, _) => format!("Box<dyn {trait_name}>"),
+                    (false, false) => format!("&dyn {trait_name}"),
+                    (false, true) => format!("&mut dyn {trait_name}"),
+                }
+            }
             other => other.name(),
         }
     }
@@ -977,6 +992,11 @@ impl Resolution {
             });
         }
         None
+    }
+
+    /// How a trait is spelled in a diagnostic, by its def.
+    pub fn trait_name_of(&self, def: DefId) -> String {
+        self.trait_of(def).map(|declared| declared.name.clone()).unwrap_or_else(|| "{trait}".to_owned())
     }
 
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
@@ -1361,6 +1381,122 @@ impl Resolution {
         })
     }
 
+    /// The methods a `dyn Trait` value has, in vtable order: the trait's own, in
+    /// declaration order, then each supertrait's — depth first, in the order the
+    /// declaration wrote the bounds. Each entry is `(declaring trait, method
+    /// index in that trait)`, because a vtable entry is *that* trait's impl
+    /// method: `impl Display for T` and `impl Error for T` are two impls and a
+    /// `dyn Error` needs both.
+    ///
+    /// The order is the whole contract between this function, the checker's slot
+    /// numbers and the backend's emitted table, so it is deterministic: no hash
+    /// maps, no deduplication by name, and a supertrait reached twice is skipped
+    /// rather than repeated.
+    pub fn vtable_methods(&self, def: DefId) -> Vec<(DefId, u32)> {
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        self.walk_vtable_methods(def, &mut out, &mut seen);
+        out
+    }
+
+    fn walk_vtable_methods(&self, def: DefId, out: &mut Vec<(DefId, u32)>, seen: &mut Vec<DefId>) {
+        if seen.contains(&def) {
+            return;
+        }
+        seen.push(def);
+        let Some(declared) = self.trait_of(def) else { return };
+        for index in 0..declared.methods.len() as u32 {
+            out.push((def, index));
+        }
+        for supertrait in declared.supertraits.clone() {
+            self.walk_vtable_methods(supertrait, out, seen);
+        }
+    }
+
+    /// One method a trait declares, by the trait and its position in that
+    /// trait's declaration.
+    pub fn trait_method(&self, def: DefId, index: u32) -> Option<&TraitMethod> {
+        self.trait_of(def)?.methods.get(index as usize)
+    }
+
+    /// The slot of one trait's method in `dyn Trait`'s table: the question
+    /// `format!` asks, where two traits in one table may both declare a method
+    /// named `fmt` and only the wanted trait's is the one to call.
+    pub fn vtable_slot_of(&self, def: DefId, declaring: DefId, name: &str) -> Option<(u32, u32)> {
+        self.vtable_methods(def).into_iter().enumerate().find_map(|(slot, (trait_def, index))| {
+            if trait_def != declaring {
+                return None;
+            }
+            let method = self.trait_method(trait_def, index)?;
+            (method.name == name).then_some((slot as u32, index))
+        })
+    }
+
+    /// The slot a method name occupies in `dyn Trait`'s vtable, and which trait's
+    /// impl answers for it: the first match in vtable order, which is the object's
+    /// own trait before any supertrait's.
+    pub fn vtable_slot(&self, def: DefId, name: &str) -> Option<(u32, DefId, u32)> {
+        self.vtable_methods(def).into_iter().enumerate().find_map(|(slot, (trait_def, index))| {
+            let method = self.trait_method(trait_def, index)?;
+            (method.name == name).then_some((slot as u32, trait_def, index))
+        })
+    }
+
+    /// Why `dyn Trait` cannot be a trait object here, or `None` when it can.
+    ///
+    /// Every rule here is rustc's own E0038 rule set, narrowed to what this build's
+    /// tables can carry, and stated so a refusal names which one it hit:
+    ///
+    /// - every method has a receiver — an associated function has nothing to
+    ///   dispatch on, which is rustc's reason too;
+    /// - no method names `Self` outside its receiver, since a returned or accepted
+    ///   `Self` is a value of unknown size at a call through a table;
+    /// - the trait declares no associated constant, because a table of functions
+    ///   has nowhere to put a value;
+    /// - every supertrait is itself object-safe, since its methods sit in the same
+    ///   table.
+    ///
+    /// A by-value `self` receiver is *not* a violation: rustc admits it, and the
+    /// object is the same shape. What this build cannot do is *call* one — the
+    /// value's size is unknown at the call — so that is refused there, where the
+    /// call is written, and the entry it would have used stays in the table.
+    pub fn object_safety_violation(&self, store: &Store, def: DefId) -> Option<String> {
+        let mut seen = Vec::new();
+        self.object_safety_walk(store, def, &mut seen)
+    }
+
+    fn object_safety_walk(&self, store: &Store, def: DefId, seen: &mut Vec<DefId>) -> Option<String> {
+        if seen.contains(&def) {
+            return None;
+        }
+        seen.push(def);
+        let Some(declared) = self.trait_of(def) else {
+            return Some("a trait this crate does not declare".to_owned());
+        };
+        for method in &declared.methods {
+            if method.receiver.is_none() {
+                return Some(format!("associated function `{}` has no receiver to dispatch on", method.name));
+            }
+            if names_self(store, method.ret) || method.params.iter().any(|param| names_self(store, *param)) {
+                return Some(format!(
+                    "method `{}` names `Self` outside its receiver, which is a value of unknown size at a call through a trait object",
+                    method.name
+                ));
+            }
+        }
+        if let Some((name, _, _)) = declared.consts.first() {
+            return Some(format!(
+                "it declares the associated constant `{name}`, and a table of methods has no slot for a value"
+            ));
+        }
+        for supertrait in declared.supertraits.clone() {
+            if let Some(reason) = self.object_safety_walk(store, supertrait, seen) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
     /// Match a template type against a concrete one, recording what each of the
     /// template's parameters stands for.
     fn match_template(&self, template: Ty, actual: Ty, binds: &mut [Option<Ty>]) -> bool {
@@ -1643,8 +1779,61 @@ impl Resolution {
     }
 }
 
-/// Whether a type is closed enough for a bound to be checked against it: no
-/// parameter, no open application and no inference variable.
+/// Whether a type names the trait's own type: `Self` is [`Ty::Param`] 0 in the
+/// signature a `trait` declaration carries, and rustc's rule is about `Self` in
+/// any position of a method's parameter or return type, not only bare — a
+/// `&Self`, a `&mut Self` or a `Box<Self>` is the same value of unknown size at
+/// a call through a table, so each is the same E0038 violation.
+fn names_self(store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Param(0) => true,
+        Ty::ParamRef { index: 0, .. } => true,
+        Ty::Box(id) => store.pointee_of(id).is_some_and(|pointee| names_self(store, pointee)),
+        // A `Ptr` is a reference to a type a source cannot spell (a closure
+        // environment's field), so nothing in one is `Self`.
+        _ => false,
+    }
+}
+
+/// The trait a `dyn Trait` names, checked in the one place every spelling of a
+/// trait object passes through: it must be a trait this build declares, and it
+/// must be one a vtable can be built for.
+#[allow(clippy::too_many_arguments)]
+fn object_trait(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<DefId> {
+    let def = match res.item_path(store, module, segments, false, Namespace::Type, span) {
+        Ok(def) => def,
+        Err(error) => {
+            diags.error(error.code, span, format!("{}: {what}", error.message));
+            return None;
+        }
+    };
+    if res.trait_of(def).is_none() {
+        diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!("expected trait, found the type `{}`: {what}", segments.join("::")),
+        );
+        return None;
+    }
+    if let Some(reason) = res.object_safety_violation(store, def) {
+        diags.error(
+            Code::OBJECT_UNSAFE,
+            span,
+            format!("the trait `{}` cannot be made into an object: {reason}", segments.join("::")),
+        );
+        return None;
+    }
+    Some(def)
+}
+
 /// The type a match should compare heads of: a reference is its pointee's type
 /// for the purpose of `implements`, since `&self` is how a trait method is called.
 fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
@@ -1884,7 +2073,7 @@ fn register_items<'a>(
                     // resolved, because a bound names it: its items are filled in
                     // once every type it names exists.
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
-                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new(), prelude: false });
+                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new(), supertraits: Vec::new(), prelude: false });
                     pending.push((*def, PendingItem::Trait(t), module));
                 }
             }
@@ -3428,7 +3617,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for name in external {
         let interned = store.intern_str(&name);
         let def = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId(0), name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
-        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new(), prelude: false });
+        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new(), supertraits: Vec::new(), prelude: false });
     }
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -3871,6 +4060,15 @@ fn ty_of(
                 }
             }
         }
+        // `Box<dyn Trait>`: a trait object that owns its value. The object's two
+        // words are the allocation's address and its vtable, so a box of one is
+        // the same value shape a `&dyn Trait` is and differs only in who releases
+        // it — the same distinction `Box<T>` and `&T` already have.
+        TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
+            let [TySrc::Dyn(segments)] = args.as_slice() else { unreachable!("guarded above") };
+            let def = object_trait(store, res, module, segments, what, span, diags)?;
+            Some(Ty::Dyn { def, mutable: false, owned: true })
+        }
         // `Box<T>`: one heap address owning a `T`. It is a type of the language
         // rather than of a prelude module, so the name is recognised here before a
         // declaration lookup can miss it.
@@ -3972,7 +4170,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", inner.name()),
+                            &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", res.ty_name(inner)),
                         );
                         None
                     }
@@ -3996,7 +4194,7 @@ fn ty_of(
                         refusal(
                             diags,
                             span,
-                            &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", inner.name()),
+                            &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", res.ty_name(inner)),
                         );
                         None
                     }
@@ -4055,6 +4253,14 @@ fn ty_of(
         // `&str` is a value of two words — a pointer and a length — and not a
         // reference to a sized pointee, so it is its own type. A `&mut str` is
         // refused: nothing here can write one.
+        // `&dyn Trait` / `&mut dyn Trait`: a trait object borrowed, which is the
+        // only way an unsized type can be named. The pointee's size is the
+        // vtable's business, so nothing here has to know it.
+        TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
+            let TySrc::Dyn(segments) = of.as_ref() else { unreachable!("guarded above") };
+            let def = object_trait(store, res, module, segments, what, span, diags)?;
+            Some(Ty::Dyn { def, mutable: *mutable, owned: false })
+        }
         TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
             Some(Ty::Str)
         }
@@ -4074,7 +4280,7 @@ fn ty_of(
                     refusal(
                         diags,
                         span,
-                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", other.name()),
+                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", res.ty_name(other)),
                     );
                     None
                 }
@@ -4088,7 +4294,7 @@ fn ty_of(
                     refusal(
                         diags,
                         span,
-                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", other.name()),
+                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", res.ty_name(other)),
                     );
                     None
                 }
@@ -4125,12 +4331,12 @@ fn ty_of(
                 // a type any backend accepts — so it is refused rather than reaching
                 // codegen as one.
                 Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, &format!("an array of the zero-sized type `{}`", inner.name()));
+                    refusal(diags, span, &format!("an array of the zero-sized type `{}`", res.ty_name(inner)));
                     None
                 }
                 Some(elem) => Some(Ty::Array { elem, len: *len }),
                 None => {
-                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", inner.name()));
+                    refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
                     None
                 }
             }
@@ -4139,12 +4345,12 @@ fn ty_of(
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
             match ElemTy::of(inner) {
                 Some(ElemTy::Adt(def)) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
-                    refusal(diags, span, &format!("a slice of the zero-sized type `{}`", inner.name()));
+                    refusal(diags, span, &format!("a slice of the zero-sized type `{}`", res.ty_name(inner)));
                     None
                 }
                 Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                 None => {
-                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", inner.name()));
+                    refusal(diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
                     None
                 }
             }
@@ -4156,6 +4362,20 @@ fn ty_of(
             }
             sig.ret = ty_of(store, res, module, ret, scope, what, span, diags)?;
             Some(Ty::FnPtr(store.intern_fn_ptr(sig)))
+        }
+        // `dyn Trait` on its own is unsized: there is no storage for a value whose
+        // size the vtable owns, and rustc refuses it for the same reason. It is
+        // nameable only behind a `&`, a `&mut` or a `Box`.
+        TySrc::Dyn(segments) => {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!(
+                    "the size for values of type `dyn {}` cannot be known at compilation time: {what} is a trait object by value, and one is only nameable behind `&`, `&mut` or `Box`",
+                    segments.join("::")
+                ),
+            );
+            None
         }
         TySrc::Unsupported(text) => {
             diags.error(
@@ -4650,6 +4870,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
             span: Span::DUMMY,
         }],
         consts: Vec::new(),
+        supertraits: Vec::new(),
         prelude: true,
     });
     res.generics.push((def, Vec::new()));
@@ -4740,12 +4961,43 @@ fn register_trait(
         };
         consts.push((constant.name.clone(), ty, constant.span));
     }
+    // The supertraits, in the order the declaration wrote them: a trait object's
+    // vtable flattens them, and the order is what makes two builds of the same
+    // table agree on which slot each method sits in.
+    let mut supertraits = Vec::with_capacity(tree.bounds.len());
+    for bound in &tree.bounds {
+        match bound {
+            BoundTree::Trait(name) => match res.lookup_trait(store, name) {
+                Some(declared) => supertraits.push(declared.def),
+                None => {
+                    diags.error(
+                        Code::TRAIT_NOT_FOUND,
+                        tree.name_span,
+                        format!("cannot find trait `{name}` in this scope"),
+                    );
+                    return;
+                }
+            },
+            BoundTree::Call { .. } | BoundTree::Unsupported(_) => {
+                refusal(diags, tree.name_span, "a supertrait that is not a trait this build declares");
+                return;
+            }
+        }
+    }
     match res.traits.iter_mut().find(|declared| declared.def == def) {
         Some(declared) => {
             declared.methods = methods;
             declared.consts = consts;
+            declared.supertraits = supertraits;
         }
-        None => res.traits.push(TraitDef { def, name: tree.name.clone(), methods, consts, prelude: false }),
+        None => res.traits.push(TraitDef {
+            def,
+            name: tree.name.clone(),
+            methods,
+            consts,
+            supertraits,
+            prelude: false,
+        }),
     }
 }
 

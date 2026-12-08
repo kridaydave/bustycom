@@ -772,12 +772,28 @@ pub enum Ty {
     /// type and coerces it to a pointer; here it is the function's address, so no
     /// coercion has to move anything.
     FnItem(DefId),
+    /// `&dyn Trait`, `&mut dyn Trait` (`owned: false`) or `Box<dyn Trait>`
+    /// (`owned: true`): a trait object. It is two words — the address of the
+    /// value and the address of its vtable — the same shape [`Ty::Slice`] and
+    /// [`Ty::Closure`] have, and the same shape for all three spellings, which
+    /// is what rustc's fat pointer is. `mutable` is whether the object may be
+    /// written through, and `owned` is whether dropping the value releases the
+    /// allocation behind it.
+    ///
+    /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
+    /// and nothing outside this compiler reads one.
+    Dyn { def: DefId, mutable: bool, owned: bool },
 }
 
 impl Ty {
     /// How a diagnostic names this type: rustc writes `i32`, `f64`, `()`. An ADT
     /// is named by the caller, which is the only place the store is reachable;
-    /// this spelling is what a type with no name of its own prints as.
+    /// this spelling is what a type with no name of its own prints as. A trait
+    /// object is one of those: its name is the trait's, which lives in a
+    /// [`Store`] row this method cannot see, so a diagnostic that prints a `dyn`
+    /// goes through the caller's store-aware spelling
+    /// ([`crate::Store::def_name`] via `Resolution::ty_name` / the checker's
+    /// `ty_text`) rather than through this arm.
     pub fn name(self) -> String {
         match self {
             Ty::Bool => "bool".to_owned(),
@@ -818,6 +834,9 @@ impl Ty {
             Ty::Box(_) => "Box<{struct}>".to_owned(),
             Ty::FnPtr(_) => "{function pointer}".to_owned(),
             Ty::FnItem(_) => "{function}".to_owned(),
+            Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
+            Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
+            Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
         }
     }
 
@@ -868,7 +887,9 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> u64 {
         | Ty::Closure(_) => 8,
         // `Option<&T>` as a slice's `get` answers it: a tag beside an address.
         Ty::OptRef { .. } => 16,
-        Ty::Slice { .. } | Ty::Str => 16,
+        // A trait object is the pair `{data, vtable}`, the two words a slice is
+        // with a table where the length sits.
+        Ty::Slice { .. } | Ty::Str | Ty::Dyn { .. } => 16,
         Ty::Vec { .. } | Ty::String => 24,
         Ty::Array { elem, len } => size_of(elem.ty(), layouts).saturating_mul(len),
         // The builtin `Option<T>` is `{ i1, T }`: a one-byte tag at the payload's
@@ -1006,6 +1027,39 @@ pub struct ImplRow {
     /// The def of the `impl` block itself, which is the row a method's parent
     /// points at. Zero when the impl was registered without a block def.
     pub def: DefId,
+}
+
+/// One vtable this crate emits: the dispatch table for `dyn Trait` over one
+/// concrete type.
+///
+/// The layout is this backend's own and nothing outside it reads a table, so it
+/// is written down here rather than inferred from a comment in the backend:
+///
+/// | slot | holds |
+/// | --- | --- |
+/// | 0 | the concrete type's drop glue, then the release of its allocation — one
+/// |   | function per (concrete type, trait) pair, and it always ends in `free` |
+/// | 1..=n | the flattened trait methods, in [`VTableRow::methods`]' order |
+///
+/// Slot 0 is what makes a `Box<dyn Trait>` droppable where the concrete type is
+/// not known: the value carries its table, so the drop site loads slot 0 and
+/// calls it rather than naming the type. The allocation is always released by
+/// that call — the dropper does not ask whether the object owns its value,
+/// because only an owning object's drop site calls it at all: an `&dyn` receiver
+/// is a borrow, so nothing drops it and slot 0 goes uncalled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VTableRow {
+    /// The trait the object's type named (`dyn Trait`'s `Trait`), which is what
+    /// a reader asking "which trait is this a table of" wants.
+    pub trait_def: DefId,
+    /// The concrete type the table is for: a struct or an enum this crate
+    /// declares. It is the type whose glue slot 0 runs.
+    pub concrete: DefId,
+    /// One entry per flattened method, in vtable order: the trait's own methods
+    /// in declaration order, then each supertrait's depth first, in the order
+    /// its bound was written. Each entry is the impl's method instantiated at
+    /// `concrete`, so a generic impl's entry is the clone a direct call reaches.
+    pub methods: Vec<DefId>,
 }
 
 /// Whether a declaration introduces a struct or an enum. Both are one
@@ -1224,6 +1278,8 @@ pub struct Store {
     pub pointees: Vec<Ty>,
     /// Every `fn(..) -> ..` signature, by [`Ty::FnPtr`]'s index.
     pub fn_ptrs: Vec<FnSig>,
+    /// Every vtable this crate's bodies build, by the row a `MakeDyn` names.
+    pub vtables: Vec<VTableRow>,
     /// The prelude routines a call lowers to a kernel call, by the def the path
     /// named. Filled by the driver right after registration and read by MIR
     /// (which callee variant a call becomes) and codegen (which call it is).
@@ -1351,6 +1407,19 @@ impl Store {
             None => {
                 self.fn_ptrs.push(sig);
                 (self.fn_ptrs.len() - 1) as u32
+            }
+        }
+    }
+
+    /// The index of a vtable row: the pair is interned, so one (concrete type,
+    /// trait) pair is one table however many sites build it — two bodies that
+    /// build the same object share the constant rather than emitting it twice.
+    pub fn intern_vtable(&mut self, row: VTableRow) -> u32 {
+        match self.vtables.iter().position(|existing| *existing == row) {
+            Some(index) => index as u32,
+            None => {
+                self.vtables.push(row);
+                (self.vtables.len() - 1) as u32
             }
         }
     }

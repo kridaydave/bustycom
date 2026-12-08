@@ -172,6 +172,10 @@ pub enum Rvalue {
     /// `Box::new(value)`: one allocation sized for the value, holding a copy of
     /// it. The result is the address, which is what a [`Ty::Box`] local holds.
     Heap(Operand),
+    /// A trait object: the value's one word — a reference's address, or the
+    /// address a box holds — beside the address of `vtable`. The result is the
+    /// two words a [`Ty::Dyn`] local holds.
+    MakeDyn { value: Operand, vtable: u32 },
     /// `[a, b, c]`: the elements, in order.
     ArrayLiteral(Vec<Operand>),
     /// `[value; len]`: one value repeated.
@@ -255,6 +259,13 @@ pub enum Callee {
     /// A call through a closure value: the operand is the pair of words, and the
     /// closure's row names the signature and the shim the call reaches.
     Closure(Operand),
+    /// A call dispatched through a trait object: the first argument is the
+    /// receiver's two words, its second word is the vtable, and `slot` is the
+    /// entry to load. Nothing here names the concrete type — that is the whole
+    /// point of the object. `sig` indexes the crate's `fn_ptrs` table, because a
+    /// table holds addresses and the type each one is called at is not written in
+    /// one.
+    Vtable { slot: u32, sig: u32 },
     /// A prelude routine the backend lowers to a kernel call, or one of the
     /// compiler-lowered `core::fmt` leaves: [`Intrinsic`] names which. The
     /// arguments are the call's own, the receiver first; what the operation
@@ -317,6 +328,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::Call { args, .. } => args.iter().collect(),
         Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
         Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::Deref(operand) => vec![operand],
+        Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
         Rvalue::UnwrapOr { value, default } => vec![value, default],
@@ -533,7 +545,7 @@ struct LoopTarget {
 /// decides the same question exactly, from the layouts; this is the coarse test
 /// that puts a `Drop` where one might be needed.
 fn owns_something(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. })
+    matches!(ty, Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. }) || matches!(ty, Ty::Dyn { owned: true, .. })
 }
 
 /// One lexical scope's locals.
@@ -682,6 +694,25 @@ impl Builder<'_> {
                     let operand = self.lower_expr(value)?;
                     let which = if *debug { Intrinsic::WriteStringDebug } else { Intrinsic::WriteString };
                     self.intrinsic(which, vec![formatter, operand]);
+                }
+                // A dispatch through the object's table: the value is already the
+                // pair the method's `&self` is the first word of, so nothing is
+                // borrowed here.
+                TFmtPart::Dyn { slot, sig, expr: value, ret } => {
+                    let (operand, owned_temp) = self.lower_dyn_receiver(value)?;
+                    let result = self.temp(*ret);
+                    self.assign(
+                        result,
+                        Rvalue::Call {
+                            callee: Callee::Vtable { slot: *slot, sig: *sig },
+                            args: vec![operand, formatter],
+                        },
+                    );
+                    // As at a `dyn` call: an object built for this argument is this
+                    // statement's allocation, and released once it has been written.
+                    if let Some(local) = owned_temp {
+                        self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                    }
                 }
                 TFmtPart::Call { callee, expr: value, ret, .. } => {
                     let operand = self.lower_expr(value)?;
@@ -835,6 +866,33 @@ impl Builder<'_> {
             *slot = Some(flag);
         }
         flag
+    }
+
+    /// The two words of a trait object, read without moving them, and the
+    /// temporary that owns them when the receiver is not a place. A dispatch takes
+    /// the receiver by reference, so an object a local owns is still that local's
+    /// to drop afterwards — the whole-value read a bare `Local` normally is would
+    /// clear its drop flag and leak the allocation. An object the expression built
+    /// (`make().show()`) is named by nothing else, so it is that temporary's
+    /// allocation and the caller releases it after the call; a `&dyn` receiver is a
+    /// borrow and owns nothing.
+    fn lower_dyn_receiver(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
+        match expr.kind {
+            TExprKind::Local(local) => Ok((Operand::Copy(Local(local)), None)),
+            // A field read or a capture is a place the value already lives in: the
+            // value is copied out of it without moving, so the owner behind the
+            // place drops it and the dispatch here must not.
+            TExprKind::Read { .. } => Ok((self.lower_expr(expr)?, None)),
+            _ => {
+                let value = self.lower_expr(expr)?;
+                if !matches!(expr.ty, Ty::Dyn { owned: true, .. }) {
+                    return Ok((value, None));
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Use(value));
+                Ok((Operand::Copy(temp), Some(temp)))
+            }
+        }
     }
 
     /// Set a binding's flag: true when it holds a value, false when it gave one
@@ -1564,6 +1622,33 @@ impl Builder<'_> {
                 let value = self.lower_expr(inner)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Heap(value));
+                Ok(Operand::Copy(temp))
+            }
+            // The object's second word is the table the coercion chose in the
+            // checker: the value is one word already, and building the pair moves
+            // nothing the value owns.
+            TExprKind::MakeDyn { value, vtable, trait_def: _ } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::MakeDyn { value, vtable: *vtable });
+                Ok(Operand::Copy(temp))
+            }
+            // A dispatch: the receiver's own two words go as the first argument and
+            // the backend loads the slot out of the table they name.
+            TExprKind::DynCall { receiver, slot, args, sig, .. } => {
+                let (receiver, owned_temp) = self.lower_dyn_receiver(receiver)?;
+                let mut operands = Vec::with_capacity(args.len() + 1);
+                operands.push(receiver);
+                for arg in args {
+                    operands.push(self.lower_expr(arg)?);
+                }
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Call { callee: Callee::Vtable { slot: *slot, sig: *sig }, args: operands });
+                // The receiver was a `Box<dyn Trait>` nothing else names: the
+                // dispatch is its last use, so the table it carries releases it here.
+                if let Some(local) = owned_temp {
+                    self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::CallValue { callee, args } => {
@@ -2844,7 +2929,11 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(args.iter().filter_map(operand_local));
                             match callee {
                                 Callee::Ptr(operand) | Callee::Closure(operand) => read.extend(operand_local(operand)),
-                                Callee::Println(_) | Callee::Panic(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
+                                Callee::Println(_)
+                                | Callee::Panic(_)
+                                | Callee::Func(_)
+                                | Callee::Intrinsic(_)
+                                | Callee::Vtable { .. } => {}
                             }
                         }
                         Rvalue::OptionSome(operand) | Rvalue::OptionPayload(operand) => {
@@ -2890,7 +2979,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Aggregate { fields, .. } => {
                             read.extend(fields.iter().filter_map(operand_local))
                         }
-                        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) => {
+                        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) | Rvalue::MakeDyn { value: operand, .. } => {
                             read.extend(operand_local(operand))
                         }
                         Rvalue::MakeStr(place) => read.push(place.local),

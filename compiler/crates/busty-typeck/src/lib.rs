@@ -421,7 +421,25 @@ pub enum TExprKind {
     Intrinsic { id: busty_resolve::Intrinsic, receiver: Option<Box<TExpr>>, args: Vec<TExpr> },
     /// A panic: the message is the text the program prints before it exits 101.
     Panic { message: String },
+    /// `value as dyn Trait`: build a trait object out of a value that is already
+    /// one word — a `&T`, a `&mut T`, or the address a `Box<T>` holds — beside the
+    /// address of the vtable for the concrete type. `vtable` is the row the
+    /// finaliser picked once the concrete type was settled, because a coercion
+    /// inside a generic item has no concrete type to name until it is
+    /// instantiated.
+    MakeDyn { value: Box<TExpr>, trait_def: DefId, vtable: u32 },
+    /// A call dispatched through a trait object's vtable. `slot` is the method's
+    /// position in the flattened table the resolver numbered, and the receiver's
+    /// own second word is the table; nothing here names the concrete type. `sig`
+    /// is the signature the call is made at, interned by the finaliser: the table
+    /// holds addresses and not the types they are called at.
+    DynCall { receiver: Box<TExpr>, trait_def: DefId, slot: u32, sig: u32, args: Vec<TExpr> },
 }
+
+/// The vtable row a [`TExprKind::MakeDyn`] carries before the finaliser has
+/// settled the concrete type it is for. A value that reaches codegen still
+/// holding it is this compiler's own bug, like a `Ty::Param` that did.
+pub const NO_VTABLE: u32 = u32::MAX;
 
 /// Where a formatting expression writes.
 #[derive(Clone, Debug)]
@@ -453,6 +471,10 @@ pub enum TFmtPart {
     /// `<T as Display|Debug>::fmt(&expr, f)`, the impl the type's own block provides.
     /// `ret` is that method's result type, the discardable `fmt::Result`.
     Call { callee: DefId, inst: Vec<Ty>, expr: Box<TExpr>, ret: Ty },
+    /// `<dyn Trait as Display|Debug>::fmt(&expr, f)`: the same call, dispatched
+    /// through the object's own table. `slot` is the position `fmt` holds in the
+    /// flattened table and `sig` the signature it is called at.
+    Dyn { slot: u32, sig: u32, expr: Box<TExpr>, ret: Ty },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -683,6 +705,11 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(receiver);
             args.iter_mut().for_each(shift_expr);
         }
+        TExprKind::MakeDyn { value, .. } => shift_expr(value),
+        TExprKind::DynCall { receiver, args, .. } => {
+            shift_expr(receiver);
+            args.iter_mut().for_each(shift_expr);
+        }
         TExprKind::Match { scrutinee, arms } => {
             shift_expr(scrutinee);
             for arm in arms.iter_mut() {
@@ -721,6 +748,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::StrDebug(expr)
                     | TFmtPart::StringValue { expr, .. }
                     | TFmtPart::OwnedStr { expr, .. }
+                    | TFmtPart::Dyn { expr, .. }
                     | TFmtPart::Call { expr, .. } => shift_expr(expr),
                 }
             }
@@ -1421,7 +1449,7 @@ pub fn check_body(
             diags.error(
                 Code::INVALID_MAIN_RETURN,
                 item_span,
-                format!("`main` has invalid return type `{}`: `main` can only return `()` in this build", sig.ret.name()),
+                format!("`main` has invalid return type `{}`: `main` can only return `()` in this build", res.ty_name(sig.ret)),
             );
             return None;
         }
@@ -1643,6 +1671,42 @@ impl<'a> Checker<'a> {
                 None
             }
         }
+    }
+
+    /// An open application as the instantiation it names: `Pair<?0>` becomes the
+    /// clone codegen has a layout for once `?0` is settled. Anything else is itself.
+    fn settle_app(&mut self, ty: Ty, span: Span) -> Ty {
+        let Ty::App(id) = ty else { return ty };
+        let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return ty };
+        let args: Vec<Ty> = args.iter().map(|arg| self.representative(*arg)).collect();
+        match self.instantiate_checked(def, &args, span) {
+            Some(clone) => Ty::Adt(clone),
+            None => ty,
+        }
+    }
+
+    /// The trait a `dyn` object's type names, checked where an annotation writes
+    /// it: a name that is not a trait is refused, and so is a trait whose methods
+    /// no table can dispatch.
+    fn dyn_trait_of(&mut self, segments: &[String], span: Span) -> Option<DefId> {
+        let def = self.type_path_of(segments, span)?;
+        if self.res.trait_of(def).is_none() {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!("expected trait, found the type `{}`", segments.join("::")),
+            );
+            return None;
+        }
+        if let Some(reason) = self.res.object_safety_violation(self.store, def) {
+            self.diags.error(
+                Code::OBJECT_UNSAFE,
+                span,
+                format!("the trait `{}` cannot be made into an object: {reason}", segments.join("::")),
+            );
+            return None;
+        }
+        Some(def)
     }
 
     /// The same resolution with nothing printed: a path is read one way and then
@@ -2071,6 +2135,15 @@ impl<'a> Checker<'a> {
             // A box owns its allocation: moving the value out of it, or passing it
             // by value, consumes the binding, and a second use is E0382.
             Ty::Box(_) => {
+                let decl = &mut self.locals[local as usize];
+                let was = decl.moved;
+                decl.moved = true;
+                was
+            }
+            // A `Box<dyn Trait>` owns its allocation exactly as a `Box<T>` does:
+            // it is move-only, and a use after the move reads a pointer the new
+            // owner may already have released.
+            Ty::Dyn { owned: true, .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -2572,6 +2645,11 @@ impl<'a> Checker<'a> {
             }
             // `Box<T>` is a type of the language, not of a declared item: a `let`
             // annotation names it here, and a signature names it in registration.
+            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
+                let Some(TySrc::Dyn(path)) = args.first() else { unreachable!("guarded above") };
+                let def = self.dyn_trait_of(path, span)?;
+                Some(Ty::Dyn { def, mutable: false, owned: true })
+            }
             TySrc::App { name, args } if name == "Box" => {
                 if args.len() != 1 {
                     self.diags.error(
@@ -2640,10 +2718,14 @@ impl<'a> Checker<'a> {
                     return match ElemTy::of(inner) {
                         Some(elem) => Some(Ty::Option { elem }),
                         None => {
+                            // Named through the store: an element that is refused is
+                            // still a type a reader has to recognise, and a trait
+                            // object's name is the trait's, which only the store has.
+                            let name = self.ty_text(inner);
                             refusal(
                                 self.diags,
                                 span,
-                                &format!("an `Option` of `{}` (an option's payload is a number, a bool, a struct or an enum)", inner.name()),
+                                &format!("an `Option` of `{name}` (an option's payload is a number, a bool, a struct or an enum)"),
                             );
                             None
                         }
@@ -2679,10 +2761,11 @@ impl<'a> Checker<'a> {
                     return match ElemTy::of(inner) {
                         Some(elem) => Some(Ty::Vec { elem }),
                         None => {
+                            let name = self.ty_text(inner);
                             refusal(
                                 self.diags,
                                 span,
-                                &format!("a vector of `{}` (a vector element is a number, a bool, a struct or an enum)", inner.name()),
+                                &format!("a vector of `{name}` (a vector element is a number, a bool, a struct or an enum)"),
                             );
                             None
                         }
@@ -2713,6 +2796,25 @@ impl<'a> Checker<'a> {
                     concrete.push(self.ty_of(arg, span)?);
                 }
                 self.instantiate_checked(def, &concrete, span).map(Ty::Adt)
+            }
+            // A trait object behind `&` or `&mut`: two words, and the same shape
+            // however the things it points at differ.
+            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
+                let TySrc::Dyn(path) = of.as_ref() else { unreachable!("guarded above") };
+                let def = self.dyn_trait_of(path, span)?;
+                Some(Ty::Dyn { def, mutable: *mutable, owned: false })
+            }
+            // `dyn Trait` by value has no size, so it has no place.
+            TySrc::Dyn(path) => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `dyn {}` cannot be known at compilation time: it is only nameable behind `&`, `&mut` or `Box`",
+                        path.join("::")
+                    ),
+                );
+                None
             }
             // `&str` is the slice of bytes the string is: a pointer and a length
             // over UTF-8, which is the type `&[u8]` already has here.
@@ -2771,7 +2873,8 @@ impl<'a> Checker<'a> {
                 match ElemTy::of(inner) {
                     Some(elem) => Some(Ty::Array { elem, len: *len }),
                     None => {
-                        refusal(self.diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", inner.name()));
+                        let name = self.ty_text(inner);
+                        refusal(self.diags, span, &format!("an array of `{name}` (an array element is a number, a bool, a struct or an enum)"));
                         None
                     }
                 }
@@ -2781,7 +2884,8 @@ impl<'a> Checker<'a> {
                 match ElemTy::of(inner) {
                     Some(elem) => Some(Ty::Slice { elem, mutable: *mutable }),
                     None => {
-                        refusal(self.diags, span, &format!("a slice of `{}` (a slice element is a number, a bool, a struct or an enum)", inner.name()));
+                        let name = self.ty_text(inner);
+                        refusal(self.diags, span, &format!("a slice of `{name}` (a slice element is a number, a bool, a struct or an enum)"));
                         None
                     }
                 }
@@ -3105,6 +3209,7 @@ impl<'a> Checker<'a> {
         callee_span: Span,
         type_args: &[TySrc],
         args: &[ExprTree],
+        hint: Option<Ty>,
         span: Span,
     ) -> Result<TExpr, ()> {
         // A turbofish names the instantiation of a function item, which is the
@@ -3159,7 +3264,7 @@ impl<'a> Checker<'a> {
                 if !type_args_ok(self, callee_span) {
                     return Err(());
                 }
-                return self.check_assoc_on(self_ty, "Self", item, callee_span, args, span);
+                return self.check_assoc_on(self_ty, "Self", item, callee_span, args, hint, span);
             }
             // `T::method(…)` where `T` is a generic parameter: the parameter stands
             // for one concrete type at this instantiation, and the call resolves
@@ -3169,7 +3274,7 @@ impl<'a> Checker<'a> {
                     if !type_args_ok(self, callee_span) {
                         return Err(());
                     }
-                    return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, span);
+                    return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span);
                 }
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
@@ -3177,9 +3282,9 @@ impl<'a> Checker<'a> {
                     return Err(());
                 }
                 if let Some(variant) = self.variant_of(def, item) {
-                    return self.check_variant_ctor(def, Vec::new(), variant, args, span);
+                    return self.check_variant_ctor(def, Vec::new(), variant, args, hint, span);
                 }
-                return self.check_assoc_on(Ty::Adt(def), &qualifier.join("::"), item, callee_span, args, span);
+                return self.check_assoc_on(Ty::Adt(def), &qualifier.join("::"), item, callee_span, args, hint, span);
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
             // constructor (`shapes::Point(…)`) — the same shape as a bare `P(…)`,
@@ -3196,7 +3301,7 @@ impl<'a> Checker<'a> {
                         if !type_args_ok(self, callee_span) {
                             return Err(());
                         }
-                        return self.check_variant_ctor(def, Vec::new(), 0, args, span);
+                        return self.check_variant_ctor(def, Vec::new(), 0, args, hint, span);
                     }
                     Some((AdtKind::Struct, false)) => {
                         // A value of that path decides: a function of the same name
@@ -3285,7 +3390,7 @@ impl<'a> Checker<'a> {
                 if !type_args_ok(self, callee_span) {
                     return Err(());
                 }
-                return self.check_variant_ctor(def, Vec::new(), 0, args, span);
+                return self.check_variant_ctor(def, Vec::new(), 0, args, hint, span);
             }
             // A braced struct or an enum is not a constructor, so `x()` may still be
             // a call of a function of that name — a type and a function may share
@@ -3573,6 +3678,93 @@ impl<'a> Checker<'a> {
         Ok(checked)
     }
 
+    /// A method call on a trait object: `e.description()` where `e: &dyn Error`.
+    ///
+    /// The method is found by name in the flattened table, which fixes its slot.
+    /// Its signature is the trait's own declaration — a `dyn` method cannot name
+    /// `Self`, because object safety refused the trait otherwise — so the written
+    /// arguments are checked against it directly and nothing is instantiated.
+    #[allow(clippy::too_many_arguments)]
+    fn check_dyn_call(
+        &mut self,
+        trait_def: DefId,
+        mutable: bool,
+        owned: bool,
+        receiver: TExpr,
+        receiver_tree: &ExprTree,
+        receiver_local: Option<LocalId>,
+        name: &str,
+        name_span: Span,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let Some((slot, declaring, index)) = self.res.vtable_slot(trait_def, name) else {
+            let trait_name = self.res.trait_name(self.store, trait_def);
+            self.diags.error(
+                Code::NO_METHOD,
+                name_span,
+                format!("no method named `{name}` found for `dyn {trait_name}` in the current scope"),
+            );
+            return Err(());
+        };
+        let Some(method) = self.res.trait_method(declaring, index).cloned() else {
+            self.diags.error(
+                Code::NO_METHOD,
+                name_span,
+                format!("no method named `{name}` found for `dyn {}` in the current scope", self.res.trait_name(self.store, trait_def)),
+            );
+            return Err(());
+        };
+        // A `&mut self` method needs a receiver that may be written through. A
+        // borrowed object carries that in its own type; an owning one takes it from
+        // the place it lives in, exactly as a `Box<T>` receiver does.
+        if matches!(method.receiver, Some(busty_syntax::ReceiverKind::Value)) {
+            let object = self.shown(receiver.ty);
+            self.diags.error(
+                Code::DYNAMIC_SIZE_MOVE,
+                name_span,
+                format!("cannot move a value of type `{object}`: `{name}` takes `self`, and the size of a trait object cannot be statically determined"),
+            );
+            return Err(());
+        }
+        // The receiver is an autoref borrow, so a value already moved out cannot
+        // be borrowed: rustc's E0382, the same rule the same call on a concrete
+        // receiver follows.
+        if let Some(local) = receiver_local {
+            self.use_place(local, span)?;
+        }
+        if matches!(method.receiver, Some(busty_syntax::ReceiverKind::MutRef)) {
+            match owned {
+                false if !mutable => {
+                    self.diags.error(
+                        Code::BORROW_AS_MUTABLE,
+                        span,
+                        format!("cannot borrow the receiver as mutable, as it is behind a `&` reference: `{name}` takes `&mut self`"),
+                    );
+                    return Err(());
+                }
+                true => {
+                    if receiver_local.is_some() && self.is_place(receiver_tree) {
+                        let (place, _) = self.check_place(receiver_tree)?;
+                        self.check_place_can_write(&place, span, true)?;
+                    }
+                }
+                false => {}
+            }
+        }
+        let declared = FnSig { params: method.params.clone(), ret: method.ret };
+        let checked = self.check_args(&declared, args, span, &[])?;
+        // The signature the call is made at is interned here, while the trait's
+        // declaration is in hand: a table slot is an address, and the type it is
+        // called through is a fact about the trait and not about the object.
+        let sig = self.store.intern_fn_ptr(declared);
+        Ok(TExpr {
+            ty: method.ret,
+            span,
+            kind: TExprKind::DynCall { receiver: Box::new(receiver), trait_def, slot, sig, args: checked },
+        })
+    }
+
     /// A closure's signature against the `Fn(..)` bound it is passed to: the bound is
     /// what the value is held to, so unifying it settles a return type the closure's
     /// tail left open rather than leaving it at the fallback width.
@@ -3625,8 +3817,96 @@ impl<'a> Checker<'a> {
             (Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false }, Ty::Str) => {
                 Ok(TExpr { ty: expected, ..found })
             }
+            // Unsize to a trait object: `&C` and `Box<C>` become a fat pointer
+            // whose second word is the vtable for `C`. The concrete type is read
+            // here only to refuse a `C` that does not implement the trait; which
+            // table the value gets is the finaliser's choice, made once the
+            // instantiation settles what `C` is.
+            (
+                Ty::Dyn { def: trait_def, mutable: want_mut, owned: want_owned },
+                Ty::Ref { def: concrete, mutable: got_mut },
+            ) if !want_owned && (!want_mut || got_mut) => {
+                self.unsize(found, trait_def, Ty::Adt(concrete), expected, span)
+            }
+            (Ty::Dyn { def: trait_def, owned: true, .. }, Ty::Box(id)) => {
+                let Some(concrete) = self.store.pointee_of(id) else { return Ok(found) };
+                self.unsize(found, trait_def, concrete, expected, span)
+            }
+            // Anything else where a trait object is expected is not a coercion:
+            // only a `&T`, a `&mut T` or a `Box<T>` of a type with an `impl` in
+            // scope becomes an object, and the two arms above are the whole list.
+            // A value of another type is rustc's E0308 here, not a value the
+            // backend is handed and cannot build a table for.
+            (Ty::Dyn { .. }, got) => {
+                // A struct literal's type is an open application while a body's
+                // inference is open, so it is settled before the message names it.
+                let got = self.settle_app(got, span);
+                if matches!(got, Ty::Dyn { .. } | Ty::Never) {
+                    return Ok(TExpr { ty: expected, ..found });
+                }
+                self.mismatch(span, expected, got)
+            }
             _ => Ok(found),
         }
+    }
+
+    /// The one unsizing coercion: a value of `concrete` becomes a `dyn` object,
+    /// provided the concrete type implements the trait and is one whose table this
+    /// build can build.
+    fn unsize(&mut self, found: TExpr, trait_def: DefId, concrete: Ty, expected: Ty, span: Span) -> Result<TExpr, ()> {
+        // The object-safety rule is re-read here rather than trusted from the
+        // signature pass: a `trait`'s methods are registered after the signatures
+        // that name it, so a signature alone can be read while the trait's rows are
+        // still empty. This is the point where an object is actually built, and a
+        // table for a trait whose method takes `self` by value would dispatch a
+        // pointer where a value is called for.
+        if let Some(reason) = self.res.object_safety_violation(self.store, trait_def) {
+            self.diags.error(
+                Code::OBJECT_UNSAFE,
+                span,
+                format!("the trait `{}` cannot be made into an object: {reason}", self.res.trait_name(self.store, trait_def)),
+            );
+            return Err(());
+        }
+        let concrete = self.representative(concrete);
+        let Ty::Adt(def) = concrete else {
+            refusal(
+                self.diags,
+                span,
+                &format!("a `{}` as a trait object (only a struct or an enum this crate declares has a vtable here)", self.shown(concrete)),
+            );
+            return Err(());
+        };
+        if !self.res.implements(concrete, trait_def) {
+            let trait_name = self.res.trait_name(self.store, trait_def);
+            let ty_name = self.shown(concrete);
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("the trait bound `{ty_name}: {trait_name}` is not satisfied: `{ty_name}` needs an `impl {trait_name}` before it can be a `dyn {trait_name}`"),
+            );
+            return Err(());
+        }
+        // The object also needs every supertrait's impl, because the table holds
+        // their methods too. Asking `impl_method` for each one here is what turns a
+        // missing `impl Display` into a refusal at the coercion rather than into a
+        // vtable entry that names nothing.
+        for (declaring, index) in self.res.vtable_methods(trait_def) {
+            let Some(method) = self.res.trait_method(declaring, index).cloned() else { continue };
+            if self.res.impl_method(concrete, declaring, &method.name).is_none() {
+                let trait_name = self.res.trait_name(self.store, declaring);
+                let ty_name = self.shown(concrete);
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `{ty_name}: {trait_name}` is not satisfied: `dyn {}` carries `{trait_name}::{}` in its vtable",
+                        self.res.trait_name(self.store, trait_def), method.name),
+                );
+                return Err(());
+            }
+        }
+        let _ = def;
+        Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span })
     }
 
     /// The variant index of `name` in `def`, if `def` is an enum with that variant.
@@ -3648,6 +3928,7 @@ impl<'a> Checker<'a> {
         item: &str,
         callee_span: Span,
         args: &[ExprTree],
+        hint: Option<Ty>,
         span: Span,
     ) -> Result<TExpr, ()> {
         let (def, inst) = match self.decompose(self_ty) {
@@ -3662,7 +3943,7 @@ impl<'a> Checker<'a> {
             }
         };
         if let Some(variant) = self.variant_of(def, item) {
-            return self.check_variant_ctor(def, inst, variant, args, span);
+            return self.check_variant_ctor(def, inst, variant, args, hint, span);
         }
         // An associated function is a candidate with no receiver; a method reached
         // through `::` is rustc's "it is a method and needs a receiver".
@@ -3980,6 +4261,7 @@ impl<'a> Checker<'a> {
         mut inst: Vec<Ty>,
         variant: u32,
         args: &[ExprTree],
+        hint: Option<Ty>,
         span: Span,
     ) -> Result<TExpr, ()> {
         // A construction with nothing to infer from starts one open generic per
@@ -3989,6 +4271,20 @@ impl<'a> Checker<'a> {
             inst.clear();
         } else if inst.len() != expected {
             inst = (0..expected).map(|_| self.fresh_generic(span)).collect();
+        }
+        // An expected type of this same constructor seeds the instantiation:
+        // `Result::Err(x)` where a `Result<i64, Box<dyn Error>>` is wanted checks `x`
+        // against `Box<dyn Error>` rather than against an open variable that settles
+        // on `x`'s own type and refuses the coercion the position asked for. It is
+        // rustc's expected-type propagation for a constructor, and it is the only
+        // place a coercion into an instantiation can happen at all.
+        if let Some(hint) = hint {
+            let hint = self.representative(hint);
+            if let Some((hint_def, hint_args)) = self.decompose(hint) {
+                if hint_def == def && hint_args.len() == expected {
+                    inst = hint_args;
+                }
+            }
         }
         let Some(field_tys) = self.variant_field_tys(def, &inst, variant) else {
             refusal(self.diags, span, "constructing this type");
@@ -4138,7 +4434,7 @@ impl<'a> Checker<'a> {
         if let Some(want) = expected.map(|ty| self.representative(ty)) {
             if let Ty::Adt(def) = want {
                 if let Some(variant) = self.variant_of(def, name) {
-                    let made = self.check_variant_ctor(def, Vec::new(), variant, args, span)?;
+                    let made = self.check_variant_ctor(def, Vec::new(), variant, args, Some(want), span)?;
                     let ty = self.expect(span, made.ty, expected)?;
                     return Ok(TExpr { ty, ..made });
                 }
@@ -4150,7 +4446,7 @@ impl<'a> Checker<'a> {
             return Err(());
         };
         let Some(variant) = self.variant_of(def, name) else { unreachable!("`Result` declares both") };
-        let made = self.check_variant_ctor(def, Vec::new(), variant, args, span)?;
+        let made = self.check_variant_ctor(def, Vec::new(), variant, args, expected, span)?;
         let ty = self.expect(span, made.ty, expected)?;
         Ok(TExpr { ty, ..made })
     }
@@ -4687,6 +4983,13 @@ impl<'a> Checker<'a> {
                     };
                     return Ok(TExpr { ty, span, kind: TExprKind::IntMethod { op, value: Box::new(value), arg } });
                 }
+            }
+            // A trait object: the method is a slot in its vtable, and nothing here
+            // names a concrete type. The table's order is the resolver's
+            // `vtable_methods`, which is the same order the backend emits, so the
+            // slot number is the whole contract.
+            Ty::Dyn { def: trait_def, mutable, owned } => {
+                return self.check_dyn_call(trait_def, mutable, owned, receiver_expr, receiver, receiver_local, name, name_span, args, span);
             }
             _ => {}
         }
@@ -5318,14 +5621,12 @@ impl<'a> Checker<'a> {
     fn check_try(&mut self, inner: &ExprTree, span: Span) -> Result<TExpr, ()> {
         let operand = self.check_expr(inner, None)?;
         let ty = self.representative(operand.ty);
+        let name = self.ty_text(ty);
         let not_a_result = |diags: &mut Diags| {
             diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 span,
-                format!(
-                    "the `?` operator can only be applied to a value of a type that implements `Try`: `{}` does not",
-                    ty.name()
-                ),
+                format!("the `?` operator can only be applied to a value of a type that implements `Try`: `{name}` does not"),
             );
         };
         let Some(prelude) = self.store.prelude else {
@@ -6422,6 +6723,9 @@ impl<'a> Checker<'a> {
     fn owns_a_droppable(&self, ty: Ty) -> bool {
         match self.representative(ty) {
             Ty::Box(_) => true,
+            // An object that owns its value releases the allocation behind it
+            // through slot 0 of its own table.
+            Ty::Dyn { owned: true, .. } => true,
             Ty::Adt(def) => self.adt_owns_a_droppable(def),
             _ => false,
         }
@@ -6446,8 +6750,9 @@ impl<'a> Checker<'a> {
 
     fn is_copy_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            // A box owns an allocation: a copy would free it twice.
-            Ty::Box(_) | Ty::Adt(_) | Ty::App(_) => false,
+            // A box owns an allocation: a copy would free it twice. An object that
+            // owns its value is the same box behind two words.
+            Ty::Box(_) | Ty::Adt(_) | Ty::App(_) | Ty::Dyn { owned: true, .. } => false,
             // A written capture makes the closure a thing with state: copying it
             // would give two values one environment, so it is moved like a struct.
             Ty::Closure(id) => self
@@ -6549,7 +6854,10 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let value = self.check_expr(&args[0], pointee)?;
-        let ty = self.representative(value.ty);
+        // A braced struct literal's type is an open application until the body is
+        // finalised, so it is materialised here: the box's pointee is a real def
+        // with a layout, and a `Ty::App` is neither.
+        let ty = self.settle_app(self.representative(value.ty), span);
         let pointee = match (pointee, ty) {
             (Some(pointee), _) => pointee,
             // An unsuffixed literal with nothing to unify against falls back the
@@ -8527,6 +8835,18 @@ impl<'a> Checker<'a> {
     }
 
     fn check_expr(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
+        // A trait object is not an inference hint: nothing about `dyn Trait` says
+        // what the value that becomes one is, so the inner expression is checked
+        // with no expected type and the coercion — which does know the concrete
+        // type — is what turns the result into the object.
+        if let Some(want @ Ty::Dyn { .. }) = expected.map(|ty| self.representative(ty)) {
+            let value = self.check_expr_inner(expr, None)?;
+            return self.coerce(expr.span, want, value);
+        }
+        self.check_expr_inner(expr, expected)
+    }
+
+    fn check_expr_inner(&mut self, expr: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let span = expr.span;
         // An `unsafe` block is a scope and nothing else: what it admits is a
         // raw-pointer read or write, and its value is its body's.
@@ -8597,7 +8917,7 @@ impl<'a> Checker<'a> {
                 let ty = self.expect(span, call.ty, expected)?;
                 return Ok(TExpr { ty, ..call });
             }
-            let call = self.check_call(callee, *callee_span, type_args, args, span)?;
+            let call = self.check_call(callee, *callee_span, type_args, args, expected, span)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }
@@ -9776,6 +10096,44 @@ impl<'a> Checker<'a> {
                                 // `&str` does. The argument is read, never moved,
                                 // which is what `check_format_arg` already arranged.
                                 Ty::String => TFmtPart::OwnedStr { expr: Box::new(arg), debug },
+                                // A trait object: the method is a slot in the table
+                                // the value carries, and which slot is the declaring
+                                // trait's — a `dyn Error` has `Error`'s methods and
+                                // `Display`'s in one table, and only `Display::fmt`
+                                // is a formatter's.
+                                // A trait object: the method is a slot in the table
+                                // the value carries, and which slot is the declaring
+                                // trait's — a `dyn Error` has `Error`'s methods and
+                                // `Display`'s in one table, and only `Display::fmt`
+                                // is a formatter's.
+                                Ty::Dyn { def: object, .. } => {
+                                    let trait_def = match debug {
+                                        true => builtins.debug,
+                                        false => builtins.display,
+                                    };
+                                    let Some(trait_def) = trait_def else {
+                                        refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
+                                        return Err(());
+                                    };
+                                    let Some((slot, index)) = self.res.vtable_slot_of(object, trait_def, "fmt") else {
+                                        let trait_name = match debug { true => "Debug", false => "Display" };
+                                        self.diags.error(
+                                            Code::TRAIT_NOT_IMPLEMENTED,
+                                            arg.span,
+                                            format!(
+                                                "`dyn {}` doesn't implement `{trait_name}`",
+                                                self.res.trait_name(self.store, object)
+                                            ),
+                                        );
+                                        return Err(());
+                                    };
+                                    let Some(method) = self.res.trait_method(trait_def, index).cloned() else {
+                                        refusal(self.diags, arg.span, "a trait object formatted with no `fmt` to dispatch");
+                                        return Err(());
+                                    };
+                                    let sig = self.store.intern_fn_ptr(FnSig { params: method.params.clone(), ret: method.ret });
+                                    TFmtPart::Dyn { slot, sig, expr: Box::new(arg), ret: method.ret }
+                                }
                                 Ty::Adt(def) => {
                                     let trait_def = match debug {
                                         true => builtins.debug,
@@ -9812,12 +10170,12 @@ impl<'a> Checker<'a> {
                                 }
                                 other => {
                                     let trait_name = match debug { true => "Debug", false => "Display" };
+                                    let name = self.ty_text(other);
                                     refusal(
                                         self.diags,
                                         arg.span,
                                         &format!(
-                                            "formatting a `{}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)",
-                                            other.name()
+                                            "formatting a `{name}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)",
                                         ),
                                     );
                                     return Err(());
@@ -10009,6 +10367,57 @@ struct Finalize<'a> {
 }
 
 impl Finalize<'_> {
+    /// The vtable for `dyn trait_def` over `concrete`, interned, or the row of a
+    /// table that cannot be built.
+    ///
+    /// One entry per flattened method, in the resolver's slot order, each the
+    /// impl's method *instantiated*: a `dyn Show` over `Pair<i64>` holds
+    /// `Pair<i64>`'s clone of `show`, which is the same clone a direct call
+    /// reaches. A missing impl is refused here rather than emitted as an entry
+    /// that names nothing — the checker asked the same question at the coercion
+    /// and this is the second half of it, where the type is known.
+    fn build_vtable(&mut self, trait_def: DefId, concrete: Ty, span: Span) -> u32 {
+        let concrete = self.resolve(concrete);
+        let Ty::Adt(def) = concrete else {
+            refusal(
+                self.diags,
+                span,
+                &format!("a trait object over `{}` (only a struct or an enum this crate declares has a vtable here)", self.res.ty_name(concrete)),
+            );
+            self.ok = false;
+            return NO_VTABLE;
+        };
+        let mut methods = Vec::new();
+        for (declaring, index) in self.res.vtable_methods(trait_def) {
+            let Some(method) = self.res.trait_method(declaring, index).cloned() else { continue };
+            let Some((method_def, inst)) = self.res.impl_method(concrete, declaring, &method.name) else {
+                let trait_name = self.res.trait_name(self.store, declaring);
+                let ty_name = self.res.ty_name(concrete);
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!("the trait bound `{ty_name}: {trait_name}` is not satisfied: `{ty_name}` needs an `impl {trait_name}` before it can be a `dyn {}`", self.res.trait_name(self.store, trait_def)),
+                );
+                self.ok = false;
+                return NO_VTABLE;
+            };
+            // An impl for a concrete type has nothing to instantiate; a generic
+            // one resolves here, and its body joins the work list like any other
+            // call's.
+            let args: Vec<Ty> = inst.iter().map(|arg| self.resolve(*arg)).collect();
+            let method_def = match self.res.instantiate(self.store, method_def, &args) {
+                Some(clone) => clone,
+                None => {
+                    busty_resolve::report_instantiation_failure(self.store, self.res, method_def, span, self.diags);
+                    self.ok = false;
+                    return NO_VTABLE;
+                }
+            };
+            methods.push(method_def);
+        }
+        self.store.intern_vtable(busty_store::VTableRow { trait_def, concrete: def, methods })
+    }
+
     /// One `BUSTY002` for an instance too large to lay out, at the line that wrote
     /// it. One per body: a value that nests two instances is one fact about what
     /// the backend lays out, and a reader is owed one place to start.
@@ -10523,6 +10932,24 @@ impl Finalize<'_> {
                     self.expr(arg, false);
                 }
             }
+            // The trait object's table is built here, where the concrete type has
+            // settled: inside a generic body `C` is still a parameter while the
+            // body is checked, and a vtable is a fact about the instantiation.
+            TExprKind::MakeDyn { value, trait_def, vtable } => {
+                self.expr(value, false);
+                let concrete = match value.ty {
+                    Ty::Box(id) => self.store.pointee_of(id).unwrap_or(Ty::Unit),
+                    Ty::Ref { def, .. } => Ty::Adt(def),
+                    other => other,
+                };
+                *vtable = self.build_vtable(*trait_def, concrete, expr.span);
+            }
+            TExprKind::DynCall { receiver, args, .. } => {
+                self.expr(receiver, false);
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
             // A panic has no operand a type reaches: its message is static text.
             TExprKind::Panic { .. } => {}
             TExprKind::Intrinsic { receiver, args, .. } => {
@@ -10907,7 +11334,8 @@ impl Finalize<'_> {
                         | TFmtPart::Str(expr)
                         | TFmtPart::StrDebug(expr)
                         | TFmtPart::OwnedStr { expr, .. }
-                        | TFmtPart::StringValue { expr, .. } => self.expr(expr, false),
+                        | TFmtPart::StringValue { expr, .. }
+                        | TFmtPart::Dyn { expr, .. } => self.expr(expr, false),
                         TFmtPart::Call { callee, inst, expr: arg, ret } => {
                             self.instantiate_callee(callee, inst, arg.span);
                             let span = arg.span;
