@@ -207,7 +207,7 @@ cannot shrink, and the floor rises on the commit that implements more of the lan
 The corpus is `conformance/corpus` at sha256 `146b8f8c6108902a`, 365 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
-0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against
+0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against
 whichever rustc it runs on and names a different reference in its own output rather than trusting
 the one recorded here. Re-derived by `./scripts/conformance.py` from `conformance/scoreboard.json` —
 which a run writes and `--check` re-derives every figure above from, so no figure here is typed.
