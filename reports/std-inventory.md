@@ -34,9 +34,9 @@ leaf paths and matches `std::`/`core::`/`alloc::` paths outside them. One **refe
 | sync | 39 | 204 | 47 | 11 items / 21 refs |
 | collections | 20 | 125 | 34 | 4 items / 29 refs |
 | time | 8 | 91 | 15 | 4 items / 48 refs |
-| panics & macros | 16 | 50 | 13 | 0 items / 0 refs |
+| panics & macros | 17 | 52 | 15 | 0 items / 0 refs |
 | thread | 10 | 28 | 9 | 6 items / 12 refs |
-| residual (extractor artifacts) | 4 | 9 | 6 | 0 items / 0 refs |
+| residual (extractor artifacts) | 3 | 7 | 4 | 0 items / 0 refs |
 | **all** | **564** | **5,978** | **138** | **87 items / 376 refs** |
 
 Read the columns against each other. **Formatting is the widest surface** — 97 of
@@ -44,7 +44,7 @@ Read the columns against each other. **Formatting is the widest surface** — 97
 892 references, 166 of them blueline's own. **`alloc types`** (`Vec`,
 `Box`, `String`, `Cow`) is the part every crate gets without naming it: 56 still name it
 explicitly. **`ffi`** is `std::ffi::OsStr`/`OsString` plus `core::ptr::addr_of*`, 356
-references, and blueline itself names none of it. The `residual` row is 4 keys the prefix
+references, and blueline itself names none of it. The `residual` row is 3 keys the prefix
 table does not classify, and they are not surface: `core::State` is `miniz_oxide`'s own module, and
 bare `core`/`std` are what a `use` glob leaves behind.
 
@@ -196,13 +196,13 @@ above it is in place*. The second is the tree's own dependency levels and needs 
 | 9 | time | 8 | 91 | 84 | 60.9% | 495 |
 | 10 | sync | 39 | 204 | 113 | 81.9% | 534 |
 | 11 | thread | 10 | 28 | 119 | 86.2% | 544 |
-| 12 | panics & macros | 16 | 50 | 132 | 95.7% | 560 |
-| 13 | residual (extractor artifacts) | 4 | 9 | 138 | 100.0% | 564 |
+| 12 | panics & macros | 17 | 52 | 134 | 97.1% | 561 |
+| 13 | residual (extractor artifacts) | 3 | 7 | 138 | 100.0% | 564 |
 
 `sync` is the hinge: 29 crates are waiting on `Atomic*`, `Mutex`, `Arc` and `OnceLock` as
-their last blocker, more than any other group. `panics & macros` looks trivial (16 items)
-and is the last real gate for 13 crates — `catch_unwind`, `panic::Location`, `assert!` and
-`concat!`. The last stage adds no surface at all: it is the 4 artifact keys of §1.
+their last blocker, more than any other group. `panics & macros` looks trivial (17 items)
+and is the last real gate for 15 crates — `catch_unwind`, `panic::Location`, `assert!` and
+`concat!`. The last stage adds no surface at all: it is the 3 artifact keys of §1.
 
 | level | crates | new items | cumulative | first crates |
 |---|---:|---:|---:|---:|
