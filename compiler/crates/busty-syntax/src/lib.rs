@@ -262,8 +262,9 @@ pub enum Cfg {
 /// value cargo passes (`feature="std"`).
 ///
 /// The target half describes the host this compiler builds for: x86_64 Linux with
-/// the GNU C library, a 64-bit little-endian pointer, and abort-on-panic (a panic
-/// here writes to stderr and calls `exit(101)`; nothing unwinds). `debug_assertions`
+/// the GNU C library, a 64-bit little-endian pointer, and `panic = "unwind"` (a
+/// panic here runs the frames' drop glue and ends the process with `exit(101)`;
+/// there is no `catch_unwind` to resume into). `debug_assertions`
 /// is set because it is true of this build in the way it matters: the assert macros
 /// are always expanded, so a crate gated on `#[cfg(debug_assertions)]` and this
 /// build agree about which checks happen.
@@ -982,9 +983,9 @@ pub enum ExprKind {
     Fmt { target: FmtTarget, pieces: Vec<FmtPiece> },
     /// A panic after expansion: `panic!("…")`, and the failing branch of an
     /// `assert!`/`assert_eq!`/`debug_assert*`. The program writes the message to
-    /// stderr and ends with rustc's panic status (101); nothing unwinds, so the
-    /// message is static text and a panic format with arguments is refused at
-    /// expansion rather than printed without its arguments.
+    /// stderr, unwinds through the frames' drop glue and ends with rustc's panic
+    /// status (101). The message here is static text — a panic format with
+    /// arguments is a different node — so this one carries no pieces.
     Panic { message: String },
     /// An expression this compiler does not implement, named.
     Unsupported(String),

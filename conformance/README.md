@@ -126,7 +126,8 @@ different surface. None of those is exercised here. The divergences that *are* n
 ## The three kinds
 
 - **`pass`** — busty must reproduce rustc's observable behaviour: the same stdout,
-  byte for byte, and the same exit code. A refusal under `BUSTY002` — the code that
+  byte for byte, and the same status — an exit code, or the signal a binary dies of,
+  which a run reports as a negative number. A refusal under `BUSTY002` — the code that
   means the surface is not implemented yet — is a `refused`, not a `failed`: a case
   not asked is a result rather than a bug, and the floor's `min_passed` is what
   notices when a case that used to pass stops passing. A refusal under any other

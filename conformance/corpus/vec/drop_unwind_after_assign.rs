@@ -4,9 +4,8 @@
 //
 // A reassignment copies the vector's three words and leaves the source binding
 // holding a stale copy of them, so exactly one buffer exists and exactly one owner.
-// What this pins is that the frame does not free both: the exit status and the
-// stdout are the same whether the unwind frees the right one, but a second free of
-// the stale copy aborts, which is not 101.
+// What this pins is that the frame does not free both: a second free of the stale
+// copy aborts the process, which is not the status recorded here.
 // ---
 fn main() {
     let mut v: Vec<i64> = Vec::new();

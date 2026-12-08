@@ -1146,7 +1146,8 @@ def render(artifact):
     lines.append("")
     lines.extend(textwrap.wrap(
         "Each case is one crate, built twice — once with the system rustc and once with `bustc` behind "
-        "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and exit code. "
+        "`RUSTC=` — and the two executables are run and compared byte for byte on stdout and on the status "
+        "each exits or is killed with. "
         "A case that busty refuses under `BUSTY002`, the code for a surface not implemented yet, is counted "
         "`refused`: a result, not a failure. A `pass` case that busty compiles into a different program, "
         "crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is "
