@@ -838,9 +838,13 @@ needs an `else` clause whose block diverges: a refutable one without a clause is
 `E0005`, and a clause that completes is `E0308`. A **format placeholder** may name
 its argument instead of taking a slot — `println!("{key}")`, rustc's inline format
 argument — which is a path resolved in the scope the macro call sits in, one
-argument of the same formatter. A name written in a `macro_rules!` transcriber is
-`E0425`, the code rustc gives it, because this build's renames are not syntax
-contexts and it will not resolve a caller's local where rustc sees none.
+argument of the same formatter. A format string a `macro_rules!` transcriber wrote
+is `E0425`, the code rustc gives it where its name is a caller's local, because
+this build's renames are not syntax contexts: it will not resolve a caller's local
+where rustc sees none. That refusal is broader than rustc's — a transcriber string
+naming the macro's own binding or a definition-site item is refused too — and a
+literal a call site passes in through a fragment works, because it keeps the call
+site's context. Both shapes are named in `conformance/README.md`.
 
 **Generics and traits** are inside that list as of this layer: generic parameters
 on items and impls with bounds in the parameter list, `trait` declarations, trait

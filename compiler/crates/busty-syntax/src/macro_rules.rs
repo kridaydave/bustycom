@@ -215,7 +215,12 @@ impl Definition {
     /// Expand one invocation. `invocation` is this expansion's serial number in
     /// the crate: it is what makes the names a transcriber binds unique per
     /// expansion, so two expansions in one function cannot capture each other.
-    pub fn expand(&self, tokens: TokenStream, invocation: u64) -> Result<TokenStream, Failure> {
+    pub fn expand(
+        &self,
+        tokens: TokenStream,
+        invocation: u64,
+        literals: &mut Vec<String>,
+    ) -> Result<TokenStream, Failure> {
         let arms = self.arms.as_ref().map_err(|message| Failure::Unsupported(message.clone()))?;
         let found: Vec<TokenTree> = tokens.into_iter().collect();
         let mut expected = Vec::new();
@@ -238,6 +243,12 @@ impl Definition {
                      because every iteration would need its own binding of that name"
                 )));
             }
+            // Every string literal the *transcriber* wrote, which is what tells a
+            // format string this expansion wrote from one a call site passed in
+            // through a fragment: a substituted literal keeps call-site hygiene in
+            // rustc, and this build has to tell the two apart to resolve an inline
+            // format argument the way rustc does.
+            transcriber_literals(&arm.transcriber, literals);
             let mut kinds = std::collections::HashMap::new();
             fragment_kinds(&arm.matcher, &mut kinds);
             let mut renamed = Renamer::new(invocation, kinds.clone());
@@ -707,6 +718,31 @@ fn collect_idents(tokens: &[TokenTree], names: &mut Vec<String>) {
     }
 }
 
+/// Every string literal written in a transcriber, as the value a format string
+/// would have: `lit.to_string()` is the token's source text, so it is parsed back
+/// through `syn` for the one place escaping matters.
+fn transcriber_literals(items: &[Transcriber], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Transcriber::Group { items: inside, .. } => transcriber_literals(inside, out),
+            Transcriber::Token(TokenTree::Literal(literal)) => {
+                let text = literal.to_string();
+                if !text.starts_with('"') {
+                    continue;
+                }
+                if let Ok(value) = syn::parse_str::<syn::LitStr>(&text) {
+                    out.push(value.value());
+                }
+            }
+            // A `$x` metavariable and a repetition's body are not literals the
+            // transcriber wrote: what a repetition repeats is its template, so its
+            // arm is walked like any other.
+            Transcriber::Repeat { items, .. } => transcriber_literals(items, out),
+            Transcriber::Token(_) | Transcriber::Var(_) => {}
+        }
+    }
+}
+
 /// The first name a transcriber binds in a *pattern* that the invocation's own
 /// tokens also write, if there is one. `let` names and parameters are renamed
 /// instead (see [`Renamer`]); a pattern binding cannot be renamed here without
@@ -1172,14 +1208,28 @@ impl Renamer {
                     {
                         name_at += 1;
                     }
-                    // `let Some(v) = …` binds `v`: the word after `let` is a path
-                    // this expansion did not introduce, so `(` or `{` after it says
-                    // a pattern is being destructured and nothing is renamed here.
-                    let destructures = matches!(
-                        items.get(name_at + 1),
-                        Some(Transcriber::Group { delim: Delimiter::Parenthesis | Delimiter::Brace, .. })
-                    );
-                    match items.get(name_at).filter(|_| !destructures) {
+                    // `let [x, y] = …`, `let Some(v) = …`, `let (a, b) = …`: a
+                    // pattern a transcriber writes binds names this pass cannot
+                    // rename — renaming them means rewriting the pattern *and*
+                    // every use of it — and leaving them unrenamed lets the
+                    // expansion capture a binding of the same name at the call
+                    // site, which is a different program. Refused by name, as the
+                    // module doc says.
+                    let binds_a_pattern = matches!(items.get(name_at), Some(Transcriber::Group { .. }))
+                        || matches!(
+                            items.get(name_at + 1),
+                            Some(Transcriber::Group { delim: Delimiter::Parenthesis | Delimiter::Brace, .. })
+                        );
+                    if binds_a_pattern {
+                        self.refused.get_or_insert_with(|| {
+                            "a `let` whose binding is a pattern, written in a macro expansion's transcriber, is not                              implemented in this build: the names it binds cannot be renamed here, so the expansion                              could capture a binding at the call site"
+                                .to_owned()
+                        });
+                        out.push(items[at].clone());
+                        at += 1;
+                        continue;
+                    }
+                    match items.get(name_at) {
                         Some(Transcriber::Token(TokenTree::Ident(name))) => {
                             let fresh = self.name(name);
                             let rest = self.rewrite(&items[name_at + 1..end], scope, literal_body);
@@ -1509,7 +1559,7 @@ mod tests {
     fn expand(src: &str, invocation: &str) -> Result<String, Failure> {
         let definition = definition(src);
         let tokens: TokenStream = invocation.parse().expect("the invocation tokenizes");
-        definition.expand(tokens, 0).map(|out| out.to_string())
+        definition.expand(tokens, 0, &mut Vec::new()).map(|out| out.to_string())
     }
 
     #[test]
@@ -1585,18 +1635,55 @@ mod tests {
     }
 
     #[test]
+    fn a_let_that_binds_a_pattern_in_a_transcriber_is_refused_by_name() {
+        // Renaming a pattern's names means rewriting the pattern and every use of
+        // it, and leaving them alone lets the expansion capture a binding of the
+        // same name at the call site — a different program.
+        for (source, tokens) in [
+            ("macro_rules! m { () => {{ let [x, y] = [1, 2]; }} }", ""),
+            ("macro_rules! m { ($e:expr) => {{ let Some(v) = $e; }} }", "1"),
+            ("macro_rules! m { () => {{ let (a, b) = p; }} }", ""),
+        ] {
+            let tokens: TokenStream = tokens.parse().expect("tokens");
+            match definition(source).expand(tokens, 0, &mut Vec::new()) {
+                Err(Failure::Unsupported(message)) => {
+                    assert!(message.contains("pattern"), "{source}: {message}");
+                }
+                other => panic!("{source}: {other:?}"),
+            }
+        }
+        // A `let` of one name is still renamed, which is the shape the refusal is
+        // carved out beside.
+        assert_eq!(
+            expand("macro_rules! m { () => {{ let x = 1; x }} }", "").unwrap(),
+            "{ let x__macro0_1 = 1 ; x__macro0_1 }"
+        );
+    }
+
+    #[test]
+    fn the_literals_a_transcriber_wrote_are_reported_with_the_expansion() {
+        // The parse that follows needs them to tell a format string the macro wrote
+        // from one a call site passed in.
+        let mut literals = Vec::new();
+        definition("macro_rules! m { ($s:literal) => { println!($s, \"and {n}\"); } }")
+            .expand("\"caller\"".parse().expect("a literal"), 0, &mut literals)
+            .expect("expands");
+        assert_eq!(literals, vec!["and {n}".to_owned()], "the caller's literal is not the transcriber's");
+    }
+
+    #[test]
     fn a_brace_the_head_cannot_decide_is_refused_not_picked() {
         // The path in front of the brace is a metavariable, so nothing says whether
         // this is a field list or a block, and the two readings rename differently.
         let binds = definition("macro_rules! m { ($t:ident) => {{ let n = 1; $t { n } }} }");
         let path: TokenStream = "P".parse().expect("a path");
-        match binds.expand(path.clone(), 0) {
+        match binds.expand(path.clone(), 0, &mut Vec::new()) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("`n`"), "{message}"),
             other => panic!("{other:?}"),
         }
         // Writing the field out answers the question, and so does a path in front.
         assert!(definition("macro_rules! m { ($t:ident) => {{ let n = 1; $t { n: n } }} }")
-            .expand(path, 0)
+            .expand(path, 0, &mut Vec::new())
             .is_ok());
         assert_eq!(
             expand("macro_rules! m { () => {{ let n = 2; P { n } }} }", "").unwrap(),
@@ -1648,14 +1735,14 @@ mod tests {
     fn a_binding_inside_a_repetition_is_refused_by_name() {
         let call: TokenStream = "1, 2".parse().expect("a call");
         let binds = definition("macro_rules! m { ($($v:expr),*) => { $( let x = $v; )* x } }");
-        match binds.expand(call.clone(), 0) {
+        match binds.expand(call.clone(), 0, &mut Vec::new()) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("`x`"), "{message}"),
             other => panic!("{other:?}"),
         }
         // A repetition that binds nothing is untouched, and a discard binds nothing.
-        assert!(definition("macro_rules! m { ($($v:expr),*) => { $( $v )* } }").expand(call.clone(), 0).is_ok());
+        assert!(definition("macro_rules! m { ($($v:expr),*) => { $( $v )* } }").expand(call.clone(), 0, &mut Vec::new()).is_ok());
         assert!(definition("macro_rules! m { ($($v:expr),*) => { $( let _ = $v; )* 0 } }")
-            .expand(call, 0)
+            .expand(call, 0, &mut Vec::new())
             .is_ok());
     }
 
@@ -1781,7 +1868,7 @@ mod tests {
     #[test]
     fn a_fragment_specifier_this_build_lacks_is_named_rather_than_matched_wrongly() {
         let definition = definition("macro_rules! m { ($i:item) => { $i } }");
-        match definition.expand(TokenStream::new(), 0) {
+        match definition.expand(TokenStream::new(), 0, &mut Vec::new()) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("`item`"), "{message}"),
             other => panic!("{other:?}"),
         }
@@ -1796,7 +1883,7 @@ mod tests {
     #[test]
     fn dollar_crate_is_refused_by_name() {
         let definition = definition("macro_rules! m { () => { $crate::f() } }");
-        match definition.expand(TokenStream::new(), 0) {
+        match definition.expand(TokenStream::new(), 0, &mut Vec::new()) {
             Err(Failure::Unsupported(message)) => assert!(message.contains("$crate"), "{message}"),
             other => panic!("{other:?}"),
         }

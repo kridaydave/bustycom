@@ -8,7 +8,8 @@
 // build refuses the shape by name rather than reading `last` as a third element.
 // ---
 fn main() {
-    let s: &[i64] = &[1, 2, 3];
+    let data = [1i64, 2, 3];
+    let s: &[i64] = &data[..];
     match s {
         [first, .., last] => println!("{first} {last}"),
         _ => println!("other"),

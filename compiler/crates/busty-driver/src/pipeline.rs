@@ -2898,8 +2898,8 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
     for statement in &body.stmts {
         let (kind, span, value) = match &statement.form {
             StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
-            // A pattern binding has no single name to record; the pattern's own
-            // source is what a reader wants back.
+            // A pattern binding has no single name to record, so the row carries a
+            // placeholder rather than a name it does not have.
             StmtForm::LetPat { .. } => (hir_kind::LET_STMT, statement.span, String::from("<pattern>")),
             StmtForm::Expr(expr) => match &expr.kind {
                 ExprKind::Fmt { pieces, .. } => (

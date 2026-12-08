@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 340 cases, 310 pass, 30 are refusals and 0 fail. The 310
-passes are of two kinds: 223 are programs that wrote the bytes rustc's binary wrote, and 87 are
+because rejection is what it asks for. Of 345 cases, 313 pass, 32 are refusals and 0 fail. The 313
+passes are of two kinds: 225 are programs that wrote the bytes rustc's binary wrote, and 88 are
 invalid programs both compilers refused with the same code — a refusal is never counted as a pass of
-a program that must run. The floor is 310 cases passing and 340 cases in the corpus; the corpus
+a program that must run. The floor is 313 cases passing and 345 cases in the corpus; the corpus
 cannot shrink, and the floor rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
@@ -192,19 +192,19 @@ cannot shrink, and the floor rises on the commit that implements more of the lan
 | arrays | 20 | 19 | 1 | 0 |
 | crate | 74 | 70 | 4 | 0 |
 | errors | 27 | 27 | 0 | 0 |
-| expr | 47 | 42 | 5 | 0 |
+| expr | 50 | 44 | 6 | 0 |
 | fmt | 12 | 10 | 2 | 0 |
 | items | 71 | 60 | 11 | 0 |
-| macros | 36 | 34 | 2 | 0 |
+| macros | 38 | 35 | 3 | 0 |
 | process | 2 | 2 | 0 | 0 |
 | slice | 11 | 10 | 1 | 0 |
 | str | 2 | 2 | 0 | 0 |
 | string | 11 | 8 | 3 | 0 |
 | unsafe | 8 | 8 | 0 | 0 |
 | vec | 19 | 18 | 1 | 0 |
-| **total** | **340** | **310** | **30** | **0** |
+| **total** | **345** | **313** | **32** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `ba78f4afe5255f25`, 340 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `1eb371c1c6c7a4e4`, 345 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against

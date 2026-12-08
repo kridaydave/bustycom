@@ -2628,7 +2628,6 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
             };
         }
     };
-    let from_expansion = EXPANSION_DEPTH.with(|open| open.get()) > 0;
     let exprs: Vec<syn::Expr> = parsed.into_iter().collect();
     let string_at = |index: usize| match exprs.get(index) {
         Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) => Some(text.value()),
@@ -2645,6 +2644,9 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
         (None, None) => (None, None, 0),
     };
     let args: Vec<ExprTree> = exprs[rest.min(exprs.len())..].iter().map(|expr| expr_tree(expr, lines, file)).collect();
+    // A format string the transcriber wrote is in the macro's syntax context; one
+    // a call site handed in through a fragment keeps the call site's.
+    let from_expansion = format.as_deref().is_some_and(written_in_transcriber);
     ExprKind::Macro {
         path,
         leading_colon,
@@ -2676,6 +2678,12 @@ thread_local! {
     /// rather than expressions, so the expression budget above does not see them,
     /// and each level costs this build about three times the one inside it.
     static BLOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The string literals each expansion in progress was written with, innermost
+    /// last. A format string the transcriber wrote resolves its inline argument in
+    /// the macro's context, which this build does not model; one a call site passed
+    /// through `$x:literal` keeps the call site's, which is the scope the parse has.
+    static TRANSCRIBER_LITERALS: std::cell::RefCell<Vec<Vec<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// How many `macro_rules!` expansions are being parsed on this thread. An
     /// inline format argument (`println!("{x}")`) resolves a name against the
     /// scope it is written in, and these tokens are written in a transcriber:
@@ -2689,11 +2697,20 @@ thread_local! {
 /// Parse expansion output under the expansion count, so a name the output writes
 /// in a format string is refused rather than resolved at the call site.
 #[cfg(feature = "syn-frontend")]
-fn as_expansion<T>(f: impl FnOnce() -> T) -> T {
+fn as_expansion<T>(literals: Vec<String>, f: impl FnOnce() -> T) -> T {
     EXPANSION_DEPTH.with(|open| open.set(open.get() + 1));
+    TRANSCRIBER_LITERALS.with(|stack| stack.borrow_mut().push(literals));
     let out = f();
+    TRANSCRIBER_LITERALS.with(|stack| stack.borrow_mut().pop());
     EXPANSION_DEPTH.with(|open| open.set(open.get().saturating_sub(1)));
     out
+}
+
+/// Whether the format string being parsed was written by the transcriber of the
+/// expansion in progress, as opposed to passed in through a fragment.
+#[cfg(feature = "syn-frontend")]
+fn written_in_transcriber(format: &str) -> bool {
+    TRANSCRIBER_LITERALS.with(|stack| stack.borrow().last().is_some_and(|set| set.iter().any(|text| text == format)))
 }
 
 /// How deeply blocks may nest before this build refuses the program.
@@ -3507,6 +3524,9 @@ pub struct BuiltinExpansion {
     /// is decided — by the walk's order rather than by a source offset, because
     /// items a macro writes share the invocation's offset.
     position: u32,
+    /// The string literals the expansion just produced was written with, for the
+    /// parse that follows it.
+    expansion_literals: Vec<String>,
     /// The scope of the item whose body is being expanded, set by the driver from
     /// the item's own stamp; `None` means the walk is not in a body (a unit test's
     /// engine sees every definition).
@@ -3650,7 +3670,8 @@ impl BuiltinExpansion {
         // Parsed under the expansion count, for the same reason a body is: an
         // inline format argument in a function a macro wrote is written in the
         // macro's context, not the caller's.
-        let items = match as_expansion(|| parse_items(&expanded.to_string(), item.span, &self.cfg)) {
+        let literals = std::mem::take(&mut self.expansion_literals);
+        let items = match as_expansion(literals, || parse_items(&expanded.to_string(), item.span, &self.cfg)) {
             Ok(items) => items,
             Err(err) => {
                 diags.error(
@@ -3790,7 +3811,8 @@ impl BuiltinExpansion {
             return None;
         }
         self.expanded += 1;
-        let expanded = match definition.expand(tokens, self.expanded as u64) {
+        let mut literals = Vec::new();
+        let expanded = match definition.expand(tokens, self.expanded as u64, &mut literals) {
             Ok(expanded) => expanded,
             Err(failure) => {
                 report_expansion(diags, name, at, failure);
@@ -3809,6 +3831,7 @@ impl BuiltinExpansion {
             );
             return None;
         }
+        self.expansion_literals = literals;
         Some(expanded)
     }
 
@@ -4019,7 +4042,8 @@ impl BuiltinExpansion {
         let expanded = self.expand_tokens(name, definition, tokens, at, depth, diags)?;
         match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
-                let tree = as_expansion(|| expr_tree(&parsed, &SpanMap(at), at.file));
+                let literals = std::mem::take(&mut self.expansion_literals);
+                let tree = as_expansion(literals, || expr_tree(&parsed, &SpanMap(at), at.file));
                 let mut failed = false;
                 let expanded = self.expr(&tree, diags, &mut failed, depth + 1);
                 match failed {
@@ -4084,7 +4108,8 @@ impl BuiltinExpansion {
         let wrapped = format!("{{ {} }}", expanded);
         match syn::parse_str::<syn::Block>(&wrapped) {
             Ok(block) => {
-                let tree = as_expansion(|| block_tree(&block, &SpanMap(at), at.file));
+                let literals = std::mem::take(&mut self.expansion_literals);
+                let tree = as_expansion(literals, || block_tree(&block, &SpanMap(at), at.file));
                 let mut failed = false;
                 let mut body = self.block(&tree, diags, &mut failed, depth + 1);
                 if failed {
@@ -4628,10 +4653,18 @@ fn format_pieces(
                             return None;
                         }
                         if !is_inline_arg(name) {
-                            refuse(
-                                diags,
-                                format!("`{macro_name}!` has the inline format argument `{{{name}}}`, and only a single name is implemented in this build"),
-                            );
+                            // A positional index (`{0}`) is a surface this build
+                            // does not have; anything else is a format string it
+                            // does not read.
+                            let message = match name.chars().all(|c| c.is_ascii_digit()) {
+                                true => format!(
+                                    "`{macro_name}!` with the explicit argument index `{{{name}}}` is not implemented in this build: its placeholders are `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`"
+                                ),
+                                false => format!(
+                                    "`{macro_name}!` with the placeholder `{{{name}}}`: a format string here has `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`, where a name is one identifier"
+                                ),
+                            };
+                            refuse(diags, message);
                             return None;
                         }
                         ExprTree {

@@ -783,6 +783,29 @@ impl Builder<'_> {
                     }
                 }
                 TStmt::LetPat { pattern, init, otherwise } => {
+                    // `let _ = …;`: the wildcard binds nothing and moves nothing.
+                    // A place-shaped initialiser has no statement to emit at all
+                    // (rustc reads nothing there, so the place stays usable), and
+                    // any other value is a temporary that dies where the statement
+                    // ends, which is what an expression statement does.
+                    if matches!(pattern, TPat::Wild) && otherwise.is_none() {
+                        let place_shaped = matches!(
+                            init.kind,
+                            TExprKind::Local(_)
+                                | TExprKind::Read { .. }
+                                | TExprKind::ReadField { .. }
+                                | TExprKind::DerefRead { .. }
+                        );
+                        if !place_shaped {
+                            let value = self.lower_expr(init)?;
+                            if owns_something(init.ty) {
+                                let temp = self.temp(init.ty);
+                                self.assign(temp, Rvalue::Use(value));
+                                self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                            }
+                        }
+                        continue;
+                    }
                     // The value is read once and every binding comes out of that
                     // one place, the way a `match` reads its scrutinee.
                     let scrutinee_local = match self.lower_expr(init)? {
@@ -2736,6 +2759,13 @@ impl Builder<'_> {
     /// `None` for a pattern that covers everything. `match` and a `let`-`else`
     /// both branch on it.
     fn pattern_test(&mut self, pattern: &TPat, place: &Place) -> Option<Operand> {
+        if matches!(pattern, TPat::Wild | TPat::Bind(_)) {
+            return None;
+        }
+        // A slice pattern the type already answered has no test either.
+        if matches!(pattern, TPat::Slice { test: SliceTest::Always, .. }) {
+            return None;
+        }
         let yes = self.temp(Ty::Bool);
         match pattern {
             TPat::Wild | TPat::Bind(_) => return None,

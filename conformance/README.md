@@ -130,31 +130,53 @@ these are the shapes around them that are not, each refused by name (`BUSTY002`)
 rather than approximated:
 
 - **A slice pattern binds its elements by value; rustc binds them by reference.**
-  `let [a, b] = &arr[..]` gives `a: &i64` under rustc — its default binding mode —
-  and `a: i64` here. Every program that reads the value prints the same bytes, and
-  the corpus cases do exactly that; a body that writes `*a`, or that passes `a`
-  where an `&i64` is wanted, is a program this build does not have. Elements that
-  are not scalars are refused outright, because binding one by value would move a
-  value out of a borrowed slice.
+  On a `match` arm or a `let`-`else` over a `&[T]`, rustc's default binding mode
+  gives `a: &i64` and this build gives `a: i64`. Every program that reads the value
+  prints the same bytes — `corpus/expr/slice_patterns.rs` and
+  `corpus/expr/let_else.rs` do exactly that — so the corpus cannot tell the two
+  modes apart, and a body that writes `*a` or passes `a` where an `&i64` is wanted
+  is a program this build does not have. That is why an element whose type is not a
+  scalar (a struct, an enum) is refused outright: binding one by value would move a
+  value out of a borrowed slice. `corpus/expr/slice_pattern_struct_element.rs`
+  pins that refusal. A `&str` element is the one non-scalar spelling this build
+  accepts, and it binds `&str` where rustc binds `&&str` — the same divergence,
+  carried by the same rule.
 - **`[first, .., last]`, `rest @ ..`, and literals or nested patterns inside a
   slice pattern are refused.** The first needs an index counted from the end, the
   second a subslice value, and the third an element test the length test does not
   make. `corpus/expr/slice_pattern_rest_middle.rs` is the first: rustc prints
   `1 3` and this build declines the file.
 - **A `match` over a slice needs a `_` arm.** This build tests a slice pattern's
-  length but cannot prove a set of lengths covers every value, so four arms that
-  rustc accepts as exhaustive are `E0004` here without one. The corpus case carries
-  the `_` arm rustc calls unreachable.
+  length but cannot prove that a set of lengths covers every value, so a match whose
+  arms name some lengths is `E0004` — `corpus/expr/slice_pattern_exhaustive.rs`,
+  where rustc reports the same uncovered `&[]`. `corpus/expr/slice_patterns.rs`
+  carries the `_` arm rustc calls unreachable, because rustc *can* prove coverage
+  there.
 - **An inline format argument is a bare name.** `{value}` and `{value:?}` are in;
-  `{a.b}` and `{n:>5}` are refused by name — rustc rejects the first itself and
-  pads the second. A name written in a `macro_rules!` transcriber is refused under
-  rustc's own code, `E0425`: rustc resolves it in the macro's syntax context where
-  the caller's local is invisible, and this build has no contexts to reproduce that
-  with, so it refuses rather than resolve the caller's name.
+  `{n:>5}` (a fill, alignment or width spec) and `{0}` (an explicit argument index)
+  are refused by name, and so is a spec rustc does not read either, like `{a.b}`.
+  A format string a `macro_rules!` *transcriber* wrote is refused under rustc's own
+  code, `E0425`: rustc resolves its inline name in the macro's syntax context,
+  where a caller's local is invisible — and this build has no contexts, so it
+  refuses rather than resolve a name rustc would not
+  (`corpus/macros/inline_arg_in_macro.rs` pins that shape, where rustc refuses too).
+  The refusal is broader than rustc's: a transcriber-written string names the
+  macro's own binding or a definition-site item, both of which rustc resolves, is
+  refused here as well. A format string a *call site* hands in through a fragment
+  keeps the call site's context and works (`corpus/macros/inline_arg_through_fragment.rs`),
+  which is how the two are told apart: by which side wrote the literal.
+- **A `let` whose binding is a pattern, written in a transcriber, is refused**
+  (`corpus/macros/pattern_binding_in_expansion.rs`): rustc renames the names such a
+  pattern binds, and this build renames only the names a transcriber binds with a
+  `let` of one name, a `fn` parameter or a closure parameter. A pattern's names
+  cannot be renamed without rewriting the pattern and every use of it, so the shape
+  is refused by name rather than allowed to capture a binding at the call site.
 - **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
   with a warning this build does not emit, and an array pattern with a rest is
   irrefutable. A refutable pattern with no `else` is `E0005`, and an `else` block
-  that completes is `E0308`.
+  that completes is `E0308`. A wildcard `let` binds nothing and moves nothing, so
+  `let _ = place;` leaves the place usable while `let _ = temporary;` drops the
+  temporary where the statement ends (`corpus/expr/let_underscore_place.rs`).
 
 ## The three kinds
 

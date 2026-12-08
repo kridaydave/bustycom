@@ -2456,10 +2456,12 @@ impl<'a> Checker<'a> {
         match stmt {
             TStmt::Expr(expr) => self.expr_diverges(expr),
             TStmt::Let { init, .. } => self.expr_diverges(init),
-            // A `let`-`else` diverges where its `else` clause does — and the
-            // checker made that clause diverge, so a statement with one never
-            // falls through.
-            TStmt::LetPat { otherwise, .. } => otherwise.as_ref().is_some_and(|block| self.expr_diverges(block)),
+            // A `let`-`else` completes on the path where the pattern matched;
+            // only its `else` clause fails to complete, and a statement's own
+            // reachability is what the block around it turns on. So the statement
+            // cannot complete only when its initialiser cannot, exactly as a plain
+            // `let` cannot.
+            TStmt::LetPat { init, .. } => self.expr_diverges(init),
         }
     }
 
@@ -2520,13 +2522,18 @@ impl<'a> Checker<'a> {
                 Ok(TStmt::Let { local: (self.locals.len() - 1) as LocalId, init })
             }
             StmtForm::LetPat { pattern, init, otherwise } => {
-                // `let _ = expr;` binds nothing, and rustc gives it an expression
-                // statement's semantics: the value is dropped where the statement
-                // ends rather than living to the end of the block.
-                if matches!(pattern, PatTree::Wild) && otherwise.is_none() {
-                    return Ok(TStmt::Expr(self.check_expr(init, None)?));
-                }
+                // `let _ = expr;` binds nothing, and rustc's wildcard moves
+                // nothing either: the value a temporary holds is dropped where the
+                // statement ends, and a *place* is left untouched and usable. The
+                // move flags are put back so nothing is recorded as moved; MIR
+                // decides what to emit for each of the two shapes.
+                let wildcard = matches!(pattern, PatTree::Wild) && otherwise.is_none();
+                let before = self.move_flags();
                 let init = self.check_expr(init, None)?;
+                if wildcard {
+                    self.restore_move_flags(&before);
+                    return Ok(TStmt::LetPat { pattern: TPat::Wild, init, otherwise: None });
+                }
                 // The value is read once into one local and every binding is read
                 // out of it, which is the shape a `match` has: re-evaluating the
                 // initialiser per binding would run its side effects twice.
@@ -10490,9 +10497,7 @@ impl Finalize<'_> {
             let diverges = match stmt {
                 TStmt::Expr(expr) => self.diverges(expr),
                 TStmt::Let { init, .. } => self.diverges(init),
-                TStmt::LetPat { init, otherwise, .. } => {
-                    self.diverges(init) || otherwise.as_ref().is_some_and(|block| self.diverges(block))
-                }
+                TStmt::LetPat { init, .. } => self.diverges(init),
             };
             if diverges {
                 return true;
