@@ -36,7 +36,7 @@ use busty_codegen::{Backend, CodegenItem, LlvmBackend, Object};
 use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
 use busty_span::{FileId, Footprint, SourceMap, Span};
-use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
+use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, ElemTy, HirNode, Store, Ty};
 use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, StmtForm};
 use busty_typeck::{build_coherence, check_body, check_item_const, ParamName};
 
@@ -423,6 +423,12 @@ impl Linker for CcLinker {
         for object in objects {
             cmd.arg(&object.name);
         }
+        // A dependency is a crate this compiler archived, and the linker resolves
+        // its symbols out of that archive. A proc-macro dylib is not linked in:
+        // the compiler loads it to expand, and the program does not call it.
+        for archive in link_inputs(inv) {
+            cmd.arg(archive);
+        }
         for path in &inv.codegen.link_search {
             cmd.arg("-L").arg(path);
         }
@@ -456,6 +462,59 @@ impl Linker for CcLinker {
             Err(e) => Err(format!("could not run `{cc}`: {e}")),
         }
     }
+}
+
+/// Every archive the link line needs: the direct `--extern` artifacts, and the
+/// ones their images name, transitively.
+///
+/// Cargo passes only the *direct* dependencies as `--extern`; a three-crate graph
+/// (`app` → `mid` → `leaf`) gives `app` one `--extern mid=…` and expects the linker
+/// to find `leaf` because rustc recorded it in `mid`'s metadata. Our image records
+/// the same fact as file names, and this walk resolves each name in the `-L`
+/// search paths and the archive's own directory, so a transitively linked crate
+/// links. A name that resolves nowhere is left out: the linker's undefined symbol
+/// says which one was missing, rather than this guessing a path.
+fn link_inputs(inv: &Invocation) -> Vec<PathBuf> {
+    let mut inputs: Vec<PathBuf> = inv
+        .externs
+        .iter()
+        .filter(|extern_crate| !extern_crate.is_proc_macro())
+        .filter(|extern_crate| {
+            matches!(
+                extern_crate.path.extension().and_then(|extension| extension.to_str()),
+                Some("rlib" | "a" | "so")
+            )
+        })
+        .map(|extern_crate| extern_crate.path.clone())
+        .collect();
+    let mut seen: Vec<PathBuf> = inputs.clone();
+    let mut at = 0usize;
+    while at < inputs.len() {
+        let artifact = inputs[at].clone();
+        at += 1;
+        let Ok(bytes) = std::fs::read(meta_path(&artifact)) else { continue };
+        let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        for name in &index.deps {
+            let candidates = inv
+                .codegen
+                .link_search
+                .iter()
+                .map(|dir| Path::new(dir).join(name))
+                .chain(artifact.parent().map(|dir| dir.join(name)));
+            for candidate in candidates {
+                let linkable = matches!(
+                    candidate.extension().and_then(|extension| extension.to_str()),
+                    Some("rlib" | "a" | "so")
+                );
+                if linkable && candidate.is_file() && !seen.contains(&candidate) {
+                    seen.push(candidate.clone());
+                    inputs.push(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    inputs
 }
 
 /// The one state object the whole compilation shares, plus the two seams.
@@ -640,21 +699,14 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         return finish(s, inv, None);
     }
     // A proc-macro `--extern` is a dylib this build loads and expands (it reads no
-    // metadata, exactly as rustc reads none for one). Every other extern needs the
-    // metadata reader, which is refused by name rather than resolved against
-    // nothing.
-    if let Some(extern_crate) = inv.externs.iter().find(|extern_crate| !extern_crate.is_proc_macro()) {
-        s.diags.error(
-            Code::UNSUPPORTED,
-            Span::DUMMY,
-            format!(
-                "reading a dependency's metadata is not implemented in this build: `--extern {}({})` cannot be resolved",
-                extern_crate.name,
-                extern_crate.path.display()
-            ),
-        );
-        return finish(s, inv, None);
-    }
+    // metadata, exactly as rustc reads none for one). Every other extern is a
+    // crate this compiler compiled itself, so its `.rmeta` beside the `.rlib` is
+    // **this** compiler's image — the one format it can read. rustc's own images
+    // are refused by name rather than guessed at.
+    let externs = match read_externs(inv, &mut s.diags) {
+        Some(externs) => externs,
+        None => return finish(s, inv, None),
+    };
     if inv.codegen.incremental.is_some() {
         s.diags.push(busty_diag::Diagnostic::warning(
             None,
@@ -794,6 +846,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             // code, and the build stops here.
             return finish(s, inv, input_path.as_deref());
         }
+        // A test build gets its `main` from here, not from the crate: the harness
+        // calls every `#[test]` the tree holds. It runs after expansion, because a
+        // test a macro writes is as much a test as one written in the file, and
+        // before lowering, because the harness is an item like any other.
+        if inv.test && !append_test_harness(s, &mut parsed.items) {
+            return finish(s, inv, input_path.as_deref());
+        }
         // 4. Lower into the flat store. One item, one row; the store's arenas are
         //    the budget, and nothing here is kept per file.
         s.trace.push(Phase::Lower);
@@ -803,8 +862,22 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // 5. Register every signature and impl header before a single body is checked.
     s.trace.push(Phase::Resolve);
-    let externs = busty_resolve::Externs::default();
     let mut resolution = busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), &externs, &mut s.diags);
+    // A `--test` build's entry point is the generated harness, not the crate's
+    // `main`: the crate's function stays callable, and the harness gets the `main`
+    // symbol. Registration found the crate's `main` first, so it is replaced here.
+    if inv.test {
+        if let Some(harness) = resolution.lookup_value(&s.store, busty_resolve::CRATE_ROOT, "busty_test_harness_main") {
+            resolution.main = Some(harness);
+        } else {
+            s.diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                "the test harness did not register: `busty_test_harness_main` is missing",
+            );
+            return finish(s, inv, input_path.as_deref());
+        }
+    }
     // Which prelude routine each def is, and which prelude type is which: `?`,
     // the `for` loop and the backend all read this table rather than a name.
     if !s.diags.has_errors() && !crate::prelude::classify(&mut s.store, &resolution, &mut s.diags) {
@@ -1165,6 +1238,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             intrinsics: &intrinsics,
             builtin: &builtin,
             drops: &drops,
+            externs: &resolution.extern_symbols,
         };
         let owner = job.instance;
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
@@ -1200,6 +1274,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 intrinsics: &intrinsics,
                 builtin: &builtin,
                 drops: &drops,
+                externs: &resolution.extern_symbols,
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
                 Some(object) => {
@@ -1239,7 +1314,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
-        let index = busty_meta::MetaIndex { name: inv.crate_name.clone(), touched_items: s.items_checked as usize };
+        let index = metadata_image(inv, &s.store, &resolution, &s.preludes(), &mut s.diags);
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -1325,6 +1400,380 @@ fn out_path(inv: &Invocation, stem: &str) -> PathBuf {
     Path::new(&inv.out_dir).join(stem)
 }
 
+/// The `.rmeta` that belongs to an `--extern` path: the file beside the artifact
+/// with the metadata's own extension. Cargo hands a dependency over as its
+/// `.rlib` and never as the `.rmeta`, so the sibling is what a reader looks for.
+fn meta_path(artifact: &Path) -> PathBuf {
+    match artifact.extension().and_then(|extension| extension.to_str()) {
+        Some("rmeta") => artifact.to_path_buf(),
+        _ => artifact.with_extension("rmeta"),
+    }
+}
+
+/// The name an archive is recorded under, and linked by. Cargo hands a *library*
+/// dependent its dependency's `.rmeta` rather than the `.rlib` (a lib unit links
+/// nothing), and a `.rmeta` is not a link input: the archive beside it is.
+fn link_name(artifact: &Path) -> Option<String> {
+    let archive = match artifact.extension().and_then(|extension| extension.to_str()) {
+        Some("rlib" | "a" | "so") => artifact.to_path_buf(),
+        Some("rmeta") => artifact.with_extension("rlib"),
+        _ => return None,
+    };
+    archive.file_name().and_then(|name| name.to_str()).map(str::to_owned)
+}
+
+/// Read every non-proc-macro `--extern`'s metadata into the table registration
+/// resolves against. `None` is a refused build: a dependency whose image this
+/// compiler cannot read is named, not skipped, because skipping it would compile
+/// the crate against a surface its own `use` says exists.
+fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Externs> {
+    let mut crates = Vec::new();
+    let mut ok = true;
+    for extern_crate in &inv.externs {
+        if extern_crate.is_proc_macro() {
+            continue;
+        }
+        let path = meta_path(&extern_crate.path);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "`--extern {}({})` has no metadata image beside it: {} could not be read ({e})",
+                        extern_crate.name,
+                        extern_crate.path.display(),
+                        path.display()
+                    ),
+                );
+                ok = false;
+                continue;
+            }
+        };
+        match busty_meta::read_meta(&bytes) {
+            Ok(index) => crates.push((extern_crate.name.clone(), index)),
+            Err(busty_meta::MetaError::NotBuilt) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "`--extern {}({})` is rustc's metadata format, and this build reads only images it wrote itself (`{}`)",
+                        extern_crate.name,
+                        extern_crate.path.display(),
+                        path.display()
+                    ),
+                );
+                ok = false;
+            }
+            Err(busty_meta::MetaError::Version { found }) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` is an image from another build of this compiler (`{found}`, this build writes `{}`): rebuild the dependency",
+                        extern_crate.name,
+                        busty_meta::MAGIC
+                    ),
+                );
+                ok = false;
+            }
+            Err(error) => {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` cannot be read this build: {} ({:?})",
+                        extern_crate.name,
+                        path.display(),
+                        error
+                    ),
+                );
+                ok = false;
+            }
+        }
+    }
+    ok.then_some(busty_resolve::Externs { crates })
+}
+
+/// The public surface this crate's metadata image carries: its public functions
+/// with their signatures and symbols, and the public structs and enums those
+/// signatures mention.
+///
+/// The symbol is the one codegen will emit (`busty_<stem>_<def>`); a dependent
+/// cannot derive it, because the def id is this compilation's. Anything whose
+/// type this image cannot spell is left out rather than written wrong.
+fn metadata_image(
+    inv: &Invocation,
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    preludes: &[FileId],
+    diags: &mut Diags,
+) -> busty_meta::MetaIndex {
+    let prefix = symbol_prefix(inv);
+    // Every module's public path, from its chain of public ancestors.
+    let modules = &res.modules.modules;
+    let mut module_paths: Vec<Option<Vec<String>>> = vec![None; modules.len()];
+    module_paths[0] = Some(Vec::new());
+    for (id, module) in modules.iter().enumerate() {
+        if id == 0 {
+            continue;
+        }
+        let Some(parent) = module.parent else { continue };
+        let mut path = match parent {
+            busty_resolve::CRATE_ROOT => Some(Vec::new()),
+            other => module_paths.get(other as usize).cloned().flatten(),
+        };
+        if let Some(path) = path.as_mut() {
+            path.push(module.name.clone());
+            module_paths[id] = Some(path.clone());
+        }
+    }
+    // A module is public when every `mod` on its chain is: the tree stores that
+    // on the parent's `Child`, so an item inside a private module is not part of
+    // the surface however it is declared.
+    let mut public_module: Vec<bool> = vec![false; modules.len()];
+    public_module[0] = true;
+    for (id, module) in modules.iter().enumerate() {
+        if id == 0 {
+            continue;
+        }
+        let Some(parent) = module.parent else { continue };
+        let this_public = modules[parent as usize].children.iter().any(|child| {
+            child.module as usize == id && store.get_str(child.name) == Some(module.name.as_str()) && matches!(child.vis, busty_syntax::Vis::Public)
+        });
+        public_module[id] = public_module[parent as usize] && this_public;
+    }
+
+    // Every public ADT's path, for encoding a signature that names one.
+    // The crate's own surface only: the shipped floor is the compiler's (a
+    // dependent has its own), and a def from another crate's image is not
+    // something this crate re-exports.
+    let shipped = |def: DefId| {
+        store
+            .defs
+            .get(def as usize)
+            .map(|row| preludes.contains(&row.file) || row.file == FileId::DUMMY)
+            .unwrap_or(false)
+    };
+    let mut adt_paths: Vec<(DefId, String)> = Vec::new();
+    for (id, _) in res.adts.iter() {
+        if shipped(*id) {
+            continue;
+        }
+        let module = res.module_of(*id);
+        let Some(module_path) = module_paths.get(module as usize).cloned().flatten() else { continue };
+        let Some(name) = store.defs.get(*id as usize).and_then(|row| store.get_str(row.name)) else { continue };
+        let mut path = module_path;
+        path.push(name.to_owned());
+        adt_paths.push((*id, path.join("::")));
+    }
+    // A published ADT is representable only if every type it names is itself
+    // representable: a `pub struct Pub { helper: Helper }` whose field type is
+    // private is left out rather than written with a path the reader cannot
+    // resolve (rustc warns `private_interfaces` and builds). Dropping one type
+    // can make another unrepresentable, so the set shrinks to a fixpoint.
+    let candidates: Vec<(DefId, String)> = adt_paths
+        .iter()
+        .filter(|(def, _)| {
+            let module = res.module_of(*def);
+            public_module[module as usize]
+                && modules[module as usize]
+                    .types
+                    .iter()
+                    .any(|entry| entry.def == *def && matches!(entry.vis, busty_syntax::Vis::Public))
+        })
+        .cloned()
+        .collect();
+    let mut kept = candidates.clone();
+    loop {
+        let snapshot = kept.clone();
+        let name = |def: DefId| snapshot.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+        let mut keep: Vec<bool> = Vec::with_capacity(kept.len());
+        for (def, _) in &kept {
+            let representable = res.adt(*def).is_some_and(|adt| {
+                adt.variants
+                    .iter()
+                    .all(|variant| variant.fields.iter().all(|field| ty_to_meta(field.ty, &name).is_some()))
+            });
+            keep.push(representable);
+        }
+        let before = kept.len();
+        let mut next = Vec::with_capacity(before);
+        for (index, entry) in std::mem::take(&mut kept).into_iter().enumerate() {
+            if keep[index] {
+                next.push(entry);
+            }
+        }
+        kept = next;
+        if kept.len() == before {
+            break;
+        }
+    }
+    let adt_name = |def: DefId| kept.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone());
+
+    let mut index = busty_meta::MetaIndex {
+        name: inv.crate_name.clone(),
+        touched_items: 0,
+        fns: Vec::new(),
+        structs: Vec::new(),
+        // The archives this crate was linked against, by base name: a dependent's
+        // link line needs them, because cargo only passes the direct dependencies
+        // as `--extern` and rustc gets the transitive ones from the image.
+        deps: inv
+            .externs
+            .iter()
+            .filter(|extern_crate| !extern_crate.is_proc_macro())
+            .filter_map(|extern_crate| link_name(&extern_crate.path))
+            .collect(),
+    };
+    // A public item the image withholds is said out loud: a dependent that names
+    // it gets "cannot find", and the crate's own build should say why before that
+    // becomes a puzzle.
+    for (def, path) in &candidates {
+        if !kept.iter().any(|(kept_def, _)| kept_def == def) {
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public type `{path}` is not in this crate's metadata image: a field's type is not a type this image can spell (only local, carried types are), so a dependent cannot name it"
+                ),
+            ));
+        }
+    }
+    // Structs first: a function's signature is encoded against this list.
+    for (def, path) in &kept {
+        let Some(adt) = res.adt(*def) else { continue };
+        let mut structure = busty_meta::MetaStruct {
+            path: path.clone(),
+            kind: match adt.kind {
+                busty_store::AdtKind::Struct => busty_meta::MetaKind::Struct,
+                busty_store::AdtKind::Enum => busty_meta::MetaKind::Enum,
+            },
+            variants: Vec::new(),
+        };
+        let mut ok = true;
+        for variant in &adt.variants {
+            let mut fields = Vec::new();
+            for field in &variant.fields {
+                match ty_to_meta(field.ty, &adt_name) {
+                    Some(ty) => fields.push(busty_meta::MetaField {
+                        name: field.name.clone().unwrap_or_default(),
+                        ty,
+                        public: matches!(field.vis, busty_store::FieldVis::Public),
+                    }),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            structure.variants.push(busty_meta::MetaVariant {
+                name: variant.name.clone(),
+                tuple: variant.tuple,
+                named: variant.named,
+                fields,
+            });
+        }
+        if ok {
+            index.structs.push(structure);
+        }
+    }
+    // Only a represented ADT may appear in a published signature: a `pub fn`
+    // returning a type the image does not carry is left out, and a dependent
+    // sees "cannot find".
+    let published_name = |def: DefId| adt_name(def);
+    for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
+        let Some(module_path) = path else { continue };
+        // An item inside a private module is not part of the surface, however it
+        // is declared: the same rule the struct loop applies.
+        if !public_module[module_id] {
+            continue;
+        }
+        for entry in &module.values {
+            if !matches!(entry.vis, busty_syntax::Vis::Public) {
+                continue;
+            }
+            let def = entry.def;
+            if shipped(def) {
+                continue;
+            }
+            if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::FN) {
+                continue;
+            }
+            let Some(sig) = res.sig(def) else { continue };
+            let Some(name) = store.get_str(entry.name) else { continue };
+            let mut item_path = module_path.clone();
+            item_path.push(name.to_owned());
+            let path = item_path.join("::");
+            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name)).collect::<Option<Vec<_>>>() else {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: a parameter's type is not a type this image can spell, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            let Some(ret) = ty_to_meta(sig.ret, &published_name) else {
+                diags.push(busty_diag::Diagnostic::warning(
+                    None,
+                    Span::DUMMY,
+                    format!(
+                        "the public function `{path}` is not in this crate's metadata image: its return type is not a type this image can spell, so a dependent cannot call it"
+                    ),
+                ));
+                continue;
+            };
+            index.fns.push(busty_meta::MetaFn {
+                path,
+                symbol: busty_codegen::item_symbol(&prefix, def),
+                params,
+                ret,
+            });
+        }
+    }
+    index.touched_items = index.fns.len() + index.structs.len();
+    index
+}
+
+/// One type as this compiler's metadata image spells it. `None` is a type the
+/// image has no spelling for — a closure, a generic, a function pointer — which
+/// is a function kept out of the public surface rather than written down wrong.
+fn ty_to_meta(ty: Ty, adt_name: &impl Fn(DefId) -> Option<String>) -> Option<busty_meta::MetaTy> {
+    use busty_meta::MetaTy;
+    let elem = |ty: ElemTy| -> Option<MetaTy> {
+        match ty {
+            ElemTy::Bool => Some(MetaTy::Bool),
+            ElemTy::Char => Some(MetaTy::Char),
+            ElemTy::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
+            ElemTy::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
+            ElemTy::Adt(def) => adt_name(def).map(MetaTy::Adt),
+            ElemTy::IntVar(_) | ElemTy::FloatVar(_) => None,
+        }
+    };
+    match ty {
+        Ty::Unit => Some(MetaTy::Unit),
+        Ty::Bool => Some(MetaTy::Bool),
+        Ty::Char => Some(MetaTy::Char),
+        Ty::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
+        Ty::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
+        Ty::Str => Some(MetaTy::Str),
+        Ty::Adt(def) => adt_name(def).map(MetaTy::Adt),
+        Ty::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),
+        Ty::Slice { elem: element, mutable } => Some(MetaTy::Slice { elem: Box::new(elem(element)?), mutable }),
+        Ty::Array { elem: element, len } => Some(MetaTy::Array { elem: Box::new(elem(element)?), len }),
+        Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
+        Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),
+        _ => None,
+    }
+}
+
+
 /// The prefix every item symbol of this crate shares: the crate's own artifact
 /// stem, so two crates linked into one binary never collide on `busty_0`, and
 /// nothing but `[A-Za-z0-9_]` so it is a legal LLVM identifier. `main` is the one
@@ -1380,6 +1829,141 @@ struct Job {
     /// The templates this instantiation's chain came through, which is what bounds
     /// a generic that instantiates itself.
     chain: Vec<DefId>,
+}
+
+/// Push items into the module at `path` — the empty path is the crate root.
+fn insert_items(items: &mut Vec<ItemTree>, path: &[String], new_items: Vec<ItemTree>) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        items.extend(new_items);
+        return true;
+    };
+    for item in items.iter_mut() {
+        if let ItemData::Mod(module) = &mut item.data {
+            if &module.name == first {
+                let Some(nested) = &mut module.items else { return false };
+                return insert_items(nested, rest, new_items);
+            }
+        }
+    }
+    false
+}
+
+/// The `#[test]` functions a crate declares, as the path the harness calls and
+/// the name it prints. Walks the tree the same way registration does; the
+/// attributes are still on the items, because `#[test]` is accepted and ignored
+/// by the item pass and this is the build that uses it.
+fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(String, String, bool)>) {
+    for item in items {
+        match &item.data {
+            ItemData::Mod(module) => {
+                if let Some(nested) = &module.items {
+                    prefix.push(module.name.clone());
+                    collect_tests(nested, prefix, out);
+                    prefix.pop();
+                }
+            }
+            ItemData::Fn(function) => {
+                if item.attrs.has("test") || function.attrs.has("test") {
+                    let mut path = prefix.clone();
+                    path.push(function.name.clone());
+                    let ignored = item.attrs.has("ignore") || function.attrs.has("ignore");
+                    out.push((path.join("::"), function.name.clone(), ignored));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Give a `--test` build its `main`: one call per `#[test]`, in the order the
+/// crate declares them, printing the lines libtest prints so `cargo test` reads
+/// the run the way it reads any other.
+///
+/// This is the harness, not libtest: a test that fails ends the process through
+/// `assert!`'s panic (exit 101) and no later test runs, a filter argument is
+/// ignored, and there is no `--list`. Three passing tests — the shape a crate
+/// with unit tests has — run and report exactly as they would under rustc.
+fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
+    let mut tests: Vec<(String, String, bool)> = Vec::new();
+    let mut prefix = Vec::new();
+    collect_tests(items, &mut prefix, &mut tests);
+    // Every test is called through a wrapper written in the test's *own* module:
+    // a `#[test] fn` is private, and a compiler-generated `main` in the crate root
+    // is not the module that may name it. The wrapper is `pub`, so the same call
+    // is legal from the harness.
+    // A chain of `pub` wrappers, one per module from the test's own up to the
+    // root: the deepest calls the test, and each one above it calls the child
+    // below, so no call crosses a privacy boundary the crate would not let a
+    // parent module read.
+    let mut calls: Vec<String> = Vec::new();
+    for (index, (call, _, ignored)) in tests.iter().enumerate() {
+        if *ignored {
+            // `#[ignore]`: libtest does not run it and reports it in the same
+            // summary line; a wrapper that called it would be a test the crate
+            // asked not to run.
+            calls.push(String::new());
+            continue;
+        }
+        let mut segments: Vec<String> = call.split("::").map(str::to_owned).collect();
+        let name = segments.pop().unwrap_or_else(|| call.clone());
+        for depth in (0..=segments.len()).rev() {
+            let body = match depth == segments.len() {
+                true => format!("{name}();"),
+                false => format!("{}::busty_test_harness_{index}_{}();", segments[depth], depth + 1),
+            };
+            let source = format!("pub fn busty_test_harness_{index}_{depth}() {{\n    {body}\n}}\n");
+            let Some(file) = s.sources.add(format!("<test-wrapper-{index}-{depth}>"), source.clone()) else {
+                s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+                return false;
+            };
+            let Some(parsed) = s.frontend.parse_file(file, &source, &mut s.diags) else {
+                return false;
+            };
+            if !insert_items(items, &segments[..depth], parsed.items) {
+                s.diags.error(Code::NOT_BUILT, Span::DUMMY, format!("the module of test `{call}` was not found"));
+                return false;
+            }
+            if depth == 0 {
+                calls.push(format!("busty_test_harness_{index}_0"));
+            }
+        }
+    }
+    // The harness has a name of its own and is made the entry point after
+    // registration: a binary's `main` stays an ordinary function (rustc keeps it
+    // too, so a test may call it), and only the entry differs.
+    let mut source = String::from("fn busty_test_harness_main() {\n");
+    source.push_str(&format!("    println!(\"running {} tests\");\n", tests.len()));
+    let mut ignored = 0usize;
+    for ((_, name, skip), wrapper) in tests.iter().zip(calls.iter()) {
+        if *skip {
+            ignored += 1;
+            source.push_str(&format!("    println!(\"test {name} ... ignored\");\n"));
+            continue;
+        }
+        source.push_str(&format!("    print!(\"test {name} ... \");\n"));
+        source.push_str(&format!("    {wrapper}();\n"));
+        source.push_str("    println!(\"ok\");\n");
+    }
+    source.push_str(&format!(
+        "    println!(\"\\ntest result: ok. {} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out; finished in 0.00s\");\n",
+        tests.len() - ignored
+    ));
+    source.push_str("}\n");
+    let Some(file) = s.sources.add("<test-harness>".to_owned(), source.clone()) else {
+        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
+        return false;
+    };
+    let Some(mut parsed) = s.frontend.parse_file(file, &source, &mut s.diags) else {
+        return false;
+    };
+    // The harness is parsed after the crate has been expanded, so its own
+    // `println!`s are expanded here — this pass is the only expander that will
+    // see them.
+    if !expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags) {
+        return false;
+    }
+    items.extend(parsed.items);
+    true
 }
 
 /// How deep a chain of derives may nest before its fixpoint is treated as

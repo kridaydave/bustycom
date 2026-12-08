@@ -588,6 +588,17 @@ pub mod std {
         }
     }
 
+    pub mod env {
+        /// The value of an environment variable, or the empty string when it is
+        /// not set. rustc's returns `Result<String, VarError>`; this surface has
+        /// neither `String` nor a runtime variant payload, so it borrows the
+        /// process's own bytes. That is what a build script reads `OUT_DIR` and
+        /// `CARGO_CFG_*` through.
+        pub fn var(name: &str) -> &'static str {
+            loop {}
+        }
+    }
+
     pub mod str {
         use crate::std::io::Utf8Error;
         use crate::std::result::Result;
@@ -641,12 +652,13 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         diags.not_built(span, "the prelude's `std` module did not register");
         return false;
     };
-    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod)) = (
+    let (Some(fs), Some(io), Some(str_mod), Some(result_mod), Some(option_mod), Some(env_mod)) = (
         module(std_mod, "fs"),
         module(std_mod, "io"),
         module(std_mod, "str"),
         module(std_mod, "result"),
         module(std_mod, "option"),
+        module(std_mod, "env"),
     ) else {
         diags.not_built(span, "a prelude module did not register");
         return false;
@@ -681,6 +693,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let fs_write = item(fs, "write", false);
     let fs_read_dir = item(fs, "read_dir", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
+    let env_var = item(env_mod, "var", false);
     drop(item);
     if !missing.is_empty() {
         for name in missing {
@@ -719,6 +732,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (fs_write, Intrinsic::FsWrite.code()),
         (fs_read_dir, Intrinsic::FsReadDir.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
+        (env_var, Intrinsic::EnvVar.code()),
     ];
     for (self_def, name, intrinsic) in routines {
         let Some(def) = method(self_def, name) else {

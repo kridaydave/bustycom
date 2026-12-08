@@ -44,8 +44,8 @@ use busty_meta::MetaIndex;
 use busty_span::{FileId, Footprint, Span};
 use busty_store::{
     BuiltinAdt, BuiltinKind,
-    def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, ElemTy, FieldDef, FieldVis, FnSig, ImplRow,
-    Store, StrId, Ty,
+    def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, ElemTy, FieldDef, FieldVis, FloatTy, FnSig,
+    ImplRow, IntTy, Store, StrId, Ty,
     TyData, TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
@@ -53,13 +53,15 @@ use busty_syntax::{
     ParsedFile, ReceiverKind, StructTree, TraitTree, TySrc, UseLeaf, Vis,
 };
 
-/// The dependencies this compilation can name, in `--extern` order. Empty in
-/// every build this compiler can currently do: reading rustc's `.rmeta` is
-/// `busty-meta`'s work and is not built yet, so a crate with a dependency is
-/// refused by the driver rather than resolved against nothing.
+/// The dependencies this compilation can name, in `--extern` order: the name
+/// the build addresses each one by, and its decoded image.
+///
+/// The name is `--extern`'s own, not the image's: `--extern other=libdep.rlib`
+/// renames the crate for this build, exactly as rustc does, and a path resolves
+/// through the name the build wrote.
 #[derive(Default)]
 pub struct Externs {
-    pub crates: Vec<MetaIndex>,
+    pub crates: Vec<(String, MetaIndex)>,
 }
 
 /// One module of the tree. The crate root is [`CRATE_ROOT`]; every other module
@@ -402,6 +404,12 @@ pub struct Resolution {
     /// splices `core` and `std`, so the root recorded here is the spliced module
     /// and the floor adds only the children it does not have.
     pub floor_roots: Vec<(String, ModuleId)>,
+    /// Every def this crate names from a dependency's metadata, and the linker
+    /// symbol the dependency exported it under. The symbol cannot be derived
+    /// here — it was chosen when the dependency was compiled, from that crate's
+    /// own def ids — so the image carries it and this table is the only place
+    /// codegen may read it.
+    pub extern_symbols: Vec<(DefId, String)>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -2098,6 +2106,275 @@ fn push_floor_module(res: &mut Resolution, parent: ModuleId, name: &str) -> Modu
     id
 }
 
+/// Register every `--extern` crate as a module at the crate root, with the
+/// public items its metadata image carries.
+///
+/// The image names each function by its path, its symbol and its signature; this
+/// pass turns each into a def of this crate — a `DefRow`, a [`FnSig`] and a name
+/// in the module tree — so every later phase treats a call to a dependency
+/// exactly like a call to a function declared in another module of this crate.
+/// The one fact that cannot be derived locally is the symbol, which lives in
+/// [`Resolution::extern_symbols`] for codegen to read.
+///
+/// A type the image names but this pass cannot represent is a refusal with the
+/// record quoted: compiling against half an image would resolve a call the
+/// dependency's API does not have.
+fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
+    for (addressed_as, krate) in &externs.crates {
+        // The name the dependent spells. `--extern other=libdep.rlib` renames the
+        // crate, so the image's own name is not the name in scope.
+        let extern_name = match addressed_as.is_empty() {
+            true => krate.name.as_str(),
+            false => addressed_as.as_str(),
+        };
+        if extern_name.is_empty() {
+            diags.error(Code::UNSUPPORTED, Span::DUMMY, "a dependency's metadata names no crate");
+            continue;
+        }
+        // A name the crate root already holds — a module of the same name, or the
+        // shipped `std` — is a conflict the crate's own tree wins; rustc refuses
+        // it, and resolving the dependency under the same name would silently
+        // change what a path means.
+        if res.child(store, CRATE_ROOT, extern_name).is_some()
+            || res.imports_name(CRATE_ROOT, extern_name)
+            || res.floor_root(extern_name).is_some()
+        {
+            diags.error(
+                Code::UNSUPPORTED,
+                Span::DUMMY,
+                format!(
+                    "the dependency `{extern_name}` is named like a module this crate already has, and this build cannot resolve two crates under one name"
+                ),
+            );
+            continue;
+        }
+        let root = push_floor_module(res, CRATE_ROOT, extern_name);
+        res.modules.modules[CRATE_ROOT as usize].children.push(Child {
+            name: store.intern_str(extern_name),
+            module: root,
+            vis: Vis::Public,
+            imported: false,
+        });
+        // The ADTs first, as defs, because a function's signature may name one and
+        // a field's type may name another. The rows are filled in after every def
+        // exists, so the order the image lists them in does not matter.
+        let mut adts: HashMap<String, DefId> = HashMap::new();
+        for structure in &krate.structs {
+            let Some((module_path, name)) = split_item_path(&structure.path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{}` names an item path with no item: `{}`", krate.name, structure.path),
+                );
+                continue;
+            };
+            let module = ensure_extern_modules(store, res, root, &module_path);
+            let name: &str = name;
+            let kind = match structure.kind {
+                busty_meta::MetaKind::Struct => def_kind::STRUCT,
+                busty_meta::MetaKind::Enum => def_kind::ENUM,
+            };
+            let def = push_extern_def(store, name, kind);
+            res.places.push((def, module));
+            res.modules.modules[module as usize].types.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+            });
+            adts.insert(structure.path.clone(), def);
+            res.adts.push((
+                def,
+                AdtDef {
+                    name: name.to_owned(),
+                    kind: match structure.kind {
+                        busty_meta::MetaKind::Struct => AdtKind::Struct,
+                        busty_meta::MetaKind::Enum => AdtKind::Enum,
+                    },
+                    variants: Vec::new(),
+                },
+            ));
+        }
+        for structure in &krate.structs {
+            let Some(def) = adts.get(&structure.path).copied() else { continue };
+            let mut variants: Vec<VariantDef> = Vec::new();
+            for variant in &structure.variants {
+                let mut fields: Vec<FieldDef> = Vec::new();
+                let mut failed = None;
+                for field in &variant.fields {
+                    match resolve_meta_ty(&field.ty, &adts) {
+                        Some(ty) => fields.push(FieldDef {
+                            name: match structure.kind {
+                                busty_meta::MetaKind::Struct if !variant.tuple => Some(field.name.clone()),
+                                busty_meta::MetaKind::Struct => None,
+                                busty_meta::MetaKind::Enum => match variant.tuple {
+                                    true => None,
+                                    false => Some(field.name.clone()),
+                                },
+                            },
+                            ty,
+                            span: Span::DUMMY,
+                            vis: match field.public {
+                                true => FieldVis::Public,
+                                false => FieldVis::Private,
+                            },
+                        }),
+                        None => {
+                            failed = Some(field.name.clone());
+                            break;
+                        }
+                    }
+                }
+                if let Some(field) = failed {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}` a field `{field}` whose type this build cannot represent",
+                            krate.name, structure.path
+                        ),
+                    );
+                    continue;
+                }
+                variants.push(VariantDef {
+                    name: variant.name.clone(),
+                    fields,
+                    tuple: variant.tuple,
+                    named: variant.named,
+                });
+            }
+            let kind = match structure.kind {
+                busty_meta::MetaKind::Struct => AdtKind::Struct,
+                busty_meta::MetaKind::Enum => AdtKind::Enum,
+            };
+            let adt = AdtDef { name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(), kind, variants };
+            if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
+                res.unit_structs.push(def);
+            }
+            res.set_adt(def, adt);
+        }
+        for function in &krate.fns {
+            let Some((module_path, name)) = split_item_path(&function.path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{}` names a function path with no name: `{}`", krate.name, function.path),
+                );
+                continue;
+            };
+            let mut params = Vec::with_capacity(function.params.len());
+            let mut failed = None;
+            for param in &function.params {
+                match resolve_meta_ty(param, &adts) {
+                    Some(ty) => params.push(ty),
+                    None => {
+                        failed = Some(param.encode());
+                        break;
+                    }
+                }
+            }
+            let ret = resolve_meta_ty(&function.ret, &adts);
+            if failed.is_some() || ret.is_none() {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}` a signature this build cannot represent: `{}`",
+                        krate.name,
+                        function.path,
+                        failed.unwrap_or_else(|| function.ret.encode())
+                    ),
+                );
+                continue;
+            }
+            let module = ensure_extern_modules(store, res, root, &module_path);
+            let name: &str = name;
+            let def = push_extern_def(store, name, def_kind::FN);
+            res.places.push((def, module));
+            res.modules.modules[module as usize].values.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+            });
+            res.sigs.push((def, FnSig { params, ret: ret.unwrap() }));
+            res.extern_symbols.push((def, function.symbol.clone()));
+        }
+    }
+}
+
+/// A path in an image split into the module segments before the item and the
+/// item's own name. `a::b::f` is `(["a", "b"], "f")`; a bare `f` is `([], "f")`.
+fn split_item_path(path: &str) -> Option<(Vec<String>, &str)> {
+    if path.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = path.split("::").collect();
+    let (name, modules) = segments.split_last()?;
+    if name.is_empty() || modules.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    Some((modules.iter().map(|segment| (*segment).to_owned()).collect(), name))
+}
+
+/// Walk (and create) the module chain `segments` under `root`.
+fn ensure_extern_modules(
+    store: &mut Store,
+    res: &mut Resolution,
+    root: ModuleId,
+    segments: &[String],
+) -> ModuleId {
+    let mut module = root;
+    for segment in segments {
+        module = match res.child(store, module, segment) {
+            Some(child) => child.module,
+            None => {
+                let child = push_floor_module(res, module, segment);
+                res.modules.modules[module as usize].children.push(Child {
+                    name: store.intern_str(segment),
+                    module: child,
+                    vis: Vis::Public,
+                    imported: false,
+                });
+                child
+            }
+        };
+    }
+    module
+}
+
+fn push_extern_def(store: &mut Store, name: &str, kind: u8) -> DefId {
+    let def = store.defs.len() as DefId;
+    let name = store.intern_str(name);
+    store.defs.push(DefRow { span_lo: 0, file: busty_span::FileId::DUMMY, name, kind, sig: 0, parent: 0 });
+    def
+}
+
+/// One image type as a local type. `None` is a type this build cannot represent.
+fn resolve_meta_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<Ty> {
+    use busty_meta::MetaTy;
+    match ty {
+        MetaTy::Unit => Some(Ty::Unit),
+        MetaTy::Bool => Some(Ty::Bool),
+        MetaTy::Char => Some(Ty::Char),
+        MetaTy::Str => Some(Ty::Str),
+        MetaTy::Primitive(name) => match IntTy::from_name(name) {
+            Some(int) => Some(Ty::Int(int)),
+            None => FloatTy::from_name(name).map(Ty::Float),
+        },
+        MetaTy::Adt(path) => adts.get(path).copied().map(Ty::Adt),
+        MetaTy::Ref { path, mutable } => adts.get(path).copied().map(|def| Ty::Ref { def, mutable: *mutable }),
+        MetaTy::Slice { elem, mutable } => Some(Ty::Slice { elem: resolve_elem_ty(elem, adts)?, mutable: *mutable }),
+        MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(elem, adts)?, len: *len }),
+        MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(elem, adts)? }),
+        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(elem, adts)? }),
+    }
+}
+
+fn resolve_elem_ty(ty: &busty_meta::MetaTy, adts: &HashMap<String, DefId>) -> Option<ElemTy> {
+    ElemTy::of(resolve_meta_ty(ty, adts)?)
+}
+
 fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
     let written: Vec<(ModuleId, Vis, UseLeaf)> = res
         .modules
@@ -2769,9 +3046,13 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         "track_caller" => Verdict::Ignored("this build's panics carry no caller location"),
         // Diagnostic-only annotations.
         "deprecated" | "must_use" | "diagnostic" => Verdict::Ignored("this build emits no lint or use-site warning"),
-        // Test metadata: a test harness is not part of this build, and rustc
-        // ignores a `#[test]` function in a build that does not run one.
-        "test" | "bench" | "ignore" | "should_panic" => Verdict::Ignored("this build compiles no test harness"),
+        // Test metadata. `#[test]` and `#[ignore]` are honoured: the `--test`
+        // build finds the functions they mark and runs the ones not ignored, and
+        // an ordinary build keeps the function as rustc does. `#[should_panic]`
+        // is not: this build has no unwinding, so a test that must panic fails.
+        "test" | "ignore" => Verdict::Honoured,
+        "should_panic" => Verdict::Ignored("this build has no unwinding, so a test that must panic fails"),
+        "bench" => Verdict::Ignored("this build runs no benchmarks"),
         // A crate-export annotation: one crate is compiled, and nothing outside it
         // reads the attribute.
         "macro_export" | "automatically_derived" | "non_exhaustive" | "doc"
@@ -2936,14 +3217,8 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         building: Vec::new(),
         infinite: None,
         builtin: Builtins::default(),
+        extern_symbols: Vec::new(),
     };
-    if !externs.crates.is_empty() {
-        diags.error(
-            Code::UNSUPPORTED,
-            Span::DUMMY,
-            "resolving against a dependency's metadata is not implemented in this build",
-        );
-    }
     // Lowering creates one def per item, in item order, before this pass runs. The
     // two lists are walked together so a signature is always attached to the def
     // its own item produced; a length mismatch is this compiler's own bug and says
@@ -2986,6 +3261,11 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     // than standing beside it. Before the imports, because a `use core::…` is what
     // reads it.
     register_floor(store, &mut res);
+    // 1b. The `--extern` crates: each one a module at the crate root with the
+    //     public items its metadata image carries, registered as defs this crate
+    //     can name. Before the imports, so `use dep::add;` resolves, and after
+    //     the floor, so a dependency named `std` cannot shadow the shipped one.
+    register_externs(store, &mut res, externs, diags);
     // Should be for (def,module) in impls for the module of each impl too
     // 2. The imports, now that every module and item exists. A `use` is resolved
     //    against the tree and written into the importing module's own namespaces.

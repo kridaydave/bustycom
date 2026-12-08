@@ -85,6 +85,10 @@ pub struct CodegenItem<'a> {
     /// Every type's `Drop::drop` method, keyed by the ADT def: the body drop glue
     /// calls before it releases a value's fields.
     pub drops: &'a [(DefId, DefId)],
+    /// The defs this crate names from a dependency, and the symbol that
+    /// dependency exported each under. A symbol cannot be derived here: it was
+    /// chosen when the dependency was compiled, from that crate's own def ids.
+    pub externs: &'a [(DefId, String)],
 }
 
 impl<'a> CodegenItem<'a> {
@@ -96,6 +100,12 @@ impl<'a> CodegenItem<'a> {
     /// What standard library type a def is, if it is one.
     fn builtin_kind(&self, def: DefId) -> Option<busty_store::BuiltinKind> {
         self.builtin.iter().find(|row| row.def == def).map(|row| row.kind)
+    }
+
+    /// The linker symbol for a def, spelled with the *item's* prefix: what an
+    /// address taken here is spelled with.
+    fn symbol_at(&self, def: DefId) -> String {
+        symbol_of_with(self.prefix, self.externs, def)
     }
 
     fn layout(&self, def: DefId) -> Option<&AdtLayout> {
@@ -314,6 +324,16 @@ pub fn item_symbol(prefix: &str, def: DefId) -> String {
 /// crosses to another type with a call.
 pub fn glue_symbol(prefix: &str, def: DefId) -> String {
     format!("{prefix}.glue_{def}")
+}
+
+/// The linker symbol for a def, preferring the dependency's own spelling for a
+/// def that came from another crate's metadata. That symbol was chosen when the
+/// dependency was compiled, from *its* def ids, so it cannot be derived here.
+fn symbol_of_with(prefix: &str, externs: &[(DefId, String)], def: DefId) -> String {
+    match externs.iter().find(|(id, _)| *id == def) {
+        Some((_, symbol)) => symbol.clone(),
+        None => item_symbol(prefix, def),
+    }
 }
 
 /// One `LLVMContext` per item is what the fresh-context arm measures, and the
@@ -693,7 +713,7 @@ impl LlvmBackend {
                         declares.push_str(&format!(
                             "declare {} @{}({})\n",
                             item.llvm(sig.ret),
-                            item_symbol(&self.prefix, *def),
+                            symbol_of_with(&self.prefix, item.externs, *def),
                             params.join(", ")
                         ));
                     }
@@ -797,7 +817,7 @@ impl LlvmBackend {
             declares.push_str(&format!(
                 "declare {} @{}({})\n",
                 item.llvm(sig.ret),
-                item_symbol(item.prefix, def),
+                symbol_of_with(item.prefix, item.externs, def),
                 params.join(", ")
             ));
         }
@@ -1782,7 +1802,8 @@ impl LlvmBackend {
                                 | Intrinsic::StrFromUtf8
                                 | Intrinsic::OsErrorKind
                                 | Intrinsic::ErrorKindOf
-                                | Intrinsic::Utf8ValidUpTo),
+                                | Intrinsic::Utf8ValidUpTo
+                            | Intrinsic::EnvVar),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
@@ -1859,7 +1880,7 @@ impl LlvmBackend {
                                     let param_ty = sig.params.get(position).copied().unwrap_or(Ty::Unit);
                                     rendered.push(format!("{} {value}", item.llvm(param_ty)));
                                 }
-                                let callee_symbol = item_symbol(&self.prefix, *def);
+                                let callee_symbol = symbol_of_with(&self.prefix, item.externs, *def);
                                 let ret = item.llvm(sig.ret);
                                 // A call that returns `void` has no result, and LLVM
                                 // refuses a name on it: `%t0 = call void @f()` is the
@@ -3037,7 +3058,7 @@ pub(crate) fn value_of(
         }
         // A function item is its own address: taking it needs no load and no
         // copy, which is why `let f = helper;` has nothing to move.
-        Operand::FnAddr(def) => Ok((format!("@{}", item_symbol(item.prefix, *def)), Ty::FnItem(*def))),
+        Operand::FnAddr(def) => Ok((format!("@{}", item.symbol_at(*def)), Ty::FnItem(*def))),
         Operand::Copy(Local(index)) => {
             let ty = item.mir.locals.get(*index as usize).copied().unwrap_or(Ty::Unit);
             // `()`, `!` and a zero-sized struct have no LLVM type: a load of one
@@ -3332,6 +3353,7 @@ fn libc_declaration(name: &str) -> &'static str {
         "readdir" => "declare ptr @readdir(ptr noundef)\n",
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
         "exit" => "declare void @exit(i32)\n",
+        "getenv" => "declare ptr @getenv(ptr noundef)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
         _ => "",
     }
@@ -3987,6 +4009,7 @@ mod tests {
             intrinsics: &[],
             builtin: &[],
             drops: &[],
+            externs: &[],
         }
     }
 
@@ -4074,7 +4097,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("@.str.0 = private unnamed_addr constant [7 x i8] c\"hello\\0A\\00\""), "{text}");
         assert!(text.contains("declare i32 @printf(ptr noundef, ...)"), "{text}");
@@ -4093,7 +4116,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: &[], layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -4114,7 +4137,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs = vec![(7u32, FnSig { params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })];
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: &[], closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -4142,7 +4165,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[] };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &[], layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], prefix: "busty_", intrinsics: &[], builtin: &[], drops: &[], externs: &[] };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
