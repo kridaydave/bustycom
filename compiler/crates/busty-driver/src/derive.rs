@@ -29,7 +29,7 @@
 //! names the derive and the reason rather than the absence of a proc-macro crate.
 
 use busty_diag::Code;
-use busty_syntax::{Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc};
+use busty_syntax::{ArrayLen, Derive, EnumTree, FieldTree, FieldsStyle, GenericsTree, StructTree, TySrc};
 
 /// One derive this compiler generates itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,7 +291,10 @@ fn container_of(ty: &TySrc) -> Option<Container<'_>> {
             ("Box", [inner]) => Some(Container::Boxed(inner)),
             _ => None,
         },
-        TySrc::Array { elem, len } => Some(Container::Array(elem, *len)),
+        // A length this build can only name through an associated const is not a
+        // number a derive can walk to.
+        TySrc::Array { elem, len: ArrayLen::Lit(len) } => Some(Container::Array(elem, *len)),
+        TySrc::Array { .. } => None,
         _ => None,
     }
 }
