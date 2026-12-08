@@ -5896,10 +5896,18 @@ fn finalize_body(
         reported: Vec::new(),
         refused_instances: Vec::new(),
         pending_instances: Vec::new(),
+        reported_size: false,
         span: Span::DUMMY,
     };
     for local in &mut body.locals {
         local.ty = ctx.resolve(local.ty);
+        if let Some(def) = ctx.pending_instances.first().copied() {
+            // The binding is where the type is written or settled, so it is the
+            // line the refusal names.
+            let elements = laid_out_shape(ctx.res, Ty::Adt(def));
+            ctx.pending_instances.clear();
+            ctx.report_instance(local.span, elements);
+        }
     }
     for param in &mut body.sig.params {
         *param = ctx.resolve(*param);
@@ -5907,12 +5915,6 @@ fn finalize_body(
     body.sig.ret = ctx.resolve(body.sig.ret);
     ctx.block(&mut body.block);
     body.ty = ctx.resolve(body.ty);
-    if let Some(def) = ctx.pending_instances.first().copied() {
-        // Nothing in the body produced the value, so there is no line to name: the
-        // refusal still happens rather than leaving the type for `llc`.
-        let elements = laid_out_shape(ctx.res, Ty::Adt(def));
-        ctx.report_instance(elements);
-    }
     ctx.ok
 }
 
@@ -5932,6 +5934,8 @@ struct Finalize<'a> {
     /// span of their own: they are reported at the first expression that carries
     /// one, so the refusal names a line.
     pending_instances: Vec<DefId>,
+    /// Whether this body has already been refused for an instance's size.
+    reported_size: bool,
     /// The expression being walked, which is the span a materialisation that
     /// cannot be built is reported at.
     span: Span,
@@ -5959,18 +5963,20 @@ struct Finalize<'a> {
 }
 
 impl Finalize<'_> {
-    /// One `BUSTY002` for an instance too large to lay out, at the line the walk
-    /// has reached.
-    fn report_instance(&mut self, elements: u64) {
+    /// One `BUSTY002` for an instance too large to lay out, at the line that wrote
+    /// it. One per body: a value that nests two instances is one fact about what
+    /// the backend lays out, and a reader is owed one place to start.
+    fn report_instance(&mut self, span: Span, elements: u64) {
         refusal(
             self.diags,
-            self.span,
+            span,
             &format!(
                 "a constructed instance holding {elements} elements in total (more than the {} this backend lays out)",
                 busty_store::MAX_ARRAY_LEN
             ),
         );
         self.ok = false;
+        self.reported_size = true;
     }
 
     fn representative(&self, ty: Ty) -> Ty {
@@ -6037,20 +6043,14 @@ impl Finalize<'_> {
                         // constructed one is measured: `Pair { a: [0; 40000], b: [1;
                         // 40000] }` writes no type, and `E::V([..], [..])` writes only
                         // its payloads.
-                        let elements = laid_out_shape(self.res, Ty::Adt(clone));
-                        if elements > busty_store::MAX_ARRAY_LEN {
-                            if self.span == Span::DUMMY {
-                                // A binding's type is settled before the body is
-                                // walked, so this visit has no line to name: the
-                                // refusal waits for the expression that has one.
-                                if !self.pending_instances.contains(&clone) {
-                                    self.pending_instances.push(clone);
-                                }
-                            } else if !self.refused_instances.contains(&clone) {
-                                self.refused_instances.push(clone);
-                                self.report_instance(elements);
-                                return Ty::Adt(clone);
-                            }
+                        if !self.reported_size && laid_out_shape(self.res, Ty::Adt(clone)) > busty_store::MAX_ARRAY_LEN
+                            && !self.pending_instances.contains(&clone)
+                        {
+                            // The refusal needs the line that wrote the type, and a
+                            // type can be resolved before the walk owns a span, so
+                            // the instance is queued and reported by whoever knows
+                            // where it is.
+                            self.pending_instances.push(clone);
                         }
                         Ty::Adt(clone)
                     }
@@ -6371,22 +6371,13 @@ impl Finalize<'_> {
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
         expr.ty = self.resolve(expr.ty);
-        // An oversized instance settled while a binding's type was resolved is
-        // reported where the body *puts* a value of it, not at whichever expression
-        // the walk happened to reach first.
-        if !self.pending_instances.is_empty()
-            && self.span != Span::DUMMY
-            && laid_out_shape(self.res, expr.ty) > busty_store::MAX_ARRAY_LEN
-        {
-            let mut pending = std::mem::take(&mut self.pending_instances);
-            for def in pending.drain(..) {
-                if self.refused_instances.contains(&def) {
-                    continue;
-                }
-                self.refused_instances.push(def);
-                let elements = laid_out_shape(self.res, Ty::Adt(def));
-                self.report_instance(elements);
-                break;
+        if !self.reported_size && self.span != Span::DUMMY {
+            // A value the body builds or passes is refused here, with its own
+            // count at its own line, when no binding already carried it.
+            let elements = laid_out_shape(self.res, expr.ty);
+            if elements > busty_store::MAX_ARRAY_LEN {
+                self.pending_instances.clear();
+                self.report_instance(self.span, elements);
             }
         }
         match &mut expr.kind {

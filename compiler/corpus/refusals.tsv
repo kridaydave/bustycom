@@ -126,3 +126,5 @@ type_arg_too_long.rs	BUSTY002	an instance holding
 type_arg_annotation_too_long.rs	BUSTY002	an instance holding
 inferred_instance_too_long.rs	BUSTY002	a constructed instance holding
 enum_variant_too_long.rs	BUSTY002	a constructed instance holding
+instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
+nested_instance_too_long.rs	BUSTY002	a constructed instance holding

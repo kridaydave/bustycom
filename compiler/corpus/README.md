@@ -164,7 +164,12 @@ because they are runtime behaviour this layer deliberately does not implement:
   `refusals/type_arg_annotation_too_long.rs` for the same type written as a body
   annotation), and a construction whose arguments inference settles
   (`refusals/inferred_instance_too_long.rs` and
-  `refusals/enum_variant_too_long.rs`, where no type is written at all). What a
+  `refusals/enum_variant_too_long.rs`, where no type is written at all). A value
+  that is a temporary is refused where it was built
+  (`refusals/instance_temporary_too_long.rs`), and a value that nests two
+  instances is one diagnostic at the line that built it
+  (`refusals/nested_instance_too_long.rs`), because one over-long type is one
+  thing to fix and the reader is owed one place to start. What a
   *literal* pays and the others do not is the front end's cost on a very long single
   line, which is this build's and not the bound's: a 4096-element literal on one line
   takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
