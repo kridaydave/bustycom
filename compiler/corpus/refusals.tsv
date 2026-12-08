@@ -164,3 +164,4 @@ hashmap_array_move.rs	BUSTY002	reading an element that owns something out of an 
 hashmap_frozen_walk.rs	E0502	cannot borrow `m` as mutable
 hashmap_struct_key.rs	BUSTY002	keyed by `Point`
 hashmap_in_vec.rs	BUSTY002	a vector of a type that owns a buffer
+hashmap_owned_value.rs	BUSTY002	a value that owns a buffer

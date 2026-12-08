@@ -1448,9 +1448,10 @@ impl Drop for Scratch {
 /// Compile `hashmap_runtime.c` and answer the object the link wants.
 fn compile_map_runtime() -> Result<MapRuntime, String> {
     // A C compiler, not the linker the crate names: `-C linker=ld` is a choice
-    // about linking, and `ld -c` is not a compile. `CC` is a command line, as every
-    // build system that sets it means (`ccache cc`, `zig cc`), so its words are the
-    // program and its arguments.
+    // about linking, and `ld -c` is not a compile. `CC` is read as words — the
+    // program, then its arguments — which covers `ccache cc` and `zig cc`; it is
+    // split on whitespace rather than by a shell, so a value with quotes or a
+    // compiler path containing spaces is not one this build honours.
     let named = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
     let mut words: Vec<String> = named.split_whitespace().map(str::to_owned).collect();
     let program = match words.is_empty() {
@@ -1465,8 +1466,10 @@ fn compile_map_runtime() -> Result<MapRuntime, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("busty-map-{}-{nth}", std::process::id()));
-    let scratch = Scratch { dir: dir.clone() };
     std::fs::create_dir(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    // Armed only once the directory is this link's: a `create_dir` that refused
+    // because the path exists must not hand the guard a path to delete.
+    let scratch = Scratch { dir: dir.clone() };
     let source = dir.join("hashmap_runtime.c");
     let object = dir.join("hashmap_runtime.o");
     std::fs::write(&source, MAP_RUNTIME).map_err(|e| format!("could not write {}: {e}", source.display()))?;

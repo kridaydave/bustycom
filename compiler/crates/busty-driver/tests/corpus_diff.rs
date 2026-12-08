@@ -211,7 +211,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     // construct the table no longer says it refuses. It falls only when a construct
     // moves to `src/bin` — `cast.rs` and `reference_type.rs` did, as the two
     // programs above them in that directory now show the surface they exercised.
-    assert_eq!(entries.len(), 158, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 159, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();

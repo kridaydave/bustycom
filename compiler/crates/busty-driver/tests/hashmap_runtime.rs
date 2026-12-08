@@ -28,8 +28,16 @@ fn the_table_passes_its_own_test() {
     let source = dir.join("hashmap_runtime.c");
     std::fs::write(&source, include_str!("../src/hashmap_runtime.c")).expect("the runtime is written out");
     let binary = dir.join("map_test");
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    // The same reading of `CC` the driver uses: a command line, so `ccache cc`
+    // stands where `cc` does here too.
+    let named = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let mut words: Vec<String> = named.split_whitespace().map(str::to_owned).collect();
+    let cc = match words.is_empty() {
+        true => "cc".to_owned(),
+        false => words.remove(0),
+    };
     let built = Command::new(&cc)
+        .args(&words)
         .arg("-O1")
         .arg("-Wall")
         .arg("-Wextra")
@@ -44,18 +52,18 @@ fn the_table_passes_its_own_test() {
         "{cc} refused the map runtime: {}",
         String::from_utf8_lossy(&built.stderr)
     );
-    // The body says `-Wall -Wextra` is clean, so the flags are here and the warning
-    // is the assertion: a file that starts warning has been edited by someone who
-    // has not read this test.
+    let ran = Command::new(&binary).output().expect("the table's own test runs");
+    let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+    assert!(ran.status.success(), "the table's own test failed:\n{stdout}");
+    assert_eq!(stdout, "ok", "the table's own test printed `{stdout}`");
+    // Last, so a host `cc` that starts warning cannot take the algorithm's check red
+    // with it: the semantic assertions run first, and this one says the file is
+    // warning-free under the flags the body claims.
     assert!(
         built.stderr.is_empty(),
         "{cc} warned about the map runtime: {}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let ran = Command::new(&binary).output().expect("the table's own test runs");
-    let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
-    assert!(ran.status.success(), "the table's own test failed:\n{stdout}");
-    assert_eq!(stdout, "ok", "the table's own test printed `{stdout}`");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

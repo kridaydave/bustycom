@@ -125,6 +125,9 @@ fn a_library_that_uses_a_map_links_into_a_binary_that_does_not() {
     assert!(from_ours.status.success(), "this compiler's binary did not exit cleanly");
 
     // The link's own scratch is taken back: this is the claim, not an observation.
+    // It gates the location and the guard together — a scratch directory left beside
+    // the object fails it, and so would one written somewhere this `TMPDIR` never
+    // sees, which is why the guard itself is the driver's code and not this test's.
     let left: Vec<String> = std::fs::read_dir(&ours.tmp)
         .expect("this build's temp root")
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))

@@ -91,9 +91,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   (`refusals/hashmap_struct_key.rs`, which carries `BUSTY002`: rustc accepts the
   map and refuses the first `insert` with `E0599`, so this is a missing feature and
   not a construct both compilers refuse): integers, `bool`, `char` and `&str` are
-  the keys, and a struct, a float or a `String` key is rustc's `K: Hash + Eq`
-  obligation answered with `BUSTY002` rather than a table that hashes struct
-  padding. `iter()` answers
+  the keys, and a struct, a float or a `String` key is refused with `BUSTY002`
+  rather than a table that hashes bytes this rule does not describe. rustc accepts a
+  `String` or a float key outright, and refuses a struct key without a `Hash` impl
+  only at the first `insert` (`E0599`), so all three are missing features here,
+  named rather than hidden. `iter()` answers
   a borrow of the map — there is no `Iter` type here — and a `for` loop over a
   map binds the key as `&K` (`&str` for a `&str` key, not rustc's `&&str`) and the
   value as `&V`. `get_mut`, `or_insert` and `Value`-style mutation hold a raw

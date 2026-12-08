@@ -4749,8 +4749,9 @@ impl<'a> Checker<'a> {
     /// an ADT: an array's length times whatever its element holds, an ADT's fields
     /// summed. `llc` builds one node per element of the whole type, so `[P; 2]`
     /// with a 40000-element field in `P` is 80000 and not 2.
-    /// Whether a struct or an enum holds a vector anywhere inside it: through a
-    /// field directly, or through a field of a struct that does.
+    /// Whether a struct or an enum owns a buffer anywhere inside it — a vector, an
+    /// `Option`, or a map's table — through a field directly, or through a field of
+    /// a struct that does.
     fn adt_owns_a_buffer(&self, def: DefId) -> bool {
         self.adt_owns_a_buffer_at(def, 0)
     }
@@ -7910,6 +7911,22 @@ impl<'a> Checker<'a> {
                 span,
                 &format!(
                     "a `HashMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)",
+                    self.shown(value)
+                ),
+            );
+            return Some(Err(()));
+        }
+        // A value that owns a buffer needs element glue to give it back, and the
+        // map's free walks the table's blocks and nothing inside them: accepting
+        // the shape would leak one buffer per entry alive at drop. A vector value is
+        // refused above for the same reason, and a struct holding one is refused
+        // here.
+        if matches!(self.representative(value), Ty::Adt(def) if self.adt_owns_a_buffer(def)) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `HashMap` of `{}` values (a value that owns a buffer needs element glue this build does not have)",
                     self.shown(value)
                 ),
             );

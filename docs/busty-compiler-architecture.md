@@ -323,10 +323,11 @@ cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
   quarters counting tombstones, and FNV-1a over the key's bytes — the value's own
   width for a scalar, the string's content for a `&str`. The driver compiles it
   with a C compiler named by `$CC` (default `cc`; its words are the program and its
-  arguments, so `CC="ccache cc"` works), and links it into **every** binary
+  arguments, so `CC="ccache cc"` works — no shell quoting, so a compiler path with
+  spaces is not one it honours), and links it into **every** binary
   — not only one that names a map, because a library crate that uses one archives
   calls the final link cannot see through an archive's symbol table. So every
-  binary link pays one `cc -c -O2 -fPIC` of this file; the PR body carries the
+  binary link pays one `$CC -c -O2 -fPIC` of this file; the PR body carries the
   device measurement of that compile, which this page does not re-derive, and a
   library link is an `ar` and pays nothing. That is a toolchain requirement beside
   the linker, not the linker itself: `-C linker` names the driver the final link is
