@@ -202,6 +202,7 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         loops: Vec::new(),
         scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
         moved: vec![false; checked.locals.len()],
+        pending_drops: Vec::new(),
     };
     let value = builder.lower_scoped_block(&checked.block, None, false).ok().flatten();
     if builder.open {
@@ -281,6 +282,13 @@ struct Builder<'a> {
     /// dropping twice. That is the safe direction, and it is named in the
     /// divergence list.
     moved: Vec<bool>,
+    /// Temporaries whose value has to be released at the end of the statement
+    /// that created them, newest last. rustc's temporary scope for an expression
+    /// inside a statement is the whole statement, so the drop cannot be emitted
+    /// where the value is read: `println!("{}", H { .. }.k)` prints before the
+    /// base's glue runs. The queue is flushed at every point a statement ends and
+    /// at every early exit, newest first.
+    pending_drops: Vec<Local>,
 }
 
 impl Builder<'_> {
@@ -351,6 +359,7 @@ impl Builder<'_> {
                 TStmt::Let { local, init } => {
                     let value = self.lower_expr(init)?;
                     self.assign(Local(*local), Rvalue::Use(value));
+                    self.flush_temporaries();
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.locals.push(Local(*local));
                     }
@@ -364,8 +373,9 @@ impl Builder<'_> {
                     if owns_something(expr.ty) {
                         let temp = self.temp(expr.ty);
                         self.assign(temp, Rvalue::Use(value));
-                        self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                        self.pending_drops.push(temp);
                     }
+                    self.flush_temporaries();
                 }
             }
         }
@@ -379,6 +389,7 @@ impl Builder<'_> {
                 Some(self.lower_expr(tail)?)
             }
         };
+        self.flush_temporaries();
         if let (Some(dest), Some(value)) = (dest, value) {
             self.assign(dest, Rvalue::Use(value));
         }
@@ -391,6 +402,7 @@ impl Builder<'_> {
     /// The end of a scope: every local it declared that still owns its value is
     /// dropped, newest first.
     fn drop_scope(&mut self) {
+        self.flush_temporaries();
         let Some(scope) = self.scopes.pop() else { return };
         for local in scope.locals.into_iter().rev() {
             self.drop_local(local);
@@ -410,11 +422,29 @@ impl Builder<'_> {
         }
     }
 
+    /// The end of a statement: everything it created and did not hand on is
+    /// released, newest first, which is rustc's order for temporaries in one
+    /// statement.
+    fn flush_temporaries(&mut self) {
+        while let Some(local) = self.pending_drops.pop() {
+            let owns = self
+                .mir
+                .locals
+                .get(local.0 as usize)
+                .copied()
+                .is_some_and(owns_something);
+            if owns {
+                self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+            }
+        }
+    }
+
     /// What an early exit leaves behind: every scope opened inside the loop (for
     /// a `break`/`continue`) or the whole function (for a `return`). The scopes
     /// stay on the stack — the blocks lexically inside them keep lowering — and
     /// their drops are emitted here, at the exit.
     fn drop_down_to(&mut self, depth: usize) {
+        self.flush_temporaries();
         for index in (depth..self.scopes.len()).rev() {
             let Some(scope) = self.scopes.get(index) else { continue };
             let locals = scope.locals.clone();
@@ -566,7 +596,7 @@ impl Builder<'_> {
                 // fields, or the allocation a box points at) is released here,
                 // at the end of the read's own temporary's life.
                 if owns_something(base.ty) {
-                    self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                    self.pending_drops.push(temp);
                 }
                 Ok(Operand::Copy(dest))
             }
