@@ -14,7 +14,11 @@
 //! - **A field is operated on the way rustc's expansion operates on it**, in
 //!   declaration order — so `Ord` compares the second field only when the first
 //!   is equal, and `Debug` writes `S { a: 1, b: "x" }`, `S(1)` and `S` as rustc
-//!   does.
+//!   does. A container field (`Vec<T>`, `Option<T>`, `Box<T>`, `[T; N]`) is
+//!   walked *element by element*, because a copy of a vector's three words under
+//!   a `clone` would be two owners of one buffer, and rustc's expansion clones
+//!   the elements; the element's own trait impl is what runs, so a `Vec<T>` whose
+//!   `T` does not implement the trait is rustc's `E0277` rather than a claim.
 //! - **A shape this build cannot honour is refused by name**, with the code rustc
 //!   uses when rustc refuses it too (`E0204` for a field that is not `Copy`,
 //!   `E0277` for one that is not `Eq`) and `BUSTY002` when rustc would accept the
@@ -242,32 +246,6 @@ fn copied(ty: &TySrc) -> bool {
     }
 }
 
-/// Whether `{:?}` on this type is an answer this build's formatter writes. The
-/// leaves are integers, `bool`, `char`, a `&str`, this build's `String` and a type
-/// with its own `Debug` impl; a `Vec`, an `Option` and a `Box` are not among them,
-/// and a derive over one would be an impl that does not compile.
-fn debuggable(ty: &TySrc) -> bool {
-    match ty {
-        TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str => true,
-        // A reference is printed as the value it points at, which this build
-        // prints for a `&str` (quoted and escaped) and for a reference to a type
-        // that has a `Debug` impl of its own.
-        TySrc::Ref { .. } => true,
-        TySrc::Slice { .. } => false,
-        TySrc::Ptr { .. } | TySrc::Fn { .. } | TySrc::Array { .. } => false,
-        TySrc::Named(_) | TySrc::Path(_) => true,
-        TySrc::App { name, .. } => matches!(name.as_str(), "String"),
-        // A trait object is written through its vtable, and the floor's formatter
-        // has no `Debug` entry point to dispatch: refused by name rather than
-        // written as an impl the `{:?}` cannot reach.
-        TySrc::Dyn(_) => false,
-        // A projection is a type this build knows nothing about until an
-        // instantiation names its binding, and a derive is written once.
-        TySrc::Qualified { .. } => false,
-        TySrc::Unsupported(_) => false,
-    }
-}
-
 /// Whether the written type is this build's `String`, under any of the paths a
 /// crate spells it with.
 fn is_string(ty: &TySrc) -> bool {
@@ -282,6 +260,67 @@ fn is_string(ty: &TySrc) -> bool {
 fn is_vec(ty: &TySrc) -> bool {
     matches!(ty, TySrc::App { name, .. } if name == "Vec")
         || matches!(ty, TySrc::Path(segments) if segments.last().is_some_and(|segment| segment == "Vec"))
+}
+
+/// A field whose type holds other values, which is what a derive steps *into*
+/// rather than operating on as a leaf: `Vec<T>`, `Option<T>`, `Box<T>` and
+/// `[T; N]`. rustc's expansion operates on each element of one, so the derives
+/// here do the same — an element's own `clone`, `{:?}`, `==`, `hash` or order,
+/// never a copy of the container's words.
+enum Container<'a> {
+    Vec(&'a TySrc),
+    Option(&'a TySrc),
+    Boxed(&'a TySrc),
+    Array(&'a TySrc, u64),
+}
+
+impl<'a> Container<'a> {
+    fn inner(&self) -> &'a TySrc {
+        match self {
+            Container::Vec(inner) | Container::Option(inner) | Container::Boxed(inner) | Container::Array(inner, _) => inner,
+        }
+    }
+}
+
+/// The container a written type is, when it is one.
+fn container_of(ty: &TySrc) -> Option<Container<'_>> {
+    match ty {
+        TySrc::App { name, args } => match (name.as_str(), args.as_slice()) {
+            ("Vec", [inner]) => Some(Container::Vec(inner)),
+            ("Option", [inner]) => Some(Container::Option(inner)),
+            ("Box", [inner]) => Some(Container::Boxed(inner)),
+            _ => None,
+        },
+        TySrc::Array { elem, len } => Some(Container::Array(elem, *len)),
+        _ => None,
+    }
+}
+
+/// A container whose own element is a container: `Vec<Vec<i32>>`, `Option<Box<T>>`.
+///
+/// One container at a time is the walk this build writes: the element of a
+/// vector is a number, a `bool`, a `char`, a struct or an enum here, so a vector
+/// of vectors is refused by the type itself, and a derive that wrote the nested
+/// walk would be an impl that does not compile. Refused by name, naming the
+/// derive and the field's type.
+fn nested_container(holder: &str, trait_name: &str, ty: &TySrc) -> Refusal {
+    Refusal::not_built(format!(
+        "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build walks one container at a time, and an element that is itself a container has no element-wise {trait_name} here",
+        describe(ty)
+    ))
+}
+
+/// The names a derive's own statements bind, so two containers in one body do
+/// not shadow each other's loop or binding.
+#[derive(Default)]
+struct Names(usize);
+
+impl Names {
+    fn next(&mut self, prefix: &str) -> String {
+        let name = format!("__{prefix}{}", self.0);
+        self.0 += 1;
+        name
+    }
 }
 
 /// A field's type as a diagnostic names it: the source's own spelling, quoted,
@@ -326,54 +365,90 @@ where
 /// `impl Clone for S { fn clone(&self) -> S { … } }`: every field cloned in
 /// declaration order, and a `String` cloned by the bytes of its buffer rather
 /// than by a method this build does not carry on it.
+///
+/// A container field is cloned **element by element**, which is what rustc's
+/// expansion does: a vector through its own `iter`, an `Option` through a `match`
+/// that stays `None`, a `Box` through its pointee, an array by naming each
+/// element. The inner type's own `clone` is what runs, so a `Vec<T>` whose `T` is
+/// not `Clone` is a refusal (`E0277`) rather than a copy of the vector's words.
 fn clone_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Clone")?;
     if let Shape::Enum(enumeration) = shape {
         return clone_enum(enumeration, &generics, &self_ty);
     }
-    let exprs = map_fields(shape, |field| {
-        let place = place("self", field);
-        if copied(&field.ty) || is_string(&field.ty) {
-            return Ok(match is_string(&field.ty) {
-                true => format!("String::from({place}.as_str())"),
-                false => place,
-            });
-        }
-        if is_vec(&field.ty) {
-            return Err(Refusal::not_built(format!(
-                "a `#[derive(Clone)]` on a field of type {}: this build clones a `String`'s bytes and a scalar's value, and has no element-wise copy for a `Vec` yet",
-                describe(&field.ty)
-            )));
-        }
-        // A field whose clone is a method call there is nothing to resolve: `Option`
-        // and `Box` are types the compiler owns and answers no `clone` through, and
-        // an array of a type this build cannot copy has no element-wise copy either.
-        // Refused by name where the derive is written, rather than written as an
-        // impl that fails to compile at the call site.
-        let unbuilt = |what: &str| {
-            Refusal::not_built(format!(
-                "a `#[derive(Clone)]` on a field of type {}: this build clones a `String`'s bytes and a scalar's value, and has no clone of {what} yet",
-                describe(&field.ty)
-            ))
-        };
-        match &field.ty {
-            TySrc::App { name, .. } if name == "Option" => Err(unbuilt("an `Option`")),
-            TySrc::App { name, .. } if name == "Box" => Err(unbuilt("a `Box`")),
-            // The element's *spelling* is what this derive reads: an in-crate struct
-            // that implements `Copy` is still refused here, because `[E; 2].clone()`
-            // resolves no method in this build even hand-written.
-            TySrc::Array { elem, .. } if !copied(elem) => Err(Refusal::not_built(format!(
-                "a `#[derive(Clone)]` on a field of type {}: this build clones a `String`'s bytes and a scalar's value, and an array of an element it does not spell as one of those has no element-wise clone even when the element's type implements `Copy`",
-                describe(&field.ty)
-            ))),
-            TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on a field of type {text}"))),
-            _ => Ok(format!("{place}.clone()")),
-        }
-    })?;
+    let exprs = map_fields(shape, |field| clone_value(shape.name(), &field.ty, &place("self", field)))?;
     let body = struct_literal(shape, &exprs)?;
     Ok(format!(
         "impl{generics} Clone for {self_ty} {{\n    fn clone(&self) -> {self_ty} {{\n        {body}\n    }}\n}}\n"
     ))
+}
+
+/// One field's clone, as the expression that is its value.
+fn clone_value(holder: &str, ty: &TySrc, place: &str) -> Result<String, Refusal> {
+    if copied(ty) {
+        return Ok(place.to_owned());
+    }
+    if is_string(ty) {
+        return Ok(format!("String::from({place}.as_str())"));
+    }
+    if let Some(container) = container_of(ty) {
+        let inner = container.inner();
+        if container_of(inner).is_some() {
+            return Err(nested_container(holder, "Clone", ty));
+        }
+        return Ok(match container {
+            // The chain's item is a value, so an element this build copies is
+            // pushed as it is and one it does not is cloned through its own impl.
+            Container::Vec(_) => format!("{place}.iter().map(|v| {}).collect()", clone_element(inner, "v")?),
+            Container::Option(_) => format!("match {place} {{ Some(v) => Some({}), None => None }}", clone_element(inner, "v")?),
+            Container::Boxed(_) => format!("Box::new({})", clone_value(holder, inner, &format!("(*{place})"))?),
+            Container::Array(_, len) => {
+                let mut values = Vec::new();
+                for index in 0..len {
+                    values.push(clone_element(inner, &format!("{place}[{index}]"))?);
+                }
+                format!("[{}]", values.join(", "))
+            }
+        });
+    }
+    match ty {
+        // `&mut T` is the one reference that is not `Clone` — two `&mut` to one
+        // place is the aliasing the marker exists to keep — so rustc's own E0277
+        // names it rather than a copy of the pointer.
+        TySrc::Ref { mutable: true, of } => Err(Refusal::new(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            format!(
+                "the trait bound `&mut {}: Clone` is not satisfied: a `&mut` reference is not `Clone`, and `#[derive(Clone)]` on `{}` clones field `{}`",
+                describe(of),
+                holder,
+                place
+            ),
+        )),
+        TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on a field of type {text}"))),
+        // A field whose clone is a method call there is nothing to resolve:
+        // refused by name where the derive is written, rather than written as an
+        // impl that fails at the call site.
+        _ => Ok(format!("{place}.clone()")),
+    }
+}
+
+/// One element's clone, inside a container's walk. A container inside a
+/// container was refused before the walk reached here.
+fn clone_element(ty: &TySrc, place: &str) -> Result<String, Refusal> {
+    if copied(ty) {
+        return Ok(place.to_owned());
+    }
+    if is_string(ty) {
+        return Ok(format!("String::from({place}.as_str())"));
+    }
+    match ty {
+        TySrc::Unsupported(text) => Err(Refusal::not_built(format!("a `#[derive(Clone)]` on an element of type {text}"))),
+        TySrc::Ref { mutable: true, of } => Err(Refusal::new(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            format!("the trait bound `&mut {}: Clone` is not satisfied: a `&mut` reference is not `Clone`", describe(of)),
+        )),
+        _ => Ok(format!("{place}.clone()")),
+    }
 }
 
 /// An enum's `Clone`: a `match` over the variants, each payload cloned in place.
@@ -443,39 +518,113 @@ fn copy_impl(shape: &Shape) -> Result<String, Refusal> {
     Ok(format!("impl{generics} Copy for {self_ty} {{}}\n"))
 }
 
-/// `impl PartialEq for S { fn eq(&self, other: &S) -> bool { … } }`: field
-/// conjunction in declaration order, and for an enum the variant pair first.
+/// `impl PartialEq for S { fn eq(&self, other: &S) -> bool { … } }`: every field
+/// compared in declaration order, answering `false` at the first difference, and
+/// for an enum the variant pair first.
 fn partial_eq_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "PartialEq")?;
     if let Shape::Enum(enumeration) = shape {
         return eq_enum(enumeration, &generics, &self_ty);
     }
-    let exprs = map_fields(shape, |field| {
-        comparable(shape, field, "PartialEq")?;
-        Ok(format!("{} == {}", place("self", field), place("other", field)))
-    })?;
-    let body = match exprs.is_empty() {
-        true => "true".to_owned(),
-        false => exprs.join(" && "),
+    let mut lines = Vec::new();
+    let mut names = Names::default();
+    for field in struct_fields(shape) {
+        eq_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
+    }
+    let body = match lines.is_empty() {
+        true => "        true".to_owned(),
+        false => format!("{}\n        true", lines.join("\n")),
     };
     Ok(format!(
-        "impl{generics} PartialEq for {self_ty} {{\n    fn eq(&self, other: &{self_ty}) -> bool {{\n        {body}\n    }}\n}}\n"
+        "impl{generics} PartialEq for {self_ty} {{\n    fn eq(&self, other: &{self_ty}) -> bool {{\n{body}\n    }}\n}}\n"
     ))
+}
+
+/// One field's comparison, as statements that answer `false` at the first
+/// difference and fall through when the two values agree — rustc's `&&` over the
+/// fields, with the same short circuit.
+///
+/// A container is walked element by element: a vector by its length and then its
+/// indices, an array by its indices, an `Option` by its tag and then its payload,
+/// a `Box` by its pointee. Each element is compared through its own `PartialEq`,
+/// so a vector of a type with no `==` is a bound this build refuses rather than
+/// an answer it invents.
+fn eq_value(
+    holder: &str,
+    ty: &TySrc,
+    left: &str,
+    right: &str,
+    lines: &mut Vec<String>,
+    depth: usize,
+    names: &mut Names,
+) -> Result<(), Refusal> {
+    let pad = " ".repeat(8 + depth * 4);
+    if let Some(container) = container_of(ty) {
+        let inner = container.inner();
+        if container_of(inner).is_some() {
+            return Err(nested_container(holder, "PartialEq", ty));
+        }
+        match container {
+            Container::Vec(_) => {
+                comparable(holder, inner, "PartialEq")?;
+                let index = names.next("i");
+                lines.push(format!("{pad}if {left}.len() != {right}.len() {{ return false; }}"));
+                lines.push(format!("{pad}let mut {index}: usize = 0;"));
+                lines.push(format!("{pad}while {index} < {left}.len() {{"));
+                eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                lines.push(format!("{pad}    {index} = {index} + 1;"));
+                lines.push(format!("{pad}}}"));
+            }
+            Container::Array(_, len) => {
+                comparable(holder, inner, "PartialEq")?;
+                for index in 0..len {
+                    eq_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                }
+            }
+            Container::Option(_) => {
+                comparable(holder, inner, "PartialEq")?;
+                let a = names.next("a");
+                let b = names.next("b");
+                lines.push(format!("{pad}if {left}.is_none() != {right}.is_none() {{ return false; }}"));
+                lines.push(format!("{pad}match {left} {{"));
+                lines.push(format!("{pad}    Some({a}) => match {right} {{"));
+                lines.push(format!("{pad}        Some({b}) => {{"));
+                eq_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                lines.push(format!("{pad}        }}"));
+                lines.push(format!("{pad}        None => {{}}"));
+                lines.push(format!("{pad}    }},"));
+                lines.push(format!("{pad}    None => {{}}"));
+                lines.push(format!("{pad}}}"));
+            }
+            Container::Boxed(_) => {
+                eq_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)?;
+            }
+        }
+        return Ok(());
+    }
+    comparable(holder, ty, "PartialEq")?;
+    match ty {
+        TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
+            eq_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
+        }
+        _ => {
+            lines.push(format!("{pad}if {left} != {right} {{ return false; }}"));
+            Ok(())
+        }
+    }
 }
 
 /// Whether `==` on this field's type is an answer this build computes. A
 /// comparison it does not compute would be a compile error inside the impl, so the
 /// derive refuses the field first, naming it.
-fn comparable(shape: &Shape, field: &FieldTree, trait_name: &str) -> Result<(), Refusal> {
-    match &field.ty {
-        _ if is_string(&field.ty) || is_vec(&field.ty) => Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on `{}` with a field of type {}: this build compares integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
-            shape.name(),
-            describe(&field.ty)
+fn comparable(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
+    match ty {
+        _ if is_string(ty) || is_vec(ty) => Err(Refusal::not_built(format!(
+            "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build compares integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
+            describe(ty)
         ))),
         TySrc::Unsupported(text) => Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on `{}` with a field of type {text}",
-            shape.name()
+            "a `#[derive({trait_name})]` on `{holder}` with a field of type {text}"
         ))),
         _ => Ok(()),
     }
@@ -525,23 +674,13 @@ fn variant_pattern(type_name: &str, variant: &busty_syntax::VariantTree, binds: 
 }
 
 /// `impl Eq for S {}`: a marker whose obligation is that every field is `Eq`. A
-/// float is the one field that is not, which is rustc's own `E0277`.
+/// float is the one field that is not, which is rustc's own `E0277` — and a
+/// container of one is the same obligation, since `Vec<f64>` is `Eq` only when
+/// `f64` is.
 fn eq_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Eq")?;
     let check = |field: &FieldTree| -> Result<(), Refusal> {
-        match &field.ty {
-            TySrc::Float(float) => Err(Refusal::new(
-                Code::TRAIT_NOT_IMPLEMENTED,
-                format!(
-                    "the trait bound `{}: Eq` is not satisfied: `{}` is a float, and a float is only `PartialEq` — field `{}` of `{}`",
-                    float.name(),
-                    float.name(),
-                    field.describe(),
-                    shape.name()
-                ),
-            )),
-            _ => Ok(()),
-        }
+        eq_element_of(shape.name(), &field.ty, &field.describe(), "field")
     };
     match shape {
         Shape::Struct(_) => {
@@ -560,6 +699,25 @@ fn eq_impl(shape: &Shape) -> Result<String, Refusal> {
     Ok(format!("impl{generics} Eq for {self_ty} {{}}\n"))
 }
 
+/// The floats inside a field's type, which are what an `Eq` impl cannot carry.
+fn eq_element_of(holder: &str, ty: &TySrc, described: &str, what: &str) -> Result<(), Refusal> {
+    if let TySrc::Float(float) = ty {
+        return Err(Refusal::new(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            format!(
+                "the trait bound `{}: Eq` is not satisfied: `{}` is a float, and a float is only `PartialEq` — {} `{described}` of `{holder}`",
+                float.name(),
+                float.name(),
+                what
+            ),
+        ));
+    }
+    match container_of(ty) {
+        Some(container) => eq_element_of(holder, container.inner(), described, "element of field"),
+        None => Ok(()),
+    }
+}
+
 /// `impl Ord for S { fn cmp(&self, other: &S) -> core::cmp::Ordering { … } }`: rustc's
 /// lexicographic order — the first field that differs decides, and a field reached
 /// only when every field before it is equal.
@@ -569,12 +727,9 @@ fn ord_impl(shape: &Shape) -> Result<String, Refusal> {
         return ord_enum(enumeration, &generics, &self_ty);
     }
     let mut lines = Vec::new();
+    let mut names = Names::default();
     for field in struct_fields(shape) {
-        ordered(shape, field, "Ord")?;
-        let left = place("self", field);
-        let right = place("other", field);
-        lines.push(format!("        if {left} < {right} {{ return core::cmp::Ordering::Less; }}"));
-        lines.push(format!("        if {right} < {left} {{ return core::cmp::Ordering::Greater; }}"));
+        ord_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
     }
     let body = match lines.is_empty() {
         true => "        core::cmp::Ordering::Equal".to_owned(),
@@ -585,36 +740,107 @@ fn ord_impl(shape: &Shape) -> Result<String, Refusal> {
     ))
 }
 
+/// One field's place in the order, as statements that answer `Less`/`Greater` at
+/// the first difference and fall through when the two values are equal.
+///
+/// A container is compared the way rustc's `Ord` compares one: a vector and an
+/// array lexicographically — element by element, then the shorter one first — an
+/// `Option` with `None` before every `Some`, a `Box` by its pointee.
+fn ord_value(
+    holder: &str,
+    ty: &TySrc,
+    left: &str,
+    right: &str,
+    lines: &mut Vec<String>,
+    depth: usize,
+    names: &mut Names,
+) -> Result<(), Refusal> {
+    let pad = " ".repeat(8 + depth * 4);
+    if let Some(container) = container_of(ty) {
+        let inner = container.inner();
+        if container_of(inner).is_some() {
+            return Err(nested_container(holder, "Ord", ty));
+        }
+        match container {
+            Container::Vec(_) => {
+                ordered(holder, inner, "Ord")?;
+                let index = names.next("i");
+                lines.push(format!("{pad}let mut {index}: usize = 0;"));
+                lines.push(format!("{pad}while {index} < {left}.len() && {index} < {right}.len() {{"));
+                ord_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                lines.push(format!("{pad}    {index} = {index} + 1;"));
+                lines.push(format!("{pad}}}"));
+                lines.push(format!("{pad}if {left}.len() < {right}.len() {{ return core::cmp::Ordering::Less; }}"));
+                lines.push(format!("{pad}if {right}.len() < {left}.len() {{ return core::cmp::Ordering::Greater; }}"));
+            }
+            Container::Array(_, len) => {
+                ordered(holder, inner, "Ord")?;
+                for index in 0..len {
+                    ord_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                }
+            }
+            Container::Option(_) => {
+                ordered(holder, inner, "Ord")?;
+                let a = names.next("a");
+                let b = names.next("b");
+                lines.push(format!("{pad}if {left}.is_none() != {right}.is_none() {{"));
+                lines.push(format!(
+                    "{pad}    if {left}.is_none() {{ return core::cmp::Ordering::Less; }} else {{ return core::cmp::Ordering::Greater; }}"
+                ));
+                lines.push(format!("{pad}}}"));
+                lines.push(format!("{pad}match {left} {{"));
+                lines.push(format!("{pad}    Some({a}) => match {right} {{"));
+                lines.push(format!("{pad}        Some({b}) => {{"));
+                ord_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                lines.push(format!("{pad}        }}"));
+                lines.push(format!("{pad}        None => {{}}"));
+                lines.push(format!("{pad}    }},"));
+                lines.push(format!("{pad}    None => {{}}"));
+                lines.push(format!("{pad}}}"));
+            }
+            Container::Boxed(_) => {
+                ord_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)?;
+            }
+        }
+        return Ok(());
+    }
+    ordered(holder, ty, "Ord")?;
+    match ty {
+        TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
+            ord_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
+        }
+        _ => {
+            lines.push(format!("{pad}if {left} < {right} {{ return core::cmp::Ordering::Less; }}"));
+            lines.push(format!("{pad}if {right} < {left} {{ return core::cmp::Ordering::Greater; }}"));
+            Ok(())
+        }
+    }
+}
+
 /// Whether `<` on this field decides an order this build computes. A float has no
 /// `Ord` — rustc's own `E0277` — and a field this build has no order for is
 /// refused by name rather than compared as if it had one.
-fn ordered(shape: &Shape, field: &FieldTree, trait_name: &str) -> Result<(), Refusal> {
-    match &field.ty {
+fn ordered(holder: &str, ty: &TySrc, trait_name: &str) -> Result<(), Refusal> {
+    match ty {
         TySrc::Float(float) => Err(Refusal::new(
             Code::TRAIT_NOT_IMPLEMENTED,
             format!(
-                "the trait bound `{}: Ord` is not satisfied: `{}` has no total order (`NaN`), so `{}` cannot derive `{trait_name}` with field `{}`",
+                "the trait bound `{}: Ord` is not satisfied: `{}` has no total order (`NaN`), so `{}` cannot derive `{trait_name}` with this field",
                 float.name(),
                 float.name(),
-                shape.name(),
-                field.describe()
+                holder
             ),
         )),
-        _ if is_string(&field.ty) || is_vec(&field.ty) => Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on `{}` with a field of type {}: this build orders integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
-            shape.name(),
-            describe(&field.ty)
+        _ if is_string(ty) || is_vec(ty) => Err(Refusal::not_built(format!(
+            "a `#[derive({trait_name})]` on `{holder}` with a field of type {}: this build orders integers, `bool`, `char`, `&str` and types with their own `{trait_name}` impl, and has none for this one yet",
+            describe(ty)
         ))),
-        TySrc::Ptr { .. } | TySrc::Ref { .. } | TySrc::Fn { .. } | TySrc::Array { .. } => {
-            Err(Refusal::not_built(format!(
-                "a `#[derive({trait_name})]` on `{}` with a field of type {}",
-                shape.name(),
-                describe(&field.ty)
-            )))
-        }
+        TySrc::Ptr { .. } | TySrc::Ref { .. } | TySrc::Fn { .. } | TySrc::Array { .. } => Err(Refusal::not_built(format!(
+            "a `#[derive({trait_name})]` on `{holder}` with a field of type {}",
+            describe(ty)
+        ))),
         TySrc::Unsupported(text) => Err(Refusal::not_built(format!(
-            "a `#[derive({trait_name})]` on `{}` with a field of type {text}",
-            shape.name()
+            "a `#[derive({trait_name})]` on `{holder}` with a field of type {text}"
         ))),
         _ => Ok(()),
     }
@@ -695,22 +921,10 @@ fn ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<Str
 fn partial_ord_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "PartialOrd")?;
     let mut lines = Vec::new();
+    let mut names = Names::default();
     if let Shape::Struct(_) = shape {
         for field in struct_fields(shape) {
-            match &field.ty {
-                TySrc::Float(float) => {
-                    return Err(Refusal::not_built(format!(
-                        "a `#[derive(PartialOrd)]` on `{}` with a field of type `{}`: rustc's `partial_cmp` answers nothing for a `NaN` pair, and this build's `PartialOrd` — `lt`/`le`/`gt`/`ge`, with no `Option<Ordering>` to answer in — would answer `Equal`. Refused rather than answered wrongly",
-                        shape.name(),
-                        float.name()
-                    )));
-                }
-                _ => ordered(shape, field, "PartialOrd")?,
-            }
-            let left = place("self", field);
-            let right = place("other", field);
-            lines.push(format!("        if {left} < {right} {{ return true; }}"));
-            lines.push(format!("        if {right} < {left} {{ return false; }}"));
+            lt_value(shape.name(), &field.ty, &place("self", field), &place("other", field), &mut lines, 0, &mut names)?;
         }
     } else if let Shape::Enum(enumeration) = shape {
         return partial_ord_enum(enumeration, &generics, &self_ty);
@@ -722,6 +936,96 @@ fn partial_ord_impl(shape: &Shape) -> Result<String, Refusal> {
     Ok(format!(
         "impl{generics} PartialOrd for {self_ty} {{\n    fn lt(&self, other: &{self_ty}) -> bool {{\n{less}\n    }}\n    fn le(&self, other: &{self_ty}) -> bool {{\n        if other.lt(self) {{ false }} else {{ true }}\n    }}\n    fn gt(&self, other: &{self_ty}) -> bool {{\n        other.lt(self)\n    }}\n    fn ge(&self, other: &{self_ty}) -> bool {{\n        if self.lt(other) {{ false }} else {{ true }}\n    }}\n}}\n"
     ))
+}
+
+/// One field's `lt` answer, as statements that answer `true`/`false` at the first
+/// difference and fall through when the two values are equal — the same walk
+/// [`ord_value`] does, answering a `bool`.
+fn lt_value(
+    holder: &str,
+    ty: &TySrc,
+    left: &str,
+    right: &str,
+    lines: &mut Vec<String>,
+    depth: usize,
+    names: &mut Names,
+) -> Result<(), Refusal> {
+    let pad = " ".repeat(8 + depth * 4);
+    // `NaN` has no place in an order, and this build's `PartialOrd` has no
+    // `Option<Ordering>` to answer "nothing" in: refused wherever the float sits.
+    if let Some(float) = float_in(ty) {
+        return Err(Refusal::not_built(format!(
+            "a `#[derive(PartialOrd)]` on `{holder}` with a field of type `{}`: rustc's `partial_cmp` answers nothing for a `NaN` pair, and this build's `PartialOrd` — `lt`/`le`/`gt`/`ge`, with no `Option<Ordering>` to answer in — would answer `Equal`. Refused rather than answered wrongly",
+            float
+        )));
+    }
+    if let Some(container) = container_of(ty) {
+        let inner = container.inner();
+        if container_of(inner).is_some() {
+            return Err(nested_container(holder, "PartialOrd", ty));
+        }
+        match container {
+            Container::Vec(_) => {
+                ordered(holder, inner, "PartialOrd")?;
+                let index = names.next("i");
+                lines.push(format!("{pad}let mut {index}: usize = 0;"));
+                lines.push(format!("{pad}while {index} < {left}.len() && {index} < {right}.len() {{"));
+                lt_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth + 1, names)?;
+                lines.push(format!("{pad}    {index} = {index} + 1;"));
+                lines.push(format!("{pad}}}"));
+                lines.push(format!("{pad}if {left}.len() < {right}.len() {{ return true; }}"));
+                lines.push(format!("{pad}if {right}.len() < {left}.len() {{ return false; }}"));
+            }
+            Container::Array(_, len) => {
+                ordered(holder, inner, "PartialOrd")?;
+                for index in 0..len {
+                    lt_value(holder, inner, &format!("{left}[{index}]"), &format!("{right}[{index}]"), lines, depth, names)?;
+                }
+            }
+            Container::Option(_) => {
+                ordered(holder, inner, "PartialOrd")?;
+                let a = names.next("a");
+                let b = names.next("b");
+                lines.push(format!("{pad}if {left}.is_none() != {right}.is_none() {{"));
+                lines.push(format!("{pad}    if {left}.is_none() {{ return true; }} else {{ return false; }}"));
+                lines.push(format!("{pad}}}"));
+                lines.push(format!("{pad}match {left} {{"));
+                lines.push(format!("{pad}    Some({a}) => match {right} {{"));
+                lines.push(format!("{pad}        Some({b}) => {{"));
+                lt_value(holder, inner, &a, &b, lines, depth + 2, names)?;
+                lines.push(format!("{pad}        }}"));
+                lines.push(format!("{pad}        None => {{}}"));
+                lines.push(format!("{pad}    }},"));
+                lines.push(format!("{pad}    None => {{}}"));
+                lines.push(format!("{pad}}}"));
+            }
+            Container::Boxed(_) => {
+                lt_value(holder, inner, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)?;
+            }
+        }
+        return Ok(());
+    }
+    ordered(holder, ty, "PartialOrd")?;
+    match ty {
+        TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
+            lt_value(holder, of, &format!("(*{left})"), &format!("(*{right})"), lines, depth, names)
+        }
+        _ => {
+            lines.push(format!("{pad}if {left} < {right} {{ return true; }}"));
+            lines.push(format!("{pad}if {right} < {left} {{ return false; }}"));
+            Ok(())
+        }
+    }
+}
+
+/// The float a type holds, wherever it sits: a field, a container's element, or a
+/// pointee. `None` when the type holds none.
+fn float_in(ty: &TySrc) -> Option<&'static str> {
+    match ty {
+        TySrc::Float(float) => Some(float.name()),
+        TySrc::Ref { of, .. } => float_in(of),
+        _ => container_of(ty).and_then(|container| float_in(container.inner())),
+    }
 }
 
 fn partial_ord_enum(enumeration: &EnumTree, generics: &str, self_ty: &str) -> Result<String, Refusal> {
@@ -796,22 +1100,29 @@ fn debug_impl(shape: &Shape) -> Result<String, Refusal> {
 
 fn debug_body(shape: &Shape) -> Result<String, Refusal> {
     let mut lines = Vec::new();
+    let mut names = Names::default();
     match shape {
         Shape::Struct(structure) => {
             for field in &structure.fields {
-                if !debuggable(&field.ty) {
-                    return Err(Refusal::not_built(format!(
-                        "a `#[derive(Debug)]` on `{}` with a field of type {}: this build's `{{:?}}` writes an integer, a `bool`, a `char`, a `&str`, a `String` and a type with its own `Debug` impl, and has no leaf for this one",
-                        structure.name,
-                        describe(&field.ty)
-                    )));
-                }
+                debug_check(&structure.name, &field.ty)?;
             }
             lines.push(format!("        f.write_str({:?});", structure.name));
             if !structure.fields.is_empty() {
-                let format = field_format(structure.style, structure.fields.iter());
-                let args: Vec<String> = structure.fields.iter().map(|field| place("self", field)).collect();
-                lines.push(format!("        write!(f, {:?}, {});", format.0, args.join(", ")));
+                let (open, close) = match structure.style {
+                    FieldsStyle::Named => (" { ", " }"),
+                    _ => ("(", ")"),
+                };
+                lines.push(format!("        f.write_str({open:?});"));
+                for (index, field) in structure.fields.iter().enumerate() {
+                    if index > 0 {
+                        lines.push("        f.write_str(\", \");".to_owned());
+                    }
+                    if structure.style == FieldsStyle::Named {
+                        lines.push(format!("        f.write_str({:?});", format!("{}: ", field.describe())));
+                    }
+                    debug_value(&field.ty, &place("self", field), &mut lines, 2, &mut names)?;
+                }
+                lines.push(format!("        f.write_str({close:?});"));
             }
         }
         Shape::Enum(enumeration) => {
@@ -832,8 +1143,21 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
                 let pattern = variant_pattern(&enumeration.name, variant, &binds);
                 let mut arm = vec![format!("                f.write_str({:?});", variant.name)];
                 if !variant.fields.is_empty() {
-                    let (format, _) = field_format(variant.style, variant.fields.iter());
-                    arm.push(format!("                write!(f, {format:?}, {});", binds.join(", ")));
+                    let (open, close) = match variant.style {
+                        FieldsStyle::Named => (" { ", " }"),
+                        _ => ("(", ")"),
+                    };
+                    arm.push(format!("                f.write_str({open:?});"));
+                    for (index, field) in variant.fields.iter().enumerate() {
+                        if index > 0 {
+                            arm.push("                f.write_str(\", \");".to_owned());
+                        }
+                        if variant.style == FieldsStyle::Named {
+                            arm.push(format!("                f.write_str({:?});", format!("{}: ", field.describe())));
+                        }
+                        debug_value(&field.ty, &format!("v{}", field.index), &mut arm, 4, &mut names)?;
+                    }
+                    arm.push(format!("                f.write_str({close:?});"));
                 }
                 arms.push(format!("            {pattern} => {{\n{}\n            }}", arm.join("\n")));
             }
@@ -843,32 +1167,100 @@ fn debug_body(shape: &Shape) -> Result<String, Refusal> {
     Ok(lines.join("\n"))
 }
 
-/// The format string for one field list, with the literal braces doubled and one
-/// `{:?}` per field in declaration order. The pieces are escaped as they are
-/// written, so a field's own `{:?}` is never escaped with the text around it.
-fn field_format<'a>(style: FieldsStyle, fields: impl Iterator<Item = &'a FieldTree> + Clone) -> (String, usize) {
-    let mut format = String::new();
-    match style {
-        FieldsStyle::Named => format.push_str(" {{ "),
-        _ => format.push('('),
-    }
-    let mut count = 0;
-    for field in fields {
-        if count > 0 {
-            format.push_str(", ");
+/// Whether `{:?}` writes this type in this build: a leaf the formatter has, or a
+/// container of one.
+fn debug_check(holder: &str, ty: &TySrc) -> Result<(), Refusal> {
+    match container_of(ty) {
+        Some(container) => {
+            if container_of(container.inner()).is_some() {
+                return Err(nested_container(holder, "Debug", ty));
+            }
+            // A `Box`'s pointee is printed through a dereference, and this build
+            // reads a *copy* through one: a number, a `bool`, a `char`. A struct
+            // behind a box would be a move out of the allocation, which is refused
+            // here by name rather than written as an impl that cannot compile.
+            if matches!(container, Container::Boxed(_)) && !copied(container.inner()) {
+                return Err(Refusal::not_built(format!(
+                    "a `#[derive(Debug)]` on `{holder}` with a field of type {}: this build prints a `Box`'s pointee only when it is a number, a `bool`, a `char` or a reference — a struct behind a `Box` is a value this build does not read out of the allocation",
+                    describe(ty)
+                )));
+            }
+            debug_check(holder, container.inner())
         }
-        if style == FieldsStyle::Named {
-            format.push_str(&field.describe());
-            format.push_str(": ");
+        None => match ty {
+            TySrc::Unit | TySrc::Int(_) | TySrc::Float(_) | TySrc::Bool | TySrc::Char | TySrc::Str => Ok(()),
+            // A reference prints the value it points at, which this build prints
+            // for a `&str` (quoted and escaped) and for a reference to a type that
+            // has a `Debug` impl of its own.
+            TySrc::Ref { of, .. } => debug_check(holder, of),
+            TySrc::Named(_) | TySrc::Path(_) => Ok(()),
+            TySrc::App { name, .. } if name == "String" => Ok(()),
+            // A trait object is written through its vtable, and the floor's
+            // formatter has no `Debug` entry point to dispatch: refused by name
+            // rather than written as an impl the `{:?}` cannot reach.
+            _ => Err(Refusal::not_built(format!(
+                "a `#[derive(Debug)]` on `{holder}` with a field of type {}: this build's `{{:?}}` writes an integer, a `bool`, a `char`, a `&str`, a `String` and a type with its own `Debug` impl, and has no leaf for this one",
+                describe(ty)
+            ))),
+        },
+    }
+}
+
+/// One value's `{:?}`, written to `f` in the pieces rustc's `Debug` writes — a
+/// container is printed element by element between its own brackets, so a `Vec`
+/// comes out `[1, 2]` and an `Option` `Some(1)` or `None`.
+fn debug_value(
+    ty: &TySrc,
+    place: &str,
+    lines: &mut Vec<String>,
+    depth: usize,
+    names: &mut Names,
+) -> Result<(), Refusal> {
+    let pad = " ".repeat(depth * 4);
+    match container_of(ty) {
+        Some(Container::Vec(inner)) => {
+            let first = names.next("first");
+            let item = names.next("item");
+            lines.push(format!("{pad}f.write_str(\"[\");"));
+            lines.push(format!("{pad}let mut {first}: bool = true;"));
+            lines.push(format!("{pad}for {item} in {place}.iter() {{"));
+            lines.push(format!("{pad}    if {first} {{ {first} = false; }} else {{ f.write_str(\", \"); }}"));
+            debug_value(inner, &item, lines, depth + 1, names)?;
+            lines.push(format!("{pad}}}"));
+            lines.push(format!("{pad}f.write_str(\"]\");"));
         }
-        format.push_str("{:?}");
-        count += 1;
+        Some(Container::Array(inner, len)) => {
+            lines.push(format!("{pad}f.write_str(\"[\");"));
+            for index in 0..len {
+                if index > 0 {
+                    lines.push(format!("{pad}f.write_str(\", \");"));
+                }
+                debug_value(inner, &format!("{place}[{index}]"), lines, depth, names)?;
+            }
+            lines.push(format!("{pad}f.write_str(\"]\");"));
+        }
+        Some(Container::Option(inner)) => {
+            let item = names.next("item");
+            lines.push(format!("{pad}match {place} {{"));
+            lines.push(format!("{pad}    Some({item}) => {{"));
+            lines.push(format!("{pad}        f.write_str(\"Some(\");"));
+            debug_value(inner, &item, lines, depth + 2, names)?;
+            lines.push(format!("{pad}        f.write_str(\")\");"));
+            lines.push(format!("{pad}    }}"));
+            lines.push(format!("{pad}    None => {{ f.write_str(\"None\"); }}"));
+            lines.push(format!("{pad}}}"));
+        }
+        Some(Container::Boxed(inner)) => {
+            debug_value(inner, &format!("(*{place})"), lines, depth, names)?;
+        }
+        None => match ty {
+            TySrc::Ref { of, .. } if !matches!(**of, TySrc::Str) => {
+                debug_value(of, &format!("(*{place})"), lines, depth, names)?;
+            }
+            _ => lines.push(format!("{pad}write!(f, \"{{:?}}\", {place});")),
+        },
     }
-    match style {
-        FieldsStyle::Named => format.push_str(" }}"),
-        _ => format.push(')'),
-    }
-    (format, count)
+    Ok(())
 }
 
 /// `impl Default for S`: each field's zero value, in declaration order.
@@ -957,10 +1349,11 @@ fn type_path(ty: &TySrc) -> String {
 fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
     let (generics, self_ty) = generics_of(shape, "Hash")?;
     let mut lines = Vec::new();
+    let mut names = Names::default();
     match shape {
         Shape::Struct(_) => {
             for field in struct_fields(shape) {
-                lines.extend(hash_field(shape, field, "self")?);
+                hash_value(shape.name(), &field.ty, &place("self", field), &mut lines, 2, &mut names)?;
             }
         }
         Shape::Enum(enumeration) => {
@@ -981,7 +1374,14 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
                 let pattern = variant_pattern(&enumeration.name, variant, &binds);
                 let mut arm = vec![format!("                state.write_u64({index});")];
                 for field in &variant.fields {
-                    arm.extend(hash_value(shape, field, &format!("v{}", field.index))?);
+                    hash_value(
+                        &enumeration.name,
+                        &field.ty,
+                        &format!("v{}", field.index),
+                        &mut arm,
+                        4,
+                        &mut names,
+                    )?;
                 }
                 arms.push(format!("            {pattern} => {{\n{}\n            }}", arm.join("\n")));
             }
@@ -994,27 +1394,63 @@ fn hash_impl(shape: &Shape) -> Result<String, Refusal> {
     ))
 }
 
-fn hash_field(shape: &Shape, field: &FieldTree, receiver: &str) -> Result<Vec<String>, Refusal> {
-    hash_value(shape, field, &place(receiver, field))
-}
-
 /// One value's contribution to the hash, by the type the source wrote.
-fn hash_value(shape: &Shape, field: &FieldTree, value: &str) -> Result<Vec<String>, Refusal> {
+///
+/// A container mixes its length and then its elements, which is how rustc's
+/// `Hash` for a slice and a vector keep `[1]` and `[1, 0]` apart, and an `Option`
+/// mixes a tag — `None` before `Some` — and then its payload.
+fn hash_value(
+    holder: &str,
+    ty: &TySrc,
+    value: &str,
+    lines: &mut Vec<String>,
+    depth: usize,
+    names: &mut Names,
+) -> Result<(), Refusal> {
+    let pad = " ".repeat(depth * 4);
+    if let Some(container) = container_of(ty) {
+        let inner = container.inner();
+        if container_of(inner).is_some() {
+            return Err(nested_container(holder, "Hash", ty));
+        }
+        match container {
+            Container::Vec(_) | Container::Array(..) => {
+                lines.push(format!("{pad}state.write_u64({value}.len() as u64);"));
+                let item = names.next("item");
+                lines.push(format!("{pad}for {item} in {value}.iter() {{"));
+                hash_value(holder, inner, &item, lines, depth + 1, names)?;
+                lines.push(format!("{pad}}}"));
+            }
+            Container::Option(_) => {
+                let item = names.next("item");
+                lines.push(format!("{pad}match {value} {{"));
+                lines.push(format!("{pad}    Some({item}) => {{ state.write_u64(1);"));
+                hash_value(holder, inner, &item, lines, depth + 2, names)?;
+                lines.push(format!("{pad}    }}"));
+                lines.push(format!("{pad}    None => {{ state.write_u64(0); }}"));
+                lines.push(format!("{pad}}}"));
+            }
+            Container::Boxed(_) => {
+                hash_value(holder, inner, &format!("(*{value})"), lines, depth, names)?;
+            }
+        }
+        return Ok(());
+    }
     let unsupported = || {
         Refusal::not_built(format!(
-            "a `#[derive(Hash)]` on `{}` with a field of type {}: this build hashes an integer, a `char`, a `bool`, a `&str`, a `String` and a type with its own `Hash` impl",
-            shape.name(),
-            describe(&field.ty)
+            "a `#[derive(Hash)]` on `{holder}` with a field of type {}: this build hashes an integer, a `char`, a `bool`, a `&str`, a `String` and a type with its own `Hash` impl",
+            describe(ty)
         ))
     };
-    match &field.ty {
-        TySrc::Int(_) | TySrc::Char => Ok(vec![format!("state.write_u64({value} as u64);")]),
-        TySrc::Bool => Ok(vec![format!(
-            "if {value} {{ state.write_u64(1); }} else {{ state.write_u64(0); }}"
-        )]),
-        TySrc::Ref { of, .. } if matches!(**of, TySrc::Str) => Ok(vec![format!("state.write_str({value});")]),
-        _ if is_string(&field.ty) => Ok(vec![format!("state.write_str({value}.as_str());")]),
-        TySrc::Named(_) | TySrc::Path(_) => Ok(vec![format!("{value}.hash(state);")]),
-        _ => Err(unsupported()),
+    match ty {
+        TySrc::Int(_) | TySrc::Char => lines.push(format!("{pad}state.write_u64({value} as u64);")),
+        TySrc::Bool => lines.push(format!(
+            "{pad}if {value} {{ state.write_u64(1); }} else {{ state.write_u64(0); }}"
+        )),
+        TySrc::Ref { of, .. } if matches!(**of, TySrc::Str) => lines.push(format!("{pad}state.write_str({value});")),
+        _ if is_string(ty) => lines.push(format!("{pad}state.write_str({value}.as_str());")),
+        TySrc::Named(_) | TySrc::Path(_) => lines.push(format!("{pad}{value}.hash(state);")),
+        _ => return Err(unsupported()),
     }
+    Ok(())
 }
