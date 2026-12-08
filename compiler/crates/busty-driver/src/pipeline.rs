@@ -1212,11 +1212,17 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if !resolution.params(owner).is_empty() {
             continue;
         }
-        // A prelude body is emitted only once a crate reaches it, and a `core::fmt`
-        // leaf is lowered by the compiler rather than checked and emitted from the
-        // prelude's placeholder body: it has no program of its own.
-        let from_prelude =
-            s.store.defs.get(owner as usize).map(|row| Some(row.file) == s.prelude_file).unwrap_or(false);
+        // A prelude body is emitted only once a crate reaches it — both halves of
+        // the prelude, the `std` surface and the `core` floor beside it — and a
+        // `core::fmt` leaf is lowered by the compiler rather than checked and
+        // emitted from the prelude's placeholder body: it has no program of its own.
+        let preludes = s.preludes();
+        let from_prelude = s
+            .store
+            .defs
+            .get(owner as usize)
+            .map(|row| preludes.contains(&row.file))
+            .unwrap_or(false);
         if from_prelude || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
@@ -1502,7 +1508,8 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, s.prelude_file, &scheduled) {
+    let preludes = s.preludes();
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -2091,7 +2098,7 @@ fn bodies_without_objects(
     store: &Store,
     res: &busty_resolve::Resolution,
     emitted: &[DefId],
-    prelude: Option<busty_span::FileId>,
+    preludes: &[busty_span::FileId],
     scheduled: &std::collections::HashSet<DefId>,
 ) -> bool {
     (0..store.counts().bodies as DefId).any(|body| {
@@ -2105,7 +2112,7 @@ fn bodies_without_objects(
                 // exempt — that is the case this check exists to catch. A `core::fmt`
                 // leaf is lowered by the compiler and has no body of its own.
                 let from_prelude =
-                    store.defs.get(row.owner as usize).map(|def| Some(def.file) == prelude).unwrap_or(false);
+                    store.defs.get(row.owner as usize).map(|def| preludes.contains(&def.file)).unwrap_or(false);
                 if from_prelude && !scheduled.contains(&row.owner) {
                     return false;
                 }
@@ -3785,8 +3792,9 @@ mod tests {
         // A `derive` written inside a `#[cfg_attr]` is a derive, not a dropped
         // attribute: with the feature off there is none, and with it on the derive
         // is read and reported as the derive it is (here: one no linked crate
-        // declares, which is a refusal that names it).
-        let derived = "#[cfg_attr(feature = \"dbg\", derive(Debug))]\npub struct S { pub v: u8 }\n";
+        // declares — `Debug` is the compiler's own, so the probe names a derive
+        // only a proc-macro crate could declare).
+        let derived = "#[cfg_attr(feature = \"dbg\", derive(Serialize))]\npub struct S { pub v: u8 }\n";
         let path = write_crate(derived);
         let inv = inv_for(&path, "--crate-type lib --emit=metadata");
         let mut s = session_with(&inv);
@@ -3794,7 +3802,7 @@ mod tests {
         let inv = inv_for(&path, "--crate-type lib --emit=metadata --cfg feature=\"dbg\"");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure, "the derive is read when its predicate holds");
-        assert!(first_error(&s).message.contains("Debug"), "{:?}", s.diags.items());
+        assert!(first_error(&s).message.contains("Serialize"), "{:?}", s.diags.items());
     }
 
     /// The prelude's other macros: an `assert!` that passes, an `assert_eq!` that
