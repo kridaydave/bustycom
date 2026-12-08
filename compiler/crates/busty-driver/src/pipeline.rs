@@ -43,6 +43,94 @@ use busty_typeck::{build_coherence, check_body, ParamName};
 use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
 
+/// The formatting floor this compiler ships, written in the language it compiles.
+///
+/// `core::fmt` is the widest surface in the tree it targets — 221 references across
+/// 42 crates — and it is what `println!`, `format!`, `assert_eq!` and every error
+/// type are built on. This build reads no dependency's metadata, so the traits and
+/// the `Formatter` have to exist somewhere: they are parsed here, beside the crate
+/// root, and registered through the same path every other item takes.
+///
+/// What is here is the *surface*. The leaves that touch memory — the sink, the
+/// integer and bool conversions, the byte append — are intrinsics the compiler
+/// lowers (`Method` bodies that are empty `loop {}` below are markers, replaced at
+/// type checking by the intrinsic the method's own name selects).
+///
+/// `fmt::Result` is a nominal enum of its own: `Ok(())` or `Err(Error)`, declared
+/// under `core::fmt`, so a `std::io::Result` — a differently-declared type with a
+/// different `DefId` — can never satisfy it and the reverse holds too. The two
+/// share a shape and not an identity, which is exactly the rule the acceptance has
+/// to keep.
+const CORE_PRELUDE: &str = r#"
+pub mod core {
+    pub mod fmt {
+        // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
+        // the generic `Result`, so a `std::io::Result` — a differently-declared
+        // type with a different `DefId` — can never satisfy it and the reverse
+        // holds. They share a shape and not an identity.
+        pub enum Result {
+            Ok(()),
+            Err(Error),
+        }
+
+        pub struct Error {
+            pub code: i64,
+        }
+
+        pub struct Formatter {
+            pub handle: i64,
+        }
+
+        pub struct String {
+            pub handle: i64,
+        }
+
+        pub trait Display {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        pub trait Debug {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        impl Formatter {
+            pub fn open(kind: i64) -> Formatter {
+                loop {}
+            }
+            pub fn append(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn flush(&mut self) {
+                loop {}
+            }
+            pub fn write_str(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn write_int(&mut self, v: i64) {
+                loop {}
+            }
+            pub fn write_uint(&mut self, v: u64) {
+                loop {}
+            }
+            pub fn write_bool(&mut self, v: bool) {
+                loop {}
+            }
+            pub fn write_str_debug(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn take(&mut self) -> String {
+                loop {}
+            }
+        }
+
+    }
+}
+
+pub mod std {
+    pub use crate::core::fmt;
+}
+"#;
+
 /// The phases, in the order they run. A test asserts the session's trace is this
 /// sequence, so the order is a checked claim rather than a comment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -506,6 +594,20 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     };
+    // The crate's own `core`/`std` floor, shipped as source and parsed beside the
+    // crate root. It is what `use core::fmt::…` resolves against: this build reads
+    // no dependency's metadata, so the formatting traits, the `Formatter` and the
+    // `Result` they return have to exist somewhere. Parsing it here rather than
+    // registering it by hand keeps one registration path for every item.
+    if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+        match s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags) {
+            Some(prelude) => parsed.items.extend(prelude.items),
+            None => {
+                s.stamps.stamp(Phase::Parse, &s.store);
+                return finish(s, inv, input_path.as_deref());
+            }
+        }
+    }
     if parsed.attrs > 0 {
         // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
         // file means; this front end carries them and this build refuses them
@@ -684,6 +786,11 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     for body in bodies {
         let owner = s.store.bodies.get(body as usize).map(|row| row.owner).unwrap_or(0);
         if !resolution.params(owner).is_empty() {
+            continue;
+        }
+        // A `core::fmt` leaf is lowered by the compiler, not checked and emitted
+        // from the prelude's placeholder body: it has no program of its own.
+        if resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
@@ -1006,7 +1113,11 @@ fn bodies_without_objects(store: &Store, res: &busty_resolve::Resolution, emitte
         store
             .bodies
             .get(body as usize)
-            .map(|row| res.params(row.owner).is_empty() && !emitted.contains(&row.owner))
+            .map(|row| {
+                res.params(row.owner).is_empty()
+                    && !res.builtins.methods.contains_key(&row.owner)
+                    && !emitted.contains(&row.owner)
+            })
             .unwrap_or(false)
     })
 }
@@ -1609,7 +1720,17 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
         let (kind, span, value) = match &statement.form {
             StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
             StmtForm::Expr(expr) => match &expr.kind {
-                ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
+                ExprKind::Fmt { pieces, .. } => (
+                    hir_kind::PRINTLN_STMT,
+                    statement.span,
+                    pieces
+                        .iter()
+                        .find_map(|piece| match piece {
+                            busty_syntax::FmtPiece::Lit(text) => Some(text.clone()),
+                            busty_syntax::FmtPiece::Arg { .. } => None,
+                        })
+                        .unwrap_or_default(),
+                ),
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),

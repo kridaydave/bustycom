@@ -49,7 +49,7 @@ use busty_diag::{Code, Diags};
 use busty_mir::{Callee, Local, MirBody, Operand, Place, Projection, Rvalue, Statement, Terminator};
 use busty_mono::Instance;
 use busty_span::Span;
-use busty_store::{AdtLayout, DefId, FnSig, Ty};
+use busty_store::{AdtLayout, DefId, FnSig, Intrinsic, Ty};
 use busty_syntax::{BinOp, UnOp};
 
 /// One item's worth of work: the body, the instantiations it needs, and the
@@ -536,6 +536,7 @@ impl LlvmBackend {
             })
         });
         let mut declared: Vec<DefId> = Vec::new();
+        let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         for block in &item.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
@@ -545,6 +546,11 @@ impl LlvmBackend {
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
+                    Callee::Intrinsic(id) => {
+                        if !used_intrinsics.contains(id) {
+                            used_intrinsics.push(*id);
+                        }
+                    }
                     // A recursive call needs no declaration: this module is where
                     // the callee is defined.
                     Callee::Func(def) if *def != item.def && !declared.contains(def) => {
@@ -596,7 +602,7 @@ impl LlvmBackend {
                         let mut all: Vec<&Operand> = args.iter().collect();
                         match callee {
                             Callee::Ptr(operand) | Callee::Closure(operand) => all.push(operand),
-                            Callee::Println(_) | Callee::Func(_) => {}
+                            Callee::Println(_) | Callee::Func(_) | Callee::Intrinsic(_) => {}
                         }
                         all
                     }
@@ -610,6 +616,7 @@ impl LlvmBackend {
                     | Rvalue::Discriminant(_)
                     | Rvalue::Len(_)
                     | Rvalue::MakeSlice { .. }
+                    | Rvalue::StrLit { .. }
                     | Rvalue::Closure { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -679,10 +686,17 @@ impl LlvmBackend {
         if !panics.is_empty() {
             ir.push_str("@stderr = external global ptr\n");
             ir.push_str("declare i32 @fprintf(ptr, ...)\n");
-            ir.push_str("declare void @exit(i32)\n");
+            if !used_intrinsics.contains(&Intrinsic::Exit) {
+                ir.push_str("declare void @exit(i32)\n");
+            }
             for name in &panics {
                 ir.push_str(&panic_helper(name));
             }
+            ir.push('\n');
+        }
+
+        if !used_intrinsics.is_empty() {
+            ir.push_str(&fmt_runtime(&used_intrinsics));
             ir.push('\n');
         }
 
@@ -784,6 +798,11 @@ impl LlvmBackend {
                                 "undef".to_owned()
                             };
                             for (index, field) in fields.iter().enumerate() {
+                                // A `()` payload occupies no slot: `Ok(())` is its tag
+                                // and nothing else.
+                                if layout.variants.get(variant_index as usize).and_then(|v| v.fields.get(index)).is_some_and(|ty| *ty == Ty::Unit) {
+                                    continue;
+                                }
                                 let (value, ty) = value_of(item, field, &mut temps, &mut ir)?;
                                 let Some(slot) = layout.llvm_index(variant_index, index as u32) else {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
@@ -939,6 +958,17 @@ impl LlvmBackend {
                         let with_data = temps.next();
                         ir.push_str(&format!(
                             "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"
+                        ));
+                        let done = temps.next();
+                        ir.push_str(&format!(
+                            "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"
+                        ));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::StrLit { index, len } => {
+                        let with_data = temps.next();
+                        ir.push_str(&format!(
+                            "  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr @.str.{index}, 0\n"
                         ));
                         let done = temps.next();
                         ir.push_str(&format!(
@@ -1176,6 +1206,73 @@ impl LlvmBackend {
                                             item.llvm(dest_ty),
                                             dest.0
                                         ));
+                                    }
+                                }
+                            }
+                            Callee::Intrinsic(id) => {
+                                match id {
+                                    Intrinsic::Open => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let temp = temps.next();
+                                        ir.push_str(&format!("  %{temp} = call i64 @busty_fmt_open(i64 {value})\n"));
+                                        if item.llvm(dest_ty) != "void" {
+                                            ir.push_str(&format!("  store i64 %{temp}, ptr %l{}\n", dest.0));
+                                        }
+                                    }
+                                    Intrinsic::Take => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let temp = temps.next();
+                                        ir.push_str(&format!("  %{temp} = call i64 @busty_fmt_take(ptr {value})\n"));
+                                        if item.llvm(dest_ty) != "void" {
+                                            ir.push_str(&format!("  store i64 %{temp}, ptr %l{}\n", dest.0));
+                                        }
+                                    }
+                                    Intrinsic::Flush => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_flush(ptr {value})\n"));
+                                    }
+                                    Intrinsic::Append | Intrinsic::WriteStr => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_append(ptr {f}, {} {s})\n",
+                                            item.llvm(sty)
+                                        ));
+                                    }
+                                    Intrinsic::WriteInt | Intrinsic::WriteUint => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, ty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let widened = widen64(&mut ir, &mut temps, value, ty);
+                                        let symbol = if matches!(id, Intrinsic::WriteInt) {
+                                            "busty_fmt_write_int"
+                                        } else {
+                                            "busty_fmt_write_uint"
+                                        };
+                                        ir.push_str(&format!("  call void @{symbol}(ptr {f}, i64 {widened})\n"));
+                                    }
+                                    Intrinsic::WriteBool => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (value, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_write_bool(ptr {f}, i1 {value})\n"));
+                                    }
+                                    Intrinsic::WriteStrDebug => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!(
+                                            "  call void @busty_fmt_write_str_debug(ptr {f}, {} {s})\n",
+                                            item.llvm(sty)
+                                        ));
+                                    }
+                                    Intrinsic::WriteString => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (s, sty) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        let adt = item.llvm(sty);
+                                        let handle = temps.next();
+                                        ir.push_str(&format!("  %{handle} = extractvalue {adt} {s}, 0\n"));
+                                        ir.push_str(&format!("  call void @busty_fmt_write_string(ptr {f}, i64 %{handle})\n"));
+                                    }
+                                    Intrinsic::Exit => {
+                                        ir.push_str("  call void @busty_fmt_exit()\n");
                                     }
                                 }
                             }
@@ -1424,6 +1521,21 @@ fn value_of(
     }
 }
 
+/// Widen an integer to i64, the width the formatting leaves take: a narrow
+/// argument is sign- or zero-extended before the call, never passed at its own
+/// width.
+fn widen64(ir: &mut String, temps: &mut TempCounter, value: String, ty: Ty) -> String {
+    if let Ty::Int(int) = ty {
+        if int.bits() < 64 {
+            let temp = temps.next();
+            let op = if int.signed() { "sext" } else { "zext" };
+            ir.push_str(&format!("  %{temp} = {op} i{} {value} to i64\n", int.bits()));
+            return format!("%{temp}");
+        }
+    }
+    value
+}
+
 /// Widen an integer to the width `printf` reads from its varargs list: the C
 /// calling convention passes `int` and `long`, so a narrow argument is extended
 /// before the call and never passed at its own width.
@@ -1591,6 +1703,277 @@ fn module_source(module: &str) -> String {
 fn first_lines(text: &str, count: usize) -> String {
     text.lines().take(count).collect::<Vec<_>>().join(" | ")
 }
+
+
+/// The runtime a formatting expression is lowered against: one heap sink per
+/// `Formatter` handle, and the leaf conversions the prelude's `write_str`,
+/// `write_int` and friends call. Emitted once per module that uses any of them,
+/// because every item is its own module and there is no shared runtime library.
+fn fmt_runtime(used: &[Intrinsic]) -> String {
+    let has = |id: Intrinsic| used.contains(&id);
+    let mut out = String::new();
+    out.push_str("%fmt.sink = type { i64, ptr, i64, i64 }\n");
+    out.push_str("declare ptr @malloc(i64)\n");
+    out.push_str("declare ptr @realloc(ptr, i64)\n");
+    out.push_str("declare i64 @write(i32, ptr, i64)\n");
+    out.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
+    if has(Intrinsic::Exit) {
+        out.push_str("declare void @exit(i32)\n");
+    }
+    out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+    if has(Intrinsic::WriteInt) {
+        out.push_str("@.fmt.ld = private unnamed_addr constant [4 x i8] c\"%ld\\00\"\n");
+    }
+    if has(Intrinsic::WriteUint) {
+        out.push_str("@.fmt.lu = private unnamed_addr constant [4 x i8] c\"%lu\\00\"\n");
+    }
+    if has(Intrinsic::WriteBool) {
+        out.push_str("@.fmt.true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
+        out.push_str("@.fmt.false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
+    }
+    if has(Intrinsic::WriteStrDebug) {
+        out.push_str("@.fmt.quote = private unnamed_addr constant [2 x i8] c\"\\22\\00\"\n");
+        out.push_str("@.fmt.esc_quote = private unnamed_addr constant [3 x i8] c\"\\5C\\22\\00\"\n");
+        out.push_str("@.fmt.esc_backslash = private unnamed_addr constant [3 x i8] c\"\\5C\\5C\\00\"\n");
+        out.push_str("@.fmt.esc_n = private unnamed_addr constant [3 x i8] c\"\\5C\\6E\\00\"\n");
+        out.push_str("@.fmt.esc_t = private unnamed_addr constant [3 x i8] c\"\\5C\\74\\00\"\n");
+        out.push_str("@.fmt.esc_r = private unnamed_addr constant [3 x i8] c\"\\5C\\72\\00\"\n");
+    }
+    out.push_str(FMT_APPEND_RAW);
+    if has(Intrinsic::Open) {
+        out.push_str(FMT_OPEN);
+    }
+    if has(Intrinsic::Take) {
+        out.push_str(FMT_TAKE);
+    }
+    if has(Intrinsic::Flush) {
+        out.push_str(FMT_FLUSH);
+    }
+    if has(Intrinsic::Append) || has(Intrinsic::WriteStr) {
+        out.push_str(FMT_APPEND);
+    }
+    if has(Intrinsic::WriteInt) {
+        out.push_str(FMT_WRITE_INT);
+    }
+    if has(Intrinsic::WriteUint) {
+        out.push_str(FMT_WRITE_UINT);
+    }
+    if has(Intrinsic::WriteBool) {
+        out.push_str(FMT_WRITE_BOOL);
+    }
+    if has(Intrinsic::WriteStrDebug) {
+        out.push_str(FMT_WRITE_STR_DEBUG);
+    }
+    if has(Intrinsic::WriteString) {
+        out.push_str(FMT_WRITE_STRING);
+    }
+    if has(Intrinsic::Exit) {
+        out.push_str(FMT_EXIT);
+    }
+    out
+}
+
+const FMT_APPEND_RAW: &str = r#"define internal void @busty_fmt_append_raw(ptr %f, ptr %data, i64 %len) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
+  %old = load i64, ptr %lenp
+  %new = add i64 %old, %len
+  %capp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 3
+  %cap = load i64, ptr %capp
+  %need = icmp ugt i64 %new, %cap
+  br i1 %need, label %grow, label %append
+grow:
+  %double = mul i64 %new, 2
+  %under = icmp ult i64 %double, 16
+  %newcap = select i1 %under, i64 16, i64 %double
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %oldbuf = load ptr, ptr %bufp
+  %grown = call ptr @realloc(ptr %oldbuf, i64 %newcap)
+  store ptr %grown, ptr %bufp
+  store i64 %newcap, ptr %capp
+  br label %append
+append:
+  %bufp2 = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %buf = load ptr, ptr %bufp2
+  %dest = getelementptr inbounds i8, ptr %buf, i64 %old
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %data, i64 %len, i1 false)
+  store i64 %new, ptr %lenp
+  ret void
+}
+"#;
+
+const FMT_OPEN: &str = r#"define internal i64 @busty_fmt_open(i64 %kind) {
+entry:
+  %sink = call ptr @malloc(i64 32)
+  %kindp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 0
+  store i64 %kind, ptr %kindp
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  store ptr null, ptr %bufp
+  %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
+  store i64 0, ptr %lenp
+  %capp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 3
+  store i64 0, ptr %capp
+  %h = ptrtoint ptr %sink to i64
+  ret i64 %h
+}
+"#;
+
+const FMT_TAKE: &str = r#"define internal i64 @busty_fmt_take(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  ret i64 %h
+}
+"#;
+
+const FMT_FLUSH: &str = r#"define internal void @busty_fmt_flush(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %kindp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 0
+  %kind = load i64, ptr %kindp
+  %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
+  %len = load i64, ptr %lenp
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %buf = load ptr, ptr %bufp
+  %isout = icmp eq i64 %kind, 1
+  br i1 %isout, label %out, label %checkerr
+out:
+  %w1 = call i64 @write(i32 1, ptr %buf, i64 %len)
+  br label %reset
+checkerr:
+  %iserr = icmp eq i64 %kind, 2
+  br i1 %iserr, label %err, label %reset
+err:
+  %w2 = call i64 @write(i32 2, ptr %buf, i64 %len)
+  br label %reset
+reset:
+  store i64 0, ptr %lenp
+  ret void
+}
+"#;
+
+const FMT_APPEND: &str = r#"define internal void @busty_fmt_append(ptr %f, { ptr, i64 } %s) {
+entry:
+  %data = extractvalue { ptr, i64 } %s, 0
+  %len = extractvalue { ptr, i64 } %s, 1
+  call void @busty_fmt_append_raw(ptr %f, ptr %data, i64 %len)
+  ret void
+}
+"#;
+
+const FMT_WRITE_INT: &str = r#"define internal void @busty_fmt_write_int(ptr %f, i64 %v) {
+entry:
+  %buf = alloca [32 x i8]
+  %bufp = getelementptr inbounds [32 x i8], ptr %buf, i64 0, i64 0
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %bufp, i64 32, ptr @.fmt.ld, i64 %v)
+  %n64 = sext i32 %n to i64
+  call void @busty_fmt_append_raw(ptr %f, ptr %bufp, i64 %n64)
+  ret void
+}
+"#;
+
+const FMT_WRITE_UINT: &str = r#"define internal void @busty_fmt_write_uint(ptr %f, i64 %v) {
+entry:
+  %buf = alloca [32 x i8]
+  %bufp = getelementptr inbounds [32 x i8], ptr %buf, i64 0, i64 0
+  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %bufp, i64 32, ptr @.fmt.lu, i64 %v)
+  %n64 = sext i32 %n to i64
+  call void @busty_fmt_append_raw(ptr %f, ptr %bufp, i64 %n64)
+  ret void
+}
+"#;
+
+const FMT_WRITE_BOOL: &str = r#"define internal void @busty_fmt_write_bool(ptr %f, i1 %v) {
+entry:
+  br i1 %v, label %yes, label %no
+yes:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.true, i64 4)
+  br label %done
+no:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.false, i64 5)
+  br label %done
+done:
+  ret void
+}
+"#;
+
+const FMT_WRITE_STR_DEBUG: &str = r#"define internal void @busty_fmt_write_str_debug(ptr %f, { ptr, i64 } %s) {
+entry:
+  %data = extractvalue { ptr, i64 } %s, 0
+  %len = extractvalue { ptr, i64 } %s, 1
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.quote, i64 1)
+  %i = alloca i64
+  store i64 0, ptr %i
+  br label %head
+head:
+  %iv = load i64, ptr %i
+  %more = icmp ult i64 %iv, %len
+  br i1 %more, label %body, label %done
+body:
+  %bp = getelementptr inbounds i8, ptr %data, i64 %iv
+  %b = load i8, ptr %bp
+  %isq = icmp eq i8 %b, 34
+  br i1 %isq, label %q, label %c1
+q:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_quote, i64 2)
+  br label %step
+c1:
+  %isb = icmp eq i8 %b, 92
+  br i1 %isb, label %bs, label %c2
+bs:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_backslash, i64 2)
+  br label %step
+c2:
+  %isn = icmp eq i8 %b, 10
+  br i1 %isn, label %nl, label %c3
+nl:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_n, i64 2)
+  br label %step
+c3:
+  %ist = icmp eq i8 %b, 9
+  br i1 %ist, label %tb, label %c4
+tb:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_t, i64 2)
+  br label %step
+c4:
+  %isr = icmp eq i8 %b, 13
+  br i1 %isr, label %cr, label %plain
+cr:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.esc_r, i64 2)
+  br label %step
+plain:
+  call void @busty_fmt_append_raw(ptr %f, ptr %bp, i64 1)
+  br label %step
+step:
+  %next = add i64 %iv, 1
+  store i64 %next, ptr %i
+  br label %head
+done:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.quote, i64 1)
+  ret void
+}
+"#;
+
+const FMT_WRITE_STRING: &str = r#"define internal void @busty_fmt_write_string(ptr %f, i64 %handle) {
+entry:
+  %sink = inttoptr i64 %handle to ptr
+  %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
+  %len = load i64, ptr %lenp
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %buf = load ptr, ptr %bufp
+  call void @busty_fmt_append_raw(ptr %f, ptr %buf, i64 %len)
+  ret void
+}
+"#;
+
+const FMT_EXIT: &str = r#"define internal void @busty_fmt_exit() {
+entry:
+  call void @exit(i32 101)
+  unreachable
+}
+"#;
 
 /// The panic a failed run-time check reports, in rustc's words, written to stderr
 /// and ending the process with rustc's panic status (101). The location rustc
