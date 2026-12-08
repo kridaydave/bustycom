@@ -880,10 +880,15 @@ impl UnOp {
 pub struct ParsedFile {
     pub file: FileId,
     pub items: Vec<ItemTree>,
-    /// Inner attributes (`#![…]`), counted. `#![no_std]` changes what the file
-    /// means, so a crate-level attribute is carried and refused rather than
-    /// ignored.
-    pub attrs: usize,
+    /// The dotted path of every inner attribute (`#![…]`) at the head of the
+    /// file, in source order. `#![cfg(…)]` decides which items exist and
+    /// `#![no_std]` decides what a path means, so the front end carries the names
+    /// rather than counting them and the driver decides one at a time — a count
+    /// cannot tell an attribute this build honours from one it must refuse.
+    ///
+    /// A `doc` attribute is not one of these: `//!` at the top of a file is
+    /// documentation to `syn` (`#![doc = "…"]`) and decides nothing.
+    pub attrs: Vec<String>,
 }
 
 impl Footprint for ParsedFile {
@@ -891,6 +896,8 @@ impl Footprint for ParsedFile {
         // A token tree is 32 B (measured, `experiments/syn-cost`); the item row is
         // 32 B of span/kind/token-stream header.
         busty_span::vec_capacity_bytes(&self.items)
+            + busty_span::vec_capacity_bytes(&self.attrs)
+            + self.attrs.iter().map(|path| path.capacity() as u64).sum::<u64>()
     }
 }
 
@@ -1156,9 +1163,15 @@ impl Frontend for SynFrontend {
                 let items = ast.items.iter().map(|item| item_tree(item, &lines, file)).collect();
                 // A doc comment is an inner attribute to `syn` (`#![doc = "…"]`)
                 // and decides nothing: `//!` at the top of a file is documentation,
-                // not a `#![no_std]`. Only the attributes that change what the file
-                // means are counted.
-                Some(ParsedFile { file, items, attrs: ast.attrs.iter().filter(|attr| !attr.path().is_ident("doc")).count() })
+                // not a `#![no_std]`. Only the attributes that can change what the
+                // file means are carried, by name, for the driver to decide on.
+                let attrs = ast
+                    .attrs
+                    .iter()
+                    .filter(|attr| !attr.path().is_ident("doc"))
+                    .map(|attr| dotted(&attr.path()))
+                    .collect();
+                Some(ParsedFile { file, items, attrs })
             }
             Err(err) => {
                 let start = err.span().start();
@@ -1375,6 +1388,13 @@ fn item_tree_at(item: &syn::Item, at: Span) -> ItemTree {
     let mut tree = item_tree_spans(item, &SpanMap(at), at.file);
     tree.origin = None;
     tree
+}
+
+/// A path as written, `::` between its segments: how a refusal names an
+/// attribute it could not honour, and how a derive names its trait.
+#[cfg(feature = "syn-frontend")]
+fn dotted(path: &syn::Path) -> String {
+    path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::")
 }
 
 /// A macro's output, parsed into items positioned at the invocation.
@@ -3980,6 +4000,18 @@ mod tests {
             assert_eq!(s.style, style, "{src}");
             assert_eq!(s.fields.len(), count, "{src}");
         }
+    }
+
+    #[test]
+    fn a_crate_header_is_carried_by_name_without_its_doc_comment() {
+        let src = "//! docs\n#![doc(html_root_url = \"https://docs.rs/x\")]\n#![no_std]\n#![allow(unused)]\n\nstruct A;";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        assert_eq!(parsed.attrs, ["no_std", "allow"], "a `doc` attribute decides nothing and is not carried");
+        let plain = "struct A;";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend.parse_file(FileId(0), plain, &mut diags).expect("parses");
+        assert!(parsed.attrs.is_empty());
     }
 
     #[test]

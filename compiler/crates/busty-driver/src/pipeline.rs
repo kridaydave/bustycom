@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use busty_codegen::{Backend, CodegenItem, LlvmBackend, Object};
 use busty_diag::{Code, Diags, ErrorFormat};
 use busty_mono::InstanceIndex;
-use busty_span::{Footprint, SourceMap, Span};
+use busty_span::{FileId, Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, HirNode, Store};
 use busty_syntax::{BodyTree, Derive, Expand, ExprKind, Frontend, ItemData, ItemTree, StmtForm};
 use busty_typeck::{build_coherence, check_body, check_item_const, ParamName};
@@ -676,15 +676,8 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             }
         }
     }
-    if parsed.attrs > 0 {
-        // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
-        // file means; this front end carries them and this build refuses them
-        // instead of compiling a crate whose own header it ignored.
-        s.diags.error(
-            Code::UNSUPPORTED,
-            Span::DUMMY,
-            "a crate-level inner attribute (`#![…]`) is not implemented in this build",
-        );
+    if !apply_inner_attrs(s, file, &parsed.attrs, "") {
+        s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
         return finish(s, inv, input_path.as_deref());
     }
     // The directory a root's `mod name;` is looked up in is the root file's own
@@ -1735,6 +1728,77 @@ pub fn module_dir_of(path: &Path) -> Option<PathBuf> {
 /// `tests/module_depth.rs` builds each of those four facts.
 const MAX_MODULE_DEPTH: usize = 64;
 
+/// What this build does with one inner attribute (`#![…]`) of a file's header.
+enum InnerAttr {
+    /// It decides diagnostics or a resource limit and nothing about what the
+    /// program means, so it is accepted and said out loud rather than dropped.
+    Ignored(&'static str),
+    /// It decides which items exist, what a path means, or where the program
+    /// starts.
+    Refused,
+}
+
+fn classify_inner_attr(path: &str) -> InnerAttr {
+    match path {
+        // Not honoured, and not silent either: this build has one prelude and it is
+        // present in every crate — `Vec`, `String` and `println!` are builtins here,
+        // not `std` items — so there is nothing for `#![no_std]` to remove. A
+        // `no_std` program that never reaches for one compiles the same as it does
+        // under rustc, and one that does reach for one compiles *here* where rustc
+        // answers E0433. That is a divergence, so it is said out loud.
+        "no_std" => InnerAttr::Ignored(
+            "this build's prelude is present in every crate, so there is no `std` for it to remove: a `no_std` \
+             crate that reaches for `Vec`, `String` or `println!` compiles here where rustc refuses it",
+        ),
+        "allow" | "warn" | "expect" => InnerAttr::Ignored("this build does not implement lint levels"),
+        "deny" | "forbid" => InnerAttr::Ignored("this build's lints never fail the build"),
+        "feature" => InnerAttr::Ignored("this build does not gate on feature flags"),
+        "recursion_limit" | "type_length_limit" => InnerAttr::Ignored("this build enforces its own limits instead"),
+        "windows_subsystem" => InnerAttr::Ignored("it decides nothing on a non-Windows host"),
+        // `register_tool` makes `#[clippy::…]` legal and `macro_use` is a scoping
+        // hint; neither changes what the program does. The other crate-level
+        // plumbing (`stable`, `unstable`, `automatically_derived`,
+        // `allow_internal_unstable`, `register_attr`) is a hard error or a nightly
+        // gate in rustc, so accepting it here would compile a crate rustc rejects:
+        // those fall through to `Refused` by name.
+        "register_tool" | "macro_use" => InnerAttr::Ignored("it decides nothing about what the program does"),
+        _ => InnerAttr::Refused,
+    }
+}
+
+/// Decide a file's inner attributes one at a time, before anything is lowered.
+///
+/// Returns false when one of them is refused: `#![cfg(…)]` decides which items
+/// exist and `#![no_main]` decides where the program starts, so a build that
+/// ignored one would compile a file whose own header it never honoured. `site`
+/// says which file the header belongs to, and is empty for the crate root.
+fn apply_inner_attrs(s: &mut Session, file: FileId, attrs: &[String], site: &str) -> bool {
+    let mut accepted = true;
+    for path in attrs {
+        let subject = if site.is_empty() {
+            format!("the crate-level `#![{path}]`")
+        } else {
+            format!("`#![{path}]`{site}")
+        };
+        match classify_inner_attr(path) {
+            InnerAttr::Ignored(why) => s.diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!("{subject} is accepted and not emitted: {why}"),
+            )),
+            InnerAttr::Refused => {
+                s.diags.error(
+                    Code::UNSUPPORTED,
+                    Span::new(file, 0, 0),
+                    format!("{subject} is not implemented in this build: it decides what the file means"),
+                );
+                accepted = false;
+            }
+        }
+    }
+    accepted
+}
+
 /// Read every `mod name;` under `items` into the module that declares it, and
 /// recurse into the files this pulls in.
 fn load_modules(s: &mut Session, inv: &Invocation, items: &mut [ItemTree], dir: Option<&Path>, depth: usize) -> bool {
@@ -1852,15 +1916,7 @@ fn load_module(
     };
     let text = s.sources.get(file).map(|f| f.src.clone()).unwrap_or_default();
     let parsed = s.frontend.parse_file(file, &text, &mut s.diags)?;
-    if parsed.attrs > 0 {
-        // A module file's inner attributes are the module's own lint settings and
-        // feature gates; this build honours neither, and dropping them would
-        // compile a file whose header it ignored.
-        s.diags.error(
-            Code::UNSUPPORTED,
-            Span::new(file, 0, 0),
-            format!("an inner attribute (`#![…]`) in the file of module `{}` is not implemented in this build", tree.name),
-        );
+    if !apply_inner_attrs(s, file, &parsed.attrs, &format!(" in the file of module `{}`", tree.name)) {
         return None;
     }
     tree.file = Some(path.display().to_string());
@@ -2513,13 +2569,71 @@ mod tests {
             ("extern \"C\" fn main() { println!(\"x\"); }", "an `extern` function"),
             ("const fn main() { println!(\"x\"); }", "a `const fn`"),
             ("async fn main() { println!(\"x\"); }", "an `async fn`"),
-            ("#![no_std]\nfn main() { println!(\"x\"); }", "crate-level inner attribute"),
+            ("#![no_main]\nfn main() { println!(\"x\"); }", "crate-level `#![no_main]`"),
             ("fn main() { #[cfg(any())] println!(\"x\"); }", "a statement attribute"),
             // A `where` clause constrains an item exactly as a parameter does, and
             // it was the one fact the front end still dropped: this exact program
             // built and printed while rustc rejects it with E0277.
             ("fn main() where Vec<u8>: Copy { println!(\"x\"); }", "`where` clause"),
             ("fn helper() where Vec<u8>: Copy { }\nfn main() { println!(\"x\"); }", "`where` clause"),
+        ] {
+            let path = write_crate(source);
+            let inv = inv_for(&path, "--emit=metadata");
+            let mut s = session_with(&inv);
+            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
+            let first = first_error(&s);
+            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}");
+            assert!(first.message.contains(named), "{source}: {}", first.message);
+        }
+    }
+
+    /// A published crate's root opens with its own header, and the attributes in
+    /// it are not one thing: `#![no_std]` asks for the build this compiler already
+    /// is, `#![allow(…)]` decides no more than a lint level, and `#![cfg(…)]`
+    /// decides which items exist. So the header is judged one attribute at a time
+    /// rather than refused as a class — which is what stopped every crate from
+    /// crates.io at its thirty-third line before this test existed.
+    #[test]
+    fn a_crate_header_is_judged_attribute_by_attribute() {
+        let accepted = concat!(
+            "#![doc(html_root_url = \"https://docs.rs/x/1.0.0\")]\n",
+            "#![no_std]\n",
+            "#![allow(clippy::must_use_candidate, unused_comparisons)]\n",
+            "\n",
+            "pub fn one() -> u8 { 1 }\n",
+        );
+        let path = write_crate(accepted);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+        assert!(
+            s.diags
+                .items()
+                .iter()
+                .any(|d| d.level == busty_diag::Level::Warning && d.message.contains("#![allow]")),
+            "an ignored attribute is said out loud: {:?}",
+            s.diags.items()
+        );
+
+        for (source, named) in [
+            ("#![cfg(any())]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![cfg]`"),
+            ("#![cfg_attr(feature = \"std\", no_std)]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![cfg_attr]`"),
+            // A header attribute nobody has classified is refused by name rather
+            // than guessed at: silence about one this build dropped is the class of
+            // bug the whole `attrs` field exists to prevent.
+            ("#![not_a_real_attribute]\npub fn one() -> u8 { 1 }\n", "the crate-level `#![not_a_real_attribute]`"),
+            // Crate-level plumbing that rustc rejects outright is not plumbing this
+            // build may accept: `#![stable]` is E0734 and `#![automatically_derived]`
+            // is "cannot be used on crates", so accepting either would accept a crate
+            // rustc refuses.
+            (
+                "#![stable(feature = \"x\", since = \"1.0.0\")]\npub fn one() -> u8 { 1 }\n",
+                "the crate-level `#![stable]`",
+            ),
+            (
+                "#![automatically_derived]\npub fn one() -> u8 { 1 }\n",
+                "the crate-level `#![automatically_derived]`",
+            ),
         ] {
             let path = write_crate(source);
             let inv = inv_for(&path, "--emit=metadata");
