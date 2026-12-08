@@ -209,7 +209,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
         .collect();
     // Exact, for the same reason as the program count: a row that disappears is a
     // construct the table no longer says it refuses.
-    assert_eq!(entries.len(), 132, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 134, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();
@@ -306,7 +306,7 @@ fn every_rustc_code_in_the_table_is_the_code_rustc_gives() {
         .collect();
     // Exact, like the other counts: a row added beside a row downgraded to a
     // `BUSTY…` code would keep the total and silently lose its check.
-    assert_eq!(rows.len(), 64, "the table has {} rows carrying a rustc code", rows.len());
+    assert_eq!(rows.len(), 66, "the table has {} rows carrying a rustc code", rows.len());
 
     let out = scratch("rustc-codes");
     let mut failures: Vec<String> = Vec::new();
