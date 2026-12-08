@@ -54,8 +54,8 @@ comparison. Neither is a discovery.
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
 | `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
-| `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
 | `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
+| `p32_vec` | `Vec` through `Vec::new` and `Vec::with_capacity`, `push` with `std`'s growth, `len` and `capacity`, an index read and write, `&v` and `&v[a..b]` as slices, `for` over a vector by reference and by value, `pop` with the `Option` tag it answers, `clear`, a vector of structs, a vector in a struct field, and a vector passed in and returned |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -298,27 +298,46 @@ because they are runtime behaviour this layer deliberately does not implement:
   array's is — so a vector of vectors (`refusals/vec_of_vec.rs`) and a vector of a
   slice or a reference are refused by name under `BUSTY002`. Its element type comes
   from the annotation, because neither constructor names one: `let v = Vec::new();`
-  is rustc's `E0282` here as there (`refusals/vec_without_annotation.rs`).
+  is rustc's `E0282` here as there (`refusals/vec_without_annotation.rs`), and an
+  annotation that is not a vector is its `E0308`.
   The growth is `std`'s and it is observable through `capacity()`: the smallest
   non-zero capacity is eight elements when an element is one byte, four up to 1,024
-  bytes and one above that, then doubling. `with_capacity(n)` allocates exactly `n`.
-  What a vector does *not* get is a drop flag: a vector held by a binding the body
+  bytes and one above that, then doubling. `with_capacity(n)` allocates exactly `n`,
+  and a capacity this build cannot represent is rustc's `capacity overflow` panic
+  (exit 101) rather than a wrapped byte count.
+  What a vector does *not* get is a drop flag. A vector held by a **local** the body
   never moves has its buffer freed on the way out of the frame, at the end of the
-  body and before every `return`, and a vector declared inside a loop body or an
-  inner block is freed only when the frame returns rather than per iteration — so a
-  loop that builds a vector each turn leaks the turns before the last. A binding
-  that is moved on one path and not the other is left to its new owner on every
-  path, which is the same leak with the opposite sign. `for x in v` frees the buffer
-  when the loop ends, after the last element has moved out. None of it is
-  observable on stdout, so the corpus pins the lengths and capacities and the
-  compiler's own tests pin the `free`.
+  body and before every `return`; `for x in v` frees its buffer when the loop ends,
+  including a `return` out of the loop body. Three things stay unfreed, each a leak
+  and never a double free: a vector declared inside a loop body or an inner block is
+  freed when the frame returns rather than per iteration; a vector in a **struct
+  field** is never freed, because drops are collected from locals whose own type is
+  a vector and not from the fields inside them; and a local moved on one path and not
+  the other is left to its new owner on every path. None of it is observable on
+  stdout, so the corpus pins the lengths and capacities and the compiler's own tests
+  pin the `free`.
   The elements' drop glue is the identity here, and truthfully so: nothing this
   compiler accepts has a destructor yet (no `Box`, no `Drop`, no `String`), so the
   step that will run a vector's element glue is the first statement of the free and
   is where the box thread's glue lands.
-  Sizing is this backend's own: `with_capacity` multiplies by the element's size as
-  the LLVM struct layout computes it, so padding is counted — the same bytes `llc`
-  reserves for one element.
+  A **reference to a vector** is not a type here: `fn add(v: &mut Vec<i64>)` is
+  refused under `BUSTY002` even though `&v`, `&mut v` and `for x in &v` are
+  expressions. `&v` makes a slice, and a slice does not know it points into a
+  vector's buffer, so a write to the vector after the borrow has moved that buffer:
+  inside a `for` over `&v` the compiler refuses it under rustc's `E0502`
+  (`refusals/vec_write_in_borrowed_loop.rs`), and across a `let` binding it does not
+  — this build has no borrow checker to say how long the slice lives, which is the
+  same silent acceptance the array corpus already has one level down.
+  A `Vec` reached through a closure capture is read through the environment, so
+  `|| v.len()` answers the vector's own length; a method that would *write* it is
+  refused by name, because a closure here captures by value and growing its copy
+  would leave two vectors over one buffer. Sized as this backend lays a struct out:
+  `with_capacity` multiplies by the element's size the way the LLVM struct layout
+  computes it, so padding is counted — the same bytes `llc` reserves for one
+  element. An allocation the allocator refuses aborts (`handle_alloc_error`'s
+  behaviour); at a capacity so large that the kernel's overcommit decides, the two
+  binaries can still disagree about whether it was refused at all, and no case in
+  either corpus goes near that line.
 
 ## Adding a case
 

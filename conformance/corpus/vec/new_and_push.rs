@@ -3,8 +3,8 @@
 // exit = 0
 //
 // The shortest vector program: an empty one has no buffer and no capacity, the
-// third push allocates, the growth is `std`'s (four elements for a `i64`), and an
-// index write lands where the read expects it.
+// first push allocates `std`'s smallest four elements for an `i64`, filling them
+// doubles it, and an index write lands where the read expects it.
 // ---
 fn main() {
     let mut v: Vec<i64> = Vec::new();

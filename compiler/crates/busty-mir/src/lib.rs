@@ -937,6 +937,11 @@ impl Builder<'_> {
         let vec_local = self.temp(vec.ty);
         self.assign(vec_local, Rvalue::Use(value));
         let vec_place = Place { local: vec_local, projections: Vec::new() };
+        // A `return` out of the loop body leaves before the release below runs, so
+        // the loop's copy of the vector joins the frame's drops for as long as the
+        // body is being lowered. The release zeroes the words it frees, so a later
+        // drop of the same slot finds nothing to free.
+        self.drops.push(vec_local);
         let index = self.temp(Ty::Int(IntTy::Usize));
         self.assign(index, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
         let len = self.temp(Ty::Int(IntTy::Usize));
@@ -957,6 +962,7 @@ impl Builder<'_> {
         self.loops.push(LoopTarget { head: step, exit });
         self.lower_block(body, None)?;
         self.loops.pop();
+        self.drops.pop();
         if self.open {
             self.terminate(Terminator::Goto(step));
         }

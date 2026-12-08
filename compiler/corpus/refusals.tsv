@@ -133,3 +133,4 @@ vec_without_annotation.rs	E0282	type annotations needed
 vec_of_vec.rs	BUSTY002	a vector of `Vec<i32>`
 vec_push_immutable.rs	E0596	cannot borrow `v` as mutable
 vec_use_after_move.rs	E0382	borrow of moved value: `v`
+vec_write_in_borrowed_loop.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable

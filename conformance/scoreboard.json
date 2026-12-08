@@ -3,25 +3,25 @@
   "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 196,
-    "sha256": "4af82f789fd1f21711faf74a98a4756be3c712d34e800d676429595b2ea57d91"
+    "cases": 198,
+    "sha256": "76587a7e3f59233e1789b949e225e074db44d48f9f0cc7e17d23f5e87837e4b6"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "eab977d11e51b049"
+    "bustyc_sha256": "90f6412beab790fe"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T04:08:36Z",
-  "run_s": 80.6,
+  "measured_at": "2026-12-08T04:22:48Z",
+  "run_s": 79.1,
   "totals": {
-    "cases": 196,
-    "passed": 176,
+    "cases": 198,
+    "passed": 178,
     "refused": 20,
     "failed": 0,
-    "passed_behaviour": 104,
-    "passed_diagnostic": 72,
+    "passed_behaviour": 105,
+    "passed_diagnostic": 73,
     "passed_promoted": 0
   },
   "categories": [
@@ -76,8 +76,8 @@
     },
     {
       "category": "vec",
-      "cases": 12,
-      "passed": 11,
+      "cases": 14,
+      "passed": 13,
       "refused": 1,
       "failed": 0
     }
@@ -3783,6 +3783,46 @@
       }
     },
     {
+      "case": "conformance/corpus/vec/borrowed_loop_write.rs",
+      "category": "vec",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0502",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0502",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/capture_read.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 2\n4\n2\n",
+        "stdout_sha256": "94267831d16ec75ca73470c5e74928c04e494b6f796c91df595e207ac3826097",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 2\n4\n2\n",
+        "stdout_sha256": "94267831d16ec75ca73470c5e74928c04e494b6f796c91df595e207ac3826097",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/vec/for_by_ref.rs",
       "category": "vec",
       "kind": "pass",
@@ -4026,8 +4066,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 196,
-    "min_passed": 176,
+    "min_cases": 198,
+    "min_passed": 178,
     "failed_exempt": [],
     "ok": true,
     "reasons": []

@@ -757,6 +757,11 @@ struct Checker<'a> {
     /// what a sibling block needs: equal depth is not one scope.
     next_scope: usize,
     loops: Vec<LoopInfo>,
+    /// The vectors a live `for` loop is reading through a slice of their buffer.
+    /// Writing one would move the buffer under the loop, which rustc refuses with
+    /// E0502, and this build has no borrow checker to reach the same answer any
+    /// other way.
+    frozen: Vec<LocalId>,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
     closure: Option<ClosureBody>,
@@ -943,6 +948,7 @@ pub fn check_body(
         scopes: vec![0],
         next_scope: 1,
         loops: Vec::new(),
+        frozen: Vec::new(),
         closure: None,
         inner_closures: Vec::new(),
         suppressed: false,
@@ -3045,9 +3051,18 @@ impl<'a> Checker<'a> {
         // them and no trait provides them.
         match base_ty {
             Ty::Vec { elem } => {
-                let place = match &receiver_expr.kind {
-                    TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
-                    TExprKind::Read { place } => place.clone(),
+                // A captured vector lives in the closure's environment, not in a
+                // frame slot of its own body: the same walk the path form takes.
+                let env_local = self.closure.as_ref().map(|closure| closure.env_local);
+                let (place, captured) = match &receiver_expr.kind {
+                    TExprKind::Local(local) => match self.capture_of(*local) {
+                        Some(access) => (self.capture_place(access), true),
+                        None => (TPlace { local: *local, projections: Vec::new() }, false),
+                    },
+                    // A capture read on the way in is already the environment
+                    // field, which `check_place` built: the closure's own frame slot
+                    // is not where the vector is.
+                    TExprKind::Read { place } => (place.clone(), Some(place.local) == env_local),
                     _ => {
                         refusal(self.diags, span, &format!("`{name}` on a `Vec` that is not a place"));
                         return Err(());
@@ -3056,31 +3071,62 @@ impl<'a> Checker<'a> {
                 // Every one of these reads the vector's three words through the
                 // place, whether it writes them or not: none of them moves it.
                 let through = |place: &TPlace, ty: Ty| TExpr { ty, span: receiver_expr.span, kind: TExprKind::Read { place: place.clone() } };
-                match (name, args.len()) {
-                    ("len", 0) => {
+                let arity = match name {
+                    "push" => 1,
+                    "len" | "capacity" | "pop" | "clear" => 0,
+                    _ => usize::MAX,
+                };
+                if arity != usize::MAX && arity != args.len() {
+                    let arguments = match arity {
+                        1 => "1 argument",
+                        _ => "0 arguments",
+                    };
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes {arguments} but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                // A closure here captures by value, so its environment holds a copy
+                // of the vector's three words: growing it would leave the caller's
+                // vector and the closure's pointing into one buffer twice.
+                let mut writer = |checker: &mut Self| -> Result<(), ()> {
+                    if captured {
+                        refusal(
+                            checker.diags,
+                            span,
+                            &format!("`{name}` on a vector a closure captured (this build captures by value, so the environment's vector is not the enclosing one)"),
+                        );
+                        return Err(());
+                    }
+                    checker.check_place_can_write(&place, span, false)
+                };
+                match name {
+                    "len" => {
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(value)) });
                     }
-                    ("capacity", 0) => {
+                    "capacity" => {
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Capacity(Box::new(value)) });
                     }
-                    ("push", 1) => {
-                        self.check_place_can_write(&place, span, false)?;
+                    "push" => {
+                        writer(self)?;
                         let value = self.check_expr(&args[0], Some(elem.ty()))?;
                         let value = self.coerce(span, elem.ty(), value)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } });
                     }
-                    ("pop", 0) => {
-                        self.check_place_can_write(&place, span, false)?;
+                    "pop" => {
+                        writer(self)?;
                         let value = through(&place, receiver_expr.ty);
                         return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::VecPop(Box::new(value)) });
                     }
-                    ("clear", 0) => {
-                        self.check_place_can_write(&place, span, false)?;
+                    "clear" => {
+                        writer(self)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecClear(place) });
                     }
-                    (_, _) => {}
+                    _ => {}
                 }
             }
             Ty::Option { .. } => {
@@ -3534,12 +3580,34 @@ impl<'a> Checker<'a> {
                 }
             }
         };
+        // A loop reading a vector through `&v` holds a slice of the vector's
+        // buffer for as long as the body runs: a `push` inside the body would move
+        // that buffer, so the vector is frozen for the body's check.
+        let frozen = match &kind {
+            TExprKind::ForSlice { slice, .. } => match &slice.kind {
+                TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
+                    let local = place.local;
+                    match matches!(self.representative(self.locals[local as usize].ty), Ty::Vec { .. }) {
+                        true => Some(local),
+                        false => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(local) = frozen {
+            self.frozen.push(local);
+        }
         // The moves the loop's own iterator made are not back-edge moves: what the
         // loop reads once, before its first turn, cannot be moved a second time by
         // the second turn. A vector taken by value is exactly that case.
         let before = self.move_flags();
         self.loops.push(LoopInfo { broken: false, break_flags: None });
         let checked = self.check_block(body, Some(Ty::Unit), span);
+        if frozen.is_some() {
+            self.frozen.pop();
+        }
         let exits = self.loops.pop().and_then(|info| info.break_flags);
         self.scopes.pop();
         let checked = checked?;
@@ -3999,6 +4067,7 @@ impl<'a> Checker<'a> {
             scopes: vec![0],
             next_scope: 1,
             loops: Vec::new(),
+            frozen: Vec::new(),
             suppressed: false,
             no_move: false,
             created_closures: Vec::new(),
@@ -4463,6 +4532,18 @@ impl<'a> Checker<'a> {
 
     /// `&mut place`: the same two mutability rules, with the borrow's own wording.
     fn check_place_can_write(&mut self, place: &TPlace, span: Span, writing: bool) -> Result<(), ()> {
+        // A vector a live `for` loop is reading through a slice of its buffer
+        // cannot be written: growing it moves the buffer the loop is walking, which
+        // is rustc's E0502 and a read of freed memory here.
+        if self.frozen.contains(&place.local) {
+            let name = self.locals[place.local as usize].name.clone();
+            self.diags.error(
+                Code::BORROW_CONFLICT,
+                span,
+                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+            );
+            return Err(());
+        }
         let local = &self.locals[place.local as usize];
         // Writability follows the projections the place walks, exactly as
         // `check_place_target` follows them for an assignment: a plain binding is
@@ -5213,7 +5294,17 @@ impl<'a> Checker<'a> {
         }
         let elem = match expected.map(|ty| self.representative(ty)) {
             Some(Ty::Vec { elem }) => elem,
-            _ => {
+            // An annotation that is not a vector is a mismatch, not a missing
+            // annotation: rustc's E0308 for `let x: i64 = Vec::new()`.
+            Some(other) => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `{}`, found `Vec<_>`", self.shown(other)),
+                );
+                return Some(Err(()));
+            }
+            None => {
                 self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
                 return Some(Err(()));
             }

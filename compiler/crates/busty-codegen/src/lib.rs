@@ -685,6 +685,7 @@ impl LlvmBackend {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
             declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
             declares.push_str("declare void @free(ptr noundef)\n");
+            declares.push_str("declare void @abort()\n");
         }
         ir.push_str(&declares);
         if !declares.is_empty() {
@@ -706,6 +707,9 @@ impl LlvmBackend {
                         panics.push("start");
                         panics.push("end");
                         panics.push("order");
+                    }
+                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
+                        panics.push("capacity");
                     }
                     _ => {}
                 }
@@ -940,13 +944,10 @@ impl LlvmBackend {
                         let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
                         let (_, len_slot, cap_slot, ptr_slot) =
                             vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
-                        let bytes = temps.next();
-                        ir.push_str(&format!(
-                            "  %{bytes} = mul i64 {cap_value}, {}\n",
-                            elem_bytes(item, *elem)
-                        ));
+                        let bytes = allocation_bytes(item, &cap_value, *elem, &mut temps, &mut ir);
                         let pointer = temps.next();
-                        ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef %{bytes})\n"));
+                        ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef {bytes})\n"));
+                        checked_allocation(&format!("%{pointer}"), &mut temps, &mut ir);
                         ir.push_str(&format!("  store ptr %{pointer}, ptr {ptr_slot}\n"));
                         // `with_capacity(n)` has no live elements: only the capacity
                         // is `n`.
@@ -1540,12 +1541,12 @@ fn emit_push(
     ir.push_str(&format!("  %{smallest} = icmp ult i64 %{doubled}, {min}\n"));
     let want = temps.next();
     ir.push_str(&format!("  %{want} = select i1 %{smallest}, i64 {min}, i64 %{doubled}\n"));
-    let bytes = temps.next();
-    ir.push_str(&format!("  %{bytes} = mul i64 %{want}, {}\n", elem_bytes(item, ElemTy::of(elem).expect("a vector element"))));
+    let bytes = allocation_bytes(item, &format!("%{want}"), ElemTy::of(elem).expect("a vector element"), temps, ir);
     let old = temps.next();
     ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
     let buffer = temps.next();
-    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef %{bytes})\n"));
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef {bytes})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
     ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
     ir.push_str(&format!("  store i64 %{want}, ptr {cap_slot}\n"));
     ir.push_str(&format!("  br label %{room}\n"));
@@ -1581,6 +1582,41 @@ fn emit_free(
     ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
     ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
     Ok(())
+}
+
+/// The byte count one allocation of `count` elements takes, with the check that it
+/// can be represented at all. rustc bounds a vector's capacity by `isize::MAX` bytes
+/// and panics `capacity overflow` past it; without the check the multiply wraps and
+/// a short allocation is handed a capacity it does not have.
+fn allocation_bytes(
+    item: &CodegenItem<'_>,
+    count: &str,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> String {
+    let size = elem_bytes(item, elem).max(1);
+    let limit = (i64::MAX as u64) / size;
+    let over = temps.next();
+    ir.push_str(&format!("  %{over} = icmp ugt i64 {count}, {limit}\n"));
+    let (out, inside) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{over}, label %{out}, label %{inside}\n"));
+    ir.push_str(&format!("{out}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{inside}:\n"));
+    let bytes = temps.next();
+    ir.push_str(&format!("  %{bytes} = mul i64 {count}, {size}\n"));
+    format!("%{bytes}")
+}
+
+/// What a refused allocation does: rustc's `handle_alloc_error` aborts, so a
+/// null buffer is never read as if it were a vector's.
+fn checked_allocation(pointer: &str, temps: &mut TempCounter, ir: &mut String) {
+    let null = temps.next();
+    ir.push_str(&format!("  %{null} = icmp eq ptr {pointer}, null\n"));
+    let (failed, have) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{null}, label %{failed}, label %{have}\n"));
+    ir.push_str(&format!("{failed}:\n  call void @abort()\n  unreachable\n"));
+    ir.push_str(&format!("{have}:\n"));
 }
 
 /// The smallest capacity a vector with this element size is allowed to allocate,
@@ -1934,6 +1970,23 @@ fn first_lines(text: &str, count: usize) -> String {
 /// spans in this build, and `compiler/corpus/README.md` names that difference
 /// rather than inventing a line number.
 fn panic_helper(kind: &str) -> String {
+    // A capacity this build cannot represent is rustc's `capacity overflow` panic
+    // and its exit status, with no count to print.
+    if kind == "capacity" {
+        let text = "thread 'main' panicked at 'capacity overflow'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        let escaped = escape_c_string(text);
+        let bytes = text.len() + 1;
+        return format!(
+            "@.busty.busty_panic_capacity = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
+             define internal void @busty_panic_capacity() {{\n  \
+             %err = load ptr, ptr @stderr\n  \
+             %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.busty_panic_capacity, i64 0, i64 0\n  \
+             %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt)\n  \
+             call void @exit(i32 101)\n  \
+             unreachable\n\
+             }}\n"
+        );
+    }
     let (symbol, message) = match kind {
         "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
         "start" => ("busty_panic_slice_start", "range start index %lu out of range for slice of length %lu"),
