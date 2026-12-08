@@ -42,8 +42,8 @@ SKIP_DIRS = {"tests", "examples", "benches", "fuzz", "target", "scripts"}
 ROOTS = ("src/lib.rs", "src/main.rs", "lib.rs", "main.rs", "build.rs")
 
 PATH_RE = re.compile(r"(?<![\w:])(std|core|alloc)::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
-USE_HEAD = re.compile(r"(?:^|[;{}\n])\s*(?:pub(?:\([^)]*\))?\s+)?use\s")
-MOD_RE = re.compile(r"(?:^|[;}\)\n])\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+USE_HEAD = re.compile(r"(?:^|[;{}\]\n])\s*(?:pub(?:\([^)]*\))?\s+)?use\s")
+MOD_RE = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 PATH_ATTR_SHAPE = re.compile(r"#\[\s*path\s*=\s*")
 PATH_ATTR_RAW = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 CFG_ATTR = re.compile(r"#\[\s*cfg\((.*?)\)\s*\]", re.S)
@@ -241,9 +241,9 @@ def strip_cfg(code, raw, cfg):
 def split_top(s):
     parts, depth, cur = [], 0, []
     for ch in s:
-        if ch == "{":
+        if ch in "{([":
             depth += 1
-        elif ch == "}":
+        elif ch in "})]":
             depth -= 1
         if ch == "," and depth == 0:
             parts.append("".join(cur))
@@ -305,13 +305,17 @@ METHOD_PATS = [(n, re.compile(r"\." + re.escape(n) + r"\s*\(")) for n in METHODS
 
 
 def read_unit(path, cfg):
-    """Blank and cfg-filter one file; return (raw, code) of equal length."""
+    """Blank and cfg-filter one file.
+
+    Returns (raw, code, plain): the text as written, the same text with cfg-false
+    items blanked, and the same text with only comments and literals blanked.
+    All three share offsets, so an item's position in `code` is its position in
+    `plain` — where the surrounding tokens still bound an attribute stack.
+    """
     with open(path, encoding="utf-8", errors="replace") as f:
         raw = f.read()
-    code = blank_noncode(raw)
-    if cfg is not None:
-        code = strip_cfg(code, raw, cfg)
-    return raw, code
+    plain = blank_noncode(raw)
+    return raw, (plain if cfg is None else strip_cfg(plain, raw, cfg)), plain
 
 
 def scan_unit(code):
@@ -376,7 +380,89 @@ def child_dir(path):
     return os.path.join(here, base[:-3])
 
 
-def declared_mods(code, raw, here):
+def statement_start(code, pos):
+    """True when `pos` opens an item: start of text, or after `; } ) ]`, `pub` allowed."""
+    i = pos
+    while True:
+        while i > 0 and code[i - 1] in " \t\r\n":
+            i -= 1
+        if i > 0 and code[i - 1] == ")":
+            depth, j = 0, i - 1
+            while j >= 0:
+                if code[j] == ")":
+                    depth += 1
+                elif code[j] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j -= 1
+            k = j - 1
+            while k >= 0 and code[k] in " \t":
+                k -= 1
+            if k >= 2 and code[k - 2:k + 1] == "pub":
+                i = k - 2
+                continue
+            return False
+        if i >= 3 and code[i - 3:i] == "pub" and (i == 3 or code[i - 4] not in "A-Za-z0-9_"):
+            i -= 3
+            continue
+        return i == 0 or code[i - 1] in "{;})]"
+
+
+def attrs_before(code, pos):
+    """Attribute spans immediately preceding an item, nearest first.
+
+    Only whitespace, a `pub`/`pub(..)` visibility and further attributes may sit
+    between an attribute and its item; a `;`, a brace or any other identifier
+    ends the stack. That is what stops one item's #[path] from routing the item
+    after it.
+    """
+    out = []
+    i = pos
+    while True:
+        while i > 0 and code[i - 1] in " \t\r\n":
+            i -= 1
+        if i >= 3 and code[i - 3:i] == "pub" and (i == 3 or code[i - 4] not in
+                                                  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"):
+            i -= 3
+            continue
+        if i > 0 and code[i - 1] == ")":
+            depth, j, ok = 0, i - 1, False
+            while j >= 0:
+                if code[j] == ")":
+                    depth += 1
+                elif code[j] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        ok = True
+                        break
+                j -= 1
+            if ok and j >= 3 and code[j - 3:j] == "pub":
+                i = j - 3
+                continue
+            break
+        if i > 0 and code[i - 1] != "]":
+            break
+        depth, j = 0, i - 1
+        while j >= 0:
+            if code[j] == "]":
+                depth += 1
+            elif code[j] == "[":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        k = j - 1
+        while k >= 0 and code[k] in " \t":
+            k -= 1
+        if k < 0 or code[k] != "#":
+            break
+        out.append((k, i))
+        i = k
+    return out
+
+
+def declared_mods(code, plain, raw, here):
     """Files a `mod name;` declaration pulls in, cfg-filtered out ones excluded.
 
     A `#[path = "..."]` is read from `raw`: blanking has already emptied the
@@ -386,12 +472,17 @@ def declared_mods(code, raw, here):
     out = []
     for m in MOD_RE.finditer(code):
         name = m.group(1)
-        shape = list(PATH_ATTR_SHAPE.finditer(code, max(0, m.start() - 400), m.start()))
-        if shape:
-            attr = PATH_ATTR_RAW.match(raw, shape[-1].start())
-            if attr:
-                out.append(os.path.normpath(os.path.join(here, attr.group(1))))
-                continue
+        # a `mod` that is not at statement position is part of something else
+        if not statement_start(code, m.start()):
+            continue
+        routed = None
+        for start, end in attrs_before(plain, m.start()):
+            if PATH_ATTR_SHAPE.match(code, start):
+                routed = PATH_ATTR_RAW.match(raw, start)
+                break
+        if routed:
+            out.append(os.path.normpath(os.path.join(here, routed.group(1))))
+            continue
         for cand in (f"{name}.rs", os.path.join(name, "mod.rs")):
             p = os.path.join(here, cand)
             if os.path.exists(p):
@@ -417,10 +508,10 @@ def units(root, cfg):
             continue
         seen.add(p)
         try:
-            raw, code = read_unit(p, cfg)
+            raw, code, plain = read_unit(p, cfg)
         except OSError:
             continue
-        queue.extend(declared_mods(code, raw, child_dir(p)))
+        queue.extend(declared_mods(code, plain, raw, child_dir(p)))
         yield raw, code
 
 
@@ -434,7 +525,7 @@ def one(args):
     for raw, code in units(root, CFG):
         r = scan_unit(code)
         tot["files"] += 1
-        tot["lines"] += raw.count("\n") + 1
+        tot["lines"] += raw.count("\n") + (0 if raw.endswith("\n") else 1)
         for key in ("items", "imports", "names", "methods"):
             for k, v in r[key].items():
                 tot[key][k] = tot[key].get(k, 0) + v

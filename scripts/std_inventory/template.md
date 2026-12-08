@@ -101,12 +101,13 @@ in and therefore the coverage column of §4, and it decides which floor a "cheap
 is measured from. It never moves a reference count, but §1's rows and §4's ordering are a judgement
 built on mechanical counts, not a measurement of their own.
 
-The module walk is measured against rustc itself: the compatibility census records how many
-`.rs` files each unit read, and this scan reaches {{FILEMINE}} of those {{FILERUSTC}} files
-({{FILESHARE}}%), with {{FILEEXACT}} of {{CRATES}} crates matching exactly. The shortfall is files a
-`#[path = "..."]` routes to a name the walk cannot predict and files a build script generates
-(`ring`'s per-arch assembly bindings), not files it wrongly dropped: the walk follows `mod`
-declarations, and every one of those {{CRATES}} crates has a crate root to start from.
+The module walk is measured against rustc itself: the compatibility census records how many `.rs`
+files each unit read, and this scan reaches {{FILEMINE}} of those {{FILERUSTC}} files
+({{FILESHARE}}%), matching {{FILEEXACT}} of {{CRATES}} crates exactly. The remainder is code the walk
+does not model rather than code it rejected: files a build script writes into `OUT_DIR` and a crate
+pulls in with `include!(concat!(env!("OUT_DIR"), …))`, and module trees a macro assembles: `{{WORST}}`
+is the widest gap, {{WORSTMINE}} files of this walk against {{WORSTRUSTC}} rustc read. Nothing in the
+missing set is reachable by following `mod` declarations, which is what this tool does.
 
 What it cannot see, in descending order of how much it hides:
 

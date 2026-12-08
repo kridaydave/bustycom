@@ -292,12 +292,16 @@ def summarise(counts, census, lock, unfiltered=None):
     theirs = {}
     for k, art in artifact.items():
         theirs[alias[k]] = art.get("files", 0)
+    worst = max(theirs, key=lambda k: theirs[k] - mine.get(k, 0))
     flat["files_vs_rustc"] = {
         "mine": sum(mine.values()),
         "rustc": sum(theirs.values()),
         "exact": sum(1 for k in theirs if mine.get(k) == theirs[k]),
         "crates": len(theirs),
         "share": round(100.0 * sum(mine.values()) / max(1, sum(theirs.values())), 1),
+        "worst": worst.rsplit("-", 1)[0],
+        "worst_mine": mine.get(worst, 0),
+        "worst_rustc": theirs[worst],
     }
     flat["ffi_crates"] = sorted(census.get("features", {}).get("ffi-extern", {}).get("crates", []))
     return flat
@@ -402,6 +406,9 @@ def render(A, template):
         "{{FILEEXACT}}": A["files_vs_rustc"]["exact"],
         "{{FILEMINE}}": f"{A['files_vs_rustc']['mine']:,}",
         "{{FILERUSTC}}": f"{A['files_vs_rustc']['rustc']:,}",
+        "{{WORST}}": A["files_vs_rustc"]["worst"],
+        "{{WORSTMINE}}": A["files_vs_rustc"]["worst_mine"],
+        "{{WORSTRUSTC}}": A["files_vs_rustc"]["worst_rustc"],
         "{{PROCMACROCOUNT}}": len(A["proc_macros"]),
         "{{PROCMACROS}}": ", ".join(f"`{c}`" for c in A["proc_macros"]),
         "{{FOREIGN}}": f"{A['foreign_fns']:,}" if A.get("foreign_fns") else "—",
