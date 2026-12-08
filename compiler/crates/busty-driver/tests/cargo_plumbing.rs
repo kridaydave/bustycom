@@ -1,0 +1,227 @@
+//! Cargo's plumbing, at the process boundary: `--extern`, an `.rlib`, a
+//! `--test` build.
+//!
+//! These are the invocations cargo makes when a crate has a dependency or a test
+//! target, run the way cargo runs them: the dependency first as a library with
+//! `--emit=metadata,link`, then the dependent with the artifact handed back as
+//! `--extern`. A test build is the third: `--test` and nothing else, which is
+//! what makes the compiler, not the crate, write `main`.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bustc-cargo-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+fn run(args: &[&std::ffi::OsStr]) -> (Option<i32>, String, String) {
+    let output = Command::new(bustc()).args(args).output().expect("bustc runs");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A dependency compiled by this compiler, and a binary that calls into it.
+#[test]
+fn a_crate_calls_a_function_of_an_rlib_it_compiled() {
+    let dir = scratch("rlib");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "pub struct Point { pub x: i64, pub y: i64 }\n\
+         pub fn add(a: i64, b: i64) -> i64 { a + b }\n\
+         pub fn origin() -> Point { Point { x: 3, y: 4 } }\n\
+         pub fn sum(p: Point) -> i64 { p.x + p.y }\n\
+         pub fn greet() -> &'static str { \"from dep\" }\n",
+    )
+    .expect("the dependency");
+    let dep_rlib = out.join("libdep.rlib");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        // The order and the set cargo passes for a dependency.
+        "--emit=dep-info,metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    assert!(dep_rlib.exists(), "the rlib cargo hands back is written: {}", dep_rlib.display());
+    assert!(out.join("libdep.rmeta").exists(), "and the image beside it");
+
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() {\n\
+             let p = dep::origin();\n\
+             println!(\"{}\", dep::add(2, 3));\n\
+             println!(\"{}\", dep::sum(p));\n\
+             println!(\"{}\", dep::greet());\n\
+         }\n",
+    )
+    .expect("the dependent");
+    let extern_arg = format!("dep={}", dep_rlib.display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=dep-info,metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependent compiles against the rlib:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the program runs");
+    assert!(output.status.success(), "the program exits 0");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n7\nfrom dep\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.rmeta` this compiler did not write is refused by name: reading rustc's
+/// image is a different job, and compiling against nothing would be worse.
+#[test]
+fn a_dependency_image_in_rustcs_format_is_refused_by_name() {
+    let dir = scratch("foreign");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(out.join("libx.rmeta"), b"rustc 1.99.0 metadata").expect("a foreign image");
+    std::fs::write(dir.join("libx.rlib"), b"!<arch>\n").expect("a foreign archive");
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", x::f()); }\n").expect("the crate");
+    let extern_arg = format!("x={}", out.join("libx.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_ne!(code, Some(0), "the build stops");
+    assert!(stderr.contains("rustc's metadata format"), "the refusal names the format:\n{stderr}");
+    assert!(stderr.contains("libx.rlib"), "and the artifact it was handed:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--test`: the compiler writes the `main`, runs every `#[test]` in the tree
+/// (modules included), and the binary reports libtest's own summary line.
+#[test]
+fn a_test_build_runs_every_test_in_the_tree() {
+    let dir = scratch("test");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("tt.rs"),
+        "pub fn add(a: i64, b: i64) -> i64 { a + b }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn adds() { assert_eq!(super::add(1, 2), 3); }\n\
+             mod deeper {\n\
+                 #[test]\n\
+                 fn compares() { assert!(1 < 2); }\n\
+             }\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "tt".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=dep-info,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("tt.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the test build compiles:\n{stderr}");
+    let binary = out.join("tt");
+    assert!(binary.exists(), "the test binary is written: {}", binary.display());
+    let output = Command::new(&binary).output().expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "every test passes:\n{stdout}");
+    assert!(stdout.contains("running 2 tests"), "the harness reports its own count:\n{stdout}");
+    assert!(stdout.contains("test adds ... ok"), "a root module's test runs:\n{stdout}");
+    assert!(stdout.contains("test compares ... ok"), "a nested module's test runs:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 2 passed; 0 failed"), "libtest's summary line:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failing test must not report success: the process exits non-zero, which is
+/// what `cargo test` reads.
+#[test]
+fn a_failing_test_exits_non_zero() {
+    let dir = scratch("failing");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("tf.rs"),
+        "#[test]\nfn wrong() { assert_eq!(1, 2); }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "tf".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("tf.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the crate compiles; the test fails at run time:\n{stderr}");
+    let output = Command::new(out.join("tf")).output().expect("the test binary runs");
+    assert!(!output.status.success(), "a failed assertion is a failed test binary");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// A binary's own `main` is not the test build's entry point: rustc replaces it
+/// with the harness, and so does this.
+#[test]
+fn a_test_build_of_a_binary_replaces_its_main() {
+    let dir = scratch("bin-test");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("bt.rs"),
+        "fn double(x: i64) -> i64 { x * 2 }\n\
+         fn main() { println!(\"{}\", double(2)); }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn doubles() { assert_eq!(super::double(3), 6); }\n\
+         }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "bt".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("bt.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the binary's test build compiles:\n{stderr}");
+    let output = Command::new(out.join("bt")).output().expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the test passes:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 1 passed"), "the harness is the entry point:\n{stdout}");
+    assert!(!stdout.contains("4"), "the crate's own main did not run:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

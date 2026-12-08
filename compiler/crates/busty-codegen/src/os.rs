@@ -53,6 +53,7 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::DirEntryFileName => &["strlen"],
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
         Intrinsic::StrFromUtf8 => &[],
+        Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
     }
@@ -364,6 +365,30 @@ pub fn emit(
                 "  %{text} = insertvalue {{ ptr, i64 }} %{with_ptr}, i64 %{length}, 1\n"
             ));
             ir.push_str(&format!("  store {{ ptr, i64 }} %{text}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        Intrinsic::EnvVar => {
+            // `getenv` returns a borrowed pointer into the environment, which is
+            // static for the life of the process — the one borrowed `&str` this
+            // surface hands out. A variable that is not set is an empty string
+            // here: this build has no `Option` at a runtime call boundary, and a
+            // build script asking for `OUT_DIR` under cargo always has one.
+            let (name, _) = c_path(item, args, 0, temps, ir)?;
+            let raw = temps.next();
+            ir.push_str(&format!("  %{raw} = call ptr @getenv(ptr {name})\n"));
+            let missing = temps.next();
+            ir.push_str(&format!("  %{missing} = icmp eq ptr %{raw}, null\n"));
+            let start = temps.next();
+            ir.push_str(&format!("  %{start} = select i1 %{missing}, ptr {name}, ptr %{raw}\n"));
+            let measured = temps.next();
+            ir.push_str(&format!("  %{measured} = call i64 @strlen(ptr %{start})\n"));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = select i1 %{missing}, i64 0, i64 %{measured}\n"));
+            let with_ptr = temps.next();
+            ir.push_str(&format!("  %{with_ptr} = insertvalue {{ ptr, i64 }} undef, ptr %{start}, 0\n"));
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = insertvalue {{ ptr, i64 }} %{with_ptr}, i64 %{length}, 1\n"));
+            ir.push_str(&format!("  store {{ ptr, i64 }} %{value}, ptr %l{}\n", dest.0));
             Ok(())
         }
         Intrinsic::ReadDirNext => {

@@ -4084,6 +4084,26 @@ fn expand_macro(
             return None;
         }
     }
+    // The compile-time literal macros. `env!` is how a `cargo:rustc-env` value
+    // reaches a crate and how `OUT_DIR` reaches an `include!`, and `concat!` is
+    // the only way those two are written together; both are folded to a string
+    // literal here, before any expression exists.
+    if !leading_colon && path.len() == 1 && matches!(path[0].as_str(), "env" | "concat" | "option_env") {
+        match literal_macro(&path[0], tokens) {
+            LiteralMacro::Value(value) => return Some(ExprKind::Str(value)),
+            LiteralMacro::Missing(variable) => {
+                refuse(diags, format!("`env!(\"{variable}\")` names an environment variable this build does not have"));
+                return None;
+            }
+            LiteralMacro::NotLiteral => {
+                refuse(
+                    diags,
+                    format!("`{}!` is only expanded here when every argument is a string literal or another of `env!`/`concat!`", path[0]),
+                );
+                return None;
+            }
+        }
+    }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
@@ -4157,6 +4177,100 @@ fn expand_macro(
         pieces.push(FmtPiece::Lit("\n".to_owned()));
     }
     Some(ExprKind::Fmt { target, pieces })
+}
+
+/// What a compile-time literal macro folded to.
+#[cfg(feature = "syn-frontend")]
+enum LiteralMacro {
+    Value(String),
+    Missing(String),
+    NotLiteral,
+}
+
+/// Fold `env!`, `option_env!` and `concat!` over their tokens.
+///
+/// These three exist so a build script's output can reach the crate: cargo turns
+/// `cargo:rustc-env=K=V` into an environment variable on the compiler process and
+/// `OUT_DIR` is the same channel, so `env!("K")` is the only way either is read.
+/// A variable that is not set is rustc's `E0425` shape — the macro names the
+/// variable — and anything but a literal argument is refused rather than guessed.
+#[cfg(feature = "syn-frontend")]
+fn literal_macro(name: &str, tokens: &proc_macro2::TokenStream) -> LiteralMacro {
+    match name {
+        "env" => match literal_value(tokens) {
+            Some(variable) => match std::env::var(&variable) {
+                Ok(value) => LiteralMacro::Value(value),
+                Err(_) => LiteralMacro::Missing(variable),
+            },
+            None => LiteralMacro::NotLiteral,
+        },
+        // `option_env!` is `None` at compile time or `Some("…")`, and `Option`
+        // here is the prelude's type rather than a literal: refused by name
+        // instead of folded to a shape the expression layer cannot build.
+        "option_env" => LiteralMacro::NotLiteral,
+        "concat" => {
+            let mut out = String::new();
+            let mut segment = proc_macro2::TokenStream::new();
+            let tokens: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+            for (at, token) in tokens.iter().enumerate() {
+                let comma = matches!(token, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',' && punct.spacing() == proc_macro2::Spacing::Alone);
+                if comma || at + 1 == tokens.len() {
+                    if !comma {
+                        segment.extend([token.clone()]);
+                    }
+                    // A trailing comma is legal (`concat!("a",)`) and adds nothing.
+                    if segment.is_empty() {
+                        continue;
+                    }
+                    match literal_value(&segment) {
+                        Some(value) => out.push_str(&value),
+                        None => return LiteralMacro::NotLiteral,
+                    }
+                    segment = proc_macro2::TokenStream::new();
+                } else {
+                    segment.extend([token.clone()]);
+                }
+            }
+            LiteralMacro::Value(out)
+        }
+        _ => LiteralMacro::NotLiteral,
+    }
+}
+
+/// One macro argument as a compile-time string: a string literal, or a nested
+/// `env!`/`concat!`.
+#[cfg(feature = "syn-frontend")]
+fn literal_value(tokens: &proc_macro2::TokenStream) -> Option<String> {
+    let trees: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+    match trees.as_slice() {
+        [proc_macro2::TokenTree::Literal(literal)] => {
+            let parsed: syn::Lit = syn::parse2(proc_macro2::TokenTree::Literal(literal.clone()).into()).ok()?;
+            match parsed {
+                syn::Lit::Str(text) => Some(text.value()),
+                syn::Lit::Int(int) => int.base10_digits().parse().ok(),
+                syn::Lit::Float(float) => Some(float.base10_digits().to_owned()),
+                syn::Lit::Bool(boolean) => Some(boolean.value.to_string()),
+                syn::Lit::Char(character) => Some(character.value().to_string()),
+                _ => None,
+            }
+        }
+        [proc_macro2::TokenTree::Ident(name), proc_macro2::TokenTree::Punct(punct), proc_macro2::TokenTree::Group(group)]
+            if punct.as_char() == '!' && group.delimiter() == proc_macro2::Delimiter::Parenthesis =>
+        {
+            match name.to_string().as_str() {
+                "env" => {
+                    let variable: syn::LitStr = syn::parse2(group.stream()).ok()?;
+                    std::env::var(variable.value()).ok()
+                }
+                "concat" => match literal_macro("concat", &group.stream()) {
+                    LiteralMacro::Value(value) => Some(value),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Split a format string into literal text and `{}`/`{:?}` arguments. A brace is

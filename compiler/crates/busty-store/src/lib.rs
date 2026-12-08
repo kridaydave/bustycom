@@ -215,6 +215,9 @@ pub enum Intrinsic {
     /// `panic!`'s exit: the bytes are already flushed, and this ends the process
     /// with rustc's panic status (101).
     Exit,
+    /// `env::var(name) -> &str`: one `getenv`, read as text. Appended so no
+    /// existing id moves.
+    EnvVar,
 }
 
 impl Intrinsic {
@@ -256,6 +259,7 @@ impl Intrinsic {
             28 => Intrinsic::WriteString,
             29 => Intrinsic::WriteStringDebug,
             30 => Intrinsic::Exit,
+            31 => Intrinsic::EnvVar,
             _ => return None,
         })
     }

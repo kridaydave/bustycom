@@ -16,6 +16,10 @@ tool; humans read `results/report.md`, agents drive `./busty`.
 
 ## Where to look
 
+- `scripts/cargo_plumbing.py` — drives `cargo` with `RUSTC=bustc` through a
+  dependency, a build script, `OUT_DIR` and `cargo test`, and compares the
+  portable scenarios against the toolchain's rustc. `docs/dependency-metadata.md`
+  is what those paths do and what they do not.
 - `./busty help --json` — every command, flag, default, and exit code.
 - `./busty selftest` — the harness checks itself (exit 2 if broken).
 - `./busty plans` — built-in plans; `./busty plan <name>` — full expansion with every case.

@@ -217,6 +217,10 @@ pub struct Invocation {
     pub json_kinds: Vec<String>,
     pub target: String,
     pub cap_lints: Option<String>,
+    /// `--test`: build the crate as a test harness instead of as itself. The
+    /// driver appends a `main` that runs every `#[test]` it found and turns on
+    /// `cfg(test)`, which is what cargo's test build of a lib asks for.
+    pub test: bool,
     /// The lint levels this build honours, by rustc's names: the constant folder's
     /// three refusals are lints there, so `-A arithmetic_overflow` has to reach it.
     pub lints: busty_diag::Lints,
@@ -255,6 +259,7 @@ impl Default for Invocation {
             json_kinds: Vec::new(),
             target: HOST.to_owned(),
             cap_lints: None,
+            test: false,
             lints: busty_diag::Lints::default(),
             lint_cap: None,
             prints: Vec::new(),
@@ -428,6 +433,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
             }
         };
         match flag.as_str() {
+            "--test" => inv.test = true,
             "-h" | "--help" => inv.help = true,
             "-V" | "--version" => inv.version = true,
             "-vV" => inv.verbose_version = true,
@@ -584,6 +590,11 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Invocatio
 
     if inv.crate_types.is_empty() {
         inv.crate_types.push(CrateType::Bin);
+    }
+    // `--test` is `cfg(test)` as well as a harness: an item behind
+    // `#[cfg(test)]` exists in a test build and nowhere else.
+    if inv.test && !inv.cfgs.iter().any(|cfg| cfg == "test") {
+        inv.cfgs.push("test".to_owned());
     }
     if !saw_emit && !inv.prints.is_empty() {
         inv.emit = EmitSet::default();

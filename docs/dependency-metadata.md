@@ -1,0 +1,105 @@
+# Dependency metadata, rlibs, build scripts and tests
+
+This is what a `cargo build` with `RUSTC=bustc` needs once a crate has a
+dependency, a build script or a test target. Everything here is exercised by
+`scripts/cargo_plumbing.py`, which drives cargo through each scenario with bustc
+and, where the source is portable, with the toolchain's own rustc, and compares
+the output.
+
+## Why our own `.rmeta` format
+
+rustc's `.rmeta` is an unstable, version-locked encoding. Reading it is a separate
+job (and it is the reason `busty-meta::read_rustc_meta` exists and returns
+`NotBuilt`). A crate compiled **by this compiler** does not need to speak rustc's
+format to be useful: cargo hands the dependent the artifact the first invocation
+wrote, so this compiler writes its own image beside that artifact and reads it
+back.
+
+The image is `BUSTYMETA2`, line-oriented text. Text because a reader has to be
+readable when it goes wrong: a build that cannot read a dependency names the
+record it stopped at, and a byte dump names nothing.
+
+```
+BUSTYMETA2
+crate	dep
+fn	origin	busty_dep_<hash>_55		Point
+fn	add	busty_dep_<hash>_58	i64,i64	i64
+struct	Point	Point{x:i64:pub;y:i64:pub}
+```
+
+Each `fn` record is the path a dependent spells, the **symbol** the dependency
+exported, and the registered signature. Types are one token each (`i64`, `str`,
+`[u8]`, `[mut u8]`, `Vec<T>`, `Option<T>`, `[T;N]`, `&a::B`, `a::B`). `struct` and
+`enum` records carry field names, types and visibility so a dependent can build a
+local def row, layout and field table.
+
+The symbol is in the image because it cannot be derived: it is
+`busty_<artifact stem>_<def>`, and `<def>` belongs to the compilation that produced
+the crate.
+
+### What the image does not carry
+
+Methods, traits, impls, generics and consts. A public function whose signature
+mentions one of those is left out of the image rather than written down wrong, so
+a dependent that calls it gets "cannot find" from resolution instead of a call the
+dependency's API does not have. This is the limit that keeps the image honest; it
+is not a silent drop, because the alternative — encoding a type the reader cannot
+build — would miscompile.
+
+## The rlib
+
+`--emit=link` on a library writes an `ar` archive of the crate's objects, which is
+what an `.rlib` is, and `--print file-names` already named it. The dependent's
+link step passes every non-proc-macro `--extern` artifact to `cc` after the
+objects, so the linker resolves the dependency's symbols out of its archive. A
+proc-macro dylib is not linked in: the compiler loads it to expand.
+
+The archiver is `$AR` when set, else `ar` from `PATH`, the same seam `cc` uses.
+
+## Build scripts
+
+Cargo compiles `build.rs` with whatever `RUSTC` names, runs it, and turns its
+`cargo:` lines into `--cfg`, environment variables and search paths for the crate.
+Two things were missing on the compiler side:
+
+- `env!` and `concat!` are folded to string literals at expansion, which is how
+  `cargo:rustc-env=K=V` reaches the crate (`env!("K")`) and how `OUT_DIR` is
+  spelled (`concat!(env!("OUT_DIR"), "/gen.rs")`).
+- `std::env::var(name) -> &'static str` reads the process environment through
+  `getenv`, which is how a build script reads `OUT_DIR`, `CARGO_CFG_*` and the
+  rest. This is a surface divergence from rustc: the prelude has no `String`, so
+  the value is borrowed rather than owned, and a variable that is not set is an
+  empty string rather than `Result::Err`. A script written against this surface is
+  not portable back to rustc.
+
+`option_env!` is refused by name: `Option<&str>` is a value the expression layer can
+build, but the macro is not a string literal and nothing in the current subset needs
+it.
+
+## `--test`
+
+`--test` turns on `cfg(test)`, removes the crate root's own `main` (rustc replaces
+it too), and appends a generated `main` that calls every `#[test]` in the tree,
+printing libtest's lines:
+
+```
+running 3 tests
+test adds ... ok
+test doubles ... ok
+test compares ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Each test is reached through `pub` wrappers inserted in its own module and its
+ancestors, because a `#[test] fn` is private and the generated `main` lives in the
+crate root.
+
+This is a harness, not libtest. A failing assertion ends the process through the
+panic path (exit 101, no later test runs), a filter argument on the command line is
+ignored, and there is no `--list`. Three passing tests — the shape a crate with
+unit tests has — run and report exactly as they do under rustc.
+
+Doctests are rustdoc's, not this compiler's: `cargo test --lib` runs the unit
+tests, and `cargo test` on a crate with doctests still invokes rustdoc against
+artifacts this compiler wrote.
