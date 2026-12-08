@@ -143,8 +143,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
   `llc` crashes in X86 instruction selection at 65536 elements and again at 65538
   and above, in both element widths tried, so 65535 is the largest length this
-  build has been seen to lay out and 65537 happens to work. rustc accepts all of
-  them. The bound is a ceiling on the type, not on this
+  build is known to lay out (65537 happens to assemble too). rustc accepts all of
+  them. An array *literal* has a lower bound of 2048 elements
+  (`refusals/array_literal_too_long.rs`), because the checker compares every
+  element against the first and that is quadratic: 8192 elements take 19 s and
+  16384 take 79 s, which is a cost a repeat and a type do not pay. The bound is a ceiling on the type, not on this
   backend's text: within it the array is filled element by element into its stack
   slot, a repeat in a loop, so the length costs codegen a constant number of
   instructions. A `&[T]` is a field or a

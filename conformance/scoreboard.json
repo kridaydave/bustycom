@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustyc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 152,
-    "sha256": "915282188d707d04f13220a7b685cfa4955c60f83aeb48c9c91285d4273f2985"
+    "cases": 153,
+    "sha256": "2ea82a7381d3e12e6db3363d2902f2646151fc1945b2d3b871a0c00af1613cb6"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustyc_sha256": "a72e59ca84c200a1"
+    "bustyc_sha256": "92ed33244f259ad2"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T00:37:09Z",
-  "run_s": 38.5,
+  "measured_at": "2026-12-08T00:49:21Z",
+  "run_s": 47.7,
   "totals": {
-    "cases": 152,
-    "passed": 134,
+    "cases": 153,
+    "passed": 135,
     "refused": 18,
     "failed": 0,
-    "passed_behaviour": 70,
+    "passed_behaviour": 71,
     "passed_diagnostic": 64,
     "passed_promoted": 0
   },
   "categories": [
     {
       "category": "arrays",
-      "cases": 18,
-      "passed": 17,
+      "cases": 19,
+      "passed": 18,
       "refused": 1,
       "failed": 0
     },
@@ -254,6 +254,26 @@
         "stdout": "1\n2\n3\n",
         "stdout_sha256": "14c5e74c4b96ccef41cd94db73a9ec3348038ac094feca4fd897cecffa07cdae",
         "exit": 101
+      }
+    },
+    {
+      "case": "conformance/corpus/arrays/literal_boundary.rs",
+      "category": "arrays",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "3\n",
+        "stdout_sha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "3\n",
+        "stdout_sha256": "1121cfccd5913f0a63fec40a6ffd44ea64f9dc135c66634ba001d10bcf4302a2",
+        "exit": 0
       }
     },
     {
@@ -3137,8 +3157,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 152,
-    "min_passed": 134,
+    "min_cases": 153,
+    "min_passed": 135,
     "failed_exempt": [],
     "ok": true,
     "reasons": []

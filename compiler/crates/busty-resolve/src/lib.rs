@@ -2574,12 +2574,16 @@ fn ty_of(
             // generic parameter) is refused by name: `Ty` carries an element
             // without indirection, and a shape it cannot hold is a shape this build
             // does not lay out.
+            // A refusal here has to fail the type as well as name it: this pass
+            // resolves a field with a scratch diagnostic list, and a diagnostic
+            // that came with a type is dropped when the type itself resolved.
             if *len > busty_store::MAX_ARRAY_LEN {
                 refusal(
                     diags,
                     span,
                     &format!("an array longer than {} elements (the most this backend lays out)", busty_store::MAX_ARRAY_LEN),
                 );
+                return None;
             }
             match ElemTy::of(inner) {
                 // A zero-sized element has no byte to lay out — `[3 x void]` is not

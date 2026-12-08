@@ -2374,28 +2374,32 @@ impl<'a> Checker<'a> {
 
     /// `[a, b, c]`: every element against the first (and against the expected
     /// array's element, when there is one).
-    /// The longest array this build lays out, checked wherever a length is known:
-    /// a repeat's count and a literal's element count. The bound is the backend's
-    /// (see `busty_store::MAX_ARRAY_LEN`), so one function carries it rather than
-    /// one per shape.
-    fn array_len_ok(&mut self, len: u64, span: Span, what: &str) -> bool {
-        if len <= busty_store::MAX_ARRAY_LEN {
+    /// A length against the bound that applies to it: a repeat is limited by what
+    /// the backend lays out, a literal by what the checker can afford to compare
+    /// against its first element. `limit` is the constant, `why` the reason a user
+    /// reads.
+    fn array_len_ok(&mut self, len: u64, limit: u64, span: Span, what: &str, why: &str) -> bool {
+        if len <= limit {
             return true;
         }
-        refusal(
-            self.diags,
-            span,
-            &format!("{what} longer than {} elements (the most this backend lays out)", busty_store::MAX_ARRAY_LEN),
-        );
+        refusal(self.diags, span, &format!("{what} longer than {limit} elements ({why})"));
         false
     }
 
+    /// `[a, b, c]`: every element against the first (and against the expected
+    /// array's element, when there is one).
     fn check_array_literal(&mut self, elements: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<(Ty, TExprKind), ()> {
         if elements.is_empty() {
             refusal(self.diags, span, "an empty array literal `[]` (its element type cannot be inferred here)");
             return Err(());
         }
-        if !self.array_len_ok(elements.len() as u64, span, "an array literal") {
+        if !self.array_len_ok(
+            elements.len() as u64,
+            busty_store::MAX_ARRAY_LITERAL_LEN,
+            span,
+            "an array literal",
+            "each element is checked against the first, which costs quadratic time in the count",
+        ) {
             return Err(());
         }
         let expected_elem = match expected.map(|ty| self.representative(ty)) {
@@ -3779,7 +3783,13 @@ impl<'a> Checker<'a> {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
                 }
-                if !self.array_len_ok(*count as u64, *len_span, "a repeat") {
+                if !self.array_len_ok(
+                    *count as u64,
+                    busty_store::MAX_ARRAY_LEN,
+                    *len_span,
+                    "a repeat",
+                    "the most this backend lays out",
+                ) {
                     return Err(());
                 }
                 let element = match expected.map(|ty| self.representative(ty)) {
