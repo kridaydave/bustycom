@@ -4132,6 +4132,7 @@ mod tests {
                     engine.set_scope(item.scope.clone());
                     if let Some(body) = engine.expand_body(&f.body, &mut diags) {
                         out.push(ItemTree {
+            attrs: Default::default(),
                             span: item.span,
                             kind: item.kind,
                             tokens: item.tokens.clone(),

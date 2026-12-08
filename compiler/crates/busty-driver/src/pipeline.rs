@@ -2227,6 +2227,7 @@ mod tests {
     fn a_derive_that_writes_a_module_stamps_the_items_inside_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let leaf = ItemTree {
+            attrs: Default::default(),
             span: at,
             kind: busty_syntax::ItemKind::Fn,
             tokens: Default::default(),
@@ -2235,6 +2236,7 @@ mod tests {
             scope: None,
         };
         let mut written = ItemTree {
+            attrs: Default::default(),
             span: at,
             kind: busty_syntax::ItemKind::Mod,
             tokens: Default::default(),
@@ -2254,6 +2256,7 @@ mod tests {
     fn a_refused_item_names_the_macro_that_produced_it() {
         let at = Span::new(busty_span::FileId(0), 0, 1);
         let produced = ItemTree {
+            attrs: Default::default(),
             span: at,
             kind: busty_syntax::ItemKind::Union,
             tokens: Default::default(),
