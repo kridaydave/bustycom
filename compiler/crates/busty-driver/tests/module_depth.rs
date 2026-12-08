@@ -53,7 +53,8 @@ fn compile(source: &Path, out: &Path) -> (Option<i32>, String) {
 fn a_mod_with_an_attribute_is_refused_by_name() {
     // `#[path]` moves the file a `mod` names, so the loader cannot honour it by
     // looking beside the declaring file: refused by name, not reported as a missing
-    // file rustc would have found.
+    // file rustc would have found. (Every *other* attribute on a `mod` is judged like
+    // any other item's — see `a_mod_attribute_that_decides_nothing_is_accepted`.)
     let dir = std::env::temp_dir().join(format!("bustc-mod-attr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
@@ -65,7 +66,28 @@ fn a_mod_with_an_attribute_is_refused_by_name() {
     let (code, stderr) = compile(&dir.join("main.rs"), &out);
     assert_eq!(code, Some(1), "an attributed `mod` must be refused:\n{stderr}");
     assert!(stderr.contains("BUSTY002"), "the refusal must be coded:\n{stderr}");
-    assert!(stderr.contains("an attribute on a `mod` item"), "the refusal must name it:\n{stderr}");
+    assert!(stderr.contains("`#[path]` on a `mod` item"), "the refusal must name it:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_mod_attribute_that_decides_nothing_is_accepted() {
+    // `#[allow]` on a module decides a lint level and nothing about what the module
+    // means, so it is accepted and reported rather than refused: an attributed `mod`
+    // is not one refusal class, and a crate from crates.io writes both.
+    let dir = std::env::temp_dir().join(format!("bustc-mod-allow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    std::fs::write(dir.join("main.rs"), "#[allow(unused)]\nmod a;\n\nfn main() { a::f(); }\n")
+        .expect("the root file");
+    std::fs::write(dir.join("a.rs"), "pub fn f() {}\n").expect("the module file");
+    let out = std::env::temp_dir().join(format!("bustc-mod-allow-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let (code, stderr) = compile(&dir.join("main.rs"), &out);
+    assert_eq!(code, Some(0), "an `#[allow]` on a module builds:\n{stderr}");
+    assert!(stderr.contains("#[allow(unused)]"), "and is said out loud:\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }

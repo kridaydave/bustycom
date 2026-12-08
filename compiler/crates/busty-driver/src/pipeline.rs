@@ -2407,6 +2407,35 @@ mod tests {
         assert_eq!(s.items_checked, 1);
     }
 
+    /// The floor composes with a `core` module the crate declares — the shape the
+    /// driver's own `core::fmt` prelude has. The declared module stays the one a
+    /// path means, and the floor adds only the modules it does not have, so a real
+    /// `core::fmt` is not shadowed by an empty one and `core::mem` still resolves.
+    #[test]
+    fn the_floor_composes_with_a_core_module_the_crate_declares() {
+        let source = concat!(
+            "pub mod core { pub mod fmt { pub struct Formatter; } }\n",
+            "use core::fmt;\n",
+            "use core::mem;\n",
+            "pub fn f() -> u8 { 1 }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
+        // And the declared module's own items are the ones reachable: a name it does
+        // not have is not invented by the floor.
+        let path = write_crate(concat!(
+            "pub mod core { pub mod fmt { pub struct Formatter; } }\n",
+            "use core::fmt::Display;\n",
+            "pub fn f() -> u8 { 1 }\n",
+        ));
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure, "the declared `fmt` has no `Display`");
+    }
+
     /// `use core::…` and `use std::…` resolve against the modules this compiler
     /// ships, and an item inside one of them that has not been built yet is refused
     /// by its full path instead of the class refusal that stopped every crate that
