@@ -484,6 +484,9 @@ pub enum TySrc {
     Array { elem: Box<TySrc>, len: u64 },
     /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
     Slice { mutable: bool, of: Box<TySrc> },
+    /// `*const T` / `*mut T`. Only an element, a struct or an enum is a pointee:
+    /// a pointer to a pointer is a shape this build does not lay out.
+    Ptr { mutable: bool, of: Box<TySrc> },
     /// `fn(i64, bool) -> i64`: a function pointer's type. The signature is what a
     /// call through one is checked against.
     Fn { params: Vec<TySrc>, ret: Box<TySrc> },
@@ -513,6 +516,8 @@ impl TySrc {
             TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
             TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
+            TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
+            TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -642,6 +647,18 @@ pub enum ExprKind {
     /// `base[index] = value`: a write through an index, which is the shape a
     /// buffer is filled in.
     IndexAssign { base: Box<ExprTree>, index: Box<ExprTree>, value: Box<ExprTree> },
+    /// `*p = value`: a write through a raw pointer or a `&mut` this build cannot
+    /// name as a place. The checker refuses it when what it writes through is not
+    /// an address.
+    DerefAssign { place: Box<ExprTree>, value: Box<ExprTree> },
+    /// `unsafe { … }`. It is a scope and nothing else: the checker stops policing
+    /// raw-pointer reads and writes inside it, and the block's value is its
+    /// body's.
+    Unsafe(Box<ExprTree>),
+    /// `value as T`. The checker only admits the conversions it lowers: between
+    /// numbers, from a number to a pointer, from a pointer to a number, and
+    /// between pointers.
+    Cast { value: Box<ExprTree>, ty: TySrc },
     /// `a..b`, `a..=b`, `a..`, `..b`, `..`. A range is not a value here: it is
     /// read where it means something, by a `for` loop or an index.
     Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
@@ -741,6 +758,9 @@ pub enum PatTree {
 pub enum UnOp {
     Neg,
     Not,
+    /// `*p`. Over a reference it reads the pointee; over a raw pointer it is the
+    /// read an `unsafe` block exists to permit.
+    Deref,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -797,6 +817,7 @@ impl UnOp {
         match self {
             UnOp::Neg => "-",
             UnOp::Not => "!",
+            UnOp::Deref => "*",
         }
     }
 }
@@ -1653,6 +1674,11 @@ fn ty_src(ty: &syn::Type) -> TySrc {
                 of: Box::new(ty_src(&reference.elem)),
             }
         }
+        // `*const T` / `*mut T`.
+        syn::Type::Ptr(pointer) => TySrc::Ptr {
+            mutable: pointer.mutability.is_some(),
+            of: Box::new(ty_src(&pointer.elem)),
+        },
         // `[T; N]`. The length has to be an integer literal: a constant length is
         // a const evaluation this build refuses by name rather than guesses.
         syn::Type::Array(array) => match &array.len {
@@ -2150,12 +2176,28 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             let unop = match unary.op {
                 syn::UnOp::Neg(_) => UnOp::Neg,
                 syn::UnOp::Not(_) => UnOp::Not,
-                _ => {
-                    return ExprTree { span, kind: ExprKind::Unsupported("a dereference (`*`)".to_owned()) };
+                syn::UnOp::Deref(_) => UnOp::Deref,
+                // syn's `UnOp` is exhaustive over three operators, so this arm is
+                // unreachable today rather than a refusal anyone can reach.
+                other => {
+                    return ExprTree { span, kind: ExprKind::Unsupported(format!("the operator `{}`", quote::quote!(#other))) };
                 }
             };
             ExprKind::Unary(unop, Box::new(expr_tree(&unary.expr, lines, file)))
         }
+        syn::Expr::Unsafe(block) => ExprKind::Unsafe(Box::new(expr_tree(
+            &syn::Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block: block.block.clone(),
+            }),
+            lines,
+            file,
+        ))),
+        syn::Expr::Cast(cast) => ExprKind::Cast {
+            value: Box::new(expr_tree(&cast.expr, lines, file)),
+            ty: ty_src(&cast.ty),
+        },
         syn::Expr::Binary(binary) => {
             let Some(op) = binop(binary.op) else {
                 return ExprTree {
@@ -2253,6 +2295,10 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             (syn::Expr::Index(index), value) => ExprKind::IndexAssign {
                 base: Box::new(expr_tree(&index.expr, lines, file)),
                 index: Box::new(expr_tree(&index.index, lines, file)),
+                value: Box::new(expr_tree(value, lines, file)),
+            },
+            (syn::Expr::Unary(unary), value) if matches!(unary.op, syn::UnOp::Deref(_)) => ExprKind::DerefAssign {
+                place: Box::new(expr_tree(&unary.expr, lines, file)),
                 value: Box::new(expr_tree(value, lines, file)),
             },
             _ => match place_tree(&assign.left, lines, file) {
@@ -3020,6 +3066,15 @@ impl BuiltinExpansion {
                 base: Box::new(self.expr(base, diags, failed, depth)),
                 index: Box::new(self.expr(index, diags, failed, depth)),
                 value: Box::new(self.expr(value, diags, failed, depth)),
+            }),
+            ExprKind::DerefAssign { place, value } => keep(ExprKind::DerefAssign {
+                place: Box::new(self.expr(place, diags, failed, depth)),
+                value: Box::new(self.expr(value, diags, failed, depth)),
+            }),
+            ExprKind::Unsafe(inner) => keep(ExprKind::Unsafe(Box::new(self.expr(inner, diags, failed, depth)))),
+            ExprKind::Cast { value, ty } => keep(ExprKind::Cast {
+                value: Box::new(self.expr(value, diags, failed, depth)),
+                ty: ty.clone(),
             }),
             ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
                 start: start.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),

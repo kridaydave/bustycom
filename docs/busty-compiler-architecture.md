@@ -238,6 +238,47 @@ acceptance:
 | let-chains, `gen` blocks and other edition-2024 surface not yet lowered | an item is not lowered | `BUSTY002` on the item |
 | lints (`-A/-W/-D/-F`) and `--cap-lints` | no lint is emitted, and `--cap-lints allow` is honoured trivially | accepted and ignored; a lint this compiler lacks cannot fire |
 
+### 4.1 What `unsafe` is here, exactly
+
+**An `unsafe` block is a scope the checker stops policing. It is not a new
+lowering.** The body of `unsafe { … }` is checked, lowered and emitted exactly as
+the same body outside the block would be: no MIR statement, no codegen rule and no
+calling convention is different inside one. What the block changes is one counter
+in the type checker (`Checker::unsafe_depth`), and the three operations that read
+it:
+
+| operation | outside `unsafe` | inside `unsafe` |
+|---|---|---|
+| `*p` where `p: *const T` / `*mut T` | `E0133` | the load at the pointer's address |
+| `*p = v` | `E0133` | the store at that address |
+| `s.get_unchecked(i)` | `E0133` | the element's address, unchecked |
+
+That is the whole of it, and it is the honest score: this compiler has no
+aliasing model, no provenance and no borrow checker to switch off, so an `unsafe`
+block neither buys nor costs information downstream. A program whose raw-pointer
+code is correct compiles and runs; a program whose raw-pointer code is wrong
+produces wrong values, exactly as rustc's would after its own (unchecked)
+lowering. rustc's other `unsafe`-only surface — `unsafe fn`, `union`, `static
+mut` — is still refused by name, so nothing else is silently admitted.
+
+**Raw pointers go over the layout that already exists.** `*const T` / `*mut T`
+for a number, a `bool`, a struct or an enum is one word, an element is addressed by
+its own size, and `as` converts between a pointer and an integer, between
+pointers, and from a reference. Nothing else about a pointer is modelled:
+**pointer arithmetic (`p.add(n)`, `p.offset(n)`, `p + 1`) is refused by name**,
+because a bounded, provable model of it is not what this build has.
+
+### 4.2 The method surface a real crate calls
+
+Built-in methods exist on the prelude types rather than through traits, because
+the traits (`Index`, `Iterator`, `Add`, `Clone`) are not in this build yet. The
+list is closed and named: `get`, `get_unchecked` and `len` on an array, a slice and
+a `Vec`; `unwrap_or`, `is_some` and `is_none` on an `Option`; `wrapping_add`,
+`wrapping_sub`, `wrapping_mul`, `wrapping_shl`, `wrapping_shr`, `wrapping_neg`,
+`checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `trailing_zeros` and
+`leading_zeros` on an integer. A method outside the list is rustc's `E0599`, which
+is what a missing built-in should look like.
+
 The rule behind that table is one line: **where the compiler is weaker than rustc
 it must refuse, because a false rejection breaks a build and a false acceptance
 corrupts one.** Every row above is a refusal; none is a silent pass.

@@ -2698,14 +2698,34 @@ fn ty_of(
         TySrc::Ref { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
             Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
             Some(Ty::Param(index)) => Some(Ty::ParamRef { index, mutable: *mutable }),
-            Some(other) => {
-                refusal(
-                    diags,
-                    span,
-                    &format!("a reference to `{}` (only a `&T`/`&mut T` to a struct or an enum is a type here)", other.name()),
-                );
-                None
-            }
+            // `&u8`, `&bool`, `&i64`: a pointer the pointee's own layout sizes. It
+            // is the type a slice's `get` hands back and the one `unwrap_or`'s
+            // default argument has.
+            Some(other) => match ElemTy::of(other) {
+                Some(elem) if !elem.is_open() => Some(Ty::PrimRef { elem, mutable: *mutable }),
+                _ => {
+                    refusal(
+                        diags,
+                        span,
+                        &format!("a reference to `{}` (a reference here is to a struct, an enum, or a number)", other.name()),
+                    );
+                    None
+                }
+            },
+            None => None,
+        },
+        TySrc::Ptr { mutable, of } => match ty_of(store, res, module, of, scope, what, span, diags) {
+            Some(other) => match ElemTy::of(other) {
+                Some(elem) if !elem.is_open() => Some(Ty::RawPtr { elem, mutable: *mutable }),
+                _ => {
+                    refusal(
+                        diags,
+                        span,
+                        &format!("a raw pointer to `{}` (a raw pointer here is to a number, a bool, a struct or an enum)", other.name()),
+                    );
+                    None
+                }
+            },
             None => None,
         },
         TySrc::Array { elem, len } => {
