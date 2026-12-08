@@ -122,12 +122,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     somewhere in its block is not dropped at the end of it, so a value moved on
     one branch and kept on the other leaks instead of dropping twice. That is the
     safe direction, and every case here moves a value on the path that takes it.
-  - **A temporary's base is released at the end of the statement that reads it.**
-    `H { k: 5, m: N { .. } }.k` copies the field out and then drops the rest of the
-    base, in rustc's position: before the next statement runs. A temporary that
-    lives only as an intermediate (`Box::new(x)` passed straight into a call that
-    keeps it) is the callee's to free, and a temporary that is the receiver of a
-    method call is the callee's to drop under the move rules of its receiver.
+  - **A temporary's base is released where it is read, not at the end of the
+    statement.** `H { k: 5, m: N { .. } }.k` copies the field out and then drops the
+    rest of the base, once, before the rest of the statement runs; rustc keeps it
+    alive to the end of the statement (`println!("{}", H { .. }.k)` prints the
+    value and *then* the destructor there, and here the destructor comes first).
+    Holding a temporary to a point later on only some paths needs a drop flag per
+    temporary in every block that reaches it, which this MIR does not carry. A
+    temporary that lives only as an intermediate (`Box::new(x)` passed straight
+    into a call that keeps it) is the callee's to free, and a temporary that is the
+    receiver of a method call is the callee's to drop under the move rules of its
+    receiver.
   - **`Box<T>` of a generic parameter is refused** (`BUSTY002`): monomorphisation
     would have to substitute inside a pointee row, which this build does not do
     yet. A **zero-sized pointee** is refused the same way, whether it is written
