@@ -1,6 +1,6 @@
 //! The language core, against rustc: the differential corpus.
 //!
-//! `compiler/corpus/src/bin` holds fifty programs that exercise exactly the
+//! `compiler/corpus/src/bin` holds fifty-one programs that exercise exactly the
 //! constructs this layer implements — parameters and return types, typed and
 //! inferred locals, integer and float arithmetic, comparison, calls (recursive,
 //! mutual and forward), `if`/`else`, `while`, `loop`, `break`/`continue`, early
@@ -99,7 +99,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     // An exact count, so a program cannot vanish unseen: the corpus grows with
     // the language, and growing it means editing this number as well, which is
     // the moment to notice one that went missing.
-    assert_eq!(names.len(), 50, "the corpus is fifty programs: {names:?}");
+    assert_eq!(names.len(), 51, "the corpus is fifty-one programs: {names:?}");
 
     let work = scratch("diff");
     let busty_target = work.join("busty");
@@ -211,7 +211,7 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     // construct the table no longer says it refuses. It falls only when a construct
     // moves to `src/bin` — `cast.rs` and `reference_type.rs` did, as the two
     // programs above them in that directory now show the surface they exercised.
-    assert_eq!(entries.len(), 162, "the refusal table has {} entries", entries.len());
+    assert_eq!(entries.len(), 165, "the refusal table has {} entries", entries.len());
 
     let out = scratch("refusals");
     let mut failures: Vec<String> = Vec::new();

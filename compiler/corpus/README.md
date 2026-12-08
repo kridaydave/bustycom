@@ -71,6 +71,7 @@ comparison. Neither is a discovery.
 | `sync_arc` | `Arc<T>`: a heap value with a reference count, `Arc::clone` raising it, `drop` lowering it, `ptr_eq`, and the value read through the handle |
 | `sync_mutex` | `Mutex<T>`: `lock` handing out a guard, the guard read and written through, and one guard at a time across blocks |
 | `sync_oncelock` | `OnceLock<T>`: `get` before the write, `set` writing once and refusing the second write, and `get_or_init` leaving an already-written cell alone |
+| `p38_build_script` | the surface a published crate's build script is written in: `Command::new(..).arg(..).output()` over a real child, `Output::{status, stdout, stderr}`, `ExitStatus::{code, success}`, `str::from_utf8` on the child's bytes, `str::split(char)` with `next()`, `str::parse` at the width the expectation names, `?` on an `Option`, `Option<&str>` compared with `Some(..)`, and a `Command` built a statement at a time |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -726,11 +727,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **`ErrorKind` is an ordinary enum.** rustc's is `#[non_exhaustive]`, so a
     `match` over it needs a `_` arm there and does not here. A program that
     writes the `_` arm anyway builds under both.
-  - **`&str` has no methods of its own.** `len`, `is_empty`, `starts_with` and
-    `to_string` are not implemented, so `.len()` on a `&str` is `E0599` where
-    rustc has it; `str::from_utf8` and a `&str` value's own printing are what
-    this build offers. There is also no `PartialEq` for `&str`, so two `&str`s
-    cannot be compared with `==`.
+  - **`&str` has three methods of its own.** `len`, `split(char)` and `parse`
+    are built in; `is_empty`, `starts_with`, `trim` and `to_string` are not, so
+    those are `E0599` where rustc has them. There is still no `PartialEq` for
+    `&str`, so two `&str`s cannot be compared with `==` — `Option<&str>` can,
+    because the `Option` comparison is the one shape this build lowers.
   - **`fs::write` takes `&[u8]`.** rustc's parameter is `impl AsRef<[u8]>`, so a
     `&str` literal writes without a cast there and needs `as_bytes()` here.
   - **Paths are truncated at 4095 bytes, not refused.** A path argument is
@@ -751,6 +752,76 @@ because they are runtime behaviour this layer deliberately does not implement:
     clears it at the start, so the two binaries the rig runs must not overlap in
     time (they do not: it runs them one after the other). Two of these rigs
     running at once on one host would share that directory.
+
+- **`std::process`, and the one thing it needs to say about safety.** A build
+  script's characteristic program is: spawn `$RUSTC --version`, read stdout, split
+  it on dots, parse a number out of it, print `cargo:rustc-cfg` lines. `p38_build_script`
+  is that program and `conformance/corpus/process/` and `conformance/corpus/str/`
+  are its pieces, each built twice and compared byte for byte. What the surface is:
+  `Command::{new, arg, args, env, output}`, `Output::{status, stdout, stderr}`,
+  `ExitStatus::{code, success}`, `str::split(char)` returning a `Split` whose
+  `next()` answers `Option<&str>`, `str::parse` for the ten integer widths, `?` on
+  an `Option`, `Option<T> == Option<T>` where `T` is a number, a `bool`, a
+  `char` or a `&str`, `Option::unwrap`, and `Result::ok`.
+
+  **What a spawned process inherits, and what this build can and cannot say about
+  it.** `output()` runs the child with `execvp` after a `fork`: it inherits the
+  caller's environment and the caller's own rights, and its stdin is `/dev/null`
+  exactly as `std`'s `output` does — the compiler neither sandboxes it nor asks
+  permission, and a build script is code the user chose to run. Anything set through `Command::env` is
+  applied with `setenv` in the child before the `exec`, so it replaces an inherited
+  value of that name and joins the rest. This build has no unwinding, so **a spawn
+  that fails is not an `Err`**: the failure happens in the forked child, the only
+  report it can make is its own exit status, so a program that is not there — or a
+  file that is not executable — ends the child with status 127 and empty streams,
+  and `output()` answers `Ok` with that status. rustc answers `Err(ENOENT)` and the
+  caller never sees a child at all, so there is no status there to read. A build
+  script that tests `output().is_ok()` therefore passes here where rustc fails, and
+  one that only reads the exit code sees 127 against rustc's panic on the `Err`. A
+  `fork` or a `pipe` that fails in the parent *is* an `Err`, with `io::Error`'s kind
+  from `errno`.
+
+  **An argument with a NUL byte in it** behaves the same way in the other
+  direction: rustc refuses the call with `InvalidInput` and no child exists, and here
+  the word is cut at its NUL and the child runs, because each argument is copied to a
+  C string. A program that passes a path it built itself cannot hit this; one that
+  passes bytes from elsewhere can.
+
+  The rest of the surface is bounded in the ways the corpus README names elsewhere:
+
+  - **Two pipes and a wait, and nothing else.** `spawn`, `status`, `stdin`,
+    `stdout` and `stderr` are refused under `BUSTY002` by name
+    (`refusals/command_spawn.rs`), because a child this build starts it cannot wait
+    for or write to. There are no signals, no timeouts and no `kill`; a child that
+    outlives the program is the process table's business, as with `std`.
+  - **Both streams are drained before the child is reaped**, through `poll`, so a
+    child writing more than a pipe buffer to stderr cannot block a parent reading
+    stdout. The buffers grow by doubling and are the `Vec<u8>` fields `Output`
+    carries.
+  - **A program with more than 64 arguments, or more than 16 `env` pairs, keeps
+    the ones that fitted.** The child's description is one fixed block and its
+    bounds are `MAX_ARGS` and `MAX_ENV` in `crates/busty-codegen/src/os.rs`, named
+    here as `MAX_ARRAY_LEN` is.
+  - **`str::split` takes one ASCII byte as its separator**, written as a literal:
+    a wider `char` or a separator computed at run time is refused by name
+    (`refusals/split_wide_separator.rs`), because the walk compares one byte per
+    step and answering the wrong segments would be worse than refusing.
+  - **`str::parse` takes its width from the expectation**, the way an unsuffixed
+    literal does, so `let n: u32 = s.parse().unwrap()` and `fn f() -> Option<u32>`
+    both work and `"1".parse::<u32>()` is refused (`refusals/parse_turbofish.rs`).
+    A `parse` that nothing settles is rustc's `E0284`, not a silent `i32`
+    (`conformance/corpus/errors/parse_without_width.rs`), because `FromStr`'s
+    parameter has no fallback: falling back to `i32` would build a program rustc
+    refuses. The widths are the ten integers: a `parse` whose expectation is a
+    float is refused (`f64: FromStr` exists in rustc, and the decimal walk here is
+    an integer's), so the diagnostic on that program is a type mismatch rather
+    than a name. A leading `+` or `-` is read, a `-` on an unsigned width is an `Err`, and the
+    digits are checked against the width's own limit, so `"4294967296".parse::<u32>`
+    is `Err` and `"4294967295"` is not.
+  - **`env::var_os` answers a `&str`, not an `OsString`.** There is no `OsString`
+    here, so `var_os` returns `Option<&str>` — "not set" told apart from "set to
+    nothing", which is the one thing `var` cannot say — and a value that is not
+    UTF-8 is read as its bytes rather than refused.
 
 - **Strings are built in, and bounded.** `String` is a type of this compiler's own,
   laid out as the three words a `Vec<u8>` is — a buffer, a length and a capacity —

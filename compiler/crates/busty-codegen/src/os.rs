@@ -16,7 +16,7 @@
 //!   value `OsErrorKind` maps is this operation's own.
 
 use busty_mir::{Local, Operand};
-use busty_store::{Intrinsic, Ty};
+use busty_store::{IntTy, Intrinsic, Ty};
 
 use crate::operand_ty;
 
@@ -55,6 +55,33 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::ReadDirNext => &["readdir", "llvm.memcpy", "strlen", "__errno_location"],
         Intrinsic::StrFromUtf8 => &[],
         Intrinsic::EnvVar => &["getenv", "strlen"],
+        Intrinsic::EnvVarOs => &["getenv", "strlen"],
+        Intrinsic::SplitNext => &[],
+        Intrinsic::StrEq => &["memcmp"],
+        Intrinsic::StrParseInt => &[],
+        // The child is one `fork` and one `execvp` behind two `pipe`s, and both
+        // streams are drained by `poll` before it is reaped.
+        Intrinsic::CommandNew
+        | Intrinsic::CommandArg
+        | Intrinsic::CommandArgs
+        | Intrinsic::CommandEnv => &["malloc", "llvm.memcpy"],
+        Intrinsic::CommandOutput => &[
+            "malloc",
+            "realloc",
+            "llvm.memcpy",
+            "open",
+            "pipe",
+            "fork",
+            "dup2",
+            "close",
+            "read",
+            "poll",
+            "waitpid",
+            "execvp",
+            "setenv",
+            "_exit",
+        ],
+        Intrinsic::ExitStatusCode | Intrinsic::ExitStatusSuccess => &[],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
         // The `HashMap` table's calls are the map runtime's own, declared where
@@ -551,6 +578,389 @@ pub fn emit(
             store_raw(item, dest, dest_ty, &first, ir);
             Ok(())
         }
+        Intrinsic::EnvVarOs => {
+            // `getenv` answers a null pointer for a variable that is not set, and
+            // that is the one thing `var_os` can report that a `&str` cannot: the
+            // empty string a `var` answers is also what a variable set to nothing
+            // answers.
+            let opt = item.llvm(dest_ty);
+            let (name, _) = c_path(item, args, 0, temps, ir)?;
+            let found = temps.next();
+            ir.push_str(&format!("  %{found} = call ptr @getenv(ptr {name})\n"));
+            let missing = temps.next();
+            ir.push_str(&format!("  %{missing} = icmp eq ptr %{found}, null\n"));
+            let (unset, set, join) = (temps.label(), temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{missing}, label %{unset}, label %{set}\n"));
+            ir.push_str(&format!("{unset}:\n"));
+            ir.push_str(&format!("  store {opt} zeroinitializer, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{set}:\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = call i64 @strlen(ptr %{found})\n"));
+            let built = option_of_str(ir, temps, &opt, &format!("%{found}"), &format!("%{len}"));
+            ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{join}:\n"));
+            Ok(())
+        }
+        Intrinsic::SplitNext => {
+            let opt = item.llvm(dest_ty);
+            let reference = operand_ty(item, &args[0]).ok_or("a split iterator with no type")?;
+            let base = pointer_arg(item, args, 0, temps, ir)?;
+            let text_at = field_pointer(item, reference, 0, &base, temps, ir)?;
+            let text = load_field_word(ir, temps, &text_at, 0);
+            let text_len = load_field_word(ir, temps, &text_at, 1);
+            let at_at = field_pointer(item, reference, 1, &base, temps, ir)?;
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = load i64, ptr {at_at}\n"));
+            let sep_at = field_pointer(item, reference, 2, &base, temps, ir)?;
+            let sep = temps.next();
+            ir.push_str(&format!("  %{sep} = load i32, ptr {sep_at}\n"));
+            let sep8 = temps.next();
+            ir.push_str(&format!("  %{sep8} = trunc i32 %{sep} to i8\n"));
+            // The walk's own cursor, in a slot rather than a phi: the loop has
+            // three entries into its head and one of them is a jump back.
+            let cursor = temps.slot("i64");
+            ir.push_str(&format!("  store i64 %{at}, ptr %{cursor}\n"));
+            let (none, head, tail, probe, step, found, join) = (
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+            );
+            // One past the end is what the walk leaves behind once the last
+            // segment has been answered; anything further is the same answer.
+            let exhausted = temps.next();
+            ir.push_str(&format!("  %{exhausted} = icmp ugt i64 %{at}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{exhausted}, label %{none}, label %{head}\n"));
+            ir.push_str(&format!("{none}:\n"));
+            ir.push_str(&format!("  store {opt} zeroinitializer, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{head}:\n"));
+            let here = temps.next();
+            ir.push_str(&format!("  %{here} = load i64, ptr %{cursor}\n"));
+            let past = temps.next();
+            ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{past}, label %{tail}, label %{probe}\n"));
+            ir.push_str(&format!("{probe}:\n"));
+            let byte_at = temps.next();
+            ir.push_str(&format!("  %{byte_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
+            let byte = temps.next();
+            ir.push_str(&format!("  %{byte} = load i8, ptr %{byte_at}\n"));
+            let hit = temps.next();
+            ir.push_str(&format!("  %{hit} = icmp eq i8 %{byte}, %{sep8}\n"));
+            ir.push_str(&format!("  br i1 %{hit}, label %{found}, label %{step}\n"));
+            ir.push_str(&format!("{step}:\n"));
+            let further = temps.next();
+            ir.push_str(&format!("  %{further} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{further}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{found}:\n"));
+            let size = temps.next();
+            ir.push_str(&format!("  %{size} = sub i64 %{here}, %{at}\n"));
+            let after = temps.next();
+            ir.push_str(&format!("  %{after} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{after}, ptr {at_at}\n"));
+            let start = temps.next();
+            ir.push_str(&format!("  %{start} = getelementptr i8, ptr {text}, i64 %{at}\n"));
+            let built = option_of_str(ir, temps, &opt, &format!("%{start}"), &format!("%{size}"));
+            ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            // No separator left: the rest of the string is the last segment, and
+            // the cursor is left one past the end. An input that ends in its
+            // separator therefore answers one more, empty, segment — rustc's
+            // answer too.
+            ir.push_str(&format!("{tail}:\n"));
+            let size = temps.next();
+            ir.push_str(&format!("  %{size} = sub i64 {text_len}, %{at}\n"));
+            let after = temps.next();
+            ir.push_str(&format!("  %{after} = add i64 {text_len}, 1\n"));
+            ir.push_str(&format!("  store i64 %{after}, ptr {at_at}\n"));
+            let start = temps.next();
+            ir.push_str(&format!("  %{start} = getelementptr i8, ptr {text}, i64 %{at}\n"));
+            let built = option_of_str(ir, temps, &opt, &format!("%{start}"), &format!("%{size}"));
+            ir.push_str(&format!("  store {opt} {built}, ptr %l{}\n", dest.0));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{join}:\n"));
+            Ok(())
+        }
+        Intrinsic::StrEq => {
+            // Two strings are equal when they are the same length and no byte
+            // differs, which is `memcmp`'s answer.
+            let (left, left_len) = words(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let (right, right_len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let same_len = temps.next();
+            ir.push_str(&format!("  %{same_len} = icmp eq i64 {left_len}, {right_len}\n"));
+            let (differ, compare, join) = (temps.label(), temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{same_len}, label %{compare}, label %{differ}\n"));
+            ir.push_str(&format!("{differ}:\n"));
+            store_raw(item, dest, dest_ty, "0", ir);
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{compare}:\n"));
+            let order = temps.next();
+            ir.push_str(&format!("  %{order} = call i32 @memcmp(ptr {left}, ptr {right}, i64 {left_len})\n"));
+            let equal = temps.next();
+            ir.push_str(&format!("  %{equal} = icmp eq i32 %{order}, 0\n"));
+            store_raw(item, dest, dest_ty, &format!("%{equal}"), ir);
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{join}:\n"));
+            Ok(())
+        }
+        Intrinsic::StrParseInt => {
+            // The digits, an optional sign, and the two limits the caller passed
+            // at the destination's own width. Everything is accumulated at `u64`
+            // width; the caller narrows the answer to the type it asked for,
+            // which is exact because the limits were that type's.
+            let (text, text_len) = words(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let mut bound = |index: usize| -> Result<String, String> {
+                let operand = args.get(index).ok_or("a parse bound that is not there")?;
+                let (value, _) = value_of(item, operand, temps, ir)?;
+                Ok(value)
+            };
+            let flag = bound(6)?;
+            let signed = bound(1)?;
+            let mut bounds = [String::new(), String::new(), String::new(), String::new()];
+            for (slot, index) in bounds.iter_mut().zip(2..6) {
+                *slot = bound(index)?;
+            }
+            drop(bound);
+            let negative = temps.slot("i1");
+            ir.push_str(&format!("  store i1 false, ptr %{negative}\n"));
+            let cursor = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{cursor}\n"));
+            let accumulator = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{accumulator}\n"));
+            let (fail, sign, head, body, done, join) = (
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+                temps.label(),
+            );
+            // An empty string is not a number.
+            let empty = temps.next();
+            ir.push_str(&format!("  %{empty} = icmp eq i64 {text_len}, 0\n"));
+            ir.push_str(&format!("  br i1 %{empty}, label %{fail}, label %{sign}\n"));
+            ir.push_str(&format!("{sign}:\n"));
+            let first_at = temps.next();
+            ir.push_str(&format!("  %{first_at} = getelementptr i8, ptr {text}, i64 0\n"));
+            let first = temps.next();
+            ir.push_str(&format!("  %{first} = load i8, ptr %{first_at}\n"));
+            let is_minus = temps.next();
+            ir.push_str(&format!("  %{is_minus} = icmp eq i8 %{first}, 45\n"));
+            let is_plus = temps.next();
+            ir.push_str(&format!("  %{is_plus} = icmp eq i8 %{first}, 43\n"));
+            let signed_flag = temps.next();
+            ir.push_str(&format!("  %{signed_flag} = icmp ne i64 {signed}, 0\n"));
+            let (minus, plus, neither, dropped) = (temps.label(), temps.label(), temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{is_minus}, label %{minus}, label %{dropped}\n"));
+            ir.push_str(&format!("{minus}:\n"));
+            // A `u32` has no sign to carry: `-1` is not its number.
+            ir.push_str(&format!("  store i1 %{signed_flag}, ptr %{negative}\n"));
+            ir.push_str(&format!("  br i1 %{signed_flag}, label %{plus}, label %{fail}\n"));
+            ir.push_str(&format!("{dropped}:\n"));
+            ir.push_str(&format!("  br i1 %{is_plus}, label %{plus}, label %{neither}\n"));
+            ir.push_str(&format!("{plus}:\n"));
+            // One character consumed, and there must be a digit after it.
+            ir.push_str(&format!("  store i64 1, ptr %{cursor}\n"));
+            let only_sign = temps.next();
+            ir.push_str(&format!("  %{only_sign} = icmp eq i64 {text_len}, 1\n"));
+            ir.push_str(&format!("  br i1 %{only_sign}, label %{fail}, label %{head}\n"));
+            ir.push_str(&format!("{neither}:\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{head}:\n"));
+            let here = temps.next();
+            ir.push_str(&format!("  %{here} = load i64, ptr %{cursor}\n"));
+            let past = temps.next();
+            ir.push_str(&format!("  %{past} = icmp uge i64 %{here}, {text_len}\n"));
+            ir.push_str(&format!("  br i1 %{past}, label %{done}, label %{body}\n"));
+            ir.push_str(&format!("{body}:\n"));
+            let byte_at = temps.next();
+            ir.push_str(&format!("  %{byte_at} = getelementptr i8, ptr {text}, i64 %{here}\n"));
+            let byte = temps.next();
+            ir.push_str(&format!("  %{byte} = load i8, ptr %{byte_at}\n"));
+            let below = temps.next();
+            ir.push_str(&format!("  %{below} = icmp ult i8 %{byte}, 48\n"));
+            let above = temps.next();
+            ir.push_str(&format!("  %{above} = icmp ugt i8 %{byte}, 57\n"));
+            let notdigit = temps.next();
+            ir.push_str(&format!("  %{notdigit} = or i1 %{below}, %{above}\n"));
+            let (digit, grow) = (temps.label(), temps.label());
+            ir.push_str(&format!("  br i1 %{notdigit}, label %{fail}, label %{digit}\n"));
+            ir.push_str(&format!("{digit}:\n"));
+            let widened = temps.next();
+            ir.push_str(&format!("  %{widened} = zext i8 %{byte} to i64\n"));
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = sub i64 %{widened}, 48\n"));
+            let held = temps.next();
+            ir.push_str(&format!("  %{held} = load i64, ptr %{accumulator}\n"));
+            // Which pair of limits applies is the sign's answer, known now.
+            let was_negative = temps.next();
+            ir.push_str(&format!("  %{was_negative} = load i1, ptr %{negative}\n"));
+            // The pair the sign chose: a negative number's magnitude limit is
+            // one larger than a positive one's, which is the whole reason both
+            // pairs are passed.
+            let limit_div = temps.next();
+            ir.push_str(&format!(
+                "  %{limit_div} = select i1 %{was_negative}, i64 {negative_div}, i64 {positive_div}\n",
+                negative_div = bounds[2],
+                positive_div = bounds[0]
+            ));
+            let limit_digit = temps.next();
+            ir.push_str(&format!(
+                "  %{limit_digit} = select i1 %{was_negative}, i64 {negative_digit}, i64 {positive_digit}\n",
+                negative_digit = bounds[3],
+                positive_digit = bounds[1]
+            ));
+            let over = temps.next();
+            ir.push_str(&format!("  %{over} = icmp ugt i64 %{held}, %{limit_div}\n"));
+            let level = temps.next();
+            ir.push_str(&format!("  %{level} = icmp eq i64 %{held}, %{limit_div}\n"));
+            let top = temps.next();
+            ir.push_str(&format!("  %{top} = icmp ugt i64 %{value}, %{limit_digit}\n"));
+            let tipping = temps.next();
+            ir.push_str(&format!("  %{tipping} = and i1 %{level}, %{top}\n"));
+            let too_big = temps.next();
+            ir.push_str(&format!("  %{too_big} = or i1 %{over}, %{tipping}\n"));
+            ir.push_str(&format!("  br i1 %{too_big}, label %{fail}, label %{grow}\n"));
+            ir.push_str(&format!("{grow}:\n"));
+            let scaled = temps.next();
+            ir.push_str(&format!("  %{scaled} = mul i64 %{held}, 10\n"));
+            let summed = temps.next();
+            ir.push_str(&format!("  %{summed} = add i64 %{scaled}, %{value}\n"));
+            ir.push_str(&format!("  store i64 %{summed}, ptr %{accumulator}\n"));
+            let advanced = temps.next();
+            ir.push_str(&format!("  %{advanced} = add i64 %{here}, 1\n"));
+            ir.push_str(&format!("  store i64 %{advanced}, ptr %{cursor}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{done}:\n"));
+            let held = temps.next();
+            ir.push_str(&format!("  %{held} = load i64, ptr %{accumulator}\n"));
+            let was_negative = temps.next();
+            ir.push_str(&format!("  %{was_negative} = load i1, ptr %{negative}\n"));
+            let negated = temps.next();
+            ir.push_str(&format!("  %{negated} = sub i64 0, %{held}\n"));
+            let answer = temps.next();
+            ir.push_str(&format!("  %{answer} = select i1 %{was_negative}, i64 %{negated}, i64 %{held}\n"));
+            store_raw(item, dest, dest_ty, &format!("%{answer}"), ir);
+            ir.push_str(&format!("  store i1 true, ptr {flag}\n"));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{fail}:\n"));
+            store_raw(item, dest, dest_ty, "0", ir);
+            ir.push_str(&format!("  store i1 false, ptr {flag}\n"));
+            ir.push_str(&format!("  br label %{join}\n"));
+            ir.push_str(&format!("{join}:\n"));
+            Ok(())
+        }
+        Intrinsic::CommandNew => {
+            // The child's description: a fixed block, laid out by offsets, with
+            // the program and every word copied into memory of its own so that a
+            // borrowed `&str` that dies before `output` is called cannot leave
+            // the description pointing at nothing.
+            let command_ty = item.llvm(dest_ty);
+            let (program, program_len) = words(item, &args.first().cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let program = copy_cstr(ir, temps, &program, &program_len);
+            let spec = temps.next();
+            ir.push_str(&format!("  %{spec} = call ptr @malloc(i64 {SPEC_BYTES})\n"));
+            store_word(ir, temps, &format!("%{spec}"), SPEC_PROGRAM, "ptr", &program);
+            store_word(ir, temps, &format!("%{spec}"), SPEC_PROGRAM + 8, "i64", &program_len);
+            store_word(ir, temps, &format!("%{spec}"), SPEC_ARGS_COUNT, "i64", "0");
+            store_word(ir, temps, &format!("%{spec}"), SPEC_ENV_COUNT, "i64", "0");
+            let made = temps.next();
+            ir.push_str(&format!("  %{made} = insertvalue {command_ty} undef, ptr %{spec}, 0\n"));
+            ir.push_str(&format!("  store {command_ty} %{made}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        Intrinsic::CommandArg => {
+            let command_ty = operand_ty(item, &args[0]).ok_or("a command with no type")?;
+            let base = pointer_arg(item, args, 0, temps, ir)?;
+            let (value, len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            // The description is behind the first word of the `Command` the
+            // caller borrowed; the argument lists live in the description.
+            let spec = temps.next();
+            ir.push_str(&format!("  %{spec} = load ptr, ptr {base}\n"));
+            push_command_word(command_ty, &format!("%{spec}"), &value, &len, temps, ir)?;
+            store_raw(item, dest, dest_ty, &base, ir);
+            Ok(())
+        }
+        Intrinsic::CommandArgs => {
+            let command_ty = operand_ty(item, &args[0]).ok_or("a command with no type")?;
+            let base = pointer_arg(item, args, 0, temps, ir)?;
+            let spec = temps.next();
+            ir.push_str(&format!("  %{spec} = load ptr, ptr {base}\n"));
+            let described = format!("%{spec}");
+            let (elements, count) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            // Each element is one `&str`: the pair a slice of them holds per slot.
+            let index = temps.slot("i64");
+            ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
+            let (head, body, join) = (temps.label(), temps.label(), temps.label());
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{head}:\n"));
+            let at = temps.next();
+            ir.push_str(&format!("  %{at} = load i64, ptr %{index}\n"));
+            let past = temps.next();
+            ir.push_str(&format!("  %{past} = icmp uge i64 %{at}, {count}\n"));
+            ir.push_str(&format!("  br i1 %{past}, label %{join}, label %{body}\n"));
+            ir.push_str(&format!("{body}:\n"));
+            let slot = temps.next();
+            ir.push_str(&format!("  %{slot} = getelementptr {{ ptr, i64 }}, ptr {elements}, i64 %{at}\n"));
+            let value = temps.next();
+            ir.push_str(&format!("  %{value} = load ptr, ptr %{slot}\n"));
+            let len_at = temps.next();
+            ir.push_str(&format!("  %{len_at} = getelementptr {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = load i64, ptr %{len_at}\n"));
+            push_command_word(command_ty, &described, &format!("%{value}"), &format!("%{len}"), temps, ir)?;
+            let advanced = temps.next();
+            ir.push_str(&format!("  %{advanced} = add i64 %{at}, 1\n"));
+            ir.push_str(&format!("  store i64 %{advanced}, ptr %{index}\n"));
+            ir.push_str(&format!("  br label %{head}\n"));
+            ir.push_str(&format!("{join}:\n"));
+            store_raw(item, dest, dest_ty, &base, ir);
+            Ok(())
+        }
+        Intrinsic::CommandEnv => {
+            let command_ty = operand_ty(item, &args[0]).ok_or("a command with no type")?;
+            let base = pointer_arg(item, args, 0, temps, ir)?;
+            let spec = temps.next();
+            ir.push_str(&format!("  %{spec} = load ptr, ptr {base}\n"));
+            let (key, key_len) = words(item, &args.get(1).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            let (value, value_len) = words(item, &args.get(2).cloned().unwrap_or(Operand::Unit), temps, ir)?;
+            push_command_pair(ir, temps, command_ty, &format!("%{spec}"), &key, &key_len, &value, &value_len)?;
+            store_raw(item, dest, dest_ty, &base, ir);
+            Ok(())
+        }
+        Intrinsic::CommandOutput => {
+            let output_ty = operand_ty(item, &args[1]).ok_or("an output destination with no type")?;
+            let output = pointer_arg(item, args, 1, temps, ir)?;
+            let base = pointer_arg(item, args, 0, temps, ir)?;
+            emit_command_output(ir, temps, item, output_ty, &output, &base, dest)
+        }
+        Intrinsic::ExitStatusCode => {
+            let opt = item.llvm(dest_ty);
+            let (exited, code) = exit_status_words(item, args, temps, ir)?;
+            // `{ i1, i32 }`: the code, or nothing at all when a signal ended the
+            // child — which is rustc's answer for the same status.
+            let tagged = temps.next();
+            ir.push_str(&format!("  %{tagged} = insertvalue {opt} zeroinitializer, i1 {exited}, 0\n"));
+            let full = temps.next();
+            ir.push_str(&format!("  %{full} = insertvalue {opt} %{tagged}, i32 {code}, 1\n"));
+            ir.push_str(&format!("  store {opt} %{full}, ptr %l{}\n", dest.0));
+            Ok(())
+        }
+        Intrinsic::ExitStatusSuccess => {
+            let (exited, code) = exit_status_words(item, args, temps, ir)?;
+            let clean = temps.next();
+            ir.push_str(&format!("  %{clean} = icmp eq i32 {code}, 0\n"));
+            let fine = temps.next();
+            ir.push_str(&format!("  %{fine} = and i1 {exited}, %{clean}\n"));
+            store_raw(item, dest, dest_ty, &format!("%{fine}"), ir);
+            Ok(())
+        }
     }
 }
 
@@ -872,3 +1282,592 @@ fn store_raw(item: &CodegenItem<'_>, dest: Local, dest_ty: Ty, value: &str, ir: 
     ir.push_str(&format!("  store {} {named}, ptr %l{}\n", item.llvm(dest_ty), dest.0));
 }
 
+
+/// An `Option<&str>` value built from the two words of a segment: the tag set,
+/// and the pointer and length in the payload.
+fn option_of_str(ir: &mut String, temps: &mut TempCounter, option: &str, data: &str, len: &str) -> String {
+    let pair = temps.next();
+    ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr {data}, 0\n"));
+    let pair = format!("%{pair}");
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = insertvalue {{ ptr, i64 }} {pair}, i64 {len}, 1\n"));
+    let tagged = temps.next();
+    ir.push_str(&format!("  %{tagged} = insertvalue {option} zeroinitializer, i1 1, 0\n"));
+    let built = temps.next();
+    ir.push_str(&format!("  %{built} = insertvalue {option} %{tagged}, {{ ptr, i64 }} %{full}, 1\n"));
+    format!("%{built}")
+}
+
+/// One word of a `{ ptr, i64 }` field: `0` is the pointer, `1` the length.
+fn load_field_word(ir: &mut String, temps: &mut TempCounter, address: &str, index: i32) -> String {
+    let word_at = temps.next();
+    ir.push_str(&format!(
+        "  %{word_at} = getelementptr inbounds {{ ptr, i64 }}, ptr {address}, i32 0, i32 {index}\n"
+    ));
+    let ty = match index {
+        0 => "ptr",
+        _ => "i64",
+    };
+    let word = temps.next();
+    ir.push_str(&format!("  %{word} = load {ty}, ptr %{word_at}\n"));
+    format!("%{word}")
+}
+
+/// A copy of one `&str` with a NUL after it: what `execvp` and `setenv` take.
+/// The description keeps these for as long as the command lives, so a borrow the
+/// caller made cannot be left dangling by its own end.
+fn copy_cstr(ir: &mut String, temps: &mut TempCounter, data: &str, len: &str) -> String {
+    let room = temps.next();
+    ir.push_str(&format!("  %{room} = add i64 {len}, 1\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @malloc(i64 %{room})\n"));
+    ir.push_str(&format!(
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %{buffer}, ptr {data}, i64 {len}, i1 false)\n"
+    ));
+    let end = temps.next();
+    ir.push_str(&format!("  %{end} = getelementptr i8, ptr %{buffer}, i64 {len}\n"));
+    ir.push_str(&format!("  store i8 0, ptr %{end}\n"));
+    format!("%{buffer}")
+}
+
+/// One word of the command's description, by its offset in the block.
+fn store_word(ir: &mut String, temps: &mut TempCounter, base: &str, offset: i64, ty: &str, value: &str) {
+    let address = temps.next();
+    ir.push_str(&format!("  %{address} = getelementptr inbounds i8, ptr {base}, i64 {offset}\n"));
+    ir.push_str(&format!("  store {ty} {value}, ptr %{address}\n"));
+}
+
+fn load_word(ir: &mut String, temps: &mut TempCounter, base: &str, offset: i64, ty: &str) -> String {
+    let address = temps.next();
+    ir.push_str(&format!("  %{address} = getelementptr inbounds i8, ptr {base}, i64 {offset}\n"));
+    let word = temps.next();
+    ir.push_str(&format!("  %{word} = load {ty}, ptr %{address}\n"));
+    format!("%{word}")
+}
+
+/// Append one `&str` to the description's argument list. A program with more
+/// arguments than the block has room for keeps the ones that fitted: the bound
+/// is `MAX_ARGS` and the corpus README names it, as it names the array bound.
+fn push_command_word(
+    _command_ty: Ty,
+    base: &str,
+    data: &str,
+    len: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    push_command_slot(ir, temps, base, data, len)
+}
+
+/// One environment pair: the key and the value, each copied with a NUL after it
+/// because `setenv` takes C strings.
+fn push_command_pair(
+    ir: &mut String,
+    temps: &mut TempCounter,
+    command_ty: Ty,
+    base: &str,
+    key: &str,
+    key_len: &str,
+    value: &str,
+    value_len: &str,
+) -> Result<(), String> {
+    let _ = command_ty;
+    let count = load_word(ir, temps, base, SPEC_ENV_COUNT, "i64");
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp uge i64 {count}, {MAX_ENV}\n"));
+    let (skip, body, join) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br i1 %{full}, label %{skip}, label %{body}\n"));
+    ir.push_str(&format!("{body}:\n"));
+    let key = copy_cstr(ir, temps, key, key_len);
+    let value = copy_cstr(ir, temps, value, value_len);
+    let offset = temps.next();
+    ir.push_str(&format!("  %{offset} = mul i64 {count}, 32\n"));
+    let record = temps.next();
+    ir.push_str(&format!("  %{record} = getelementptr i8, ptr {base}, i64 %{offset}\n"));
+    let slot = temps.next();
+    ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{record}, i64 {SPEC_ENV}\n"));
+    let key_at = temps.next();
+    ir.push_str(&format!("  %{key_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"));
+    ir.push_str(&format!("  store ptr {key}, ptr %{key_at}\n"));
+    let key_len_at = temps.next();
+    ir.push_str(&format!("  %{key_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+    ir.push_str(&format!("  store i64 {key_len}, ptr %{key_len_at}\n"));
+    let value_at = temps.next();
+    ir.push_str(&format!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 2\n"));
+    ir.push_str(&format!("  store ptr {value}, ptr %{value_at}\n"));
+    let value_len_at = temps.next();
+    ir.push_str(&format!("  %{value_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 3\n"));
+    ir.push_str(&format!("  store i64 {value_len}, ptr %{value_len_at}\n"));
+    let advanced = temps.next();
+    ir.push_str(&format!("  %{advanced} = add i64 {count}, 1\n"));
+    store_word(ir, temps, base, SPEC_ENV_COUNT, "i64", &format!("%{advanced}"));
+    ir.push_str(&format!("  br label %{join}\n"));
+    ir.push_str(&format!("{skip}:\n"));
+    ir.push_str(&format!("  br label %{join}\n"));
+    ir.push_str(&format!("{join}:\n"));
+    Ok(())
+}
+
+/// One argument into the description's argument list, if it has room.
+fn push_command_slot(
+    ir: &mut String,
+    temps: &mut TempCounter,
+    base: &str,
+    data: &str,
+    len: &str,
+) -> Result<(), String> {
+    let count = load_word(ir, temps, base, SPEC_ARGS_COUNT, "i64");
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp uge i64 {count}, {MAX_ARGS}\n"));
+    let (skip, body, join) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br i1 %{full}, label %{skip}, label %{body}\n"));
+    ir.push_str(&format!("{body}:\n"));
+    let copied = copy_cstr(ir, temps, data, len);
+    let offset = temps.next();
+    ir.push_str(&format!("  %{offset} = mul i64 {count}, 16\n"));
+    let record = temps.next();
+    ir.push_str(&format!("  %{record} = getelementptr i8, ptr {base}, i64 %{offset}\n"));
+    let slot = temps.next();
+    ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{record}, i64 {SPEC_ARGS}\n"));
+    let pointer_at = temps.next();
+    ir.push_str(&format!("  %{pointer_at} = getelementptr inbounds {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"));
+    ir.push_str(&format!("  store ptr {copied}, ptr %{pointer_at}\n"));
+    let length_at = temps.next();
+    ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+    ir.push_str(&format!("  store i64 {len}, ptr %{length_at}\n"));
+    let advanced = temps.next();
+    ir.push_str(&format!("  %{advanced} = add i64 {count}, 1\n"));
+    store_word(ir, temps, base, SPEC_ARGS_COUNT, "i64", &format!("%{advanced}"));
+    ir.push_str(&format!("  br label %{join}\n"));
+    ir.push_str(&format!("{skip}:\n"));
+    ir.push_str(&format!("  br label %{join}\n"));
+    ir.push_str(&format!("{join}:\n"));
+    Ok(())
+}
+
+// The child's description, by offset: the program's two words, the argument
+// list's count and its words, the environment's count and its pairs. The block is
+// one allocation because it is filled before it is read and freed with the
+// process.
+const SPEC_PROGRAM: i64 = 0;
+const SPEC_ARGS_COUNT: i64 = 16;
+const SPEC_ARGS: i64 = 24;
+const MAX_ARGS: i64 = 64;
+const SPEC_ENV_COUNT: i64 = SPEC_ARGS + MAX_ARGS * 16;
+const SPEC_ENV: i64 = SPEC_ENV_COUNT + 8;
+const MAX_ENV: i64 = 16;
+const SPEC_BYTES: i64 = SPEC_ENV + MAX_ENV * 32;
+
+/// How much a pipe's buffer starts at, and the room one `read` needs: the buffer
+/// doubles before a read that would not fit.
+const PIPE_CHUNK: i64 = 8192;
+
+/// `Command::output`: two pipes, a `fork`, an `execvp` in the child, both streams
+/// drained until each end is closed, and the child reaped. The `Output` is filled
+/// in place — its three fields are the caller's own — and the answer is `0` for a
+/// child that ran, which is the marker MIR turns into `Ok`.
+///
+/// What this deliberately does not do: nothing is inherited but the environment,
+/// stdin is the parent's, and a child that cannot be executed exits 127 rather
+/// than reporting the failure to `output`. That last one is the divergence the
+/// prelude's own docs state.
+fn emit_command_output(
+    ir: &mut String,
+    temps: &mut TempCounter,
+    item: &CodegenItem<'_>,
+    output_ty: Ty,
+    output: &str,
+    command: &str,
+    dest: Local,
+) -> Result<(), String> {
+    let spec = temps.next();
+    ir.push_str(&format!("  %{spec} = load ptr, ptr {command}\n"));
+    let program = load_word(ir, temps, &format!("%{spec}"), SPEC_PROGRAM, "ptr");
+    let count = load_word(ir, temps, &format!("%{spec}"), SPEC_ARGS_COUNT, "i64");
+    let env_count = load_word(ir, temps, &format!("%{spec}"), SPEC_ENV_COUNT, "i64");
+
+    // The argument vector `execvp` takes: the program, then the words, then a null.
+    let words = temps.next();
+    ir.push_str(&format!("  %{words} = add i64 {count}, 2\n"));
+    let bytes = temps.next();
+    ir.push_str(&format!("  %{bytes} = mul i64 %{words}, 8\n"));
+    let argv = temps.next();
+    ir.push_str(&format!("  %{argv} = call ptr @malloc(i64 %{bytes})\n"));
+    ir.push_str(&format!("  store ptr {program}, ptr %{argv}\n"));
+    let index = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{index}\n"));
+    let (copy_head, copy_body, copy_done) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br label %{copy_head}\n"));
+    ir.push_str(&format!("{copy_head}:\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = load i64, ptr %{index}\n"));
+    let past = temps.next();
+    ir.push_str(&format!("  %{past} = icmp uge i64 %{at}, {count}\n"));
+    ir.push_str(&format!("  br i1 %{past}, label %{copy_done}, label %{copy_body}\n"));
+    ir.push_str(&format!("{copy_body}:\n"));
+    let slot = temps.next();
+    ir.push_str(&format!("  %{slot} = mul i64 %{at}, 16\n"));
+    let record = temps.next();
+    ir.push_str(&format!("  %{record} = getelementptr i8, ptr %{spec}, i64 %{slot}\n"));
+    let word_at = temps.next();
+    ir.push_str(&format!("  %{word_at} = getelementptr i8, ptr %{record}, i64 {SPEC_ARGS}\n"));
+    let word = temps.next();
+    ir.push_str(&format!("  %{word} = load ptr, ptr %{word_at}\n"));
+    let target = temps.next();
+    ir.push_str(&format!("  %{target} = add i64 %{at}, 1\n"));
+    let target_at = temps.next();
+    ir.push_str(&format!("  %{target_at} = getelementptr ptr, ptr %{argv}, i64 %{target}\n"));
+    ir.push_str(&format!("  store ptr %{word}, ptr %{target_at}\n"));
+    let advanced = temps.next();
+    ir.push_str(&format!("  %{advanced} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{advanced}, ptr %{index}\n"));
+    ir.push_str(&format!("  br label %{copy_head}\n"));
+    ir.push_str(&format!("{copy_done}:\n"));
+    let tail = temps.next();
+    ir.push_str(&format!("  %{tail} = add i64 {count}, 1\n"));
+    let tail_at = temps.next();
+    ir.push_str(&format!("  %{tail_at} = getelementptr ptr, ptr %{argv}, i64 %{tail}\n"));
+    ir.push_str(&format!("  store ptr null, ptr %{tail_at}\n"));
+
+    let out_pipe = temps.slot("[2 x i32]");
+    let err_pipe = temps.slot("[2 x i32]");
+    let made_out = temps.next();
+    ir.push_str(&format!("  %{made_out} = call i32 @pipe(ptr %{out_pipe})\n"));
+    let made_err = temps.next();
+    ir.push_str(&format!("  %{made_err} = call i32 @pipe(ptr %{err_pipe})\n"));
+    let out_failed = temps.next();
+    ir.push_str(&format!("  %{out_failed} = icmp slt i32 %{made_out}, 0\n"));
+    let err_failed = temps.next();
+    ir.push_str(&format!("  %{err_failed} = icmp slt i32 %{made_err}, 0\n"));
+    let no_pipes = temps.next();
+    ir.push_str(&format!("  %{no_pipes} = or i1 %{out_failed}, %{err_failed}\n"));
+
+    let (fail, forking, forked, child, parent, end) = (
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+    );
+    ir.push_str(&format!("  br i1 %{no_pipes}, label %{fail}, label %{forking}\n"));
+
+    ir.push_str(&format!("{fail}:\n"));
+    store_raw(item, dest, Ty::Int(IntTy::I64), "-1", ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+
+    ir.push_str(&format!("{forking}:\n"));
+    let pid = temps.next();
+    ir.push_str(&format!("  %{pid} = call i32 @fork()\n"));
+    let no_child = temps.next();
+    ir.push_str(&format!("  %{no_child} = icmp slt i32 %{pid}, 0\n"));
+    ir.push_str(&format!("  br i1 %{no_child}, label %{fail}, label %{forked}\n"));
+
+    ir.push_str(&format!("{forked}:\n"));
+    let is_child = temps.next();
+    ir.push_str(&format!("  %{is_child} = icmp eq i32 %{pid}, 0\n"));
+    ir.push_str(&format!("  br i1 %{is_child}, label %{child}, label %{parent}\n"));
+
+    // The child: the two write ends become its stdout and stderr, the four
+    // descriptors it was handed are closed, its own environment variables are set
+    // and the program is executed. Nothing after `execvp` runs but a failure.
+    ir.push_str(&format!("{child}:\n"));
+    let out_write = load_pipe_end(ir, temps, &out_pipe, 1);
+    let err_write = load_pipe_end(ir, temps, &err_pipe, 1);
+    ir.push_str(&format!("  call i32 @dup2(i32 {out_write}, i32 1)\n"));
+    ir.push_str(&format!("  call i32 @dup2(i32 {err_write}, i32 2)\n"));
+    // stdin is `/dev/null`, which is what `output()` is: a child that reads would
+    // otherwise take the parent's own input, and rustc's `output` gives it nothing
+    // to read.
+    let devnull = temps.slot("[10 x i8]");
+    let devnull_at = temps.next();
+    ir.push_str(&format!("  %{devnull_at} = getelementptr inbounds [10 x i8], ptr %{devnull}, i64 0, i64 0\n"));
+    ir.push_str(&format!("  store i64 7815273878500238383, ptr %{devnull_at}\n"));
+    let devnull_tail = temps.next();
+    ir.push_str(&format!("  %{devnull_tail} = getelementptr i8, ptr %{devnull_at}, i64 8\n"));
+    ir.push_str(&format!("  store i16 108, ptr %{devnull_tail}\n"));
+    let null_fd = temps.next();
+    ir.push_str(&format!("  %{null_fd} = call i32 @open(ptr %{devnull_at}, i32 0, i32 0)\n"));
+    ir.push_str(&format!("  call i32 @dup2(i32 %{null_fd}, i32 0)\n"));
+    ir.push_str(&format!("  call i32 @close(i32 %{null_fd})\n"));
+    for (slot, end) in [(&out_pipe, 0), (&out_pipe, 1), (&err_pipe, 0), (&err_pipe, 1)] {
+        let descriptor = load_pipe_end(ir, temps, slot, end);
+        ir.push_str(&format!("  call i32 @close(i32 {descriptor})\n"));
+    }
+    let env_index = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{env_index}\n"));
+    let (env_head, env_body, env_done) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br label %{env_head}\n"));
+    ir.push_str(&format!("{env_head}:\n"));
+    let env_at = temps.next();
+    ir.push_str(&format!("  %{env_at} = load i64, ptr %{env_index}\n"));
+    let env_past = temps.next();
+    ir.push_str(&format!("  %{env_past} = icmp uge i64 %{env_at}, {env_count}\n"));
+    ir.push_str(&format!("  br i1 %{env_past}, label %{env_done}, label %{env_body}\n"));
+    ir.push_str(&format!("{env_body}:\n"));
+    let env_offset = temps.next();
+    ir.push_str(&format!("  %{env_offset} = mul i64 %{env_at}, 32\n"));
+    let env_record = temps.next();
+    ir.push_str(&format!("  %{env_record} = getelementptr i8, ptr %{spec}, i64 %{env_offset}\n"));
+    let env_slot = temps.next();
+    ir.push_str(&format!("  %{env_slot} = getelementptr i8, ptr %{env_record}, i64 {SPEC_ENV}\n"));
+    let key = temps.next();
+    ir.push_str(&format!("  %{key} = load ptr, ptr %{env_slot}\n"));
+    let value_at = temps.next();
+    ir.push_str(&format!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{env_slot}, i32 0, i32 2\n"));
+    let value = temps.next();
+    ir.push_str(&format!("  %{value} = load ptr, ptr %{value_at}\n"));
+    ir.push_str(&format!("  call i32 @setenv(ptr %{key}, ptr %{value}, i32 1)\n"));
+    let env_advanced = temps.next();
+    ir.push_str(&format!("  %{env_advanced} = add i64 %{env_at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{env_advanced}, ptr %{env_index}\n"));
+    ir.push_str(&format!("  br label %{env_head}\n"));
+    ir.push_str(&format!("{env_done}:\n"));
+    let first = temps.next();
+    ir.push_str(&format!("  %{first} = load ptr, ptr %{argv}\n"));
+    ir.push_str(&format!("  call i32 @execvp(ptr %{first}, ptr %{argv})\n"));
+    ir.push_str(&format!("  call void @_exit(i32 127)\n"));
+    ir.push_str(&format!("  unreachable\n"));
+
+    // The parent: the read ends are drained through `poll` until both report
+    // end-of-file, then the child is reaped and its answer written down.
+    ir.push_str(&format!("{parent}:\n"));
+    let out_read = load_pipe_end(ir, temps, &out_pipe, 0);
+    let err_read = load_pipe_end(ir, temps, &err_pipe, 0);
+    let out_write_end = load_pipe_end(ir, temps, &out_pipe, 1);
+    let err_write_end = load_pipe_end(ir, temps, &err_pipe, 1);
+    ir.push_str(&format!("  call i32 @close(i32 {out_write_end})\n"));
+    ir.push_str(&format!("  call i32 @close(i32 {err_write_end})\n"));
+    let out_buffer = PipeBuffer::start(ir, temps);
+    let err_buffer = PipeBuffer::start(ir, temps);
+    let watching = temps.slot("[2 x { i32, i16, i16 }]");
+    let out_watch = temps.next();
+    ir.push_str(&format!("  %{out_watch} = getelementptr inbounds [2 x {{ i32, i16, i16 }}], ptr %{watching}, i64 0, i64 0\n"));
+    store_pollfd(ir, temps, &format!("%{out_watch}"), &out_read);
+    let err_watch = temps.next();
+    ir.push_str(&format!("  %{err_watch} = getelementptr inbounds [2 x {{ i32, i16, i16 }}], ptr %{watching}, i64 0, i64 1\n"));
+    store_pollfd(ir, temps, &format!("%{err_watch}"), &err_read);
+
+    let (poll_head, out_ready, out_read_bb, out_done_bb, err_ready, err_read_bb, err_done_bb, swept, drained) = (
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+        temps.label(),
+    );
+    ir.push_str(&format!("  br label %{poll_head}\n"));
+    ir.push_str(&format!("{poll_head}:\n"));
+    let ready = temps.next();
+    ir.push_str(&format!("  %{ready} = call i32 @poll(ptr %{watching}, i64 2, i32 2000)\n"));
+    ir.push_str(&format!("  br label %{out_ready}\n"));
+    let streams = [
+        (out_watch.clone(), out_ready.clone(), out_read_bb, out_done_bb, err_ready.clone()),
+        (err_watch.clone(), err_ready, err_read_bb, err_done_bb, swept.clone()),
+    ];
+    for (watch, ready_bb, read_bb, done_bb, next_bb) in streams {
+        ir.push_str(&format!("{ready_bb}:\n"));
+        let revents_at = temps.next();
+        ir.push_str(&format!("  %{revents_at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr %{watch}, i32 0, i32 2\n"));
+        let revents = temps.next();
+        ir.push_str(&format!("  %{revents} = load i16, ptr %{revents_at}\n"));
+        let armed = temps.next();
+        ir.push_str(&format!("  %{armed} = icmp ne i16 %{revents}, 0\n"));
+        ir.push_str(&format!("  br i1 %{armed}, label %{read_bb}, label %{done_bb}\n"));
+        ir.push_str(&format!("{read_bb}:\n"));
+        let buffer = match watch == out_watch { true => &out_buffer, false => &err_buffer };
+        drain_pipe(ir, temps, buffer, &format!("%{watch}"));
+        ir.push_str(&format!("  br label %{done_bb}\n"));
+        ir.push_str(&format!("{done_bb}:\n"));
+        ir.push_str(&format!("  br label %{next_bb}\n"));
+    }
+    ir.push_str(&format!("{swept}:\n"));
+    // A stream is finished when its watch record says so: the drain writes `-1`
+    // there at the end of the stream, and `poll` reports nothing for that slot.
+    let out_end = watched_descriptor(ir, temps, &format!("%{out_watch}"));
+    let err_end = watched_descriptor(ir, temps, &format!("%{err_watch}"));
+    let out_closed = temps.next();
+    ir.push_str(&format!("  %{out_closed} = icmp slt i32 {out_end}, 0\n"));
+    let err_closed = temps.next();
+    ir.push_str(&format!("  %{err_closed} = icmp slt i32 {err_end}, 0\n"));
+    let both_end = temps.next();
+    ir.push_str(&format!("  %{both_end} = and i1 %{out_closed}, %{err_closed}\n"));
+    ir.push_str(&format!("  br i1 %{both_end}, label %{drained}, label %{poll_head}\n"));
+
+    ir.push_str(&format!("{drained}:\n"));
+    ir.push_str(&format!("  call i32 @close(i32 {out_read})\n"));
+    ir.push_str(&format!("  call i32 @close(i32 {err_read})\n"));
+    let status = temps.slot("i32");
+    ir.push_str(&format!("  call i32 @waitpid(i32 %{pid}, ptr %{status}, i32 0)\n"));
+    let reported = temps.next();
+    ir.push_str(&format!("  %{reported} = load i32, ptr %{status}\n"));
+    let exit_at = field_pointer(item, output_ty, 0, output, temps, ir)?;
+    let raw_at = temps.next();
+    ir.push_str(&format!("  %{raw_at} = getelementptr inbounds {{ i32 }}, ptr {exit_at}, i32 0, i32 0\n"));
+    ir.push_str(&format!("  store i32 %{reported}, ptr %{raw_at}\n"));
+    let out_field = field_pointer(item, output_ty, 1, output, temps, ir)?;
+    let stdout = out_buffer.value(ir, temps);
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} {stdout}, ptr {out_field}\n"));
+    let err_field = field_pointer(item, output_ty, 2, output, temps, ir)?;
+    let stderr = err_buffer.value(ir, temps);
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} {stderr}, ptr {err_field}\n"));
+    store_raw(item, dest, Ty::Int(IntTy::I64), "0", ir);
+    ir.push_str(&format!("  br label %{end}\n"));
+    ir.push_str(&format!("{end}:\n"));
+    Ok(())
+}
+
+/// The descriptor a watch record is polling: `-1` once its stream ended.
+fn watched_descriptor(ir: &mut String, temps: &mut TempCounter, watch: &str) -> String {
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr {watch}, i32 0, i32 0\n"));
+    let descriptor = temps.next();
+    ir.push_str(&format!("  %{descriptor} = load i32, ptr %{at}\n"));
+    format!("%{descriptor}")
+}
+
+/// One `pollfd` as `poll` takes it: the descriptor, `POLLIN` in its events, and
+/// no state of its own.
+fn store_pollfd(ir: &mut String, temps: &mut TempCounter, at: &str, descriptor: &str) {
+    let first = temps.next();
+    ir.push_str(&format!("  %{first} = insertvalue {{ i32, i16, i16 }} zeroinitializer, i32 {descriptor}, 0\n"));
+    let second = temps.next();
+    ir.push_str(&format!("  %{second} = insertvalue {{ i32, i16, i16 }} %{first}, i16 1, 1\n"));
+    ir.push_str(&format!("  store {{ i32, i16, i16 }} %{second}, ptr {at}\n"));
+}
+
+/// One end of a pipe, by its index in the `[2 x i32]` a `pipe` call filled.
+fn load_pipe_end(ir: &mut String, temps: &mut TempCounter, pipe: &str, end: i32) -> String {
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr inbounds [2 x i32], ptr %{pipe}, i64 0, i64 {end}\n"));
+    let descriptor = temps.next();
+    ir.push_str(&format!("  %{descriptor} = load i32, ptr %{at}\n"));
+    format!("%{descriptor}")
+}
+
+/// What one pipe's bytes are held in: a `Vec`'s three words in slots of their
+/// own, grown by doubling before a read that would not fit.
+struct PipeBuffer {
+    pointer: String,
+    len: String,
+    cap: String,
+}
+
+impl PipeBuffer {
+    fn start(ir: &mut String, temps: &mut TempCounter) -> PipeBuffer {
+        let pointer = temps.slot("ptr");
+        let len = temps.slot("i64");
+        let cap = temps.slot("i64");
+        let room = temps.next();
+        ir.push_str(&format!("  %{room} = call ptr @malloc(i64 {PIPE_CHUNK})\n"));
+        ir.push_str(&format!("  store ptr %{room}, ptr %{pointer}\n"));
+        ir.push_str(&format!("  store i64 0, ptr %{len}\n"));
+        ir.push_str(&format!("  store i64 {PIPE_CHUNK}, ptr %{cap}\n"));
+        PipeBuffer { pointer, len, cap }
+    }
+
+    /// The three words as one `{ ptr, i64, i64 }` value.
+    fn value(&self, ir: &mut String, temps: &mut TempCounter) -> String {
+        let held = temps.next();
+        ir.push_str(&format!("  %{held} = load ptr, ptr %{}\n", self.pointer));
+        let length = temps.next();
+        ir.push_str(&format!("  %{length} = load i64, ptr %{}\n", self.len));
+        let room = temps.next();
+        ir.push_str(&format!("  %{room} = load i64, ptr %{}\n", self.cap));
+        let first = temps.next();
+        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{held}, 0\n"));
+        let second = temps.next();
+        ir.push_str(&format!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{length}, 1\n"));
+        let third = temps.next();
+        ir.push_str(&format!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{room}, 2\n"));
+        format!("%{third}")
+    }
+}
+
+/// One read from a pipe into its buffer, growing first when there is no room.
+/// A read of nothing is the end of the stream: the descriptor in the watch record
+/// is set to `-1`, which `poll` never reports and which the loop reads as done.
+fn drain_pipe(ir: &mut String, temps: &mut TempCounter, buffer: &PipeBuffer, watch: &String) {
+    let length = temps.next();
+    ir.push_str(&format!("  %{length} = load i64, ptr %{}\n", buffer.len));
+    let room = temps.next();
+    ir.push_str(&format!("  %{room} = load i64, ptr %{}\n", buffer.cap));
+    let left = temps.next();
+    ir.push_str(&format!("  %{left} = sub i64 %{room}, %{length}\n"));
+    let tight = temps.next();
+    ir.push_str(&format!("  %{tight} = icmp ult i64 %{left}, {PIPE_CHUNK}\n"));
+    let (grow, read, join) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br i1 %{tight}, label %{grow}, label %{read}\n"));
+    ir.push_str(&format!("{grow}:\n"));
+    let held = temps.next();
+    ir.push_str(&format!("  %{held} = load ptr, ptr %{}\n", buffer.pointer));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = mul i64 %{room}, 2\n"));
+    let grown = temps.next();
+    ir.push_str(&format!("  %{grown} = call ptr @realloc(ptr %{held}, i64 %{doubled})\n"));
+    ir.push_str(&format!("  store ptr %{grown}, ptr %{}\n", buffer.pointer));
+    ir.push_str(&format!("  store i64 %{doubled}, ptr %{}\n", buffer.cap));
+    ir.push_str(&format!("  br label %{read}\n"));
+    ir.push_str(&format!("{read}:\n"));
+    let held = temps.next();
+    ir.push_str(&format!("  %{held} = load ptr, ptr %{}\n", buffer.pointer));
+    let length = temps.next();
+    ir.push_str(&format!("  %{length} = load i64, ptr %{}\n", buffer.len));
+    let room = temps.next();
+    ir.push_str(&format!("  %{room} = load i64, ptr %{}\n", buffer.cap));
+    let destination = temps.next();
+    ir.push_str(&format!("  %{destination} = getelementptr i8, ptr %{held}, i64 %{length}\n"));
+    let free = temps.next();
+    ir.push_str(&format!("  %{free} = sub i64 %{room}, %{length}\n"));
+    let descriptor_at = temps.next();
+    ir.push_str(&format!("  %{descriptor_at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr {watch}, i32 0, i32 0\n"));
+    let descriptor = temps.next();
+    ir.push_str(&format!("  %{descriptor} = load i32, ptr %{descriptor_at}\n"));
+    let got = temps.next();
+    ir.push_str(&format!("  %{got} = call i64 @read(i32 %{descriptor}, ptr %{destination}, i64 %{free})\n"));
+    let ended = temps.next();
+    ir.push_str(&format!("  %{ended} = icmp slt i64 %{got}, 1\n"));
+    let (finish, take, done) = (temps.label(), temps.label(), temps.label());
+    ir.push_str(&format!("  br i1 %{ended}, label %{finish}, label %{take}\n"));
+    ir.push_str(&format!("{take}:\n"));
+    let advanced = temps.next();
+    ir.push_str(&format!("  %{advanced} = add i64 %{length}, %{got}\n"));
+    ir.push_str(&format!("  store i64 %{advanced}, ptr %{}\n", buffer.len));
+    ir.push_str(&format!("  br label %{done}\n"));
+    ir.push_str(&format!("{finish}:\n"));
+    ir.push_str(&format!("  store i32 -1, ptr %{descriptor_at}\n"));
+    ir.push_str(&format!("  br label %{done}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    ir.push_str(&format!("  br label %{join}\n"));
+    ir.push_str(&format!("{join}:\n"));
+}
+
+/// An `ExitStatus`'s two readings: whether the child exited at all, and the code
+/// it exited with. A status is the signal in the low seven bits and the code above
+/// them, and a signal that ended the child is no exit code at all.
+fn exit_status_words(
+    item: &CodegenItem<'_>,
+    args: &[Operand],
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, String), String> {
+    let status = pointer_arg(item, args, 0, temps, ir)?;
+    let ty = operand_ty(item, &args[0]).ok_or("an exit status with no type")?;
+    let raw_at = field_pointer(item, ty, 0, &status, temps, ir)?;
+    let raw_word = temps.next();
+    ir.push_str(&format!("  %{raw_word} = getelementptr inbounds {{ i32 }}, ptr {raw_at}, i32 0, i32 0\n"));
+    let raw = temps.next();
+    ir.push_str(&format!("  %{raw} = load i32, ptr %{raw_word}\n"));
+    let signal = temps.next();
+    ir.push_str(&format!("  %{signal} = and i32 %{raw}, 127\n"));
+    let exited = temps.next();
+    ir.push_str(&format!("  %{exited} = icmp eq i32 %{signal}, 0\n"));
+    let shifted = temps.next();
+    ir.push_str(&format!("  %{shifted} = lshr i32 %{raw}, 8\n"));
+    let code = temps.next();
+    ir.push_str(&format!("  %{code} = and i32 %{shifted}, 255\n"));
+    Ok((format!("%{exited}"), format!("%{code}")))
+}

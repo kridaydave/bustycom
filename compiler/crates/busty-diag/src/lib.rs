@@ -263,6 +263,9 @@ impl Code {
     pub const MULTIPLE_APPLICABLE: Code = Code("E0034");
     /// A generic argument nothing determines.
     pub const TYPE_ANNOTATION_NEEDED: Code = Code("E0282");
+    /// A type that must be known at one point and nothing settles: rustc's
+    /// E0284, which is what `"12".parse()` with no expectation answers.
+    pub const TYPE_MUST_BE_KNOWN: Code = Code("E0284");
     /// A trait bound a call site does not satisfy. rustc's code, and the one a
     /// bound is checked under at the instantiation that needs it.
     pub const TRAIT_NOT_IMPLEMENTED: Code = Code("E0277");

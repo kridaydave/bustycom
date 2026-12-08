@@ -229,7 +229,6 @@ pub enum Intrinsic {
     /// sink's own block goes back to the allocator. Appended for the same reason
     /// as `EnvVar`: an id that moves is an id whose meaning moved.
     TakeString,
-
     // The `HashMap` runtime's own entry points, appended for the same reason. The
     // table is C (`busty-driver/src/hashmap_runtime.c`) and these are its calls:
     // what a map slot's width is comes from the instantiation's key and value
@@ -260,6 +259,38 @@ pub enum Intrinsic {
     MapKeyAt,
     /// The value's address in a slot.
     MapValAt,
+    /// `env::var_os(name) -> Option<&str>`: `getenv` with "not set" told apart
+    /// from "set to nothing". rustc's answer holds an `OsString`; this build has
+    /// no `OsString`, so the bytes are borrowed as text — the same divergence
+    /// `env::var` already carries.
+    EnvVarOs,
+    /// `Split::next(&mut self) -> Option<&str>`: the segment up to the next
+    /// separator, advancing the iterator past it.
+    SplitNext,
+    /// `a == b` on two `&str`s, byte for byte: what an `Option<&str>`'s `==`
+    /// compares its payloads with.
+    StrEq,
+    /// `s.parse::<u32>()` and the rest of the integer widths: the decimal
+    /// digits, or a `ParseIntError` when a byte is not one or the value does
+    /// not fit the width.
+    StrParseInt,
+    /// `Command::new(program) -> Command`: the child's argument list, allocated.
+    CommandNew,
+    /// `Command::arg(&mut self, arg) -> &mut Command`: one more word.
+    CommandArg,
+    /// `Command::args(&mut self, args) -> &mut Command`: a slice of words.
+    CommandArgs,
+    /// `Command::env(&mut self, key, value) -> &mut Command`: one more pair.
+    CommandEnv,
+    /// `Command::output(&mut self) -> Result<Output, Error>`: two pipes, a
+    /// `fork`, an `execvp` in the child, and both streams read to the end
+    /// before the child is reaped.
+    CommandOutput,
+    /// `ExitStatus::code(&self) -> Option<i32>`: the code a child exited with,
+    /// or nothing at all when a signal ended it.
+    ExitStatusCode,
+    /// `ExitStatus::success(&self) -> bool`: whether `code` is `Some(0)`.
+    ExitStatusSuccess,
 }
 
 impl Intrinsic {
@@ -330,11 +361,22 @@ impl Intrinsic {
             37 => Intrinsic::MapContains,
             38 => Intrinsic::MapRemove,
             39 => Intrinsic::MapLen,
-            40 => Intrinsic::MapOrInsert,
-            41 => Intrinsic::MapNext,
-            42 => Intrinsic::MapKeyAt,
-            43 => Intrinsic::MapValAt,
-            44 => Intrinsic::MapEntry,
+            40 => Intrinsic::MapEntry,
+            41 => Intrinsic::MapOrInsert,
+            42 => Intrinsic::MapNext,
+            43 => Intrinsic::MapKeyAt,
+            44 => Intrinsic::MapValAt,
+            45 => Intrinsic::EnvVarOs,
+            46 => Intrinsic::SplitNext,
+            47 => Intrinsic::StrEq,
+            48 => Intrinsic::StrParseInt,
+            49 => Intrinsic::CommandNew,
+            50 => Intrinsic::CommandArg,
+            51 => Intrinsic::CommandArgs,
+            52 => Intrinsic::CommandEnv,
+            53 => Intrinsic::CommandOutput,
+            54 => Intrinsic::ExitStatusCode,
+            55 => Intrinsic::ExitStatusSuccess,
             _ => return None,
         })
     }
@@ -375,6 +417,15 @@ pub struct Prelude {
     pub error_kind: DefId,
     pub seek_from: DefId,
     pub utf8_error: DefId,
+    /// `std::str::Split`: what `split(char)` answers, and the type `next` is
+    /// found on.
+    pub split: DefId,
+    /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
+    pub parse_error: DefId,
+    /// `std::process::{Command, Output, ExitStatus}`.
+    pub command: DefId,
+    pub output: DefId,
+    pub exit_status: DefId,
     /// The variant indices of `Ok` and `Err` in `Result` and of `Some` in
     /// `Option`: the tags a `?`, a `for` loop and a fallible call branch on.
     pub ok: u32,
@@ -539,6 +590,11 @@ pub enum ElemTy {
     /// A struct or an enum of this crate. A zero-sized element cannot be held by
     /// an array here: its layout has no byte to point at.
     Adt(DefId),
+    /// `&str`: the pointer and length a string is. It is an element so that
+    /// `Option<&str>` — what `Split::next` answers, and `env::var_os` — has a
+    /// payload type to hold, and so that `["-c", "exit 3"]` is an array a
+    /// `Command::args` can be handed.
+    Str,
     /// An element the checker has not settled yet: `[0; 4]`'s element is whatever
     /// the first write into it makes it, exactly as rustc infers it. Only the type
     /// checker ever holds one; finalization resolves every one of them before a
@@ -556,6 +612,7 @@ impl ElemTy {
             Ty::Int(int) => Some(ElemTy::Int(int)),
             Ty::Float(float) => Some(ElemTy::Float(float)),
             Ty::Adt(def) => Some(ElemTy::Adt(def)),
+            Ty::Str => Some(ElemTy::Str),
             Ty::IntVar(index) => Some(ElemTy::IntVar(index)),
             Ty::FloatVar(index) => Some(ElemTy::FloatVar(index)),
             _ => None,
@@ -569,6 +626,7 @@ impl ElemTy {
             ElemTy::Int(int) => Ty::Int(int),
             ElemTy::Float(float) => Ty::Float(float),
             ElemTy::Adt(def) => Ty::Adt(def),
+            ElemTy::Str => Ty::Str,
             ElemTy::IntVar(index) => Ty::IntVar(index),
             ElemTy::FloatVar(index) => Ty::FloatVar(index),
         }

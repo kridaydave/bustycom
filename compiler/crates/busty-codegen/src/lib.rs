@@ -801,6 +801,7 @@ impl LlvmBackend {
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
                     Rvalue::VecWithCapacity { cap, .. } => vec![cap],
                     Rvalue::OptionTag { value, .. } => vec![value],
+                    Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::Deref(operand) => vec![operand],
                     Rvalue::Cast { value, .. } => vec![value],
                     Rvalue::ElementGet { index, .. } => vec![index],
@@ -811,7 +812,7 @@ impl LlvmBackend {
                         Some(arg) => vec![value, arg],
                         None => vec![value],
                     },
-                    Rvalue::OptionTag { value, .. } | Rvalue::OptionSome(value) => vec![value],
+                    Rvalue::OptionSome(value) | Rvalue::OptionPayload(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::Read(_)
                     | Rvalue::Borrow(_)
@@ -1872,6 +1873,20 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{tagged} = insertvalue {option} undef, i1 0, 0\n"));
                         ir.push_str(&format!("  store {option} %{tagged}, ptr %l{}\n", dest.0));
                     }
+                    // The payload of an `{ i1, T }`: the caller has branched on
+                    // the tag, so the member is the one the option wrote.
+                    Rvalue::OptionPayload(value) => {
+                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let Ty::Option { elem } = ty else {
+                            return Err(format!("a payload read from a `{}`", ty.name()));
+                        };
+                        let payload_ty = item.llvm(elem.ty());
+                        let temp = temps.next();
+                        ir.push_str(&format!("  %{temp} = extractvalue {} {value}, 1\n", item.llvm(ty)));
+                        if item.llvm(dest_ty) != "void" {
+                            ir.push_str(&format!("  store {payload_ty} %{temp}, ptr %l{}\n", dest.0));
+                        }
+                    }
                     Rvalue::OptionUnwrapOr { option, default } => {
                         let (value, ty) = value_of(item, option, &mut temps, &mut ir)?;
                         let (fallback, _) = value_of(item, default, &mut temps, &mut ir)?;
@@ -2004,7 +2019,18 @@ impl LlvmBackend {
                                 | Intrinsic::OsErrorKind
                                 | Intrinsic::ErrorKindOf
                                 | Intrinsic::Utf8ValidUpTo
-                            | Intrinsic::EnvVar),
+                                | Intrinsic::EnvVar
+                                | Intrinsic::EnvVarOs
+                                | Intrinsic::SplitNext
+                                | Intrinsic::StrEq
+                                | Intrinsic::StrParseInt
+                                | Intrinsic::CommandNew
+                                | Intrinsic::CommandArg
+                                | Intrinsic::CommandArgs
+                                | Intrinsic::CommandEnv
+                                | Intrinsic::CommandOutput
+                                | Intrinsic::ExitStatusCode
+                                | Intrinsic::ExitStatusSuccess),
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
@@ -3870,6 +3896,15 @@ fn libc_declaration(name: &str) -> &'static str {
         "strlen" => "declare i64 @strlen(ptr noundef)\n",
         "exit" => "declare void @exit(i32)\n",
         "getenv" => "declare ptr @getenv(ptr noundef)\n",
+        "memcmp" => "declare i32 @memcmp(ptr noundef, ptr noundef, i64 noundef)\n",
+        "pipe" => "declare i32 @pipe(ptr noundef)\n",
+        "fork" => "declare i32 @fork()\n",
+        "dup2" => "declare i32 @dup2(i32 noundef, i32 noundef)\n",
+        "poll" => "declare i32 @poll(ptr noundef, i64 noundef, i32 noundef)\n",
+        "waitpid" => "declare i32 @waitpid(i32 noundef, ptr noundef, i32 noundef)\n",
+        "execvp" => "declare i32 @execvp(ptr noundef, ptr noundef)\n",
+        "setenv" => "declare i32 @setenv(ptr noundef, ptr noundef, i32 noundef)\n",
+        "_exit" => "declare void @_exit(i32 noundef)\n",
         "__errno_location" => "declare ptr @__errno_location()\n",
         _ => "",
     }

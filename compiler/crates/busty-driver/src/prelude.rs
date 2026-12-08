@@ -398,6 +398,7 @@ pub mod std {
                     Result::Err(_) => __busty_panic(),
                 }
             }
+
         }
 
         fn __busty_panic<T>() -> T {
@@ -619,6 +620,15 @@ pub mod std {
         pub fn var(name: &str) -> &'static str {
             loop {}
         }
+
+        /// The value of an environment variable, or `None` when it is not set.
+        /// rustc's answer is an `Option<OsString>`; this build has neither
+        /// `String` nor `OsString`, so the bytes are borrowed as text — the same
+        /// divergence [`var`] already carries, with "not set" told apart from
+        /// "set to nothing".
+        pub fn var_os(name: &str) -> Option<&'static str> {
+            loop {}
+        }
     }
 
     pub mod str {
@@ -627,6 +637,119 @@ pub mod std {
 
         pub fn from_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
             loop {}
+        }
+
+        /// The segments of a string between occurrences of one `char`, in order,
+        /// with the empty string where two separators are adjacent and one more
+        /// after a final separator. rustc's `Split` is an `Iterator`; this build
+        /// has no iterator protocol, so the two methods a caller uses are its own.
+        pub struct Split {
+            text: &'static str,
+            at: usize,
+            sep: u32,
+        }
+
+        impl Split {
+            /// The next segment, or `None` once the string is walked. `at` is left
+            /// one past the end when the last segment has been answered.
+            pub fn next(&mut self) -> Option<&'static str> {
+                loop {}
+            }
+        }
+
+        /// What an integer `parse` answers when the digits are not one, or not one
+        /// of that width. rustc names the reason in a private field; this build
+        /// carries a kind byte and the corpus reads only `is_err`.
+        pub struct ParseIntError {
+            kind: u8,
+        }
+    }
+
+    pub mod process {
+        use crate::std::io::Error;
+        use crate::std::result::Result;
+
+        /// A child process, described before it is run: the program, its
+        /// arguments and the environment variables it is given on top of the
+        /// inherited one.
+        ///
+        /// **What a failing spawn does here.** `output` cannot report a failure
+        /// back from the child, because this build has no unwinding and no way to
+        /// hand a value from the forked child to its parent: a program that cannot be
+        /// executed — a path that is not there, a file that is not executable —
+        /// ends the *child* with status 127 and empty streams, and `output`
+        /// answers `Ok` with that status. rustc answers `Err` with the `ENOENT`
+        /// and the caller never sees a child at all, so there is no status there to
+        /// read. A build script that checks `output().is_ok()` therefore passes
+        /// here where rustc fails, and one that only reads the exit code sees 127
+        /// against rustc's panic on the `Err`.
+        ///
+        /// An argument containing a NUL byte is another the two compilers answer
+        /// differently: rustc refuses the call with `InvalidInput` and no child
+        /// exists, and here the word is cut at its NUL and the child runs — the
+        /// description is a C string, so the byte ends it. A build script that
+        /// passes a path or a fragment it did not build itself should not.
+        pub struct Command {
+            spec: __ptr<Command>,
+        }
+
+        impl Command {
+            pub fn new(program: &str) -> Command {
+                loop {}
+            }
+
+            /// One argument. rustc's takes `&mut self` and answers `&mut Command`;
+            /// this one does too, so `Command::new(p).arg(a).output()` and a
+            /// statement-by-statement build both work.
+            pub fn arg(&mut self, arg: &str) -> &mut Command {
+                loop {}
+            }
+
+            /// Every argument in `args`, in order.
+            pub fn args(&mut self, args: &[&str]) -> &mut Command {
+                loop {}
+            }
+
+            /// One environment variable, replacing any inherited value of that
+            /// name. The child inherits everything else, which is what lets it
+            /// find its own libraries and `PATH`.
+            pub fn env(&mut self, key: &str, value: &str) -> &mut Command {
+                loop {}
+            }
+
+            /// Run the child with stdout and stderr on pipes, read both to their
+            /// end, reap it, and answer what it wrote and how it ended. Its stdin
+            /// is `/dev/null`, as `std`'s `output` does, so a child that reads
+            /// gets nothing rather than this process's own input.
+            pub fn output(&mut self) -> Result<Output, Error> {
+                loop {}
+            }
+        }
+
+        /// What a child wrote, and how it ended.
+        pub struct Output {
+            pub status: ExitStatus,
+            pub stdout: Vec<u8>,
+            pub stderr: Vec<u8>,
+        }
+
+        /// How a child ended: the wait status the kernel reported, read through
+        /// [`code`] as the number a shell would see.
+        pub struct ExitStatus {
+            raw: i32,
+        }
+
+        impl ExitStatus {
+            /// The code the child exited with, or `None` when a signal ended it —
+            /// the same answer rustc's gives.
+            pub fn code(&self) -> Option<i32> {
+                loop {}
+            }
+
+            /// Whether it exited with 0.
+            pub fn success(&self) -> bool {
+                loop {}
+            }
         }
     }
 }
@@ -716,6 +839,16 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     let fs_read_dir = item(fs, "read_dir", false);
     let str_from_utf8 = item(str_mod, "from_utf8", false);
     let env_var = item(env_mod, "var", false);
+    let env_var_os = item(env_mod, "var_os", false);
+    let Some(process_mod) = module(std_mod, "process") else {
+        diags.not_built(span, "the prelude module `std::process` did not register");
+        return false;
+    };
+    let split = item(str_mod, "Split", true);
+    let parse_error = item(str_mod, "ParseIntError", true);
+    let command = item(process_mod, "Command", true);
+    let output = item(process_mod, "Output", true);
+    let exit_status = item(process_mod, "ExitStatus", true);
     drop(item);
     if !missing.is_empty() {
         for name in missing {
@@ -735,6 +868,14 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
     };
     let method = |self_def: busty_store::DefId, name: &str| res.method(self_def, name).map(|method| method.def);
     let routines = [
+        (split, "next", Intrinsic::SplitNext),
+        (command, "new", Intrinsic::CommandNew),
+        (command, "arg", Intrinsic::CommandArg),
+        (command, "args", Intrinsic::CommandArgs),
+        (command, "env", Intrinsic::CommandEnv),
+        (command, "output", Intrinsic::CommandOutput),
+        (exit_status, "code", Intrinsic::ExitStatusCode),
+        (exit_status, "success", Intrinsic::ExitStatusSuccess),
         (file, "open", Intrinsic::FileOpen),
         (file, "create", Intrinsic::FileCreate),
         (file, "read", Intrinsic::FileRead),
@@ -755,6 +896,7 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         (fs_read_dir, Intrinsic::FsReadDir.code()),
         (str_from_utf8, Intrinsic::StrFromUtf8.code()),
         (env_var, Intrinsic::EnvVar.code()),
+        (env_var_os, Intrinsic::EnvVarOs.code()),
     ];
     for (self_def, name, intrinsic) in routines {
         let Some(def) = method(self_def, name) else {
@@ -779,6 +921,11 @@ pub fn classify(store: &mut busty_store::Store, res: &busty_resolve::Resolution,
         error_kind,
         seek_from,
         utf8_error,
+        split,
+        parse_error,
+        command,
+        output,
+        exit_status,
         ok: ok_variant as u32,
         err: err_variant as u32,
         some: some_variant as u32,

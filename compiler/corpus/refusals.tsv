@@ -157,6 +157,9 @@ const_type_mismatch.rs	E0308	mismatched types
 deref_of_int.rs	E0614	cannot be dereferenced
 use_private_const.rs	E0603	constant `ASCII_START` is private
 use_private_static.rs	E0603	static `CHUNK` is private
+parse_turbofish.rs	BUSTY002	the method call
+split_wide_separator.rs	BUSTY002	not an ASCII character literal
+command_spawn.rs	BUSTY002	a `Command` method this build does not implement
 hashmap_untyped_new.rs	E0282	type annotations needed
 hashmap_insert_immutable.rs	E0596	cannot borrow `m` as mutable
 hashmap_wrong_key.rs	E0308	mismatched types
