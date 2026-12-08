@@ -19,6 +19,7 @@ Exit codes: 0 the report was written (or matched under --check), 2 on bad input 
 an inventory too small to be the tree, 3 on a wall budget that ran out.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -34,10 +35,9 @@ CENSUS = os.path.join(ROOT, "experiments", "compat-inventory", "results", "inven
 
 
 def run(cmd, **kw):
+    """Run a child, returning (exit code, stdout). Its code is the tool's code."""
     p = subprocess.run(cmd, capture_output=True, text=True, **kw)
-    if p.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed: {p.stderr.strip()[:400]}")
-    return p.stdout
+    return p.returncode, p.stdout + (p.stderr or "")
 
 
 def crate_archive(name, version, work):
@@ -61,15 +61,36 @@ def crate_archive(name, version, work):
 def stage_tree(repo, rev, work):
     tree = os.path.join(work, "tree")
     if os.path.isdir(os.path.join(tree, ".git")):
-        head = run(["git", "-C", tree, "rev-parse", "HEAD"]).strip()
-        if head == rev:
+        code, head = run(["git", "-C", tree, "rev-parse", "HEAD"])
+        if code == 0 and head.strip() == rev:
             return tree
         shutil.rmtree(tree)
     if os.path.isdir(tree):
         shutil.rmtree(tree)
-    run(["git", "clone", "--quiet", "--filter=blob:none", repo, tree])
-    run(["git", "-C", tree, "checkout", "--quiet", rev])
+    code, out = run(["git", "clone", "--quiet", "--filter=blob:none", repo, tree])
+    if code != 0:
+        raise RuntimeError(f"git clone failed: {out.strip()[:300]}")
+    code, out = run(["git", "-C", tree, "checkout", "--quiet", rev])
+    if code != 0:
+        raise RuntimeError(f"git checkout {rev} failed: {out.strip()[:300]}")
     return tree
+
+
+def unpack(archive, vendor, dest):
+    """Extract into a sibling temp directory and rename, so a killed run leaves no
+    half-populated crate behind for the next one to trust."""
+    tmp = dest + ".part"
+    if os.path.isdir(tmp):
+        shutil.rmtree(tmp)
+    with tarfile.open(archive) as t:
+        t.extractall(tmp)
+    inner = os.path.join(tmp, os.path.basename(dest))
+    if not os.path.exists(os.path.join(inner, "Cargo.toml")):
+        raise RuntimeError(f"{os.path.basename(dest)} has no Cargo.toml after extraction")
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.replace(inner, dest)
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def stage_vendor(crates, work):
@@ -77,10 +98,18 @@ def stage_vendor(crates, work):
     os.makedirs(vendor, exist_ok=True)
     for name, version in crates:
         d = os.path.join(vendor, f"{name}-{version}")
-        if os.path.isdir(d):
+        if os.path.isdir(d) and os.path.exists(os.path.join(d, "Cargo.toml")):
             continue
-        with tarfile.open(crate_archive(name, version, work)) as t:
-            t.extractall(vendor)
+        archive = crate_archive(name, version, work)
+        try:
+            unpack(archive, vendor, d)
+        except (tarfile.TarError, EOFError, RuntimeError):
+            # a truncated download wedges every later run until someone deletes it
+            if archive.startswith(os.path.join(work, "crates")):
+                os.remove(archive)
+                unpack(crate_archive(name, version, work), vendor, d)
+            else:
+                raise
     return vendor
 
 
@@ -92,9 +121,13 @@ def main():
     ap.add_argument("--report", default=os.path.join(ROOT, "reports", "std-inventory.md"))
     ap.add_argument("--summary", default=None, help="JSON summary path (default: <work>/summary.json)")
     ap.add_argument("--template", default=os.path.join(HERE, "template.md"))
-    ap.add_argument("--check", action="store_true", help="compare with the committed report, write nothing")
+    ap.add_argument("--check", action="store_true",
+                    help="compare with the committed report, write nothing")
     ap.add_argument("--budget-s", type=int, default=1800, help="wall budget (default 1800)")
     a = ap.parse_args()
+    if a.check and not a.report:
+        print(json.dumps({"error": "--check compares a report; pass --report"}))
+        return 2
     started = time.time()
     work = os.path.expanduser(a.work)
     summary = a.summary or os.path.join(work, "summary.json")
@@ -105,6 +138,14 @@ def main():
         crates = [(c["name"], c["version"]) for c in census["crates"] if c["name"] != "blueline"]
     except (OSError, ValueError, KeyError) as e:
         print(json.dumps({"error": f"census artifact unreadable: {e}"}))
+        return 2
+
+    # The cfg facts are this host's. Running the census on another triple and
+    # quietly evaluating linux/x86_64 predicates against it would be a lie.
+    host = prov.get("host_triple", "")
+    if host != "x86_64-unknown-linux-gnu":
+        print(json.dumps({"error": f"the extractor's cfg facts are {host}-independent only for "
+                                   f"x86_64-unknown-linux-gnu; this census is {host}"}))
         return 2
 
     os.makedirs(work, exist_ok=True)
@@ -118,19 +159,27 @@ def main():
         print(json.dumps({"error": "wall budget ran out while staging"}))
         return 3
 
+    lock = os.path.join(tree, "Cargo.lock")
+    want = prov.get("cargo_lock_sha256")
+    if want:
+        with open(lock, "rb") as f:
+            got = hashlib.sha256(f.read()).hexdigest()
+        if got != want:
+            print(json.dumps({"error": "the checked-out lockfile is not the census's",
+                              "want": want, "got": got}))
+            return 2
+
     counts = os.path.join(work, "counts.json")
     unfiltered = os.path.join(work, "counts-unfiltered.json")
     budget = lambda: str(max(60, a.budget_s - int(time.time() - started)))
-    try:
-        run([sys.executable, os.path.join(HERE, "extract.py"), "--vendor", vendor,
-             "--tree", tree, "--census", a.census, "--out", counts, "--budget-s", budget()])
-        # the same scan with the cfg pass off: the report prices what it removes
-        run([sys.executable, os.path.join(HERE, "extract.py"), "--vendor", vendor,
-             "--tree", tree, "--census", a.census, "--out", unfiltered, "--no-cfg",
-             "--budget-s", budget()])
-    except RuntimeError as e:
-        print(json.dumps({"error": str(e)}))
-        return 2
+    for out, extra in ((counts, []), (unfiltered, ["--no-cfg"])):
+        code, text = run([sys.executable, os.path.join(HERE, "extract.py"), "--vendor", vendor,
+                          "--tree", tree, "--census", a.census, "--out", out,
+                          "--budget-s", budget()] + extra)
+        if code != 0:
+            # 3 is the scan's wall budget and must stay 3
+            sys.stdout.write(text)
+            return code
 
     cmd = [sys.executable, os.path.join(HERE, "analyze.py"), "--counts", counts,
            "--unfiltered", unfiltered,

@@ -456,9 +456,16 @@ def main():
 
     started = time.time()
     try:
-        census = {f"{c['name']}-{c['version']}": c for c in json.load(open(a.census))["crates"]}
+        doc = json.load(open(a.census))
+        census = {f"{c['name']}-{c['version']}": c for c in doc["crates"]}
     except (OSError, ValueError, KeyError) as e:
         print(json.dumps({"error": f"census artifact unreadable: {e}"}))
+        return 2
+    # FACTS below describes one host. Evaluating them against a census taken on
+    # another triple would silently keep the wrong cfg branches.
+    host = doc.get("provenance", {}).get("host_triple")
+    if host and host != "x86_64-unknown-linux-gnu":
+        print(json.dumps({"error": f"cfg facts are x86_64-unknown-linux-gnu only; census is {host}"}))
         return 2
     if not os.path.isdir(a.vendor) or not os.path.isdir(a.tree):
         print(json.dumps({"error": "vendor or tree directory missing"}))

@@ -56,7 +56,8 @@ def fixture(root):
                              "features": []})
     lock = "".join(f'[[package]]\nname = "{c["name"]}"\nversion = "{c["version"]}"\n'
                    for c in census["crates"])
-    for fname, obj in (("counts.json", counts), ("census.json", census)):
+    for fname, obj in (("counts.json", counts), ("counts-unfiltered.json", counts),
+                       ("census.json", census)):
         with open(os.path.join(root, fname), "w") as f:
             json.dump(obj, f)
     with open(os.path.join(root, "Cargo.lock"), "w") as f:
@@ -65,10 +66,14 @@ def fixture(root):
             os.path.join(root, "Cargo.lock"))
 
 
-def run(root, counts, census, lock, report, check):
+def run(root, counts, census, lock, report, check, unfiltered=None):
     cmd = [sys.executable, ANALYZE, "--counts", counts, "--census", census,
            "--lock", lock, "--template", TEMPLATE, "--out",
            os.path.join(root, "summary.json"), "--report", report]
+    if unfiltered is None:
+        unfiltered = os.path.join(os.path.dirname(counts), "counts-unfiltered.json")
+    if os.path.exists(unfiltered):
+        cmd += ["--unfiltered", unfiltered]
     if check:
         cmd.append("--check")
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -101,6 +106,25 @@ class Gates(unittest.TestCase):
             q = run(root, counts, census, lock, report, True)
             self.assertEqual(q.returncode, 2, q.stdout + q.stderr)
             self.assertIn("drifted", q.stdout)
+
+    def test_check_without_a_report_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture(root)
+            p = subprocess.run([sys.executable, ANALYZE, "--counts",
+                                os.path.join(root, "counts.json"), "--census",
+                                os.path.join(root, "census.json"), "--lock",
+                                os.path.join(root, "Cargo.lock"), "--template", TEMPLATE,
+                                "--out", os.path.join(root, "s.json"), "--check"],
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+
+    def test_report_without_the_unfiltered_pass_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            counts, census, lock = fixture(root)
+            p = run(root, counts, census, lock, os.path.join(root, "r.md"), False,
+                    unfiltered=os.path.join(root, "nope.json"))
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("--unfiltered", p.stdout)
 
     def test_empty_inventory_fails(self):
         with tempfile.TemporaryDirectory() as root:

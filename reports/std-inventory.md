@@ -1,7 +1,8 @@
 # The std surface blueline and its tree actually use
 
 Everything below is counted from source, not remembered. The object is `kridaydave/blueline` at
-`aeb21c7b` (`Cargo.lock` sha256 `18ca91c2…`) and the 138 crates its host build compiles —
+`aeb21c7` (`Cargo.lock` sha256 `18ca91c2…`, checked against the census's own digest) and the
+138 crates its host build compiles —
 the same pinned tree and the same compiled set as [the compatibility inventory](../docs/compat-inventory.md).
 The extractor follows the `mod` declarations of each crate from its crate roots, so a file a
 cfg'd-out `mod` never loads is never read; it blanks comments and every string/char/raw-string
@@ -258,8 +259,10 @@ the code, because over-counting is recoverable and a silently dropped `use` is n
 expansion plus qualified-path matching. Item keys truncate after the first upper-cased segment, so
 `std::collections::HashMap::new` is `std::collections::HashMap` and `std::mem::swap` keeps its full
 path; a glob import counts as its module. Groups are prefix rules over those keys with a handful of
-explicit overrides: that taxonomy is the page's one soft edge, and it moves which row a count appears
-in, never a count.
+explicit overrides, and that taxonomy is the page's one soft edge: it moves which stage a group ships
+in and therefore the coverage column of §4, and it decides which floor a "cheapest next item" claim
+is measured from. It never moves a reference count, but §1's rows and §4's ordering are a judgement
+built on mechanical counts, not a measurement of their own.
 
 The module walk is measured against rustc itself: the compatibility census records how many
 `.rs` files each unit read, and this scan reaches 1,560 of those 1,643 files

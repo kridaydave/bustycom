@@ -136,6 +136,8 @@ def summarise(counts, census, lock, unfiltered=None):
     crates = {k: v for k, v in counts.items() if k in alias.values()}
     if not crates:
         raise ValueError("no crate in the counts is in the census")
+    if "blueline" not in crates:
+        raise ValueError("the counts carry no root crate; the tree was not scanned")
 
     items, crate_items = per_item(crates)
     groups = {}
@@ -227,7 +229,10 @@ def summarise(counts, census, lock, unfiltered=None):
         before = ok
 
     tail_start = next((i for i, lv in enumerate(level_table) if lv["crates"] == 1), None)
-    tail = {"from_level": tail_start, "items": 0, "crates": 0}
+    tail = {"from_level": tail_start if tail_start is not None else max(0, len(level_table) - 1),
+            "items": 0, "crates": 0, "crate_names": []}
+    if tail_start is None:
+        tail["crate_names"] = ["none"] if False else []
     if tail_start is not None:
         tail["items"] = sum(lv["new_items"] for lv in level_table[tail_start:])
         tail["crates"] = sum(lv["crates"] for lv in level_table[tail_start:])
@@ -276,6 +281,9 @@ def summarise(counts, census, lock, unfiltered=None):
             dep_items |= set(its)
     root_only = sorted(set(root_items) - dep_items)
     flat["root_only"] = root_only
+    prov = census.get("provenance", {})
+    flat["provenance"] = {"rev": (prov.get("blueline_rev") or "")[:7],
+                          "lock": (prov.get("cargo_lock_sha256") or "")[:8]}
     pm = census.get("features", {}).get("proc-macro-host", {})
     flat["proc_macros"] = sorted(pm.get("crates", []))
     flat["foreign_fns"] = census.get("totals", {}).get("foreign_fns")
@@ -354,7 +362,8 @@ def render(A, template):
     ])
 
     repl = {
-        "{{CRATES}}": t["crates"], "{{FILES}}": f"{t['files']:,}", "{{LINES}}": f"{t['lines']:,}",
+        "{{CRATES}}": t["crates"],
+        "{{REV}}": A["provenance"]["rev"], "{{LOCKSHA}}": A["provenance"]["lock"], "{{FILES}}": f"{t['files']:,}", "{{LINES}}": f"{t['lines']:,}",
         "{{ARTLINES}}": f"{t['artifact_lines']:,}", "{{ITEMS}}": t["items"],
         "{{SITES}}": f"{t['sites']:,}", "{{RCORE}}": f"{by_root.get('core', 0):,}",
         "{{RSTD}}": f"{by_root.get('std', 0):,}", "{{RALLOC}}": f"{by_root.get('alloc', 0):,}",
@@ -415,7 +424,7 @@ def render(A, template):
         page = page.replace(k, str(v))
     left = re.findall(r"\{\{[A-Za-z0-9]+\}\}", page)
     if left:
-        raise SystemExit(json.dumps({"error": "template placeholders left unfilled", "left": left}))
+        raise ValueError(f"template placeholders left unfilled: {sorted(set(left))}")
     return page
 
 
@@ -431,6 +440,12 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="fail when --report's current contents differ from the rendered page")
     a = ap.parse_args()
+    if a.check and not a.report:
+        print(json.dumps({"error": "--check compares a report; pass --report"}))
+        return 2
+    if a.report and not a.unfiltered:
+        print(json.dumps({"error": "--report quotes the cfg-filtered deltas; pass --unfiltered"}))
+        return 2
 
     try:
         counts = json.load(open(a.counts))
@@ -450,10 +465,15 @@ def main():
     if A["tree"]["items"] < 100 or A["tree"]["crates"] < 10:
         print(json.dumps({"error": "inventory too small to be this tree", **A["tree"]}))
         return 2
-    json.dump(A, open(a.out, "w"), indent=1, sort_keys=True)
+    if not a.check:
+        json.dump(A, open(a.out, "w"), indent=1, sort_keys=True)
 
     if a.report:
-        page = render(A, template)
+        try:
+            page = render(A, template)
+        except ValueError as e:
+            print(json.dumps({"error": str(e)}))
+            return 2
         if a.check:
             try:
                 current = open(a.report).read()

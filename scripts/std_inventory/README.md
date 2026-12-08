@@ -9,10 +9,9 @@ python3 scripts/std_inventory/inventory.py             # stage, scan, render the
 python3 scripts/std_inventory/inventory.py --check     # fail if the report drifted from the counts
 ```
 
-That is the whole interface. `--check` is the gate a CI job would run once the tree is cached; it is
-not wired into `.github/workflows/busty.yml` today, because a cold run needs a clone and crate
-downloads, and the two passes over 1,538 files take about twenty minutes on two cores. No compiler
-runs at any point.
+That is the whole interface. `--check` needs a staged tree, a clone and crate downloads, and about
+twenty minutes of scanning, so it is not wired into CI; the synthetic tests that prove the gates and
+pin the extractor's failure modes are, in the `compat` job. No compiler runs at any point.
 
 ## What it reads, and where it writes
 
@@ -74,8 +73,13 @@ the crates, which is why the report publishes both the prelude-name and method-n
 - `template.md` — the report with `{{placeholders}}`; `analyze.py` fills every one and fails rather
   than emit a page with one left.
 
-Exit codes: 0 done, 2 bad input or an inventory too small to be the tree (a gate must fail on an
-empty scan), 3 a wall budget that ran out. `scripts/test_std_inventory.py` pins the four ways this
-census can go quietly wrong — a cfg predicate with a value, a nested `use` tree, a glob, and a file
-behind a cfg'd-out `mod` — plus the two gates: an edited published number and an empty inventory both
-exit 2.
+Exit codes: 0 done, 2 bad input or an inventory too small to be the tree (a gate must fail on an empty
+scan), 3 a wall budget that ran out. A census taken on another host triple is refused rather than
+evaluated against these cfg facts, and the checked-out `Cargo.lock` is hashed against the census's own
+digest.
+
+`scripts/test_std_inventory.py` runs in the `compat` job. It pins the ways this census went quietly
+wrong before review — a cfg predicate with a string value, a nested `use` tree, a glob import, a file
+behind a cfg'd-out `mod`, and a `#[path]`-routed module — and the gates that must fail: an edited
+published number, `--check` without a report, a report without the unfiltered pass, and an inventory
+with no crate in the census.
