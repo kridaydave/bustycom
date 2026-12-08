@@ -43,6 +43,94 @@ use busty_typeck::{build_coherence, check_body, ParamName};
 use crate::cli::{CrateType, Invocation, Print};
 use crate::Status;
 
+/// The formatting floor this compiler ships, written in the language it compiles.
+///
+/// `core::fmt` is the widest surface in the tree it targets — 221 references across
+/// 42 crates — and it is what `println!`, `format!`, `assert_eq!` and every error
+/// type are built on. This build reads no dependency's metadata, so the traits and
+/// the `Formatter` have to exist somewhere: they are parsed here, beside the crate
+/// root, and registered through the same path every other item takes.
+///
+/// What is here is the *surface*. The leaves that touch memory — the sink, the
+/// integer and bool conversions, the byte append — are intrinsics the compiler
+/// lowers (`Method` bodies that are empty `loop {}` below are markers, replaced at
+/// type checking by the intrinsic the method's own name selects).
+///
+/// `fmt::Result` is a nominal enum of its own: `Ok(())` or `Err(Error)`, declared
+/// under `core::fmt`, so a `std::io::Result` — a differently-declared type with a
+/// different `DefId` — can never satisfy it and the reverse holds too. The two
+/// share a shape and not an identity, which is exactly the rule the acceptance has
+/// to keep.
+const CORE_PRELUDE: &str = r#"
+pub mod core {
+    pub mod fmt {
+        // `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
+        // the generic `Result`, so a `std::io::Result` — a differently-declared
+        // type with a different `DefId` — can never satisfy it and the reverse
+        // holds. They share a shape and not an identity.
+        pub enum Result {
+            Ok(()),
+            Err(Error),
+        }
+
+        pub struct Error {
+            pub code: i64,
+        }
+
+        pub struct Formatter {
+            pub handle: i64,
+        }
+
+        pub struct String {
+            pub handle: i64,
+        }
+
+        pub trait Display {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        pub trait Debug {
+            fn fmt(&self, f: &mut Formatter) -> Result;
+        }
+
+        impl Formatter {
+            pub fn open(kind: i64) -> Formatter {
+                loop {}
+            }
+            pub fn append(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn flush(&mut self) {
+                loop {}
+            }
+            pub fn write_str(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn write_int(&mut self, v: i64) {
+                loop {}
+            }
+            pub fn write_uint(&mut self, v: u64) {
+                loop {}
+            }
+            pub fn write_bool(&mut self, v: bool) {
+                loop {}
+            }
+            pub fn write_str_debug(&mut self, s: &[u8]) {
+                loop {}
+            }
+            pub fn take(&mut self) -> String {
+                loop {}
+            }
+        }
+
+    }
+}
+
+// `std::fmt` is the `core::fmt` floor under the name a program writes it as. It
+// lives inside this build's own `std` prelude (`crate::prelude`), because a crate
+// gets one `std` root: two would be `E0428`.
+"#;
+
 /// The phases, in the order they run. A test asserts the session's trace is this
 /// sequence, so the order is a checked claim rather than a comment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,11 +224,12 @@ fn prelude_rows(store: &Store, file: busty_span::FileId) -> Counts {
 pub struct PhaseStamps {
     pub stamps: Vec<Stamp>,
     pub path: Option<PathBuf>,
-    /// The file the standard library was parsed from, when one was spliced in. A
-    /// reading counts the rows that file owns beside the total, so a consumer can
-    /// tell the crate's own rows from the ones every crate carries: `hello` is one
-    /// def and one body *of its own* whatever the prelude holds.
-    pub prelude: Option<busty_span::FileId>,
+    /// The files the standard library was parsed from, when any were spliced in —
+    /// there are two, `core`'s formatting floor and this build's `std`. A reading
+    /// counts the rows those files own beside the total, so a consumer can tell the
+    /// crate's own rows from the ones every crate carries: `hello` is one def and
+    /// one body *of its own* whatever the preludes hold.
+    pub preludes: Vec<busty_span::FileId>,
 }
 
 impl PhaseStamps {
@@ -149,7 +238,7 @@ impl PhaseStamps {
         PhaseStamps {
             stamps: Vec::new(),
             path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
-            prelude: None,
+            preludes: Vec::new(),
         }
     }
 
@@ -160,7 +249,13 @@ impl PhaseStamps {
     /// Read the kernel's counters and record one boundary.
     pub fn stamp(&mut self, phase: Phase, store: &Store) {
         let (vm_hwm_kb, vm_rss_kb) = read_vm_kb();
-        let prelude = self.prelude.map(|file| prelude_rows(store, file)).unwrap_or_default();
+        let mut prelude = Counts::default();
+        for file in &self.preludes {
+            let rows = prelude_rows(store, *file);
+            prelude.defs += rows.defs;
+            prelude.hir += rows.hir;
+            prelude.bodies += rows.bodies;
+        }
         self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: store.counts(), prelude });
     }
 
@@ -362,6 +457,9 @@ pub struct Session {
     /// The file the prelude was parsed from, so a body can be told from the
     /// standard library's own.
     pub prelude_file: Option<busty_span::FileId>,
+    /// The file `core`'s formatting floor was parsed from. It is a prelude like the
+    /// other one: every crate carries its rows, and none of them are the crate's.
+    pub core_prelude_file: Option<busty_span::FileId>,
     /// Objects the backend produced.
     pub objects: u32,
     /// Every object file this run wrote, so a failed build can take them back:
@@ -402,6 +500,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             items_checked: 0,
             prelude_file: None,
+            core_prelude_file: None,
             objects: 0,
             written: Vec::new(),
             bodies: Vec::new(),
@@ -577,6 +676,24 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         s.stamps.stamp(Phase::Parse, &s.store);
         return finish(s, inv, input_path.as_deref());
     };
+    // The crate's own `core`/`std` floor, shipped as source and parsed beside the
+    // crate root. It is what `use core::fmt::…` resolves against: this build reads
+    // no dependency's metadata, so the formatting traits, the `Formatter` and the
+    // `Result` they return have to exist somewhere. Parsing it here rather than
+    // registering it by hand keeps one registration path for every item.
+    if let Some(prelude_file) = s.sources.add("<core>".to_owned(), CORE_PRELUDE.to_owned()) {
+        match s.frontend.parse_file(prelude_file, CORE_PRELUDE, &mut s.diags) {
+            Some(prelude) => {
+                s.core_prelude_file = Some(prelude_file);
+                s.stamps.preludes.push(prelude_file);
+                parsed.items.extend(prelude.items)
+            }
+            None => {
+                s.stamps.stamp(Phase::Parse, &s.store);
+                return finish(s, inv, input_path.as_deref());
+            }
+        }
+    }
     if parsed.attrs > 0 {
         // `#![no_std]`, `#![no_main]` and a crate-level `#![cfg(…)]` change what the
         // file means; this front end carries them and this build refuses them
@@ -602,7 +719,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         match s.frontend.parse_file(file, text, &mut s.diags) {
             Some(prelude) if !s.diags.has_errors() => {
                 s.prelude_file = Some(file);
-                s.stamps.prelude = Some(file);
+                s.stamps.preludes.push(file);
                 // The prelude is one item; a change that makes it more is still
                 // spliced in order, ahead of the crate's own.
                 let mut items = prelude.items;
@@ -803,7 +920,12 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         if !resolution.params(owner).is_empty() {
             continue;
         }
-        if s.store.defs.get(owner as usize).map(|row| Some(row.file) == s.prelude_file).unwrap_or(false) {
+        // A prelude body is emitted only once a crate reaches it, and a `core::fmt`
+        // leaf is lowered by the compiler rather than checked and emitted from the
+        // prelude's placeholder body: it has no program of its own.
+        let from_prelude =
+            s.store.defs.get(owner as usize).map(|row| Some(row.file) == s.prelude_file).unwrap_or(false);
+        if from_prelude || resolution.builtins.methods.contains_key(&owner) {
             continue;
         }
         work.push_back(Job { instance: owner, template: owner, body, args: Vec::new(), chain: Vec::new() });
@@ -1189,13 +1311,16 @@ fn bodies_without_objects(
                 // A standard library body nothing in this crate reaches is never
                 // scheduled, and that is the point: the check asks about the bodies
                 // a crate asked for. A prelude body the work list did reach is not
-                // exempt — that is the case this check exists to catch.
+                // exempt — that is the case this check exists to catch. A `core::fmt`
+                // leaf is lowered by the compiler and has no body of its own.
                 let from_prelude =
                     store.defs.get(row.owner as usize).map(|def| Some(def.file) == prelude).unwrap_or(false);
                 if from_prelude && !scheduled.contains(&row.owner) {
                     return false;
                 }
-                res.params(row.owner).is_empty() && !emitted.contains(&row.owner)
+                res.params(row.owner).is_empty()
+                    && !res.builtins.methods.contains_key(&row.owner)
+                    && !emitted.contains(&row.owner)
             })
             .unwrap_or(false)
     })
@@ -1839,7 +1964,17 @@ fn lower_body(s: &mut Session, def: DefId, body: Option<BodyTree>, params: Vec<P
         let (kind, span, value) = match &statement.form {
             StmtForm::Let { name, .. } => (hir_kind::LET_STMT, statement.span, name.clone()),
             StmtForm::Expr(expr) => match &expr.kind {
-                ExprKind::Print { format, .. } => (hir_kind::PRINTLN_STMT, statement.span, format.clone()),
+                ExprKind::Fmt { pieces, .. } => (
+                    hir_kind::PRINTLN_STMT,
+                    statement.span,
+                    pieces
+                        .iter()
+                        .find_map(|piece| match piece {
+                            busty_syntax::FmtPiece::Lit(text) => Some(text.clone()),
+                            busty_syntax::FmtPiece::Arg { .. } => None,
+                        })
+                        .unwrap_or_default(),
+                ),
                 _ => (hir_kind::STMT, statement.span, String::new()),
             },
             StmtForm::Unsupported(what) => (hir_kind::UNSUPPORTED, statement.span, what.clone()),
@@ -1970,6 +2105,11 @@ mod tests {
     use busty_codegen::{Backend, CodegenItem, Object};
     use std::ffi::OsString;
 
+    /// What the shipped `core::fmt` prelude adds to the store, so a test that
+    /// counts the rows a *source* produced can say so: the module and its two
+    /// children, the four declarations, the one `impl` and its nine method bodies.
+    /// The item pass skips the method bodies (they are intrinsics, not programs),
+    /// so they are defs and bodies but not objects.
     struct DryLinker {
         called: usize,
         objects: usize,
@@ -2236,8 +2376,13 @@ mod tests {
             (1, 1, 2),
             "a def, a body and its item row + statement"
         );
-        // The crate's first body, which is the one after the standard library's.
-        assert_eq!(s.store.get_str(s.store.body_nodes(base.1).unwrap()[0].def), Some("hello"));
+        // The crate's own body is `main`'s: two spliced prelude files put rows in the
+        // store ahead of it, so the body's index is not the thing to assert.
+        let mains: Vec<DefId> = (0..counts.bodies)
+            .filter_map(|body| s.store.bodies.get(body as usize).map(|row| row.owner))
+            .filter(|owner| s.store.def_name(*owner) == Some("main"))
+            .collect();
+        assert_eq!(mains.len(), 1, "the crate's own body is in the store once");
         // The object is named for the crate's artifact stem, not for `main`: two
         // bins in one `--out-dir` share the symbol and must not share the file.
         let objects: Vec<std::path::PathBuf> = std::fs::read_dir(path.parent().unwrap().join("out"))
@@ -2681,7 +2826,7 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), prelude: None };
+        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), preludes: Vec::new() };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);

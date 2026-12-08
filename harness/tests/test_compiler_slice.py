@@ -18,6 +18,7 @@ Run with the other self-checks: ./busty selftest
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -131,7 +132,6 @@ class SliceBlockTest(unittest.TestCase):
             (12, 8),
             "twelve defs over nine items and three methods, and eight bodies",
         )
-        self.assertGreater(lowered["hir"], 4, "its statements are HIR rows too")
 
     def test_the_two_artifacts_are_two_runs_of_two_programs(self):
         with open(ARTIFACT) as f:

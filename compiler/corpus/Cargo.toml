@@ -121,17 +121,17 @@ name = "p32_vec"
 path = "src/bin/p32_vec.rs"
 
 [[bin]]
-name = "p33_atomic"
-path = "src/bin/p33_atomic.rs"
+name = "p34_atomic"
+path = "src/bin/p34_atomic.rs"
 
 [[bin]]
-name = "p34_arc"
-path = "src/bin/p34_arc.rs"
+name = "p35_arc"
+path = "src/bin/p35_arc.rs"
 
 [[bin]]
-name = "p35_mutex"
-path = "src/bin/p35_mutex.rs"
+name = "p36_mutex"
+path = "src/bin/p36_mutex.rs"
 
 [[bin]]
-name = "p36_oncelock"
-path = "src/bin/p36_oncelock.rs"
+name = "p37_oncelock"
+path = "src/bin/p37_oncelock.rs"

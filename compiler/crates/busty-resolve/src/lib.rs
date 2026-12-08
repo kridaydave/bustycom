@@ -303,8 +303,26 @@ pub struct InstRow {
 /// the prelude declares them at. Filled once resolution is complete; every slot is
 /// `None` for a crate built without the prelude, which is what a unit test that
 /// builds one item at a time sees.
+///
+/// Two floors live here and they are not the same library. `fmt`, `formatter`,
+/// `string`, `result` (that is `core::fmt::Result`), `error`, `display`, `debug`
+/// and `methods` are the shipped `core::fmt` a `{}` or a `{:?}` dispatches to;
+/// `ordering`, `arc`, `mutex`, `mutex_guard`, `once_lock`, `std_result`, `option`
+/// and `poison_error` are the `std::sync` surface the prelude declares. A name in
+/// both — `result` above all — keeps the two apart in the one struct.
 #[derive(Clone, Debug, Default)]
 pub struct Builtins {
+    /// `core::fmt` itself: the module a `format` call is driven through.
+    pub fmt: Option<ModuleId>,
+    pub formatter: Option<DefId>,
+    pub string: Option<DefId>,
+    /// `core::fmt::Result`.
+    pub result: Option<DefId>,
+    pub error: Option<DefId>,
+    pub display: Option<DefId>,
+    pub debug: Option<DefId>,
+    /// The prelude methods the compiler lowers, by def.
+    pub methods: HashMap<DefId, Intrinsic>,
     /// `std::sync::atomic::Ordering`.
     pub ordering: Option<DefId>,
     /// `std::sync::Arc`, `Mutex`, `MutexGuard`, `OnceLock`.
@@ -313,7 +331,7 @@ pub struct Builtins {
     pub mutex_guard: Option<DefId>,
     pub once_lock: Option<DefId>,
     /// `std::result::Result`, `std::option::Option`, `std::sync::PoisonError`.
-    pub result: Option<DefId>,
+    pub std_result: Option<DefId>,
     pub option: Option<DefId>,
     pub poison_error: Option<DefId>,
 }
@@ -327,15 +345,19 @@ impl Builtins {
             (self.mutex, BuiltinKind::Mutex),
             (self.mutex_guard, BuiltinKind::MutexGuard),
             (self.once_lock, BuiltinKind::OnceLock),
-            (self.result, BuiltinKind::Result),
+            (self.std_result, BuiltinKind::Result),
             (self.option, BuiltinKind::Option),
             (self.poison_error, BuiltinKind::PoisonError),
         ]
     }
 }
 
+pub use busty_store::Intrinsic;
+
 pub struct Resolution {
     pub modules: ModuleTree,
+    /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
+    pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
     pub main: Option<DefId>,
     /// Every function's signature, keyed by def — templates included, and every
@@ -405,7 +427,7 @@ impl Resolution {
             Some(row) => (row.template, row.args.clone()),
             None => (def, Vec::new()),
         };
-        let (_, kind) = self.builtin.templates().into_iter().find(|(id, _)| *id == Some(template))?;
+        let (_, kind) = self.builtins.templates().into_iter().find(|(id, _)| *id == Some(template))?;
         Some((kind, args))
     }
 
@@ -426,12 +448,12 @@ impl Resolution {
     /// Every standard library type this crate names, template and instantiation.
     pub fn builtin_adts(&self) -> Vec<BuiltinAdt> {
         let mut out = Vec::new();
-        for (def, kind) in self.builtin.templates() {
+        for (def, kind) in self.builtins.templates() {
             if let Some(def) = def {
                 out.push(BuiltinAdt { def, kind, args: Vec::new() });
             }
         }
-        let templates = self.builtin.templates();
+        let templates = self.builtins.templates();
         for row in &self.instances {
             if let Some((_, kind)) = templates.iter().find(|(id, _)| *id == Some(row.template)) {
                 out.push(BuiltinAdt { def: row.def, kind: *kind, args: row.args.clone() });
@@ -502,6 +524,16 @@ impl Resolution {
     /// imports one.
     pub fn lookup_type(&self, store: &Store, module: ModuleId, name: &str) -> Option<DefId> {
         self.binding(store, module, name, Namespace::Type).map(|entry| entry.def)
+    }
+
+    /// The module a submodule name names, from `module`.
+    pub fn child_module(&self, store: &Store, module: ModuleId, name: &str) -> Option<ModuleId> {
+        self.child(store, module, name).map(|child| child.module)
+    }
+
+    /// The crate root's module id.
+    pub fn root(&self) -> ModuleId {
+        0
     }
 
     /// The module a bare name names in `module`, if the module declares or
@@ -1130,6 +1162,30 @@ impl Resolution {
     /// `args` substituted, and `None` for a free function.
     pub fn self_ty_of_method(&self, method_def: DefId) -> Option<Ty> {
         self.methods.iter().find(|method| method.def == method_def).map(|method| method.self_ty)
+    }
+
+    /// The impl method `<ty as trait_def>::name`, with the impl's instantiation
+    /// arguments: what a `{}`/`{:?}` of a user type calls. `None` when no impl of
+    /// the trait matches the type.
+    pub fn impl_method(&self, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        let ty = ty_matched(self, ty);
+        for header in &self.impls {
+            if header.trait_def != Some(trait_def) {
+                continue;
+            }
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params.len()];
+            if !self.match_template(header.self_ty, ty, &mut binds) {
+                continue;
+            }
+            let Some(method) = self.methods.iter().find(|method| {
+                method.trait_def == Some(trait_def) && method.name == name && method.self_ty == header.self_ty
+            }) else {
+                continue;
+            };
+            let inst: Vec<Ty> = binds.into_iter().map(|bind| bind.unwrap_or(Ty::Unit)).collect();
+            return Some((method.def, inst));
+        }
+        None
     }
 
     /// Whether `ty` implements `trait_def`, through some impl in this crate. The
@@ -2193,6 +2249,11 @@ fn bind_item(
                 def_kind::FN | def_kind::METHOD => namespaces.push(Namespace::Value),
                 _ => {}
             }
+            // A `trait` is a type-namespace name like a struct: `use core::fmt::Display;`
+            // binds it, and rustc lets a trait be imported and re-exported.
+            if res.traits.iter().any(|decl| decl.def == def) {
+                namespaces.push(Namespace::Type);
+            }
             if res.unit_structs.contains(&def) {
                 namespaces.push(Namespace::Value);
             }
@@ -2274,6 +2335,7 @@ struct Scope<'a> {
 /// not a store row.
 pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diags: &mut Diags) -> Resolution {
     let mut res = Resolution {
+        builtins: Builtins::default(),
         modules: ModuleTree { modules: vec![Module {
             def: None,
             parent: None,
@@ -2473,29 +2535,63 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     //    once every field type and every signature exists, rather than emitted as a
     //    `void` member LLVM would reject.
     zero_sized_uses_are_plain(store, &res, diags);
+    res.builtins = find_builtins(store, &res);
     locate_builtins(store, &mut res);
     res
 }
 
-/// Find the prelude's items by the path they are declared at. The prelude is
+/// Find the shipped `core::fmt` floor in the registered tree. Absent when the
+/// prelude was not spliced (a test that builds a tree by hand), and every caller
+/// treats that as "no formatting surface" rather than panicking.
+fn find_builtins(store: &Store, res: &Resolution) -> Builtins {
+    let mut builtins = Builtins::default();
+    let Some(core) = res.child_module(store, res.root(), "core") else { return builtins };
+    let Some(fmt) = res.child_module(store, core, "fmt") else { return builtins };
+    builtins.fmt = Some(fmt);
+    builtins.formatter = res.lookup_type(store, fmt, "Formatter");
+    builtins.string = res.lookup_type(store, fmt, "String");
+    builtins.error = res.lookup_type(store, fmt, "Error");
+    builtins.display = res.lookup_type(store, fmt, "Display");
+    builtins.debug = res.lookup_type(store, fmt, "Debug");
+    builtins.result = res.lookup_type(store, fmt, "Result");
+    if let Some(formatter) = builtins.formatter {
+        for method in &res.methods {
+            if method.self_def != formatter {
+                continue;
+            }
+            if let Some(intrinsic) = Intrinsic::of(&method.name) {
+                builtins.methods.insert(method.def, intrinsic);
+            }
+        }
+    }
+    builtins
+}
+
+/// Find the `std::sync` items by the path they are declared at. The prelude is
 /// compiler-owned source (`busty_driver::prelude`), so a lookup that fails means a
-/// crate was built without it — a unit test — and every builtin is simply absent,
+/// crate was built without it — a unit test — and every slot is simply absent,
 /// which reads as a plain struct rather than as a refusal.
 fn locate_builtins(store: &Store, res: &mut Resolution) {
     let lookup = |res: &Resolution, path: &[&str]| -> Option<DefId> {
         let segments: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
         res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok()
     };
-    res.builtin = Builtins {
-        ordering: lookup(res, &["std", "sync", "atomic", "Ordering"]),
-        arc: lookup(res, &["std", "sync", "Arc"]),
-        mutex: lookup(res, &["std", "sync", "Mutex"]),
-        mutex_guard: lookup(res, &["std", "sync", "MutexGuard"]),
-        once_lock: lookup(res, &["std", "sync", "OnceLock"]),
-        result: lookup(res, &["std", "result", "Result"]),
-        option: lookup(res, &["std", "option", "Option"]),
-        poison_error: lookup(res, &["std", "sync", "PoisonError"]),
-    };
+    let ordering = lookup(res, &["std", "sync", "atomic", "Ordering"]);
+    let arc = lookup(res, &["std", "sync", "Arc"]);
+    let mutex = lookup(res, &["std", "sync", "Mutex"]);
+    let mutex_guard = lookup(res, &["std", "sync", "MutexGuard"]);
+    let once_lock = lookup(res, &["std", "sync", "OnceLock"]);
+    let std_result = lookup(res, &["std", "result", "Result"]);
+    let option = lookup(res, &["std", "option", "Option"]);
+    let poison_error = lookup(res, &["std", "sync", "PoisonError"]);
+    res.builtins.ordering = ordering;
+    res.builtins.arc = arc;
+    res.builtins.mutex = mutex;
+    res.builtins.mutex_guard = mutex_guard;
+    res.builtins.once_lock = once_lock;
+    res.builtins.std_result = std_result;
+    res.builtins.option = option;
+    res.builtins.poison_error = poison_error;
 }
 
 /// One item's shape before its field types are resolved.
@@ -3222,8 +3318,11 @@ fn layout_from_adt(adt: &AdtDef) -> AdtLayout {
     let mut first = u32::from(layout.has_tag);
     for variant in &adt.variants {
         let fields: Vec<Ty> = variant.fields.iter().map(|field| field.ty).collect();
-        first += fields.len() as u32;
-        layout.variants.push(VariantLayout { first: first - fields.len() as u32, fields });
+        // A `()` field is carried in the type and occupies no LLVM slot, so the
+        // next variant's payload starts where the non-unit fields of this one end.
+        let width = fields.iter().filter(|ty| **ty != Ty::Unit).count() as u32;
+        layout.variants.push(VariantLayout { first, fields });
+        first += width;
     }
     layout
 }

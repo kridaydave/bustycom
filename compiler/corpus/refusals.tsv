@@ -10,7 +10,7 @@ reference_type.rs	BUSTY002	a reference to `i64`
 cast.rs	BUSTY002	a cast (`as`)
 tuple.rs	BUSTY002	a tuple expression
 nested_item.rs	BUSTY002	a nested item
-print_float.rs	BUSTY002	`println!` of a `f64`
+print_float.rs	BUSTY002	formatting a `f64`
 type_mismatch.rs	E0308	mismatched types
 wrong_arity.rs	E0061	this function takes 1 argument but 2 were supplied
 unknown_name.rs	E0425	cannot find value `y` in this scope
@@ -138,6 +138,7 @@ enum_variant_too_long.rs	BUSTY002	a constructed instance holding
 instance_temporary_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_too_long.rs	BUSTY002	a constructed instance holding
 nested_instance_total_too_long.rs	BUSTY002	160000 elements in total
+format_spec.rs	BUSTY002	format spec
 vec_without_annotation.rs	E0282	type annotations needed
 vec_of_vec.rs	BUSTY002	a vector of `Vec<i32>`
 vec_push_immutable.rs	E0596	cannot borrow `v` as mutable

@@ -87,19 +87,19 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7936 | 7936 | 0 | 0 | 0 |
-| expand | 8000 | 8000 | 0 | 0 | 0 |
-| lower | 8000 | 8000 | 87 | 149 | 59 |
-| resolve | 8268 | 8268 | 99 | 149 | 59 |
-| coherence | 8396 | 8396 | 99 | 149 | 59 |
-| typeck | 8652 | 8652 | 99 | 149 | 59 |
-| mir | 8716 | 8716 | 99 | 149 | 59 |
-| borrowck | 8716 | 8716 | 99 | 149 | 59 |
-| mono | 8716 | 8716 | 99 | 149 | 59 |
-| codegen | 8972 | 8972 | 99 | 149 | 59 |
-| link | 8972 | 8972 | 99 | 149 | 59 |
+| parse | 7984 | 7984 | 0 | 0 | 0 |
+| expand | 8096 | 8096 | 0 | 0 | 0 |
+| lower | 8160 | 8160 | 106 | 177 | 68 |
+| resolve | 8428 | 8428 | 118 | 177 | 68 |
+| coherence | 8492 | 8492 | 118 | 177 | 68 |
+| typeck | 8812 | 8812 | 118 | 177 | 68 |
+| mir | 8876 | 8876 | 118 | 177 | 68 |
+| borrowck | 8876 | 8876 | 118 | 177 | 68 |
+| mono | 8876 | 8876 | 118 | 177 | 68 |
+| codegen | 9132 | 9132 | 118 | 177 | 68 |
+| link | 9132 | 9132 | 118 | 177 | 68 |
 
-Peak over the run: **8972 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **9132 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -107,7 +107,7 @@ assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 above from it, so no figure here is typed.
 
 The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard library
-is part of it: every crate is compiled with `std` spliced in, 98 defs / 147 hir / 58 bodies of the
+is part of it: every crate is compiled with `std` spliced in, 117 defs / 175 hir / 67 bodies of the
 last row. The artifact records that share on every row as
 `prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference.
 
@@ -142,19 +142,19 @@ readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 7944 | 7944 | 0 | 0 | 0 |
-| expand | 8008 | 8008 | 0 | 0 | 0 |
-| lower | 8072 | 8072 | 98 | 191 | 66 |
-| resolve | 8340 | 8340 | 110 | 191 | 66 |
-| coherence | 8468 | 8468 | 110 | 191 | 66 |
-| typeck | 8788 | 8788 | 110 | 191 | 66 |
-| mir | 8788 | 8788 | 110 | 191 | 66 |
-| borrowck | 8788 | 8788 | 110 | 191 | 66 |
-| mono | 8788 | 8788 | 110 | 191 | 66 |
-| codegen | 9108 | 9108 | 110 | 191 | 66 |
-| link | 9112 | 9112 | 110 | 191 | 66 |
+| parse | 8104 | 8104 | 0 | 0 | 0 |
+| expand | 8168 | 8168 | 0 | 0 | 0 |
+| lower | 8168 | 8168 | 117 | 219 | 75 |
+| resolve | 8436 | 8436 | 129 | 219 | 75 |
+| coherence | 8628 | 8628 | 129 | 219 | 75 |
+| typeck | 8884 | 8884 | 129 | 219 | 75 |
+| mir | 8948 | 8948 | 129 | 219 | 75 |
+| borrowck | 8948 | 8948 | 129 | 219 | 75 |
+| mono | 8948 | 8948 | 129 | 219 | 75 |
+| codegen | 9268 | 9268 | 129 | 219 | 75 |
+| link | 9304 | 9304 | 129 | 219 | 75 |
 
-Peak over the run: **9112 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **9304 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -162,7 +162,7 @@ assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 figure above from it, so no figure here is typed.
 
 The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard library
-is part of it: every crate is compiled with `std` spliced in, 98 defs / 147 hir / 58 bodies of the
+is part of it: every crate is compiled with `std` spliced in, 117 defs / 175 hir / 67 bodies of the
 last row. The artifact records that share on every row as
 `prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference.
 
@@ -183,10 +183,10 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 230 cases, 210 pass, 20 are refusals and 0 fail. The 210 passes are of two kinds: 136
-are programs that wrote the bytes rustc's binary wrote, and 74 are invalid programs both compilers
+asks for. Of 240 cases, 222 pass, 18 are refusals and 0 fail. The 222 passes are of two kinds: 147
+are programs that wrote the bytes rustc's binary wrote, and 75 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 210 cases passing and 230 cases in the corpus; the corpus cannot shrink, and the floor
+floor is 222 cases passing and 240 cases in the corpus; the corpus cannot shrink, and the floor
 rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
@@ -195,13 +195,14 @@ rises on the commit that implements more of the language.
 | crate | 74 | 68 | 6 | 0 |
 | errors | 23 | 23 | 0 | 0 |
 | expr | 26 | 24 | 2 | 0 |
-| items | 28 | 23 | 5 | 0 |
-| macros | 34 | 30 | 4 | 0 |
+| fmt | 10 | 9 | 1 | 0 |
+| items | 28 | 24 | 4 | 0 |
+| macros | 34 | 32 | 2 | 0 |
 | slice | 8 | 7 | 1 | 0 |
 | vec | 17 | 16 | 1 | 0 |
-| **total** | **230** | **210** | **20** | **0** |
+| **total** | **240** | **222** | **18** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `43bd9f3d0f74ac88`, 230 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `7e9ee26cdfca5af2`, 240 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against

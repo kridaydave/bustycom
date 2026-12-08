@@ -25,6 +25,8 @@
 /// `use std::…` walks the same module tree its own `mod` items do.
 pub const SOURCE: &str = r#"
 pub mod std {
+    pub use crate::core::fmt;
+
     pub mod mem {
         pub fn drop<T>(value: T) {
             __busty_release(value)
