@@ -567,3 +567,68 @@ fn a_bracket_free_recursion_is_refused_rather_than_aborting() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A library's artifact is the name the probe promised. `--print file-names` is
+/// what cargo builds its expectations from — `lib{stem}.rlib` for a library — so a
+/// build that writes the bare stem leaves cargo waiting for a file nothing wrote:
+/// the build exits 0, `target/debug/lib…rlib` never appears, and the failure
+/// surfaces in whatever crate was meant to link it.
+#[test]
+fn a_library_lands_under_the_name_the_probe_promised() {
+    let dir = scratch("rlib");
+    let source = dir.join("src/lib.rs");
+    let build = |text: &str| {
+        std::fs::write(&source, text).expect("a source file");
+        Command::new(bustc())
+            .current_dir(&dir)
+            .args(["--crate-name", "demo", "--edition=2024", "--crate-type", "lib", "--emit=link"])
+            .args(["--out-dir", "out"])
+            .arg("src/lib.rs")
+            .output()
+            .expect("bustc runs")
+    };
+
+    let probe = Command::new(bustc())
+        .current_dir(&dir)
+        .args(["--print=file-names", "--crate-name", "demo", "--crate-type", "lib"])
+        .arg("src/lib.rs")
+        .output()
+        .expect("the probe runs");
+    let names = String::from_utf8_lossy(&probe.stdout);
+    let promised = names.lines().find(|line| line.ends_with(".rlib")).expect("the probe names an rlib").to_owned();
+
+    let first = build("pub fn answer() -> i64 { 42 }\npub fn extra() -> i64 { 7 }\n");
+    assert_eq!(first.status.code(), Some(0), "{}", String::from_utf8_lossy(&first.stderr));
+    let artifact = dir.join("out").join(&promised);
+    assert!(artifact.exists(), "the probe promised {promised} and the build wrote {:?}", list(&dir.join("out")));
+
+    // The archive is this crate's objects, and a rebuild replaces it: `ar crs`
+    // updates an archive that already exists, so an item that is gone would stay
+    // linkable if the file were not removed first.
+    let members = || {
+        let listed = Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".to_owned()))
+            .arg("t")
+            .arg(&artifact)
+            .output()
+            .expect("ar runs");
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        String::from_utf8_lossy(&listed.stdout).lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(members().len(), 2, "one member per item: {:?}", members());
+
+    let second = build("pub fn answer() -> i64 { 42 }\n");
+    assert_eq!(second.status.code(), Some(0), "{}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(members().len(), 1, "the archive kept an item that is gone: {:?}", members());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The entries of one directory, for a failure message that says what was written
+/// instead of only that something is missing.
+fn list(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}

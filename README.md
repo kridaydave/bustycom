@@ -106,6 +106,11 @@ assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/phase-stamps.json`. A run writes that file and `--check` re-derives every figure
 above from it, so no figure here is typed.
 
+The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard library
+is part of it: every crate is compiled with `std` spliced in, 98 defs / 147 hir / 58 bodies of the
+last row. The artifact records that share on every row as
+`prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference.
+
 <!-- /compiler-slice:phase-stamps -->
 
 <!-- compiler-core:phase-stamps (rendered from compiler/slice/phase-stamps-core.json by scripts/compiler_slice.py) -->
@@ -131,9 +136,9 @@ tuple struct read by index, and an enum whose `match` binds a payload and takes 
 `_`; and on that it still computes a greatest common divisor with a `while`, a Collatz chain with a
 `loop`, a Fibonacci number by recursion with an early `return`, and branches on a float comparison.
 Every row is the same instrument as the first slice's: `VmHWM` at one phase boundary, from
-`/proc/self/status`, with the store's own counts beside it, so a phase that starts retaining more
-than its budget shows on its row rather than a year later in a profile. These are still process-
-floor readings of a debug build of a few dozen lines and are not a budget claim.
+`/proc/self/status`, with the store's counts beside it, so a phase that starts retaining more than
+its budget shows on its row rather than a year later in a profile. These are still process-floor
+readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
@@ -155,6 +160,11 @@ assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
 `compiler/slice/phase-stamps-core.json`. A run writes that file and `--check` re-derives every
 figure above from it, so no figure here is typed.
+
+The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard library
+is part of it: every crate is compiled with `std` spliced in, 98 defs / 147 hir / 58 bodies of the
+last row. The artifact records that share on every row as
+`prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference.
 
 <!-- /compiler-core:phase-stamps -->
 

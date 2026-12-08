@@ -275,6 +275,14 @@ pub struct CcLinker;
 impl Linker for CcLinker {
     fn archive(&mut self, objects: &[Object], out: &Path) -> Result<(), String> {
         let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_owned());
+        // `ar crs` updates an archive that already exists, so a rebuild into the
+        // same `--out-dir` would keep the members of an item that is gone and link
+        // them again. rustc writes the archive it names, so this removes it first.
+        match std::fs::remove_file(out) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not replace {}: {e}", out.display())),
+        }
         let mut cmd = std::process::Command::new(&ar);
         cmd.arg("crs").arg(out);
         for object in objects {
@@ -1052,7 +1060,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         // The item's body is dropped here, not at the end of the crate.
         drop(mir);
     }
-    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, s.prelude_file) {
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, s.prelude_file, &scheduled) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -1122,10 +1130,17 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             return finish(s, inv, input_path.as_deref());
         }
         let stem = format!("{}{}", inv.crate_name, inv.codegen.extra_filename);
-        let out = inv.output.clone().unwrap_or_else(|| out_path(inv, &stem));
+        let binary = inv.crate_types.contains(&CrateType::Bin);
         // A library is archived and a binary is linked: rustc writes an `.rlib` for
         // the first and an executable for the second, and the items this build
-        // emits are objects either way.
+        // emits are objects either way. The name is the one `--print file-names`
+        // promised cargo — `lib{stem}.rlib` for a library — because cargo builds
+        // that name from the probe and looks for exactly it; a library written
+        // under the bare stem is a file nothing reads.
+        let out = inv.output.clone().unwrap_or_else(|| match binary {
+            true => out_path(inv, &stem),
+            false => Path::new(&inv.out_dir).join(format!("lib{stem}.rlib")),
+        });
         let result = match inv.crate_types.contains(&CrateType::Bin) {
             true => s.linker.link(&objects, &out, inv),
             false => s.linker.archive(&objects, &out),
@@ -1164,15 +1179,20 @@ fn bodies_without_objects(
     res: &busty_resolve::Resolution,
     emitted: &[DefId],
     prelude: Option<busty_span::FileId>,
+    scheduled: &std::collections::HashSet<DefId>,
 ) -> bool {
     (0..store.counts().bodies as DefId).any(|body| {
         store
             .bodies
             .get(body as usize)
             .map(|row| {
-                // A standard library body nothing in this crate calls is not emitted,
-                // and that is the point: the check is about this crate's items.
-                if store.defs.get(row.owner as usize).map(|def| Some(def.file) == prelude).unwrap_or(false) {
+                // A standard library body nothing in this crate reaches is never
+                // scheduled, and that is the point: the check asks about the bodies
+                // a crate asked for. A prelude body the work list did reach is not
+                // exempt — that is the case this check exists to catch.
+                let from_prelude =
+                    store.defs.get(row.owner as usize).map(|def| Some(def.file) == prelude).unwrap_or(false);
+                if from_prelude && !scheduled.contains(&row.owner) {
                     return false;
                 }
                 res.params(row.owner).is_empty() && !emitted.contains(&row.owner)

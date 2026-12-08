@@ -166,6 +166,31 @@ pub enum Terminator {
     Unreachable,
 }
 
+/// Every operand an rvalue carries, whichever shape it has. A function address is
+/// handled in any of them — `let f = AtomicUsize::new; f(1)` names a body through
+/// an operand of a `Use`, which is as much a reference as a call's argument — so
+/// this is the set `callees` reads rather than the two shapes it used to name.
+fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
+    match rvalue {
+        Rvalue::Use(operand) => vec![operand],
+        Rvalue::Unary(_, operand) => vec![operand],
+        Rvalue::Binary(_, left, right) => vec![left, right],
+        Rvalue::Call { args, .. } => args.iter().collect(),
+        Rvalue::Aggregate { fields, .. } => fields.iter().collect(),
+        Rvalue::ClosureFnPtr(operand) => vec![operand],
+        Rvalue::ArrayLiteral(items) => items.iter().collect(),
+        Rvalue::ArrayRepeat { value, .. } => vec![value],
+        Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
+        Rvalue::SliceRange { start, end, .. } => vec![start, end],
+        Rvalue::Read(_)
+        | Rvalue::Borrow(_)
+        | Rvalue::Closure { .. }
+        | Rvalue::Discriminant(_)
+        | Rvalue::MakeSlice { .. }
+        | Rvalue::Len(_) => Vec::new(),
+    }
+}
+
 /// Every function this body calls or takes the address of, so a caller can be
 /// compiled before a callee that only it names. A generic definition is not here:
 /// its bodies exist per instantiation, and the instantiations are the checker's
@@ -185,9 +210,9 @@ pub fn callees(mir: &MirBody) -> Vec<DefId> {
                         if let Callee::Func(def) = callee {
                             push(*def);
                         }
-                        args.iter().collect()
+                        operands_of(rvalue).into_iter().chain(args.iter()).collect()
                     }
-                    _ => Vec::new(),
+                    _ => operands_of(rvalue),
                 },
                 Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => vec![value],
             };

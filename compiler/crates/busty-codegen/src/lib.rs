@@ -1520,7 +1520,7 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{value} = trunc i8 %{observed} to i1\n"));
             store_result(ir, "i1", &format!("%{value}"));
         }
-        // An `Arc` is one pointer to a block laid out `{ strong: i64, value: T }`,
+        // An `Arc` is one pointer to a block laid out `{ value: T, strong: i64 }`,
         // which is what makes it one word wherever it is held.
         "__busty_arc_new" => {
             let value_ty = param(0);

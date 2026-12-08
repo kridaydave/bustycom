@@ -130,7 +130,7 @@ SUBJECTS = [
             '`while`, a Collatz chain with a `loop`, a Fibonacci number by recursion with an early '
             '`return`, and branches on a float comparison. Every row is the same instrument as the first '
             'slice\'s: '
-            '`VmHWM` at one phase boundary, from `/proc/self/status`, with the store\'s own counts beside '
+            '`VmHWM` at one phase boundary, from `/proc/self/status`, with the store\'s counts beside '
             'it, so a phase that starts retaining more than its budget shows on its row rather than a year '
             'later in a profile. These are still process-floor readings of a debug build of a few dozen '
             'lines and are not a budget claim.'
@@ -210,6 +210,18 @@ def render(subject, artifact):
         % (peak, len(stamps), compiler["assembler"], compiler["cc"],
            subject.path, artifact["subject"]["sha256"][:16], artifact["host"], subject.artifact),
         width=100))
+    if "prelude_defs" in stamps[-1]:
+        # The counts are the whole store's: every crate carries the standard library,
+        # spliced in as a module named `std`, so a reader who takes the last row for
+        # the crate's own size reads ~100 defs of prelude as this program's weight.
+        lines.append("")
+        lines.extend(textwrap.wrap(
+            "The `defs`/`hir`/`bodies` columns count the whole store at that boundary, and the standard "
+            "library is part of it: every crate is compiled with `std` spliced in, %d defs / %d hir / %d "
+            "bodies of the last row. The artifact records that share on every row as "
+            "`prelude_defs`/`prelude_hir`/`prelude_bodies`, so the crate's own items are the difference."
+            % (stamps[-1]["prelude_defs"], stamps[-1]["prelude_hir"], stamps[-1]["prelude_bodies"]),
+            width=100))
     return "\n".join(lines)
 
 

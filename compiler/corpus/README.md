@@ -465,7 +465,17 @@ because they are runtime behaviour this layer deliberately does not implement:
     would have been, and `*cell.get().unwrap()` reads the value.
   - `__ptr<T>` is a storage type the prelude uses and no program writes: it is how
     a smart pointer names "the address of a `T`", which is what lets `Arc<u64>` and
-    `OnceLock<Config>` be one word each.
+    `OnceLock<Config>` be one word each. Nothing enforces the convention — the type
+    is nameable from any crate — so it is a rule for programs, not a check.
+  - Three shapes the sync surface refuses, because there are no traits to reach
+    them: `arc.clone()` is `E0599` (a method call needs a trait in scope, so a
+    program writes `Arc::clone(&arc)`), a capturing closure passed to `get_or_init`
+    is `E0308` (the parameter is `fn() -> T`, where rustc takes any `FnOnce`), and
+    an `Ordering` value is not `Copy`, so it cannot be reused across calls — write
+    `Ordering::SeqCst` at each site instead.
+  - `std` is a root module the prelude owns, so a crate cannot declare a `mod std`
+    of its own: rustc accepts that and this build refuses it with `E0428`, which is
+    the same refusal a second `mod std` gets anywhere.
 - **A value is released when a program drops it, never at the end of a scope.**
   This build runs no destructors. `drop(x)` releases an `Arc` and nothing else, so
   an `Arc` that leaves its scope without being dropped leaks. Every case that counts

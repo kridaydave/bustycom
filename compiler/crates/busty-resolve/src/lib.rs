@@ -1782,15 +1782,29 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
                     // `::` is still rustc's E0432 — it names a crate, and there is
                     // none to read.
                     let ours = !leaf.leading_colon && leaf.segments.first().is_some_and(|first| first == "std");
+                    // Which of the two failures it is changes what a reader does
+                    // next: when the module exists, the name inside it is what this
+                    // build does not carry (`AtomicUszie`), and when it does not, the
+                    // path is asking for a sysroot module. Saying the first with the
+                    // second's sentence sent a typo's reader to a surface the
+                    // program never asked for.
+                    let module = match leaf.segments.len() {
+                        0 | 1 => None,
+                        n => leaf_modules(res, store, module, &leaf.segments[..n - 1], leaf.leading_colon).ok(),
+                    };
                     if ours && error.code == Code::UNRESOLVED_IMPORT {
-                        refusal(
-                            diags,
-                            leaf.span,
-                            &format!(
+                        let what = match module {
+                            Some(_) => format!(
+                                "the compiler's own `std` holds no `{}` in `{}` (this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
+                                leaf.segments.last().cloned().unwrap_or_default(),
+                                leaf.segments[..leaf.segments.len() - 1].join("::")
+                            ),
+                            None => format!(
                                 "an import from the compiler's own `std` (`{}`: this build carries the atomics, `Arc`, `Mutex`, `OnceLock`, `Option` and `Result`, and reads no sysroot)",
                                 leaf.segments.join("::")
                             ),
-                        );
+                        };
+                        refusal(diags, leaf.span, &what);
                         continue;
                     }
                     diags.error(error.code, leaf.span, error.message);
