@@ -117,5 +117,9 @@ name = "p31_index_panic"
 path = "src/bin/p31_index_panic.rs"
 
 [[bin]]
+name = "p32_vec"
+path = "src/bin/p32_vec.rs"
+
+[[bin]]
 name = "p32_io_fs"
 path = "src/bin/p32_io_fs.rs"

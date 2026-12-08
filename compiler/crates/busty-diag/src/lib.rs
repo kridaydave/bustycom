@@ -257,6 +257,11 @@ impl Code {
     /// `&mut self` receiver. rustc's E0596 is "cannot borrow as mutable"; a write
     /// through a `&` reference is the assignment code above.
     pub const BORROW_AS_MUTABLE: Code = Code("E0596");
+    /// A write to a value a live borrow is reading: rustc's E0502, "cannot borrow
+    /// as mutable because it is also borrowed as immutable". This build has no
+    /// borrow checker, so the one shape it knows is the one it emits code for that
+    /// cannot survive: a vector written while a slice of its buffer is being read.
+    pub const BORROW_CONFLICT: Code = Code("E0502");
     /// A value used after it was moved into something else.
     pub const USE_OF_MOVED: Code = Code("E0382");
     /// A by-value use of something reached through a reference.
