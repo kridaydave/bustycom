@@ -2396,8 +2396,8 @@ fn generic_params(
                     }
                 },
                 // `F: Fn(i64) -> i64`: the trait name is one of the three call
-                // traits and the signature is resolved in the scope of the
-                // parameters before it, which is why the list is built in order.
+                // traits and the signature is resolved in a scope holding every
+                // parameter of the item, so a bound may name one written after it.
                 BoundTree::Call { name, params: inputs, ret } => {
                     let kind = match name.as_str() {
                         "Fn" => CallKind::Fn,

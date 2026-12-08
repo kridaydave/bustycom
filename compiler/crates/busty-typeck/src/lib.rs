@@ -57,6 +57,11 @@ pub struct CheckedBody {
     /// The row of [`Store::closures`] this body belongs to, for the body of a
     /// closure and `None` for an item's.
     pub closure: Option<u32>,
+    /// The open generic arguments this body's types were written in: the creating
+    /// body's prefix plus whatever the body itself opened. A closure in a closure is
+    /// finalised against the same space its own types were written in, not against
+    /// its parent's — the two differ as soon as either body opens an argument.
+    pub generic: Vec<(Option<Ty>, Span)>,
     /// The closure bodies this body's check produced — its own, and one level down
     /// for a closure written inside a closure. Each is a body of its own, with its
     /// shim def as its owner, and the item pass emits it like any other.
@@ -703,7 +708,6 @@ struct OuterLocal {
 /// A closure body waiting for its creator's inference to settle: the body, and the
 /// variable space the body's types are written in.
 struct PendingClosure {
-    id: u32,
     body: CheckedBody,
     vars: Vec<VarCell>,
     generic: Vec<(Option<Ty>, Span)>,
@@ -848,6 +852,7 @@ pub fn check_body(
     let generic = std::mem::take(&mut checker.generic);
     let mut checked = CheckedBody {
         closure: None,
+        generic: Vec::new(),
         owner: row.owner,
         body,
         ty: block.ty,
@@ -903,7 +908,14 @@ fn finalize_closure_body(
     diags: &mut Diags,
     lints: busty_diag::Lints,
 ) -> bool {
-    if !finalize_body(body, vars, generic, store, res, diags, lints) {
+    // This body's own generic space: its creating body's answers for the indices it
+    // inherited, and its own for the ones it opened. An inner body's argument is not
+    // its parent's argument, even where the two share an index.
+    let mut merged = generic.to_vec();
+    while merged.len() < body.generic.len() {
+        merged.push(body.generic[merged.len()]);
+    }
+    if !finalize_body(body, vars, &merged, store, res, diags, lints) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -927,7 +939,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, generic, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, store, res, diags, lints) {
             return false;
         }
     }
@@ -2960,7 +2972,7 @@ impl<'a> Checker<'a> {
         // build has no place to put it, so it says so instead of capturing the
         // wrong local.
         if closure.nested {
-            refusal(self.diags, span, "a closure that captures a variable its enclosing closure captured");
+            refusal(self.diags, span, "a closure inside a closure that captures from the enclosing body");
             self.suppressed = true;
             return None;
         }
@@ -3251,6 +3263,10 @@ impl<'a> Checker<'a> {
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
         let env_ty = Ty::Adt(env);
         let env_ptr = Ty::Ptr(self.store.intern_pointee(env_ty));
+        // The shim carries the enclosing item's parameters, so a written type inside
+        // the closure body resolves `T` the way it does one scope out.
+        let owner_params = self.res.params(self.owner).to_vec();
+        self.res.generics.push((shim, owner_params));
         let id = self.store.add_closure(busty_store::ClosureRow {
             shim,
             env,
@@ -3282,7 +3298,6 @@ impl<'a> Checker<'a> {
         // one chain of resolution rather than two that disagree.
         let outer_generic = self.generic.clone();
         let outer_vars = self.vars.clone();
-        let outer_generic_len = outer_generic.len();
         let mut sub = Checker {
             store: self.store,
             res: self.res,
@@ -3290,7 +3305,10 @@ impl<'a> Checker<'a> {
             module: self.module,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
-            subst: Vec::new(),
+            // A closure body is written in the same generic scope as the body that
+            // writes it: `let y: T = t;` inside a closure of `fn go<T>(t: T)` names
+            // the item's parameter, and the shim's own parameter list has no `T`.
+            subst: self.subst.clone(),
             self_ty: self.self_ty,
             owner: shim,
             generic: outer_generic,
@@ -3394,9 +3412,18 @@ impl<'a> Checker<'a> {
         // What the closure's body settled about the enclosing body's variables is
         // the enclosing body's answer: an argument that unified a generic to a
         // concrete type must be visible where the call is.
-        for (index, slot) in generic.iter().enumerate().take(outer_generic_len) {
-            if self.generic[index].0.is_none() {
-                self.generic[index].0 = slot.0;
+        // The same for the open generic arguments, and from the same reason: an
+        // argument the closure's own body opened is one the creating body must be
+        // able to settle later, and a *new* one it opens afterwards must not be
+        // given an index the closure already used.
+        for (index, slot) in generic.iter().enumerate() {
+            match self.generic.get_mut(index) {
+                Some(cell) => {
+                    if cell.0.is_none() {
+                        cell.0 = slot.0;
+                    }
+                }
+                None => self.generic.push(*slot),
             }
         }
         // The whole index space, not just the prefix it started with: a variable the
@@ -3419,6 +3446,7 @@ impl<'a> Checker<'a> {
         let body_id = self.store.add_body(busty_store::BodyData { owner: shim, first_hir: 0, end_hir: 0, stmts: 0 });
         let mut checked = CheckedBody {
             closure: Some(id),
+            generic: generic.clone(),
             owner: shim,
             body: body_id,
             ty: checked_block.ty,
@@ -3481,7 +3509,6 @@ impl<'a> Checker<'a> {
             }
         }
         self.inner_closures.push(PendingClosure {
-            id,
             body: checked,
             vars: vars.clone(),
             generic: generic.clone(),
