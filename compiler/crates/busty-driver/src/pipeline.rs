@@ -1392,7 +1392,7 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 // undefined reference at the final link, and a link step cannot read
                 // an archive's symbol table to look for it.
                 let mut objects = objects;
-                let runtime_dir = match compile_map_runtime(inv) {
+                let runtime_dir = match compile_map_runtime() {
                     Ok(runtime) => {
                         objects.push(runtime.object);
                         Some(runtime.dir)
@@ -1422,9 +1422,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     finish(s, inv, input_path.as_deref())
 }
 
-/// The map table's runtime, as it ships with this compiler: the source is
-/// compiled into the crate's own build directory, because the source tree a
-/// program is built in has no copy of it.
+/// The map table's runtime, as it ships with this compiler. A program's source
+/// tree has no copy of it, so the driver writes it into a `$TMPDIR` scratch
+/// directory, compiles it there, and takes the directory back after the link.
 const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
 
 /// The object a link adds for the map runtime, and the directory it was built in
@@ -1435,7 +1435,7 @@ struct MapRuntime {
 }
 
 /// Compile `hashmap_runtime.c` and answer the object the link wants.
-fn compile_map_runtime(_inv: &Invocation) -> Result<MapRuntime, String> {
+fn compile_map_runtime() -> Result<MapRuntime, String> {
     // A C compiler, not the linker the crate names: `-C linker=ld` is a choice
     // about linking, and `ld -c` is not a compile.
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
