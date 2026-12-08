@@ -753,11 +753,11 @@ pub enum TySrc {
     /// `&T` / `&mut T`. Only an ADT pointee is accepted; anything else is carried
     /// as [`TySrc::Unsupported`] with the source's own spelling.
     Ref { mutable: bool, of: Box<TySrc> },
-    /// `[T; N]`, by value. The length is the literal the source wrote: a length
-    /// that is not an integer literal (`[T; LEN]`, `[T; 2 + 1]`) is a const
-    /// evaluation this build does not do, and it is refused by name rather than
-    /// folded optimistically.
-    Array { elem: Box<TySrc>, len: u64 },
+    /// `[T; N]`, by value. The length is a literal or an associated constant
+    /// ([`ArrayLen`]): any other expression (`[T; 2 + 1]`) is a const evaluation
+    /// this build does not do, and it is refused by name rather than folded
+    /// optimistically.
+    Array { elem: Box<TySrc>, len: ArrayLen },
     /// `&[T]` / `&mut [T]`: a slice, which is a reference by another name.
     Slice { mutable: bool, of: Box<TySrc> },
     /// `*const T` / `*mut T`. Only an element, a struct or an enum is a pointee:
@@ -803,12 +803,82 @@ impl TySrc {
             TySrc::Qualified { self_ty, trait_path, name } => {
                 format!("the type `<{} as {}>::{name}`", self_ty.describe(), trait_path.join("::"))
             }
-            TySrc::Array { elem, len } => format!("the type `[{}; {len}]`", elem.describe()),
+            TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.describe(), len.describe()),
             TySrc::Slice { mutable: false, of } => format!("the type `&[{}]`", of.describe()),
             TySrc::Slice { mutable: true, of } => format!("the type `&mut [{}]`", of.describe()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.describe()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.describe()),
             TySrc::Dyn(path) => format!("the type `dyn {}`", path.join("::")),
+            TySrc::Unsupported(text) => text.clone(),
+        }
+    }
+}
+
+/// The length of an array type: the literal the source wrote, or an associated
+/// constant read through a type, which is how a crate sizes a buffer by the trait
+/// it implements (`[MaybeUninit<u8>; I::MAX_STR_LEN]`, `[u8; Self::N]`).
+///
+/// The path is kept as written, not folded here: its value lives in an impl
+/// registration reads, and a length whose value that impl does not settle is
+/// refused by name rather than guessed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ArrayLen {
+    Lit(u64),
+    /// `[T; Self::N]`, `[T; Prim::N]`, `[T; P::N]` and `[T; <T as Trait>::N]`. The
+    /// optional trait path is the qualified spelling's; the rest search the
+    /// bounds in scope, exactly as the same path in an expression does.
+    Assoc { self_ty: Box<TySrc>, trait_path: Option<Vec<String>>, name: String },
+}
+
+impl ArrayLen {
+    /// How a refusal names this length: the source's own spelling.
+    pub fn describe(&self) -> String {
+        match self {
+            ArrayLen::Lit(len) => len.to_string(),
+            ArrayLen::Assoc { self_ty, trait_path, name } => {
+                let base = self_ty.spelling();
+                match trait_path {
+                    Some(path) => format!("<{base} as {}>::{name}", path.join("::")),
+                    None => format!("{base}::{name}"),
+                }
+            }
+        }
+    }
+}
+
+impl TySrc {
+    /// The type as the source would write it, with no "the type `…`" wrapper: one
+    /// name, one segment (`u8`, `Self`, `Pair`, `a::B`), for a caller that embeds
+    /// it in a larger spelling.
+    pub fn spelling(&self) -> String {
+        match self {
+            TySrc::Unit => "()".to_owned(),
+            TySrc::Int(int) => int.name().to_owned(),
+            TySrc::Float(float) => float.name().to_owned(),
+            TySrc::Bool => "bool".to_owned(),
+            TySrc::Char => "char".to_owned(),
+            TySrc::Str => "str".to_owned(),
+            TySrc::Named(name) => name.clone(),
+            TySrc::Path(segments) => segments.join("::"),
+            TySrc::App { name, args } => {
+                let args: Vec<String> = args.iter().map(|arg| arg.spelling()).collect();
+                format!("{name}<{}>", args.join(", "))
+            }
+            TySrc::Ref { mutable: false, of } => format!("&{}", of.spelling()),
+            TySrc::Ref { mutable: true, of } => format!("&mut {}", of.spelling()),
+            TySrc::Slice { mutable: false, of } => format!("&[{}]", of.spelling()),
+            TySrc::Slice { mutable: true, of } => format!("&mut [{}]", of.spelling()),
+            TySrc::Ptr { mutable: false, of } => format!("*const {}", of.spelling()),
+            TySrc::Ptr { mutable: true, of } => format!("*mut {}", of.spelling()),
+            TySrc::Fn { params, ret } => {
+                let params: Vec<String> = params.iter().map(|param| param.spelling()).collect();
+                format!("fn({}) -> {}", params.join(", "), ret.spelling())
+            }
+            TySrc::Array { elem, len } => format!("[{}; {}]", elem.spelling(), len.describe()),
+            TySrc::Qualified { self_ty, trait_path, name } => {
+                format!("<{} as {}>::{name}", self_ty.spelling(), trait_path.join("::"))
+            }
+            TySrc::Dyn(path) => format!("dyn {}", path.join("::")),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -934,6 +1004,10 @@ pub enum ExprKind {
     /// or variant (`Point`, `Color::Red`). One segment is a bare name; two are
     /// `Type::item`, which is the only qualified form this layer has.
     Path { segments: Vec<String>, span: Span },
+    /// `<T as Trait>::N`: an associated constant named through the trait that
+    /// declares it, which is how a crate reads a constant a generic bound
+    /// promises (`const M: usize = <u64 as Integer>::MAX_STR_LEN;`).
+    QualifiedPath { self_ty: TySrc, trait_path: Vec<String>, name: String, span: Span },
     Unary(UnOp, Box<ExprTree>),
     Binary(BinOp, Box<ExprTree>, Box<ExprTree>),
     /// `f(args)`, and `f::<T>(args)` when the caller names the type arguments
@@ -2355,6 +2429,62 @@ fn impl_tree<S: SpanSource>(
     }
 }
 
+/// One bare name as a type: a primitive, or a name the crate might declare (or a
+/// generic parameter), which registration decides.
+#[cfg(feature = "syn-frontend")]
+fn named_ty(name: &str) -> TySrc {
+    if let Some(int) = IntTy::from_name(name) {
+        return TySrc::Int(int);
+    }
+    if let Some(float) = FloatTy::from_name(name) {
+        return TySrc::Float(float);
+    }
+    match name {
+        "bool" => TySrc::Bool,
+        "char" => TySrc::Char,
+        "str" => TySrc::Str,
+        // Registration decides which, because a type declared below its use has
+        // to resolve too.
+        _ => TySrc::Named(name.to_owned()),
+    }
+}
+
+/// One array length written as a path: `Self::N`, `Prim::N`, `P::N`, or the
+/// qualified `<T as Trait>::N`. A shape this build does not read is `None`, and
+/// the type is carried whole and refused by name.
+#[cfg(feature = "syn-frontend")]
+fn array_len_path(path: &syn::ExprPath) -> Option<ArrayLen> {
+    let segments = &path.path.segments;
+    if let Some(qself) = &path.qself {
+        let position = qself.position;
+        let items: Vec<String> = segments.iter().skip(position).map(|segment| segment.ident.to_string()).collect();
+        let [name] = items.as_slice() else { return None };
+        if position == 0 {
+            return None;
+        }
+        let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
+        return Some(ArrayLen::Assoc {
+            self_ty: Box::new(ty_src(&qself.ty)),
+            trait_path: Some(trait_path),
+            name: name.clone(),
+        });
+    }
+    if path.path.leading_colon.is_some() || segments.len() != 2 {
+        return None;
+    }
+    let mut segments = segments.iter();
+    let (head, name) = (segments.next()?, segments.next()?);
+    if !matches!(head.arguments, syn::PathArguments::None) || !matches!(name.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    let head = head.ident.to_string();
+    let self_ty = match head.as_str() {
+        "Self" => TySrc::Named("Self".to_owned()),
+        _ => named_ty(&head),
+    };
+    Some(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name: name.ident.to_string() })
+}
+
 #[cfg(feature = "syn-frontend")]
 fn ty_src(ty: &syn::Type) -> TySrc {
     match ty {
@@ -2419,21 +2549,7 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             if path.path.segments.len() > 1 || path.path.leading_colon.is_some() {
                 return TySrc::Path(path_segments(&path.path));
             }
-            if let Some(int) = IntTy::from_name(&name) {
-                return TySrc::Int(int);
-            }
-            if let Some(float) = FloatTy::from_name(&name) {
-                return TySrc::Float(float);
-            }
-            match name.as_str() {
-                "bool" => TySrc::Bool,
-                "char" => TySrc::Char,
-                "str" => TySrc::Str,
-                // A name the crate might declare, or a generic parameter.
-                // Registration decides which, because a type declared below its
-                // use has to resolve too.
-                _ => TySrc::Named(name),
-            }
+            return named_ty(&name);
         }
         syn::Type::Tuple(tuple) if tuple.elems.is_empty() => TySrc::Unit,
         // `&T` / `&mut T`. What the pointee may be is registration's question: a
@@ -2458,15 +2574,36 @@ fn ty_src(ty: &syn::Type) -> TySrc {
             mutable: pointer.mutability.is_some(),
             of: Box::new(ty_src(&pointer.elem)),
         },
-        // `[T; N]`. The length has to be an integer literal: a constant length is
+        // `[T; N]`. The length is an integer literal or the path of an associated
+        // constant (`Self::N`, `Prim::N`, `P::N`, `<T as Trait>::N`); a length
+        // that is anything else (`[T; 2 + 1]`, `[T; LEN]` the module constant) is
         // a const evaluation this build refuses by name rather than guesses.
-        syn::Type::Array(array) => match &array.len {
-            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => match int.base10_parse::<u64>() {
-                Ok(len) => TySrc::Array { elem: Box::new(ty_src(&array.elem)), len },
-                Err(_) => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
-            },
-            _ => TySrc::Unsupported(format!("the type `{}` (an array length that is not an integer literal)", quote::quote!(#ty))),
-        },
+        syn::Type::Array(array) => {
+            let len = match &array.len {
+                syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) => {
+                    match int.base10_parse::<u64>() {
+                        Ok(len) => ArrayLen::Lit(len),
+                        Err(_) => return TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
+                    }
+                }
+                syn::Expr::Path(path) => match array_len_path(path) {
+                    Some(len) => len,
+                    None => {
+                        return TySrc::Unsupported(format!(
+                            "the type `{}` (an array length that is not an integer literal or an associated constant)",
+                            quote::quote!(#ty)
+                        ));
+                    }
+                },
+                _ => {
+                    return TySrc::Unsupported(format!(
+                        "the type `{}` (an array length that is not an integer literal or an associated constant)",
+                        quote::quote!(#ty)
+                    ));
+                }
+            };
+            TySrc::Array { elem: Box::new(ty_src(&array.elem)), len }
+        }
         // `fn(A, B) -> C`. An `unsafe`, `extern "…"` or variadic function pointer is
         // a different ABI or a different contract, so it is refused by name.
         syn::Type::BareFn(function) if function.unsafety.is_none() && function.abi.is_none() && function.variadic.is_none() => {
@@ -2908,7 +3045,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 false => ExprKind::Path { segments, span },
             }
         }
-        syn::Expr::Path(path) => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+        syn::Expr::Path(path) => match array_len_path(path) {
+            // `<T as Trait>::N`: an associated constant read through a trait, the
+            // same shape an array length may write.
+            Some(ArrayLen::Assoc { self_ty, trait_path: Some(trait_path), name }) => {
+                ExprKind::QualifiedPath { self_ty: *self_ty, trait_path, name, span }
+            }
+            _ => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+        },
         syn::Expr::Field(field) => {
             let field_name = match &field.member {
                 syn::Member::Named(ident) => FieldName::Named(ident.to_string()),
@@ -4132,6 +4276,7 @@ impl BuiltinExpansion {
             | ExprKind::Str(_)
             | ExprKind::Unit
             | ExprKind::Path { .. }
+            | ExprKind::QualifiedPath { .. }
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Unsupported(_)
@@ -5240,7 +5385,7 @@ mod tests {
             ItemData::Struct(item) => item.fields[0].ty.clone(),
             other => panic!("a struct, got {other:?}"),
         };
-        assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: 4 });
+        assert_eq!(struct_ty, TySrc::Array { elem: Box::new(TySrc::Int(IntTy::U8)), len: ArrayLen::Lit(4) });
         // A length that is not an integer literal is still carried by name.
         let two = parsed("fn f() -> [u8; LEN] { }\n");
         let g = fn_of(&two);
