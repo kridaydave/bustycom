@@ -2342,7 +2342,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for (def, tree, module) in &traits {
         register_trait(store, &mut res, *module, *def, tree, diags);
     }
-    register_prelude_traits(store, &mut res);
+
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
@@ -3123,9 +3123,14 @@ fn signature_of(
 }
 
 /// Register one `trait`: the methods and constants it promises.
-/// A path that names one of this language's own traits: the bare name, or the
-/// `std::ops`/`core::ops` spelling a program uses for `Deref` and `DerefMut`.
-fn prelude_trait(store: &Store, res: &Resolution, path: &str) -> Option<DefId> {
+/// A path that names one of this language's own traits — `Drop`, `Deref`,
+/// `DerefMut` — written bare (`Drop` is in the prelude) or through the
+/// `std::ops`/`core::ops` spelling a program uses for the other two.
+///
+/// The trait is materialised on first use, not at startup: a def row is a row in
+/// the store the whole budget is priced in, and a program that never mentions one
+/// of these traits should not carry it.
+fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
         None => (None, path),
@@ -3134,48 +3139,44 @@ fn prelude_trait(store: &Store, res: &Resolution, path: &str) -> Option<DefId> {
         None => true,
         Some(prefix) => matches!(prefix, "std" | "core" | "std::ops" | "core::ops"),
     };
-    if !qualifies {
+    if !qualifies || !matches!(name, "Drop" | "Deref" | "DerefMut") {
         return None;
     }
-    match name {
-        "Drop" | "Deref" | "DerefMut" => res.lookup_trait(store, name).map(|trait_def| trait_def.def),
-        _ => None,
+    if let Some(trait_def) = res.lookup_trait(store, name) {
+        return Some(trait_def.def);
     }
-}
-
-/// The traits this language declares itself: `Drop` (the glue a scope end runs),
-/// `Deref` and `DerefMut` (the coercion `Box` has built in and a user type may
-/// implement). Each is a name, one method shape, and a def row so an `impl`
-/// header can name it; the bodies are the user's.
-fn register_prelude_traits(store: &mut Store, res: &mut Resolution) {
-    for (name, method, receiver) in [
-        ("Drop", "drop", ReceiverKind::MutRef),
-        ("Deref", "deref", ReceiverKind::Ref),
-        ("DerefMut", "deref_mut", ReceiverKind::MutRef),
-    ] {
-        let name_id = store.intern_str(name);
-        let def = store.add_def(DefRow {
-            span_lo: 0,
-            file: FileId::DUMMY,
-            name: name_id,
-            kind: def_kind::OTHER,
-            sig: 0,
-            parent: 0,
-        });
-        res.traits.push(TraitDef {
-            def,
-            name: name.to_owned(),
-            methods: vec![TraitMethod {
-                name: method.to_owned(),
-                receiver: Some(receiver),
-                params: Vec::new(),
-                ret: Ty::Unit,
-                span: Span::DUMMY,
-            }],
-            consts: Vec::new(),
-        });
-        res.generics.push((def, Vec::new()));
-    }
+    let method = match name {
+        "Drop" => "drop",
+        "Deref" => "deref",
+        _ => "deref_mut",
+    };
+    let receiver = match name {
+        "Deref" => ReceiverKind::Ref,
+        _ => ReceiverKind::MutRef,
+    };
+    let name_id = store.intern_str(name);
+    let def = store.add_def(DefRow {
+        span_lo: 0,
+        file: FileId::DUMMY,
+        name: name_id,
+        kind: def_kind::OTHER,
+        sig: 0,
+        parent: 0,
+    });
+    res.traits.push(TraitDef {
+        def,
+        name: name.to_owned(),
+        methods: vec![TraitMethod {
+            name: method.to_owned(),
+            receiver: Some(receiver),
+            params: Vec::new(),
+            ret: Ty::Unit,
+            span: Span::DUMMY,
+        }],
+        consts: Vec::new(),
+    });
+    res.generics.push((def, Vec::new()));
+    Some(def)
 }
 
 fn register_trait(
