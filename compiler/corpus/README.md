@@ -2,7 +2,7 @@
 
 Two directories, one test:
 
-- `src/bin/` — thirty programs this compiler must compile **and run like rustc**.
+- `src/bin/` — thirty-four programs this compiler must compile **and run like rustc**.
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
@@ -47,12 +47,16 @@ comparison. Neither is a discovery.
 | `p22_methods` | inherent `impl`: `self`, `&self`, `&mut self`, an associated function, method-call syntax, a method returning the struct |
 | `p23_nested` | a struct inside a struct, a method called on a field, a method returning a struct, `match` over a `bool` field |
 | `p28_generics` | generic structs and a generic enum, a bounded function checked at its call site, a trait with two impls and dispatch through a `&self` receiver, a concrete impl on an instantiation, an associated function, an associated constant and `Self` |
+| `p29_macros` | `macro_rules!` expansion: a recursive arm with a repetition, an item-level macro writing a function, a statement expansion that is several statements, `$x:pat`, `$x:ty`, `$x:literal`, `$x:ident` and `$x:tt`, a macro that calls another, and two arms told apart by a leading identifier |
 | `p27_self_match` | `match self` in an `&self` method, a match on a receiver field and on a borrow of a local |
 | `p26_match_copy` | a `match` over an unannotated integer, and a value matched twice when the arms bind only a scalar payload |
 | `p25_enum_loop` | a `match` inside a `loop` whose `break` arm leaves the binding moved only on the path that exits |
 | `p24_refs` | `&T`/`&mut T` in a signature, `&place` and `&mut place` borrows, a write through `&mut self` and through a `&mut` parameter |
 | `p28_modules` | `mod name;` as a file and as `name/mod.rs`, a nested `mod`, `pub use` re-exporting a function through another file, `use crate::…` into a nested module, `pub(crate)` and a private item, and paths that cross every one of those boundaries |
 | `p29_box_drop` | `Box::new` of a struct, a field read and a method borrowed through the box, a value moved out of it, and a `Drop` impl whose glue runs at the end of a scope, on an early `return` and at the end of a body |
+| `p29_arrays` | `[T; N]` with its length, the literal and the repeat form, an index read and an index write, an array as a parameter and as a return type, an array of structs, `&arr` read as a slice |
+| `p30_slices` | `&[T]` and `&mut [T]` parameters, `&arr`/`&mut arr` coercing to a slice and `&mut [T]` narrowing to `&[T]`, `len()` on an array, a slice, a subslice and a borrow passed through a generic function, subslices `..b`, `a..`, `a..b`, `a..=b` and `..`, `for` over a range and over a slice with `break` and `continue` |
+| `p31_index_panic` | an index past the end at run time: the same stdout and the same exit status, 101, as rustc's binary (the message it writes to stderr is rustc's; the panic line around it is this build's, and no rig compares stderr) |
 
 ## What the two compilers do *not* agree on, and why the corpus avoids it
 
@@ -96,6 +100,133 @@ because they are runtime behaviour this layer deliberately does not implement:
   blocks, so both bounds are real divergences, named here rather than discovered by
   a user; the driver also runs its work on a worker thread whose stack it sizes for
   the recursion, which is the margin behind the expression budget.
+- **`macro_rules!` expansion, and where it stops.** Definitions are real
+  (`crates/busty-syntax/src/macro_rules.rs`): matchers and transcribers, the
+  `expr`, `ty`, `ident`, `pat`, `literal`, `tt`, `path` and `lifetime` fragments,
+  `$( … )*`/`+`/`?` with separators and nesting, and invocations in item,
+  statement and expression position — an invocation inside an `impl` or `trait`
+  body is refused by the resolver, so a macro that writes methods is not yet usable
+  where most real ones are called. An expansion is tokens the front end parses
+  again, so an item a macro writes is an ordinary item for every phase after it,
+  and a statement arm may write several statements. What is *not* there is named
+  here rather than left to be found:
+  - **Hygiene is a rename, and one shape is a refusal.** rustc gives a local
+    written in a transcriber its own syntax context, so a macro's `x` and the
+    caller's `x` are different names. This build renames the names a transcriber
+    binds — a `let` binding, a `fn` parameter and a closure parameter — per expansion
+    (`x` becomes `x__macro<serial>_<n>`), which keeps the two apart for the
+    resolver that follows. A parameter's scope ends where its list does: a closure's
+    at the next `,`, a `fn`'s at its body, so a return type's comma does not unbind
+    its parameters. The programs are: `hygiene.rs`, `shadow.rs`, `members.rs`, `receivers.rs`,
+    `rebinding.rs` and `shorthand.rs` are the programs that need it, and all print
+    what rustc prints. Three positions are exemptions, and they are positional
+    rather than guessed from the name: a word after `.` is a field or a method, a
+    word after `::` is a path segment, and a word that opens a brace group's field
+    list is a struct-literal label. A field shorthand (`P { x }`) is both a label
+    and a use, so it keeps its label and has its value renamed
+    (`P { x: x__macro… }`). Telling that brace from a block is the one place this
+    reads position and not grammar, and it reads three answers: a field list, a
+    block, or — when the head is a metavariable that could be a path — neither. The
+    last is refused by name rather than resolved to one reading
+    (`refusals/macro_ambiguous_shorthand.rs`); an `ident`/`ty`/`tt` head is the one
+    refused. A `path` or `expr` metavariable head is read as a field list's, which
+    rustc does not do — it refuses a metavariable immediately before a brace with
+    "macro expansion ignores `{`" — so that reading is an accept-more divergence of
+    this build's. Every *use* of a
+    binding moves with it — a receiver (`x.go()`), a field read (`x.n`), a value
+    filling a field (`P { n: x }`) — and a `let` that rebinds a name it already
+    bound reads the earlier binding in its initialiser. The cost of the scheme is
+    that a program of its own named `x__macro<serial>_<n>` would be shadowed by a
+    rename. What is not renamed is a name bound in a *pattern* a transcriber
+    writes, because renaming it means rewriting the arm it belongs to; a call whose
+    own tokens write that name is refused by name instead
+    (`refusals/macro_hygiene.rs`). A name a repetition's body binds is refused by
+    name too (`refusals/macro_repeat_binding.rs`): a repetition is transcribed once
+    per iteration from one template, so the binding would have to be fresh in each
+    of them, and binding it once reads the wrong value without saying so. The corpus
+    exercises every half.
+  - **A macro call written with braces is left as written, or refused.** Its body is
+    the inner macro's tokens, and renaming a name inside it would change what the
+    inner matcher sees, so a body that names nothing this expansion binds is spliced
+    unchanged, and one that does name a binding is refused by name
+    (`refusals/macro_brace_body.rs`). rustc resolves such a name by context and does
+    neither. A parenthesised call — `println!("{}", n)` — is an ordinary expression
+    position and is renamed as a use.
+  - **A brace-delimited call in a block's tail is spliced as statements.** `five!()`
+    and `five![]` are expressions wherever they stand, but `fn f() -> i32 { five! { } }`
+    is read as a statement whose expansion is spliced, so the block has no value —
+    `E0308` rather than rustc's answer. Written as `five!()` it is the tail
+    expression rustc sees. Everything else about a brace-delimited call — item
+    position, statement position, several statements in one arm — behaves as rustc's.
+  - **A definition this build cannot read is refused when it is called, not when it
+    is written.** `macro_rules! bad { ($x:expr) => }` is accepted here and rustc
+    refuses it at the definition, so a program with a broken definition that is
+    never called compiles here; and a `{ … }` matcher, which rustc accepts, is
+    refused only when a call needs it.
+  - **An `expr` fragment is substituted inside a group of its own, beside an
+    operator.** rustc wraps a parsed fragment in invisible delimiters, so `$e * 2`
+    with `1 + 1` is `(1 + 1) * 2`; this build writes the parenthesis, and a one-token
+    fragment is left exactly as written. It writes it only where the parenthesis is
+    the same tree: beside an operator (`+ - * / % ^ & | < > !`, the `=` of `==`/`!=`,
+    or `as`). A fragment that is a place (`$e.m = v`), or one whose neighbour is a
+    lone `=`, is spliced as written, since a parenthesis there would make the place a
+    temporary. A `ty`, `pat` or `path` fragment is spliced as written too: those
+    layers do not take a group where rustc's invisible delimiter sits.
+  - **Five fragment specifiers are refused by name** (`BUSTY002`, never matched as
+    something else): `item`, `stmt`, `block`, `meta` and `vis`. So is `$crate`,
+    which this build has no crate-relative path for.
+    `refusals/macro_item_fragment.rs` and `refusals/macro_dollar_crate.rs`.
+  - **Matching backtracks** where rustc's matcher commits: a fragment takes the
+    longest token range that parses and still leaves the rest of the matcher a
+    match. The difference is one-directional — this build accepts a few ambiguous
+    matchers rustc answers "no rules expected" for, and never the reverse.
+  - **A definition's follow set is not checked.** rustc refuses a matcher that
+    puts an `expr` fragment before a token an expression cannot be followed by
+    (`($x:expr + 1)` is a definition error there); this build accepts the
+    definition and matches it. Accepting more, the same direction as above.
+  - **A transcriber's free identifier resolves at the call site.** rustc's
+    def-site hygiene makes `macro_rules! pick { () => { x } }` an `E0425` unless
+    `x` exists where the macro is *written*; here it finds the caller's `x`. This
+    is the mirror of the refusal above: the build refuses where a *binding* in a
+    transcriber could capture a caller name, and does not refuse where a
+    transcriber *reads* a name only the caller has.
+  - **Produced code carries the invocation's span and names the macro only in its
+    origin.** Every token an arm writes is positioned at the call, so a
+    type error inside an expansion points at the macro call rather than at the
+    line the arm wrote, and a later phase's diagnostic says "did not implement"
+    about the invocation rather than the macro's name.
+  - **Scope is a module and the order the walk reaches items in.** A definition is
+    in scope for the items and bodies after it, inside the module that writes it and
+    the modules inside that. A call above its definition is refused by name
+    (`refusals/macro_before_definition.rs`); a module's `m` does not shadow the
+    file's `m` (`macros/mod_scope.rs`); a module a macro writes is that module for
+    this purpose (`macros/mod_written.rs`, `macros/produced_scope.rs`); and a
+    `macro_rules!` an expansion writes is in scope for the code after it in that
+    module, as a written one is, because rustc's scope is textual
+    (`macros/expansion_scope.rs`). Every item carries that scope — its module path
+    and its place in the walk — because items a macro writes all keep the
+    invocation's span, and a span cannot order them. Two consequences are named
+    rather than left to be found: a definition written in *another* file is not
+    visible at all, so a call to one is refused under `BUSTY002` rather than
+    expanded without its `use` path being understood, and a module loaded from
+    another file is that other file for this purpose; and where rustc refuses two
+    definitions of one name in one module as `E0659` — a written one and an expanded
+    one, or two expansions' — this build takes the last, which is the same direction
+    as the other over-acceptances here. A `use`d macro is not resolved either, and
+    a `macro_rules!` written inside a body is not registered at all, so a call to
+    one is refused rather than expanded.
+  - **Bounded, and the bound names the macro.** A chain of expansions bounded at
+    rustc's own `recursion_limit`, a per-crate invocation count and a per-crate
+    token-volume budget are refused under `BUSTY004`, and the numbers live in
+    `RECURSION_LIMIT` in `compiler/crates/busty-syntax/src/macro_rules.rs` and
+    the two per-crate budgets in `compiler/crates/busty-syntax/src/lib.rs`
+    rather than in this page:
+    `refusals/macro_recursion_limit.rs` is a macro that expands to itself, and the
+    token budget is the bound a macro that *duplicates* its arguments meets. rustc refuses the same program with an uncoded "recursion limit
+    reached while expanding `echo!`", which is why this row carries this build's
+    code and no `E…`. The same holds for a call no arm accepts —
+    `refusals/macro_no_rule.rs`, rustc's uncoded "no rules expected" — and for an
+    arm whose expansion is not what its position needs.
 - **Division by zero.** rustc panics with exit 101; this build emits a plain
   `sdiv`/`udiv`, so the CPU traps (SIGFPE) instead of unwinding. No program here
   divides by zero.
@@ -203,6 +334,111 @@ because they are runtime behaviour this layer deliberately does not implement:
   - **A by-value receiver through a box is refused** by name: moving the value on
     the heap into a `self` parameter is a dereference-and-move this build has no
     lowering for, and `Box`'s `Deref` cannot be called explicitly to fake one.
+- **Panics and unwinding.** There is no unwinding runtime: `panic!` and `unwrap`
+  do not exist here at all and are refusals. Indexing does exist, and it checks
+  its bounds — but the failure path is a call to a small helper the module emits,
+  which writes rustc's words to stderr and exits 101 rather than unwinding:
+  `index out of bounds: the len is 3 but the index is 7`,
+  `range start index 5 out of range for slice of length 3`,
+  `range end index 9 out of range for slice of length 3` and
+  `slice index starts at 2 but ends at 1`, checked in that order, which is
+  rustc's. The message carries no `at src/main.rs:2:13` line: MIR here has no
+  spans, and inventing one would be worse than leaving it out. **No rig compares
+  stderr** — both compare stdout and the exit status — so the wording is a
+  convention held by review, not a gate; `p31_index_panic` and
+  `conformance/corpus/arrays/{index,range}_panic.rs` compare what the rigs can
+  compare.
+- **A constant index past the end.** rustc refuses `let a = [1, 2, 3]; a[5]` at
+  compile time, through the deny-by-default `unconditional_panic` lint — an error
+  with no code, which neither corpus format can express. This build instead emits
+  the run-time check for every index, constant or not, so that program builds and
+  panics when it runs. It is the one place an index's constant end moves a
+  refusal to a run time: a constant *subslice* end (`&a[0..5]`) is a run-time
+  panic in rustc too, so there the two agree.
+- **Arrays and slices: what is a type and what is not.** `[T; N]` and `&[T]` /
+  `&mut [T]` are types; a borrow of an array (`&arr`) *is* a `&[T]` here, so
+  `&[T; N]` is not a type of its own — a `let` annotation or a parameter of that
+  shape is refused (`BUSTY002`) where rustc accepts it, and nothing observable
+  differs for a program that only reads through the slice. An array's element is
+  a number, a `bool`, a struct or an enum; an array of arrays (`[[T; N]; M]`,
+  `refusals/array_of_array.rs`), an array of references, an array of a generic
+  parameter *in a signature* (a local's element has been substituted by then, so
+  `let a: [T; 1] = [v]` inside the body is accepted) and an array of a
+  *zero-sized* struct are refused by name, because
+  `Ty` carries an element without indirection and a `[N x void]` is not a type
+  anything lays out. An array's length must be an integer literal: `[T; LEN]`
+  naming a constant is refused rather than folded. It must also be at most
+  65535 elements (`refusals/array_too_long.rs`, `refusals/array_too_long_by_one.rs`
+  and the same bound through a type in `refusals/array_type_too_long.rs`): measured,
+  `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
+  both element widths tried, so 65535 is the last length below the first failure
+  found — the boundary above it is not clean, since 65537 assembles. rustc accepts
+  all of them. That bound is one rule, checked wherever a length is written — a
+  literal (`refusals/array_literal_too_long.rs`), a repeat
+  (`refusals/array_too_long_by_one.rs`), an annotation
+  (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`) — and
+  measured again over a whole type, because `llc` builds one node per element of
+  the type it lays out: a struct's fields are summed
+  (`refusals/aggregate_too_long.rs`), so are an enum's variant payloads
+  (`refusals/enum_aggregate_too_long.rs`), and an array of an aggregate is its
+  length times what the element holds (`refusals/array_of_aggregate_too_long.rs`),
+  so two 40000-element fields are 80000 however separately they were written and
+  `[P; 2]` with a 40000-element field in `P` is refused too. The same measure
+  reaches the places a type is *composed* rather than written: a literal's
+  elements (`refusals/array_literal_of_aggregate_too_long.rs`, where the count of
+  elements is 2 and the type is 80000), an instance of a generic type
+  (`refusals/type_arg_too_long.rs`, where every length written is 2 or 40000 and
+  substitution makes the instance 80000, and
+  `refusals/type_arg_annotation_too_long.rs` for the same type written as a body
+  annotation), and a construction whose arguments inference settles
+  (`refusals/inferred_instance_too_long.rs` and
+  `refusals/enum_variant_too_long.rs`, where no type is written at all). A value
+  that is a temporary is refused where it was built
+  (`refusals/instance_temporary_too_long.rs`), and a value that nests two
+  instances is one diagnostic at the line that built it
+  (`refusals/nested_instance_too_long.rs`), because one over-long type is one
+  thing to fix and the reader is owed one place to start. What a
+  *literal* pays and the others do not is the front end's cost on a very long single
+  line, which is this build's and not the bound's: a 4096-element literal on one line
+  takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
+  belongs one element per line. Within the bound codegen's cost does not grow with
+  the length: the array is filled element by element into its stack slot, a repeat in
+  a loop. A `&[T]` is a field or a
+  return type only where a reference is (`E0106` for the field, because rustc
+  wants a lifetime there too), so a slice cannot outlive its array.
+- **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
+  struct element, exactly as rustc's is, so `for p in &ps { p.x = 1 }` is the same
+  `E0594` here. A scalar element has no `&T` type in this build, so its binding is
+  a *copy* and it is immutable: `for x in &a { println!("{}", x) }` and
+  `total + x` read the same value rustc reads. Everywhere else the copy is a
+  silent acceptance — a shape rustc refuses that this build compiles — because
+  there is no `&i32` here to be the type of the binding: `if x == 2` is rustc's
+  `E0277`, `take(x)` passed to an `i32` parameter (`fn take(n: i32)`) and
+  `let y: i32 = x` are rustc's `E0308`, and an assignment to the binding is
+  refused by both under different codes (`E0384` here, `E0308` in rustc, because
+  rustc refuses a type mismatch and this build a write to an immutable binding).
+  None of them is a program whose *output* differs: they are programs one
+  compiler builds and the other does not. `for x in arr` over an array by value is refused here
+  (`refusals/for_over_array_value.rs`) as is a `for` over a `&mut [T]`
+  (`refusals/for_over_mut_slice.rs`). `[v; N]` needs `Copy` — rustc's `E0277` —
+  and no struct in this build derives it, so a struct repeat is refused with
+  rustc's code; a repeat of a scalar is the supported form.
+- **Indexing shapes this build does not carry.** A range used as a value
+  (`let r = 0..3;`), a `for` over a `RangeFrom` (`for i in n..`), an empty array
+  literal (`let e: [i32; 0] = [];`) and an index into a temporary
+  (`[1, 2, 3][0]`) are refused by name where rustc accepts them; an assignment to
+  a field of an indexed value (`ps[0].x = 5`) is refused the same way
+  (`refusals/indexed_field_assign.rs`), because a place here projects through
+  fields and arrays, not through both at once, and a *borrow* of an element
+  (`&ps[0]`, `&mut a[0]`) is refused the same way
+  (`refusals/borrow_of_indexed_place.rs`) where rustc reads the element through
+  the borrow: borrow the array and index through the slice instead. A non-`Copy`
+  struct read out of an
+  array (`let p = ps[0]`) is a *copy* here where rustc's `E0508` refuses to move
+  one out, and an index or a range bound that is not `usize` (for one, `a[k]` or `&s[0..k]` with
+  `k: i32`) reports `E0308` where rustc reports `E0277`, so a refusal row cannot
+  carry rustc's code for it.
 - **Optimisation and codegen shape.** Every item is one module assembled by a
   system `llc`, so `-C opt-level` reaches LLVM and nothing above it. Programs
   whose result depends on optimiser behaviour (uninitialised reads, pointer

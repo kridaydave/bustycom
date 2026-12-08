@@ -147,11 +147,42 @@ so one file's token buffer is bounded by the file's token count).
 
 ## 3. Expansion, and the proc-macro host
 
-A crate's macros are expanded one file at a time, on the parse phase's budget. Two
-engines:
+A crate's macros are expanded file by file, the files spliced into one item tree
+first, on the parse phase's budget; the engine serves that whole tree, so the
+invocation and token budgets are the crate's and the item walk's places run across
+it. Two engines:
 
 - **`macro_rules!`** is ours, in-process, operating on token trees. Nothing about
-  it is a memory risk at file granularity.
+  it is a memory risk at file granularity: a definition is its arms' token
+  streams, and an expansion writes the transcriber back out as tokens that the
+  same front end parses again, which is rustc's shape — an item a macro produces is
+  an ordinary item to every later phase, on the file's budget like a written one.
+  Three bounds make a pathological program a refusal rather than unbounded work —
+  rustc's own `recursion_limit` for a chain of expansions, and a per-crate
+  invocation count and token-volume budget for a macro that multiplies instead of
+  recursing — each `BUSTY004` naming the macro. The depth bound is
+  `RECURSION_LIMIT` in `crates/busty-syntax/src/macro_rules.rs`; the invocation
+  and token budgets are `EXPANSION_LIMIT` and `EXPANDED_TOKENS_LIMIT` in
+  `crates/busty-syntax/src/lib.rs`, where the diagnostic that reports them is
+  raised, so a number and its refusal are read together. A definition's *scope* is
+  its module: `macro_rules!` is textual, so a definition is in scope for the items
+  and bodies after it, and a definition written in a `mod` — written or produced by
+  a macro — reaches that module and the modules inside it, never the file around it;
+  a call in a body is answered from the item's own stamped scope — its module path
+  and its place in the item walk, a counter that runs across the crate and never
+  resets, so the file check in the lookup is what keeps one file's places from
+  answering another's — because a body is expanded in its own pass and items a
+  macro writes all keep the invocation's span. Hygiene is a rename rather than a syntax
+  context: the names a transcriber binds are made unique per expansion, and every
+  use of one moves with it, which the resolver that follows can honour. What stays
+  as written is what a name's *position* says it is not the binding — a field or a
+  method after `.`, a path segment after `::`, and a struct-literal label, whose
+  shorthand value is renamed under the label it keeps. A closure parameter is a name
+  the transcriber writes and is renamed like a `let`, and its scope ends at the next
+  comma — where a `fn`'s parameters end at its body instead, since a return type may
+  carry a comma of its own (`fn f() -> Pair<i64, i64>` keeps its parameters bound);
+  the one binding shape it cannot rename — a name bound in a pattern, a `match` arm's or a destructuring closure
+  parameter — is refused by name rather than resolved to the caller's.
 - **proc macros** are not. A proc-macro crate is a dylib linked against the
   sysroot's `proc_macro`, and expanding one means speaking rustc's bridge ABI.
   Kriday's ruling allows a **rustc host process**, which is the route
@@ -542,7 +573,11 @@ pub trait Frontend {
     fn parse_file(&self, file: FileId, src: &str, diags: &mut Diags) -> Option<ParsedFile>;
 }
 pub trait Expand {
-    fn expand_file(&mut self, parsed: &ParsedFile, diags: &mut Diags) -> Vec<ItemTree>;
+    fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags);
+    fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
+    /// The item whose body is next: its `MacroScope` is where that body's calls
+    /// resolve, since a body is expanded in its own pass.
+    fn set_scope(&mut self, scope: Option<MacroScope>);
 }
 
 // busty-store: the only crate-wide structure, and the only one that grows.

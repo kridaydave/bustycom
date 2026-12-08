@@ -238,9 +238,10 @@ fn a_fresh_out_dir_is_created_before_the_first_object_is_written() {
 fn a_refusal_in_json_carries_its_location_and_an_object_summary() {
     let dir = scratch("json-location");
     // `let x = 1;` was the refusal this test used to write, and the language core
-    // compiles it: the statement refused here is one this build still does not
-    // lower, so the test keeps testing the stream rather than the language.
-    std::fs::write(dir.join("bad.rs"), "fn main() {\n    for i in 0..2 { }\n}\n").expect("a source file");
+    // compiles it; so did `for i in 0..2 { }` until arrays and slices landed. The
+    // statement refused here is one this build still does not lower, so the test
+    // keeps testing the stream rather than the language.
+    std::fs::write(dir.join("bad.rs"), "fn main() {\n    struct S;\n}\n").expect("a source file");
 
     let output = Command::new(bustyc())
         .current_dir(&dir)
@@ -342,11 +343,12 @@ fn two_functions_of_one_name_are_refused_with_e0428() {
 #[test]
 fn a_span_after_non_ascii_text_is_a_byte_offset() {
     let dir = scratch("utf8-span");
-    // The refused statement has to be one this build refuses: `let x = 1;` is now
-    // compiled. A `for` after the multi-byte text exercises the same conversion.
-    let source = "fn main() { println!(\"café\"); for i in 0..2 { } }\n";
+    // The refused statement has to be one this build refuses: `let x = 1;` and
+    // `for i in 0..2 { }` are both compiled now. A nested item after the
+    // multi-byte text exercises the same conversion.
+    let source = "fn main() { println!(\"café\"); struct S; }\n";
     std::fs::write(dir.join("u.rs"), source).expect("a source file");
-    let expected = source.rfind("for").expect("the refused statement");
+    let expected = source.rfind("struct").expect("the refused statement");
 
     let output = Command::new(bustyc())
         .current_dir(&dir)
