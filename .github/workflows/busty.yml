@@ -77,7 +77,7 @@ jobs:
         # What this proves is the interface *and* one program: every phase's types
         # compile, the documented phase order runs, rustc's own cargo argv parses,
         # the exit statuses are rustc's, and `cargo build` with RUSTC naming
-        # `bustyc` produces an executable that prints what the program prints.
+        # `bustc` produces an executable that prints what the program prints.
         # The proc-macro host's tests build a real `--crate-type proc-macro` dylib
         # with rustc and expand a derive from it end to end. An IR assembler is
         # installed here because the backend emits LLVM IR text and hands each
@@ -167,7 +167,7 @@ jobs:
 
       - name: Gate the conformance corpus against the compiler
         # The differential rig: every case in conformance/corpus/ is built twice —
-        # with the system rustc and with `bustyc` behind `RUSTC=` — and both
+        # with the system rustc and with `bustc` behind `RUSTC=` — and both
         # executables are run and compared byte for byte on stdout and exit code.
         # A refusal under `BUSTY002` — the surface is not implemented yet — is a
         # result and counts as `refused`; any other diagnostic on a `pass` case, and
@@ -187,7 +187,7 @@ jobs:
         # gate died before it could measure anything.
         run: |
           set -o pipefail
-          (cd compiler && cargo build -p busty-driver --bin bustyc)
+          (cd compiler && cargo build -p busty-driver --bin bustc)
           ./scripts/conformance.py --gate --json | tee conformance-run.json
 
       - name: Keep the conformance run

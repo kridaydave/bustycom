@@ -1,7 +1,7 @@
 # The language core's differential corpus. Its own workspace root so it is never
 # built by `cargo test --manifest-path compiler/Cargo.toml`: each file under
 # `src/bin` is one program, and `crates/busty-driver/tests/corpus_diff.rs` builds
-# every one of them twice — once with `RUSTC=bustyc` and once with rustc — and
+# every one of them twice — once with `RUSTC=bustc` and once with rustc — and
 # compares stdout and exit status.
 [workspace]
 

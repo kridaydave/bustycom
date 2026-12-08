@@ -9,14 +9,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn bustyc() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_bustyc"))
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
 }
 
 /// A crate whose `main.rs` declares `mod m0;`, `m0.rs` declares `mod m1;`, … for
 /// `files` files in total. The last file declares nothing.
 fn chain(name: &str, files: usize) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bustyc-module-depth-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bustc-module-depth-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     std::fs::write(dir.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n")
@@ -39,13 +39,13 @@ fn chain(name: &str, files: usize) -> PathBuf {
 }
 
 fn compile(source: &Path, out: &Path) -> (Option<i32>, String) {
-    let output = Command::new(bustyc())
+    let output = Command::new(bustc())
         .args(["--crate-name", "chain", "--edition=2024", "--crate-type", "bin", "--emit=link"])
         .args(["--error-format=json", "--out-dir"])
         .arg(out)
         .arg(source)
         .output()
-        .expect("bustyc runs");
+        .expect("bustc runs");
     (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
@@ -54,12 +54,12 @@ fn a_mod_with_an_attribute_is_refused_by_name() {
     // `#[path]` moves the file a `mod` names, so the loader cannot honour it by
     // looking beside the declaring file: refused by name, not reported as a missing
     // file rustc would have found.
-    let dir = std::env::temp_dir().join(format!("bustyc-mod-attr-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bustc-mod-attr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     std::fs::write(dir.join("main.rs"), "#[path = \"z.rs\"]\nmod a;\n\nfn main() {}\n").expect("the root file");
     std::fs::write(dir.join("z.rs"), "pub fn f() {}\n").expect("the file the attribute names");
-    let out = std::env::temp_dir().join(format!("bustyc-mod-attr-out-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("bustc-mod-attr-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).expect("an output directory");
     let (code, stderr) = compile(&dir.join("main.rs"), &out);
@@ -72,7 +72,7 @@ fn a_mod_with_an_attribute_is_refused_by_name() {
 
 #[test]
 fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
-    let out = std::env::temp_dir().join(format!("bustyc-module-depth-out-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("bustc-module-depth-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).expect("an output directory");
 
@@ -90,7 +90,7 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
 
     // It is a depth, not a count: seventy modules beside the root are one level
     // each and all build.
-    let wide = std::env::temp_dir().join(format!("bustyc-module-depth-{}-wide", std::process::id()));
+    let wide = std::env::temp_dir().join(format!("bustc-module-depth-{}-wide", std::process::id()));
     let _ = std::fs::remove_dir_all(&wide);
     std::fs::create_dir_all(&wide).expect("a scratch directory");
     let mut root = String::new();
@@ -105,7 +105,7 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
 
     // And an inline `mod` is a level too: a chain wrapped in one inline module per
     // file reaches the bound at 34 files, where 33 build.
-    let wrapped = std::env::temp_dir().join(format!("bustyc-module-depth-{}-wrapped", std::process::id()));
+    let wrapped = std::env::temp_dir().join(format!("bustc-module-depth-{}-wrapped", std::process::id()));
     let _ = std::fs::remove_dir_all(&wrapped);
     std::fs::create_dir_all(&wrapped).expect("a scratch directory");
     std::fs::write(wrapped.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n").expect("the root file");
@@ -130,7 +130,7 @@ fn a_chain_at_the_bound_builds_and_one_file_deeper_is_refused() {
 
     // The same shape one file shorter builds, which is what makes the count above a
     // boundary rather than a shape this build never gets through.
-    let under = std::env::temp_dir().join(format!("bustyc-module-depth-{}-under", std::process::id()));
+    let under = std::env::temp_dir().join(format!("bustc-module-depth-{}-under", std::process::id()));
     let _ = std::fs::remove_dir_all(&under);
     std::fs::create_dir_all(&under).expect("a scratch directory");
     std::fs::write(under.join("main.rs"), "mod m0;\n\nfn main() {\n    m0::leaf();\n}\n").expect("the root file");

@@ -16,7 +16,7 @@
 //!   has, and it is where the per-item premise is argued rather than assumed.
 //!
 //! Every phase reports its own resident bytes through [`busty_span::Footprint`],
-//! and `bustyc --print=busty-memory` dumps the rows the budget table is written
+//! and `bustc --print=busty-memory` dumps the rows the budget table is written
 //! in. A phase's budget is therefore something the compiler can be asked for, not
 //! only something the document claims.
 
@@ -47,7 +47,7 @@ impl Status {
     }
 }
 
-/// Run one invocation. This is the whole of `bustyc`'s behaviour: parse, print or
+/// Run one invocation. This is the whole of `bustc`'s behaviour: parse, print or
 /// compile, emit diagnostics in the requested format, return rustc's status.
 pub fn run<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Status {
     use std::io::Write;
@@ -160,7 +160,7 @@ fn wants_json(argv: &[std::ffi::OsString]) -> bool {
     false
 }
 
-/// The directory `bustyc` runs from, for the one `--print=sysroot` line.
+/// The directory `bustc` runs from, for the one `--print=sysroot` line.
 fn compiler_dir() -> String {
     std::env::current_exe()
         .ok()
@@ -171,7 +171,7 @@ fn compiler_dir() -> String {
 pub const HELP: &str = "\
 busty compiler — a drop-in RUSTC
 
-  bustyc [OPTIONS] INPUT
+  bustc [OPTIONS] INPUT
 
   --crate-name NAME          --crate-type bin|lib|rlib|dylib|cdylib|staticlib|proc-macro
   --edition 2015|2018|2021|2024   --emit link,metadata,dep-info,obj

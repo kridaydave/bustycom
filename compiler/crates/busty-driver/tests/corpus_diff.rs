@@ -16,7 +16,7 @@
 //! discovery.
 //!
 //! `compiler/corpus/refusals` is the other half: one construct per file, each
-//! with the code it must carry in `refusals.tsv`. Those are compiled by `bustyc`
+//! with the code it must carry in `refusals.tsv`. Those are compiled by `bustc`
 //! directly (a refusal has no artifact to run) and asserted to exit 1 with that
 //! code and a message naming what it met. A row whose code is one of rustc's
 //! (`E…`) is also compiled by rustc, which has to refuse it under that code: a
@@ -34,12 +34,12 @@ fn repo_corpus() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
 }
 
-fn bustyc() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_bustyc"))
+fn bustc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bustyc-corpus-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bustc-corpus-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -105,7 +105,7 @@ fn every_corpus_program_prints_what_rustc_prints() {
     let busty_target = work.join("busty");
     let rustc_target = work.join("rustc");
 
-    let built = cargo_build(&corpus, &busty_target, &bustyc());
+    let built = cargo_build(&corpus, &busty_target, &bustc());
     assert!(
         built.status.success(),
         "the corpus does not build with this compiler:\n{}",
@@ -216,13 +216,13 @@ fn every_refusal_carries_its_code_and_names_what_it_met() {
     for (file, code, phrase) in &entries {
         let source = corpus.join("refusals").join(file);
         assert!(source.exists(), "the refusal table names {file}, which is not in refusals/");
-        let output = Command::new(bustyc())
+        let output = Command::new(bustc())
             .args(["--crate-name", "refusal", "--edition=2024", "--crate-type", "bin", "--emit=link"])
             .args(["--error-format=json", "--out-dir"])
             .arg(&out)
             .arg(&source)
             .output()
-            .expect("bustyc runs");
+            .expect("bustc runs");
         let stderr = String::from_utf8_lossy(&output.stderr);
         // rustc's status for a crate that does not compile is 1.
         if output.status.code() != Some(1) {
