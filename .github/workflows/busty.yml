@@ -68,9 +68,16 @@ jobs:
         # in a path that names the run. Not `~/.capy/work` itself: that is shared
         # crew scratch, and a tree put there lost its workspace crates between the
         # two jobs twice tonight (run 48120434068: 411M at 17:49:52, 36M at
-        # 18:03:28, only the registry deps surviving). `compiler/target` is left as
-        # a symlink to the run's tree because the slice and the corpus name
-        # `compiler/target/debug/bustc` literally.
+        # 18:03:28, only the registry deps surviving).
+        #
+        # The compiler workspace reaches the run's tree through `compiler/target`,
+        # a symlink to it — which is also why `CARGO_TARGET_DIR` is *not* exported:
+        # it would redirect every cargo in the job, and `harness/tests/
+        # test_roundtrip.py` builds `experiments/flat-store` and runs the binary at
+        # `experiments/flat-store/target/release/`, so all five of its tests errored
+        # (run 48126435739). The symlink scopes exactly the one workspace this is
+        # about, and the slice and the corpus name `compiler/target/debug/bustc`
+        # literally.
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
@@ -91,7 +98,6 @@ jobs:
             echo "TMPDIR=$scratch"
             echo "TMP=$scratch"
             echo "TEMP=$scratch"
-            echo "CARGO_TARGET_DIR=$target"
             echo "BUSTY_TMP_ROOT=$scratch"
             echo "BUSTY_TARGET_ROOT=$target"
             echo "BUSTY_BUILD_TAR=$base/busty-build-$run.tar"
@@ -224,7 +230,6 @@ jobs:
             echo "TMPDIR=$scratch"
             echo "TMP=$scratch"
             echo "TEMP=$scratch"
-            echo "CARGO_TARGET_DIR=$target"
             echo "BUSTY_TMP_ROOT=$scratch"
             echo "BUSTY_TARGET_ROOT=$target"
             echo "BUSTY_BUILD_TAR=$base/busty-build-$run.tar"
