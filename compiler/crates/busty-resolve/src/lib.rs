@@ -495,6 +495,10 @@ pub struct Resolution {
     /// calls. Keyed by the template, since a generic type's glue is one body.
     pub drops: Vec<(DefId, DefId)>,
     pub consts: Vec<ConstDef>,
+    /// Whether every `impl` has been read, so a constant's impl can no longer
+    /// appear: a length written as an associated constant waits for it silently
+    /// and is an error only afterwards.
+    pub consts_settled: bool,
     /// Every module-level `const` and `static`, keyed by def.
     pub values: Vec<ValueItem>,
     /// The module every item was declared in, keyed by def: the context a body's
@@ -1492,6 +1496,20 @@ impl Resolution {
                     .iter()
                     .find(|constant| constant.trait_def.is_some() && self.head(constant.self_ty) == head && constant.name == name)
             })
+    }
+
+    /// The constants a named trait provides on a self type: the set
+    /// `<T as Trait>::N` picks from, which is one row when the trait is
+    /// implemented once for the type.
+    pub fn const_in_trait(&self, self_ty: Ty, trait_def: DefId, name: &str) -> Vec<&ConstDef> {
+        self.consts
+            .iter()
+            .filter(|constant| {
+                constant.name == name
+                    && constant.trait_def == Some(trait_def)
+                    && self.overlaps_with(constant.self_ty, &constant.impl_params, self_ty, &[])
+            })
+            .collect()
     }
 
     /// The row of the method whose own def is `def` — `impl_method` answers with
@@ -3953,6 +3971,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         derefs: Vec::new(),
         drops: Vec::new(),
         consts: Vec::new(),
+        consts_settled: false,
         values: Vec::new(),
         places: Vec::new(),
         unit_structs: Vec::new(),
@@ -4086,6 +4105,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         .filter(|(_, item, _)| matches!(item, PendingItem::Struct(_) | PendingItem::Enum(_)))
         .map(|(def, item, module)| (*def, item, *module))
         .collect();
+    let mut deferred: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
     while !remaining.is_empty() {
         let mut next: Vec<(DefId, &PendingItem, ModuleId)> = Vec::new();
         let mut resolved_any = false;
@@ -4116,19 +4136,15 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
             break;
         }
         if !resolved_any {
-            // Every one of them is waiting for something none of them provides.
-            for (def, _, _) in next {
-                diags.error(
-                    Code::NOT_BUILT,
-                    Span::DUMMY,
-                    format!("the fields of def {def} could not be resolved: a type they name is not available"),
-                );
-            }
+            // Every one of them is waiting for something this pass cannot provide.
+            // A field sized by an associated constant waits for an `impl` written
+            // below it, which is read after this pass; the retry there reports the
+            // ones nothing answers.
+            deferred = next;
             break;
         }
         remaining = next;
     }
-    compute_layouts(&mut res.adts, &mut res.layouts, diags);
 
     // 5. Signatures, now that `Ty` can name a struct or an enum.
     for (def, item, module) in &pending {
@@ -4138,32 +4154,6 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         let scope = Scope::plain(&params, None);
         if let Some(sig) = signature_of(store, &mut res, *module, f, None, &scope, span, diags) {
             res.sigs.push((*def, sig));
-        }
-    }
-
-    // 5b. Module-level constants: their declared type, which every read site is
-    //     checked against. The initialiser is kept for the checker to expand
-    //     where the value is used, so a constant that builds a generic tuple
-    //     struct needs no instantiation here.
-    for (def, item, module) in &pending {
-        let PendingItem::Const(c) = item else { continue };
-        if c.value.is_none() {
-            continue;
-        }
-        let Some(value) = c.value.clone() else { continue };
-        let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
-        let scope = Scope::plain(&[], None);
-        let what = format!("the type of `{}`", c.name);
-        if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
-            res.values.push(ValueItem {
-                def: *def,
-                module: *module,
-                name: c.name.clone(),
-                ty,
-                value,
-                is_static: c.is_static,
-                span,
-            });
         }
     }
 
@@ -4221,6 +4211,68 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         let module = res.module_of(impl_def);
         register_impl(store, &mut res, module, impl_def, tree, span, diags);
     }
+    // Every `impl` has been read, so a length written as an associated constant can
+    // no longer be waiting for one: a field that is still unresolved now names a
+    // constant nothing provides, and `array_len` says so.
+    res.consts_settled = true;
+
+    // 7b. The fields that waited for an `impl` written below them — one sized by an
+    //     associated constant (`[MaybeUninit<u8>; i128::MAX_STR_LEN]`) is the shape
+    //     `itoa` writes. Now that every constant exists, each resolves or reports
+    //     the defect that stopped it.
+    for (def, item, module) in deferred {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None);
+        let mut scratch = Diags::new();
+        res.building.push(def);
+        let resolved = resolve_adt(store, &mut res, module, item, &scope, &mut scratch);
+        res.building.pop();
+        match resolved {
+            Some(adt_def) => res.adts.push((def, adt_def)),
+            None if scratch.has_errors() => {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            None => diags.error(
+                Code::NOT_BUILT,
+                Span::DUMMY,
+                format!("the fields of def {def} could not be resolved: a type they name is not available"),
+            ),
+        }
+    }
+
+    // Module-level constants: their declared type, which every read site is checked
+    // against. After the impls, because a type may be sized by an associated
+    // constant (`const TABLE: [u16; u8::M]`). The initialiser is kept for the
+    // checker to expand where the value is used, so a constant that builds a
+    // generic tuple struct needs no instantiation here.
+    for (def, item, module) in &pending {
+        let PendingItem::Const(c) = item else { continue };
+        if c.value.is_none() {
+            continue;
+        }
+        let Some(value) = c.value.clone() else { continue };
+        let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
+        let scope = Scope::plain(&[], None);
+        let what = format!("the type of `{}`", c.name);
+        if let Some(ty) = ty_of(store, &mut res, *module, &c.ty, &scope, &what, span, diags) {
+            res.values.push(ValueItem {
+                def: *def,
+                module: *module,
+                name: c.name.clone(),
+                ty,
+                value,
+                is_static: c.is_static,
+                span,
+            });
+        }
+    }
+
+    // Every type's layout, now that every field has one. Nothing before this point
+    // needs it: an impl's self type and its methods' signatures name types, and only
+    // a `Copy` check, the zero-sized-use check and the backend lay one out.
+    compute_layouts(&mut res.adts, &mut res.layouts, diags);
 
     // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
     // dereference with no immutable one beside it is rustc's E0277. It is checked
@@ -4905,6 +4957,125 @@ fn assoc_type_of(
     }
 }
 
+/// The length an array type wrote, as a number: a literal, or an associated
+/// constant the impl that provides it folded (`[u8; Self::N]`, `[u8; Prim::N]`,
+/// `[u8; <T as Trait>::N]`).
+///
+/// `None` with no diagnostic is a constant whose impl this pass has not read yet —
+/// a field written above the `impl` it reads from — so the field waits for the pass
+/// after every impl is registered, and only then is a missing constant an error.
+fn array_len(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    scope: &Scope<'_>,
+    len: &busty_syntax::ArrayLen,
+    what: &str,
+    span: Span,
+    diags: &mut Diags,
+) -> Option<u64> {
+    use busty_syntax::ArrayLen;
+    let (self_src, trait_path, name) = match len {
+        ArrayLen::Lit(value) => return Some(*value),
+        ArrayLen::Assoc { self_ty, trait_path, name } => (self_ty.as_ref(), trait_path.as_deref(), name),
+    };
+    let self_ty = match self_src {
+        TySrc::Named(head) if head == "Self" => match scope.self_ty {
+            Some(ty) => ty,
+            None => {
+                diags.error(Code::SELF_OUTSIDE_IMPL, span, format!("can't use `Self` outside of an impl or trait: {what}"));
+                return None;
+            }
+        },
+        other => match ty_of(store, res, module, other, scope, what, span, diags) {
+            Some(ty) => ty,
+            None => return None,
+        },
+    };
+    // An associated constant of a generic parameter is not a value registration
+    // can name, and rustc refuses the shape too ("generic parameters may not be
+    // used in const operations"): the length is refused by name rather than
+    // guessed at.
+    if let Ty::Param(index) = self_ty {
+        let param = scope.params.get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| "a type parameter".to_owned());
+        refusal(
+            diags,
+            span,
+            &format!("an array length that reads the associated constant `{name}` of a generic parameter (`[_; {param}::{name}]`): a generic parameter may not be used in a const operation"),
+        );
+        return None;
+    }
+    let candidates = match trait_path {
+        Some(path) => {
+            let Some(trait_def) = res.trait_path(store, module, &path.join("::")) else {
+                diags.error(Code::TRAIT_NOT_FOUND, span, format!("cannot find trait `{}` in this scope", path.join("::")));
+                return None;
+            };
+            res.const_in_trait(self_ty, trait_def, name)
+        }
+        None => res.const_candidates(self_ty, name),
+    };
+    let mut owners: Vec<Option<DefId>> = candidates.iter().map(|constant| constant.trait_def).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    if candidates.is_empty() {
+        // No impl provides it. Before every impl is read that means one may still
+        // be coming; after, it is rustc's E0599.
+        if res.consts_settled {
+            diags.error(
+                Code::NO_METHOD,
+                span,
+                format!(
+                    "no associated function or constant named `{name}` found for type `{}` in the current scope",
+                    res.ty_name(self_ty)
+                ),
+            );
+        }
+        return None;
+    }
+    if candidates.len() > 1 && owners.len() > 1 {
+        diags.error(
+            Code::MULTIPLE_APPLICABLE,
+            span,
+            format!("multiple applicable items in scope: `{}::{name}` is defined by more than one trait", res.ty_name(self_ty)),
+        );
+        return None;
+    }
+    if candidates.len() > 1 {
+        diags.error(
+            Code::AMBIGUOUS_SELF_TYPE,
+            span,
+            format!("type annotations needed: `{}::{name}` is defined by more than one impl", res.ty_name(self_ty)),
+        );
+        return None;
+    }
+    let constant = candidates[0];
+    match constant.value {
+        // A length is a `usize`; a constant of another type is rustc's mismatch.
+        ConstVal::Int(value) if value >= 0 => Some(value as u64),
+        ConstVal::Int(_) => {
+            diags.error(
+                Code::LITERAL_OUT_OF_RANGE,
+                span,
+                format!("a negative array length (`{}::{name}` is the value of an integer constant)", res.ty_name(self_ty)),
+            );
+            None
+        }
+        ConstVal::Bool(_) | ConstVal::Float(_) => {
+            let found = match constant.value {
+                ConstVal::Bool(_) => "bool",
+                _ => "a float",
+            };
+            diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!("mismatched types: an array length is a `usize`, and `{name}` is `{found}`"),
+            );
+            None
+        }
+    }
+}
+
 fn ty_of(
     store: &mut Store,
     res: &mut Resolution,
@@ -5313,6 +5484,7 @@ fn ty_of(
         },
         TySrc::Array { elem, len } => {
             let inner = ty_of(store, res, module, elem, scope, what, span, diags)?;
+            let Some(len) = array_len(store, res, module, scope, len, what, span, diags) else { return None };
             // A type that is not an element (an array of arrays, a reference, a
             // generic parameter) is refused by name: `Ty` carries an element
             // without indirection, and a shape it cannot hold is a shape this build
@@ -5323,7 +5495,7 @@ fn ty_of(
             // The length alone is not the measure: `[P; 2]` where `P` holds a
             // 40000-element array is 80000 elements to the backend, one node per
             // element of the type it lays out.
-            let elements = (*len).saturating_mul(aggregate_elements(res, inner).max(1));
+            let elements = len.saturating_mul(aggregate_elements(res, inner).max(1));
             if elements > busty_store::MAX_ARRAY_LEN {
                 refusal(
                     diags,
@@ -5344,7 +5516,7 @@ fn ty_of(
                     refusal(diags, span, &format!("an array of the zero-sized type `{}`", res.ty_name(inner)));
                     None
                 }
-                Some(elem) => Some(Ty::Array { elem, len: *len }),
+                Some(elem) => Some(Ty::Array { elem, len }),
                 None => {
                     refusal(diags, span, &format!("an array of `{}` (an array element is a number, a bool, a struct or an enum)", res.ty_name(inner)));
                     None
@@ -5975,6 +6147,34 @@ fn register_trait(
     }
 
     let scope = Scope { params: &[], self_ty: Some(self_ty), self_trait: Some(def), bindings: &[] };
+    // The constants, before the methods: a method's signature may name one as an
+    // array length (`fn f(&self) -> [u8; Self::N]`), and the row a name lookup
+    // reads has to carry it. They are attached before the methods are resolved and
+    // stay attached if one fails, because an `impl` is checked against this list.
+    let mut consts = Vec::with_capacity(tree.consts.len());
+    for constant in &tree.consts {
+        if constant.value.is_some() {
+            refusal(diags, constant.span, "a default value on a trait constant");
+            return;
+        }
+        if consts.iter().any(|(name, _, _)| name == &constant.name) {
+            diags.error(
+                Code::DUPLICATE_DEFINITION,
+                constant.name_span,
+                format!("the name `{}` is defined multiple times", constant.name),
+            );
+            return;
+        }
+        let Some(ty) = ty_of(store, res, module, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
+        else {
+            return;
+        };
+        consts.push((constant.name.clone(), ty, constant.span));
+    }
+    if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == def) {
+        declared.consts = consts;
+    }
+
     let mut methods = Vec::with_capacity(tree.methods.len());
     let mut seen: Vec<String> = Vec::new();
     for method in &tree.methods {
@@ -6037,30 +6237,15 @@ fn register_trait(
             span: method.f.name_span,
         });
     }
-    let mut consts = Vec::with_capacity(tree.consts.len());
-    for constant in &tree.consts {
-        if constant.value.is_some() {
-            refusal(diags, constant.span, "a default value on a trait constant");
-            return;
-        }
-        let Some(ty) = ty_of(store, res, module, &constant.ty, &scope, &format!("the type of `{}`", constant.name), constant.span, diags)
-        else {
-            return;
-        };
-        consts.push((constant.name.clone(), ty, constant.span));
-    }
     // The row was written before the methods were resolved, assoc types and
     // supertraits and all (a signature may name one); here it takes the bodies.
     match res.traits.iter_mut().find(|declared| declared.def == def) {
-        Some(declared) => {
-            declared.methods = methods;
-            declared.consts = consts;
-        }
+        Some(declared) => declared.methods = methods,
         None => res.traits.push(TraitDef {
             def,
             name: tree.name.clone(),
             methods,
-            consts,
+            consts: Vec::new(),
             assoc_types: Vec::new(),
             supertraits: Vec::new(),
             prelude: false,
@@ -6181,6 +6366,14 @@ fn register_impl(
         return;
     }
 
+
+    // The block's constants, evaluated before its bindings and methods: a constant
+    // is an inlined value at its every use, and a length written as one —
+    // `type Buffer = [u8; Self::N]`, `fn f(&self) -> [u8; Self::N]` — needs the
+    // value here. Its initialiser is folded once, at registration.
+    for constant in &tree.consts {
+        register_const(module, store, res, constant, self_ty, &params, trait_def, diags);
+    }
 
     // `type Buffer = Count;`: the associated types the block binds. A trait this
     // crate declares says which names exist and what each one promises; an impl
@@ -6468,11 +6661,6 @@ fn register_impl(
         }
     }
 
-    // The block's constants, evaluated here: a constant is an inlined value at its
-    // every use, so its initialiser is folded once, at registration.
-    for constant in &tree.consts {
-        register_const(module, store, res, constant, self_ty, &params, trait_def, diags);
-    }
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
             for (name, _, span) in &trait_decl.consts {
@@ -6760,6 +6948,12 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
 }
 
 /// One associated constant: its declared type, and its initialiser folded.
+///
+/// An `impl`'s constant is checked the way rustc checks one — a body must exist,
+/// a constant the trait does not declare is `E0438`, a declared type the trait
+/// disagrees with is `E0326`, and a value that does not fit the type is `E0308` —
+/// because a constant is inlined at every use, and an unchecked one would put a
+/// `bool` where a length is read.
 fn register_const(
     module: ModuleId,
     store: &mut Store,
@@ -6776,9 +6970,38 @@ fn register_const(
         .any(|seen| seen.name == constant.name && seen.trait_def == trait_def && res.overlaps(seen.self_ty, self_ty))
     {
         diags.error(
-            Code::DUPLICATE_METHOD,
+            Code::DUPLICATE_ASSOC_CONST,
             constant.name_span,
             format!("duplicate definitions with name `{}`", constant.name),
+        );
+        return;
+    }
+    // The trait's declaration says what this constant promises: whether it exists
+    // at all, and what type it has.
+    let declared = trait_def
+        .and_then(|def| res.trait_of(def))
+        .and_then(|decl| decl.consts.iter().find(|(name, _, _)| name == &constant.name).cloned());
+    if let Some(trait_def) = trait_def {
+        if declared.is_none() {
+            diags.error(
+                Code::CONST_NOT_MEMBER,
+                constant.name_span,
+                format!(
+                    "const `{}` is not a member of trait `{}`",
+                    constant.name,
+                    res.trait_name(store, trait_def)
+                ),
+            );
+            return;
+        }
+    }
+    if constant.value.is_none() {
+        // rustc's "associated constant in `impl` without body": code-less there,
+        // carried under this build's one code for such errors.
+        diags.error(
+            Code::LITERAL_OUT_OF_RANGE,
+            constant.name_span,
+            format!("associated constant in `impl` without body (`{}`)", constant.name),
         );
         return;
     }
@@ -6787,6 +7010,21 @@ fn register_const(
     else {
         return;
     };
+    if let Some((_, declared_ty, _)) = &declared {
+        if *declared_ty != ty {
+            diags.error(
+                Code::IMPLEMENTED_CONST_TYPE,
+                constant.name_span,
+                format!(
+                    "implemented const `{}` has an incompatible type for trait: expected `{}`, found `{}`",
+                    constant.name,
+                    res.ty_name(*declared_ty),
+                    res.ty_name(ty)
+                ),
+            );
+            return;
+        }
+    }
     let mut looked_up = Vec::new();
     let value = const_value(module, store, res, constant, self_ty, &mut looked_up);
     let Some(value) = value else {
@@ -6797,6 +7035,29 @@ fn register_const(
         );
         return;
     };
+    // The initialiser's value has to be one its declared type holds: a `bool`
+    // folded into a `usize` constant is rustc's E0308, and every read of it — a
+    // length, an arithmetic operand — would otherwise be checked against the
+    // wrong type.
+    let fits = match (&value, ty) {
+        (ConstVal::Int(_), Ty::Int(_)) => true,
+        (ConstVal::Float(_), Ty::Float(_)) => true,
+        (ConstVal::Bool(_), Ty::Bool) => true,
+        _ => false,
+    };
+    if !fits {
+        let found = match value {
+            ConstVal::Int(_) => "an integer",
+            ConstVal::Float(_) => "a float",
+            ConstVal::Bool(_) => "`bool`",
+        };
+        diags.error(
+            Code::TYPE_MISMATCH,
+            constant.span,
+            format!("mismatched types: expected `{}`, found {found}", res.ty_name(ty)),
+        );
+        return;
+    }
     res.consts.push(ConstDef {
         name: constant.name.clone(),
         self_ty,
@@ -6819,16 +7080,52 @@ fn const_value(
     res: &Resolution,
     constant: &ConstTree,
     self_ty: Ty,
-    seen: &mut Vec<String>,
+    seen: &mut Vec<(Ty, String)>,
 ) -> Option<ConstVal> {
     let _ = (&constant.ty, store);
-    if seen.iter().any(|name| name == &constant.name) {
+    if seen.iter().any(|(owner, name)| *owner == self_ty && name == &constant.name) {
         return None;
     }
-    seen.push(constant.name.clone());
+    seen.push((self_ty, constant.name.clone()));
     let value = constant.value.as_ref().and_then(|expr| const_expr(module, store, res, expr, self_ty, seen));
     seen.pop();
     value
+}
+
+/// The type a constant path's qualifier names, when registration can name it
+/// without a diagnostic: `Self`, a primitive, or a path this crate declares.
+fn const_owner(res: &Resolution, store: &Store, module: ModuleId, head: &str, self_ty: Ty) -> Option<Ty> {
+    if head == "Self" {
+        return Some(self_ty);
+    }
+    if let Some(int) = busty_store::IntTy::from_name(head) {
+        return Some(Ty::Int(int));
+    }
+    if let Some(float) = busty_store::FloatTy::from_name(head) {
+        return Some(Ty::Float(float));
+    }
+    match head {
+        "bool" => Some(Ty::Bool),
+        "char" => Some(Ty::Char),
+        _ => res.lookup_type(store, module, head).map(Ty::Adt),
+    }
+}
+
+/// The same, for a qualifier written as a type: `<u8 as Trait>::N`.
+fn const_owner_src(res: &Resolution, store: &Store, module: ModuleId, src: &TySrc, self_ty: Ty) -> Option<Ty> {
+    match src {
+        TySrc::Named(head) => const_owner(res, store, module, head, self_ty),
+        TySrc::Int(int) => Some(Ty::Int(*int)),
+        TySrc::Float(float) => Some(Ty::Float(*float)),
+        TySrc::Bool => Some(Ty::Bool),
+        TySrc::Char => Some(Ty::Char),
+        TySrc::Path(segments) => res.item_path(store, module, segments, false, Namespace::Type, Span::DUMMY).ok().map(Ty::Adt),
+        TySrc::Ref { of, mutable } => match const_owner_src(res, store, module, of, self_ty)? {
+            Ty::Adt(def) => Some(Ty::Ref { def, mutable: *mutable }),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn const_expr(
@@ -6837,7 +7134,7 @@ fn const_expr(
     res: &Resolution,
     expr: &busty_syntax::ExprTree,
     self_ty: Ty,
-    seen: &mut Vec<String>,
+    seen: &mut Vec<(Ty, String)>,
 ) -> Option<ConstVal> {
     use busty_syntax::{BinOp, UnOp};
     match &expr.kind {
@@ -6875,14 +7172,25 @@ fn const_expr(
         }
         ExprKind::Path { segments, .. } if segments.len() == 2 => {
             let (head, name) = (&segments[0], &segments[1]);
-            let owner = match head.as_str() {
-                "Self" => self_ty,
-                _ => res.lookup_type(store, module, head).map(Ty::Adt)?,
-            };
+            let owner = const_owner(res, store, module, head, self_ty)?;
             let constant = res.const_by_name(owner, name)?;
             // A constant of the same type that is still being folded is a cycle:
             // rustc's E0391, refused here as "not a literal this build evaluates".
-            if seen.iter().any(|seen| seen == &constant.name) {
+            // The pair is keyed by the impl's own type, because two impls may each
+            // declare a constant of one name (`Integer::MAX_STR_LEN` is every
+            // primitive's).
+            if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {
+                return None;
+            }
+            Some(constant.value)
+        }
+        // `<u64 as Integer>::MAX_STR_LEN`: the trait names the constant, so the
+        // path reads it even where two traits declare one of that name.
+        ExprKind::QualifiedPath { self_ty: inner, trait_path, name, .. } => {
+            let owner = const_owner_src(res, store, module, inner, self_ty)?;
+            let trait_def = res.trait_path(store, module, &trait_path.join("::"))?;
+            let constant = res.const_in_trait(owner, trait_def, name).first().copied()?.clone();
+            if seen.iter().any(|(seen_ty, seen_name)| *seen_ty == constant.self_ty && seen_name == &constant.name) {
                 return None;
             }
             Some(constant.value)

@@ -271,6 +271,12 @@ impl Code {
     pub const MISSING_TRAIT_ITEM: Code = Code("E0046");
     /// An `impl` that binds a `type` item its trait does not declare.
     pub const ASSOC_TYPE_NOT_MEMBER: Code = Code("E0437");
+    /// An `impl` that defines a `const` item its trait does not declare.
+    pub const CONST_NOT_MEMBER: Code = Code("E0438");
+    /// An `impl`'s associated constant whose declared type is not the trait's.
+    pub const IMPLEMENTED_CONST_TYPE: Code = Code("E0326");
+    /// One associated constant declared twice in one `impl` block.
+    pub const DUPLICATE_ASSOC_CONST: Code = Code("E0201");
     /// A `Self::A` or `T::A` naming an associated type that no trait in the self
     /// type's bounds declares.
     pub const ASSOC_TYPE_NOT_FOUND: Code = Code("E0220");

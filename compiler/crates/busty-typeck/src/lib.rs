@@ -1259,6 +1259,23 @@ fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
 
+/// One primitive type by the name a path writes it: `u8`, `i128`, `f64`, `bool`,
+/// `char`. A qualifier naming one is a type a constant may sit on
+/// (`u8::MAX_STR_LEN`), and no item declares it.
+fn primitive_ty(name: &str) -> Option<Ty> {
+    if let Some(int) = busty_store::IntTy::from_name(name) {
+        return Some(Ty::Int(int));
+    }
+    if let Some(float) = busty_store::FloatTy::from_name(name) {
+        return Some(Ty::Float(float));
+    }
+    match name {
+        "bool" => Some(Ty::Bool),
+        "char" => Some(Ty::Char),
+        _ => None,
+    }
+}
+
 /// One inference variable: an unsuffixed integer or float literal whose type is
 /// still open, or a `let` binding that inherited such a variable.
 #[derive(Clone, Copy, Debug)]
@@ -3373,9 +3390,10 @@ impl<'a> Checker<'a> {
             },
             TySrc::Array { elem, len } => {
                 let inner = self.ty_of(elem, span)?;
+                let len = self.array_len_of(len, span)?;
                 // An annotation is a place a length is written, beside a repeat, a
                 // literal and a type, and it is checked where it is read.
-                let elements = (*len).saturating_mul(self.laid_out_elements(inner).max(1));
+                let elements = len.saturating_mul(self.laid_out_elements(inner).max(1));
                 if elements > busty_store::MAX_ARRAY_LEN {
                     refusal(
                         self.diags,
@@ -3389,7 +3407,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 match ElemTy::of(inner) {
-                    Some(elem) => Some(Ty::Array { elem, len: *len }),
+                    Some(elem) => Some(Ty::Array { elem, len }),
                     None => {
                         let name = self.ty_text(inner);
                         refusal(self.diags, span, &format!("an array of `{name}` (an array element is a number, a bool, a struct or an enum)"));
@@ -4043,7 +4061,9 @@ impl<'a> Checker<'a> {
             // for one concrete type at this instantiation, and the call resolves
             // through it like any other type's.
             if qualifier.len() == 1 {
-                if let Some(ty) = self.param_ty(&qualifier[0]) {
+                // `u8::f(…)`: a primitive's associated function comes from an impl
+                // of the trait that declares it, exactly as a declared type's does.
+                if let Some(ty) = self.param_ty(&qualifier[0]).or_else(|| primitive_ty(&qualifier[0])) {
                     if !type_args_ok(self, callee_span) {
                         return Err(());
                     }
@@ -4776,6 +4796,128 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The number an array type's length names in a body: a literal, or an
+    /// associated constant the impl for that type folded (`[u8; Self::N]`,
+    /// `[u8; Prim::N]`, `[u8; <T as Trait>::N]`).
+    fn array_len_of(&mut self, len: &busty_syntax::ArrayLen, span: Span) -> Option<u64> {
+        use busty_syntax::ArrayLen;
+        let (self_src, trait_path, name) = match len {
+            ArrayLen::Lit(value) => return Some(*value),
+            ArrayLen::Assoc { self_ty, trait_path, name } => (self_ty.as_ref(), trait_path.as_deref(), name),
+        };
+        // A parameter's constant is not a value at the item's definition, and rustc
+        // refuses the shape ("generic parameters may not be used in const
+        // operations") even though this checker knows what the parameter stands for
+        // at each instantiation.
+        if let busty_syntax::TySrc::Named(head) = self_src {
+            if self.names_type_param(head) {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("an array length that reads the associated constant `{name}` of a generic parameter (`[_; {head}::{name}]`): a generic parameter may not be used in a const operation"),
+                );
+                return None;
+            }
+        }
+        let base = self.ty_of(self_src, span)?;
+        let trait_def = match trait_path {
+            Some(path) => {
+                let Some(trait_def) = self.res.trait_path(self.store, self.module, &path.join("::")) else {
+                    self.diags.error(
+                        Code::TRAIT_NOT_FOUND,
+                        span,
+                        format!("cannot find trait `{}` in this scope", path.join("::")),
+                    );
+                    return None;
+                };
+                Some(trait_def)
+            }
+            None => None,
+        };
+        self.assoc_const_len_of(base, trait_def, name, &len.describe(), span)
+    }
+
+    /// The value an associated constant names, read as an array or repeat length.
+    /// Every way it can fail — no impl provides it, two do, its type is not a
+    /// number, its value is negative — is one coded diagnostic here, because a
+    /// length that is not a number has no array to check.
+    fn assoc_const_len_of(
+        &mut self,
+        base: Ty,
+        trait_def: Option<DefId>,
+        name: &str,
+        written: &str,
+        span: Span,
+    ) -> Option<u64> {
+        let candidates: Vec<(Option<DefId>, busty_resolve::ConstVal)> = match trait_def {
+            Some(trait_def) => self.res.const_in_trait(base, trait_def, name),
+            None => self.res.const_candidates(base, name),
+        }
+        .into_iter()
+        .map(|constant| (constant.trait_def, constant.value))
+        .collect();
+        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|(owner, _)| *owner).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        if candidates.len() > 1 && owners.len() > 1 {
+            self.diags.error(
+                Code::MULTIPLE_APPLICABLE,
+                span,
+                format!("multiple applicable items in scope: `{written}` is defined by more than one trait"),
+            );
+            return None;
+        }
+        if candidates.len() > 1 {
+            self.diags.error(
+                Code::AMBIGUOUS_SELF_TYPE,
+                span,
+                format!("type annotations needed: `{written}` is defined by more than one impl"),
+            );
+            return None;
+        }
+        let Some((_, value)) = candidates.first().copied() else {
+            self.diags.error(
+                Code::NO_METHOD,
+                span,
+                format!(
+                    "no associated function or constant named `{name}` found for type `{}` in the current scope",
+                    self.shown(base)
+                ),
+            );
+            return None;
+        };
+        match value {
+            busty_resolve::ConstVal::Int(value) if value >= 0 => Some(value as u64),
+            busty_resolve::ConstVal::Int(_) => {
+                self.diags.error(Code::LITERAL_OUT_OF_RANGE, span, format!("a negative length (`{written}`)"));
+                None
+            }
+            busty_resolve::ConstVal::Bool(_) => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: a length is a `usize`, and `{written}` is `bool`"),
+                );
+                None
+            }
+            busty_resolve::ConstVal::Float(_) => {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: a length is a `usize`, and `{written}` is a float"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether `name` is one of the generic parameters of the item this body
+    /// belongs to: the written spelling of a length that rustc refuses whatever the
+    /// instantiation makes of it.
+    fn names_type_param(&self, name: &str) -> bool {
+        self.res.params(self.param_owner).iter().any(|param| param.name == name)
+    }
+
     /// The variant index of `name` in `def`, if `def` is an enum with that variant.
     fn variant_of(&self, def: DefId, name: &str) -> Option<u32> {
         let adt = self.res.adt(def)?;
@@ -4783,6 +4925,59 @@ impl<'a> Checker<'a> {
             return None;
         }
         adt.variants.iter().position(|variant| variant.name == name).map(|i| i as u32)
+    }
+
+    /// The value of an associated constant read through a type: `Point::N`,
+    /// `Self::N`, `u8::N`, `I::N`, `<T as Trait>::N`. `trait_def` is the trait a
+    /// qualified path fixed; an unqualified one searches every bound.
+    ///
+    /// `Ok(None)` means no constant of that name is in scope, which is the
+    /// caller's diagnostic to choose; `Err` means ambiguity was reported here.
+    fn assoc_const_read(
+        &mut self,
+        base: Ty,
+        trait_def: Option<DefId>,
+        name: &str,
+        written: &str,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let candidates: Vec<(Option<DefId>, Ty, busty_resolve::ConstVal)> = match trait_def {
+            Some(trait_def) => self.res.const_in_trait(base, trait_def, name),
+            None => self.res.const_candidates(base, name),
+        }
+        .into_iter()
+        .map(|constant| (constant.trait_def, constant.ty, constant.value))
+        .collect();
+        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|(owner, _, _)| *owner).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        if candidates.len() > 1 && owners.len() > 1 {
+            self.diags.error(
+                Code::MULTIPLE_APPLICABLE,
+                span,
+                format!("multiple applicable items in scope: `{written}` is defined by more than one trait"),
+            );
+            return Err(());
+        }
+        if candidates.len() > 1 {
+            // Two impls provide this constant and the path names neither: that is
+            // rustc's E0283, not the first one written.
+            self.diags.error(
+                Code::AMBIGUOUS_SELF_TYPE,
+                span,
+                format!("type annotations needed: `{written}` is defined by more than one impl"),
+            );
+            return Err(());
+        }
+        let Some((_, ty, value)) = candidates.first().copied() else {
+            return Ok(None);
+        };
+        let kind = match value {
+            busty_resolve::ConstVal::Int(value) => TExprKind::Int(value),
+            busty_resolve::ConstVal::Float(value) => TExprKind::Float(value),
+            busty_resolve::ConstVal::Bool(value) => TExprKind::Bool(value),
+        };
+        Ok(Some(TExpr { ty, span, kind }))
     }
 
     /// `Point::new(…)` or `Shape::Circle(…)`: an associated item reached through a
@@ -4798,19 +4993,12 @@ impl<'a> Checker<'a> {
         hint: Option<Ty>,
         span: Span,
     ) -> Result<TExpr, ()> {
-        let (def, inst) = match self.decompose(self_ty) {
-            Some((def, inst)) => (def, inst),
-            None => {
-                self.diags.error(
-                    Code::NO_METHOD,
-                    callee_span,
-                    format!("no function or associated item named `{item}` found for `{type_name}` in the current scope"),
-                );
-                return Err(());
+        // A variant belongs to a struct or an enum; a primitive has none, and its
+        // associated functions are trait impls like any other type's.
+        if let Some((def, inst)) = self.decompose(self_ty) {
+            if let Some(variant) = self.variant_of(def, item) {
+                return self.check_variant_ctor(def, inst, variant, args, hint, span);
             }
-        };
-        if let Some(variant) = self.variant_of(def, item) {
-            return self.check_variant_ctor(def, inst, variant, args, hint, span);
         }
         // An associated function is a candidate with no receiver; a method reached
         // through `::` is rustc's "it is a method and needs a receiver".
@@ -10169,6 +10357,35 @@ impl<'a> Checker<'a> {
             // `coerce` and `expect` both accept it where the bytes are wanted.
             ExprKind::Str(text) => (Ty::Str, TExprKind::Str(text.clone())),
             ExprKind::Unit => (Ty::Unit, TExprKind::Unit),
+            // `<T as Trait>::N`: an associated constant named through the trait
+            // that declares it, which is how a crate disambiguates one.
+            ExprKind::QualifiedPath { self_ty: inner, trait_path, name, .. } => {
+                let base = self.ty_of(inner, span).ok_or(())?;
+                let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
+                    self.diags.error(
+                        Code::TRAIT_NOT_FOUND,
+                        span,
+                        format!("cannot find trait `{}` in this scope", trait_path.join("::")),
+                    );
+                    return Err(());
+                };
+                let written = format!("<{} as {}>::{name}", inner.spelling(), trait_path.join("::"));
+                let found = match self.assoc_const_read(base, Some(trait_def), name, &written, span)? {
+                    Some(found) => found,
+                    None => {
+                        self.diags.error(
+                            Code::NO_METHOD,
+                            span,
+                            format!(
+                                "no associated function or constant named `{name}` found for type `{}` in the current scope",
+                                self.shown(base)
+                            ),
+                        );
+                        return Err(());
+                    }
+                };
+                (found.ty, found.kind)
+            }
             ExprKind::Path { segments, .. } => {
                 // `None` is the built-in option's other constructor, and its
                 // payload's type is the expected one's.
@@ -10205,14 +10422,20 @@ impl<'a> Checker<'a> {
                     // refused by name rather than read as a type.
                     let (name, qualifier) = segments.split_last().expect("a path has a segment");
                     let (def, name) = (qualifier.join("::"), name.clone());
-                    // `Self::K` is a path qualified by the impl's own type: the
-                    // constant lives on the type the block is implementing for.
-                    let qualified = if qualifier.len() == 1 && qualifier[0] == "Self" {
-                        self.self_ty.and_then(|ty| self.decompose(ty).map(|(def, _)| def))
+                    // `Self::K`, `u8::K` and `I::K` are paths qualified by a type
+                    // the body knows: the impl's own type (primitive or not), a
+                    // primitive, or a generic parameter the instantiation has
+                    // settled. `Point::K` names a type this crate declares.
+                    let path_ty: Option<Ty> = if qualifier.len() == 1 && qualifier[0] == "Self" {
+                        self.self_ty
+                    } else if qualifier.len() == 1 {
+                        self.param_ty(&qualifier[0])
+                            .or_else(|| primitive_ty(&qualifier[0]))
+                            .or_else(|| self.try_type_path(qualifier, span).map(Ty::Adt))
                     } else {
-                        self.try_type_path(qualifier, span)
+                        self.try_type_path(qualifier, span).map(Ty::Adt)
                     };
-                    if qualified.is_none() {
+                    if path_ty.is_none() {
                         let written = segments.join("::");
                         if let Some(value) = self.try_value_path(segments, span) {
                             // A unit struct is a value under any spelling; a function
@@ -10265,56 +10488,44 @@ impl<'a> Checker<'a> {
                         self.type_path_of(qualifier, span);
                         return Err(());
                     }
-                    let Some(adt_def) = qualified else {
+                    let Some(path_ty) = path_ty else {
                         return Err(());
                     };
-                    let path_ty = Ty::Adt(adt_def);
-                    let Some(variant) = self.variant_of(adt_def, &name) else {
+                    let adt_def = match path_ty {
+                        Ty::Adt(def) => Some(def),
+                        _ => None,
+                    };
+                    let variant = adt_def.and_then(|adt_def| self.variant_of(adt_def, &name));
+                    let Some(variant) = variant else {
                         // An associated constant is a value: `Point::N` is the
                         // folded initialiser, at the constant's own type.
-                        let candidates = self.res.const_candidates(path_ty, &name);
-                        let mut owners: Vec<Option<DefId>> = candidates.iter().map(|constant| constant.trait_def).collect();
-                        owners.sort_unstable();
-                        owners.dedup();
-                        if candidates.len() > 1 && owners.len() > 1 {
-                            self.diags.error(
-                                Code::MULTIPLE_APPLICABLE,
-                                span,
-                                format!("multiple applicable items in scope: `{def}::{name}` is defined by more than one trait"),
-                            );
-                            return Err(());
-                        }
-                        if candidates.len() > 1 {
-                            // Two impls provide this constant and the path names
-                            // neither: that is rustc's E0283, not the first one
-                            // written.
-                            self.diags.error(
-                                Code::AMBIGUOUS_SELF_TYPE,
-                                span,
-                                format!("type annotations needed: `{def}::{name}` is defined by more than one impl"),
-                            );
-                            return Err(());
-                        }
-                        if let Some(constant) = self.res.const_by_name(path_ty, &name).cloned() {
-                            let (ty, kind) = match constant.value {
-                                busty_resolve::ConstVal::Int(value) => (constant.ty, TExprKind::Int(value)),
-                                busty_resolve::ConstVal::Float(value) => (constant.ty, TExprKind::Float(value)),
-                                busty_resolve::ConstVal::Bool(value) => (constant.ty, TExprKind::Bool(value)),
-                            };
-                            return Ok(TExpr { ty, span, kind });
+                        if let Some(found) = self.assoc_const_read(path_ty, None, &name, &format!("{def}::{name}"), span)? {
+                            return Ok(found);
                         }
                         // `Point::new` used as a value is a function pointer.
                         if self.res.any_named(path_ty, &name) {
                             refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
                             return Err(());
                         }
-                        self.diags.error(
-                            Code::NO_METHOD,
-                            span,
-                            format!("cannot find variant `{name}` in {}", self.res.type_kind_name(path_ty)),
-                        );
+                        if adt_def.is_some() {
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                span,
+                                format!("cannot find variant `{name}` in {}", self.res.type_kind_name(path_ty)),
+                            );
+                        } else {
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                span,
+                                format!(
+                                    "no associated function or constant named `{name}` found for type `{}` in the current scope",
+                                    self.shown(path_ty)
+                                ),
+                            );
+                        }
                         return Err(());
                     };
+                    let Some(adt_def) = adt_def else { unreachable!("a variant names a struct or enum") };
                     // A generic enum's unit variant says nothing about its
                     // arguments, so one open generic per parameter is what the
                     // expected type or the fallback settles.
@@ -10633,16 +10844,48 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Array { elements } => self.check_array_literal(elements, expected, span)?,
             ExprKind::Repeat { value, len, len_span } => {
-                let ExprKind::Int { value: count, suffix: None } = &len.kind else {
-                    refusal(self.diags, *len_span, "a repeat length that is not an integer literal");
-                    return Err(());
+                let count = match &len.kind {
+                    ExprKind::Int { value: count, suffix: None } => *count,
+                    // `[v; Self::N]`, `[v; Prim::N]`, `[v; I::N]`: a length the
+                    // impls settle, read exactly as an array type's is.
+                    ExprKind::Path { segments, .. } if segments.len() == 2 => {
+                        let (head, name) = (&segments[0], &segments[1]);
+                        // A parameter's constant is refused at the definition, as
+                        // rustc refuses it, whatever the instantiation would make
+                        // of it.
+                        if head != "Self" && self.names_type_param(head) {
+                            refusal(
+                                self.diags,
+                                *len_span,
+                                &format!("a repeat length that reads the associated constant `{name}` of a generic parameter (`[_; {head}::{name}]`): a generic parameter may not be used in a const operation"),
+                            );
+                            return Err(());
+                        }
+                        let base = match head.as_str() {
+                            "Self" => self.self_ty,
+                            other => self.param_ty(other).or_else(|| primitive_ty(other)),
+                        }
+                        .or_else(|| self.try_type_path(&segments[..1], *len_span).map(Ty::Adt));
+                        let Some(base) = base else {
+                            self.type_path_of(&segments[..1], *len_span);
+                            return Err(());
+                        };
+                        match self.assoc_const_len_of(base, None, name, &segments.join("::"), *len_span) {
+                            Some(value) => value as i128,
+                            None => return Err(()),
+                        }
+                    }
+                    _ => {
+                        refusal(self.diags, *len_span, "a repeat length that is not an integer literal or an associated constant");
+                        return Err(());
+                    }
                 };
-                if *count < 0 {
+                if count < 0 {
                     refusal(self.diags, *len_span, "a repeat length that is negative");
                     return Err(());
                 }
                 if !self.array_len_ok(
-                    *count as u64,
+                    count as u64,
                     busty_store::MAX_ARRAY_LEN,
                     *len_span,
                     "a repeat",
@@ -10684,7 +10927,7 @@ impl<'a> Checker<'a> {
                     );
                     return Err(());
                 }
-                (Ty::Array { elem, len: *count as u64 }, TExprKind::Repeat { value: Box::new(value), len: *count as u64 })
+                (Ty::Array { elem, len: count as u64 }, TExprKind::Repeat { value: Box::new(value), len: count as u64 })
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
@@ -12589,8 +12832,10 @@ impl Names for ExprTree {
             // A qualified path may name another module's constant; the join keeps
             // it apart from the bare names.
             ExprKind::Path { segments, .. } => out.push(segments.join("::")),
-            // A panic's message is static text: it names no name to collect.
+            // A panic's message is static text: it names no name to collect, and a
+            // qualified path names a type and an item rather than a local.
             ExprKind::Panic { .. }
+            | ExprKind::QualifiedPath { .. }
             | ExprKind::Path { .. }
             | ExprKind::Int { .. }
             | ExprKind::Float { .. }
