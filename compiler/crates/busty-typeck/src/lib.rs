@@ -32,6 +32,8 @@
 //! apply to its operands). A false acceptance corrupts a program, so a gap in the
 //! checker is never expressed as a pass.
 
+mod iter;
+
 use busty_diag::{Code, Diags};
 use busty_resolve::{ModuleId, Namespace, Resolution};
 use busty_span::{Footprint, Span};
@@ -68,11 +70,8 @@ const UNIMPLEMENTED_COMMAND_METHODS: [&str; 10] = [
     "env_clear",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 24] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 20] = [
     "is_empty",
-    "iter",
-    "iter_mut",
-    "into_iter",
     "insert",
     "remove",
     "retain",
@@ -82,7 +81,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 24] = [
     "drain",
     "split_off",
     "first",
-    "last",
     "get",
     "get_mut",
     "as_slice",
@@ -4010,7 +4008,15 @@ impl<'a> Checker<'a> {
         name_span: Span,
         args: &[ExprTree],
         span: Span,
+        expected: Option<Ty>,
     ) -> Result<TExpr, ()> {
+        // An iterator chain written at this expression is checked from the syntax
+        // down, so its closures run where the chain says rather than where they
+        // were written. A receiver that is not a chain rooted at a sequence is left
+        // to the surface below, which is what a user's own `map` reaches.
+        if let Some(call) = self.iter_chain_call(receiver, name, args, span, expected)? {
+            return Ok(call);
+        }
         // `len()` on an array or a slice is built in: the length is the array's
         // type or the slice's fat pointer, and no trait here declares it. A place
         // is read without moving it, and anything else — `(&a[1..])` — is a value
@@ -4054,6 +4060,12 @@ impl<'a> Checker<'a> {
                 false => (self.check_expr(receiver, None)?, None),
             },
         };
+        // `iter`/`into_iter` over a sequence value, and the adapters and consumers
+        // over a value this build's iterator is: a vector, or a chain bound to a
+        // name. A receiver that is none of those is left to the surface below.
+        if let Some(call) = self.iter_value_call(receiver_expr.clone(), name, args, span, expected)? {
+            return Ok(call);
+        }
         let mut receiver_ty = self.representative(receiver_expr.ty);
         // The receiver's own type is what the method is looked up on: a reference
         // receiver is the pointee's type, an applied type its template.
@@ -8397,7 +8409,7 @@ impl<'a> Checker<'a> {
             return Ok(TExpr { ty, ..call });
         }
         if let ExprKind::MethodCall { receiver, name, name_span, args } = &expr.kind {
-            let call = self.check_method_call(receiver, name, *name_span, args, span)?;
+            let call = self.check_method_call(receiver, name, *name_span, args, span, expected)?;
             let ty = self.expect(span, call.ty, expected)?;
             return Ok(TExpr { ty, ..call });
         }

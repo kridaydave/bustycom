@@ -171,6 +171,10 @@ impl Code {
     pub const DUPLICATE_DEFINITION: Code = Code("E0428");
     /// A call with the wrong number of arguments.
     pub const WRONG_ARG_COUNT: Code = Code("E0061");
+    /// A closure with the wrong number of parameters for the signature it is
+    /// handed to: `map(|x, y| …)` where `map` calls it with one item. rustc's
+    /// E0593, and its words.
+    pub const CLOSURE_WRONG_PARAMS: Code = Code("E0593");
     /// `return;` in a function whose return type is not `()`.
     pub const RETURN_STATEMENT_WITHOUT_VALUE: Code = Code("E0069");
     /// An assignment to a binding that was not declared `mut`.
