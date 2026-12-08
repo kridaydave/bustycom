@@ -14,36 +14,36 @@ leaf paths and matches `std::`/`core::`/`alloc::` paths outside them. One **refe
 | basis | value |
 |---|---|
 | crates compiled / scanned | 138 |
-| distinct std paths | 564 |
-| references | 5,978 |
-| references by root | `core::` 2,650 · `std::` 2,801 · `alloc::` 527 |
-| crates naming at least one `std::` path | 85 (46 are `core`/`alloc` only, 7 name no path at all) |
-| items used by exactly one crate / by ≥10 crates / by ≥30 | 226 / 69 / 5 |
+| distinct std paths | 590 |
+| references | 6,317 |
+| references by root | `core::` 2,855 · `std::` 2,935 · `alloc::` 527 |
+| crates naming at least one `std::` path | 86 (45 are `core`/`alloc` only, 7 name no path at all) |
+| items used by exactly one crate / by ≥10 crates / by ≥30 | 242 / 70 / 6 |
 
 ## 1. The surface, by group
 
 | group | distinct items | references | crates needing ≥1 | blueline |
 |---|---:|---:|---:|---:|
-| core traits | 150 | 1,596 | 105 | 5 items / 15 refs |
-| formatting | 25 | 1,199 | 97 | 4 items / 16 refs |
-| io/fs | 70 | 892 | 43 | 33 items / 166 refs |
-| mem/slice/str/num | 106 | 640 | 92 | 3 items / 10 refs |
-| alloc types | 25 | 533 | 56 | 0 items / 0 refs |
-| ffi | 44 | 356 | 56 | 0 items / 0 refs |
-| os | 47 | 255 | 50 | 17 items / 59 refs |
-| sync | 39 | 204 | 47 | 11 items / 21 refs |
+| core traits | 152 | 1,640 | 107 | 5 items / 15 refs |
+| formatting | 32 | 1,262 | 99 | 4 items / 16 refs |
+| io/fs | 70 | 897 | 43 | 33 items / 166 refs |
+| mem/slice/str/num | 113 | 719 | 95 | 3 items / 10 refs |
+| alloc types | 26 | 599 | 60 | 0 items / 0 refs |
+| ffi | 47 | 392 | 57 | 0 items / 0 refs |
+| os | 50 | 259 | 50 | 17 items / 59 refs |
+| sync | 39 | 228 | 48 | 11 items / 21 refs |
 | collections | 20 | 125 | 34 | 4 items / 29 refs |
 | time | 8 | 91 | 15 | 4 items / 48 refs |
-| panics & macros | 17 | 52 | 15 | 0 items / 0 refs |
+| panics & macros | 20 | 70 | 21 | 0 items / 0 refs |
 | thread | 10 | 28 | 9 | 6 items / 12 refs |
 | residual (extractor artifacts) | 3 | 7 | 4 | 0 items / 0 refs |
-| **all** | **564** | **5,978** | **138** | **87 items / 376 refs** |
+| **all** | **590** | **6,317** | **138** | **87 items / 376 refs** |
 
-Read the columns against each other. **Formatting is the widest surface** — 97 of
+Read the columns against each other. **Formatting is the widest surface** — 99 of
 138 crates name a `fmt` path, and its items lead §2 — while **`io/fs` is the deepest**,
-892 references, 166 of them blueline's own. **`alloc types`** (`Vec`,
-`Box`, `String`, `Cow`) is the part every crate gets without naming it: 56 still name it
-explicitly. **`ffi`** is `std::ffi::OsStr`/`OsString` plus `core::ptr::addr_of*`, 356
+897 references, 166 of them blueline's own. **`alloc types`** (`Vec`,
+`Box`, `String`, `Cow`) is the part every crate gets without naming it: 60 still name it
+explicitly. **`ffi`** is `std::ffi::OsStr`/`OsString` plus `core::ptr::addr_of*`, 392
 references, and blueline itself names none of it. The `residual` row is 3 keys the prefix
 table does not classify, and they are not surface: `core::State` is `miniz_oxide`'s own module, and
 bare `core`/`std` are what a `use` glob leaves behind.
@@ -55,29 +55,29 @@ crates outranks one used fifty times by one crate.
 
 | item | group | refs | crates | in blueline |
 |---|---:|---:|---:|---:|
-| `core::fmt` | formatting | 201 | 48 | — |
-| `core::fmt::Debug` | formatting | 173 | 32 | — |
-| `core::marker::PhantomData` | core traits | 155 | 33 | — |
-| `core::fmt::Result` | formatting | 158 | 29 | — |
-| `core::fmt::Formatter` | formatting | 119 | 32 | — |
+| `core::fmt` | formatting | 202 | 49 | — |
+| `core::fmt::Debug` | formatting | 187 | 35 | — |
+| `core::fmt::Result` | formatting | 166 | 33 | — |
+| `core::marker::PhantomData` | core traits | 158 | 35 | — |
+| `core::fmt::Formatter` | formatting | 131 | 36 | — |
 | `alloc::vec::Vec` | alloc types | 154 | 25 | — |
 | `std::path::Path` | io/fs | 100 | 28 | 26 |
+| `core::fmt::Display` | formatting | 103 | 25 | — |
 | `core::mem` | mem/slice/str/num | 69 | 30 | — |
-| `core::fmt::Display` | formatting | 95 | 23 | — |
 | `std::path::PathBuf` | io/fs | 92 | 24 | 24 |
 | `std::fmt` | formatting | 74 | 26 | — |
+| `std::ffi::OsStr` | ffi | 110 | 19 | — |
+| `std::error::Error` | core traits | 64 | 28 | 5 |
 | `alloc::boxed::Box` | alloc types | 98 | 20 | — |
-| `std::error::Error` | core traits | 62 | 27 | 5 |
-| `core::cmp::Ordering` | core traits | 78 | 22 | — |
-| `std::ffi::OsStr` | ffi | 107 | 18 | — |
+| `core::cmp::Ordering` | core traits | 79 | 22 | — |
 | `std::io` | io/fs | 76 | 23 | — |
+| `std::ffi::OsString` | ffi | 67 | 22 | — |
 | `alloc::string::String` | alloc types | 63 | 23 | — |
 | `core::ops::Deref` | core traits | 55 | 24 | — |
-| `std::io::Write` | io/fs | 82 | 17 | 7 |
-| `std::fmt::Display` | formatting | 76 | 17 | 7 |
+| `std::io::Write` | io/fs | 83 | 17 | 7 |
 
-The tail is long and cheap: 226 of the 564 items appear in exactly one crate, and §2's top
-ten are 22.0% of all references. A plan that ships §2's list plus the group floors has
+The tail is long and cheap: 242 of the 590 items appear in exactly one crate, and §2's top
+ten are 21.6% of all references. A plan that ships §2's list plus the group floors has
 covered most of the tree's surface; the last few hundred items cost one crate each.
 
 ## 3. The minimum set that makes blueline's own crate type-check
@@ -185,45 +185,45 @@ above it is in place*. The second is the tree's own dependency levels and needs 
 
 | stage | group | items | references | crates compilable | of 138 | cumulative items |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 | core traits | 150 | 1,596 | 13 | 9.4% | 150 |
-| 2 | alloc types | 25 | 533 | 14 | 10.1% | 175 |
-| 3 | mem/slice/str/num | 106 | 640 | 15 | 10.9% | 281 |
-| 4 | formatting | 25 | 1,199 | 33 | 23.9% | 306 |
-| 5 | collections | 20 | 125 | 45 | 32.6% | 326 |
-| 6 | ffi | 44 | 356 | 57 | 41.3% | 370 |
-| 7 | io/fs | 70 | 892 | 62 | 44.9% | 440 |
-| 8 | os | 47 | 255 | 81 | 58.7% | 487 |
-| 9 | time | 8 | 91 | 84 | 60.9% | 495 |
-| 10 | sync | 39 | 204 | 113 | 81.9% | 534 |
-| 11 | thread | 10 | 28 | 119 | 86.2% | 544 |
-| 12 | panics & macros | 17 | 52 | 134 | 97.1% | 561 |
-| 13 | residual (extractor artifacts) | 3 | 7 | 138 | 100.0% | 564 |
+| 1 | core traits | 152 | 1,640 | 13 | 9.4% | 152 |
+| 2 | alloc types | 26 | 599 | 14 | 10.1% | 178 |
+| 3 | mem/slice/str/num | 113 | 719 | 15 | 10.9% | 291 |
+| 4 | formatting | 32 | 1,262 | 33 | 23.9% | 323 |
+| 5 | collections | 20 | 125 | 43 | 31.2% | 343 |
+| 6 | ffi | 47 | 392 | 55 | 39.9% | 390 |
+| 7 | io/fs | 70 | 897 | 59 | 42.8% | 460 |
+| 8 | os | 50 | 259 | 77 | 55.8% | 510 |
+| 9 | time | 8 | 91 | 80 | 58.0% | 518 |
+| 10 | sync | 39 | 228 | 108 | 78.3% | 557 |
+| 11 | thread | 10 | 28 | 114 | 82.6% | 567 |
+| 12 | panics & macros | 20 | 70 | 134 | 97.1% | 587 |
+| 13 | residual (extractor artifacts) | 3 | 7 | 138 | 100.0% | 590 |
 
-`sync` is the hinge: 29 crates are waiting on `Atomic*`, `Mutex`, `Arc` and `OnceLock` as
-their last blocker, more than any other group. `panics & macros` looks trivial (17 items)
-and is the last real gate for 15 crates — `catch_unwind`, `panic::Location`, `assert!` and
+`sync` is the hinge: 28 crates are waiting on `Atomic*`, `Mutex`, `Arc` and `OnceLock` as
+their last blocker, more than any other group. `panics & macros` looks trivial (20 items)
+and is the last real gate for 20 crates — `catch_unwind`, `panic::Location`, `assert!` and
 `concat!`. The last stage adds no surface at all: it is the 3 artifact keys of §1.
 
 | level | crates | new items | cumulative | first crates |
 |---|---:|---:|---:|---:|
-| 0 | 55 | 294 | 294 | `adler2-2.0.1`, `anstyle-1.0.14`, `anstyle-query-1.1.5` |
-| 1 | 20 | 90 | 384 | `anstyle-parse-1.0.0`, `cc-1.4.2`, `cpufeatures-0.2.17` |
-| 2 | 14 | 35 | 419 | `anstream-1.0.0`, `block-buffer-0.10.4`, `crypto-common-0.1.7` |
-| 3 | 16 | 78 | 497 | `clap_builder-4.6.7`, `clap_derive-4.6.7`, `crossterm-0.29.0` |
-| 4 | 10 | 23 | 520 | `clap-4.6.7`, `comfy-table-7.2.2`, `enumflags2-0.7.12` |
-| 5 | 3 | 1 | 521 | `landlock-0.4.7`, `serde-1.0.229`, `zerofrom-0.1.8` |
-| 6 | 4 | 3 | 524 | `serde_json-1.0.152`, `serde_spanned-0.6.9`, `toml_datetime-0.6.11` |
-| 7 | 3 | 2 | 526 | `toml_edit-0.22.27`, `zerotrie-0.2.4`, `zerovec-0.11.6` |
-| 8 | 3 | 3 | 529 | `potential_utf-0.1.5`, `tinystr-0.8.3`, `toml-0.8.23` |
-| 9 | 2 | 0 | 529 | `icu_collections-2.2.0`, `icu_locale_core-2.2.0` |
-| 10 | 1 | 1 | 530 | `icu_provider-2.2.0` |
-| 11 | 1 | 0 | 530 | `icu_properties-2.2.0` |
-| 12 | 1 | 3 | 533 | `icu_normalizer-2.2.0` |
-| 13 | 1 | 0 | 533 | `idna_adapter-1.2.2` |
-| 14 | 1 | 0 | 533 | `idna-1.1.0` |
-| 15 | 1 | 3 | 536 | `url-2.5.9` |
-| 16 | 1 | 8 | 544 | `ureq-2.12.1` |
-| 17 | 1 | 20 | 564 | `blueline-0.4.0` |
+| 0 | 55 | 295 | 295 | `adler2-2.0.1`, `anstyle-1.0.14`, `anstyle-query-1.1.5` |
+| 1 | 20 | 94 | 389 | `anstyle-parse-1.0.0`, `cc-1.4.2`, `cpufeatures-0.2.17` |
+| 2 | 14 | 42 | 431 | `anstream-1.0.0`, `block-buffer-0.10.4`, `crypto-common-0.1.7` |
+| 3 | 16 | 84 | 515 | `clap_builder-4.6.7`, `clap_derive-4.6.7`, `crossterm-0.29.0` |
+| 4 | 10 | 22 | 537 | `clap-4.6.7`, `comfy-table-7.2.2`, `enumflags2-0.7.12` |
+| 5 | 3 | 6 | 543 | `landlock-0.4.7`, `serde-1.0.229`, `zerofrom-0.1.8` |
+| 6 | 4 | 3 | 546 | `serde_json-1.0.152`, `serde_spanned-0.6.9`, `toml_datetime-0.6.11` |
+| 7 | 3 | 3 | 549 | `toml_edit-0.22.27`, `zerotrie-0.2.4`, `zerovec-0.11.6` |
+| 8 | 3 | 6 | 555 | `potential_utf-0.1.5`, `tinystr-0.8.3`, `toml-0.8.23` |
+| 9 | 2 | 0 | 555 | `icu_collections-2.2.0`, `icu_locale_core-2.2.0` |
+| 10 | 1 | 1 | 556 | `icu_provider-2.2.0` |
+| 11 | 1 | 0 | 556 | `icu_properties-2.2.0` |
+| 12 | 1 | 3 | 559 | `icu_normalizer-2.2.0` |
+| 13 | 1 | 0 | 559 | `idna_adapter-1.2.2` |
+| 14 | 1 | 0 | 559 | `idna-1.1.0` |
+| 15 | 1 | 3 | 562 | `url-2.5.9` |
+| 16 | 1 | 8 | 570 | `ureq-2.12.1` |
+| 17 | 1 | 20 | 590 | `blueline-0.4.0` |
 
 Levels 10-17 add 35 items between them for 8 crates — `icu_provider`, `icu_properties`, `icu_normalizer`, `idna_adapter`, `idna`, `url`, `ureq`, `blueline`; that tail is where "compile the whole tree" stops being cheap per crate and stays small per item.
 
@@ -267,12 +267,14 @@ is filed under `ffi` and ships at stage 6; file it with the functions in `mem/sl
 answer changes. §1's rows and §4's ordering are a judgement built on mechanical counts.
 
 The module walk is measured against rustc itself: the compatibility census records how many `.rs`
-files each unit read, and this scan reaches 1,616 of those 1,643 files
-(98.4%), matching 118 of 138 crates exactly. The remainder is code the walk
-does not model rather than code it rejected: files a build script writes into `OUT_DIR` and a crate
-pulls in with `include!(concat!(env!("OUT_DIR"), …))`, and module trees a macro assembles: `serde_core`
-is the widest gap, 4 files of this walk against 20 rustc read. Nothing in the
-missing set is reachable by following `mod` declarations, which is what this tool does.
+files each unit read, and this scan opens 1,616 of those 1,643, matching 118
+of 138 crates exactly. The two totals are not a subset relation in either direction: 8
+crates are read wider than rustc read them, because where a build script sets a cfg this page cannot
+see (`linux_raw`, `libc`) every branch the attribute names is read, so the tightest defensible reading
+is the per-crate minimum, 1,586 files or 96.5%. The other way, `serde_core` is the widest
+gap at 4 files of this walk against 20 rustc read. What is missed is code the
+walk does not model rather than code it rejected: files a build script writes into `OUT_DIR` and a
+crate pulls in with `include!(concat!(env!("OUT_DIR"), …))`, and module trees a macro assembles.
 
 What it cannot see, in descending order of how much it hides:
 
@@ -287,7 +289,7 @@ What it cannot see, in descending order of how much it hides:
   (`clap_derive`, `displaydoc`, `document-features`, `enumflags2_derive`, `serde_derive`, `thiserror-impl`, `yoke-derive`, `zerofrom-derive`, `zerovec-derive`) and generate std-typed code that exists in no source file. `syn` does not enter a
   macro's token stream either, which is why the language census counts that volume separately.
 - **Code this platform never compiles.** Without the cfg pass the same scan yields
-  794 items and 10,208 references; with it, 564 and 5,978.
+  818 items and 18,368 references; with it, 590 and 6,317.
   blueline's own count falls from 883 references to 376. That gap is the
   cross-platform surface the manifests claim and this build never sees, and it is what a grep
   without a cfg pass prices one third too high. 0 packages ship no crate root this walk

@@ -104,12 +104,14 @@ is filed under `ffi` and ships at stage 6; file it with the functions in `mem/sl
 answer changes. §1's rows and §4's ordering are a judgement built on mechanical counts.
 
 The module walk is measured against rustc itself: the compatibility census records how many `.rs`
-files each unit read, and this scan reaches {{FILEMINE}} of those {{FILERUSTC}} files
-({{FILESHARE}}%), matching {{FILEEXACT}} of {{CRATES}} crates exactly. The remainder is code the walk
-does not model rather than code it rejected: files a build script writes into `OUT_DIR` and a crate
-pulls in with `include!(concat!(env!("OUT_DIR"), …))`, and module trees a macro assembles: `{{WORST}}`
-is the widest gap, {{WORSTMINE}} files of this walk against {{WORSTRUSTC}} rustc read. Nothing in the
-missing set is reachable by following `mod` declarations, which is what this tool does.
+files each unit read, and this scan opens {{FILEMINE}} of those {{FILERUSTC}}, matching {{FILEEXACT}}
+of {{CRATES}} crates exactly. The two totals are not a subset relation in either direction: {{OVER}}
+crates are read wider than rustc read them, because where a build script sets a cfg this page cannot
+see (`linux_raw`, `libc`) every branch the attribute names is read, so the tightest defensible reading
+is the per-crate minimum, {{FILEMIN}} files or {{FILEMINPCT}}%. The other way, `{{WORST}}` is the widest
+gap at {{WORSTMINE}} files of this walk against {{WORSTRUSTC}} rustc read. What is missed is code the
+walk does not model rather than code it rejected: files a build script writes into `OUT_DIR` and a
+crate pulls in with `include!(concat!(env!("OUT_DIR"), …))`, and module trees a macro assembles.
 
 What it cannot see, in descending order of how much it hides:
 

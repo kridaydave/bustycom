@@ -30,6 +30,7 @@ GROUPS = {
                     "core::hash", "std::error", "core::error", "std::ascii", "core::ascii",
                     "std::str::FromStr", "core::str::FromStr", "std::any", "core::any"),
     "panics & macros": ("std::panic", "core::panic", "std::unwind", "std::unreachable",
+                        "core::unreachable", "std::compile_error", "core::compile_error",
                         "std::todo", "std::unimplemented", "std::assert", "std::debug_assert",
                         "core::assert", "core::debug_assert", "core::concat", "core::stringify",
                         "std::stringify", "std::dbg", "std::cfg", "std::matches", "core::matches",
@@ -315,6 +316,7 @@ def summarise(counts, census, lock, unfiltered=None):
         theirs[alias[k]] = art.get("files", 0)
     worst = max(theirs, key=lambda k: theirs[k] - mine.get(k, 0))
     flat["files_vs_rustc_over"] = sum(1 for k in theirs if mine.get(k, 0) > theirs[k])
+    flat["files_vs_rustc_min"] = sum(min(mine.get(k, 0), theirs[k]) for k in theirs)
     flat["files_vs_rustc"] = {
         "mine": sum(mine.values()),
         "rustc": sum(theirs.values()),
@@ -431,6 +433,9 @@ def render(A, template):
         "{{FILEMINE}}": f"{A['files_vs_rustc']['mine']:,}",
         "{{FILERUSTC}}": f"{A['files_vs_rustc']['rustc']:,}",
         "{{OVER}}": A["files_vs_rustc_over"],
+        "{{FILEMIN}}": f"{A['files_vs_rustc_min']:,}",
+        "{{FILEMINPCT}}": round(100.0 * A["files_vs_rustc_min"] /
+                                max(1, A["files_vs_rustc"]["rustc"]), 1),
         "{{NOPATHS}}": sum(1 for its in crate_items.values() if not its),
         "{{RINGLINES}}": f"{A['ring_lines']:,}",
         "{{CTOOLCOUNT}}": len(A["cctool"]),

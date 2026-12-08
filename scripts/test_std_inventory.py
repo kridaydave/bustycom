@@ -206,14 +206,33 @@ class Extractor(unittest.TestCase):
         out, _ = self.scan({"src/lib.rs": (
             '#[cfg(not(any(target_os = "windows", target_os = "macos")))]\n'
             'mod keep { pub fn a() { let _ = std::fs::read("x"); } }\n'
-            '#[cfg(any(target_os = "windows", target_os = "macos"))]\n'
+            '#[cfg(not(all(unix, any(target_os = "windows", target_os = "linux"))))]\n'
             'mod drop { pub fn b() { let _ = std::fs::write("x", b""); } }\n')})
         self.assertEqual(sorted(out["items"]), ["std::fs::read"])
+
+    def test_a_cfg_attr_route_reads_every_undecidable_branch(self):
+        # a build script's own cfg (neither true nor false here) must not lose the
+        # module: the attribute span bounds the match, and both branches are read.
+        out, _ = self.scan({
+            "src/lib.rs": ('#[cfg_attr(linux_raw, path = "raw/backend.rs")]\n'
+                           '#[cfg_attr(libc, path = "libc/backend.rs")]\n'
+                           'mod backend;\n'),
+            "src/raw/backend.rs": "pub fn a() { let _ = std::fs::File::open(\"x\"); }\n",
+            "src/libc/backend.rs": "pub fn b() { let _ = std::fs::read(\"y\"); }\n",
+        })
+        self.assertEqual(out["files"], 3)
+        self.assertEqual(sorted(out["items"]), ["std::fs::File", "std::fs::read"])
 
     def test_nested_use_trees_expand(self):
         out, _ = self.scan({"src/lib.rs": "use core::fmt::{self, Debug, Formatter};\n"})
         self.assertEqual(sorted(out["imports"]),
                          ["core::fmt", "core::fmt::Debug", "core::fmt::Formatter"])
+
+    def test_a_fully_qualified_path_is_the_same_item(self):
+        out, _ = self.scan({"src/lib.rs":
+                            "pub fn f(v: Vec<u8>) -> Vec<u8> { let _ = ::std::vec::Vec::new();\n"
+                            "    let _ = std::vec::Vec::new(); v }\n"})
+        self.assertEqual(out["items"], {"std::vec::Vec": 2})
 
     def test_glob_counts_as_its_module(self):
         out, _ = self.scan({"src/lib.rs": "use std::net::*;\n"})

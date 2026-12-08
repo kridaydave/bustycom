@@ -41,7 +41,7 @@ import time
 SKIP_DIRS = {"tests", "examples", "benches", "fuzz", "target", "scripts"}
 ROOTS = ("src/lib.rs", "src/main.rs", "lib.rs", "main.rs", "build.rs")
 
-PATH_RE = re.compile(r"(?<![\w:])(std|core|alloc)::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+PATH_RE = re.compile(r"(?<![\w:])(?:::)?(std|core|alloc)::[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
 USE_HEAD = re.compile(r"(?:^|[;{}\]\n])\s*(?:pub(?:\([^)]*\))?\s+)?use\s")
 MOD_RE = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 PATH_ATTR_SHAPE = re.compile(r"#\[\s*path\s*=\s*")
@@ -343,7 +343,7 @@ def scan_unit(code):
                 k = item_key(leaf)
                 imports[k] = imports.get(k, 0) + 1
     for m in PATH_RE.finditer(_without_uses(code)):
-        k = item_key(m.group(0))
+        k = item_key(m.group(0).lstrip(":"))
         items[k] = items.get(k, 0) + 1
     names = {}
     for name, pat in NAME_PATS:

@@ -80,6 +80,7 @@ digest.
 
 `scripts/test_std_inventory.py` runs in the `compat` job. It pins the ways this census went quietly
 wrong before review — a cfg predicate with a string value, a nested `use` tree, a glob import, a file
-behind a cfg'd-out `mod`, and a `#[path]`-routed module — and the gates that must fail: an edited
+behind a cfg'd-out `mod`, a `#[path]`-routed module, an undecidable `#[cfg_attr(path = …)]` route,
+and a fully-qualified `::std::` path — and the gates that must fail: an edited
 published number, `--check` without a report, a report without the unfiltered pass, and an inventory
 with no crate in the census.
