@@ -1317,6 +1317,10 @@ struct Checker<'a> {
     /// in one of them is the standard library's, which is what tells a rule about
     /// `core::mem::take` apart from a crate's own function of that name.
     prelude: Vec<busty_span::FileId>,
+    /// The trait whose `impl` this body was written in, when it was: `Self::Item`
+    /// is that trait's associated type, and two traits declaring the same name must
+    /// not make the enclosing block's own body ambiguous.
+    owner_trait: Option<DefId>,
     /// Whose generic parameters a written type resolves against: this body's own
     /// item, or — for a closure body — the item the closure was written in. A shim
     /// has no parameters of its own, and `let y: T = t;` inside a closure written in
@@ -1769,6 +1773,7 @@ impl<'a> Checker<'a> {
         self_ty: Option<Ty>,
         prelude: Vec<busty_span::FileId>,
     ) -> Self {
+        let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
         Checker {
             store,
             res,
@@ -1779,6 +1784,7 @@ impl<'a> Checker<'a> {
             subst,
             self_ty,
             owner,
+            owner_trait,
             param_owner: owner,
             prelude,
             written_params: Vec::new(),
@@ -1918,10 +1924,88 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Bind an unsettled argument from a projection it appears in: the impl whose
+    /// binding for the projection's name is the type on the other side names the
+    /// argument, and exactly one such impl is what makes the inference sound.
+    fn infer_through_projection(&mut self, projection: Ty, concrete: Ty) -> Option<Ty> {
+        let (id, reference) = match projection {
+            Ty::Assoc(id) => (id, None),
+            Ty::AssocRef { assoc, mutable } => (assoc, Some(mutable)),
+            _ => return None,
+        };
+        let row = self.res.projection_row(id)?;
+        let Ty::GenVar(var) = self.representative(row.self_ty) else { return None };
+        if self.generic.get(var as usize).and_then(|(bound, _)| *bound).is_some() {
+            return None;
+        }
+        let concrete = self.representative(concrete);
+        if !self.res.is_closed(concrete) {
+            return None;
+        }
+        let binding = match reference {
+            None => concrete,
+            Some(mutable) => match concrete {
+                Ty::Ref { def, mutable: found } if found == mutable => Ty::Adt(def),
+                Ty::AppRef { app, mutable: found } if found == mutable => Ty::App(app),
+                Ty::PrimRef { elem, mutable: found } if found == mutable => elem.ty(),
+                _ => return None,
+            },
+        };
+        let name = self.store.get_str(row.name)?.to_owned();
+        let mut sources = self.res.assoc_sources(row.trait_def, &name, binding);
+        if sources.len() != 1 {
+            return None;
+        }
+        let source = sources.pop()?;
+        self.generic.get_mut(var as usize)?.0 = Some(source);
+        Some(self.projection(projection))
+    }
+
+    /// An associated type with its self type settled: `T::Buffer` under `T = u8`
+    /// is the type `u8`'s impl binds, which is what makes the second parameter of
+    /// `fn twice<T: Sealed>(x: T, b: &mut T::Buffer)` read as `&mut Count` once
+    /// the first argument has settled `T`. A projection whose self type is still
+    /// open stays one, and the body's finalisation refuses it rather than letting
+    /// a type with no layout reach MIR.
+    fn projection(&mut self, ty: Ty) -> Ty {
+        let (id, reference) = match ty {
+            Ty::Assoc(id) => (id, None),
+            Ty::AssocRef { assoc, mutable } => (assoc, Some(mutable)),
+            _ => return ty,
+        };
+        let Some(row) = self.res.projection_row(id) else { return ty };
+        let self_ty = self.representative(row.self_ty);
+        if !self.res.is_closed(self_ty) {
+            return ty;
+        }
+        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+        let Some(resolved) = self.res.assoc_unique(&mut *self.store, self_ty, row.trait_def, &name) else {
+            return ty;
+        };
+        match reference {
+            None => resolved,
+            Some(mutable) => match resolved {
+                Ty::Adt(def) => Ty::Ref { def, mutable },
+                Ty::App(app) => Ty::AppRef { app, mutable },
+                Ty::Assoc(id) => Ty::AssocRef { assoc: id, mutable },
+                // `type Buffer = i64` with a `&mut T::Buffer` parameter: the
+                // reference is to the number the binding named, which is what
+                // `&u8` is everywhere else. Any other binding is a type no
+                // reference here points at, and the projection stays for the
+                // finalisation to refuse by name.
+                other => match ElemTy::of(other) {
+                    Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                    _ => ty,
+                },
+            },
+        }
+    }
+
     /// Unify two types, returning the type they agree on. `None` is a mismatch,
     /// and the caller reports it where it knows what it expected.
     fn unify(&mut self, a: Ty, b: Ty) -> Option<Ty> {
-        let a = self.representative(a);
+        let a = self.projection(self.representative(a));
+        let b = self.projection(self.representative(b));
         let b = self.representative(b);
         // Two names for one type agree, and saying so is what keeps a variable from
         // being bound to itself: a chain that leads back to its own start would
@@ -1929,6 +2013,17 @@ impl<'a> Checker<'a> {
         // || probe();` unifies the creator's slot with the call's own argument).
         if a == b {
             return Some(a);
+        }
+        // A projection over an argument that is not settled yet, meeting a
+        // concrete type: the impl that binds that type is what settles the
+        // argument. `fn get<T: Sealed>(b: &mut T::Buffer, v: T)` called with the
+        // borrow first is the shape — rustc infers `T` from the binding, and so
+        // does this, through the one impl whose binding is the type it met.
+        if let Some(joined) = self.infer_through_projection(a, b) {
+            return Some(joined);
+        }
+        if let Some(joined) = self.infer_through_projection(b, a) {
+            return Some(joined);
         }
         match (a, b) {
             // A diverging expression takes any type: that is what lets
@@ -2455,8 +2550,91 @@ impl<'a> Checker<'a> {
         self.res.layout(def).and_then(|layout| layout.llvm_index(variant, field))
     }
 
-    /// The type a generic parameter of the *body's own item* stands for under
-    /// this instantiation.
+    /// Whether a path's first segment puts it in associated-type position: `Self`
+    /// or a type parameter of the item this body belongs to.
+    fn assoc_base(&self, base: &str) -> bool {
+        base == "Self" && self.self_ty.is_some()
+            || self.res.params(self.param_owner).iter().any(|param| param.name == base)
+    }
+
+    /// The type an associated type names in a body: the binding the self type's
+    /// `impl` gives it. Ambiguity is rustc's `E0221` and an absent binding its
+    /// `E0220`, because the two are different mistakes.
+    fn assoc_type_in(&mut self, base: &str, name: &str, span: Span) -> Option<Ty> {
+        let self_ty = match base {
+            "Self" => self.self_ty?,
+            other => self.param_ty(other)?,
+        };
+        // The enclosing impl's own trait decides first — and the trait that
+        // *declares* the name, which a supertrait may be: `impl Encode for u8` with
+        // `Encode: Sealed` binds nothing, and `Self::Buffer` is `Sealed`'s.
+        if let Some(owner) = self.owner_trait {
+            if let Some(trait_def) = self.res.assoc_declaring(owner, name) {
+                return self.assoc_binding_in(self_ty, trait_def, name, span);
+            }
+        }
+        let self_ty = self.projection(self_ty);
+        if !self.res.is_closed(self_ty) {
+            refusal(
+                self.diags,
+                span,
+                &format!("the associated type `{name}` of a type the instantiation does not settle"),
+            );
+            return None;
+        }
+        // No enclosing trait declares it, so any trait's binding answers: two
+        // different ones make the name ambiguous, which is rustc's `E0223`.
+        let mut found = self.res.assoc_bindings(&mut *self.store, self_ty, None, name);
+        match found.len() {
+            1 => found.pop(),
+            0 => {
+                self.diags.error(
+                    Code::ASSOC_TYPE_NOT_FOUND,
+                    span,
+                    format!("associated type `{name}` not found for `{}`", self.shown(self_ty)),
+                );
+                None
+            }
+            _ => {
+                self.diags.error(
+                    Code::ASSOC_TYPE_AMBIGUOUS,
+                    span,
+                    format!("ambiguous associated type `{name}` for `{}`: more than one trait declares it", self.shown(self_ty)),
+                );
+                None
+            }
+        }
+    }
+
+    /// The binding a trait gives `name` for `self_ty`, read from the impl that
+    /// answers. The one place a projection becomes a real type in a body.
+    fn assoc_binding_in(&mut self, self_ty: Ty, trait_def: DefId, name: &str, span: Span) -> Option<Ty> {
+        let self_ty = self.projection(self_ty);
+        if !self.res.is_closed(self_ty) {
+            refusal(
+                self.diags,
+                span,
+                &format!("the associated type `{name}` of a type the instantiation does not settle"),
+            );
+            return None;
+        }
+        match self.res.assoc_unique(&mut *self.store, self_ty, trait_def, name) {
+            Some(ty) => Some(ty),
+            None => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the trait bound `{}: {}` is not satisfied: the associated type `{name}` has no binding without it",
+                        self.shown(self_ty),
+                        self.res.trait_name(self.store, trait_def)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     fn param_ty(&self, name: &str) -> Option<Ty> {
         let index = self.res.params(self.param_owner).iter().position(|param| param.name == name)?;
         self.subst.get(index).copied()
@@ -2894,6 +3072,26 @@ impl<'a> Checker<'a> {
                     None
                 }
             },
+            // `Self::Item` and `T::Item` in a body: an associated type. The
+            // instantiation is known here — a body is checked as the clone it is —
+            // so the binding is read rather than left as a projection.
+            TySrc::Path(segments) if segments.len() == 2 && self.assoc_base(&segments[0]) => {
+                self.assoc_type_in(&segments[0], &segments[1], span)
+            }
+            // `<T as Trait>::Item`: the trait is written, and the instantiation is
+            // known here, so the binding is read rather than projected.
+            TySrc::Qualified { self_ty: inner, trait_path, name } => {
+                let base = self.ty_of(inner, span)?;
+                let Some(trait_def) = self.res.trait_path(self.store, self.module, &trait_path.join("::")) else {
+                    self.diags.error(
+                        Code::TRAIT_NOT_FOUND,
+                        span,
+                        format!("cannot find trait `{}` in this scope", trait_path.join("::")),
+                    );
+                    return None;
+                };
+                self.assoc_binding_in(base, trait_def, name, span)
+            }
             TySrc::Path(segments) => match self.type_path_of(segments, span) {
                 Some(def) => Some(Ty::Adt(def)),
                 None => None,
@@ -4191,6 +4389,7 @@ impl<'a> Checker<'a> {
             hints.push(hint);
         }
         let checked = self.check_args(&shape, args, span, &hints)?;
+        shape.ret = self.projection(shape.ret);
         Ok((shape, checked, inst))
     }
 
@@ -4219,6 +4418,10 @@ impl<'a> Checker<'a> {
         }
         let mut checked = Vec::with_capacity(args.len());
         for (index, (arg, param)) in args.iter().zip(sig.params.iter().copied()).enumerate() {
+            // An earlier argument may have settled the parameter an associated type
+            // is written over (`&mut T::Buffer`), so the expected type is read again
+            // here rather than from the signature the call was built with.
+            let param = self.projection(param);
             // A closure written as the argument to a `Fn(..)`-bounded parameter is
             // checked against that bound, which is where its parameter types and
             // its return type come from.
@@ -7110,6 +7313,7 @@ impl<'a> Checker<'a> {
             self_ty: self.self_ty,
             owner: shim,
             prelude: self.prelude.clone(),
+            owner_trait: self.owner_trait,
             param_owner: self.param_owner,
             written_params: written.clone(),
             generic: outer_generic,
@@ -11441,7 +11645,46 @@ impl Finalize<'_> {
                     _ => ty,
                 }
             }
+            // `T::Item` settles once `T` has: an associated type reaches the type
+            // its `impl` binds, and a body finalised with one still open would hand
+            // MIR a type with no layout.
+            Ty::Assoc(id) => self.settle_assoc(id, None, ty),
+            Ty::AssocRef { assoc, mutable } => self.settle_assoc(assoc, Some(mutable), ty),
             other => other,
+        }
+    }
+
+    /// One associated type after inference. `fallback` is returned when the
+    /// projection cannot be settled at all; that case has already been refused.
+    fn settle_assoc(&mut self, id: u32, reference: Option<bool>, fallback: Ty) -> Ty {
+        let Some(row) = self.res.projection_row(id) else { return fallback };
+        let self_ty = self.resolve(row.self_ty);
+        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+        let binding = if self.res.is_closed(self_ty) {
+            self.res.assoc_unique(self.store, self_ty, row.trait_def, &name)
+        } else {
+            None
+        };
+        let Some(binding) = binding else {
+            if self.ok {
+                let what = match reference {
+                    Some(_) => format!("a reference to the associated type `{name}` (a reference here is to a struct, an enum or a number)"),
+                    None => format!("the associated type `{name}`, which this instantiation does not settle"),
+                };
+                refusal(self.diags, self.span, &what);
+                self.ok = false;
+            }
+            return fallback;
+        };
+        let binding = self.resolve(binding);
+        match (reference, binding) {
+            (None, binding) => binding,
+            (Some(mutable), Ty::Adt(def)) => Ty::Ref { def, mutable },
+            (Some(mutable), Ty::App(app)) => Ty::AppRef { app, mutable },
+            (Some(mutable), other) => match ElemTy::of(other) {
+                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                _ => other,
+            },
         }
     }
 

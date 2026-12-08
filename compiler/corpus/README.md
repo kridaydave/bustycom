@@ -643,6 +643,85 @@ because they are runtime behaviour this layer deliberately does not implement:
   *function* over values, not a recursive *type*: a list or a tree needs `Box` or a
   lifetime-annotated `&`, and both sit above this layer.
 
+- **Traits, associated types, and what a generic body promises.** A trait declares
+  `type Buffer;` with bounds (`type Buffer: Show + 'static;`), an impl binds it
+  (`type Buffer = Buf;`), and a use is `Self::Buffer`, `T::Buffer` or the qualified
+  `<T as Sealed>::Buffer`. An impl owes a binding for each type its trait declares
+  (`E0046`), may bind none it does not (`E0437`), an unknown projection is `E0220`,
+  two bounds declaring one name is `E0221`, and a binding that does not satisfy the
+  declaration's bound is `E0277`. A supertrait is an obligation on the impl
+  (`E0277`), and `T: Sub` reaches `Super`'s associated type through it, which is
+  what makes the sealed pattern — `trait Sealed: Copy { type Buffer; }` behind a
+  private module, `trait Integer: private::Sealed` in front — writable. Those
+  obligations are checked once the whole crate is read, so the `impl` that answers
+  one may be written above or below the impl that owes it — unless the block that
+  owes it binds nothing of its own and *names* a type from another impl's binding,
+  which is the order refused below. Six divergences follow.
+  - **A generic body is checked at each instantiation, not at its definition**, so
+    `T::Buffer` there is the type the instantiation's impl binds. A body that is
+    only ever instantiated with a type whose binding supports the operation
+    compiles here where rustc refuses the body against the opaque projection —
+    exactly the rule this build already applies to every other operation on a
+    parameter (`fn plus<T>(x: T) -> i64 { x + 1 }` compiles here too, and rustc's
+    `E0369` is what the corpus does not exercise). A body is compiled, and
+    measured against rustc's bytes, only for the instantiations a program uses.
+  - **`Copy`, `Send`, `Sync`, `Sized` and `Unpin` are accepted as bounds and not
+    checked**, on a parameter, on an associated type and after a trait's colon.
+    They are markers rustc's compiler decides from a type's shape and this build has
+    no `Copy` trait to consult; refusing them would refuse `trait Sealed: Copy` and
+    every generic item a published crate writes. What a `Copy` bound promises is
+    enforced where it is testable here — a body that copies a value which owns
+    something is refused by the move rules at the instantiation. A marker is read
+    in two places, and nowhere else: coherence, where the name is recorded on the
+    parameter and decides two impls for a subject that is the parameter itself, and
+    the candidate query that a method call and an associated-type binding run
+    through (`bounds_hold`). `Copy` is answered from the crate's own `impl Copy`
+    blocks and `#[derive(Copy)]`, which is rustc's question, so
+    `impl<T: Copy> Show for T` beside `impl Show for A` is accepted when `A`
+    declares no `Copy` and is `E0119` when it does — the same verdict rustc gives
+    (`conformance/corpus/items/assoc_type_marker_plain_type.rs`,
+    `conformance/corpus/errors/assoc_type_marker_derived_conflict.rs`). A marker
+    that meets *another* impl's parameter is a conflict rather than a distinction:
+    nothing here proves the type that parameter stands for is not one the marker
+    admits, so `impl<A, B: Copy> Show for Pair<A, B>` beside `impl<X> Show for
+    Pair<X, X>` is `E0119` in both compilers.
+  - **`'static` on an associated type is checked, not assumed.** The check walks the
+    binding's fields for a reference, and stops only at a type that contains itself.
+    A struct holding one is `E0277` on the binding; a binding that *is* a reference
+    is refused by name (`conformance/corpus/items/assoc_type_static_refused.rs`),
+    including `&'static i64`, which keeps the promise rustc reads but is a lifetime
+    this build cannot name; and a binding that is a parameter is `E0277` here
+    (rustc's `E0310`), because what the argument carries is not in the template the
+    walk reads. A `struct S { r: &i64 }` is itself accepted here (rustc's
+    `E0106`), which is why the bound cannot be waved through.
+  - **An impl's associated types are read where the block is read.** `impl
+    private::Sealed for u8 { type Buffer = Buf; }` may be written above or below the
+    `impl Encode for u8` whose method signature names `Self::Buffer`, but an impl
+    that *binds nothing* names a type from another impl, and that one has to be
+    written first: `conformance/corpus/items/assoc_type_binding_later.rs` is the
+    order this build refuses by name (`BUSTY002`), where rustc accepts either.
+    `Self::Buffer` reads the trait the block implements and its supertraits first,
+    so a type that implements two traits declaring one name is ambiguous only when
+    the block's own chain is (`conformance/corpus/items/assoc_type_self_signature.rs`).
+  - Generic associated types (`type Buffer<T>;`,
+    `conformance/corpus/items/assoc_type_gat.rs`), associated-type defaults
+    (`type Buffer = i64;`, which rustc refuses as unstable) and an associated type
+    in an inherent `impl` are refused by name (`BUSTY002`). So is a **field whose
+    type is an associated type** (`struct Holder<T: Sealed> { b: T::Buffer }`,
+    `conformance/corpus/items/assoc_type_field.rs`): its layout exists only at an
+    instantiation and this build reads a template's field types once.
+  - **A supertrait has to be a trait.** `trait Sealed: Copy` is accepted because a
+    marker is; `trait Sealed: private::Sealed` resolves; `trait Sealed: Send + Sync +
+    'static` is refused by name (`BUSTY002`), because `'static` in the supertrait
+    position is a lifetime bound and this build has no lifetimes, where rustc accepts
+    it.
+  - A bound on an associated type resolves a trait by path, so `type Buffer:
+    private::Show;` works. A marker is read by name: bare (`T: Copy`) and by its
+    `std::marker` or `core::marker` path, matched as written: a name a `use`
+    introduces is not followed, so `use std::marker::Copy as C; T: C` and
+    `use core::marker; fn f<T: marker::Copy>()` are both `E0405`, where rustc
+    accepts them.
+
 - **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
   `name/mod.rs` beside the file that declares it (the crate root's own directory,
   any module file's stem directory), and `use`, `crate::`, `super::` and `self::`

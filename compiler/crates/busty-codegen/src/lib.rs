@@ -182,7 +182,17 @@ impl<'a> CodegenItem<'a> {
             // every one of them with the instantiation it names, and reaching
             // codegen with one is this compiler's own bug.
             Ty::IntVar(_) | Ty::FloatVar(_) => "i32".to_owned(),
-            Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => "i32".to_owned(),
+            // So would a projection: an associated type is normalised where its
+            // self type becomes concrete, and one reaching codegen is this
+            // compiler's own bug for the same reason a parameter is.
+            Ty::Param(_)
+            | Ty::GenVar(_)
+            | Ty::App(_)
+            | Ty::AppRef { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::Assoc(_)
+            | Ty::AssocRef { .. } => "i32".to_owned(),
         }
     }
 
@@ -277,7 +287,7 @@ impl<'a> CodegenItem<'a> {
 }
 
 /// Whether a type is one monomorphisation was supposed to have replaced.
-fn is_open(ty: Ty) -> bool {
+fn is_open(ty: Ty, pointees: &[Ty]) -> bool {
     match ty {
         Ty::Param(_)
         | Ty::ParamRef { .. }
@@ -286,10 +296,21 @@ fn is_open(ty: Ty) -> bool {
         | Ty::GenVar(_)
         | Ty::GenRef { .. }
         | Ty::IntVar(_)
-        | Ty::FloatVar(_) => true,
+        | Ty::FloatVar(_)
+        // An associated type is replaced by the binding an `impl` gave it, at the
+        // instantiation that makes its self type concrete. One still here is a
+        // projection nothing settled, and `llvm`'s fallback for an open type would
+        // emit `i32` for it rather than say so.
+        | Ty::Assoc(_)
+        | Ty::AssocRef { .. } => true,
         // An array whose element the checker left open has no length-by-element
         // to emit: it would be an `[4 x i32]` the array's own type never named.
         Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => elem.is_open(),
+        // A `Box` or an address of an open pointee is a word pointing at a type
+        // nothing replaced: the pointee is what has to be settled, not the word.
+        Ty::Box(pointee) | Ty::Ptr(pointee) => pointees
+            .get(pointee as usize)
+            .is_some_and(|target| is_open(*target, pointees)),
         _ => false,
     }
 }
@@ -621,7 +642,7 @@ impl LlvmBackend {
         // here rather than emitted as the `i32` the type-name fallback would give:
         // a wrong type is a wrong program, and a listener is worth more than it.
         for ty in &item.mir.locals {
-            if is_open(*ty) {
+            if is_open(*ty, item.pointees) {
                 return Err(format!("a body reached codegen with the open type `{}`, which no instantiation replaced", ty.name()));
             }
         }
