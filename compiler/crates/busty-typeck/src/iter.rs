@@ -262,7 +262,7 @@ impl<'a> Checker<'a> {
     /// A chain read from the syntax down. `None` when the receiver is not a chain
     /// this build reads as one — the caller's cue to try the ordinary surface.
     fn chain_of(&mut self, prelude: &mut Vec<TStmt>, expr: &ExprTree) -> Result<Option<Chain>, ()> {
-        let ExprKind::MethodCall { receiver, name, name_span: span, args } = &expr.kind else { return Ok(None) };
+        let ExprKind::MethodCall { receiver, name, name_span: span, args, .. } = &expr.kind else { return Ok(None) };
         match name.as_str() {
             "iter" | "into_iter" => {
                 self.iter_source_args(name, args, *span)?;

@@ -128,6 +128,22 @@ different surface. None of those is exercised here. The divergences that *are* n
 - **A generic function used as a value is refused** (`BUSTY002`): one address cannot
   stand for every instantiation, and the value has no type arguments to say which.
 
+## What the generic layer does not do
+
+- **A method's own parameters are settled by its arguments or written at the call.**
+  `buffer.format(7u8)` settles `I` from the argument and asks `u8: Integer` of it;
+  `buffer.format::<u8>(7u8)` writes the parameter instead, and a written list of
+  the wrong arity is `E0107`. The instantiation is per call — `format(7u8)` and
+  `format(9u64)` are two instantiations with two bodies — and an associated
+  constant read through the parameter (`I::MAX_STR_LEN`) is that instantiation's.
+  A `where` clause is still refused by name, so a bound has to sit in the
+  parameter list (`fn pair<U: Size>(…)`), not beside it.
+- **A prelude type declared without a layout is refused by name.** `MaybeUninit`
+  is declared by the synthesised prelude but carries no layout row, so a field of
+  it is `BUSTY001 … it is declared without a layout this build can build` rather
+  than an anonymous "a generic item". That is itoa's `bytes:
+  [MaybeUninit<u8>; 40]` field, and the refusal names the type that is missing.
+
 ## What the arithmetic and data layer does not do
 
 - **128-bit integers are first-class, and their trait surface is not.** `u128` and

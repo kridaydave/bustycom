@@ -865,9 +865,14 @@ expansions wrote, which is why the collision refuses. Both shapes are named in
 `conformance/README.md`.
 
 **Generics and traits** are inside that list as of this layer: generic parameters
-on items and impls with bounds in the parameter list, `trait` declarations, trait
-impls and dispatch by receiver with inherent methods first, associated functions
-and constants, and `Self`. A generic item is checked once per concrete argument
+on items, impls *and methods* with bounds in the parameter list, `trait`
+declarations, trait impls and dispatch by receiver with inherent methods first,
+associated functions and constants, and `Self`. A method's own parameters take
+the positions after its impl's — `impl Buffer { fn format<I: Integer>(…) }` is
+`<Buffer, I>` — so they are settled from the arguments at each call (or named by a
+turbofish), the bound is asked of what they settled to, and an associated constant
+read through the parameter (`I::MAX_STR_LEN`) is the instantiation's. A generic
+item is checked once per concrete argument
 tuple (an instantiation is a def, see above). A bound is an obligation at every
 place one can be written — a call site, an instantiation of a declaration that
 carries it, an impl header — and is rustc's `E0277` at each. Coherence asks the
