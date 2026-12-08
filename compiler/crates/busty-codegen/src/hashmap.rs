@@ -10,6 +10,12 @@
 //! Nothing here decides whether a key is hashable: the type checker refused a key
 //! without a width before a body reached this layer, so a `Ty` that is not a
 //! scalar or a `&str` here is this compiler's own defect rather than a program's.
+//!
+//! Two facts about the runtime's ABI are stated here rather than discovered: this
+//! build targets LP64 (x86-64 Linux), so a C `size_t` is an `i64` and a slot index
+//! is one, and an `Entry<K, V>` is a pointer and then the key, which puts the key
+//! at the pointer's width rounded up to the key's own alignment — 8 for every key
+//! this build admits.
 
 use busty_mir::{Local, Operand};
 use busty_store::{BuiltinKind, Intrinsic, Ty};
@@ -190,7 +196,11 @@ pub fn emit(
             let (key_ptr, _) = address_of(item, &args[1], temps, ir)?;
             let (value_ptr, _) = address_of(item, &args[2], temps, ir)?;
             let replaced = temps.next();
+            // A miss writes nothing into the payload slot, so it starts zeroed: the
+            // option's tag is what says whether the value is there, and a load of
+            // an `undef` beside a false tag is a value no branch reads.
             let old = temps.slot(&item.llvm(value));
+            ir.push_str(&format!("  store {} zeroinitializer, ptr %{old}\n", item.llvm(value)));
             ir.push_str(&format!(
                 "  %{replaced} = call i32 @busty_map_insert(ptr noundef %{block}, ptr noundef {key_ptr}, ptr noundef {value_ptr}, ptr noundef %{old})\n"
             ));
@@ -208,6 +218,7 @@ pub fn emit(
             // The runtime writes the removed value into a slot of its own: `remove`
             // has no value to pass in, only one to hand back.
             let payload = temps.slot(&item.llvm(value));
+            ir.push_str(&format!("  store {} zeroinitializer, ptr %{payload}\n", item.llvm(value)));
             ir.push_str(&format!(
                 "  %{replaced} = call i32 @busty_map_remove(ptr noundef %{block}, ptr noundef {key_ptr}, ptr noundef %{payload})\n"
             ));

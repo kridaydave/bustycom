@@ -97,4 +97,21 @@ fn main() {
         k = k + 1;
     }
     println!("{}", numbers.len());
+    // Every lookup after the removals walks the tombstones those removals left, so a
+    // table that lost an entry to one shows here rather than in a length.
+    let mut survivors = 0;
+    let mut removed_still_there = 0;
+    let zero2: i64 = 0;
+    let mut j: i64 = 0;
+    while j < 200 {
+        if j % 3 == 0 {
+            if numbers.contains_key(&j) {
+                removed_still_there = removed_still_there + 1;
+            }
+        } else {
+            survivors = survivors + *numbers.get(&j).unwrap_or(&zero2);
+        }
+        j = j + 1;
+    }
+    println!("{} {}", removed_still_there, survivors);
 }

@@ -322,9 +322,16 @@ cannot express them, because `Vec<T>` and `Option<&T>` both refuse a *parameter*
   addressing with linear probing, a byte of state per slot, a load factor of three
   quarters counting tombstones, and FNV-1a over the key's bytes — the value's own
   width for a scalar, the string's content for a `&str`. The driver compiles it
-  with the `cc` the link step already requires and links it into a program that
-  names a map, and only such a program pays that `cc`. The algorithm is unit-tested
-  on its own (`cc -DBUSTY_MAP_TEST hashmap_runtime.c`): a thousand inserts, an
+  with the `cc` the link step already requires and links it into **every** binary
+  — not only one that names a map, because a library crate that uses one archives
+  calls the final link cannot see through an archive's symbol table. Measured on
+  the device under load, one `cc -c -O2 -fPIC` of it is 0.20–0.23 s per binary
+  link; a library link is an `ar` and pays nothing. A build that links this
+  compiler's objects itself — `--emit=obj`, or an rlib carried somewhere else —
+  has to link `hashmap_runtime.c` beside them: the runtime's definitions are not in
+  any object this compiler emits. The algorithm is unit-tested
+  on its own (`cc -DBUSTY_MAP_TEST hashmap_runtime.c`, run as a gate by
+  `crates/busty-driver/tests/hashmap_runtime.rs`): a thousand inserts, an
   overwrite returning the value it replaced, five hundred removals with tombstone
   reuse, re-inserts, an order-independent iteration sum, `probe`/`put_at`, and
   `&str` keys matched by content.

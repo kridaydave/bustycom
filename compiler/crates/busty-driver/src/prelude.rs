@@ -450,14 +450,14 @@ pub mod std {
             p: __ptr<u8>,
         }
 
-        // One probe's answer: the block, the key it was asked for, the slot the
-        // key is in or would be written to, and whether it is there already.
-        // `Entry` is what `entry` hands back and `or_insert` consumes.
+        // `entry(k)`'s answer: the block, and the key it was asked about —
+        // `or_insert` re-probes with that key rather than trusting a slot index,
+        // because a growth between the two calls would have moved it. The key sits
+        // at offset 8 (LP64: a pointer, then the key at its own alignment), which
+        // is where `busty-codegen`'s `hashmap` reads it.
         pub struct Entry<K, V> {
             map: __ptr<u8>,
             key: K,
-            slot: usize,
-            found: bool,
         }
     }
 

@@ -2,8 +2,9 @@
  *
  * The compiler writes the map's type, its method signatures and its bounds; this
  * file writes the table. It is compiled by the same `cc` the link step already
- * requires, and linked into a program that names a map, the way `libm` is linked
- * for a float remainder.
+ * requires, and linked into every binary — a library crate that uses a map
+ * archives calls to these functions, and the link that produces the executable is
+ * the last place they can be resolved.
  *
  * The table is open addressing with linear probing: `cap` slots, a byte of state
  * per slot (0 empty, 1 full, 2 tombstone), keys in an array of `ksize` bytes per

@@ -5249,6 +5249,14 @@ impl<'a> Checker<'a> {
         // buffer for as long as the body runs: a `push` inside the body would move
         // that buffer, so the vector is frozen for the body's check.
         let frozen = match &kind {
+            // A map walked by its loop is borrowed for the body's check: an
+            // `insert` inside the body would rehash the table the walk is reading,
+            // which rustc refuses as E0502 and which here would silently skip the
+            // entries a growth moved.
+            TExprKind::ForMap { map, .. } => match &map.kind {
+                TExprKind::MapIter { map, .. } => Some(map.clone()),
+                _ => None,
+            },
             TExprKind::ForSlice { slice, .. } => match &slice.kind {
                 TExprKind::MakeSlice { place, .. } | TExprKind::SliceRange { base: place, .. } => {
                     let mut ty = self.locals[place.local as usize].ty;
@@ -6038,6 +6046,12 @@ impl<'a> Checker<'a> {
 
     fn adt_owns_a_droppable(&self, def: DefId) -> bool {
         if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return true;
+        }
+        // A map owns the block its table lives in, and its only field is a
+        // pointer, so a layout walk alone would call it inert: a `let m = c.words;`
+        // out of a struct that holds one would copy the block and free it twice.
+        if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
             return true;
         }
         let Some(layout) = self.res.layout(def) else { return false };
@@ -7565,6 +7579,30 @@ impl<'a> Checker<'a> {
             }
         };
         let (mut place, def) = match self.representative(base_ty) {
+            // `Box<HashMap<…>>` reaches the map through the box, as rustc's
+            // auto-deref does.
+            Ty::Box(id) => {
+                let Some(pointee) = self.store.pointee_of(id) else {
+                    refusal(self.diags, span, &format!("`{name}` on a box with no pointee"));
+                    return Some(Err(()));
+                };
+                let Ty::Adt(def) = self.representative(pointee) else { return None };
+                if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
+                    return None;
+                }
+                (
+                    match &receiver_expr.kind {
+                        TExprKind::Local(local) => TPlace { local: *local, projections: vec![TProjection::Deref] },
+                        TExprKind::Read { place } => {
+                            let mut place = place.clone();
+                            place.projections.push(TProjection::Deref);
+                            place
+                        }
+                        _ => return None,
+                    },
+                    def,
+                )
+            }
             Ty::Adt(def) => (
                 match &receiver_expr.kind {
                     TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
@@ -7846,6 +7884,31 @@ impl<'a> Checker<'a> {
                 return Some(Err(()));
             }
         };
+        // The bound is judged here, at the constructor, as well as at every method
+        // call: a map that is made and never used would otherwise reach codegen and
+        // be refused there, at no source line at all.
+        if self.map_key_width(key).is_none() {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char` or a `&str`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                    self.shown(key)
+                ),
+            );
+            return Some(Err(()));
+        }
+        if ElemTy::of(self.representative(value)).is_none() {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `HashMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)",
+                    self.shown(value)
+                ),
+            );
+            return Some(Err(()));
+        }
         Some(Ok(TExpr { ty, span, kind: TExprKind::MapNew { key, value } }))
     }
 

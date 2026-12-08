@@ -5134,7 +5134,10 @@ mod tests {
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
             ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
-            ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
+            // `for (k, v) in …` parses now: a two-name pair is what a `HashMap`
+            // iterates, and the checker refuses it over an iterable that is not a
+            // map. Three names are still carried by name.
+            ("fn main() { for (a, b, c) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
             ("fn main() { let f = async { 1 }; }", "an `async` block"),
             ("fn main() { let x = (1, 2); }", "a tuple expression"),
@@ -5146,6 +5149,20 @@ mod tests {
             assert!(text.contains(named) || named.is_empty(), "{src}: {text}");
         }
     }
+    #[test]
+    fn a_pair_binding_in_a_for_loop_is_two_names() {
+        // `for (k, v) in &map` is the one pattern beyond a single name this build
+        // parses: a `HashMap` iterates a key and a value, and the checker is where
+        // the iterable is held to being one.
+        let parsed = parsed("fn main() { for (k, v) in &m {} }");
+        let f = fn_of(&parsed);
+        let text = format!("{:?}", f.body);
+        assert!(text.contains("binding: Some"), "{text}");
+        assert!(text.contains("second: Some"), "{text}");
+        assert!(text.contains("\"k\""), "{text}");
+        assert!(text.contains("\"v\""), "{text}");
+    }
+
     #[test]
     fn a_definition_with_no_invocation_is_a_row_and_nothing_else() {
         let (items, diags) = expand_all("macro_rules! unused { () => { } }\nfn main() { }\n");

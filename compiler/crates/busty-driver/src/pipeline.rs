@@ -1392,14 +1392,23 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
                 // undefined reference at the final link, and a link step cannot read
                 // an archive's symbol table to look for it.
                 let mut objects = objects;
-                match compile_map_runtime(inv) {
-                    Ok(runtime) => objects.push(runtime),
+                let runtime_dir = match compile_map_runtime(inv) {
+                    Ok(runtime) => {
+                        objects.push(runtime.object);
+                        Some(runtime.dir)
+                    }
                     Err(message) => {
                         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
                         return finish(s, inv, input_path.as_deref());
                     }
+                };
+                let linked = s.linker.link(&objects, &out, inv);
+                // The runtime's source and object were this link's scratch, and a
+                // build directory of the linker's own is not a place to leave them.
+                if let Some(dir) = runtime_dir {
+                    let _ = std::fs::remove_dir_all(dir);
                 }
-                s.linker.link(&objects, &out, inv)
+                linked
             }
             false => s.linker.archive(&objects, &out),
         };
@@ -1418,9 +1427,18 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 /// program is built in has no copy of it.
 const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
 
+/// The object a link adds for the map runtime, and the directory it was built in
+/// so the caller can take the directory back when the link is done.
+struct MapRuntime {
+    object: Object,
+    dir: PathBuf,
+}
+
 /// Compile `hashmap_runtime.c` and answer the object the link wants.
-fn compile_map_runtime(inv: &Invocation) -> Result<Object, String> {
-    let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
+fn compile_map_runtime(_inv: &Invocation) -> Result<MapRuntime, String> {
+    // A C compiler, not the linker the crate names: `-C linker=ld` is a choice
+    // about linking, and `ld -c` is not a compile.
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
     let dir = std::env::temp_dir().join(format!("busty-map-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let source = dir.join("hashmap_runtime.c");
@@ -1441,7 +1459,7 @@ fn compile_map_runtime(inv: &Invocation) -> Result<Object, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(Object { name: object.display().to_string(), bytes: Vec::new() })
+    Ok(MapRuntime { object: Object { name: object.display().to_string(), bytes: Vec::new() }, dir })
 }
 
 fn out_path(inv: &Invocation, stem: &str) -> PathBuf {

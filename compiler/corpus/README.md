@@ -84,8 +84,11 @@ because they are runtime behaviour this layer deliberately does not implement:
   sums and counts what it walks. The hash is FNV-1a over the key's bytes as this
   build lays them out — the value's own width for a scalar, the string's content
   for a `&str` — and equality is `memcmp` at that same width or a length and
-  `memcmp`. A key this build cannot hash that way is refused *at the
-  instantiation* by name (`refusals/` has no row: rustc accepts a struct key with
+  `memcmp`. A *value* is an element type — a number, a `bool`, a `char`, a struct
+  or an enum — because every lookup answers it as `&V` or as an `Option<V>`; a
+  `&str` value is refused for the same reason a `&str` slice element is. A key this
+  build cannot hash that way is refused *at the instantiation* by name
+  (`refusals/` has no row: rustc accepts a struct key with
   a `Hash` and an `Eq` impl, so this is a missing feature and not a construct both
   compilers refuse): integers, `bool`, `char` and `&str` are the keys, and a
   struct, a float or a `String` key is rustc's `K: Hash + Eq` obligation answered
