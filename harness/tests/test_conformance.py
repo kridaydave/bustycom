@@ -19,7 +19,7 @@ What these tests hold, in the order the crew's rules ask for them:
   fixed one makes the gate ask to be tightened.
 
 Nothing here builds the compiler: the live run is the `--gate` step in CI, which
-needs a `bustyc` this suite does not require. What is tested here is every rule the
+needs a `bustc` this suite does not require. What is tested here is every rule the
 live run is judged by, against synthetic observations.
 
 Run with the other self-checks: ./busty selftest
@@ -342,7 +342,7 @@ class CorpusTest(unittest.TestCase):
         # The property is that the flag does not change the status; that the status
         # is 0 needs a compiler, and this suite runs in CI before one is built.
         self.assertEqual(as_json.returncode, as_text.returncode, as_text.stdout + as_text.stderr)
-        if os.path.exists(os.path.join(ROOT, "compiler", "target", "debug", "bustyc")):
+        if os.path.exists(os.path.join(ROOT, "compiler", "target", "debug", "bustc")):
             self.assertEqual(as_json.returncode, 0, as_text.stdout)
 
     def test_a_missing_artifact_exits_4(self):
@@ -587,7 +587,7 @@ class GateTest(unittest.TestCase):
     left the suite green.
     """
 
-    compilers = {"rustc": "rustc 1.96.1 (test)", "bustyc": "rustc 1.99.0 (busty compiler 0.1.0)"}
+    compilers = {"rustc": "rustc 1.96.1 (test)", "bustc": "rustc 1.99.0 (busty compiler 0.1.0)"}
 
     def artifact(self, rows):
         return {"subject": {"sha256": "abc", "cases": len(rows)},
@@ -796,12 +796,12 @@ class GateTest(unittest.TestCase):
         self.assert_fails_with(conformance.gate(live, committed, self.floor(live)),
                                "a differs from the committed scoreboard on `kind`")
 
-    def test_a_bustyc_the_committed_scoreboard_did_not_use_fails_the_gate(self):
+    def test_a_bustc_the_committed_scoreboard_did_not_use_fails_the_gate(self):
         """The compiler under test is built from this commit, so its identity must agree."""
         live = self.artifact([self.row("a")])
         committed = self.artifact([self.row("a")])
-        committed["compilers"]["bustyc"] = "rustc 9.9.9 (some other compiler)"
-        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "bustyc")
+        committed["compilers"]["bustc"] = "rustc 9.9.9 (some other compiler)"
+        self.assert_fails_with(conformance.gate(live, committed, self.floor(live)), "bustc")
 
     def test_a_different_reference_rustc_is_recorded_and_not_fatal(self):
         """The scoreboard is written on one machine and gated on another; each case is re-derived."""
@@ -1061,7 +1061,7 @@ class ArtifactTest(unittest.TestCase):
 class WiringTest(unittest.TestCase):
     """Which compiler each side is built with is the instrument itself.
 
-    Both sides built with `bustyc` would compare the compiler to itself: every total
+    Both sides built with `bustc` would compare the compiler to itself: every total
     unchanged, every verdict still reading right, and a green gate on nothing.
     """
 
@@ -1076,10 +1076,10 @@ class WiringTest(unittest.TestCase):
         conformance.build = build
         try:
             conformance.observe("/crate", "case_x", None)
-            conformance.observe("/crate", "case_x", "/build/bustyc")
+            conformance.observe("/crate", "case_x", "/build/bustc")
         finally:
             conformance.build = original
-        self.assertEqual(seen, [None, "/build/bustyc"])
+        self.assertEqual(seen, [None, "/build/bustc"])
 
 
 class RenderTest(unittest.TestCase):
@@ -1091,7 +1091,7 @@ class RenderTest(unittest.TestCase):
         rows = [{"case": "c%d" % i, "category": "slice", "kind": "pass", "verdict": "passed"}
                 for i in range(totals["passed"])]
         return {"subject": {"corpus": "conformance/corpus", "sha256": "a" * 64, "cases": 11},
-                "compilers": {"rustc": "rustc test", "bustyc": "rustc test"},
+                "compilers": {"rustc": "rustc test", "bustc": "rustc test"},
                 "totals": totals, "categories": [{"category": "slice", "cases": 11,
                                                   "passed": totals["passed"], "refused": 0, "failed": 0}],
                 "cases": rows, "gate": {"min_cases": 11, "min_passed": 10, "failed_exempt": [], "ok": True}}
@@ -1147,7 +1147,7 @@ class LimitTest(unittest.TestCase):
             self.assertIn("not a", str(caught.exception))
 
     def test_a_bad_limit_through_the_cli_is_exit_2_with_json(self):
-        """With a stub compiler present, so the exit comes from the limit and not from "no bustyc"."""
+        """With a stub compiler present, so the exit comes from the limit and not from "no bustc"."""
         os.environ["CONFORMANCE_RUN_TIMEOUT_S"] = "5m"
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -1155,7 +1155,7 @@ class LimitTest(unittest.TestCase):
                 os.makedirs(os.path.join(corpus, "slice"))
                 with open(os.path.join(corpus, "slice", "a.rs"), "w") as f:
                     f.write('// kind = "pass"\n// stdout = "x\\n"\n// exit = 0\n// ---\nfn main() {}\n')
-                stub = os.path.join(tmp, "bustyc")
+                stub = os.path.join(tmp, "bustc")
                 with open(stub, "w") as f:
                     f.write("#!/bin/sh\nexit 1\n")
                 os.chmod(stub, 0o755)
@@ -1165,7 +1165,7 @@ class LimitTest(unittest.TestCase):
                 out = io.StringIO()
                 try:
                     with contextlib.redirect_stdout(out):
-                        code = conformance.main(["--run", "--corpus", corpus, "--bustyc", stub])
+                        code = conformance.main(["--run", "--corpus", corpus, "--bustc", stub])
                 finally:
                     conformance.build = real_build
         finally:
@@ -1194,7 +1194,7 @@ class WriteRefusalTest(unittest.TestCase):
             with open(artifact_path, "w") as f:
                 f.write("committed\n")
             artifact = {"subject": {"corpus": "conformance/corpus", "sha256": "a" * 64, "cases": 31},
-                        "compilers": {"rustc": "r", "bustyc": "b"}, "notes": conformance.NOTES,
+                        "compilers": {"rustc": "r", "bustc": "b"}, "notes": conformance.NOTES,
                         "totals": {"cases": 31, "passed": 0, "refused": 0, "failed": 31,
                                    "passed_behaviour": 0, "passed_diagnostic": 0, "passed_promoted": 0},
                         "categories": [], "gate": {"min_cases": 31, "min_passed": 0, "failed_exempt": [],
@@ -1204,7 +1204,7 @@ class WriteRefusalTest(unittest.TestCase):
                                    "rustc": {"status": "nocode", "detail": "no linker"},
                                    "busty": {"status": "refused", "code": "BUSTY002"}}]}
             real = conformance.measure
-            conformance.measure = lambda corpus, bustyc: artifact
+            conformance.measure = lambda corpus, bustc: artifact
             try:
                 code = conformance.main(["--write", "--corpus", CORPUS, "--artifact", artifact_path,
                                          "--page", page, "--floor", os.path.join(ROOT, "conformance", "floor.json")])

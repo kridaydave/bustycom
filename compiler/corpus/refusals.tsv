@@ -1,7 +1,7 @@
 # The refusals the differential corpus asserts: one construct per file, the code
 # it must carry, and the words that must name it. The test in
 # crates/busty-driver/tests/corpus_diff.rs reads this table, compiles each file
-# with `bustyc` directly, and requires exit 1, that code, that phrase, and no
+# with `bustc` directly, and requires exit 1, that code, that phrase, and no
 # artifact. A construct this compiler starts accepting breaks this table on
 # purpose: a language surface that grew has to say so.
 #

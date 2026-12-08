@@ -40,7 +40,7 @@ def run_checker(*args, doc=DOC, cwd=ROOT):
 
 class BudgetCheck(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="bustyc-budget-")
+        self.tmp = tempfile.mkdtemp(prefix="bustc-budget-")
         self.doc = os.path.join(self.tmp, "page.md")
         shutil.copy(DOC, self.doc)
         with open(self.doc) as f:

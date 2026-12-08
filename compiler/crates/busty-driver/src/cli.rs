@@ -1,18 +1,18 @@
 //! The rustc command-line contract, as much of it as `cargo` uses.
 //!
 //! Kriday's decision is that busty is a **drop-in `RUSTC`**: `cargo build` with
-//! `RUSTC=bustyc` must drive it, so the flags cargo passes are the interface, not
+//! `RUSTC=bustc` must drive it, so the flags cargo passes are the interface, not
 //! a convenience. This module is the whole of that surface, and it is small on
 //! purpose — an invocation is a few hundred bytes and its resident cost is the
 //! argv plus any `@response` file.
 //!
 //! What cargo actually does, in the order it does it:
 //!
-//! 1. `bustyc -vV` — reads `host:` and `release:` from the last two lines.
-//! 2. `bustyc - --crate-name ___ --print=file-names ...` — learns the artifact
+//! 1. `bustc -vV` — reads `host:` and `release:` from the last two lines.
+//! 2. `bustc - --crate-name ___ --print=file-names ...` — learns the artifact
 //!    names it will look for; cargo sends no `-C metadata` or `-C extra-filename`
 //!    on this probe, so the names it reads are the ones without a hash.
-//! 3. `bustyc --crate-name X src/lib.rs --edition=2024 --error-format=json
+//! 3. `bustc --crate-name X src/lib.rs --edition=2024 --error-format=json
 //!    --json=diagnostic-rendered-ansi,artifacts,future-incompat --crate-type lib
 //!    --emit=dep-info,metadata,link -C embed-bitcode=no -C debuginfo=2
 //!    -C metadata=<hash> -C extra-filename=-<hash> --out-dir <dir>
@@ -808,7 +808,7 @@ mod tests {
 
     #[test]
     fn a_response_file_is_expanded() {
-        let dir = std::env::temp_dir().join(format!("bustyc-args-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bustc-args-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("args.rsp");
         std::fs::write(&path, "--crate-name from_file --crate-type lib").unwrap();

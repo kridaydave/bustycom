@@ -6,12 +6,12 @@ Two directories, one test:
   One of them, `p28_modules`, is a directory: a crate root `main.rs` and the modules
   its `mod` declarations reach.
   `crates/busty-driver/tests/corpus_diff.rs` builds all of them twice through the
-  interface a build system uses (`cargo build` with `RUSTC` naming `bustyc`, then
+  interface a build system uses (`cargo build` with `RUSTC` naming `bustc`, then
   `cargo build` with rustc), runs both executables, and compares stdout and exit
   status byte for byte.
 - `refusals/` + `refusals.tsv` — one construct per file, one step above this
   layer or wrong in a way rustc has a code for. The same test compiles each with
-  `bustyc` directly and requires exit 1, the code in the table, the phrase in the
+  `bustc` directly and requires exit 1, the code in the table, the phrase in the
   table, and no artifact.
 
 Both halves run in the `selftest` job: `cargo test --manifest-path
