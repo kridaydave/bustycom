@@ -1,10 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "x\n"
 // exit = 0
 //
-// `macro_rules!` is a definition the expansion phase would have to honour; this
-// build refuses it by name rather than compiling a crate whose macro it ignored.
+// Was a `refuse` case until the expansion phase learned `macro_rules!`: a
+// definition that nothing invokes is a row and produces nothing, so the program
+// prints what any other program prints. Promoted in the same commit that raised
+// `min_passed`, as the gate asks.
 // ---
 macro_rules! m { () => {} }
 fn main() { println!("x"); }
