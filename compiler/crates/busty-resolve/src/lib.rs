@@ -3914,6 +3914,10 @@ fn copyable_field(res: &Resolution, def: DefId, ty: Ty, args: &[Ty], params: &[G
             },
             _ => FieldCopy::Copy,
         },
+        // A trait object is unsized behind its pointer: an owning one is a box by
+        // another name, and a borrow of one is a borrow.
+        Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
+        Ty::Dyn { .. } => FieldCopy::Copy,
         Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
     }
 }

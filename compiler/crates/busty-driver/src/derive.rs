@@ -257,6 +257,10 @@ fn debuggable(ty: &TySrc) -> bool {
         TySrc::Ptr { .. } | TySrc::Fn { .. } | TySrc::Array { .. } => false,
         TySrc::Named(_) | TySrc::Path(_) => true,
         TySrc::App { name, .. } => matches!(name.as_str(), "String"),
+        // A trait object is written through its vtable, and the floor's formatter
+        // has no `Debug` entry point to dispatch: refused by name rather than
+        // written as an impl the `{:?}` cannot reach.
+        TySrc::Dyn(_) => false,
         TySrc::Unsupported(_) => false,
     }
 }

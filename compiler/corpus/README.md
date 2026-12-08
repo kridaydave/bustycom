@@ -1192,8 +1192,8 @@ on, and a field outside that set is refused at the derive by its name:
 - **`PartialEq`/`PartialOrd`/`Ord` over a `String` or `Vec` field.** A `String`
   comparison is not an operator this build lowers, and neither is `==` on two
   vectors.
-- **`Debug` over a `Vec`, an `Option`, a `Box`, an array, a raw pointer or a
-  function pointer field.** `{:?}` writes an integer, a `bool`, a `char`, a `&str`,
+- **`Debug` over a `Vec`, an `Option`, a `Box`, an array, a raw pointer, a
+  function pointer or a trait object field.** `{:?}` writes an integer, a `bool`, a `char`, a `&str`,
   a `String` and a type with its own `Debug` impl, and those are the leaves the
   derive may use.
 - **`Hash` over an `Option`, a `Box`, a `Vec`, an array or a reference that is not
