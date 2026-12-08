@@ -4096,10 +4096,18 @@ fn expand_macro(
                 return None;
             }
             LiteralMacro::NotLiteral => {
-                refuse(
-                    diags,
-                    format!("`{}!` is only expanded here when every argument is a string literal or another of `env!`/`concat!`", path[0]),
-                );
+                // `option_env!` is not a literal shape here, whatever its
+                // argument: saying "not a literal" would blame the wrong thing.
+                match path[0].as_str() {
+                    "option_env" => refuse(
+                        diags,
+                        "`option_env!` is not implemented in this build: the prelude has no `Option` at a compile-time fold".to_owned(),
+                    ),
+                    name => refuse(
+                        diags,
+                        format!("`{name}!` is only expanded here when every argument is a string literal or another of `env!`/`concat!`"),
+                    ),
+                }
                 return None;
             }
         }
@@ -4181,6 +4189,7 @@ fn expand_macro(
 
 /// What a compile-time literal macro folded to.
 #[cfg(feature = "syn-frontend")]
+#[derive(Debug)]
 enum LiteralMacro {
     Value(String),
     Missing(String),
@@ -4197,12 +4206,12 @@ enum LiteralMacro {
 #[cfg(feature = "syn-frontend")]
 fn literal_macro(name: &str, tokens: &proc_macro2::TokenStream) -> LiteralMacro {
     match name {
-        "env" => match literal_value(tokens) {
-            Some(variable) => match std::env::var(&variable) {
+        "env" => match syn::parse2::<syn::LitStr>(tokens.clone()) {
+            Ok(variable) => match std::env::var(variable.value()) {
                 Ok(value) => LiteralMacro::Value(value),
-                Err(_) => LiteralMacro::Missing(variable),
+                Err(_) => LiteralMacro::Missing(variable.value()),
             },
-            None => LiteralMacro::NotLiteral,
+            Err(_) => LiteralMacro::NotLiteral,
         },
         // `option_env!` is `None` at compile time or `Some("…")`, and `Option`
         // here is the prelude's type rather than a literal: refused by name
@@ -4222,9 +4231,10 @@ fn literal_macro(name: &str, tokens: &proc_macro2::TokenStream) -> LiteralMacro 
                     if segment.is_empty() {
                         continue;
                     }
-                    match literal_value(&segment) {
-                        Some(value) => out.push_str(&value),
-                        None => return LiteralMacro::NotLiteral,
+                    match fold_value(&segment) {
+                        LiteralMacro::Value(value) => out.push_str(&value),
+                        LiteralMacro::Missing(variable) => return LiteralMacro::Missing(variable),
+                        LiteralMacro::NotLiteral => return LiteralMacro::NotLiteral,
                     }
                     segment = proc_macro2::TokenStream::new();
                 } else {
@@ -4238,38 +4248,45 @@ fn literal_macro(name: &str, tokens: &proc_macro2::TokenStream) -> LiteralMacro 
 }
 
 /// One macro argument as a compile-time string: a string literal, or a nested
-/// `env!`/`concat!`.
+/// `env!`/`concat!`. A missing variable is carried up so the diagnostic names it,
+/// however deep inside a `concat!` it sits.
 #[cfg(feature = "syn-frontend")]
-fn literal_value(tokens: &proc_macro2::TokenStream) -> Option<String> {
+fn fold_value(tokens: &proc_macro2::TokenStream) -> LiteralMacro {
     let trees: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
     match trees.as_slice() {
         [proc_macro2::TokenTree::Literal(literal)] => {
-            let parsed: syn::Lit = syn::parse2(proc_macro2::TokenTree::Literal(literal.clone()).into()).ok()?;
+            let parsed = match syn::parse2::<syn::Lit>(proc_macro2::TokenTree::Literal(literal.clone()).into()) {
+                Ok(parsed) => parsed,
+                Err(_) => return LiteralMacro::NotLiteral,
+            };
             match parsed {
-                syn::Lit::Str(text) => Some(text.value()),
-                syn::Lit::Int(int) => int.base10_digits().parse().ok(),
-                syn::Lit::Float(float) => Some(float.base10_digits().to_owned()),
-                syn::Lit::Bool(boolean) => Some(boolean.value.to_string()),
-                syn::Lit::Char(character) => Some(character.value().to_string()),
-                _ => None,
+                syn::Lit::Str(text) => LiteralMacro::Value(text.value()),
+                syn::Lit::Int(int) => match int.base10_digits().parse() {
+                    Ok(text) => LiteralMacro::Value(text),
+                    Err(_) => LiteralMacro::NotLiteral,
+                },
+                syn::Lit::Float(float) => LiteralMacro::Value(float.base10_digits().to_owned()),
+                syn::Lit::Bool(boolean) => LiteralMacro::Value(boolean.value.to_string()),
+                syn::Lit::Char(character) => LiteralMacro::Value(character.value().to_string()),
+                _ => LiteralMacro::NotLiteral,
             }
         }
         [proc_macro2::TokenTree::Ident(name), proc_macro2::TokenTree::Punct(punct), proc_macro2::TokenTree::Group(group)]
             if punct.as_char() == '!' && group.delimiter() == proc_macro2::Delimiter::Parenthesis =>
         {
             match name.to_string().as_str() {
-                "env" => {
-                    let variable: syn::LitStr = syn::parse2(group.stream()).ok()?;
-                    std::env::var(variable.value()).ok()
-                }
-                "concat" => match literal_macro("concat", &group.stream()) {
-                    LiteralMacro::Value(value) => Some(value),
-                    _ => None,
+                "env" => match syn::parse2::<syn::LitStr>(group.stream()) {
+                    Ok(variable) => match std::env::var(variable.value()) {
+                        Ok(value) => LiteralMacro::Value(value),
+                        Err(_) => LiteralMacro::Missing(variable.value()),
+                    },
+                    Err(_) => LiteralMacro::NotLiteral,
                 },
-                _ => None,
+                "concat" => literal_macro("concat", &group.stream()),
+                _ => LiteralMacro::NotLiteral,
             }
         }
-        _ => None,
+        _ => LiteralMacro::NotLiteral,
     }
 }
 
@@ -5300,6 +5317,28 @@ mod tests {
         let (_, diags) = expand_all("fn main() { println!(\"x\"); vec![1, 2]; }\n");
         assert!(diags.has_errors());
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
+    }
+
+    /// `env!` folds to the variable's value, not to its own argument: the name is
+    /// what the macro reads, and returning it was a real defect the cargo-level
+    /// check caught (`BUILD_TAG` printed instead of `from-script`).
+    #[test]
+    fn env_reads_the_variable_it_names() {
+        let tokens: proc_macro2::TokenStream = "\"PATH\"".parse().expect("a literal");
+        match literal_macro("env", &tokens) {
+            LiteralMacro::Value(value) => assert_eq!(Some(value), std::env::var("PATH").ok()),
+            other => panic!("env! folded to {other:?}"),
+        }
+        let tokens: proc_macro2::TokenStream = "\"BUSTY_SURELY_UNSET_VARIABLE\"".parse().expect("a literal");
+        assert!(matches!(literal_macro("env", &tokens), LiteralMacro::Missing(name) if name == "BUSTY_SURELY_UNSET_VARIABLE"));
+    }
+
+    /// A missing variable inside `concat!` is named, not reported as an argument
+    /// that is not a literal.
+    #[test]
+    fn a_missing_variable_inside_concat_is_named() {
+        let tokens: proc_macro2::TokenStream = "\"a\", env!(\"BUSTY_SURELY_UNSET\")".parse().expect("tokens");
+        assert!(matches!(literal_macro("concat", &tokens), LiteralMacro::Missing(name) if name == "BUSTY_SURELY_UNSET"));
     }
 
 }

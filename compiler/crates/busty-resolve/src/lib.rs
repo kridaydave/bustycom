@@ -3046,11 +3046,13 @@ fn classify(attr: &busty_syntax::Attr, shape: Shape) -> Verdict {
         "track_caller" => Verdict::Ignored("this build's panics carry no caller location"),
         // Diagnostic-only annotations.
         "deprecated" | "must_use" | "diagnostic" => Verdict::Ignored("this build emits no lint or use-site warning"),
-        // Test metadata: `--test` is the build that reads it and writes the
-        // harness; an ordinary build ignores a `#[test]` function, as rustc does.
-        "test" | "bench" | "ignore" | "should_panic" => {
-            Verdict::Ignored("it marks a test, and this build runs tests only under `--test`")
-        }
+        // Test metadata. `#[test]` and `#[ignore]` are honoured: the `--test`
+        // build finds the functions they mark and runs the ones not ignored, and
+        // an ordinary build keeps the function as rustc does. `#[should_panic]`
+        // is not: this build has no unwinding, so a test that must panic fails.
+        "test" | "ignore" => Verdict::Honoured,
+        "should_panic" => Verdict::Ignored("this build has no unwinding, so a test that must panic fails"),
+        "bench" => Verdict::Ignored("this build runs no benchmarks"),
         // A crate-export annotation: one crate is compiled, and nothing outside it
         // reads the attribute.
         "macro_export" | "automatically_derived" | "non_exhaustive" | "doc"

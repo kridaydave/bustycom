@@ -24,8 +24,13 @@ BUSTYMETA2
 crate	dep
 fn	origin	busty_dep_<hash>_55		Point
 fn	add	busty_dep_<hash>_58	i64,i64	i64
-struct	Point	Point{x:i64:pub;y:i64:pub}
+link	libleaf-1a2b3c4d.rlib
+struct	Point	Point{+x=i64|+y=i64}
 ```
+
+A field is `+name=type` for a public field and `-name=type` for a private one,
+joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
+(`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
 
 Each `fn` record is the path a dependent spells, the **symbol** the dependency
 exported, and the registered signature. Types are one token each (`i64`, `str`,
@@ -37,6 +42,13 @@ The symbol is in the image because it cannot be derived: it is
 `busty_<artifact stem>_<def>`, and `<def>` belongs to the compilation that produced
 the crate.
 
+A `link` record names an archive the crate was itself linked against. Cargo hands
+a build only the **direct** dependencies as `--extern`, so a three-crate graph
+(`app` → `mid` → `leaf`) gives `app` one `--extern mid=…`; the dependent's link
+walk follows the records transitively, resolving each name in the `-L` search
+paths and the archive's own directory, which is how rustc's metadata carries the
+same fact.
+
 ### What the image does not carry
 
 Methods, traits, impls, generics and consts. A public function whose signature
@@ -45,6 +57,9 @@ a dependent that calls it gets "cannot find" from resolution instead of a call t
 dependency's API does not have. This is the limit that keeps the image honest; it
 is not a silent drop, because the alternative — encoding a type the reader cannot
 build — would miscompile.
+
+A public item inside a **private module** is not in the image either, and a
+dependent that writes the path gets the same "cannot find" rustc gives as `E0603`.
 
 ## The rlib
 
@@ -95,11 +110,17 @@ Each test is reached through `pub` wrappers inserted in its own module and its
 ancestors, because a `#[test] fn` is private and the generated `main` lives in the
 crate root.
 
-This is a harness, not libtest. A failing assertion ends the process through the
-panic path (exit 101, no later test runs), a filter argument on the command line is
-ignored, and there is no `--list`. Three passing tests — the shape a crate with
-unit tests has — run and report exactly as they do under rustc.
+This is a harness, not libtest. Stated limits, each a shape a crate can write:
 
-Doctests are rustdoc's, not this compiler's: `cargo test --lib` runs the unit
-tests, and `cargo test` on a crate with doctests still invokes rustdoc against
-artifacts this compiler wrote.
+- A failing assertion ends the process through the panic path (exit 101), so no
+  later test runs.
+- `#[ignore]` is honoured: the test is reported as `ignored` and not run.
+- `#[should_panic]` is not: this build has no unwinding, so such a test fails.
+- A filter argument on the command line is ignored, and there is no `--list`.
+- The crate root's `main` is removed, as rustc replaces it. A test that *calls*
+  `main()` therefore does not link; rustc keeps the function and replaces only
+  the entry point.
+
+Doctests are rustdoc's, not this compiler's, and rustdoc cannot read the `.rlib`
+this compiler writes (it stops with `E0786 invalid metadata`). Use
+`cargo test --lib` — that is the target this harness serves.

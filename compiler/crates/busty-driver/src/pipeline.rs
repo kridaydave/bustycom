@@ -426,16 +426,8 @@ impl Linker for CcLinker {
         // A dependency is a crate this compiler archived, and the linker resolves
         // its symbols out of that archive. A proc-macro dylib is not linked in:
         // the compiler loads it to expand, and the program does not call it.
-        for extern_crate in &inv.externs {
-            // An archive or a shared library is a link input; the `.rmeta` a
-            // `cargo check` may hand over is not.
-            let linkable = matches!(
-                extern_crate.path.extension().and_then(|extension| extension.to_str()),
-                Some("rlib" | "a" | "so")
-            );
-            if !extern_crate.is_proc_macro() && linkable {
-                cmd.arg(&extern_crate.path);
-            }
+        for archive in link_inputs(inv) {
+            cmd.arg(archive);
         }
         for path in &inv.codegen.link_search {
             cmd.arg("-L").arg(path);
@@ -470,6 +462,55 @@ impl Linker for CcLinker {
             Err(e) => Err(format!("could not run `{cc}`: {e}")),
         }
     }
+}
+
+/// Every archive the link line needs: the direct `--extern` artifacts, and the
+/// ones their images name, transitively.
+///
+/// Cargo passes only the *direct* dependencies as `--extern`; a three-crate graph
+/// (`app` → `mid` → `leaf`) gives `app` one `--extern mid=…` and expects the linker
+/// to find `leaf` because rustc recorded it in `mid`'s metadata. Our image records
+/// the same fact as file names, and this walk resolves each name in the `-L`
+/// search paths and the archive's own directory, so a transitively linked crate
+/// links. A name that resolves nowhere is left out: the linker's undefined symbol
+/// says which one was missing, rather than this guessing a path.
+fn link_inputs(inv: &Invocation) -> Vec<PathBuf> {
+    let mut inputs: Vec<PathBuf> = inv
+        .externs
+        .iter()
+        .filter(|extern_crate| !extern_crate.is_proc_macro())
+        .filter(|extern_crate| {
+            matches!(
+                extern_crate.path.extension().and_then(|extension| extension.to_str()),
+                Some("rlib" | "a" | "so")
+            )
+        })
+        .map(|extern_crate| extern_crate.path.clone())
+        .collect();
+    let mut seen: Vec<PathBuf> = inputs.clone();
+    let mut at = 0usize;
+    while at < inputs.len() {
+        let artifact = inputs[at].clone();
+        at += 1;
+        let Ok(bytes) = std::fs::read(meta_path(&artifact)) else { continue };
+        let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        for name in &index.deps {
+            let candidates = inv
+                .codegen
+                .link_search
+                .iter()
+                .map(|dir| Path::new(dir).join(name))
+                .chain(artifact.parent().map(|dir| dir.join(name)));
+            for candidate in candidates {
+                if candidate.is_file() && !seen.contains(&candidate) {
+                    seen.push(candidate.clone());
+                    inputs.push(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    inputs
 }
 
 /// The one state object the whole compilation shares, plus the two seams.
@@ -762,13 +803,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             return finish(s, inv, input_path.as_deref());
         }
     }
-    // A test build gets its `main` from here, not from the crate: the harness
-    // calls every `#[test]` the crate declared. It is parsed as source so the
-    // harness body is the same Rust the rest of the pipeline reads.
-    if inv.test && !append_test_harness(s, &mut parsed.items) {
-        s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
-        return finish(s, inv, input_path.as_deref());
-    }
     s.stamps.stamp(Phase::Parse, &s.store, &s.preludes());
 
     // 3. Expand: item-level macros, then every body's, then the derives — a proc
@@ -806,6 +840,13 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             // A body with a macro this engine cannot expand must not reach a later
             // phase half-expanded: expansion has already said which macro, with a
             // code, and the build stops here.
+            return finish(s, inv, input_path.as_deref());
+        }
+        // A test build gets its `main` from here, not from the crate: the harness
+        // calls every `#[test]` the tree holds. It runs after expansion, because a
+        // test a macro writes is as much a test as one written in the file, and
+        // before lowering, because the harness is an item like any other.
+        if inv.test && !append_test_harness(s, &mut parsed.items) {
             return finish(s, inv, input_path.as_deref());
         }
         // 4. Lower into the flat store. One item, one row; the store's arenas are
@@ -1490,6 +1531,15 @@ fn metadata_image(
         touched_items: 0,
         fns: Vec::new(),
         structs: Vec::new(),
+        // The archives this crate was linked against, by base name: a dependent's
+        // link line needs them, because cargo only passes the direct dependencies
+        // as `--extern` and rustc gets the transitive ones from the image.
+        deps: inv
+            .externs
+            .iter()
+            .filter(|extern_crate| !extern_crate.is_proc_macro())
+            .filter_map(|extern_crate| extern_crate.path.file_name().and_then(|name| name.to_str()).map(str::to_owned))
+            .collect(),
     };
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &adt_paths {
@@ -1543,8 +1593,13 @@ fn metadata_image(
             index.structs.push(structure);
         }
     }
-    for (module, path) in modules.iter().zip(module_paths.iter()) {
+    for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
+        // An item inside a private module is not part of the surface, however it
+        // is declared: the same rule the struct loop applies.
+        if !public_module[module_id] {
+            continue;
+        }
         for entry in &module.values {
             if !matches!(entry.vis, busty_syntax::Vis::Public) {
                 continue;
@@ -1687,7 +1742,7 @@ fn insert_items(items: &mut Vec<ItemTree>, path: &[String], new_items: Vec<ItemT
 /// the name it prints. Walks the tree the same way registration does; the
 /// attributes are still on the items, because `#[test]` is accepted and ignored
 /// by the item pass and this is the build that uses it.
-fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(String, String)>) {
+fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(String, String, bool)>) {
     for item in items {
         match &item.data {
             ItemData::Mod(module) => {
@@ -1701,7 +1756,8 @@ fn collect_tests(items: &[ItemTree], prefix: &mut Vec<String>, out: &mut Vec<(St
                 if item.attrs.has("test") || function.attrs.has("test") {
                     let mut path = prefix.clone();
                     path.push(function.name.clone());
-                    out.push((path.join("::"), function.name.clone()));
+                    let ignored = item.attrs.has("ignore") || function.attrs.has("ignore");
+                    out.push((path.join("::"), function.name.clone(), ignored));
                 }
             }
             _ => {}
@@ -1723,7 +1779,7 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
     // crate root's `main` is a target entry point; a module's `main` is an ordinary
     // function and stays.
     items.retain(|item| !matches!(&item.data, ItemData::Fn(function) if function.name == "main"));
-    let mut tests: Vec<(String, String)> = Vec::new();
+    let mut tests: Vec<(String, String, bool)> = Vec::new();
     let mut prefix = Vec::new();
     collect_tests(items, &mut prefix, &mut tests);
     // Every test is called through a wrapper written in the test's *own* module:
@@ -1735,7 +1791,14 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
     // below, so no call crosses a privacy boundary the crate would not let a
     // parent module read.
     let mut calls: Vec<String> = Vec::new();
-    for (index, (call, _)) in tests.iter().enumerate() {
+    for (index, (call, _, ignored)) in tests.iter().enumerate() {
+        if *ignored {
+            // `#[ignore]`: libtest does not run it and reports it in the same
+            // summary line; a wrapper that called it would be a test the crate
+            // asked not to run.
+            calls.push(String::new());
+            continue;
+        }
         let mut segments: Vec<String> = call.split("::").map(str::to_owned).collect();
         let name = segments.pop().unwrap_or_else(|| call.clone());
         for depth in (0..=segments.len()).rev() {
@@ -1762,23 +1825,35 @@ fn append_test_harness(s: &mut Session, items: &mut Vec<ItemTree>) -> bool {
     }
     let mut source = String::from("fn main() {\n");
     source.push_str(&format!("    println!(\"running {} tests\");\n", tests.len()));
-    for ((_, name), wrapper) in tests.iter().zip(calls.iter()) {
+    let mut ignored = 0usize;
+    for ((_, name, skip), wrapper) in tests.iter().zip(calls.iter()) {
+        if *skip {
+            ignored += 1;
+            source.push_str(&format!("    println!(\"test {name} ... ignored\");\n"));
+            continue;
+        }
         source.push_str(&format!("    print!(\"test {name} ... \");\n"));
         source.push_str(&format!("    {wrapper}();\n"));
         source.push_str("    println!(\"ok\");\n");
     }
     source.push_str(&format!(
-        "    println!(\"\\ntest result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\");\n",
-        tests.len()
+        "    println!(\"\\ntest result: ok. {} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out; finished in 0.00s\");\n",
+        tests.len() - ignored
     ));
     source.push_str("}\n");
     let Some(file) = s.sources.add("<test-harness>".to_owned(), source.clone()) else {
         s.diags.error(Code::UNSUPPORTED, Span::DUMMY, "more than 65,535 source files");
         return false;
     };
-    let Some(parsed) = s.frontend.parse_file(file, &source, &mut s.diags) else {
+    let Some(mut parsed) = s.frontend.parse_file(file, &source, &mut s.diags) else {
         return false;
     };
+    // The harness is parsed after the crate has been expanded, so its own
+    // `println!`s are expanded here — this pass is the only expander that will
+    // see them.
+    if !expand_bodies(&mut parsed.items, &mut *s.expansion, &mut s.diags) {
+        return false;
+    }
     items.extend(parsed.items);
     true
 }

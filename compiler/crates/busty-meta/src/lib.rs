@@ -191,6 +191,10 @@ pub struct MetaIndex {
     pub touched_items: usize,
     pub fns: Vec<MetaFn>,
     pub structs: Vec<MetaStruct>,
+    /// The file names of the archives *this* crate was linked against, by base
+    /// name. A dependent's link line needs them: cargo passes only the direct
+    /// dependencies as `--extern`, and rustc gets the rest from the image.
+    pub deps: Vec<String>,
 }
 
 impl MetaIndex {
@@ -209,7 +213,12 @@ impl Footprint for MetaIndex {
             .fns
             .iter()
             .map(|function| 64 + function.path.len() as u64 + function.symbol.len() as u64)
-            .sum();
+            .sum::<u64>()
+            + self
+                .structs
+                .iter()
+                .map(|structure| 64 + structure.path.len() as u64)
+                .sum::<u64>();
         (self.name.len() as u64 + 64 + self.touched_items as u64 * 48 + rows) as u64
     }
 }
@@ -242,6 +251,11 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&function.ret.encode());
         out.push('\n');
     }
+    for name in &index.deps {
+        out.push_str("link\t");
+        out.push_str(name);
+        out.push('\n');
+    }
     for structure in &index.structs {
         out.push_str(match structure.kind {
             MetaKind::Struct => "struct\t",
@@ -256,19 +270,22 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
             } else if variant.named || structure.kind == MetaKind::Struct {
                 out.push('{');
             }
+            // `+name=type|-name=type`: the three separators are outside the type
+            // grammar (`[T;N]`, `a::B`, `Vec<T>`), so a field record can never be
+            // split inside a type.
             let fields: Vec<String> = variant
                 .fields
                 .iter()
                 .map(|field| {
                     format!(
-                        "{}:{}:{}",
+                        "{}{}={}",
+                        if field.public { '+' } else { '-' },
                         field.name,
-                        field.ty.encode(),
-                        if field.public { "pub" } else { "priv" }
+                        field.ty.encode()
                     )
                 })
                 .collect();
-            out.push_str(&fields.join(";"));
+            out.push_str(&fields.join("|"));
             if variant.tuple {
                 out.push(')');
             } else if variant.named || structure.kind == MetaKind::Struct {
@@ -281,6 +298,11 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
 }
 
 pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
+    // rustc's image starts with its own magic (`rust\0…`, not UTF-8). Checked
+    // before decoding so its refusal names the format rather than "corrupt".
+    if bytes.starts_with(b"rust") {
+        return Err(MetaError::NotBuilt);
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| MetaError::Corrupt)?;
     let mut lines = text.split('\n');
     let magic = lines.next().ok_or(MetaError::Corrupt)?;
@@ -320,6 +342,9 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
+            }
+            Some("link") => {
+                index.deps.push(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned());
             }
             Some(kind @ ("struct" | "enum")) => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -362,12 +387,18 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
     if body.is_empty() {
         return Some(variant);
     }
-    for field in body.split(';') {
-        let mut items = field.split(':');
-        let field_name = items.next()?;
-        let ty = MetaTy::decode(items.next()?)?;
-        let vis = items.next()?;
-        variant.fields.push(MetaField { name: field_name.to_owned(), ty, public: vis == "pub" });
+    for field in body.split('|') {
+        let (vis, rest) = match field.split_at_checked(1)? {
+            ("+", rest) => (true, rest),
+            ("-", rest) => (false, rest),
+            _ => return None,
+        };
+        let (field_name, ty) = rest.split_once('=')?;
+        variant.fields.push(MetaField {
+            name: field_name.to_owned(),
+            ty: MetaTy::decode(ty)?,
+            public: vis,
+        });
     }
     Some(variant)
 }
@@ -387,7 +418,7 @@ mod tests {
 
     #[test]
     fn our_own_format_round_trips() {
-        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), structs: Vec::new() };
+        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), structs: Vec::new(), deps: vec!["libleaf-1a.rlib".to_owned()] };
         index.fns.push(function("add"));
         index.structs.push(MetaStruct {
             path: "Point".to_owned(),
@@ -399,6 +430,36 @@ mod tests {
                 fields: vec![
                     MetaField { name: "x".to_owned(), ty: MetaTy::Primitive("i64".to_owned()), public: true },
                     MetaField { name: "y".to_owned(), ty: MetaTy::Primitive("i64".to_owned()), public: false },
+                ],
+            }],
+        });
+        let bytes = write_meta(&index);
+        assert_eq!(read_meta(&bytes).unwrap(), index);
+    }
+
+    /// A field's type may itself contain the field record's old separators:
+    /// `[i64;4]` has a `;` and `a::B` has `:`. The encoding keeps them apart.
+    #[test]
+    fn a_field_type_cannot_be_split_inside_itself() {
+        let mut index = MetaIndex { name: "dep".to_owned(), touched_items: 0, fns: Vec::new(), structs: Vec::new(), deps: Vec::new() };
+        index.structs.push(MetaStruct {
+            path: "Quad".to_owned(),
+            kind: MetaKind::Struct,
+            variants: vec![MetaVariant {
+                name: "Quad".to_owned(),
+                tuple: false,
+                named: true,
+                fields: vec![
+                    MetaField {
+                        name: "xs".to_owned(),
+                        ty: MetaTy::Array { elem: Box::new(MetaTy::Primitive("i64".to_owned())), len: 4 },
+                        public: true,
+                    },
+                    MetaField {
+                        name: "p".to_owned(),
+                        ty: MetaTy::Adt("geo::Point".to_owned()),
+                        public: false,
+                    },
                 ],
             }],
         });
@@ -431,6 +492,7 @@ mod tests {
         assert_eq!(read_rustc_meta(b"junk").err(), Some(MetaError::NotBuilt));
         assert_eq!(read_rustc_meta(b"").err(), Some(MetaError::Corrupt));
         assert_eq!(read_meta(b"junk").err(), Some(MetaError::NotBuilt));
+        assert_eq!(read_meta(b"rust\x00\x01\x02").err(), Some(MetaError::NotBuilt));
         assert!(matches!(read_meta(b"BUSTYMETA2\nfn\tonly-a-path\n"), Err(MetaError::Record(_))));
     }
 }

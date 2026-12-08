@@ -225,3 +225,212 @@ fn a_test_build_of_a_binary_replaces_its_main() {
     assert!(!stdout.contains("4"), "the crate's own main did not run:\n{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A field whose type is an array or a path into a submodule: both contain the
+/// separators a field record used to split on, and both must survive the image.
+#[test]
+fn a_struct_field_of_an_array_or_a_nested_type_round_trips() {
+    let dir = scratch("field-types");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "pub mod geo {\n    pub struct Point { pub v: i64 }\n}\n\
+         pub struct Holder { pub xs: [i64; 4], pub p: geo::Point }\n\
+         pub fn make() -> Holder { Holder { xs: [1, 2, 3, 4], p: geo::Point { v: 9 } } }\n",
+    )
+    .expect("the dependency");
+    let dep_rlib = out.join("libdep.rlib");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() {\n    let h = dep::make();\n    println!(\"{}\", h.xs[2]);\n    println!(\"{}\", h.p.v);\n}\n",
+    )
+    .expect("the dependent");
+    let extern_arg = format!("dep={}", dep_rlib.display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "an array field and a nested-type field cross the image:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n9\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `pub fn` inside a private module is not part of the dependency's surface.
+#[test]
+fn a_function_in_a_private_module_is_not_published() {
+    let dir = scratch("private-module");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "mod hidden {\n    pub fn secret() -> i64 { 7 }\n}\n",
+    )
+    .expect("the dependency");
+    let dep_rlib = out.join("libdep.rlib");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", dep::hidden::secret()); }\n")
+        .expect("the dependent");
+    let extern_arg = format!("dep={}", dep_rlib.display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        extern_arg.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_ne!(code, Some(0), "a private module's function is not reachable:\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `#[test]` a macro writes is a test: the harness runs it, and a failure in it
+/// fails the run.
+#[test]
+fn a_macro_generated_test_runs() {
+    let dir = scratch("macro-test");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("mt.rs"),
+        "macro_rules! make_test {\n    () => {\n        #[test]\n        fn generated() { assert_eq!(1, 2); }\n    };\n}\n\
+         make_test!();\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "mt".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("mt.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the crate compiles:\n{stderr}");
+    let output = Command::new(out.join("mt")).output().expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("test generated ..."), "the generated test ran:\n{stdout}");
+    assert!(!output.status.success(), "its failing assertion failed the run:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `#[ignore]`d test is reported and not run.
+#[test]
+fn an_ignored_test_is_not_run() {
+    let dir = scratch("ignored");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("ig.rs"),
+        "#[test]\nfn passes() { assert!(true); }\n#[test]\n#[ignore]\nfn skipped() { assert!(false); }\n",
+    )
+    .expect("the crate");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "ig".as_ref(),
+        "--edition=2024".as_ref(),
+        "--test".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("ig.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the crate compiles:\n{stderr}");
+    let output = Command::new(out.join("ig")).output().expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the ignored test's assertion never ran:\n{stdout}");
+    assert!(stdout.contains("test skipped ... ignored"), "it is reported as ignored:\n{stdout}");
+    assert!(stdout.contains("1 passed; 0 failed; 1 ignored"), "and counted in the summary:\n{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A three-crate graph: `app` depends on `mid`, which depends on `leaf`. Cargo
+/// passes only `mid` as `--extern`; `leaf` reaches the link line through `mid`'s
+/// image.
+#[test]
+fn a_transitive_dependency_reaches_the_link_line() {
+    let dir = scratch("transitive");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(dir.join("leaf.rs"), "pub fn leaf() -> i64 { 11 }\n").expect("the leaf");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "leaf".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("leaf.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the leaf compiles:\n{stderr}");
+    std::fs::write(dir.join("mid.rs"), "pub fn mid() -> i64 { leaf::leaf() + 1 }\n").expect("the middle");
+    let leaf_extern = format!("leaf={}", out.join("libleaf.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "mid".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        leaf_extern.as_ref(),
+        dir.join("mid.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the middle crate compiles:\n{stderr}");
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", mid::mid()); }\n").expect("the app");
+    let mid_extern = format!("mid={}", out.join("libmid.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "-L".as_ref(),
+        format!("dependency={}", out.display()).as_ref(),
+        "--extern".as_ref(),
+        mid_extern.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the app links without being handed the leaf:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "12\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

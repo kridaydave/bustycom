@@ -97,6 +97,12 @@ jobs:
           sudo apt-get install -y -qq clang
           clang --version | head -1
           (cd compiler && cargo test)
+          # The cargo path itself: a real `RUSTC=bustc cargo run` through a
+          # dependency, a build script and `cargo test`, with the portable
+          # scenarios diffed against the toolchain's rustc. The integration tests
+          # above call bustc directly; this is the only check that sees cargo's
+          # own argv, its `--extern` shape and the `.rmeta` sibling.
+          ./scripts/cargo_plumbing.py --json
           ./experiments/syn-cost/scripts/check_render.py --mutate
 
       - name: Gate the proc-macro hosting decision against its artifact
