@@ -4925,12 +4925,12 @@ mod tests {
             // A plain closure parses now; what is still carried by name is a
             // closure with a qualifier this build does not implement.
             ("fn main() { let f = async || 1; }", "the closure"),
-            ("fn main() { let x = *p; }", "a dereference (`*`)"),
+            ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
             ("fn main() { for (a, b) in 0..1 {} }", "a `for` loop whose pattern is not a binding"),
             ("fn main() { let x = -1i8; }", ""),
-            ("fn main() { let x = 1 as i64; }", "a cast (`as`)"),
+            ("fn main() { let f = async { 1 }; }", "an `async` block"),
             ("fn main() { let x = (1, 2); }", "a tuple expression"),
-            ("fn main() { let x = 1; let y = 1 << 2; }", "the operator `<<`"),
+            ("fn main() { let x = 1; let y = x.await; }", "an `.await`"),
         ] {
             let parsed = parsed(src);
             let f = fn_of(&parsed);

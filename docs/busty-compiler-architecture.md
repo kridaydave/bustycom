@@ -282,12 +282,18 @@ a `Vec`; `unwrap_or`, `is_some` and `is_none` on an `Option` and on the
 beside the `&`, `|`, `^`, `<<` and `>>` operators. A method outside the list is
 rustc's `E0599`, which is what a missing built-in should look like.
 
-Two limits are worth stating because a reader will meet them. An `Option<&T>` has
+Three limits are worth stating because a reader will meet them. An `Option<&T>` has
 no spelling and no pattern: it can be read with `unwrap_or`/`is_some`/`is_none`, but
 `match s.get(i)` is refused, because `Option` is a built-in type here and not a
-type a source can name. And a shift's count wraps — `1u8 << 8` is `1` — where rustc
+type a source can name. A shift's count wraps — `1u8 << 8` is `1` — where rustc
 leaves it undefined behaviour; a *constant* count at or past the width is refused
-under `arithmetic_overflow`, which is where the two compilers agree.
+under `arithmetic_overflow`, which is where the two compilers agree. And a borrow
+(`&x`, `&mut x`) of a place whose type is still inferred is refused by name: the
+borrow's shape — a reference to a struct, or to a number — is decided where the
+`&` is written, and an unannotated `let mut n = 41; bump(&mut n)` has not settled
+`n`'s type there. Annotate the binding (`let mut n: i64 = 41;`) and it is accepted;
+passing a literal (`&0`, `&false`) is already accepted, because the literal's type
+is its own.
 
 The rule behind that table is one line: **where the compiler is weaker than rustc
 it must refuse, because a false rejection breaks a build and a false acceptance

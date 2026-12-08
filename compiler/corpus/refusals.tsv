@@ -6,8 +6,6 @@
 # purpose: a language surface that grew has to say so.
 #
 # file<TAB>code<TAB>phrase in the refusal
-reference_type.rs	BUSTY002	a reference to `i64`
-cast.rs	BUSTY002	a cast (`as`)
 tuple.rs	BUSTY002	a tuple expression
 nested_item.rs	BUSTY002	a nested item
 print_float.rs	BUSTY002	formatting a `f64`

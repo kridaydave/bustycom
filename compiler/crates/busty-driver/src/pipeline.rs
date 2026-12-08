@@ -2442,15 +2442,15 @@ mod tests {
     #[test]
     fn an_unsupported_construct_stops_at_typeck_with_a_coded_refusal() {
         for (body, named) in [
-            // `match`, structs, methods and plain closures are constructs this
-            // layer implements now, so the refused cases move one step up: a
-            // closure that captures a capture, and an operator this build does not
-            // have.
+            // `match`, structs, methods, plain closures and the bitwise operators
+            // are constructs this layer implements now, so the refused cases move
+            // one step up: a closure that captures a capture, and a binding
+            // pattern that is not a single name.
             (
                 "fn main() { let n = 1; let outer = |x: i32| { let inner = |y: i32| y + n; x + inner(1) }; }",
                 "a closure that captures",
             ),
-            ("fn main() { let x = 1; let y = x << 2; }", "the operator `<<`"),
+            ("fn main() { let a = [1, 2]; let [x, y] = a; }", "a binding pattern"),
         ] {
             let path = write_crate(body);
             let inv = inv_for(&path, "--emit=metadata");
