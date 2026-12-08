@@ -675,18 +675,16 @@ because they are runtime behaviour this layer deliberately does not implement:
     in two places, and nowhere else: coherence, where the name is recorded on the
     parameter and decides two impls for a subject that is the parameter itself, and
     the candidate query that a method call and an associated-type binding run
-    through (`bounds_hold`). What a marker decides there is a type's *shape*, since
-    this build has no `Copy` impl to read: a type that owns nothing satisfies
-    `Copy`, whether or not the crate that declares it writes `impl Copy` — so
-    `impl<T: Copy> Show for T` beside `impl Show for Owned` is accepted when
-    `Owned` holds a `String`, `Vec` or `Box`, and `E0119` when the local type owns
-    nothing, which is the pair rustc accepts and this build refuses. Working the
-    other way, `impl<T> Show for T` beside `impl Show for A` is `E0119` in both
-    compilers. A marker that meets *another* impl's parameter is a conflict rather
-    than a distinction: nothing here proves the type that parameter stands for is
-    not one the marker admits, so `impl<A, B: Copy> Show for Pair<A, B>` beside
-    `impl<X> Show for Pair<X, X>` is `E0119` in both compilers, and a pair rustc
-    rules apart this way it may refuse.
+    through (`bounds_hold`). `Copy` is answered from the crate's own `impl Copy`
+    blocks and `#[derive(Copy)]`, which is rustc's question, so
+    `impl<T: Copy> Show for T` beside `impl Show for A` is accepted when `A`
+    declares no `Copy` and is `E0119` when it does — the same verdict rustc gives
+    (`conformance/corpus/items/assoc_type_marker_plain_type.rs`,
+    `conformance/corpus/errors/assoc_type_marker_derived_conflict.rs`). A marker
+    that meets *another* impl's parameter is a conflict rather than a distinction:
+    nothing here proves the type that parameter stands for is not one the marker
+    admits, so `impl<A, B: Copy> Show for Pair<A, B>` beside `impl<X> Show for
+    Pair<X, X>` is `E0119` in both compilers.
   - **`'static` on an associated type is checked, not assumed.** The check walks the
     binding's fields for a reference, and stops only at a type that contains itself.
     A struct holding one is `E0277` on the binding; a binding that *is* a reference

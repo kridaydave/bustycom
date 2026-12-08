@@ -1241,7 +1241,9 @@ impl Resolution {
             // Another impl's parameter says nothing here: it stands for any type,
             // and some of those are the ones the marker admits.
             Ty::Param(_) | Ty::GenVar(_) | Ty::Assoc(_) => true,
-            other => markers.iter().all(|marker| marker != "Copy" || self.is_copy_ty(other)),
+            // `Copy` is asked of the impls this crate writes (and derives), which is
+            // the same question rustc answers; the rest are unchecked markers.
+            other => markers.iter().all(|marker| marker != "Copy" || self.is_copy(other)),
         }
     }
 
@@ -1251,41 +1253,6 @@ impl Resolution {
             Ty::Ref { def, .. } => Ty::Adt(def),
             Ty::AppRef { app, .. } => Ty::App(app),
             other => other,
-        }
-    }
-
-    /// Whether a type this build can name owns nothing: the question `Copy` asks of
-    /// a type here, since no type has a `Copy` impl of its own. A `Box`, a `Vec` and
-    /// a `String` own their buffer; a struct is one when every field is.
-    pub fn is_copy_ty(&self, ty: Ty) -> bool {
-        self.is_copy_seen(ty, &mut Vec::new())
-    }
-
-    fn is_copy_seen(&self, ty: Ty, seen: &mut Vec<DefId>) -> bool {
-        match ty {
-            Ty::Box(_) | Ty::Vec { .. } | Ty::String | Ty::Closure(_) => false,
-            Ty::Adt(def) => {
-                if seen.contains(&def) {
-                    return true;
-                }
-                seen.push(def);
-                let answer = match self.adt(def) {
-                    Some(adt) => adt
-                        .variants
-                        .iter()
-                        .flat_map(|variant| variant.fields.iter())
-                        .all(|field| self.is_copy_seen(field.ty, seen)),
-                    None => true,
-                };
-                seen.pop();
-                answer
-            }
-            Ty::App(id) => match self.apps.get(id as usize) {
-                Some((def, _)) => self.is_copy_seen(Ty::Adt(*def), seen),
-                None => true,
-            },
-            Ty::Option { elem } => self.is_copy_seen(elem.ty(), seen),
-            _ => true,
         }
     }
 
