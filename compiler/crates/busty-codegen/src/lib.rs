@@ -2976,6 +2976,23 @@ fn emit_str_push(
     ir.push_str(&format!("  %{want} = add i64 %{len}, {bytes_len}\n"));
     let cap = temps.next();
     ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
+    // `s.push_str(s.as_str())` hands the string its own bytes. rustc refuses that
+    // program — a live borrow of `s` beside a `&mut` one, `E0502` — and this build
+    // has no borrow checker, so the copy has to survive it: everything but a
+    // literal (which cannot point into the buffer) is copied into a scratch block
+    // first, and the scratch goes back to the allocator once it has been appended.
+    let literal = matches!(value, Operand::Str(_));
+    let from = if literal {
+        bytes.clone()
+    } else {
+        let scratch = temps.next();
+        ir.push_str(&format!("  %{scratch} = call ptr @malloc(i64 noundef {bytes_len})\n"));
+        checked_allocation(&format!("%{scratch}"), temps, ir);
+        ir.push_str(&format!(
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %{scratch}, ptr {bytes}, i64 {bytes_len}, i1 false)\n"
+        ));
+        format!("%{scratch}")
+    };
     let full = temps.next();
     ir.push_str(&format!("  %{full} = icmp ugt i64 %{want}, %{cap}\n"));
     let (grow_bb, room_bb) = (temps.next(), temps.next());
@@ -3004,8 +3021,11 @@ fn emit_str_push(
     ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
     let at = temps.next();
     ir.push_str(&format!("  %{at} = getelementptr inbounds i8, ptr %{data}, i64 %{len}\n"));
-    ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{at}, ptr {bytes}, i64 {bytes_len}, i1 false)\n"));
+    ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{at}, ptr {from}, i64 {bytes_len}, i1 false)\n"));
     ir.push_str(&format!("  store i64 %{want}, ptr {len_slot}\n"));
+    if !literal {
+        ir.push_str(&format!("  call void @free(ptr {from})\n"));
+    }
     Ok(())
 }
 

@@ -2684,6 +2684,21 @@ impl<'a> Checker<'a> {
         // `String + &str`: rustc's `Add<&str> for String`, which takes the left
         // side by value and grows its buffer. It is not the numeric operator, so it
         // is read before the two sides are unified.
+        // A comparison involving a `String` is rustc's `PartialEq<str>`, which this
+        // build has no impl for: refused by name, because `E0277` would tell the
+        // reader rustc refuses a program it compiles.
+        if op.is_comparison() && (left_ty == Ty::String || right_ty == Ty::String) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a comparison between `{}` and `{}` (this build has no `PartialEq` for `String`)",
+                    self.shown(left_ty),
+                    self.shown(right_ty)
+                ),
+            );
+            return Err(());
+        }
         if op == BinOp::Add && left_ty == Ty::String {
             if right_ty != Ty::Str {
                 self.diags.error(
@@ -2933,7 +2948,8 @@ impl<'a> Checker<'a> {
             }
         }
         if callee.len() > 1 {
-            let Some((item, qualifier)) = callee.split_last() else { unreachable!("a path has a segment") };            // `Shape::Circle(…)` is a constructor and `Point::new(…)` an
+            let Some((item, qualifier)) = callee.split_last() else { unreachable!("a path has a segment") };
+            // `Shape::Circle(…)` is a constructor and `Point::new(…)` an
             // associated function; both are reached through a type, wherever the
             // type's path starts.
             if qualifier.len() == 1 && qualifier[0] == "Self" {
@@ -3717,9 +3733,10 @@ impl<'a> Checker<'a> {
     ///
     /// `String` is a type of the language here rather than a declared struct, so
     /// its constructors are read at the call. `from` is the `&str` conversion
-    /// rustc's `From<&str> for String` performs; every other `From` source
-    /// (`From<i64>`, `From<char>`, `From<&String>`) is a surface this build does
-    /// not have, and is refused by name rather than by a type mismatch.
+    /// rustc's `From<&str> for String` performs, and a `&String` reaches it by
+    /// reading as the view. Every other source is `E0277` — the trait bound rustc
+    /// names — including a `String`, which rustc's identity `impl<T> From<T> for T`
+    /// accepts and this build does not.
     fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
             ("new", 0) => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringNew }),
@@ -3816,6 +3833,15 @@ impl<'a> Checker<'a> {
         if let ExprKind::Path { segments, .. } = &expr.kind {
             if segments.len() == 1 {
                 if let Some(local) = self.lookup_local(&segments[0]) {
+                    // The argument is borrowed, not moved — but a binding that gave
+                    // its value away holds nothing to borrow, and rustc says so with
+                    // `E0382` before the macro expands.
+                    let decl = &self.locals[local as usize];
+                    if decl.moved {
+                        let name = decl.name.clone();
+                        self.diags.error(Code::USE_OF_MOVED, expr.span, format!("use of moved value: `{name}`"));
+                        return Err(());
+                    }
                     return Ok(TExpr {
                         ty: self.locals[local as usize].ty,
                         span: expr.span,
@@ -4029,10 +4055,16 @@ impl<'a> Checker<'a> {
             // so no `impl` declares them.
             Ty::String => {
                 let usize_ty = Ty::Int(IntTy::Usize);
-                let place = match &receiver_expr.kind {
-                    TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
-                    TExprKind::Read { place } => place.clone(),
-                    _ => TPlace { local: 0, projections: Vec::new() },
+                // A view of a temporary would be a pointer into a slot that is gone
+                // when the view is used, which is rustc's E0716 for the same
+                // program. This build has no temporary-lifetime rule, so the shape
+                // is refused by name rather than given a fabricated place.
+                let view_of = |receiver: &TExpr| -> Option<TPlace> {
+                    match &receiver.kind {
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                        TExprKind::Read { place } => Some(place.clone()),
+                        _ => None,
+                    }
                 };
                 match (name, args.len()) {
                     ("len", 0) => {
@@ -4052,6 +4084,14 @@ impl<'a> Checker<'a> {
                         });
                     }
                     ("as_str", 0) | ("as_bytes", 0) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `String` that is not a place (the view would outlive the string)"),
+                            );
+                            return Err(());
+                        };
                         let bytes = name == "as_bytes";
                         let ty = match bytes {
                             true => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
@@ -4972,31 +5012,35 @@ impl<'a> Checker<'a> {
             ExprKind::MethodCall { receiver, name, args, .. }
                 if args.is_empty() && (name == "chars" || name == "bytes") =>
             {
-                let string = self.check_expr(receiver, None)?;
                 // `a_string.chars()`: rustc reaches the `str` methods through
                 // `Deref`, and this build reads the same two words off the string.
-                let string = match self.representative(string.ty) {
-                    Ty::Str => string,
-                    Ty::String => {
-                        let place = match &string.kind {
-                            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
-                            TExprKind::Read { place } => place.clone(),
-                            _ => {
-                                refusal(self.diags, span, &format!("`{name}` on a `String` that is not a place"));
-                                return Err(());
-                            }
-                        };
-                        TExpr { ty: Ty::Str, span: string.span, kind: TExprKind::StringView { base: place, bytes: false } }
+                // A `String` is read, never moved: the loop looks at its buffer, so
+                // a program that uses the string after the loop is ordinary Rust.
+                let string = match self.is_place(receiver) {
+                    true => {
+                        let (place, ty) = self.check_place(receiver)?;
+                        match self.representative(ty) {
+                            Ty::String => TExpr {
+                                ty: Ty::Str,
+                                span: receiver.span,
+                                kind: TExprKind::StringView { base: place, bytes: false },
+                            },
+                            _ => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
+                        }
                     }
-                    other => {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!("`{name}` on a `{}` (this build has it on `&str` and `String`)", self.shown(other)),
-                        );
-                        return Err(());
-                    }
+                    false => self.check_expr(receiver, None)?,
                 };
+                if !matches!(self.representative(string.ty), Ty::Str) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`{name}` on a `{}` (this build has it on `&str` and on a `String` that is a place)",
+                            self.shown(string.ty)
+                        ),
+                    );
+                    return Err(());
+                }
                 let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
                 if name == "chars" {
                     let var = self.open_loop_binding(binding, Ty::Char, span, false);

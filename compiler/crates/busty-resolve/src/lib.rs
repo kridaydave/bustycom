@@ -4165,7 +4165,8 @@ fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span)
     res.item_path(store, module, &path, false, Namespace::Type, span).ok()
 }
 
-pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {    // One instantiation failure is one diagnostic: the same failing instantiation
+pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
+    // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would
     // otherwise print the same recursion twice.
     if res.reported_instantiation == Some(template) {

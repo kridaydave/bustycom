@@ -679,21 +679,33 @@ because they are runtime behaviour this layer deliberately does not implement:
   `+` that takes `&str`. `format!` answers one too. `Display` and `Debug` on it
   write its bytes, so `println!("{}", s)` and `println!("{:?}", s)` print what
   rustc prints, and `String` is a struct field, an argument, a return and a move —
-  a whole-value read of one moves it, and a second use is `E0382`.
+  a whole-value read of one moves it, and a second use is `E0382`, including a use
+  as a `println!` argument, which borrows what it prints.
   The name is the prelude's, as rustc's is: `String` needs no import, a crate that
   declares its own `String` shadows it, and `use std::string::String;` is refused
   under `BUSTY002` by name, because this type is not an item in a module a `use`
-  can reach. `String::from` of anything but a `&str` is `E0277` — the same code
-  rustc answers — so `String::from(1)` is one error either way.
-  Four shapes are refused by name rather than given a type they do not have:
+  can reach. `String::from` takes a `&str`, and a `&String` reaches it by reading
+  as the view: `String::from(1)` is `E0277`, the same code rustc answers, and
+  `String::from(a)` where `a` is a `String` is `E0277` here where rustc's identity
+  `impl<T> From<T> for T` accepts — the one `From` source this build lacks and
+  rustc has.
+  Six shapes are refused by name rather than given a type they do not have:
   `&mut String` (this build has no reference to a `String`; `as_str` reads one),
   `Vec<String>` and `Option<String>` (an element and an option payload are a
-  number, a `bool`, a float, a struct or an enum), and `chars()`/`bytes()` written
-  as a *value* rather than as a `for` head (`refusals` — the `Iterator` trait the
-  methods would return is not here; `for c in s.chars()` and `for b in s.bytes()`
-  are). `&s` on a `String` is read as its `&str` view: rustc's type is `&String`,
-  and the two words are the same, so this is an acceptance wider than rustc's and
-  not a refusal.
+  number, a `bool`, a float, a struct or an enum), `chars()`/`bytes()` written as a
+  *value* rather than as a `for` head (the `Iterator` trait the methods would return
+  is not here; `for c in s.chars()` and `for b in s.bytes()` are), `as_str()` and
+  `as_bytes()` on a `String` that is not a place (the view would outlive the string
+  — rustc's `E0716`), and any comparison involving a `String` (`PartialEq<str>` is
+  not an impl this build has, so `s == "x"` says *not implemented* rather than
+  `E0277`, which rustc — that compiles it — would never answer).
+  `&s` on a `String` is read as its `&str` view: rustc's type is `&String` — one
+  word — where the view this build makes is two, and every caller of a `&String`
+  wants the view, so this is an acceptance wider than rustc's and not a refusal.
+  The second such acceptance is `s.push_str(s.as_str())`: rustc refuses it with
+  `E0502` — a live borrow of `s` beside a `&mut` one — and this build has no borrow
+  checker, so it copies the bytes out of the way first and appends them, which is
+  what the program meant.
   A `String`'s buffer is freed exactly where a `Vec`'s is — at the end of the frame
   that owns it and before every `return` — and it leaks exactly where a `Vec` leaks:
   one declared inside a loop body or an inner block is freed when the frame returns
