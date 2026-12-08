@@ -9,7 +9,7 @@ set -u
 
 harness() {
     ./busty selftest --json &&
-    ./scripts/check_compat_claims.py --mutate --text &&
+    python3 scripts/check_compat_claims.py --mutate --text &&
     python3 scripts/test_check_compat_claims.py -v &&
     ./scripts/check_compiler_budget.py --mutate --json &&
     python3 scripts/test_check_compiler_budget.py -v &&

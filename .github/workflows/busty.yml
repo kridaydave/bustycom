@@ -112,7 +112,12 @@ jobs:
           ./scripts/gate_lanes.sh > lane-all.log 2>&1
           rc=$?
           for log in lane-harness.log lane-compiler.log lane-conformance.log; do
-            if [ -f "$log" ]; then echo "===== $log"; tail -n 80 "$log"; fi
+            if [ -f "$log" ]; then
+              echo "===== $log: failures"
+              grep -n -E 'FAIL:|FAILED|Traceback|::error|Error' "$log" | head -20
+              echo "===== $log: tail"
+              tail -n 60 "$log"
+            fi
           done
           [ -f lane-all.log ] && tail -n 20 lane-all.log
           exit $rc

@@ -35,6 +35,7 @@ ROOT = os.path.dirname(HERE)
 CHECKER = os.path.join(HERE, "check_1m_baseline.py")
 EXPERIMENT = os.path.join(ROOT, "experiments", "1m-baseline")
 README = os.path.join(EXPERIMENT, "README.md")
+LANES = os.path.join(ROOT, "scripts", "gate_lanes.sh")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "busty.yml")
 LEDGER = os.path.join(ROOT, "docs", "claim-ledger.md")
 LOGS = ("01-runtime-specs-and-toolchain.log", "02-fixture-fingerprints.log",
@@ -239,12 +240,21 @@ class Gate(unittest.TestCase):
                 call()
 
     def test_check_runs_in_the_required_selftest_job(self):
+        # Two hops: the job every merge waits on runs the lanes script, and that
+        # script's harness lane runs this gate. Checking only the workflow would
+        # pass a job that runs a script which dropped the gate.
         with open(WORKFLOW, encoding="utf-8") as handle:
             text = handle.read()
         start = text.index("\n  selftest:")
         end = text.index("\n  memory:", start)
-        self.assertIn("check_1m_baseline.py", text[start:end],
-                      "the 1M-baseline gate is not in the `selftest` job, so no merge "
+        job = text[start:end]
+        self.assertIn("gate_lanes.sh", job,
+                      "the `selftest` job does not run the lanes script, so no merge "
+                      "waits on the gates inside it")
+        with open(LANES, encoding="utf-8") as handle:
+            lanes = handle.read()
+        self.assertIn("check_1m_baseline.py", lanes.split("harness() {", 1)[1].split("\n}", 1)[0],
+                      "the 1M-baseline gate is not in the harness lane, so no merge "
                       "waits on it")
 
 
