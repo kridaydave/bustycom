@@ -711,6 +711,12 @@ impl LlvmBackend {
                     // The value's glue, read from the place's address: a box frees
                     // its allocation, and owned fields are released through it.
                     Statement::Drop(place) => {
+                        // A value with no storage — a zero-sized struct — owns
+                        // nothing: there is no address to drop and no glue to run.
+                        let ty = item.mir.locals.get(place.local.0 as usize).copied().unwrap_or(Ty::Unit);
+                        if item.llvm(ty) == "void" || !needs_glue(item, ty) {
+                            continue;
+                        }
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
                         emit_drop(item, ty, pointer, &mut temps, &mut ir)?;
                         continue;

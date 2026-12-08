@@ -762,6 +762,15 @@ impl Resolution {
         self.derefs.iter().find(|row| self.head(row.self_ty) == head)
     }
 
+    /// The impl of one of the two dereference traits for this type: `mutable`
+    /// picks `DerefMut` over `Deref`.
+    pub fn deref_impl(&self, ty: Ty, mutable: bool) -> Option<&DerefImpl> {
+        let head = self.head(ty);
+        self.derefs
+            .iter()
+            .find(|row| row.mutable == mutable && self.head(row.self_ty) == head)
+    }
+
     /// The `drop` method a type's glue runs, if it implements `Drop`.
     pub fn drop_method(&self, ty: Ty) -> Option<DefId> {
         let Ty::Adt(def) = ty else { return None };
@@ -3095,13 +3104,14 @@ fn signature_of(
         params.push(ty);
     }
     let ret = ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
-    if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) {
+    if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. })) {
         // A function returning a reference is a lifetime-annotated program, and
         // this build checks none: a `&local` returned from a body would dangle and
-        // rustc's borrow checker is what refuses it. `&T` is the same shape as
-        // `&Wrap<T>`: a reference this build does not carry out of a body, so it is
-        // refused by name rather than left to reach a caller as an unresolved
-        // reference.
+        // rustc's borrow checker is what refuses it. One shape is not
+        // lifetime-annotated — a method with a `&self`/`&mut self` receiver, whose
+        // elided return borrow is the receiver's, which is what makes `Deref`'s
+        // `fn deref(&self) -> &Target` lowerable — so that one is accepted and
+        // every other is refused by name.
         refusal(
             diags,
             item_span,
@@ -3555,10 +3565,13 @@ fn register_impl(
                         method.trait_def == Some(trait_def) && method.name == method_name && res.head(method.self_ty) == head
                     })
                     .map(|method| method.def);
+                // `Deref` names the associated type; `DerefMut` inherits it from
+                // `Deref` and names only its method, which is rustc's shape.
+                let needs_target = name == "Deref";
                 match (method, target) {
-                    (Some(method), Some(target)) => res.derefs.push(DerefImpl {
+                    (Some(method), target) if !needs_target || target.is_some() => res.derefs.push(DerefImpl {
                         self_ty,
-                        target,
+                        target: target.unwrap_or(Ty::Unit),
                         method,
                         mutable: name == "DerefMut",
                     }),

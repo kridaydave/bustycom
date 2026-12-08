@@ -2,8 +2,9 @@
 // stdout = "5\n9\n4\n"
 // exit = 0
 //
-// Writing through a box: `&mut *b` borrows the value on the heap and `*b = v`
-// replaces it. Both need the binding to be `mut`, exactly as rustc requires.
+// Writing through a box: `&mut *b` borrows the value on the heap and an
+// assignment through `*b` replaces it. Both need the binding to be `mut`, exactly
+// as rustc requires.
 // ---
 struct Counter {
     n: i64,

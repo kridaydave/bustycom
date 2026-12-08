@@ -2846,7 +2846,7 @@ impl<'a> Checker<'a> {
         // the last is the coercion rustc applies, and the only one this build
         // lowers.
         let mut through_user_deref = false;
-        let (method, inst, base_ty) = loop {
+        let (method, inst, base_ty) = 'lookup: loop {
             let base_ty = match receiver_ty {
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
@@ -2881,15 +2881,35 @@ impl<'a> Checker<'a> {
                 }
                 Lookup::Missing => {
                     // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
-                    // implementing `Deref` runs the wrapper's own `deref` first.
+                    // implementing `Deref` runs the wrapper's own `deref` first, and
+                    // `DerefMut` is the one that applies when the method needs a
+                    // mutable receiver.
                     if !through_user_deref {
-                        if let Some((call, referent)) = self.deref_call(receiver_expr, base_ty, span) {
-                            let Ty::Adt(referent) = referent else { return Err(()) };
+                        for mutable in [false, true] {
+                            let Some((call, referent)) = self.deref_call(receiver_expr.clone(), base_ty, span, mutable) else {
+                                continue;
+                            };
+                            let Ty::Adt(referent) = referent else { continue };
+                            // Only a dereference that actually finds the method is
+                            // taken, and only one whose borrow the method's receiver
+                            // fits: `Deref` is tried before `DerefMut`, a `&mut self`
+                            // method needs the mutable one, and a wrapper with only
+                            // the second must use it.
+                            match self.applicable_method(Ty::Adt(referent), name, span, true) {
+                                Lookup::Found(found, _) => {
+                                    let needs_mutable = matches!(found.receiver, Some(busty_syntax::ReceiverKind::MutRef));
+                                    if needs_mutable && !mutable {
+                                        continue;
+                                    }
+                                }
+                                _ => continue,
+                            }
+                            let Ty::Ref { mutable, .. } = call.ty else { continue };
                             receiver_expr = call;
-                            receiver_ty = Ty::Ref { def: referent, mutable: false };
+                            receiver_ty = Ty::Ref { def: referent, mutable };
                             receiver_local = None;
                             through_user_deref = true;
-                            continue;
+                            continue 'lookup;
                         }
                     }
                     self.diags.error(
@@ -3012,8 +3032,8 @@ impl<'a> Checker<'a> {
     /// One level of the `Deref`/`DerefMut` coercion: the call to the impl's method
     /// and the type it hands back a reference to. `None` when the type has no such
     /// impl, or when the method's return type is not a reference.
-    fn deref_call(&mut self, receiver: TExpr, base_ty: Ty, span: Span) -> Option<(TExpr, Ty)> {
-        let row = self.res.deref_of(base_ty)?.clone();
+    fn deref_call(&mut self, receiver: TExpr, base_ty: Ty, span: Span, mutable: bool) -> Option<(TExpr, Ty)> {
+        let row = self.res.deref_impl(base_ty, mutable)?.clone();
         let name = match row.mutable {
             true => "deref_mut",
             false => "deref",
