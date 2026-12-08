@@ -87,19 +87,19 @@ at the first item's boundary, because the pass fuses them per item.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 5572 | 5572 | 0 | 0 | 0 |
-| expand | 5636 | 5636 | 0 | 0 | 0 |
-| lower | 5640 | 5640 | 1 | 2 | 1 |
-| resolve | 5652 | 5652 | 1 | 2 | 1 |
-| coherence | 5652 | 5652 | 1 | 2 | 1 |
-| typeck | 5716 | 5716 | 1 | 2 | 1 |
-| mir | 5716 | 5716 | 1 | 2 | 1 |
-| borrowck | 5716 | 5716 | 1 | 2 | 1 |
-| mono | 5716 | 5716 | 1 | 2 | 1 |
-| codegen | 5844 | 5844 | 1 | 2 | 1 |
-| link | 5848 | 5848 | 1 | 2 | 1 |
+| parse | 6784 | 6784 | 0 | 0 | 0 |
+| expand | 6848 | 6848 | 0 | 0 | 0 |
+| lower | 6912 | 6912 | 21 | 31 | 10 |
+| resolve | 7180 | 7180 | 21 | 31 | 10 |
+| coherence | 7308 | 7308 | 21 | 31 | 10 |
+| typeck | 7692 | 7692 | 21 | 31 | 10 |
+| mir | 7692 | 7692 | 21 | 31 | 10 |
+| borrowck | 7692 | 7692 | 21 | 31 | 10 |
+| mono | 7692 | 7692 | 21 | 31 | 10 |
+| codegen | 7884 | 7884 | 21 | 31 | 10 |
+| link | 7884 | 7884 | 21 | 31 | 10 |
 
-Peak over the run: **5848 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **7884 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -137,19 +137,19 @@ floor readings of a debug build of a few dozen lines and are not a budget claim.
 
 | phase | VmHWM (kB) | VmRSS (kB) | defs | hir | bodies |
 |---|---:|---:|---:|---:|---:|
-| parse | 5984 | 5984 | 0 | 0 | 0 |
-| expand | 5984 | 5984 | 0 | 0 | 0 |
-| lower | 5984 | 5984 | 12 | 44 | 8 |
-| resolve | 5996 | 5996 | 12 | 44 | 8 |
-| coherence | 5996 | 5996 | 12 | 44 | 8 |
-| typeck | 6124 | 6124 | 12 | 44 | 8 |
-| mir | 6124 | 6124 | 12 | 44 | 8 |
-| borrowck | 6124 | 6124 | 12 | 44 | 8 |
-| mono | 6124 | 6124 | 12 | 44 | 8 |
-| codegen | 6188 | 6188 | 12 | 44 | 8 |
-| link | 6188 | 6188 | 12 | 44 | 8 |
+| parse | 6972 | 6972 | 0 | 0 | 0 |
+| expand | 6972 | 6972 | 0 | 0 | 0 |
+| lower | 7036 | 7036 | 32 | 73 | 17 |
+| resolve | 7304 | 7304 | 32 | 73 | 17 |
+| coherence | 7432 | 7432 | 32 | 73 | 17 |
+| typeck | 7752 | 7752 | 32 | 73 | 17 |
+| mir | 7816 | 7816 | 32 | 73 | 17 |
+| borrowck | 7816 | 7816 | 32 | 73 | 17 |
+| mono | 7816 | 7816 | 32 | 73 | 17 |
+| codegen | 8008 | 8008 | 32 | 73 | 17 |
+| link | 8124 | 8124 | 32 | 73 | 17 |
 
-Peak over the run: **6188 kB**; 11 phases stamped once each, in the driver's order; the module was
+Peak over the run: **8124 kB**; 11 phases stamped once each, in the driver's order; the module was
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
@@ -173,10 +173,10 @@ case that busty refuses under `BUSTY002`, the code for a surface not implemented
 `refused`: a result, not a failure. A `pass` case that busty compiles into a different program,
 crashes on, or refuses under any other code — `BUSTY001` and a compiler error code included — is
 `failed`, a bug; an `error` case is the one place a refusal is a pass, because rejection is what it
-asks for. Of 230 cases, 210 pass, 20 are refusals and 0 fail. The 210 passes are of two kinds: 136
-are programs that wrote the bytes rustc's binary wrote, and 74 are invalid programs both compilers
+asks for. Of 240 cases, 222 pass, 18 are refusals and 0 fail. The 222 passes are of two kinds: 147
+are programs that wrote the bytes rustc's binary wrote, and 75 are invalid programs both compilers
 refused with the same code — a refusal is never counted as a pass of a program that must run. The
-floor is 210 cases passing and 230 cases in the corpus; the corpus cannot shrink, and the floor
+floor is 222 cases passing and 240 cases in the corpus; the corpus cannot shrink, and the floor
 rises on the commit that implements more of the language.
 
 | category | cases | passed | refused | failed |
@@ -185,13 +185,14 @@ rises on the commit that implements more of the language.
 | crate | 74 | 68 | 6 | 0 |
 | errors | 23 | 23 | 0 | 0 |
 | expr | 26 | 24 | 2 | 0 |
-| items | 28 | 23 | 5 | 0 |
-| macros | 34 | 30 | 4 | 0 |
+| fmt | 10 | 9 | 1 | 0 |
+| items | 28 | 24 | 4 | 0 |
+| macros | 34 | 32 | 2 | 0 |
 | slice | 8 | 7 | 1 | 0 |
 | vec | 17 | 16 | 1 | 0 |
-| **total** | **230** | **210** | **20** | **0** |
+| **total** | **240** | **222** | **18** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `43bd9f3d0f74ac88`, 230 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `7e9ee26cdfca5af2`, 240 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against

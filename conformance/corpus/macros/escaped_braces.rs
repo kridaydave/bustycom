@@ -1,10 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "{}\n"
 // exit = 0
 //
-// `{{` is an escaped brace, so this prints two literal braces and takes no
-// arguments. It is still format-string surface, and this build refuses any
-// literal carrying a brace rather than printing one it has not parsed.
+// `{{` and `}}` are literal braces: the format string expands to two characters
+// and takes no arguments. Promoted from a `refuse` case when `core::fmt` landed —
+// the format reader now pairs braces instead of refusing any literal that carries
+// one.
 // ---
 fn main() { println!("{{}}"); }
