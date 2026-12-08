@@ -721,6 +721,31 @@ because they are runtime behaviour this layer deliberately does not implement:
     introduces is not followed, so `use std::marker::Copy as C; T: C` and
     `use core::marker; fn f<T: marker::Copy>()` are both `E0405`, where rustc
     accepts them.
+  - **`impl Trait` in parameter position is an anonymous type parameter.**
+    `fn f(g: impl FnOnce(&mut Formatter) -> fmt::Result)` is lowered to
+    `fn f<T: FnOnce(&mut Formatter) -> fmt::Result>(g: T)` — the bars are appended
+    after the written parameters, so the caller infers each one from its argument
+    and the body calls through the bound exactly as it does for a written
+    parameter (`p45_impl_trait_params`, `conformance/corpus/items/impl_trait_param.rs`).
+    Every limit that follows is the limit on a written parameter, not a second
+    one: a bar on a trait this build does not carry is `E0405`
+    (`impl Iterator<Item = i64>` and `impl From<i64>` name no trait here, as
+    `T: Iterator` does not), a bar whose argument type fails its bound is `E0277`
+    (`&str: Display` is not satisfied here either), and a marker bar (`impl Copy`)
+    is accepted and unchecked like its written form. Three shapes are refused *by
+    name* (`BUSTY002`) where rustc accepts them: a bar behind a reference
+    (`x: &impl Display`, which is the reference rule and not this one), a bar on
+    a method — inherent or in a trait, where rustc's `impl Trait` makes the method
+    generic and this build instantiates only the impl's own parameters
+    (`refusals/generic_method.rs`) — and a bar with an associated-type binding in
+    its path (`impl Iterator<Item = i64>`), which is `E0405` on the trait's name
+    rather than a refusal because the `Item = i64` half is never read: a bound's
+    path arguments are dropped here, exactly as they are on a written parameter.
+    `impl Trait` in *return* position stays refused by name
+    (`refusals/impl_trait_return.rs`): the hidden type would have to be named at
+    every call site. One divergence: an explicit `f::<i64>(g)` writing the
+    anonymous parameter is `E0107` in rustc and is read as an ordinary argument
+    here, so it reports the argument's own type mismatch (`E0308`) instead.
 
 - **Modules and paths, what is not resolved.** `mod name;` finds `name.rs` or
   `name/mod.rs` beside the file that declares it (the crate root's own directory,
