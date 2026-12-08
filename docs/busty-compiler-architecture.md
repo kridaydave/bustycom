@@ -340,7 +340,10 @@ What the map's key may be is the compiler's `K: Hash + Eq` obligation, answered
 here rather than left to a trait it cannot call: an integer, a `bool`, a `char` or
 a `&str` is hashed by the rule above, and any other key is refused **at the
 instantiation**, naming the key — because hashing a struct's bytes would hash its
-padding, which is a wrong table rather than a missing feature. The divergence is
+padding, which is a wrong table rather than a missing feature. A *value* is an
+element type — a number, a `bool`, a `char`, a struct or an enum — because every
+lookup answers it as `&V` or as an `Option<V>`; a `&str` value is refused for the
+same reason a `&str` slice element is. The divergence is
 in `compiler/corpus/README.md`, with the iteration order (the probe's slot order,
 never rustc's) and the `&str`-key binding (`&str`, not `&&str`).
 
