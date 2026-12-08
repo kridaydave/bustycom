@@ -137,6 +137,9 @@ impl<'a> CodegenItem<'a> {
             // written here rather than as a `%adtN`: they are built in, so no
             // registration row describes them.
             Ty::Vec { .. } => "{ ptr, i64, i64 }".to_owned(),
+            // A `String` is the same three words in the same order: the buffer,
+            // the live length and the capacity.
+            Ty::String => "{ ptr, i64, i64 }".to_owned(),
             Ty::Option { elem } => format!("{{ i1, {} }}", self.llvm(elem.ty())),
             // A function pointer and a function item are one word; a captured
             // address is too.
@@ -631,6 +634,28 @@ impl LlvmBackend {
         });
         let mut declared: Vec<DefId> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
+        // `for c in s.chars()` decodes UTF-8, and the decoder is one function of
+        // this module's, emitted below when a turn of a loop uses it.
+        let uses_char_decode = item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|statement| matches!(statement, Statement::Assign(_, Rvalue::StrCharStep { .. })))
+        });
+        // A `String` that is made or appended to needs the allocator and the byte
+        // copy; a `push(char)` also needs the UTF-8 encoder.
+        let mut uses_string_heap = false;
+        let mut uses_char_encode = false;
+        for block in &item.mir.blocks {
+            for statement in &block.statements {
+                let Statement::Assign(_, rvalue) = statement else { continue };
+                match rvalue {
+                    Rvalue::StringFrom(_) | Rvalue::StrPush { .. } => uses_string_heap = true,
+                    Rvalue::CharPush { .. } => {
+                        uses_string_heap = true;
+                        uses_char_encode = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         // A `Vec` this body grows, shrinks or frees needs the allocator, and the
         // entry points are declared together: a module that calls one of them
         // names the family. The sync prelude's primitives reach the same family, so
@@ -771,6 +796,8 @@ impl LlvmBackend {
                     Rvalue::Deref(operand) => vec![operand],
                     Rvalue::Cast { value, .. } => vec![value],
                     Rvalue::ElementGet { index, .. } => vec![index],
+                    Rvalue::StrCharStep { at, .. } => vec![at],
+                    Rvalue::StringFrom(operand) | Rvalue::StrPush { value: operand, .. } | Rvalue::CharPush { value: operand, .. } => vec![operand],
                     Rvalue::UnwrapOr { value, default } => vec![value, default],
                     Rvalue::IntMethod { value, arg, .. } => match arg {
                         Some(arg) => vec![value, arg],
@@ -789,6 +816,8 @@ impl LlvmBackend {
                     | Rvalue::Capacity(_)
                     | Rvalue::Pop(_)
                     | Rvalue::Closure { .. }
+                    | Rvalue::StringNew
+                    | Rvalue::StringView(_)
                     | Rvalue::OptionNone { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -904,6 +933,12 @@ impl LlvmBackend {
         // what they allocate, and two declarations of `malloc` in one module are a
         // redefinition `llc` rejects: the family is declared once, for whichever
         // of them asked first.
+        if uses_string_heap {
+            needs_allocator = true;
+            if !needed_libc.contains(&"llvm.memcpy") {
+                needed_libc.push("llvm.memcpy");
+            }
+        }
         if needs_heap || needs_allocator || !used_intrinsics.is_empty() {
             declares.push_str("declare ptr @malloc(i64 noundef)\n");
             declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
@@ -1014,6 +1049,14 @@ impl LlvmBackend {
             ir.push_str(&fmt_runtime(&used_intrinsics));
             ir.push('\n');
         }
+        if uses_char_decode {
+            ir.push_str(STR_CHAR_RUNTIME);
+            ir.push('\n');
+        }
+        if uses_char_encode {
+            ir.push_str(STR_CHAR_ENCODE);
+            ir.push('\n');
+        }
 
         let is_main = item.symbol == "main";
         let params: Vec<String> = (0..item.mir.params)
@@ -1045,13 +1088,13 @@ impl LlvmBackend {
             }
             ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
         }
-        // A vector or an option local starts empty: no buffer, no length, no
-        // capacity, and `None`. That is what makes a free of one that a path never
-        // wrote a no-op rather than a free of whatever the slot held, which is the
-        // drop flag this build does not have.
+        // A vector, a string or an option local starts empty: no buffer, no length,
+        // no capacity, and `None`. That is what makes a free of one that a path
+        // never wrote a no-op rather than a free of whatever the slot held, which
+        // is the drop flag this build does not have.
         for index in item.mir.params as usize..item.mir.locals.len() {
             let ty = item.mir.locals[index];
-            if matches!(ty, Ty::Vec { .. } | Ty::Option { .. }) {
+            if matches!(ty, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
                 ir.push_str(&format!("  store {} zeroinitializer, ptr %l{index}\n", item.llvm(ty)));
             }
         }
@@ -1140,7 +1183,7 @@ impl LlvmBackend {
                     // empty, so only one slot can free the buffer.
                     Statement::MoveVec { from, to } => {
                         let (pointer, ty) = place_address(item, from, &mut temps, &mut ir)?;
-                        if !matches!(ty, Ty::Vec { .. }) {
+                        if !matches!(ty, Ty::Vec { .. } | Ty::String) {
                             return Err(format!("a move out of a `{}`, which is not a vector", ty.name()));
                         }
                         let moved = temps.next();
@@ -1302,6 +1345,49 @@ impl LlvmBackend {
                     Rvalue::Len(place) => {
                         let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
                         ir.push_str(&format!("  store i64 {len}, ptr %l{}\n", dest.0));
+                    }
+                    // An empty `String` is three zero words, exactly as an empty
+                    // vector is.
+                    Rvalue::StringNew => {
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::StringFrom(source) => {
+                        emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
+                    }
+                    // A push writes through the place, and the value it stores is
+                    // nothing: the local it is assigned to is a `()` sink.
+                    Rvalue::StrPush { base, value } => {
+                        emit_str_push(item, base, value, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::CharPush { base, value } => {
+                        emit_char_push(item, base, value, &mut temps, &mut ir)?;
+                    }
+                    // `as_str()` / `as_bytes()`: the buffer and its length are the
+                    // two words a `&str` already is, so this is a load of each.
+                    Rvalue::StringView(base) => {
+                        let (data, len, _) = sequence_parts(item, base, &mut temps, &mut ir)?;
+                        let whole = temps.next();
+                        ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"));
+                        let view = temps.next();
+                        ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{whole}, i64 {len}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
+                    }
+                    // One turn of a `chars` loop: the scalar value at this byte
+                    // offset, and the offset just past it (written into the loop's
+                    // own counter, which is what `next` names).
+                    Rvalue::StrCharStep { base, at, next } => {
+                        let (data, len, _) = sequence_parts(item, base, &mut temps, &mut ir)?;
+                        let (offset, _) = value_of(item, at, &mut temps, &mut ir)?;
+                        let decoded = temps.next();
+                        ir.push_str(&format!(
+                            "  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr {data}, i64 {offset}, i64 {len})\n"
+                        ));
+                        let code = temps.next();
+                        ir.push_str(&format!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+                        ir.push_str(&format!("  store i32 %{code}, ptr %l{}\n", dest.0));
+                        let after = temps.next();
+                        ir.push_str(&format!("  %{after} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"));
+                        ir.push_str(&format!("  store i64 %{after}, ptr %l{}\n", next.0));
                     }
                     // An empty vector is three zero words; a vector with room is
                     // one allocation of `n` elements' bytes and both counts set to
@@ -1914,6 +2000,16 @@ impl LlvmBackend {
                                         ir.push_str(&format!("  %{temp} = call i64 @busty_fmt_open(i64 {value})\n"));
                                         if item.llvm(dest_ty) != "void" {
                                             ir.push_str(&format!("  store i64 %{temp}, ptr %l{}\n", dest.0));
+                                        }
+                                    }
+                                    Intrinsic::TakeString => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let temp = temps.next();
+                                        ir.push_str(&format!(
+                                            "  %{temp} = call {{ ptr, i64, i64 }} @busty_fmt_take_string(ptr {value})\n"
+                                        ));
+                                        if item.llvm(dest_ty) != "void" {
+                                            ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{temp}, ptr %l{}\n", dest.0));
                                         }
                                     }
                                     Intrinsic::Take => {
@@ -2725,6 +2821,15 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
         }
+        // A `String` is a buffer and a length exactly as a `u8` vector is.
+        Ty::String => {
+            let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
+            Ok((format!("%{data}"), format!("%{length}"), Ty::Int(busty_store::IntTy::U8)))
+        }
         other => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", other.name())),
     }
 }
@@ -2740,7 +2845,7 @@ fn vec_words(
     ir: &mut String,
 ) -> Result<(String, String, String, String), String> {
     let (pointer, ty) = place_address(item, place, temps, ir)?;
-    if !matches!(ty, Ty::Vec { .. }) {
+    if !matches!(ty, Ty::Vec { .. } | Ty::String) {
         return Err(format!("the words of a `{}`, which is not a vector", ty.name()));
     }
     let mut slots = Vec::with_capacity(3);
@@ -2813,6 +2918,208 @@ fn emit_push(
     Ok(())
 }
 
+/// `String::from(s)`: a buffer holding the length of `s`'s bytes, and a length and
+/// capacity set to it. A `&str` of no bytes allocates nothing, which is what
+/// `std`'s `String` does — the three words stay zero.
+fn emit_string_from(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    source: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (data, len, cap, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (bytes, bytes_len, ty) = sequence_parts_of_value(item, source, temps, ir)?;
+    if !matches!(ty, Ty::Str) {
+        return Err(format!("`String::from({})`, which is not a `&str`", ty.name()));
+    }
+    // The three words are the destination's before the branch: a `&str` of no
+    // bytes takes the other arm and never writes them, and a slot left holding
+    // whatever the frame found there is a free of a pointer nobody allocated.
+    ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", base.local.0));
+    let empty = temps.next();
+    ir.push_str(&format!("  %{empty} = icmp eq i64 {bytes_len}, 0\n"));
+    let (copy_bb, done_bb) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{empty}, label %{done_bb}, label %{copy_bb}\n"));
+    ir.push_str(&format!("{copy_bb}:\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @malloc(i64 noundef {bytes_len})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
+    ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{buffer}, ptr {bytes}, i64 {bytes_len}, i1 false)\n"));
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 {bytes_len}, ptr {len}\n"));
+    ir.push_str(&format!("  store i64 {bytes_len}, ptr {cap}\n"));
+    ir.push_str(&format!("  br label %{done_bb}\n"));
+    ir.push_str(&format!("{done_bb}:\n"));
+    let _ = data;
+    Ok(())
+}
+
+/// `s.push_str(t)`: the bytes go at the length, and when the length plus theirs
+/// passes the capacity the buffer is reallocated. Growth is `std`'s shape — twice
+/// the capacity, and at least eight bytes.
+fn emit_str_push(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (bytes, bytes_len, ty) = sequence_parts_of_value(item, value, temps, ir)?;
+    if !matches!(ty, Ty::Str) {
+        return Err(format!("pushing a `{}` into a `String`", ty.name()));
+    }
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+    let want = temps.next();
+    ir.push_str(&format!("  %{want} = add i64 %{len}, {bytes_len}\n"));
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
+    // `s.push_str(s.as_str())` hands the string its own bytes. rustc refuses that
+    // program — a live borrow of `s` beside a `&mut` one, `E0502` — and this build
+    // has no borrow checker, so the copy has to survive it: everything but a
+    // literal (which cannot point into the buffer) is copied into a scratch block
+    // first, and the scratch goes back to the allocator once it has been appended.
+    let literal = matches!(value, Operand::Str(_));
+    let from = if literal {
+        bytes.clone()
+    } else {
+        let scratch = temps.next();
+        ir.push_str(&format!("  %{scratch} = call ptr @malloc(i64 noundef {bytes_len})\n"));
+        checked_allocation(&format!("%{scratch}"), temps, ir);
+        ir.push_str(&format!(
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %{scratch}, ptr {bytes}, i64 {bytes_len}, i1 false)\n"
+        ));
+        format!("%{scratch}")
+    };
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp ugt i64 %{want}, %{cap}\n"));
+    let (grow_bb, room_bb) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{full}, label %{grow_bb}, label %{room_bb}\n"));
+    ir.push_str(&format!("{grow_bb}:\n"));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
+    let enough = temps.next();
+    ir.push_str(&format!("  %{enough} = icmp uge i64 %{doubled}, %{want}\n"));
+    let smallest = temps.next();
+    ir.push_str(&format!("  %{smallest} = select i1 %{enough}, i64 %{doubled}, i64 %{want}\n"));
+    let floor = temps.next();
+    ir.push_str(&format!("  %{floor} = icmp ult i64 %{smallest}, 8\n"));
+    let newcap = temps.next();
+    ir.push_str(&format!("  %{newcap} = select i1 %{floor}, i64 8, i64 %{smallest}\n"));
+    let old = temps.next();
+    ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef %{newcap})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{newcap}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{room_bb}\n"));
+    ir.push_str(&format!("{room_bb}:\n"));
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr inbounds i8, ptr %{data}, i64 %{len}\n"));
+    ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr %{at}, ptr {from}, i64 {bytes_len}, i1 false)\n"));
+    ir.push_str(&format!("  store i64 %{want}, ptr {len_slot}\n"));
+    if !literal {
+        ir.push_str(&format!("  call void @free(ptr {from})\n"));
+    }
+    Ok(())
+}
+
+/// `s.push(c)`: the scalar value's UTF-8 encoding at the length. Room for four
+/// bytes is made first — the most any scalar takes — and the length grows by what
+/// the character actually used.
+fn emit_char_push(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let (code, ty) = value_of(item, value, temps, ir)?;
+    if ty != Ty::Char {
+        return Err(format!("pushing a `{}` into a `String` with `push`", ty.name()));
+    }
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+    let want = temps.next();
+    ir.push_str(&format!("  %{want} = add i64 %{len}, 4\n"));
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp ugt i64 %{want}, %{cap}\n"));
+    let (grow_bb, room_bb) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{full}, label %{grow_bb}, label %{room_bb}\n"));
+    ir.push_str(&format!("{grow_bb}:\n"));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
+    let enough = temps.next();
+    ir.push_str(&format!("  %{enough} = icmp uge i64 %{doubled}, %{want}\n"));
+    let smallest = temps.next();
+    ir.push_str(&format!("  %{smallest} = select i1 %{enough}, i64 %{doubled}, i64 %{want}\n"));
+    let floor = temps.next();
+    ir.push_str(&format!("  %{floor} = icmp ult i64 %{smallest}, 8\n"));
+    let newcap = temps.next();
+    ir.push_str(&format!("  %{newcap} = select i1 %{floor}, i64 8, i64 %{smallest}\n"));
+    let old = temps.next();
+    ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef %{newcap})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{newcap}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{room_bb}\n"));
+    ir.push_str(&format!("{room_bb}:\n"));
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr inbounds i8, ptr %{data}, i64 %{len}\n"));
+    let width = temps.next();
+    ir.push_str(&format!("  %{width} = call i64 @busty_utf8_encode(i32 {code}, ptr %{at})\n"));
+    let after = temps.next();
+    ir.push_str(&format!("  %{after} = add i64 %{len}, %{width}\n"));
+    ir.push_str(&format!("  store i64 %{after}, ptr {len_slot}\n"));
+    Ok(())
+}
+
+/// A `&str` an instruction carries as an operand: its two words and their count.
+/// A literal is a constant pair; anything else is loaded from the local it lives
+/// in.
+fn sequence_parts_of_value(
+    item: &CodegenItem<'_>,
+    operand: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, String, Ty), String> {
+    match operand {
+        Operand::Str(index) => {
+            let literal = item.mir.literals.get(*index as usize).ok_or("a string literal with no bytes")?;
+            Ok((format!("@.str.{index}"), literal.len().to_string(), Ty::Str))
+        }
+        // The words are the place's, and so is the type the caller checks: the
+        // element type a slice's parts also report is not what a `&str` is.
+        Operand::Copy(local) => {
+            let ty = item.mir.locals.get(local.0 as usize).copied().unwrap_or(Ty::Unit);
+            let (data, len, _) = sequence_parts(item, &Place { local: *local, projections: Vec::new() }, temps, ir)?;
+            Ok((data, len, ty))
+        }
+        other => {
+            let (value, ty) = value_of(item, other, temps, ir)?;
+            // A value that is not a place is a pair this instruction already
+            // computed: read its two elements out of the SSA value.
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+            let len = temps.next();
+            ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+            Ok((format!("%{data}"), format!("%{len}"), ty))
+        }
+    }
+}
+
 /// The buffer back to the allocator and the vector's words back to empty. The
 /// live elements' glue belongs here, before the free, and there is none to run:
 /// no type this compiler accepts has a destructor yet, so the step that will
@@ -2824,7 +3131,7 @@ fn emit_free(
     ir: &mut String,
 ) -> Result<(), String> {
     let (pointer, ty) = place_address(item, base, temps, ir)?;
-    if !matches!(ty, Ty::Vec { .. }) {
+    if !matches!(ty, Ty::Vec { .. } | Ty::String) {
         return Err(format!("a free of a `{}`, which is not a vector", ty.name()));
     }
     let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
@@ -2906,6 +3213,7 @@ fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
         Ty::Slice { .. } => (16, 8),
         Ty::Slice { .. } | Ty::Str => (16, 8),
         Ty::Vec { .. } => (24, 8),
+        Ty::String => (24, 8),
         Ty::Array { elem, len } => {
             let (size, align) = ty_shape(item, elem.ty());
             (size.saturating_mul(len), align.max(1))
@@ -3636,6 +3944,9 @@ fn fmt_runtime(used: &[Intrinsic]) -> String {
     if has(Intrinsic::Take) {
         out.push_str(FMT_TAKE);
     }
+    if has(Intrinsic::TakeString) {
+        out.push_str(FMT_TAKE_STRING);
+    }
     if has(Intrinsic::Flush) {
         out.push_str(FMT_FLUSH);
     }
@@ -3665,6 +3976,168 @@ fn fmt_runtime(used: &[Intrinsic]) -> String {
     }
     out
 }
+
+/// The UTF-8 decoder a `for c in s.chars()` loop calls once per turn: the scalar
+/// value that starts at byte `at` and the offset just past it.
+///
+/// A `&str` in this build is always well-formed — a literal is, and the only other
+/// way to get one is `String::as_str` on bytes this compiler wrote from valid
+/// scalars — so the decoder has no error path and never reads past `len`. The
+/// length is a parameter rather than an assumption because a caller that broke
+/// that promise should read as a load of its own bytes, not of its neighbour's
+/// stack: `char_at` is the only user, and it passes the string's own length.
+/// The UTF-8 encoder `String::push` uses: the bytes of one scalar value written at
+/// `out`, and how many there were. A scalar above `0x10FFFF` or in the surrogate
+/// range cannot reach here — `char` is only ever made by a literal or by a decode —
+/// so the four arms are every case the type has.
+const STR_CHAR_ENCODE: &str = r#"define internal i64 @busty_utf8_encode(i32 %code, ptr %out) {
+entry:
+  %narrow = icmp ult i32 %code, 128
+  br i1 %narrow, label %one, label %wide
+one:
+  %b1 = trunc i32 %code to i8
+  store i8 %b1, ptr %out
+  ret i64 1
+wide:
+  %is_two = icmp ult i32 %code, 2048
+  br i1 %is_two, label %two, label %wide2
+two:
+  %h2 = lshr i32 %code, 6
+  %h2o = or i32 %h2, 192
+  %h2b = trunc i32 %h2o to i8
+  store i8 %h2b, ptr %out
+  %at2 = getelementptr inbounds i8, ptr %out, i64 1
+  %l2 = and i32 %code, 63
+  %l2o = or i32 %l2, 128
+  %l2b = trunc i32 %l2o to i8
+  store i8 %l2b, ptr %at2
+  ret i64 2
+wide2:
+  %is_three = icmp ult i32 %code, 65536
+  br i1 %is_three, label %three, label %four
+three:
+  %h3 = lshr i32 %code, 12
+  %h3o = or i32 %h3, 224
+  %h3b = trunc i32 %h3o to i8
+  store i8 %h3b, ptr %out
+  %at3a = getelementptr inbounds i8, ptr %out, i64 1
+  %m3 = lshr i32 %code, 6
+  %m3a = and i32 %m3, 63
+  %m3o = or i32 %m3a, 128
+  %m3b = trunc i32 %m3o to i8
+  store i8 %m3b, ptr %at3a
+  %at3b = getelementptr inbounds i8, ptr %out, i64 2
+  %l3 = and i32 %code, 63
+  %l3o = or i32 %l3, 128
+  %l3b = trunc i32 %l3o to i8
+  store i8 %l3b, ptr %at3b
+  ret i64 3
+four:
+  %h4 = lshr i32 %code, 18
+  %h4o = or i32 %h4, 240
+  %h4b = trunc i32 %h4o to i8
+  store i8 %h4b, ptr %out
+  %at4a = getelementptr inbounds i8, ptr %out, i64 1
+  %m4 = lshr i32 %code, 12
+  %m4a = and i32 %m4, 63
+  %m4o = or i32 %m4a, 128
+  %m4b = trunc i32 %m4o to i8
+  store i8 %m4b, ptr %at4a
+  %at4b = getelementptr inbounds i8, ptr %out, i64 2
+  %m4b2 = lshr i32 %code, 6
+  %m4c = and i32 %m4b2, 63
+  %m4o2 = or i32 %m4c, 128
+  %m4d = trunc i32 %m4o2 to i8
+  store i8 %m4d, ptr %at4b
+  %at4c = getelementptr inbounds i8, ptr %out, i64 3
+  %l4 = and i32 %code, 63
+  %l4o = or i32 %l4, 128
+  %l4b = trunc i32 %l4o to i8
+  store i8 %l4b, ptr %at4c
+  ret i64 4
+}
+"#;
+
+const STR_CHAR_RUNTIME: &str = r#"define internal { i32, i64 } @busty_utf8_decode(ptr %data, i64 %at, i64 %len) {
+entry:
+  %first_at = getelementptr inbounds i8, ptr %data, i64 %at
+  %first_z = load i8, ptr %first_at
+  %first = zext i8 %first_z to i32
+  %ascii = icmp ult i32 %first, 128
+  br i1 %ascii, label %one, label %multi
+one:
+  %next1 = add i64 %at, 1
+  %r1a = insertvalue { i32, i64 } undef, i32 %first, 0
+  %r1 = insertvalue { i32, i64 } %r1a, i64 %next1, 1
+  ret { i32, i64 } %r1
+multi:
+  %is_two = icmp ult i32 %first, 224
+  br i1 %is_two, label %two, label %wide
+two:
+  %i1 = add i64 %at, 1
+  %p1 = getelementptr inbounds i8, ptr %data, i64 %i1
+  %s1_z = load i8, ptr %p1
+  %s1 = zext i8 %s1_z to i32
+  %h1 = and i32 %first, 31
+  %h1s = shl i32 %h1, 6
+  %t1 = and i32 %s1, 63
+  %c2 = or i32 %h1s, %t1
+  %next2 = add i64 %at, 2
+  %r2a = insertvalue { i32, i64 } undef, i32 %c2, 0
+  %r2 = insertvalue { i32, i64 } %r2a, i64 %next2, 1
+  ret { i32, i64 } %r2
+wide:
+  %is_three = icmp ult i32 %first, 240
+  br i1 %is_three, label %three, label %four
+three:
+  %i3a = add i64 %at, 1
+  %p3a = getelementptr inbounds i8, ptr %data, i64 %i3a
+  %s3a_z = load i8, ptr %p3a
+  %s3a = zext i8 %s3a_z to i32
+  %i3b = add i64 %at, 2
+  %p3b = getelementptr inbounds i8, ptr %data, i64 %i3b
+  %s3b_z = load i8, ptr %p3b
+  %s3b = zext i8 %s3b_z to i32
+  %h3 = and i32 %first, 15
+  %h3s = shl i32 %h3, 12
+  %m3 = and i32 %s3a, 63
+  %m3s = shl i32 %m3, 6
+  %l3 = and i32 %s3b, 63
+  %c3a = or i32 %h3s, %m3s
+  %c3 = or i32 %c3a, %l3
+  %next3 = add i64 %at, 3
+  %r3a = insertvalue { i32, i64 } undef, i32 %c3, 0
+  %r3 = insertvalue { i32, i64 } %r3a, i64 %next3, 1
+  ret { i32, i64 } %r3
+four:
+  %i4a = add i64 %at, 1
+  %p4a = getelementptr inbounds i8, ptr %data, i64 %i4a
+  %s4a_z = load i8, ptr %p4a
+  %s4a = zext i8 %s4a_z to i32
+  %i4b = add i64 %at, 2
+  %p4b = getelementptr inbounds i8, ptr %data, i64 %i4b
+  %s4b_z = load i8, ptr %p4b
+  %s4b = zext i8 %s4b_z to i32
+  %i4c = add i64 %at, 3
+  %p4c = getelementptr inbounds i8, ptr %data, i64 %i4c
+  %s4c_z = load i8, ptr %p4c
+  %s4c = zext i8 %s4c_z to i32
+  %h4 = and i32 %first, 7
+  %h4s = shl i32 %h4, 18
+  %m4a = and i32 %s4a, 63
+  %m4as = shl i32 %m4a, 12
+  %m4b = and i32 %s4b, 63
+  %m4bs = shl i32 %m4b, 6
+  %l4 = and i32 %s4c, 63
+  %c4a = or i32 %h4s, %m4as
+  %c4b = or i32 %c4a, %m4bs
+  %c4 = or i32 %c4b, %l4
+  %next4 = add i64 %at, 4
+  %r4a = insertvalue { i32, i64 } undef, i32 %c4, 0
+  %r4 = insertvalue { i32, i64 } %r4a, i64 %next4, 1
+  ret { i32, i64 } %r4
+}
+"#;
 
 const FMT_APPEND_RAW: &str = r#"define internal void @busty_fmt_append_raw(ptr %f, ptr %data, i64 %len) {
 entry:
@@ -3710,6 +4183,27 @@ entry:
   store i64 0, ptr %capp
   %h = ptrtoint ptr %sink to i64
   ret i64 %h
+}
+"#;
+
+/// `format!`'s result: the sink's buffer, length and capacity as this build's
+/// `String`, and the sink's own block back to the allocator. The buffer outlives
+/// the sink — it is what the `String` owns from here.
+const FMT_TAKE_STRING: &str = r#"define internal { ptr, i64, i64 } @busty_fmt_take_string(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
+  %buf = load ptr, ptr %bufp
+  %lenp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 2
+  %len = load i64, ptr %lenp
+  %capp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 3
+  %cap = load i64, ptr %capp
+  call void @free(ptr %sink)
+  %r1 = insertvalue { ptr, i64, i64 } undef, ptr %buf, 0
+  %r2 = insertvalue { ptr, i64, i64 } %r1, i64 %len, 1
+  %r3 = insertvalue { ptr, i64, i64 } %r2, i64 %cap, 2
+  ret { ptr, i64, i64 } %r3
 }
 "#;
 

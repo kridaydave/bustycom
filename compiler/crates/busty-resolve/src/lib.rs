@@ -3800,6 +3800,23 @@ fn ty_of(
                     );
                     None
                 }
+                // `Result` is the prelude's enum: rustc puts the name in every
+                // crate's scope, so a bare `Result` is a missing-generics error
+                // rather than an unknown type. It is reached by the path the
+                // shipped `std` declares, which is the same def
+                // `use std::result::Result;` names.
+                None if name == "Result" => {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("missing generics for enum `Result`: expected 2 generic arguments, found 0: {what}"),
+                    );
+                    None
+                }
+                // `String` is the prelude's own heap string: rustc's prelude puts
+                // the name in every crate's scope, so a bare `String` in a
+                // signature is this build's `String` rather than an unknown name.
+                None if name == "String" => Some(Ty::String),
                 None => {
                     diags.error(Code::TYPE_NOT_FOUND, span, format!("cannot find type `{name}` in this scope: {what}"));
                     None
@@ -3901,6 +3918,25 @@ fn ty_of(
             if scope.params.iter().any(|param| &param.name == name) {
                 refusal(diags, span, &format!("applying a type parameter to arguments (`{name}<…>`)"));
                 return None;
+            }
+            // `Result<T, E>` is the prelude's enum, which rustc's prelude brings
+            // into every crate's scope. A crate that declares its own `Result`
+            // shadows it, as it shadows any prelude name.
+            if name == "Result" && res.lookup_type(store, module, name).is_none() {
+                if args.len() != 2 {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of type arguments for `Result`: expected 2, found {}", args.len()),
+                    );
+                    return None;
+                }
+                let def = shipped_result(store, res, module, span)?;
+                let mut concrete = Vec::with_capacity(2);
+                for arg in args {
+                    concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+                }
+                return Some(Ty::Adt(res.instantiate(store, def, &concrete)?));
             }
             // `Option<T>` is built in: the tag-and-payload shape `Vec::pop`
             // already returns, now nameable and constructible.
@@ -4116,9 +4152,19 @@ fn ty_of(
     }
 }
 
-/// Why an instantiation could not be built, in rustc's terms: a type that contains
-/// itself (`E0072`), an instantiation chain that never ends, or a bound its
-/// concrete argument does not satisfy (`E0277`).
+/// The `Result` a crate's prelude brings into scope.
+///
+/// rustc's prelude re-exports `std::result::Result`, so a program writes `Result`
+/// without importing it. This build has no re-export of a name, so the fallback is
+/// made here instead: the name is resolved through the path the shipped `std`
+/// declares, which is the same def `use std::result::Result;` names. A crate
+/// compiled without that splice — a unit test building a tree by hand — has none,
+/// and the walk fails through to the caller's own diagnostic.
+fn shipped_result(store: &Store, res: &Resolution, module: ModuleId, span: Span) -> Option<DefId> {
+    let path: Vec<String> = ["std", "result", "Result"].iter().map(|name| (*name).to_owned()).collect();
+    res.item_path(store, module, &path, false, Namespace::Type, span).ok()
+}
+
 pub fn report_instantiation_failure(store: &Store, res: &mut Resolution, template: DefId, span: Span, diags: &mut Diags) {
     // One instantiation failure is one diagnostic: the same failing instantiation
     // is reached from a call and from the argument that made it, and both would

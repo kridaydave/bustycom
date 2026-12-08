@@ -220,6 +220,25 @@ pub enum TExprKind {
     /// `arr.len()` / `slice.len()`: the length as a `usize`, of the receiver's
     /// place or of a temporary holding it.
     Len(Box<TExpr>),
+    /// `s.as_bytes()`: a `&str` read as the bytes it is. The two are the same fat
+    /// pointer — a data address and a length — so nothing moves; the type is what
+    /// changes.
+    StrAsBytes(Box<TExpr>),
+    /// `String::new()`: no buffer, no length, no capacity.
+    StringNew,
+    /// `String::from(s)`: a buffer holding a copy of the `&str`'s bytes.
+    StringFrom(Box<TExpr>),
+    /// `s.push_str(t)` / `s.push(c)`: bytes appended at the length, growing the
+    /// buffer first when it is full. The same three words a `Vec` is.
+    StringPushStr { base: TPlace, value: Box<TExpr> },
+    StringPushChar { base: TPlace, value: Box<TExpr> },
+    /// `s.as_str()` / `s.as_bytes()`: the buffer and its length, as the fat
+    /// pointer a `&str` or a `&[u8]` is. Nothing is copied.
+    StringView { base: TPlace, bytes: bool },
+    /// `a + b` where `a` is a `String`: the left side's buffer grown by the right
+    /// side's bytes, and the left side as the result. `a` is moved, as rustc's
+    /// `Add<&str> for String` takes it by value.
+    StringAdd { value: Box<TExpr>, bytes: Box<TExpr> },
     /// `&arr` / `&mut arr` as a slice: the array's place, its element, and the
     /// length the array's type fixed.
     MakeSlice { place: TPlace, mutable: bool, elem: ElemTy, len: u64 },
@@ -249,6 +268,12 @@ pub enum TExprKind {
     /// binding holds, which the checker built because the backend cannot
     /// instantiate a type.
     ForReadDir { var: LocalId, iter: Box<TExpr>, result: Ty, ok: u32, err: u32, body: TBlock },
+    /// `for c in s.chars()`: the Unicode scalar values of a `&str`, decoded one at
+    /// a time. There is no `Iterator` trait in this build and no adapter chain, so
+    /// `chars` is a `for` shape of its own rather than a value: a `chars()` outside
+    /// a `for` head is refused by name. The decode is the backend's, because it is
+    /// the one place a scalar is assembled from several bytes.
+    ForChars { var: LocalId, string: Box<TExpr>, body: TBlock },
     /// A `Vec` where one is made: `Vec::new()` allocates nothing, and
     /// `Vec::with_capacity(n)` allocates room for exactly `n` elements. The element
     /// type is the annotation's, because neither form carries one of its own —
@@ -353,6 +378,11 @@ pub enum TFmtPart {
     StrDebug(Box<TExpr>),
     /// A `String`, by the bytes of its buffer.
     StringValue { expr: Box<TExpr>, debug: bool },
+    /// This build's `String`, by the bytes of its buffer. `StringValue` above is
+    /// `core::fmt`'s own sink; this one is the heap string a crate builds, and it
+    /// is read through the same two words a `&str` is so `{}` and `{:?}` print
+    /// what rustc prints.
+    OwnedStr { expr: Box<TExpr>, debug: bool },
     /// `<T as Display|Debug>::fmt(&expr, f)`, the impl the type's own block provides.
     /// `ret` is that method's result type, the discardable `fmt::Result`.
     Call { callee: DefId, inst: Vec<Ty>, expr: Box<TExpr>, ret: Ty },
@@ -618,6 +648,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::Str(expr)
                     | TFmtPart::StrDebug(expr)
                     | TFmtPart::StringValue { expr, .. }
+                    | TFmtPart::OwnedStr { expr, .. }
                     | TFmtPart::Call { expr, .. } => shift_expr(expr),
                 }
             }
@@ -693,6 +724,23 @@ fn shift_expr(expr: &mut TExpr) {
             shift_local(var);
             shift_expr(slice);
             shift_block(body);
+        }
+        TExprKind::ForChars { var, string, body } => {
+            shift_local(var);
+            shift_expr(string);
+            shift_block(body);
+        }
+        TExprKind::StrAsBytes(inner) => shift_expr(inner),
+        TExprKind::StringNew => {}
+        TExprKind::StringFrom(inner) => shift_expr(inner),
+        TExprKind::StringPushStr { base, value } | TExprKind::StringPushChar { base, value } => {
+            shift_place(base);
+            shift_expr(value);
+        }
+        TExprKind::StringView { base, .. } => shift_place(base),
+        TExprKind::StringAdd { value, bytes } => {
+            shift_expr(value);
+            shift_expr(bytes);
         }
         TExprKind::VecNew { capacity, .. } => {
             if let Some(capacity) = capacity.as_mut() {
@@ -1863,7 +1911,7 @@ impl<'a> Checker<'a> {
             // E0382 for a second use of it is the rule `is_copy` already states.
             // A vector owns its buffer, so a whole-value read of one moves it, and
             // so does the `Option` holding a bindable payload.
-            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
+            Ty::Adt(_) | Ty::App(_) | Ty::Vec { .. } | Ty::String | Ty::Option { elem: ElemTy::Adt(_) } | Ty::Array { elem: ElemTy::Adt(_), .. } => {
                 let decl = &mut self.locals[local as usize];
                 let was = decl.moved;
                 decl.moved = true;
@@ -2345,6 +2393,22 @@ impl<'a> Checker<'a> {
                         );
                         None
                     }
+                    // `Result` is the prelude's enum, and rustc's prelude puts the
+                    // name in every crate's scope: a bare `Result` is a
+                    // missing-generics error rather than an unknown type, and a
+                    // crate that declares its own `Result` shadows it.
+                    None if name == "Result" => {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            "missing generics for enum `Result`: expected 2 generic arguments, found 0",
+                        );
+                        None
+                    }
+                    // `String` is the prelude's own type: rustc's prelude brings the
+                    // name into every crate's scope, so a bare `String` is this
+                    // compiler's heap string rather than an unknown name.
+                    None if name == "String" => Some(Ty::String),
                     None => {
                         self.diags.error(
                             Code::TYPE_NOT_FOUND,
@@ -2385,6 +2449,30 @@ impl<'a> Checker<'a> {
                 Some(self.store.intern_box(pointee))
             }
             TySrc::App { name, args } => {
+                // `Result<T, E>` is the prelude's enum, brought into a crate's
+                // scope by the same rule that makes `Option` nameable: rustc's
+                // prelude re-exports it. A crate declaring its own `Result` shadows
+                // the name, exactly as it shadows a prelude name of rustc's.
+                if name == "Result" && self.res.lookup_type(self.store, self.module, name).is_none() {
+                    if args.len() != 2 {
+                        self.diags.error(
+                            Code::GENERIC_ARGS,
+                            span,
+                            format!("wrong number of type arguments for `Result`: expected 2, found {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let path: Vec<String> = ["std", "result", "Result"].iter().map(|name| (*name).to_owned()).collect();
+                    let Some(def) = self.try_type_path(&path, span) else {
+                        self.diags.error(Code::TYPE_NOT_FOUND, span, "cannot find type `Result` in this scope");
+                        return None;
+                    };
+                    let mut concrete = Vec::with_capacity(2);
+                    for arg in args {
+                        concrete.push(self.ty_of(arg, span)?);
+                    }
+                    return Some(Ty::Adt(self.res.instantiate(self.store, def, &concrete)?));
+                }
                 // `Vec<T>` is built in, beside the array and the slice: a crate
                 // declaring its own `Vec` shadows it, exactly as it shadows a
                 // prelude name of rustc's.
@@ -2588,11 +2676,40 @@ impl<'a> Checker<'a> {
         left: &ExprTree,
         right: &ExprTree,
         span: Span,
-    ) -> Result<(Ty, TExpr, TExpr), ()> {
+    ) -> Result<(Ty, TExprKind), ()> {
         let left = self.check_expr(left, None)?;
         let right = self.check_expr(right, None)?;
         let left_ty = self.representative(left.ty);
         let right_ty = self.representative(right.ty);
+        // `String + &str`: rustc's `Add<&str> for String`, which takes the left
+        // side by value and grows its buffer. It is not the numeric operator, so it
+        // is read before the two sides are unified.
+        // A comparison involving a `String` is rustc's `PartialEq<str>`, which this
+        // build has no impl for: refused by name, because `E0277` would tell the
+        // reader rustc refuses a program it compiles.
+        if op.is_comparison() && (left_ty == Ty::String || right_ty == Ty::String) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a comparison between `{}` and `{}` (this build has no `PartialEq` for `String`)",
+                    self.shown(left_ty),
+                    self.shown(right_ty)
+                ),
+            );
+            return Err(());
+        }
+        if op == BinOp::Add && left_ty == Ty::String {
+            if right_ty != Ty::Str {
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `&str`, found `{}`", self.shown(right_ty)),
+                );
+                return Err(());
+            }
+            return Ok((Ty::String, TExprKind::StringAdd { value: Box::new(left), bytes: Box::new(right) }));
+        }
         // The operator decides what the two sides must agree on. An open literal
         // variable takes the other side's type, which is how `let x: i64 = 1; x + 1`
         // types without an annotation on the literal.
@@ -2716,7 +2833,7 @@ impl<'a> Checker<'a> {
             true => Ty::Bool,
             false => unified,
         };
-        Ok((ty, left, right))
+        Ok((ty, TExprKind::Binary(op, Box::new(left), Box::new(right))))
     }
 
     /// What a struct literal's path names: the struct, or the enum and the variant
@@ -3612,6 +3729,93 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// `String::new()` and `String::from(&str)`.
+    ///
+    /// `String` is a type of the language here rather than a declared struct, so
+    /// its constructors are read at the call. `from` is the `&str` conversion
+    /// rustc's `From<&str> for String` performs, and a `&String` reaches it by
+    /// reading as the view. Every other source is `E0277` — the trait bound rustc
+    /// names — including a `String`, which rustc's identity `impl<T> From<T> for T`
+    /// accepts and this build does not.
+    fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        match (name, args.len()) {
+            ("new", 0) => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringNew }),
+            ("from", 1) => {
+                let source = self.check_expr(&args[0], None)?;
+                match self.representative(source.ty) {
+                    Ty::Str => Ok(TExpr { ty: Ty::String, span, kind: TExprKind::StringFrom(Box::new(source)) }),
+                    // rustc answers `From<i64> for String` with `E0277`, the
+                    // trait bound it is missing; this build has the one impl and
+                    // says the same thing with the same code.
+                    other => {
+                        self.diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            span,
+                            format!(
+                                "the trait bound `String: From<{}>` is not satisfied",
+                                self.shown(other)
+                            ),
+                        );
+                        Err(())
+                    }
+                }
+            }
+            ("new", count) => {
+                self.diags.error(
+                    Code::WRONG_ARG_COUNT,
+                    span,
+                    format!("this function takes 0 arguments but {count} were supplied"),
+                );
+                Err(())
+            }
+            ("from", count) => {
+                self.diags.error(
+                    Code::WRONG_ARG_COUNT,
+                    span,
+                    format!("this function takes 1 argument but {count} were supplied"),
+                );
+                Err(())
+            }
+            _ => unreachable!("only `new` and `from` reach here"),
+        }
+    }
+
+    /// `Ok(value)` / `Err(error)`, the two constructors a crate's prelude brings
+    /// into scope.
+    ///
+    /// rustc's prelude re-exports them from `std::result::Result`, so an
+    /// unqualified `Ok` is that enum's variant wherever the expected type does not
+    /// say otherwise. It does say otherwise inside a `fmt` method, whose return
+    /// type is this build's nominal `core::fmt::Result` — a different enum with
+    /// variants of the same names — so the expected type is consulted first and
+    /// the prelude's `Result` is the fallback.
+    fn check_result_variant(
+        &mut self,
+        name: &str,
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        if let Some(want) = expected.map(|ty| self.representative(ty)) {
+            if let Ty::Adt(def) = want {
+                if let Some(variant) = self.variant_of(def, name) {
+                    let made = self.check_variant_ctor(def, Vec::new(), variant, args, span)?;
+                    let ty = self.expect(span, made.ty, expected)?;
+                    return Ok(TExpr { ty, ..made });
+                }
+            }
+        }
+        let path: Vec<String> = ["std", "result", "Result"].iter().map(|name| (*name).to_owned()).collect();
+        let Some(def) = self.try_type_path(&path, span) else {
+            self.diags.error(Code::NAME_NOT_FOUND, span, format!("cannot find function `{name}` in this scope"));
+            return Err(());
+        };
+        let Some(variant) = self.variant_of(def, name) else { unreachable!("`Result` declares both") };
+        let made = self.check_variant_ctor(def, Vec::new(), variant, args, span)?;
+        let ty = self.expect(span, made.ty, expected)?;
+        Ok(TExpr { ty, ..made })
+    }
+
     fn variant_name(&self, def: DefId, variant: u32) -> Option<String> {
         self.res.adt(def)?.variants.get(variant as usize).map(|v| v.name.clone())
     }
@@ -3629,6 +3833,15 @@ impl<'a> Checker<'a> {
         if let ExprKind::Path { segments, .. } = &expr.kind {
             if segments.len() == 1 {
                 if let Some(local) = self.lookup_local(&segments[0]) {
+                    // The argument is borrowed, not moved — but a binding that gave
+                    // its value away holds nothing to borrow, and rustc says so with
+                    // `E0382` before the macro expands.
+                    let decl = &self.locals[local as usize];
+                    if decl.moved {
+                        let name = decl.name.clone();
+                        self.diags.error(Code::USE_OF_MOVED, expr.span, format!("use of moved value: `{name}`"));
+                        return Err(());
+                    }
                     return Ok(TExpr {
                         ty: self.locals[local as usize].ty,
                         span: expr.span,
@@ -3656,7 +3869,7 @@ impl<'a> Checker<'a> {
         // is read without moving it, and anything else — `(&a[1..])` — is a value
         // the length is taken of, so the method is never "missing" on a type that
         // has one.
-        if name == "len" && args.is_empty() {
+        if matches!(name, "len" | "is_empty") && args.is_empty() {
             let receiver_expr = match self.is_place(receiver) {
                 true => {
                     let (place, ty) = self.check_place(receiver)?;
@@ -3665,7 +3878,13 @@ impl<'a> Checker<'a> {
                 false => self.check_expr(receiver, None)?,
             };
             if matches!(self.representative(receiver_expr.ty), Ty::Array { .. } | Ty::Slice { .. } | Ty::Str) {
-                return Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(receiver_expr)) });
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(receiver_expr)) };
+                if name == "len" {
+                    return Ok(len);
+                }
+                // `is_empty` is `len() == 0` on every sequence this build has.
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) });
             }
         }
         // The receiver is read *without* moving it: whether `p.area()` moves `p`
@@ -3830,6 +4049,131 @@ impl<'a> Checker<'a> {
                     span,
                     kind: TExprKind::Binary(BinOp::Le, Box::new(receiver_expr), Box::new(limit)),
                 });
+            }
+            // `String`'s own methods: the three a builder reads and the two that
+            // hand out a view of what it holds. `String` is a built-in type here,
+            // so no `impl` declares them.
+            Ty::String => {
+                let usize_ty = Ty::Int(IntTy::Usize);
+                // A view of a temporary would be a pointer into a slot that is gone
+                // when the view is used, which is rustc's E0716 for the same
+                // program. This build has no temporary-lifetime rule, so the shape
+                // is refused by name rather than given a fabricated place.
+                let view_of = |receiver: &TExpr| -> Option<TPlace> {
+                    match &receiver.kind {
+                        TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+                        TExprKind::Read { place } => Some(place.clone()),
+                        _ => None,
+                    }
+                };
+                match (name, args.len()) {
+                    ("len", 0) => {
+                        return Ok(TExpr {
+                            ty: usize_ty,
+                            span,
+                            kind: TExprKind::Len(Box::new(receiver_expr)),
+                        });
+                    }
+                    ("is_empty", 0) => {
+                        let len = TExpr { ty: usize_ty, span: receiver_expr.span, kind: TExprKind::Len(Box::new(receiver_expr)) };
+                        let zero = TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) };
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
+                        });
+                    }
+                    ("as_str", 0) | ("as_bytes", 0) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a `String` that is not a place (the view would outlive the string)"),
+                            );
+                            return Err(());
+                        };
+                        let bytes = name == "as_bytes";
+                        let ty = match bytes {
+                            true => Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                            false => Ty::Str,
+                        };
+                        return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes } });
+                    }
+                    ("push_str", 1) | ("push", 1) => {
+                        // A write through the three words: the receiver has to be a
+                        // place, and a mutable one.
+                        let (place, _) = self.check_place(receiver)?;
+                        self.check_place_can_write(&place, span, false)?;
+                        let pushed = match name {
+                            "push_str" => {
+                                let value = self.check_expr(&args[0], Some(Ty::Str))?;
+                                if self.representative(value.ty) != Ty::Str {
+                                    self.diags.error(
+                                        Code::TYPE_MISMATCH,
+                                        span,
+                                        format!("mismatched types: expected `&str`, found `{}`", self.shown(value.ty)),
+                                    );
+                                    return Err(());
+                                }
+                                TExprKind::StringPushStr { base: place, value: Box::new(value) }
+                            }
+                            _ => {
+                                let value = self.check_expr(&args[0], Some(Ty::Char))?;
+                                if self.representative(value.ty) != Ty::Char {
+                                    self.diags.error(
+                                        Code::TYPE_MISMATCH,
+                                        span,
+                                        format!("mismatched types: expected `char`, found `{}`", self.shown(value.ty)),
+                                    );
+                                    return Err(());
+                                }
+                                TExprKind::StringPushChar { base: place, value: Box::new(value) }
+                            }
+                        };
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: pushed });
+                    }
+                    _ => {}
+                }
+            }
+            // `&str`'s own methods, the four a parser reads text with. `len` is
+            // above, beside an array's and a slice's; the rest are the two views
+            // and the two iterators, and the iterators are `for` heads only.
+            Ty::Str => {
+                let usize_ty = Ty::Int(IntTy::Usize);
+                match (name, args.len()) {
+                    ("is_empty", 0) => {
+                        let len = TExpr {
+                            ty: usize_ty,
+                            span: receiver_expr.span,
+                            kind: TExprKind::Len(Box::new(receiver_expr)),
+                        };
+                        let zero = TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) };
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
+                        });
+                    }
+                    ("as_bytes", 0) => {
+                        return Ok(TExpr {
+                            ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                            span,
+                            kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
+                        });
+                    }
+                    // `chars` and `bytes` are the `for` heads `check_for` reads.
+                    // Reaching one here means it was written as a value, which
+                    // this build has no iterator type to hand back.
+                    ("chars" | "bytes", 0) => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!("`{name}()` outside a `for` loop (this build iterates a `&str` in a loop's head rather than returning an iterator)"),
+                        );
+                        return Err(());
+                    }
+                    _ => {}
+                }
             }
             Ty::Option { elem } => {
                 if let ("is_some" | "is_none", 0) = (name, args.len()) {
@@ -4662,6 +5006,55 @@ impl<'a> Checker<'a> {
                 let var = self.open_loop_binding(binding, var_ty, span, true);
                 TExprKind::ForRange { var, start: Box::new(start), end: Box::new(end), inclusive: *inclusive, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
             }
+            // `s.chars()` and `s.bytes()`: the two iterators a `&str` has here,
+            // read as loop shapes rather than as values because this build has no
+            // `Iterator` trait to carry one.
+            ExprKind::MethodCall { receiver, name, args, .. }
+                if args.is_empty() && (name == "chars" || name == "bytes") =>
+            {
+                // `a_string.chars()`: rustc reaches the `str` methods through
+                // `Deref`, and this build reads the same two words off the string.
+                // A `String` is read, never moved: the loop looks at its buffer, so
+                // a program that uses the string after the loop is ordinary Rust.
+                let string = match self.is_place(receiver) {
+                    true => {
+                        let (place, ty) = self.check_place(receiver)?;
+                        match self.representative(ty) {
+                            Ty::String => TExpr {
+                                ty: Ty::Str,
+                                span: receiver.span,
+                                kind: TExprKind::StringView { base: place, bytes: false },
+                            },
+                            _ => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
+                        }
+                    }
+                    false => self.check_expr(receiver, None)?,
+                };
+                if !matches!(self.representative(string.ty), Ty::Str) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`{name}` on a `{}` (this build has it on `&str` and on a `String` that is a place)",
+                            self.shown(string.ty)
+                        ),
+                    );
+                    return Err(());
+                }
+                let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
+                if name == "chars" {
+                    let var = self.open_loop_binding(binding, Ty::Char, span, false);
+                    TExprKind::ForChars { var, string: Box::new(string), body }
+                } else {
+                    let bytes = TExpr {
+                        ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false },
+                        span: string.span,
+                        kind: TExprKind::StrAsBytes(Box::new(string)),
+                    };
+                    let var = self.open_loop_binding(binding, Ty::Int(IntTy::U8), span, false);
+                    TExprKind::ForSlice { var, slice: Box::new(bytes), by_ref: false, body }
+                }
+            }
             _ => {
                 let slice = self.check_expr(iter, None)?;
                 if let Some((result, ok, err)) = self.read_dir_result(self.representative(slice.ty)) {
@@ -4763,6 +5156,7 @@ impl<'a> Checker<'a> {
             TExprKind::ForRange { body, .. }
             | TExprKind::ForSlice { body, .. }
             | TExprKind::ForVec { body, .. }
+            | TExprKind::ForChars { body, .. }
             | TExprKind::ForReadDir { body, .. } => *body = checked,
             _ => unreachable!("check_for builds a for loop"),
         }
@@ -7061,6 +7455,29 @@ impl<'a> Checker<'a> {
             if callee.len() == 1 && callee[0] == "Some" && self.res.lookup_value(self.store, self.module, "Some").is_none() {
                 return self.check_some(args, expected, span);
             }
+            // `Ok(value)` and `Err(error)` are the `Ok`/`Err` a crate's prelude
+            // brings into scope. rustc's prelude re-exports them from
+            // `std::result::Result`; this build reaches that enum by its path, and
+            // picks the enum at the expected type first, because `core::fmt`'s
+            // `Result` declares variants of the same two names and a `fmt` method
+            // ends `Ok(())` in it.
+            if callee.len() == 1
+                && matches!(callee[0].as_str(), "Ok" | "Err")
+                && self.res.lookup_value(self.store, self.module, &callee[0]).is_none()
+            {
+                return self.check_result_variant(&callee[0], args, expected, span);
+            }
+            // `String::new()` and `String::from(s)` are the two ways a program
+            // makes one: `String` is a built-in type here, so nothing declares
+            // them. A crate that declares its own `String` shadows both.
+            if let [qualifier, item] = callee.as_slice() {
+                if qualifier == "String"
+                    && self.res.lookup_type(self.store, self.module, "String").is_none()
+                    && matches!(item.as_str(), "new" | "from")
+                {
+                    return self.check_string_ctor(item, args, span);
+                }
+            }
             // A vector constructor is recognised before any path is resolved:
             // `Vec` is a built-in type here, so nothing declares `new`.
             if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
@@ -7673,6 +8090,25 @@ impl<'a> Checker<'a> {
                             kind: TExprKind::MakeSlice { place, mutable: *mutable, elem, len: 0 },
                         });
                     }
+                    // `&s` on a `String`: rustc's type is `&String`, and the
+                    // places that name it are its `Deref` target — a `&str`. This
+                    // build has no reference to a built-in string type, so the
+                    // borrow is read as the view, which is what every caller does
+                    // with one. A `&mut String` would be a place behind a pointer
+                    // and is refused by name rather than given a write it cannot
+                    // carry.
+                    Ty::String => {
+                        if *mutable {
+                            refusal(
+                                self.diags,
+                                span,
+                                "a `&mut String` (this build has no reference to a `String`; `as_str` reads one)",
+                            );
+                            return Err(());
+                        }
+                        let ty = self.expect(span, Ty::Str, expected)?;
+                        return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes: false } });
+                    }
                     // A place whose instantiation is still open: the borrow's type
                     // is settled when the body is finalised and the arguments are
                     // known, which is why it is carried as an applied reference.
@@ -7997,8 +8433,7 @@ impl<'a> Checker<'a> {
                 (ty, TExprKind::Unary(*op, Box::new(inner)))
             }
             ExprKind::Binary(op, left, right) => {
-                let (ty, left, right) = self.check_binary(*op, left, right, span)?;
-                (ty, TExprKind::Binary(*op, Box::new(left), Box::new(right)))
+                self.check_binary(*op, left, right, span)?
             }
             ExprKind::Assign { place, value } => {
                 let (place, place_ty) = self.check_place_target(place)?;
@@ -8227,6 +8662,12 @@ impl<'a> Checker<'a> {
                                 Ty::Adt(def) if Some(def) == builtins.string => {
                                     TFmtPart::StringValue { expr: Box::new(arg), debug }
                                 }
+                                // This build's `String` writes its bytes straight
+                                // into the sink: a `String` is a `&str` with a
+                                // buffer, so `{}` and `{:?}` reach the same leaves a
+                                // `&str` does. The argument is read, never moved,
+                                // which is what `check_format_arg` already arranged.
+                                Ty::String => TFmtPart::OwnedStr { expr: Box::new(arg), debug },
                                 Ty::Adt(def) => {
                                     let trait_def = match debug {
                                         true => builtins.debug,
@@ -8291,16 +8732,13 @@ impl<'a> Checker<'a> {
                         Ty::Never,
                         TFmtTarget::Sink { kind: 2, formatter: Ty::Adt(formatter), panic: true },
                     ),
-                    FmtTarget::Buffer => match builtins.string {
-                        Some(string) => (
-                            Ty::Adt(string),
-                            TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
-                        ),
-                        None => {
-                            refusal(self.diags, span, "`format!`, in a crate built without its `core::fmt` floor");
-                            return Err(());
-                        }
-                    },
+                    // `format!` answers this build's `String`: the formatter's
+                    // sink is its own heap buffer, and taking it apart is what the
+                    // backend does when the macro's value is produced.
+                    FmtTarget::Buffer => (
+                        Ty::String,
+                        TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
+                    ),
                     FmtTarget::Writer(writer) => {
                         let writer = self.check_expr(writer, None)?;
                         let usable = matches!(
@@ -9134,6 +9572,21 @@ impl Finalize<'_> {
                 self.expr(end, false);
                 self.block(body);
             }
+            TExprKind::StrAsBytes(inner) => self.expr(inner, false),
+            TExprKind::StringNew => {}
+            TExprKind::StringFrom(inner) => self.expr(inner, false),
+            TExprKind::StringPushStr { value, .. } | TExprKind::StringPushChar { value, .. } => {
+                self.expr(value, false)
+            }
+            TExprKind::StringAdd { value, bytes } => {
+                self.expr(value, false);
+                self.expr(bytes, false);
+            }
+            TExprKind::StringView { .. } => {}
+            TExprKind::ForChars { string, body, .. } => {
+                self.expr(string, false);
+                self.block(body);
+            }
             TExprKind::ForSlice { slice, body, .. } => {
                 self.expr(slice, false);
                 self.block(body);
@@ -9298,6 +9751,7 @@ impl Finalize<'_> {
                         | TFmtPart::Bool(expr)
                         | TFmtPart::Str(expr)
                         | TFmtPart::StrDebug(expr)
+                        | TFmtPart::OwnedStr { expr, .. }
                         | TFmtPart::StringValue { expr, .. } => self.expr(expr, false),
                         TFmtPart::Call { callee, inst, expr: arg, ret } => {
                             self.instantiate_callee(callee, inst, arg.span);
