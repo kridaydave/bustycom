@@ -7639,12 +7639,6 @@ impl<'a> Checker<'a> {
             );
             false
         };
-        // The value's own `&V`/`&mut V`: what `get`, `get_mut` and `or_insert`
-        // answer with.
-        let value_ref = match self.representative(value) {
-            Ty::Adt(def) => Ty::Ref { def, mutable: true },
-            _ => Ty::PrimRef { elem: value_elem, mutable: true },
-        };
         match kind {
             busty_store::BuiltinKind::MapEntry => {
                 return Some(self.check_entry_or_insert(receiver_expr, key, value, name, args, span));

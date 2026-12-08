@@ -544,10 +544,6 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
-    /// Whether a body this run lowered calls the map runtime's table. The link
-    /// step compiles `hashmap_runtime.c` only for a program that names a map, so a
-    /// crate that never does pays no `cc` for it.
-    pub uses_map: bool,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
     /// Objects the backend produced.
@@ -596,7 +592,6 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
-            uses_map: false,
             items_checked: 0,
             objects: 0,
             written: Vec::new(),
@@ -1173,9 +1168,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
                 return finish(s, inv, input_path.as_deref());
             }
-            if mir_calls_map(&closure_mir) {
-                s.uses_map = true;
-            }
             closure_bodies.push((closure, closure_mir));
         }
         // Every instantiation this body asked for is a def of its own, and one whose
@@ -1202,9 +1194,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             let Some(body) = body_of.get(&callee).copied() else { continue };
             scheduled.insert(callee);
             work.push_back(Job { instance: callee, template: callee, body, args: Vec::new(), chain: Vec::new() });
-        }
-        if !s.uses_map && mir_calls_map(&mir) {
-            s.uses_map = true;
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
@@ -1395,17 +1384,19 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
         });
         let result = match inv.crate_types.contains(&CrateType::Bin) {
             true => {
-                // A program that names a map is linked against the table's
-                // runtime, compiled now by the same `cc` the link itself uses:
-                // there is no sysroot here to have shipped it.
+                // Every binary is linked against the map table's runtime, compiled
+                // by the same `cc` the link itself uses: there is no sysroot here to
+                // have shipped it. It cannot follow the *program's* own use of a
+                // map, because a dependency that uses one archives objects that
+                // call it — `libtally.rlib` holding `busty_map_insert` was an
+                // undefined reference at the final link, and a link step cannot read
+                // an archive's symbol table to look for it.
                 let mut objects = objects;
-                if s.uses_map {
-                    match compile_map_runtime(inv) {
-                        Ok(runtime) => objects.push(runtime),
-                        Err(message) => {
-                            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
-                            return finish(s, inv, input_path.as_deref());
-                        }
+                match compile_map_runtime(inv) {
+                    Ok(runtime) => objects.push(runtime),
+                    Err(message) => {
+                        s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                        return finish(s, inv, input_path.as_deref());
                     }
                 }
                 s.linker.link(&objects, &out, inv)
@@ -1426,17 +1417,6 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
 /// compiled into the crate's own build directory, because the source tree a
 /// program is built in has no copy of it.
 const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
-
-/// Whether a body's MIR calls the map runtime.
-fn mir_calls_map(mir: &busty_mir::MirBody) -> bool {
-    use busty_mir::{Callee, Rvalue, Statement};
-    mir.blocks.iter().any(|block| {
-        block.statements.iter().any(|statement| match statement {
-            Statement::Assign(_, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), .. }) => intrinsic.is_map(),
-            _ => false,
-        })
-    })
-}
 
 /// Compile `hashmap_runtime.c` and answer the object the link wants.
 fn compile_map_runtime(inv: &Invocation) -> Result<Object, String> {
