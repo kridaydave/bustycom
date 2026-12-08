@@ -266,11 +266,15 @@ jobs:
     # No `needs`: this job reads rustc and the bench crates, not the compiler this
     # repository builds, so it starts with `build` instead of behind it.
     #
-    # The pull request's one-rung memory gate runs on the self-hosted worker; the
-    # full four-rung ladder on master, the sweep and a dispatch stays on the
-    # hosted runner, because 1M lines needs a memory ceiling the box does not
-    # have and the box is shared with a dozen other threads.
-    runs-on: ${{ github.event_name == 'pull_request' && fromJSON('["self-hosted","poopmachine"]') || 'ubuntu-24.04' }}
+    # Hosted on every event, pull request included. It was on the box for one
+    # round and the ingest failed there: `real_source.py` reads the pinned crates
+    # out of `~/.cargo/registry/src/<hash>/`, and on the box the registry the job
+    # built is not the tree that glob describes — every registry crate came back
+    # `flat_ingest exit 2` with no stderr (run 48104006821), while the same head
+    # passed this job on a hosted runner. That is an environment dependence, not a
+    # measurement, and the box is where it must not be debugged. The full four-rung
+    # ladder on master needs a memory ceiling the box does not have either.
+    runs-on: ubuntu-24.04
     env:
       # A dispatch may narrow the sweep to the tiers a question needs. A pull
       # request runs the two cheapest rungs: the ladder is what a fold spends most
