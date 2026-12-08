@@ -103,6 +103,61 @@ class ListTest(unittest.TestCase):
         self.assertEqual(check_derived.check(base="HEAD"), [])
 
 
+class MarkerTest(unittest.TestCase):
+    """A merge marker is the same class of artifact arriving by hand.
+
+    Master carried one at `compiler/corpus/README.md:75` for eleven minutes: a
+    hand-resolved rebase left `>>>>>>>` in the middle of the table, where it reads as
+    a row like any other and no test looked at. The rule is that a tracked file may
+    not hold one, and the two `=======` cases are the reason it is written carefully:
+    a setext heading underline is exactly seven `=` characters, so a separator is
+    only a finding beside an opener or a closer.
+    """
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="markers-")
+        env = dict(os.environ, **check_derived.IDENTITY)
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        for name, body in (("block.md", "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> other\n"),
+                           ("underline.md", "A heading\n=======\n\ntext\n"),
+                           ("lone.md", "text\n<<<<<<< HEAD\n")):
+            with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+                f.write(body)
+        subprocess.run(["git", "add", "-A"], cwd=self.dir, check=True)
+        subprocess.run(["git", "commit", "-qm", "plant"], cwd=self.dir, check=True, env=env)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def findings(self):
+        return check_derived.marker_findings(self.dir)
+
+    def test_a_conflict_block_is_found_line_by_line(self):
+        rows = [row for row in self.findings() if row["path"] == "block.md"]
+        self.assertEqual([row["kind"] for row in rows], ["open", "separator", "close"])
+        self.assertEqual([row["line"] for row in rows], [2, 4, 6])
+
+    def test_a_setext_underline_is_not_a_conflict(self):
+        self.assertEqual([row for row in self.findings() if row["path"] == "underline.md"], [],
+                         "a `=======` underline in markdown is prose, not a marker")
+
+    def test_a_lone_opener_is_a_finding(self):
+        self.assertEqual([row["kind"] for row in self.findings() if row["path"] == "lone.md"], ["open"])
+
+    def test_the_gate_fails_on_a_planted_marker(self):
+        problems = check_derived.check(base="HEAD", cwd=self.dir)
+        self.assertTrue(any("block.md:2 carries a merge marker" in problem for problem in problems), problems)
+        self.assertEqual([problem for problem in problems if "underline.md" in problem], [],
+                         "the gate fired on a markdown underline")
+
+    def test_this_repository_carries_none(self):
+        self.assertEqual(check_derived.marker_findings(ROOT), [],
+                         "a tracked file still holds a merge marker")
+
+
 class SimulationTest(unittest.TestCase):
     """Two concurrent pull requests, each adding a case, merged in both orders."""
 

@@ -209,6 +209,10 @@ def judged(changes):
                                     "what it measured on master. A branch that raises one has invented a bound "
                                     "nobody took" % (path, key, before[key], after[key]))
             continue
+        if not path.endswith((".md", ".markdown")):
+            # A rendered region is a block of a *page*. A source file that holds a
+            # marker as a string literal — this check's own tests do — is not one.
+            continue
         base_text = changes[path].get("base_text")
         head = changes[path].get("head_text")
         before = regions_of(base_text) if base_text else {}
