@@ -47,6 +47,11 @@ pub struct ItemTree {
     pub kind: ItemKind,
     pub tokens: TokenStream,
     pub data: ItemData,
+    /// The attributes written on the item, whichever kind it is. The shaped items
+    /// carry their own copy (a `FnTree`'s attributes are on the function); this one
+    /// is what an item without a shape — a `static`, a `macro_rules!` — is judged
+    /// by, so no attribute is dropped without a verdict.
+    pub attrs: Attrs,
     /// Where an item came from when a macro produced it, in the words a refusal
     /// quotes: "`#[derive(Greeting)]` from crate `hello_derive`". `None` for
     /// items written in the file, so a refusal can say which it is refusing.
@@ -180,6 +185,217 @@ impl Vis {
     }
 }
 
+/// One attribute on an item, carried by name.
+///
+/// An attribute is a decision, not a count: `#[inline]` is accepted, `#[rustfmt::skip]`
+/// is accepted and decides nothing, and `#[no_mangle]` is refused by name. Counting
+/// them — the first shape this build had — refused a crate at its first `#[inline]`,
+/// which is the class refusal that stopped every crate from crates.io.
+///
+/// `#[cfg]`, `#[cfg_attr]`, `#[derive]` and `doc` are not here. The first two are
+/// decided where the file is parsed (a `#[cfg]` that does not hold means the item
+/// does not exist, so the tree never holds one), a derive is split off by
+/// [`derives_of`] because it names a macro, and a doc comment decides nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attr {
+    /// The path as written, `::` between segments: `inline`, `rustfmt::skip`.
+    pub path: String,
+    /// The arguments as token text: `always` for `#[inline(always)]`, `C, align(8)`
+    /// for `#[repr(C, align(8))]`, empty when the attribute has none.
+    pub args: String,
+}
+
+impl Attr {
+    /// How a diagnostic spells the attribute: `#[inline]`, `#[repr(C, align(8))]`.
+    pub fn describe(&self) -> String {
+        match self.args.is_empty() {
+            true => format!("#[{}]", self.path),
+            false => format!("#[{}({})]", self.path, self.args),
+        }
+    }
+}
+
+/// The attributes on one item, in source order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attrs {
+    pub list: Vec<Attr>,
+}
+
+impl Attrs {
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The first attribute written with this path, whole.
+    pub fn get(&self, path: &str) -> Option<&Attr> {
+        self.list.iter().find(|attr| attr.path == path)
+    }
+
+    pub fn has(&self, path: &str) -> bool {
+        self.get(path).is_some()
+    }
+}
+
+/// A `cfg` predicate: `unix`, `feature = "std"`, `all(a, b)`, `any(a, b)`, `not(a)`.
+///
+/// Carried as the tree `cfg`'s own grammar defines rather than as text, because the
+/// answer has to be *evaluated* against what the crate is built with: a `#[cfg]` on
+/// an item decides whether the item exists, and ignoring one compiles a different
+/// crate — `itoa`'s `#[cfg(feature = "no-panic")] use no_panic::no_panic;` would
+/// import a crate that is not there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cfg {
+    /// `#[cfg(unix)]`, or `#[cfg(bool)]`'s `bool`.
+    Name(String),
+    /// `#[cfg(feature = "std")]`.
+    Key(String, String),
+    All(Vec<Cfg>),
+    Any(Vec<Cfg>),
+    Not(Box<Cfg>),
+}
+
+/// What the crate is being built with: the target's own cfgs, and every `--cfg`
+/// value cargo passes (`feature="std"`).
+///
+/// The target half describes the host this compiler builds for: x86_64 Linux with
+/// the GNU C library, a 64-bit little-endian pointer, and abort-on-panic (a panic
+/// here writes to stderr and calls `exit(101)`; nothing unwinds). `debug_assertions`
+/// is set because it is true of this build in the way it matters: the assert macros
+/// are always expanded, so a crate gated on `#[cfg(debug_assertions)]` and this
+/// build agree about which checks happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfgSet {
+    names: Vec<String>,
+    keys: Vec<(String, String)>,
+}
+
+impl Default for CfgSet {
+    fn default() -> CfgSet {
+        CfgSet::host()
+    }
+}
+
+/// The cfgs this compiler reports for the host it builds for: `--print cfg`'s
+/// list, and the set a `#[cfg]` is evaluated against. **One table**, because two
+/// tables are two answers: a build script asking `--print cfg` and an item's
+/// `#[cfg]` must agree about the same build, and a key in one and not the other
+/// silently drops items a probe said were there.
+///
+/// `panic = "abort"` is what this build is: a panic writes its message and calls
+/// `exit(101)`, and nothing unwinds. `debug_assertions` is set for the same kind
+/// of reason — the assert macros here are always expanded, so a crate gated on
+/// `#[cfg(debug_assertions)]` and this build agree about which checks happen.
+pub fn host_cfg_lines() -> Vec<String> {
+    const ARCH: &str = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "unknown"
+    };
+    const OS: &str = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unknown"
+    };
+    const ENV: &str = if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        ""
+    };
+    let mut out = vec![
+        format!("target_arch=\"{ARCH}\""),
+        format!("target_os=\"{OS}\""),
+        format!("target_env=\"{ENV}\""),
+        "target_abi=\"\"".to_owned(),
+        "target_vendor=\"unknown\"".to_owned(),
+        "target_family=\"unix\"".to_owned(),
+        "target_pointer_width=\"64\"".to_owned(),
+        "target_endian=\"little\"".to_owned(),
+        "debug_assertions".to_owned(),
+        "panic=\"abort\"".to_owned(),
+        "unix".to_owned(),
+    ];
+    // The baseline x86-64 feature set rustc reports, and the atomic widths it
+    // promises: a crate gated on either would otherwise see the predicate as false
+    // on a host where rustc says it holds.
+    if ARCH == "x86_64" {
+        out.extend(["target_feature=\"fxsr\"", "target_feature=\"sse\"", "target_feature=\"sse2\""].map(str::to_owned));
+        out.extend(["16", "32", "64", "8", "ptr"].map(|w| format!("target_has_atomic=\"{w}\"")));
+    }
+    out
+}
+
+impl CfgSet {
+    /// The host's target cfgs, read from [`host_cfg_lines`] so the two cannot
+    /// disagree.
+    pub fn host() -> CfgSet {
+        CfgSet::new(&host_cfg_lines())
+    }
+
+    /// A set built from `name` / `name="value"` specs alone.
+    pub fn new(specs: &[String]) -> CfgSet {
+        let mut set = CfgSet { names: Vec::new(), keys: Vec::new() };
+        set.extend(specs);
+        set
+    }
+
+    /// The host's cfgs plus what the invocation adds: `feature="std"`, `unix`.
+    pub fn for_target(specs: &[String]) -> CfgSet {
+        let mut set = CfgSet::host();
+        set.extend(specs);
+        set
+    }
+
+    /// Add `--cfg` values. A spec is `name` or `name="value"`; the value may be
+    /// quoted the way cargo quotes it, and one this build cannot read is dropped
+    /// rather than guessed at — a crate gated on it then sees the predicate as
+    /// false, which is what rustc does for an unset cfg.
+    pub fn extend(&mut self, specs: &[String]) {
+        for spec in specs {
+            let spec = spec.trim();
+            match spec.split_once('=') {
+                Some((key, value)) => {
+                    let value = value.trim().trim_matches('"');
+                    let pair = (key.trim().to_owned(), value.to_owned());
+                    if !self.keys.contains(&pair) {
+                        self.keys.push(pair);
+                    }
+                }
+                None if !spec.is_empty() => self.names.push(spec.to_owned()),
+                None => {}
+            }
+        }
+    }
+
+    /// Whether the crate is built with this predicate.
+    pub fn holds(&self, cfg: &Cfg) -> bool {
+        match cfg {
+            // `#[cfg(unix)]` asks whether a name is set. A key that carries a value
+            // (`target_os = "linux"`) is not a name: `#[cfg(target_os)]` is false,
+            // and answering it true keeps an item rustc drops.
+            Cfg::Name(name) => {
+                self.names.iter().any(|set| set == name)
+                    || self.keys.iter().any(|(key, value)| key == name && value.is_empty())
+            }
+            Cfg::Key(key, value) => self.keys.iter().any(|(set_key, set_value)| set_key == key && set_value == value),
+            Cfg::All(list) => list.iter().all(|one| self.holds(one)),
+            Cfg::Any(list) => list.iter().any(|one| self.holds(one)),
+            Cfg::Not(inner) => !self.holds(inner),
+        }
+    }
+}
+
 /// One `mod` item.
 #[derive(Clone, Debug)]
 pub struct ModTree {
@@ -194,7 +410,7 @@ pub struct ModTree {
     /// what a duplicate-file refusal names.
     pub file: Option<String>,
     pub visibility: Vis,
-    pub attrs: usize,
+    pub attrs: Attrs,
 }
 
 /// One `use` declaration, as the leaves it imports. A nested group
@@ -204,7 +420,7 @@ pub struct ModTree {
 pub struct UseTree {
     pub leaves: Vec<UseLeaf>,
     pub visibility: Vis,
-    pub attrs: usize,
+    pub attrs: Attrs,
 }
 
 /// One path a `use` brings into scope: the segments as written (with `crate`,
@@ -348,7 +564,7 @@ pub struct StructTree {
     pub fields: Vec<FieldTree>,
     pub generics: GenericsTree,
     pub where_clause: bool,
-    pub attrs: usize,
+    pub attrs: Attrs,
     /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
     /// access site outside this module.
     pub visibility: Vis,
@@ -377,7 +593,7 @@ pub struct EnumTree {
     pub variants: Vec<VariantTree>,
     pub generics: GenericsTree,
     pub where_clause: bool,
-    pub attrs: usize,
+    pub attrs: Attrs,
     /// `pub`, `pub(crate)`, `pub(super)` or none: resolution enforces it at every
     /// access site outside this module.
     pub visibility: Vis,
@@ -389,6 +605,9 @@ pub struct EnumTree {
 #[derive(Clone, Debug)]
 pub struct ConstTree {
     pub name: String,
+    /// The attributes written on the item, judged by the resolver like any other
+    /// item's: `#[global_allocator]` on a `static` is named rather than dropped.
+    pub attrs: Attrs,
     pub name_span: Span,
     pub ty: TySrc,
     /// The initialiser, `None` for a declaration inside a `trait`.
@@ -424,7 +643,7 @@ pub struct TraitTree {
     /// Associated types and macro items, counted and refused by name rather than
     /// dropped: a dropped one makes a use of it an unresolved name.
     pub other_items: usize,
-    pub attrs: usize,
+    pub attrs: Attrs,
 }
 
 /// How a method takes its receiver: by value, by `&`, or by `&mut`.
@@ -457,7 +676,7 @@ pub struct ImplTree {
     /// The associated constants the block declares, with their initialisers.
     pub consts: Vec<ConstTree>,
     pub generics: GenericsTree,
-    pub attrs: usize,
+    pub attrs: Attrs,
 }
 
 /// A type as the source wrote it.
@@ -567,7 +786,7 @@ pub struct FnTree {
     /// Attributes on the item, counted. `#[cfg]` decides whether an item exists at
     /// all, so an attribute this front end drops is not a missing feature but a
     /// wrong program: they are carried and refused, never discarded.
-    pub attrs: usize,
+    pub attrs: Attrs,
     /// `unsafe fn`. Carried for the same reason.
     pub unsafety: bool,
     /// `extern "…" fn` (an ABI or a bare `extern`).
@@ -731,6 +950,12 @@ pub enum ExprKind {
     /// A formatting macro after expansion: where it writes, and the literal text
     /// and checked arguments, in order.
     Fmt { target: FmtTarget, pieces: Vec<FmtPiece> },
+    /// A panic after expansion: `panic!("…")`, and the failing branch of an
+    /// `assert!`/`assert_eq!`/`debug_assert*`. The program writes the message to
+    /// stderr and ends with rustc's panic status (101); nothing unwinds, so the
+    /// message is static text and a panic format with arguments is refused at
+    /// expansion rather than printed without its arguments.
+    Panic { message: String },
     /// An expression this compiler does not implement, named.
     Unsupported(String),
     /// `=` whose left side is not a place (`1 = 2`, `f() = x`). Kept as its own
@@ -916,8 +1141,32 @@ pub trait Expand {
 }
 
 /// The v1 front end.
+///
+/// It carries the crate's `cfg` set, because a `#[cfg]` is decided here: an item
+/// whose predicate does not hold does not exist, and dropping it before the item
+/// tree is built is what makes an item this build never sees equal to an item the
+/// source did not write. Synchronously, `SynFrontend::default()` is the host's
+/// target cfgs with no `--cfg` flags, which is what a test that parses one snippet
+/// wants.
 #[cfg(feature = "syn-frontend")]
-pub struct SynFrontend;
+pub struct SynFrontend {
+    pub cfg: CfgSet,
+}
+
+#[cfg(feature = "syn-frontend")]
+impl Default for SynFrontend {
+    fn default() -> SynFrontend {
+        SynFrontend { cfg: CfgSet::host() }
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+impl SynFrontend {
+    /// A front end for a crate built with these `--cfg` values.
+    pub fn new(specs: &[String]) -> SynFrontend {
+        SynFrontend { cfg: CfgSet::for_target(specs) }
+    }
+}
 
 #[cfg(feature = "syn-frontend")]
 /// The deepest delimiter nesting this build will hand to the parser.
@@ -1143,7 +1392,10 @@ impl Frontend for SynFrontend {
         match syn::parse_file(src) {
             Ok(ast) => {
                 let lines = LineIndex::new(src);
-                let items = ast.items.iter().map(|item| item_tree(item, &lines, file)).collect();
+                // An item whose `#[cfg]` does not hold is not an item: it is
+                // filtered here, before anything is lowered, so the tree holds only
+                // what the crate is built with.
+                let items = ast.items.iter().filter_map(|item| item_tree(item, &lines, file, &self.cfg)).collect();
                 // A doc comment is an inner attribute to `syn` (`#![doc = "…"]`)
                 // and decides nothing: `//!` at the top of a file is documentation,
                 // not a `#![no_std]`. Only the attributes that can change what the
@@ -1219,17 +1471,13 @@ impl<'a> LineIndex<'a> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn fn_tree<S: SpanSource>(f: &syn::ItemFn, lines: &S, file: FileId) -> FnTree {
-    fn_tree_of_sig(&f.sig, &f.attrs, vis_of(&f.vis), &f.block, lines, file)
-}
-
 /// One function's tree, from a signature and a body. It is shared by a free
 /// function and a method so the two cannot drift: an `impl` method is a function
 /// with a receiver, and nothing else differs.
 #[cfg(feature = "syn-frontend")]
 fn fn_tree_of_sig<S: SpanSource>(
     sig: &syn::Signature,
-    attrs: &[syn::Attribute],
+    attrs: Attrs,
     visibility: Vis,
     block: &syn::Block,
     lines: &S,
@@ -1265,7 +1513,7 @@ fn fn_tree_of_sig<S: SpanSource>(
         },
         generics: generics_tree(&sig.generics, lines, file),
         where_clause: sig.generics.where_clause.is_some(),
-        attrs: attrs.len(),
+        attrs,
         unsafety: sig.unsafety.is_some(),
         abi: sig.abi.is_some(),
         constness: sig.constness.is_some(),
@@ -1287,9 +1535,29 @@ fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> Par
     ParamTree { name, mutable, ty: ty_src(&pat.ty), span: lines.span_of(mutability_span, file) }
 }
 
+/// One struct's or variant's fields, with `#[cfg]` decided per field: a field
+/// whose predicate does not hold is not a field. Any other attribute a field
+/// carries (none belongs there in this language) is appended to `extra` so the
+/// item's own judgement refuses it by name rather than dropping it.
 #[cfg(feature = "syn-frontend")]
-fn fields_tree<S: SpanSource>(fields: &syn::Fields, lines: &S, file: FileId) -> (FieldsStyle, Vec<FieldTree>) {
+fn fields_tree<S: SpanSource>(
+    fields: &syn::Fields,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+    extra: &mut Attrs,
+) -> (FieldsStyle, Vec<FieldTree>) {
     use syn::spanned::Spanned;
+    let mut kept = |index: usize, field: &syn::Field, name: Option<String>| -> Option<FieldTree> {
+        extra.list.extend(attrs_of(&field.attrs, cfg)?.list);
+        Some(FieldTree {
+            name,
+            index: index as u32,
+            ty: ty_src(&field.ty),
+            span: lines.span_of(field.span(), file),
+            visibility: vis_of(&field.vis),
+        })
+    };
     match fields {
         syn::Fields::Unit => (FieldsStyle::Unit, Vec::new()),
         syn::Fields::Named(named) => (
@@ -1298,12 +1566,9 @@ fn fields_tree<S: SpanSource>(fields: &syn::Fields, lines: &S, file: FileId) -> 
                 .named
                 .iter()
                 .enumerate()
-                .map(|(index, field)| FieldTree {
-                    name: field.ident.as_ref().map(|ident| ident.to_string()),
-                    index: index as u32,
-                    ty: ty_src(&field.ty),
-                    span: lines.span_of(field.span(), file),
-                    visibility: vis_of(&field.vis),
+                .filter_map(|(index, field)| {
+                    let name = field.ident.as_ref().map(|ident| ident.to_string());
+                    kept(index, field, name)
                 })
                 .collect(),
         ),
@@ -1313,24 +1578,185 @@ fn fields_tree<S: SpanSource>(fields: &syn::Fields, lines: &S, file: FileId) -> 
                 .unnamed
                 .iter()
                 .enumerate()
-                .map(|(index, field)| FieldTree {
-                    name: None,
-                    index: index as u32,
-                    ty: ty_src(&field.ty),
-                    span: lines.span_of(field.span(), file),
-                    visibility: vis_of(&field.vis),
-                })
+                .filter_map(|(index, field)| kept(index, field, None))
                 .collect(),
         ),
     }
 }
 
+/// The `#[derive(…)]` names on an item, each with the span the refusal of an
+/// unknown derive points at. A derive list this build cannot read is left in the
+/// item's [`Attrs`] instead, so the refusal names the attribute it met.
 #[cfg(feature = "syn-frontend")]
-fn derives(attrs: &[syn::Attribute]) -> usize {
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("derive") || attr.path().is_ident("repr"))
-        .count()
+fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, cfg: &CfgSet) -> Vec<Derive> {
+    use syn::spanned::Spanned;
+    let mut derives = Vec::new();
+    {
+        let mut add = |list: &syn::MetaList, derives: &mut Vec<Derive>| {
+            let parsed =
+                list.parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated);
+            let Ok(paths) = parsed else { return };
+            for path in paths {
+                let segments: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+                let Some((name, qualifier)) = segments.split_last() else { continue };
+                derives.push(Derive {
+                    path: segments.join("::"),
+                    name: name.clone(),
+                    qualifier: qualifier.to_vec(),
+                    span: spans.span_of(path.span(), file),
+                });
+            }
+        };
+        for attr in attrs {
+            if let syn::Meta::List(list) = &attr.meta {
+                if list.path.is_ident("derive") {
+                    add(list, &mut derives);
+                }
+            }
+        }
+        // A derive may be written inside a `#[cfg_attr]` — the shape serde puts on
+        // every type. When the predicate holds it is a derive like any other, and
+        // when it does not there is none; either way it is decided here rather than
+        // dropped, which is what an unread `cfg_attr` would do.
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg_attr")) {
+            let parsed =
+                attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
+            let Ok(args) = parsed else { continue };
+            let mut written = args.iter();
+            let Some(predicate) = written.next().and_then(cfg_expr) else { continue };
+            if !cfg.holds(&predicate) {
+                continue;
+            }
+            for inner in written {
+                if let syn::Meta::List(list) = inner {
+                    if list.path.is_ident("derive") {
+                        add(list, &mut derives);
+                    }
+                }
+            }
+        }
+    }
+    derives
+}
+
+/// The attributes one item carries once its `#[cfg]` is decided.
+///
+/// `None` means a `#[cfg]` on the item does not hold: the item does not exist, and
+/// the caller drops it. `doc` and `derive` are not carried — a doc comment decides
+/// nothing and a derive names a macro that [`derives_of`] reads — and a
+/// `#[cfg_attr]` whose predicate holds contributes the attributes it wrote.
+///
+/// A `#[cfg]` this build cannot read is kept in the list rather than assumed true,
+/// so the item is refused by name downstream instead of vanishing quietly.
+#[cfg(feature = "syn-frontend")]
+fn attrs_of(attrs: &[syn::Attribute], cfg: &CfgSet) -> Option<Attrs> {
+    let mut list = Vec::new();
+    push_attrs(attrs, cfg, &mut list)?;
+    Some(Attrs { list })
+}
+
+#[cfg(feature = "syn-frontend")]
+fn push_attrs(attrs: &[syn::Attribute], cfg: &CfgSet, list: &mut Vec<Attr>) -> Option<()> {
+    use syn::punctuated::Punctuated;
+    for attr in attrs {
+        let path = dotted(&attr.path());
+        match path.as_str() {
+            "doc" | "derive" => continue,
+            "cfg" => match attr.parse_args::<syn::Meta>().ok().as_ref().and_then(cfg_expr) {
+                Some(predicate) => {
+                    if !cfg.holds(&predicate) {
+                        return None;
+                    }
+                }
+                // Unreadable: carried so the judgement refuses it by name.
+                None => list.push(attr_of_meta(&attr.meta)),
+            },
+            "cfg_attr" => {
+                let parsed = attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
+                let Ok(args) = parsed else {
+                    list.push(attr_of_meta(&attr.meta));
+                    continue;
+                };
+                let mut written = args.iter();
+                let Some(predicate) = written.next().and_then(cfg_expr) else {
+                    list.push(attr_of_meta(&attr.meta));
+                    continue;
+                };
+                if !cfg.holds(&predicate) {
+                    continue;
+                }
+                // A `cfg_attr` writes attributes on the item; each names a thing
+                // this build decides on like any other attribute.
+                for inner in written {
+                    let path = dotted(meta_path(inner));
+                    if path == "doc" || path == "derive" {
+                        continue;
+                    }
+                    list.push(attr_of_meta(inner));
+                }
+            }
+            _ => list.push(attr_of_meta(&attr.meta)),
+        }
+    }
+    Some(())
+}
+
+/// One attribute as written: its path, and its arguments as the token text a
+/// diagnostic quotes.
+#[cfg(feature = "syn-frontend")]
+fn attr_of_meta(meta: &syn::Meta) -> Attr {
+    use quote::ToTokens;
+    match meta {
+        syn::Meta::Path(path) => Attr { path: dotted(path), args: String::new() },
+        syn::Meta::List(list) => Attr { path: dotted(&list.path), args: list.tokens.to_string() },
+        syn::Meta::NameValue(pair) => Attr {
+            path: dotted(&pair.path),
+            args: format!("= {}", pair.value.to_token_stream()),
+        },
+    }
+}
+
+#[cfg(feature = "syn-frontend")]
+fn meta_path(meta: &syn::Meta) -> &syn::Path {
+    match meta {
+        syn::Meta::Path(path) => path,
+        syn::Meta::List(list) => &list.path,
+        syn::Meta::NameValue(pair) => &pair.path,
+    }
+}
+
+/// A `cfg` predicate, read from the meta the source wrote. `None` is a shape this
+/// build cannot evaluate, which becomes a refusal rather than an assumption.
+#[cfg(feature = "syn-frontend")]
+fn cfg_expr(meta: &syn::Meta) -> Option<Cfg> {
+    use syn::punctuated::Punctuated;
+    match meta {
+        syn::Meta::Path(path) => Some(Cfg::Name(dotted(path))),
+        syn::Meta::NameValue(pair) => {
+            let key = dotted(&pair.path);
+            match &pair.value {
+                syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }) => {
+                    Some(Cfg::Key(key, text.value()))
+                }
+                syn::Expr::Path(path) if path.qself.is_none() => Some(Cfg::Key(key, dotted(&path.path))),
+                _ => None,
+            }
+        }
+        syn::Meta::List(list) => {
+            let args =
+                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated).ok()?;
+            let parts: Vec<Cfg> = args.iter().map(cfg_expr).collect::<Option<Vec<_>>>()?;
+            match dotted(&list.path).as_str() {
+                "all" => Some(Cfg::All(parts)),
+                "any" => Some(Cfg::Any(parts)),
+                "not" => match parts.as_slice() {
+                    [one] => Some(Cfg::Not(Box::new(one.clone()))),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The two span sources the item mapper needs: a real file's line index, or one
@@ -1357,20 +1783,21 @@ impl SpanSource for SpanMap {
     }
 }
 
-/// One item, positioned at the span source it came from.
+/// One item, positioned at the span source it came from. `None` means its own
+/// `#[cfg]` does not hold, so the item is not part of this crate.
 #[cfg(feature = "syn-frontend")]
-fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId) -> ItemTree {
-    let mut tree = item_tree_spans(item, lines, file);
+fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &CfgSet) -> Option<ItemTree> {
+    let mut tree = item_tree_spans(item, lines, file, cfg)?;
     tree.origin = None;
-    tree
+    Some(tree)
 }
 
 /// One parsed item that a macro produced: every span is the invocation's.
 #[cfg(feature = "syn-frontend")]
-fn item_tree_at(item: &syn::Item, at: Span) -> ItemTree {
-    let mut tree = item_tree_spans(item, &SpanMap(at), at.file);
+fn item_tree_at(item: &syn::Item, at: Span, cfg: &CfgSet) -> Option<ItemTree> {
+    let mut tree = item_tree_spans(item, &SpanMap(at), at.file, cfg)?;
     tree.origin = None;
-    tree
+    Some(tree)
 }
 
 /// A path as written, `::` between its segments: how a refusal names an
@@ -1380,32 +1807,64 @@ fn dotted(path: &syn::Path) -> String {
     path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::")
 }
 
-/// A macro's output, parsed into items positioned at the invocation.
+/// The attributes written on an item, whichever kind it is.
 #[cfg(feature = "syn-frontend")]
-pub fn parse_items(tokens: &str, at: Span) -> Result<Vec<ItemTree>, String> {
+fn written_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::ExternCrate(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::ForeignMod(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::TraitAlias(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Union(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// A macro's output, parsed into items positioned at the invocation. A `#[cfg]`
+/// an expansion writes is decided here too: a macro that expands to one shape per
+/// target (`itoa`'s pointer-width arms) produces only the items this build has.
+#[cfg(feature = "syn-frontend")]
+pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>, String> {
     let file: syn::File = syn::parse_str(tokens).map_err(|err| err.to_string())?;
-    Ok(file.items.iter().map(|item| item_tree_at(item, at)).collect())
+    Ok(file.items.iter().filter_map(|item| item_tree_at(item, at, cfg)).collect())
 }
 
 #[cfg(feature = "syn-frontend")]
-fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> ItemTree {
+fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg: &CfgSet) -> Option<ItemTree> {
     use quote::ToTokens;
     use syn::spanned::Spanned;
-    ItemTree {
+    // Every item kind's attributes are decided here, so no kind can keep the
+    // blanket refusal the first shape had: `#[inline]` on a function and
+    // `#[rustfmt::skip]` on a module are the same decision.
+    let attrs = attrs_of(written_attrs(item), cfg)?;
+    Some(ItemTree {
         span: spans.span_of(item.span(), file),
         scope: None,
         kind: kind_of(item),
         tokens: item.to_token_stream(),
+        attrs: attrs.clone(),
         data: match item {
-            syn::Item::Fn(f) => ItemData::Fn(fn_tree(f, spans, file)),
-            syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, spans, file)),
-            syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, spans, file)),
-            syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, spans, file)),
-            syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, spans, file)),
-            syn::Item::Mod(m) => ItemData::Mod(mod_tree(m, spans, file)),
-            syn::Item::Use(u) => ItemData::Use(use_tree(u, spans, file)),
-            syn::Item::Const(c) => ItemData::Const(item_const(c, spans, file)),
-            syn::Item::Static(st) => ItemData::Const(item_static(st, spans, file)),
+            syn::Item::Fn(f) => {
+                ItemData::Fn(fn_tree_of_sig(&f.sig, attrs, vis_of(&f.vis), &f.block, spans, file))
+            }
+            syn::Item::Struct(s) => ItemData::Struct(struct_tree(s, attrs, spans, file, cfg)),
+            syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, attrs, spans, file, cfg)),
+            syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, attrs, spans, file, cfg)),
+            syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, attrs, spans, file, cfg)),
+            syn::Item::Mod(m) => ItemData::Mod(mod_tree(m, attrs, spans, file, cfg)),
+            syn::Item::Use(u) => ItemData::Use(use_tree(u, attrs, spans, file)),
+            syn::Item::Const(c) => ItemData::Const(item_const(c, attrs.clone(), spans, file)),
+            syn::Item::Static(st) => ItemData::Const(item_static(st, attrs.clone(), spans, file)),
             syn::Item::Macro(m) => ItemData::Macro(match &m.ident {
                 // A definition carries its name where an invocation carries its
                 // path: `macro_rules! name { … }` names `name`.
@@ -1415,43 +1874,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId) -> 
             _ => ItemData::Other,
         },
         origin: None,
-    }
-}
-
-/// A `#[derive(…)]` list split from the attributes that are not derives.
-#[cfg(feature = "syn-frontend")]
-fn split_attrs<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId) -> (Vec<Derive>, usize) {
-    use syn::spanned::Spanned;
-    let mut derives = Vec::new();
-    let mut other = 0;
-    for attr in attrs {
-        if !attr.path().is_ident("derive") {
-            other += 1;
-            continue;
-        }
-        let parsed =
-            attr.parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated);
-        match parsed {
-            Ok(paths) => {
-                for path in paths {
-                    let segments: Vec<String> =
-                        path.segments.iter().map(|segment| segment.ident.to_string()).collect();
-                    let Some((name, qualifier)) = segments.split_last() else {
-                        other += 1;
-                        continue;
-                    };
-                    derives.push(Derive {
-                        path: segments.join("::"),
-                        name: name.clone(),
-                        qualifier: qualifier.to_vec(),
-                        span: spans.span_of(path.span(), file),
-                    });
-                }
-            }
-            Err(_) => other += 1,
-        }
-    }
-    (derives, other)
+    })
 }
 
 /// One generic parameter list, mapped. A lifetime parameter, a const-generic
@@ -1516,10 +1939,16 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
 }
 
 #[cfg(feature = "syn-frontend")]
-fn struct_tree<S: SpanSource>(s: &syn::ItemStruct, lines: &S, file: FileId) -> StructTree {
+fn struct_tree<S: SpanSource>(
+    s: &syn::ItemStruct,
+    mut attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> StructTree {
     use quote::ToTokens;
-    let (derives, attrs) = split_attrs(&s.attrs, lines, file);
-    let (style, fields) = fields_tree(&s.fields, lines, file);
+    let derives = derives_of(&s.attrs, lines, file, cfg);
+    let (style, fields) = fields_tree(&s.fields, lines, file, cfg, &mut attrs);
     // What rustc passes a derive is the item without its `#[derive]` attributes;
     // keeping them in would make the derive's own input name itself.
     let input = {
@@ -1542,37 +1971,47 @@ fn struct_tree<S: SpanSource>(s: &syn::ItemStruct, lines: &S, file: FileId) -> S
 }
 
 #[cfg(feature = "syn-frontend")]
-fn enum_tree<S: SpanSource>(e: &syn::ItemEnum, lines: &S, file: FileId) -> EnumTree {
+fn enum_tree<S: SpanSource>(
+    e: &syn::ItemEnum,
+    mut attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> EnumTree {
+    let mut variants = Vec::new();
+    for variant in &e.variants {
+        // A `#[cfg]` on a variant decides whether the variant exists, the same
+        // decision an item's own predicate makes.
+        let Some(variant_attrs) = attrs_of(&variant.attrs, cfg) else { continue };
+        attrs.list.extend(variant_attrs.list);
+        let (style, fields) = fields_tree(&variant.fields, lines, file, cfg, &mut attrs);
+        variants.push(VariantTree {
+            name: variant.ident.to_string(),
+            name_span: lines.span_of(variant.ident.span(), file),
+            style,
+            fields,
+            discriminant: variant.discriminant.is_some(),
+        });
+    }
+    let derives = derives_of(&e.attrs, lines, file, cfg);
     EnumTree {
         name: e.ident.to_string(),
         name_span: lines.span_of(e.ident.span(), file),
-        variants: e
-            .variants
-            .iter()
-            .map(|variant| {
-                let (style, fields) = fields_tree(&variant.fields, lines, file);
-                VariantTree {
-                    name: variant.ident.to_string(),
-                    name_span: lines.span_of(variant.ident.span(), file),
-                    style,
-                    fields,
-                    discriminant: variant.discriminant.is_some(),
-                }
-            })
-            .collect(),
+        variants,
         generics: generics_tree(&e.generics, lines, file),
         where_clause: e.generics.where_clause.is_some(),
-        attrs: e.attrs.len(),
+        attrs,
         visibility: vis_of(&e.vis),
-        derives: derives(&e.attrs),
+        derives: derives.len(),
     }
 }
 
 #[cfg(feature = "syn-frontend")]
-fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, lines: &S, file: FileId) -> ConstTree {
+fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
     ConstTree {
         name: constant.ident.to_string(),
+        attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty),
         value: Some(expr_tree(&constant.expr, lines, file)),
@@ -1585,10 +2024,11 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, lines: &S, file: Fil
 
 /// A module-level `const NAME: T = expr;`.
 #[cfg(feature = "syn-frontend")]
-fn item_const<S: SpanSource>(constant: &syn::ItemConst, lines: &S, file: FileId) -> ConstTree {
+fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
     ConstTree {
         name: constant.ident.to_string(),
+        attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty),
         value: Some(expr_tree(&constant.expr, lines, file)),
@@ -1601,10 +2041,11 @@ fn item_const<S: SpanSource>(constant: &syn::ItemConst, lines: &S, file: FileId)
 
 /// A module-level `static NAME: T = expr;`.
 #[cfg(feature = "syn-frontend")]
-fn item_static<S: SpanSource>(constant: &syn::ItemStatic, lines: &S, file: FileId) -> ConstTree {
+fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
     ConstTree {
         name: constant.ident.to_string(),
+        attrs,
         name_span: lines.span_of(constant.ident.span(), file),
         ty: ty_src(&constant.ty),
         value: Some(expr_tree(&constant.expr, lines, file)),
@@ -1616,7 +2057,13 @@ fn item_static<S: SpanSource>(constant: &syn::ItemStatic, lines: &S, file: FileI
 }
 
 #[cfg(feature = "syn-frontend")]
-fn trait_tree<S: SpanSource>(item: &syn::ItemTrait, lines: &S, file: FileId) -> TraitTree {
+fn trait_tree<S: SpanSource>(
+    item: &syn::ItemTrait,
+    attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> TraitTree {
     use syn::spanned::Spanned;
     let mut methods = Vec::new();
     let mut consts = Vec::new();
@@ -1624,26 +2071,33 @@ fn trait_tree<S: SpanSource>(item: &syn::ItemTrait, lines: &S, file: FileId) -> 
     for member in &item.items {
         match member {
             syn::TraitItem::Fn(function) => {
+                let Some(method_attrs) = attrs_of(&function.attrs, cfg) else { continue };
                 let has_default = function.default.is_some();
                 let block = function.default.clone().unwrap_or_else(|| syn::Block {
                     brace_token: syn::token::Brace::default(),
                     stmts: Vec::new(),
                 });
                 methods.push(TraitMethodTree {
-                    f: fn_tree_of_sig(&function.sig, &function.attrs, Vis::Public, &block, lines, file),
+                    f: fn_tree_of_sig(&function.sig, method_attrs, Vis::Public, &block, lines, file),
                     has_default,
                 });
             }
-            syn::TraitItem::Const(constant) => consts.push(ConstTree {
-                name: constant.ident.to_string(),
-                name_span: lines.span_of(constant.ident.span(), file),
-                ty: ty_src(&constant.ty),
-                value: None,
-                span: lines.span_of(constant.span(), file),
-                is_static: false,
-                mutable: false,
-                visibility: Vis::Private,
-            }),
+            syn::TraitItem::Const(constant) => {
+                if attrs_of(&constant.attrs, cfg).is_none() {
+                    continue;
+                }
+                consts.push(ConstTree {
+                    name: constant.ident.to_string(),
+                    attrs: attrs_of(&constant.attrs, cfg).unwrap_or_default(),
+                    name_span: lines.span_of(constant.ident.span(), file),
+                    ty: ty_src(&constant.ty),
+                    value: None,
+                    span: lines.span_of(constant.span(), file),
+                    is_static: false,
+                    mutable: false,
+                    visibility: Vis::Private,
+                });
+            }
             // An associated type or a macro in a trait: counted so the refusal
             // names it, never dropped.
             _ => other_items += 1,
@@ -1656,12 +2110,18 @@ fn trait_tree<S: SpanSource>(item: &syn::ItemTrait, lines: &S, file: FileId) -> 
         methods,
         consts,
         other_items,
-        attrs: item.attrs.len(),
+        attrs,
     }
 }
 
 #[cfg(feature = "syn-frontend")]
-fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> ImplTree {
+fn impl_tree<S: SpanSource>(
+    block: &syn::ItemImpl,
+    attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> ImplTree {
     use syn::spanned::Spanned;
     let mut methods = Vec::new();
     let mut consts = Vec::new();
@@ -1669,12 +2129,17 @@ fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> I
     for item in &block.items {
         match item {
             syn::ImplItem::Fn(function) => {
+                let Some(method_attrs) = attrs_of(&function.attrs, cfg) else { continue };
                 // A method's visibility is the impl's: rustc reads `pub` on a
                 // method of an inherent impl as legal and meaningless, and
                 // resolution never looks a method up by module name.
-                methods.push(fn_tree_of_sig(&function.sig, &function.attrs, vis_of(&function.vis), &function.block, lines, file));
+                methods.push(fn_tree_of_sig(&function.sig, method_attrs, vis_of(&function.vis), &function.block, lines, file));
             }
-            syn::ImplItem::Const(constant) => consts.push(const_tree(constant, lines, file)),
+            syn::ImplItem::Const(constant) => {
+                if let Some(const_attrs) = attrs_of(&constant.attrs, cfg) {
+                    consts.push(const_tree(constant, const_attrs, lines, file));
+                }
+            }
             // A `type` or a macro in an impl block: counted so the refusal names
             // it, never dropped.
             _ => other_items += 1,
@@ -1690,7 +2155,7 @@ fn impl_tree<S: SpanSource>(block: &syn::ItemImpl, lines: &S, file: FileId) -> I
         methods,
         consts,
         generics: generics_tree(&block.generics, lines, file),
-        attrs: block.attrs.len(),
+        attrs,
     }
 }
 
@@ -1819,17 +2284,23 @@ fn vis_of(vis: &syn::Visibility) -> Vis {
 /// One `mod` item. An inline body's items are parsed here, recursively, so the
 /// resolver sees one tree whichever spelling the source used.
 #[cfg(feature = "syn-frontend")]
-fn mod_tree<S: SpanSource>(m: &syn::ItemMod, lines: &S, file: FileId) -> ModTree {
+fn mod_tree<S: SpanSource>(
+    m: &syn::ItemMod,
+    attrs: Attrs,
+    lines: &S,
+    file: FileId,
+    cfg: &CfgSet,
+) -> ModTree {
     ModTree {
         name: m.ident.to_string(),
         name_span: lines.span_of(m.ident.span(), file),
         items: m
             .content
             .as_ref()
-            .map(|(_, items)| items.iter().map(|item| item_tree(item, lines, file)).collect()),
+            .map(|(_, items)| items.iter().filter_map(|item| item_tree(item, lines, file, cfg)).collect()),
         file: None,
         visibility: vis_of(&m.vis),
-        attrs: m.attrs.len(),
+        attrs,
     }
 }
 
@@ -1837,12 +2308,12 @@ fn mod_tree<S: SpanSource>(m: &syn::ItemMod, lines: &S, file: FileId) -> ModTree
 /// same list of full paths, so `use a::{b, c::{d, e as f}};` is four leaves with
 /// the prefixes already joined.
 #[cfg(feature = "syn-frontend")]
-fn use_tree<S: SpanSource>(u: &syn::ItemUse, lines: &S, file: FileId) -> UseTree {
+fn use_tree<S: SpanSource>(u: &syn::ItemUse, attrs: Attrs, lines: &S, file: FileId) -> UseTree {
     let mut leaves = Vec::new();
     let leading_colon = u.leading_colon.is_some();
     let mut prefix = Vec::new();
     flatten_use(&u.tree, leading_colon, &mut prefix, lines, file, &mut leaves);
-    UseTree { leaves, visibility: vis_of(&u.vis), attrs: u.attrs.len() }
+    UseTree { leaves, visibility: vis_of(&u.vis), attrs }
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -2703,6 +3174,9 @@ impl Expand for NoExpansion {
 #[cfg(feature = "syn-frontend")]
 #[derive(Default)]
 pub struct BuiltinExpansion {
+    /// What the crate is built with, so an item a macro writes is judged against
+    /// the same `#[cfg]` set as one the source wrote.
+    cfg: CfgSet,
     /// Every `macro_rules!` definition this file has written so far. A
     /// definition is in scope for the items and bodies *after* it, which is what
     /// `macro_rules!`'s textual scope means, so the list is walked in source
@@ -2757,6 +3231,11 @@ const EXPANDED_TOKENS_LIMIT: usize = 250_000;
 
 #[cfg(feature = "syn-frontend")]
 impl BuiltinExpansion {
+    /// An engine that judges the `#[cfg]`s an expansion writes against this crate.
+    pub fn for_target(specs: &[String]) -> BuiltinExpansion {
+        BuiltinExpansion { cfg: CfgSet::for_target(specs), ..BuiltinExpansion::default() }
+    }
+
     /// The definition in scope for a call at `at`: the last `macro_rules!` of that
     /// name written before it in the same file.
     fn definition(&self, name: &str, at: Span) -> Option<&macro_rules::Definition> {
@@ -2848,7 +3327,7 @@ impl BuiltinExpansion {
         };
         // An expansion is items at an item-level call site, so it is parsed as a
         // file: an arm that writes a function writes a function.
-        let items = match parse_items(&expanded.to_string(), item.span) {
+        let items = match parse_items(&expanded.to_string(), item.span, &self.cfg) {
             Ok(items) => items,
             Err(err) => {
                 diags.error(
@@ -3053,7 +3532,7 @@ impl BuiltinExpansion {
                 // other argument: `write!(make(), "…")` may hold a macro call.
                 let first = first.as_ref().map(|first| self.expr(first, diags, failed, depth));
                 let args: Vec<ExprTree> = args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect();
-                match expand_macro(path, *leading_colon, format.as_deref(), first.as_ref(), &args, expr.span, diags) {
+                match expand_macro(path, *leading_colon, format.as_deref(), first.as_ref(), &args, tokens, expr.span, diags) {
                     Some(kind) => keep(kind),
                     None => {
                         *failed = true;
@@ -3134,6 +3613,9 @@ impl BuiltinExpansion {
                     })
                     .collect(),
             }),
+            // An expansion's arguments were expanded before it was built, so a
+            // panic's message is already the text the program prints.
+            ExprKind::Panic { .. } => keep(expr.kind.clone()),
             ExprKind::Array { elements } => keep(ExprKind::Array {
                 elements: elements.iter().map(|element| self.expr(element, diags, failed, depth)).collect(),
             }),
@@ -3456,6 +3938,7 @@ fn expand_macro(
     format: Option<&str>,
     first: Option<&ExprTree>,
     args: &[ExprTree],
+    tokens: &proc_macro2::TokenStream,
     span: Span,
     diags: &mut Diags,
 ) -> Option<ExprKind> {
@@ -3463,6 +3946,21 @@ fn expand_macro(
     let refuse = |diags: &mut Diags, message: String| {
         diags.error(busty_diag::Code::UNSUPPORTED, span, message);
     };
+    // The prelude's other macros. Each is expanded from its own tokens rather than
+    // from the expression list, because one of them (`matches!`) takes a pattern,
+    // which is not an expression this layer reads.
+    if !leading_colon && path.len() == 1 && PRELUDE_MACROS.contains(&path[0].as_str()) {
+        if let Some(kind) = builtin_prelude_macro(&path[0], tokens, span, diags) {
+            return Some(kind);
+        }
+        // A `panic!` whose message is formatted rather than static falls through
+        // to the formatter below: the text is written through the same sink
+        // `println!` writes to and the program then exits 101, which is what
+        // `panic!("bad {}", code)` needs. A refusal already reported ends here.
+        if diags.has_errors() || path[0] != "panic" {
+            return None;
+        }
+    }
     // The whole path, not its last segment: `nosuchmodule::println!` compiled and
     // printed when only the tail was checked, which is acceptance of a path this
     // compiler cannot resolve (rustc's E0433).
@@ -3625,6 +4123,213 @@ fn format_pieces(
     Some(pieces)
 }
 
+/// The macros the prelude defines besides `println!`.
+///
+/// A crate from crates.io reaches for these in its first hundred lines — `itoa`
+/// opens with `debug_assert_eq!` — and a `macro_rules!` written inside a body is
+/// not visible here, so they have to be built in. Each is expanded from its own
+/// tokens: `matches!` takes a *pattern*, and a pattern is not an expression, so it
+/// cannot go through the parsed argument list the way `println!` does.
+#[cfg(feature = "syn-frontend")]
+const PRELUDE_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+];
+
+/// Expand one of [`PRELUDE_MACROS`].
+///
+/// `assert!(cond)` becomes `if !cond { panic!(…) }`, `assert_eq!(a, b)` becomes
+/// `if a != b { panic!(…) }`, and `matches!(value, pattern)` becomes
+/// `match value { pattern => true, _ => false }` — the same shapes rustc's own
+/// definitions have once they are expanded, written as the trees this build
+/// lowers rather than as source text, so nothing has to be parsed twice.
+///
+/// The diverging macros carry a message. rustc formats its operands into the panic
+/// text; this build's panics are static strings, so an `assert_eq!` here reports
+/// *what* failed and not the two values, a difference `compiler/corpus/README.md`
+/// names rather than one a reader discovers.
+#[cfg(feature = "syn-frontend")]
+/// Whether a message this build carries as static text holds a brace.
+///
+/// rustc reads a panic's or an assert's message as a *format string*: a `{}` there
+/// is a placeholder whose argument is missing (`E0308`) and a lone brace is an
+/// invalid format string. A static message has no escapes and no arguments, so the
+/// two cases are refused by name rather than printed as the braces themselves.
+fn brace_in_static_message(text: &str) -> bool {
+    text.contains('{') || text.contains('}')
+}
+
+fn builtin_prelude_macro(name: &str, tokens: &proc_macro2::TokenStream, span: Span, diags: &mut Diags) -> Option<ExprKind> {
+    use syn::parse::Parser;
+    let refuse = |diags: &mut Diags, message: String| {
+        diags.error(busty_diag::Code::UNSUPPORTED, span, message);
+    };
+    let parse_arguments = || {
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(tokens.clone())
+    };
+    let tree = |expr: &syn::Expr| expr_tree(expr, &SpanMap(span), span.file);
+    match name {
+        // A message macro: `panic!("…")` and the three the language defines to
+        // stand for "this branch is not reached".
+        "panic" | "unreachable" | "todo" | "unimplemented" => {
+            let default = match name {
+                "panic" => "explicit panic",
+                "unreachable" => "internal error: entered unreachable code",
+                "todo" => "not yet implemented",
+                _ => "not implemented",
+            };
+            match parse_arguments() {
+                Ok(list) if list.is_empty() => Some(ExprKind::Panic { message: default.to_owned() }),
+                Ok(list) => match (list.len(), list.first()) {
+                    (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })))
+                        if brace_in_static_message(&text.value()) =>
+                    {
+                        refuse(
+                            diags,
+                            format!("`{name}!` with a message that carries a brace: rustc reads the message as a format string, and this build's static message has no escapes"),
+                        );
+                        None
+                    }
+                    (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))) => {
+                        Some(ExprKind::Panic { message: text.value() })
+                    }
+                    // `panic!("bad {}", code)`: a formatted message is the
+                    // formatter's job, and the caller lowers it through the panic
+                    // sink. Nothing is refused here.
+                    (_, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(_), .. }))) if name == "panic" => None,
+                    _ => {
+                        refuse(
+                            diags,
+                            format!("a `{name}!` whose argument is not a single string literal: this build's panics carry a static message, not a formatted one"),
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    refuse(diags, format!("a `{name}!` whose arguments could not be read, because {err}"));
+                    None
+                }
+            }
+        }
+        // `matches!(value, pattern)`: a `match` with two arms, which is what the
+        // standard definition expands to.
+        "matches" => {
+            let parse = |input: syn::parse::ParseStream| -> syn::Result<(syn::Expr, syn::Pat)> {
+                let scrutinee = input.parse::<syn::Expr>()?;
+                input.parse::<syn::Token![,]>()?;
+                let pattern = syn::Pat::parse_multi(input)?;
+                Ok((scrutinee, pattern))
+            };
+            let parsed = parse.parse2(tokens.clone());
+            let (scrutinee, pattern) = match parsed {
+                Ok(pair) => pair,
+                Err(err) => {
+                    refuse(
+                        diags,
+                        format!("`matches!` needs an expression and a pattern, and these arguments are neither, because {err}"),
+                    );
+                    return None;
+                }
+            };
+            // Written out as source and parsed once: a pattern is not an expression
+            // tree, and the two arms are exactly an `if`'s worth of `match` this
+            // build already lowers to a switch.
+            let text = format!(
+                "match {} {{ {} => true, _ => false }}",
+                quote::quote!(#scrutinee),
+                quote::quote!(#pattern)
+            );
+            match syn::parse_str::<syn::Expr>(&text) {
+                Ok(expr) => Some(tree(&expr).kind),
+                Err(err) => {
+                    refuse(diags, format!("`matches!` could not be read back as a `match`, because {err}"));
+                    None
+                }
+            }
+        }
+        // The assert family: a condition whose failure panics.
+        _ => {
+            let list = match parse_arguments() {
+                Ok(list) => list,
+                Err(err) => {
+                    refuse(diags, format!("a `{name}!` whose arguments could not be read, because {err}"));
+                    return None;
+                }
+            };
+            let mut written = list.iter();
+            let Some(first) = written.next() else {
+                refuse(diags, format!("`{name}!` needs at least a condition"));
+                return None;
+            };
+            let (failing, failed_as) = match name {
+                "assert" | "debug_assert" => {
+                    let condition = ExprTree { span, kind: ExprKind::Unary(UnOp::Not, Box::new(tree(first))) };
+                    (condition, "assertion failed")
+                }
+                _ => {
+                    let Some(second) = written.next() else {
+                        refuse(diags, format!("`{name}!` needs two operands"));
+                        return None;
+                    };
+                    let op = match name {
+                        "assert_eq" | "debug_assert_eq" => BinOp::Ne,
+                        _ => BinOp::Eq,
+                    };
+                    let condition =
+                        ExprTree { span, kind: ExprKind::Binary(op, Box::new(tree(first)), Box::new(tree(second))) };
+                    let failed_as = match op {
+                        BinOp::Ne => "assertion `left == right` failed",
+                        _ => "assertion `left != right` failed",
+                    };
+                    (condition, failed_as)
+                }
+            };
+            // An optional message: a literal, or `"{:?}"`-style formatting this
+            // build cannot honour — refused by name rather than dropped.
+            let message = match written.next() {
+                None => failed_as.to_owned(),
+                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))
+                    if written.next().is_none() && !brace_in_static_message(&text.value()) =>
+                {
+                    text.value()
+                }
+                Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })) => {
+                    refuse(
+                        diags,
+                        format!("`{name}!` with a message that carries a brace: rustc reads the message as a format string, and this build's static message has no escapes ({})", text.value()),
+                    );
+                    return None;
+                }
+                Some(_) => {
+                    refuse(
+                        diags,
+                        format!("a `{name}!` with a message that is not a single string literal: formatting is done by `println!`, not by a panic in this build"),
+                    );
+                    return None;
+                }
+            };
+            let panic = ExprTree { span, kind: ExprKind::Panic { message } };
+            Some(ExprKind::If {
+                cond: Box::new(failing),
+                then: BodyTree {
+                    stmts: vec![StmtTree { span, form: StmtForm::Expr(panic) }],
+                    tail: None,
+                },
+                otherwise: None,
+            })
+        }
+    }
+}
+
 /// The name a macro node is reported by when expansion refuses it.
 #[cfg(feature = "syn-frontend")]
 fn kind_name(kind: &ExprKind) -> String {
@@ -3675,7 +4380,7 @@ mod tests {
 
     fn parsed(src: &str) -> ParsedFile {
         let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
         parsed
     }
 
@@ -3711,6 +4416,7 @@ mod tests {
                     engine.set_scope(item.scope.clone());
                     if let Some(body) = engine.expand_body(&f.body, &mut diags) {
                         out.push(ItemTree {
+            attrs: Default::default(),
                             span: item.span,
                             kind: item.kind,
                             tokens: item.tokens.clone(),
@@ -3772,7 +4478,7 @@ mod tests {
     #[test]
     fn a_parse_error_is_a_diagnostic_not_a_panic() {
         let mut diags = Diags::new();
-        assert!(SynFrontend.parse_file(FileId(0), "fn main( {", &mut diags).is_none());
+        assert!(SynFrontend::default().parse_file(FileId(0), "fn main( {", &mut diags).is_none());
         assert!(diags.has_errors());
         assert_eq!(diags.items()[0].code, Some(busty_diag::Code::UNSUPPORTED));
     }
@@ -3931,11 +4637,11 @@ mod tests {
     fn a_unit_struct_carries_its_derives_and_its_derive_free_input() {
         let src = "#[derive(Greeting, hello_derive::Other)]\nstruct Greeter;\n";
         let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
         let ItemData::Struct(s) = &parsed.items[0].data else { panic!("not a struct") };
         assert_eq!(s.name, "Greeter");
         assert_eq!(s.style, FieldsStyle::Unit);
-        assert_eq!(s.attrs, 0);
+        assert!(s.attrs.is_empty());
         let names: Vec<&str> = s.derives.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["Greeting", "Other"]);
         assert_eq!(s.derives[1].qualifier, ["hello_derive"]);
@@ -3955,7 +4661,7 @@ mod tests {
             ("struct A(u8);", FieldsStyle::Tuple, 1),
         ] {
             let mut diags = Diags::new();
-            let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+            let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
             let ItemData::Struct(s) = &parsed.items[0].data else { panic!("not a struct") };
             assert_eq!(s.style, style, "{src}");
             assert_eq!(s.fields.len(), count, "{src}");
@@ -3966,30 +4672,61 @@ mod tests {
     fn a_crate_header_is_carried_by_name_without_its_doc_comment() {
         let src = "//! docs\n#![doc(html_root_url = \"https://docs.rs/x\")]\n#![no_std]\n#![allow(unused)]\n\nstruct A;";
         let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
         assert_eq!(parsed.attrs, ["no_std", "allow"], "a `doc` attribute decides nothing and is not carried");
         let plain = "struct A;";
         let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), plain, &mut diags).expect("parses");
+        let parsed = SynFrontend::default().parse_file(FileId(0), plain, &mut diags).expect("parses");
         assert!(parsed.attrs.is_empty());
     }
 
+    /// An attribute on an item is carried by name, and a `#[cfg]` that does not
+    /// hold means the item is not there at all. The pair is one decision: what
+    /// this build reads, and what it does not see because the crate is not built
+    /// that way.
     #[test]
-    fn a_non_derive_attribute_is_counted_not_dropped() {
-        let src = "#[cfg(any())]\nstruct A;";
+    fn an_item_attribute_is_carried_by_name_and_a_false_cfg_drops_the_item() {
+        let src = "#[inline]\n#[rustfmt::skip]\npub fn f() -> u8 { 1 }";
         let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
-        let ItemData::Struct(s) = &parsed.items[0].data else { panic!("not a struct") };
-        assert_eq!(s.attrs, 1, "`#[cfg]` decides whether an item exists");
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
+        let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
+        assert_eq!(f.attrs.list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["inline", "rustfmt::skip"]);
+
+        let mut diags = Diags::new();
+        let dropped = SynFrontend::default().parse_file(FileId(0), "#[cfg(any())]\nstruct A;", &mut diags).expect("parses");
+        assert!(dropped.items.is_empty(), "an item whose `cfg` does not hold does not exist");
+
+        let kept = SynFrontend::default()
+            .parse_file(FileId(0), "#[cfg(all(unix, target_pointer_width = \"64\"))]\nstruct A;", &mut diags)
+            .expect("parses");
+        assert_eq!(kept.items.len(), 1, "a predicate the target holds keeps the item");
+    }
+
+    /// `#[cfg_attr]` writes attributes on the item when its predicate holds and
+    /// nothing when it does not, which is how `itoa` writes `no_panic`.
+    #[test]
+    fn cfg_attr_contributes_its_attributes_only_when_the_predicate_holds() {
+        let src = "#[cfg_attr(feature = \"no-panic\", inline)]\n#[cfg_attr(target_pointer_width = \"64\", cold)]\npub fn f() -> u8 { 1 }";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
+        let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
+        assert_eq!(f.attrs.list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["cold"]);
+
+        let mut diags = Diags::new();
+        let parsed = SynFrontend::new(&["feature=\"no-panic\"".to_owned()])
+            .parse_file(FileId(0), src, &mut diags)
+            .expect("parses");
+        let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
+        assert_eq!(f.attrs.list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["inline", "cold"]);
     }
 
     #[test]
     fn macro_output_parses_into_items_positioned_at_the_invocation() {
         let src = "struct Greeter;";
         let mut diags = Diags::new();
-        let parsed = SynFrontend.parse_file(FileId(0), src, &mut diags).expect("parses");
+        let parsed = SynFrontend::default().parse_file(FileId(0), src, &mut diags).expect("parses");
         let at = parsed.items[0].span;
-        let items = parse_items("fn main() { println!(\"hi\"); }", at).expect("the tokens parse");
+        let items = parse_items("fn main() { println!(\"hi\"); }", at, &CfgSet::host()).expect("the tokens parse");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::Fn);
         assert_eq!(items[0].span, at, "everything a macro produced points at its invocation");
@@ -4021,7 +4758,7 @@ mod tests {
 
     #[test]
     fn macro_output_that_is_not_items_is_an_error_naming_the_parse() {
-        let err = parse_items("struct", Span::new(FileId(0), 0, 1)).expect_err("a bare keyword is not an item");
+        let err = parse_items("struct", Span::new(FileId(0), 0, 1), &CfgSet::host()).expect_err("a bare keyword is not an item");
         assert!(err.contains("expected"), "the parse's own words come back: {err}");
     }
 
@@ -4303,7 +5040,7 @@ mod tests {
         engine.expand_file(&mut files.items, &mut diags);
         // A second file of the same crate: a different `FileId`, which is what
         // makes the definition out of the caller's reach.
-        let mut caller = SynFrontend
+        let mut caller = SynFrontend::default()
             .parse_file(FileId(1), "fn main() { let x = across!(); }\n", &mut diags)
             .expect("the caller parses");
         engine.expand_file(&mut caller.items, &mut diags);
