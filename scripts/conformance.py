@@ -1188,8 +1188,8 @@ def render(artifact):
         "with `bustc` (which answers `%s`) against `%s`; "
         "the gate re-derives every case against whichever rustc it runs on and names a different reference in "
         "its own output rather than trusting the one recorded here. Re-derived by "
-        "`./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and no one edits, so "
-        "no figure above is typed."
+        "`./scripts/conformance.py` from `conformance/scoreboard.json` — which a run writes and `--check` re-derives "
+        "every figure above from, so no figure here is typed."
         % (subject["corpus"], subject["sha256"][:16], subject["cases"],
            artifact["compilers"]["bustc"], artifact["compilers"]["rustc"]), width=100))
     return "\n".join(lines)

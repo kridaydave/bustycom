@@ -1,6 +1,6 @@
 {
   "tool": "scripts/conformance.py",
-  "interface": "cargo build with RUSTC naming bustc, then run both binaries",
+  "interface": "cargo build with RUSTC naming bustc (renamed from bustyc in kridaydave/bustycom#85), then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
     "cases": 213,

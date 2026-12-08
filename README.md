@@ -103,8 +103,8 @@ Peak over the run: **5848 kB**; 11 phases stamped once each, in the driver's ord
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/hello/src/main.rs` at sha256 `0955a8767e80cb2d`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
-`compiler/slice/phase-stamps.json`. A run writes that file and no one edits it, so no figure above
-is typed.
+`compiler/slice/phase-stamps.json`. A run writes that file and `--check` re-derives every figure
+above from it, so no figure here is typed.
 
 <!-- /compiler-slice:phase-stamps -->
 
@@ -153,8 +153,8 @@ Peak over the run: **6188 kB**; 11 phases stamped once each, in the driver's ord
 assembled by `llc 23.1.3` and the object linked by `cc`. The subject is
 `compiler/slice/core/src/main.rs` at sha256 `52e70a6fb063c35b`. Measured on the device
 `poopmachine`, not in CI, and re-derived by `./scripts/compiler_slice.py` from
-`compiler/slice/phase-stamps-core.json`. A run writes that file and no one edits it, so no figure
-above is typed.
+`compiler/slice/phase-stamps-core.json`. A run writes that file and `--check` re-derives every
+figure above from it, so no figure here is typed.
 
 <!-- /compiler-core:phase-stamps -->
 
@@ -196,7 +196,7 @@ the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.
 0.1.0)`) against `rustc 1.96.1 (31fca3adb 2026-06-26)`; the gate re-derives every case against
 whichever rustc it runs on and names a different reference in its own output rather than trusting
 the one recorded here. Re-derived by `./scripts/conformance.py` from `conformance/scoreboard.json` —
-which a run writes and no one edits, so no figure above is typed.
+which a run writes and `--check` re-derives every figure above from, so no figure here is typed.
 
 <!-- /conformance:scoreboard -->
 
