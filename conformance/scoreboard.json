@@ -1,27 +1,27 @@
 {
   "tool": "scripts/conformance.py",
-  "interface": "cargo build with RUSTC naming bustc (renamed from bustyc in kridaydave/bustycom#85), then run both binaries",
+  "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 213,
-    "sha256": "d84fd2d82bf682b9cf3b612d4e35d25d33f40faca5f0274cd52caca109df3866"
+    "cases": 230,
+    "sha256": "43bd9f3d0f74ac88e4620ac4507e780dcff760c07547956c4b571c2eec23f17e"
   },
   "compilers": {
     "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
     "cargo": "cargo 1.96.1 (356927216 2026-06-26)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "87be7595ba137000"
+    "bustc_sha256": "1bbc5bffe7875830"
   },
   "host": "poopmachine",
-  "measured_at": "2026-12-08T04:01:40Z",
-  "run_s": 81.9,
+  "measured_at": "2026-12-08T05:10:14Z",
+  "run_s": 115.6,
   "totals": {
-    "cases": 213,
-    "passed": 194,
-    "refused": 19,
+    "cases": 230,
+    "passed": 210,
+    "refused": 20,
     "failed": 0,
-    "passed_behaviour": 122,
-    "passed_diagnostic": 72,
+    "passed_behaviour": 136,
+    "passed_diagnostic": 74,
     "passed_promoted": 0
   },
   "categories": [
@@ -71,6 +71,13 @@
       "category": "slice",
       "cases": 8,
       "passed": 7,
+      "refused": 1,
+      "failed": 0
+    },
+    {
+      "category": "vec",
+      "cases": 17,
+      "passed": 16,
       "refused": 1,
       "failed": 0
     }
@@ -4356,12 +4363,353 @@
         "stdout_sha256": "73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac",
         "exit": 0
       }
+    },
+    {
+      "case": "conformance/corpus/vec/borrowed_loop_method.rs",
+      "category": "vec",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0502",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0502",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/borrowed_loop_write.rs",
+      "category": "vec",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0502",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0502",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/capacity_overflow.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "exit": 101
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "exit": 101
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/capture_read.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 2\n4\n2\n",
+        "stdout_sha256": "94267831d16ec75ca73470c5e74928c04e494b6f796c91df595e207ac3826097",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 2\n4\n2\n",
+        "stdout_sha256": "94267831d16ec75ca73470c5e74928c04e494b6f796c91df595e207ac3826097",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/for_by_ref.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "6\n3\n",
+        "stdout_sha256": "d82a9eb64a6286b5a7a51e5ffcb47bdd1801dfac7a5bd3b1ed97a6d42cd6e127",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "6\n3\n",
+        "stdout_sha256": "d82a9eb64a6286b5a7a51e5ffcb47bdd1801dfac7a5bd3b1ed97a6d42cd6e127",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/for_by_value.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "12\n2\n",
+        "stdout_sha256": "c6d776a6542e0943bc7e6e3e339bf4d20dd1b1459cb54e7c4c50989dc4086f64",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "12\n2\n",
+        "stdout_sha256": "c6d776a6542e0943bc7e6e3e339bf4d20dd1b1459cb54e7c4c50989dc4086f64",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/grow_ladder.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "4\n8\n16\n32\n64\n",
+        "stdout_sha256": "efc1e2429958faa8b73cf84f2148a28530b9af03272d857991c9e8f576a387ce",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "4\n8\n16\n32\n64\n",
+        "stdout_sha256": "efc1e2429958faa8b73cf84f2148a28530b9af03272d857991c9e8f576a387ce",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/index_and_slice.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "100\n70\n10\n",
+        "stdout_sha256": "4c6661478136c4eb51f54fbb17fc3b6779e5000349f64cb5ba0b9832f65a4d05",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "100\n70\n10\n",
+        "stdout_sha256": "4c6661478136c4eb51f54fbb17fc3b6779e5000349f64cb5ba0b9832f65a4d05",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/index_panic.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 101
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 101
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/move_on_a_branch.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2\n",
+        "stdout_sha256": "53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2\n",
+        "stdout_sha256": "53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/new_and_push.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "0 0\n3 4\n4 4\n11 20 40\n",
+        "stdout_sha256": "59a2dc018bedda6cf6004e364b8bfb2733c2df3bbb00fc647802296d667823f8",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "0 0\n3 4\n4 4\n11 20 40\n",
+        "stdout_sha256": "59a2dc018bedda6cf6004e364b8bfb2733c2df3bbb00fc647802296d667823f8",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/one_byte_capacity.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "8\n4\n8\n",
+        "stdout_sha256": "2b90a31b399db7831c4c6a50d1ea30d01503f4d709e8c3a293078b8b90c0f5be",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "8\n4\n8\n",
+        "stdout_sha256": "2b90a31b399db7831c4c6a50d1ea30d01503f4d709e8c3a293078b8b90c0f5be",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/pop_and_clear.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "true 2\ntrue\n1 4\n0 4\n",
+        "stdout_sha256": "c36b4e73e8d03a94a8f23843375c6a565ec53884165e310a2397f82e9dc8689d",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "true 2\ntrue\n1 4\n0 4\n",
+        "stdout_sha256": "c36b4e73e8d03a94a8f23843375c6a565ec53884165e310a2397f82e9dc8689d",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/vec_in_struct.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 6 4\n",
+        "stdout_sha256": "2ab414f667ec81ba2f09b5e483dc9e3698badc711c188b41e448d9c985ed000f",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 6 4\n",
+        "stdout_sha256": "2ab414f667ec81ba2f09b5e483dc9e3698badc711c188b41e448d9c985ed000f",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/vec_of_structs.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 1 4\n6\n",
+        "stdout_sha256": "9dd75e24dfdde4531778fef0c01c640efd90ff2ca28888391970e447334da403",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "2 1 4\n6\n",
+        "stdout_sha256": "9dd75e24dfdde4531778fef0c01c640efd90ff2ca28888391970e447334da403",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/vec/vec_of_vec.rs",
+      "category": "vec",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "0\n",
+        "stdout_sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002"
+    },
+    {
+      "case": "conformance/corpus/vec/with_capacity.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "stdout": "0 5\n1 5\n5 5\n6 10\n",
+        "stdout_sha256": "f3686784c082c6929b8d93cf770bcc19a2b51aea2c9744e3c426a8f1d9e8ad2b",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "stdout": "0 5\n1 5\n5 5\n6 10\n",
+        "stdout_sha256": "f3686784c082c6929b8d93cf770bcc19a2b51aea2c9744e3c426a8f1d9e8ad2b",
+        "exit": 0
+      }
     }
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the program's exit code. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 213,
-    "min_passed": 194,
+    "min_cases": 230,
+    "min_passed": 210,
     "failed_exempt": [],
     "refused_exempt": [
       "conformance/corpus/crate/enum_variant_payload.rs",

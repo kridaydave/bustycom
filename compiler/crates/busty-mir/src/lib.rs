@@ -73,6 +73,24 @@ pub enum Statement {
     Store { place: Place, value: Operand },
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
+    /// `v.push(x)`: the value goes at the length, and the buffer is grown first
+    /// when the length has caught the capacity. The growth policy is codegen's,
+    /// because it is the one place that knows the element's size.
+    Push { base: Place, value: Operand },
+    /// `v.clear()`: the live elements' glue, then the length set to 0. The buffer
+    /// stays, which is what makes a `clear`-then-`push` reuse it.
+    Clear { base: Place },
+    /// The end of a `Vec`'s life: the live elements' glue, then the buffer back to
+    /// the allocator as it stands.
+    DropVec { base: Place },
+    /// A `Vec` given up without running element glue — a by-value `for`, whose
+    /// every element was moved out before the buffer goes.
+    ReleaseVec { base: Place },
+    /// A vector handed from one binding to another: the three words move and the
+    /// place they came from is left empty. A plain copy would leave two owners of
+    /// one buffer, and a frame that drops both frees it twice — which is what a
+    /// `let w = v;` inside a branch did before this existed.
+    MoveVec { from: Place, to: Local },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +134,19 @@ pub enum Rvalue {
     SliceRange { base: Place, start: Operand, end: Operand, inclusive: bool },
     /// The length of an array or a slice, as a `usize`.
     Len(Place),
+    /// `Vec::new()`: no buffer, no length, no capacity.
+    VecNew { elem: ElemTy },
+    /// `Vec::with_capacity(n)`: a buffer with room for `n` elements, nothing live
+    /// in it, and its capacity exactly `n`.
+    VecWithCapacity { elem: ElemTy, cap: Operand },
+    /// `v.capacity()`: the third word, as a `usize`.
+    Capacity(Place),
+    /// `v.pop()`: the last live element, and a tag saying whether there was one.
+    /// The tag is what the result's `Option<T>` is; the length shrinks by one when
+    /// it does.
+    Pop(Place),
+    /// `o.is_some()` / `o.is_none()`: the tag of an `Option`, or its negation.
+    OptionTag { value: Operand, negated: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -208,6 +239,13 @@ pub fn build(store: &Store, checked: &CheckedBody, body: BodyId, diags: &mut Dia
         current: 0,
         open: true,
         loops: Vec::new(),
+        drops: checked
+            .locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| !local.moved && matches!(local.ty, Ty::Vec { .. }))
+            .map(|(index, _)| Local(index as u32))
+            .collect(),
     };
     let value = builder.lower_block(&checked.block, None).ok().flatten();
     if builder.open {
@@ -256,6 +294,11 @@ struct Builder<'a> {
     current: Bb,
     open: bool,
     loops: Vec<LoopTarget>,
+    /// The body's live vectors, in declaration order: a `return` from anywhere in
+    /// the body frees each of them before the frame goes. A vector whose value was
+    /// handed to something else is not here — this build has no drop flags, so a
+    /// binding moved on one path is left to its new owner on every path.
+    drops: Vec<Local>,
 }
 
 impl Builder<'_> {
@@ -275,6 +318,14 @@ impl Builder<'_> {
     fn terminate(&mut self, terminator: Terminator) {
         if !self.open {
             return;
+        }
+        // A `return` from inside a block still ends the frame the vectors live in,
+        // so each live one is freed on the way out. The block is still open here,
+        // which is what puts the frees before the terminator rather than after it.
+        if matches!(terminator, Terminator::Return(_)) {
+            for local in self.drops.clone() {
+                self.emit(Statement::DropVec { base: Place { local, projections: Vec::new() } });
+            }
         }
         if let Some(block) = self.mir.blocks.get_mut(self.current as usize) {
             block.terminator = Some(terminator);
@@ -314,8 +365,12 @@ impl Builder<'_> {
             }
             match stmt {
                 TStmt::Let { local, init } => {
-                    let value = self.lower_expr(init)?;
-                    self.assign(Local(*local), Rvalue::Use(value));
+                    if let Some(from) = self.vec_place(init) {
+                        self.emit(Statement::MoveVec { from, to: Local(*local) });
+                    } else {
+                        let value = self.lower_expr(init)?;
+                        self.assign(Local(*local), Rvalue::Use(value));
+                    }
                 }
                 TStmt::Expr(expr) => {
                     self.lower_expr(expr)?;
@@ -369,6 +424,20 @@ impl Builder<'_> {
         }
     }
 
+    /// The place a vector expression names, when it names one: the shape a move
+    /// has to move *from* rather than copy. A vector built by a call or a
+    /// constructor is not one — it has no binding to empty.
+    fn vec_place(&self, expr: &TExpr) -> Option<Place> {
+        if !matches!(expr.ty, Ty::Vec { .. }) {
+            return None;
+        }
+        match &expr.kind {
+            TExprKind::Local(local) => Some(Place { local: Local(*local), projections: Vec::new() }),
+            TExprKind::Read { place } => Some(self.place(place)),
+            _ => None,
+        }
+    }
+
     /// Lower one expression to an operand. Control-flow expressions are lowered
     /// into a temporary and returned as a copy of it.
     fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
@@ -419,7 +488,17 @@ impl Builder<'_> {
             TExprKind::Call { callee, args, .. } => {
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
-                    operands.push(self.lower_expr(arg)?);
+                    // A vector passed by value is moved into the callee: the
+                    // argument leaves the local empty, and whatever the callee does
+                    // with the buffer is the whole ownership.
+                    match self.vec_place(arg) {
+                        Some(from) => {
+                            let temp = self.temp(arg.ty);
+                            self.emit(Statement::MoveVec { from, to: temp });
+                            operands.push(Operand::Copy(temp));
+                        }
+                        None => operands.push(self.lower_expr(arg)?),
+                    }
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
@@ -441,6 +520,44 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::MakeSlice { place: self.place(place), elem: *elem, len: *len });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::VecNew { elem, capacity } => {
+                let value = match capacity {
+                    None => Rvalue::VecNew { elem: *elem },
+                    Some(cap) => Rvalue::VecWithCapacity { elem: *elem, cap: self.lower_expr(cap)? },
+                };
+                let temp = self.temp(expr.ty);
+                self.assign(temp, value);
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecPush { base, value } => {
+                let place = self.place(base);
+                let value = self.lower_expr(value)?;
+                self.emit(Statement::Push { base: place, value });
+                Ok(Operand::Unit)
+            }
+            TExprKind::Capacity(inner) => {
+                let place = self.receiver_place(inner)?;
+                let temp = self.temp(Ty::Int(IntTy::Usize));
+                self.assign(temp, Rvalue::Capacity(place));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecPop(inner) => {
+                let place = self.receiver_place(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Pop(place));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecClear(base) => {
+                self.emit(Statement::Clear { base: self.place(base) });
+                Ok(Operand::Unit)
+            }
+            TExprKind::OptionTag { value, negated } => {
+                let value = self.lower_expr(value)?;
+                let temp = self.temp(Ty::Bool);
+                self.assign(temp, Rvalue::OptionTag { value, negated: *negated });
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::ForVec { var, vec, body } => self.lower_for_vec(*var, vec, body),
             TExprKind::Len(receiver) => {
                 let place = match &receiver.kind {
                     TExprKind::Local(local) => Place { local: Local(*local), projections: Vec::new() },
@@ -721,7 +838,16 @@ impl Builder<'_> {
             TExprKind::Return(value) => {
                 let value = match value {
                     None => None,
-                    Some(value) => Some(self.lower_expr(value)?),
+                    // A returned vector leaves its binding empty, so the frame's
+                    // own drop does not free the buffer the caller now owns.
+                    Some(value) => match self.vec_place(value) {
+                        Some(from) => {
+                            let temp = self.temp(value.ty);
+                            self.emit(Statement::MoveVec { from, to: temp });
+                            Some(Operand::Copy(temp))
+                        }
+                        None => Some(self.lower_expr(value)?),
+                    },
                 };
                 self.terminate(Terminator::Return(value));
                 Ok(Operand::Unit)
@@ -841,6 +967,52 @@ impl Builder<'_> {
         self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, Ty::Int(IntTy::Usize))));
         self.terminate(Terminator::Goto(head));
         self.switch_to(exit);
+        Ok(Operand::Unit)
+    }
+
+    /// `for x in v` by value. The vector is moved into a loop local, so the loop
+    /// owns the buffer and the body may hand each element out; when the loop ends —
+    /// at the last element or at a `break` — the buffer goes back to the
+    /// allocator, with no element glue, because every element has moved out.
+    fn lower_for_vec(&mut self, var: busty_typeck::LocalId, vec: &TExpr, body: &TBlock) -> Result<Operand, ()> {
+        let value = self.lower_expr(vec)?;
+        let vec_local = self.temp(vec.ty);
+        self.assign(vec_local, Rvalue::Use(value));
+        let vec_place = Place { local: vec_local, projections: Vec::new() };
+        // A `return` out of the loop body leaves before the release below runs, so
+        // the loop's copy of the vector joins the frame's drops for as long as the
+        // body is being lowered. The release zeroes the words it frees, so a later
+        // drop of the same slot finds nothing to free.
+        self.drops.push(vec_local);
+        let index = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(index, Rvalue::Use(Operand::Int(0, Ty::Int(IntTy::Usize))));
+        let len = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(len, Rvalue::Len(vec_place.clone()));
+        let head = self.new_block();
+        let body_bb = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let cond = self.temp(Ty::Bool);
+        self.assign(cond, Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(cond), then_bb: body_bb, else_bb: exit });
+        self.switch_to(body_bb);
+        let element = self.temp(self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit));
+        self.assign(element, Rvalue::Index { base: vec_place.clone(), index: Operand::Copy(index) });
+        self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
+        self.loops.push(LoopTarget { head: step, exit });
+        self.lower_block(body, None)?;
+        self.loops.pop();
+        self.drops.pop();
+        if self.open {
+            self.terminate(Terminator::Goto(step));
+        }
+        self.switch_to(step);
+        self.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), Operand::Int(1, Ty::Int(IntTy::Usize))));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(exit);
+        self.emit(Statement::ReleaseVec { base: vec_place });
         Ok(Operand::Unit)
     }
 
@@ -1047,6 +1219,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(fields.iter().filter_map(operand_local))
                         }
                         Rvalue::ClosureFnPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::VecNew { .. } => {}
+                        Rvalue::VecWithCapacity { cap, .. } => read.extend(operand_local(cap)),
+                        Rvalue::Capacity(place) | Rvalue::Pop(place) => read.push(place.local),
+                        Rvalue::OptionTag { value, .. } => read.extend(operand_local(value)),
                     }
                 }
                 Statement::Store { place, value } => {
@@ -1057,6 +1233,15 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(base.local);
                     read.extend(operand_local(index));
                     read.extend(operand_local(value));
+                }
+                Statement::Push { base, value } => {
+                    read.push(base.local);
+                    read.extend(operand_local(value));
+                }
+                Statement::Clear { base } | Statement::DropVec { base } | Statement::ReleaseVec { base } => read.push(base.local),
+                Statement::MoveVec { from, to } => {
+                    read.push(from.local);
+                    read.push(*to);
                 }
             }
             for local in read {

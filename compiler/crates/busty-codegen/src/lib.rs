@@ -49,7 +49,7 @@ use busty_diag::{Code, Diags};
 use busty_mir::{Callee, Local, MirBody, Operand, Place, Projection, Rvalue, Statement, Terminator};
 use busty_mono::Instance;
 use busty_span::Span;
-use busty_store::{AdtLayout, DefId, FnSig, Ty};
+use busty_store::{AdtLayout, DefId, ElemTy, FloatTy, FnSig, IntTy, Ty};
 use busty_syntax::{BinOp, UnOp};
 
 /// One item's worth of work: the body, the instantiations it needs, and the
@@ -97,6 +97,12 @@ impl<'a> CodegenItem<'a> {
             // type.
             Ty::Array { elem, len } => format!("[{} x {}]", len, self.llvm(elem.ty())),
             Ty::Slice { .. } => "{ ptr, i64 }".to_owned(),
+            // A `Vec` is three words — the buffer, the live length and the
+            // capacity — and an `Option` is its tag beside its payload. Both are
+            // written here rather than as a `%adtN`: they are built in, so no
+            // registration row describes them.
+            Ty::Vec { .. } => "{ ptr, i64, i64 }".to_owned(),
+            Ty::Option { elem } => format!("{{ i1, {} }}", self.llvm(elem.ty())),
             // A function pointer and a function item are one word; a captured
             // address is too.
             Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Ptr(_) => "ptr".to_owned(),
@@ -157,7 +163,7 @@ impl<'a> CodegenItem<'a> {
         // walks it.
         let ty = match ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => match elem.adt() {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => match elem.adt() {
                 Some(def) => Ty::Adt(def),
                 None => return,
             },
@@ -191,7 +197,7 @@ fn is_open(ty: Ty) -> bool {
         | Ty::FloatVar(_) => true,
         // An array whose element the checker left open has no length-by-element
         // to emit: it would be an `[4 x i32]` the array's own type never named.
-        Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem.is_open(),
+        Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Option { elem } => elem.is_open(),
         _ => false,
     }
 }
@@ -536,12 +542,34 @@ impl LlvmBackend {
             })
         });
         let mut declared: Vec<DefId> = Vec::new();
+        // A `Vec` this body grows, shrinks or frees needs the allocator, and the
+        // three entry points are declared together: a module that calls one of
+        // them names the family.
+        let mut needs_allocator = false;
         for block in &item.mir.blocks {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
+                    Statement::Push { .. }
+                    | Statement::Clear { .. }
+                    | Statement::DropVec { .. }
+                    | Statement::ReleaseVec { .. } => {
+                        needs_allocator = true;
+                        continue;
+                    }
+                    Statement::MoveVec { .. } => continue,
                     Statement::Store { .. } | Statement::StoreIndex { .. } => continue,
                 };
+                if matches!(
+                    rvalue,
+                    Rvalue::VecNew { .. }
+                        | Rvalue::VecWithCapacity { .. }
+                        | Rvalue::Capacity(_)
+                        | Rvalue::Pop(_)
+                        | Rvalue::OptionTag { .. }
+                ) {
+                    needs_allocator = true;
+                }
                 let Rvalue::Call { callee, .. } = rvalue else { continue };
                 match callee {
                     Callee::Println(_) => needs_printf = true,
@@ -580,12 +608,18 @@ impl LlvmBackend {
             for statement in &block.statements {
                 let rvalue = match statement {
                     Statement::Assign(_, rvalue) => rvalue,
-                    Statement::Store { value, .. } | Statement::StoreIndex { value, .. } => {
+                    Statement::Store { value, .. }
+                    | Statement::StoreIndex { value, .. }
+                    | Statement::Push { value, .. } => {
                         if let Operand::FnAddr(def) = value {
                             addressed.push(*def);
                         }
                         continue;
                     }
+                    Statement::Clear { .. }
+                    | Statement::DropVec { .. }
+                    | Statement::ReleaseVec { .. }
+                    | Statement::MoveVec { .. } => continue,
                 };
                 let operands: Vec<&Operand> = match rvalue {
                     Rvalue::Use(operand) | Rvalue::ClosureFnPtr(operand) | Rvalue::Unary(_, operand) => vec![operand],
@@ -605,11 +639,16 @@ impl LlvmBackend {
                     Rvalue::SliceRange { start, end, .. } => vec![start, end],
                     Rvalue::ArrayLiteral(elements) => elements.iter().collect(),
                     Rvalue::ArrayRepeat { value, .. } => vec![value],
+                    Rvalue::VecWithCapacity { cap, .. } => vec![cap],
+                    Rvalue::OptionTag { value, .. } => vec![value],
                     Rvalue::Read(_)
                     | Rvalue::Borrow(_)
                     | Rvalue::Discriminant(_)
                     | Rvalue::Len(_)
                     | Rvalue::MakeSlice { .. }
+                    | Rvalue::VecNew { .. }
+                    | Rvalue::Capacity(_)
+                    | Rvalue::Pop(_)
                     | Rvalue::Closure { .. } => Vec::new(),
                 };
                 for operand in operands {
@@ -649,6 +688,12 @@ impl LlvmBackend {
         if needs_printf {
             declares.push_str("declare i32 @printf(ptr noundef, ...)\n");
         }
+        if needs_allocator {
+            declares.push_str("declare ptr @malloc(i64 noundef)\n");
+            declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
+            declares.push_str("declare void @free(ptr noundef)\n");
+            declares.push_str("declare void @abort()\n");
+        }
         ir.push_str(&declares);
         if !declares.is_empty() {
             ir.push('\n');
@@ -669,6 +714,9 @@ impl LlvmBackend {
                         panics.push("start");
                         panics.push("end");
                         panics.push("order");
+                    }
+                    Statement::Assign(_, Rvalue::VecWithCapacity { .. }) | Statement::Push { .. } => {
+                        panics.push("capacity");
                     }
                     _ => {}
                 }
@@ -716,6 +764,16 @@ impl LlvmBackend {
             }
             ir.push_str(&format!("  store {ty} %p{index}, ptr %l{index}\n"));
         }
+        // A vector or an option local starts empty: no buffer, no length, no
+        // capacity, and `None`. That is what makes a free of one that a path never
+        // wrote a no-op rather than a free of whatever the slot held, which is the
+        // drop flag this build does not have.
+        for index in item.mir.params as usize..item.mir.locals.len() {
+            let ty = item.mir.locals[index];
+            if matches!(ty, Ty::Vec { .. } | Ty::Option { .. }) {
+                ir.push_str(&format!("  store {} zeroinitializer, ptr %l{index}\n", item.llvm(ty)));
+            }
+        }
         // Where a statement's own slots will be spliced in: after the last local's
         // declaration and before the branch into the first block.
         let after_locals = ir.len();
@@ -743,6 +801,36 @@ impl LlvmBackend {
                         if item.llvm(ty) != "void" {
                             ir.push_str(&format!("  store {} {written}, ptr {pointer}\n", item.llvm(ty)));
                         }
+                        continue;
+                    }
+                    Statement::Push { base, value } => {
+                        emit_push(item, base, value, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::Clear { base } => {
+                        let (_, len_slot, _, _) = vec_words(item, base, &mut temps, &mut ir)?;
+                        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+                        continue;
+                    }
+                    Statement::DropVec { base } => {
+                        emit_free(item, base, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    Statement::ReleaseVec { base } => {
+                        emit_free(item, base, &mut temps, &mut ir)?;
+                        continue;
+                    }
+                    // A move: the three words, then the place they came from left
+                    // empty, so only one slot can free the buffer.
+                    Statement::MoveVec { from, to } => {
+                        let (pointer, ty) = place_address(item, from, &mut temps, &mut ir)?;
+                        if !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a move out of a `{}`, which is not a vector", ty.name()));
+                        }
+                        let moved = temps.next();
+                        ir.push_str(&format!("  %{moved} = load {}, ptr {pointer}\n", item.llvm(ty)));
+                        ir.push_str(&format!("  store {} %{moved}, ptr %l{}\n", item.llvm(ty), to.0));
+                        ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
                         continue;
                     }
                 };
@@ -865,6 +953,82 @@ impl LlvmBackend {
                     Rvalue::Len(place) => {
                         let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
                         ir.push_str(&format!("  store i64 {len}, ptr %l{}\n", dest.0));
+                    }
+                    // An empty vector is three zero words; a vector with room is
+                    // one allocation of `n` elements' bytes and both counts set to
+                    // `n`.
+                    Rvalue::VecNew { .. } => {
+                        ir.push_str(&format!("  store {} zeroinitializer, ptr %l{}\n", item.llvm(dest_ty), dest.0));
+                    }
+                    Rvalue::VecWithCapacity { elem, cap } => {
+                        let (cap_value, _) = value_of(item, cap, &mut temps, &mut ir)?;
+                        let (_, len_slot, cap_slot, ptr_slot) =
+                            vec_words(item, &Place { local: *dest, projections: Vec::new() }, &mut temps, &mut ir)?;
+                        let bytes = allocation_bytes(item, &cap_value, *elem, &mut temps, &mut ir);
+                        let pointer = temps.next();
+                        ir.push_str(&format!("  %{pointer} = call ptr @malloc(i64 noundef {bytes})\n"));
+                        checked_allocation(&format!("%{pointer}"), &mut temps, &mut ir);
+                        ir.push_str(&format!("  store ptr %{pointer}, ptr {ptr_slot}\n"));
+                        // `with_capacity(n)` has no live elements: only the capacity
+                        // is `n`.
+                        ir.push_str(&format!("  store i64 0, ptr {len_slot}\n"));
+                        ir.push_str(&format!("  store i64 {cap_value}, ptr {cap_slot}\n"));
+                    }
+                    Rvalue::Capacity(place) => {
+                        let (_, _, cap_slot, _) = vec_words(item, place, &mut temps, &mut ir)?;
+                        let cap = temps.next();
+                        ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
+                        ir.push_str(&format!("  store i64 %{cap}, ptr %l{}\n", dest.0));
+                    }
+                    Rvalue::Pop(place) => {
+                        let (_, len_slot, _, ptr_slot) = vec_words(item, place, &mut temps, &mut ir)?;
+                        let option_ty = item.llvm(dest_ty);
+                        let len = temps.next();
+                        ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+                        let empty = temps.next();
+                        ir.push_str(&format!("  %{empty} = icmp eq i64 %{len}, 0\n"));
+                        let (none_bb, some_bb, join_bb) = (temps.next(), temps.next(), temps.next());
+                        ir.push_str(&format!("  br i1 %{empty}, label %{none_bb}, label %{some_bb}\n"));
+                        ir.push_str(&format!("{none_bb}:\n"));
+                        ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  br label %{join_bb}\n"));
+                        ir.push_str(&format!("{some_bb}:\n"));
+                        let last = temps.next();
+                        ir.push_str(&format!("  %{last} = sub i64 %{len}, 1\n"));
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+                        let elem_ty = match dest_ty {
+                            Ty::Option { elem } => item.llvm(elem.ty()),
+                            _ => return Err("a pop into a value that is not an option".to_owned()),
+                        };
+                        let at = temps.next();
+                        ir.push_str(&format!("  %{at} = getelementptr inbounds {elem_ty}, ptr %{data}, i64 %{last}\n"));
+                        let value = temps.next();
+                        ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{at}\n"));
+                        let tagged = temps.next();
+                        ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+                        let full = temps.next();
+                        ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
+                        ir.push_str(&format!("  store {option_ty} %{full}, ptr %l{}\n", dest.0));
+                        ir.push_str(&format!("  store i64 %{last}, ptr {len_slot}\n"));
+                        ir.push_str(&format!("  br label %{join_bb}\n"));
+                        ir.push_str(&format!("{join_bb}:\n"));
+                    }
+                    Rvalue::OptionTag { value, negated } => {
+                        let (value, ty) = value_of(item, value, &mut temps, &mut ir)?;
+                        let Ty::Option { elem } = ty else {
+                            return Err("a tag read from a value that is not an option".to_owned());
+                        };
+                        let option_ty = format!("{{ i1, {} }}", item.llvm(elem.ty()));
+                        let tag = temps.next();
+                        ir.push_str(&format!("  %{tag} = extractvalue {option_ty} {value}, 0\n"));
+                        if *negated {
+                            let flipped = temps.next();
+                            ir.push_str(&format!("  %{flipped} = xor i1 %{tag}, true\n"));
+                            ir.push_str(&format!("  store i1 %{flipped}, ptr %l{}\n", dest.0));
+                        } else {
+                            ir.push_str(&format!("  store i1 %{tag}, ptr %l{}\n", dest.0));
+                        }
                     }
                     // An array is filled element by element straight into the
                     // local that holds it. An `insertvalue` chain would name the
@@ -1319,7 +1483,232 @@ fn sequence_parts(
             ir.push_str(&format!("  %{length} = load i64, ptr %{length_slot}\n"));
             Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
         }
-        other => Err(format!("a `{}` indexed or sliced: only an array and a slice are one", other.name())),
+        // A vector's buffer and its live length are the same pair a slice's fat
+        // pointer is, so an index, a subslice and a `for` over one are the array's
+        // shapes over a third source of the two words.
+        Ty::Vec { elem } => {
+            let (_, len_slot, _, ptr_slot) = vec_words(item, place, temps, ir)?;
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+            let length = temps.next();
+            ir.push_str(&format!("  %{length} = load i64, ptr {len_slot}\n"));
+            Ok((format!("%{data}"), format!("%{length}"), elem.ty()))
+        }
+        other => Err(format!("a `{}` indexed or sliced: only an array, a slice and a vector are one", other.name())),
+    }
+}
+
+/// A `Vec` place as its three words' addresses: the buffer, the length and the
+/// capacity. The order is the type's, so a place with projections walks to the
+/// vector first and then to the word, which is what lets a vector in a struct
+/// field work the same as one in a local.
+fn vec_words(
+    item: &CodegenItem<'_>,
+    place: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(String, String, String, String), String> {
+    let (pointer, ty) = place_address(item, place, temps, ir)?;
+    if !matches!(ty, Ty::Vec { .. }) {
+        return Err(format!("the words of a `{}`, which is not a vector", ty.name()));
+    }
+    let mut slots = Vec::with_capacity(3);
+    for word in 0..3 {
+        let slot = temps.next();
+        ir.push_str(&format!(
+            "  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 {word}\n"
+        ));
+        slots.push(format!("%{slot}"));
+    }
+    let cap = slots.pop().expect("three words");
+    let len = slots.pop().expect("three words");
+    let data = slots.pop().expect("three words");
+    Ok((data.clone(), len.clone(), cap, data))
+}
+
+/// `v.push(x)`: the value goes at the length, and when the length has caught the
+/// capacity the buffer is reallocated to twice the capacity — or to the smallest
+/// non-zero capacity for the element's size, whichever is larger, which is the
+/// growth `std` states: 8 elements when an element is one byte, 4 when it is at
+/// most 1,024 bytes, and 1 above that.
+fn emit_push(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (written, ty) = value_of(item, value, temps, ir)?;
+    let elem = match ty {
+        Ty::Vec { .. } => return Err("pushing a vector into a vector".to_owned()),
+        other => other,
+    };
+    let (_, len_slot, cap_slot, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = load i64, ptr {len_slot}\n"));
+    let cap = temps.next();
+    ir.push_str(&format!("  %{cap} = load i64, ptr {cap_slot}\n"));
+    let full = temps.next();
+    ir.push_str(&format!("  %{full} = icmp eq i64 %{len}, %{cap}\n"));
+    let grow = temps.next();
+    let room = temps.next();
+    ir.push_str(&format!("  br i1 %{full}, label %{grow}, label %{room}\n"));
+    ir.push_str(&format!("{grow}:\n"));
+    let doubled = temps.next();
+    ir.push_str(&format!("  %{doubled} = shl i64 %{cap}, 1\n"));
+    let smallest = temps.next();
+    let min = min_non_zero_cap(elem_bytes(item, ElemTy::of(elem).unwrap_or(ElemTy::Int(IntTy::U8))));
+    ir.push_str(&format!("  %{smallest} = icmp ult i64 %{doubled}, {min}\n"));
+    let want = temps.next();
+    ir.push_str(&format!("  %{want} = select i1 %{smallest}, i64 {min}, i64 %{doubled}\n"));
+    let bytes = allocation_bytes(item, &format!("%{want}"), ElemTy::of(elem).expect("a vector element"), temps, ir);
+    let old = temps.next();
+    ir.push_str(&format!("  %{old} = load ptr, ptr {ptr_slot}\n"));
+    let buffer = temps.next();
+    ir.push_str(&format!("  %{buffer} = call ptr @realloc(ptr noundef %{old}, i64 noundef {bytes})\n"));
+    checked_allocation(&format!("%{buffer}"), temps, ir);
+    ir.push_str(&format!("  store ptr %{buffer}, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  store i64 %{want}, ptr {cap_slot}\n"));
+    ir.push_str(&format!("  br label %{room}\n"));
+    ir.push_str(&format!("{room}:\n"));
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr inbounds {}, ptr %{data}, i64 %{len}\n", item.llvm(elem)));
+    ir.push_str(&format!("  store {} {written}, ptr %{at}\n", item.llvm(elem)));
+    let next = temps.next();
+    ir.push_str(&format!("  %{next} = add i64 %{len}, 1\n"));
+    ir.push_str(&format!("  store i64 %{next}, ptr {len_slot}\n"));
+    Ok(())
+}
+
+/// The buffer back to the allocator and the vector's words back to empty. The
+/// live elements' glue belongs here, before the free, and there is none to run:
+/// no type this compiler accepts has a destructor yet, so the step that will
+/// carry `Box`'s glue is this function's first one when it exists.
+fn emit_free(
+    item: &CodegenItem<'_>,
+    base: &Place,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (pointer, ty) = place_address(item, base, temps, ir)?;
+    if !matches!(ty, Ty::Vec { .. }) {
+        return Err(format!("a free of a `{}`, which is not a vector", ty.name()));
+    }
+    let (_, _, _, ptr_slot) = vec_words(item, base, temps, ir)?;
+    let data = temps.next();
+    ir.push_str(&format!("  %{data} = load ptr, ptr {ptr_slot}\n"));
+    ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+    ir.push_str(&format!("  store {} zeroinitializer, ptr {pointer}\n", item.llvm(ty)));
+    Ok(())
+}
+
+/// The byte count one allocation of `count` elements takes, with the check that it
+/// can be represented at all. rustc bounds a vector's capacity by `isize::MAX` bytes
+/// and panics `capacity overflow` past it; without the check the multiply wraps and
+/// a short allocation is handed a capacity it does not have.
+fn allocation_bytes(
+    item: &CodegenItem<'_>,
+    count: &str,
+    elem: ElemTy,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> String {
+    let size = elem_bytes(item, elem).max(1);
+    let limit = (i64::MAX as u64) / size;
+    let over = temps.next();
+    ir.push_str(&format!("  %{over} = icmp ugt i64 {count}, {limit}\n"));
+    let (out, inside) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{over}, label %{out}, label %{inside}\n"));
+    ir.push_str(&format!("{out}:\n  call void @busty_panic_capacity()\n  unreachable\n"));
+    ir.push_str(&format!("{inside}:\n"));
+    let bytes = temps.next();
+    ir.push_str(&format!("  %{bytes} = mul i64 {count}, {size}\n"));
+    format!("%{bytes}")
+}
+
+/// What a refused allocation does: rustc's `handle_alloc_error` aborts, so a
+/// null buffer is never read as if it were a vector's.
+fn checked_allocation(pointer: &str, temps: &mut TempCounter, ir: &mut String) {
+    let null = temps.next();
+    ir.push_str(&format!("  %{null} = icmp eq ptr {pointer}, null\n"));
+    let (failed, have) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{null}, label %{failed}, label %{have}\n"));
+    ir.push_str(&format!("{failed}:\n  call void @abort()\n  unreachable\n"));
+    ir.push_str(&format!("{have}:\n"));
+}
+
+/// The smallest capacity a vector with this element size is allowed to allocate,
+/// verbatim from `std`'s `RawVec`: eight elements of one byte, four of anything up
+/// to a kilobyte, and one above that.
+fn min_non_zero_cap(elem_bytes: u64) -> u64 {
+    match elem_bytes {
+        1 => 8,
+        size if size <= 1024 => 4,
+        _ => 1,
+    }
+}
+
+/// One element's size in bytes, as this backend lays it out.
+fn elem_bytes(item: &CodegenItem<'_>, elem: ElemTy) -> u64 {
+    ty_shape(item, elem.ty()).0
+}
+
+/// The size and alignment of a type as this backend lays it out: the non-packed
+/// struct layout LLVM gives every `%adtN` here, since the allocator's byte count
+/// is this number and a byte short is a heap overflow.
+fn ty_shape(item: &CodegenItem<'_>, ty: Ty) -> (u64, u64) {
+    match ty {
+        Ty::Bool => (1, 1),
+        Ty::Int(int) => {
+            let bytes = u64::from(int.bits() / 8);
+            (bytes, bytes)
+        }
+        Ty::Float(FloatTy::F32) => (4, 4),
+        Ty::Float(_) => (8, 8),
+        Ty::Unit | Ty::Never => (0, 1),
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) | Ty::Closure(_) => (8, 8),
+        Ty::Slice { .. } => (16, 8),
+        Ty::Vec { .. } => (24, 8),
+        Ty::Array { elem, len } => {
+            let (size, align) = ty_shape(item, elem.ty());
+            (size.saturating_mul(len), align.max(1))
+        }
+        Ty::Option { elem } => {
+            let (size, align) = ty_shape(item, elem.ty());
+            let align = align.max(1);
+            let at = align_up(1, align);
+            (align_up(at + size, align), align)
+        }
+        Ty::Adt(def) => match item.layout(def) {
+            None => (0, 1),
+            Some(layout) if layout.is_zst() => (0, 1),
+            Some(layout) => {
+                let mut size = 0u64;
+                let mut align = 1u64;
+                // `members()` carries the tag itself for an enum, so it is laid out
+                // here exactly as it is declared, once.
+                for member in layout.members() {
+                    let (member_size, member_align) = ty_shape(item, member);
+                    align = align.max(member_align.max(1));
+                    size = align_up(size, member_align.max(1)) + member_size;
+                }
+                (align_up(size, align), align)
+            }
+        },
+        // Every open type is gone by codegen; a body that reaches here with one is
+        // refused before a module is written.
+        Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::ParamRef { .. } | Ty::GenRef { .. } | Ty::AppRef { .. } => {
+            (8, 8)
+        }
+    }
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    match align <= 1 {
+        true => value,
+        false => value.div_ceil(align) * align,
     }
 }
 
@@ -1598,6 +1987,23 @@ fn first_lines(text: &str, count: usize) -> String {
 /// spans in this build, and `compiler/corpus/README.md` names that difference
 /// rather than inventing a line number.
 fn panic_helper(kind: &str) -> String {
+    // A capacity this build cannot represent is rustc's `capacity overflow` panic
+    // and its exit status, with no count to print.
+    if kind == "capacity" {
+        let text = "thread 'main' panicked at 'capacity overflow'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        let escaped = escape_c_string(text);
+        let bytes = text.len() + 1;
+        return format!(
+            "@.busty.busty_panic_capacity = private unnamed_addr constant [{bytes} x i8] c\"{escaped}\"\n\
+             define internal void @busty_panic_capacity() {{\n  \
+             %err = load ptr, ptr @stderr\n  \
+             %fmt = getelementptr inbounds [{bytes} x i8], ptr @.busty.busty_panic_capacity, i64 0, i64 0\n  \
+             %printed = call i32 (ptr, ...) @fprintf(ptr %err, ptr %fmt)\n  \
+             call void @exit(i32 101)\n  \
+             unreachable\n\
+             }}\n"
+        );
+    }
     let (symbol, message) = match kind {
         "index" => ("busty_panic_index", "index out of bounds: the len is %lu but the index is %lu"),
         "start" => ("busty_panic_slice_start", "range start index %lu out of range for slice of length %lu"),
@@ -1642,6 +2048,85 @@ mod tests {
     use super::*;
     use busty_mir::{BasicBlock, Local};
     use busty_store::{FnSig, IntTy};
+
+    /// A vector of `i64` filled by one `push` and freed at the end of the body:
+    /// the three statements a `Vec`'s whole life lowers to.
+    fn vec_mir() -> MirBody {
+        let elem = ElemTy::Int(IntTy::I64);
+        let mut mir = MirBody {
+            owner: 0,
+            ret: Ty::Unit,
+            locals: vec![Ty::Vec { elem }],
+            params: 0,
+            blocks: Vec::new(),
+            literals: Vec::new(),
+        };
+        let mut block = BasicBlock::default();
+        block.statements.push(Statement::Assign(Local(0), Rvalue::VecNew { elem }));
+        block.statements.push(Statement::Push {
+            base: Place { local: Local(0), projections: Vec::new() },
+            value: Operand::Int(7, Ty::Int(IntTy::I64)),
+        });
+        block.statements.push(Statement::DropVec { base: Place { local: Local(0), projections: Vec::new() } });
+        block.terminator = Some(Terminator::Return(None));
+        mir.blocks.push(block);
+        mir
+    }
+
+    fn item_of<'a>(mir: &'a MirBody, sigs: &'a [(busty_store::DefId, FnSig)]) -> CodegenItem<'a> {
+        CodegenItem {
+            def: 0,
+            symbol: "main",
+            mir,
+            instances: &[],
+            sigs,
+            layouts: &[],
+            closures: &[],
+            pointees: &[],
+            fn_ptrs: &[],
+            prefix: "busty_",
+        }
+    }
+
+    /// The growth a `Vec` gets is `std`'s: the smallest non-zero capacity for the
+    /// element's size, then double. For an eight-byte element that is four, which
+    /// is the number this module has to carry, and the free at the end is the
+    /// buffer's only way back to the allocator.
+    #[test]
+    fn a_vector_declares_the_allocator_grows_by_doubling_and_frees() {
+        let backend = backend();
+        let mir = vec_mir();
+        let text = backend.module_text(&item_of(&mir, &[])).expect("a module");
+        assert!(text.contains("declare ptr @malloc(i64 noundef)"), "{text}");
+        assert!(text.contains("declare ptr @realloc(ptr noundef, i64 noundef)"), "{text}");
+        assert!(text.contains("declare void @free(ptr noundef)"), "{text}");
+        assert!(text.contains("call ptr @realloc(ptr noundef"), "{text}");
+        assert!(text.contains("call void @free(ptr noundef"), "{text}");
+        // Four elements for an eight-byte element: the `MIN_NON_ZERO_CAP` `std`
+        // picks, written as the `select` the growth goes through.
+        assert!(text.contains(", i64 4, i64 %"), "the smallest non-zero capacity is four here: {text}");
+        assert!(text.contains("shl i64 %"), "the growth doubles the capacity: {text}");
+        // The element's eight bytes are the allocation's unit: `4 * 8`.
+        assert!(text.contains("mul i64 %"), "{text}");
+    }
+
+    /// A vector parameter arrives holding its buffer, so the prologue's empty
+    /// initialiser must not reach it — the first version of this zeroed every
+    /// vector local, parameters included, and a callee read an empty vector.
+    #[test]
+    fn a_vector_parameter_keeps_the_buffer_it_was_passed() {
+        let backend = backend();
+        let elem = ElemTy::Int(IntTy::I64);
+        let mut mir = vec_mir();
+        mir.locals = vec![Ty::Vec { elem }, Ty::Vec { elem }];
+        mir.params = 1;
+        mir.blocks[0].statements.clear();
+        mir.blocks[0].terminator = Some(Terminator::Return(None));
+        let text = backend.module_text(&item_of(&mir, &[])).expect("a module");
+        assert!(text.contains("store { ptr, i64, i64 } %p0, ptr %l0"), "{text}");
+        assert!(!text.contains("store { ptr, i64, i64 } zeroinitializer, ptr %l0"), "{text}");
+        assert!(text.contains("store { ptr, i64, i64 } zeroinitializer, ptr %l1"), "the local after it still starts empty: {text}");
+    }
 
     #[test]
     fn a_second_context_is_refused_while_one_is_live() {
