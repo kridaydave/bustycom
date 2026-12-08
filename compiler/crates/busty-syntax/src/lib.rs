@@ -4720,7 +4720,11 @@ fn format_pieces(
                         let Some(expr) = args.get(used) else {
                             refuse(
                                 diags,
-                                format!("`{macro_name}!` has more format placeholders than the {} argument(s) it was given", args.len()),
+                                format!(
+                                    "`{macro_name}!` has more format placeholders than the {n} argument{s} it was given",
+                                    n = args.len(),
+                                    s = if args.len() == 1 { "" } else { "s" }
+                                ),
                             );
                             return None;
                         };
@@ -5454,10 +5458,10 @@ mod tests {
             // argument count that does not match, a spec (`{:x}`) this build does
             // not implement, an unmatched brace, a writer macro with no writer, and
             // a format argument that is not a string literal.
-            ("fn main() { println!(\"a {}\"); }", "more format placeholders than the 0 argument(s)"),
+            ("fn main() { println!(\"a {}\"); }", "more format placeholders than the 0 arguments"),
             ("fn main() { println!(\"{:x}\", 1); }", "format spec"),
             ("fn main() { println!(\"\\x7d\"); }", "unmatched `}`"),
-            ("fn main() { println!(\"\\x7b\\x7d\"); }", "more format placeholders than the 0 argument(s)"),
+            ("fn main() { println!(\"\\x7b\\x7d\"); }", "more format placeholders than the 0 arguments"),
             ("fn main() { write!(\"hello\"); }", "needs a writer"),
             ("fn main() { nosuchmodule::println!(\"hello\"); }", "nosuchmodule::println!"),
             ("fn main() { println!(1); }", "string literal as its format"),

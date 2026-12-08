@@ -2630,10 +2630,29 @@ impl<'a> Checker<'a> {
                 // statement ends, and a *place* is left untouched and usable. The
                 // move flags are put back so nothing is recorded as moved; MIR
                 // decides what to emit for each of the two shapes.
-                let wildcard = matches!(pattern, PatTree::Wild) && otherwise.is_none();
+                let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
                 let init = self.check_expr(init, None)?;
                 if wildcard {
+                    // A wildcard cannot fail, so its clause can never run — but
+                    // rustc still requires it to diverge, and a block that
+                    // completes is `E0308` here as it is there. The clause is
+                    // checked and then dropped from the tree: nothing lowers code
+                    // no path reaches.
+                    if let Some(block) = otherwise {
+                        let checked_block = self.check_expr(block, Some(Ty::Never))?;
+                        if !self.expr_diverges(&checked_block) {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                block.span,
+                                format!(
+                                    "`else` clause of `let...else` must diverge: expected `!`, found `{}`",
+                                    self.shown(checked_block.ty)
+                                ),
+                            );
+                            return Err(());
+                        }
+                    }
                     // A wildcard *over a place* reads nothing and moves nothing —
                     // rustc leaves the place usable — so the move flag that stands
                     // for reading a place is put back. A wildcard over a value
@@ -8460,6 +8479,16 @@ impl<'a> Checker<'a> {
                 if let Some(at) = rest {
                     if *at != elems.len() {
                         refusal(self.diags, *span, "a slice pattern with elements after `..`");
+                        return Err(());
+                    }
+                }
+                // A shape the parser could not turn into an element is refused
+                // before the length arithmetic: `[f, rest @ ..]` is not two
+                // elements, so answering `E0527` for an array of one would state
+                // a false length about a pattern rustc accepts.
+                for element in elems.iter() {
+                    if let PatTree::Unsupported { what, span } = element {
+                        refusal(self.diags, *span, what);
                         return Err(());
                     }
                 }
