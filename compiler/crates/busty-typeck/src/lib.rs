@@ -301,6 +301,31 @@ pub enum TExprKind {
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, body: TBlock },
+    /// `HashMap::new()`. Neither the key's nor the value's type is written on the
+    /// constructor, so both come from the annotation — rustc's E0282 otherwise.
+    MapNew { key: Ty, value: Ty },
+    /// `m.insert(k, v)`: the replaced value, or `None` when the key was new.
+    MapInsert { map: TPlace, map_ty: Ty, key: Box<TExpr>, value: Box<TExpr> },
+    /// `m.get(k)` / `m.get_mut(k)`: an `Option` over the stored value's address.
+    MapGet { map: TPlace, map_ty: Ty, key: Box<TExpr>, mutable: bool },
+    /// `m.contains_key(k)`.
+    MapContains { map: TPlace, map_ty: Ty, key: Box<TExpr> },
+    /// `m.remove(k)`: the removed value, or `None`.
+    MapRemove { map: TPlace, map_ty: Ty, key: Box<TExpr> },
+    /// `m.len()`.
+    MapLen(Box<TExpr>),
+    /// `m.entry(k)`: the block and the key, held until `or_insert` writes through
+    /// them. The type is the `Entry<K, V>` instantiation the prelude declares.
+    MapEntryNew { map: TPlace, map_ty: Ty, key: Box<TExpr>, entry: Ty },
+    /// `e.or_insert(v)`: the stored value's address, inserted first when the key
+    /// was absent.
+    MapOrInsert { entry: Box<TExpr>, value: Box<TExpr> },
+    /// `for (k, v) in &map { body }`: one turn per full slot, in the table's own
+    /// order — which is not rustc's, and is why no program may depend on it.
+    ForMap { key_var: LocalId, value_var: LocalId, map: Box<TExpr>, body: TBlock },
+    /// `m.iter()`: a borrow of the map, which is what a `for` loop walks and the
+    /// only shape a `HashMap`'s iterator takes here (there is no `Iter` type).
+    MapIter { map: TPlace, map_ty: Ty },
     Binary(BinOp, Box<TExpr>, Box<TExpr>),
     Unary(UnOp, Box<TExpr>),
     /// A call. `callee` is the template until the body is finalised, when the
@@ -757,6 +782,32 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::ForVec { var, vec, body } => {
             shift_local(var);
             shift_expr(vec);
+            shift_block(body);
+        }
+        TExprKind::MapNew { .. } => {}
+        TExprKind::MapInsert { map, key, value, .. } => {
+            shift_place(map);
+            shift_expr(key);
+            shift_expr(value);
+        }
+        TExprKind::MapGet { map, key, .. } | TExprKind::MapContains { map, key, .. } | TExprKind::MapRemove { map, key, .. } => {
+            shift_place(map);
+            shift_expr(key);
+        }
+        TExprKind::MapLen(inner) => shift_expr(inner),
+        TExprKind::MapEntryNew { map, key, .. } => {
+            shift_place(map);
+            shift_expr(key);
+        }
+        TExprKind::MapOrInsert { entry, value } => {
+            shift_expr(entry);
+            shift_expr(value);
+        }
+        TExprKind::MapIter { map, .. } => shift_place(map),
+        TExprKind::ForMap { key_var, value_var, map, body } => {
+            shift_local(key_var);
+            shift_local(value_var);
+            shift_expr(map);
             shift_block(body);
         }
         TExprKind::Some(value) => shift_expr(value),
@@ -4207,7 +4258,14 @@ impl<'a> Checker<'a> {
                         });
                     }
                     ("unwrap_or", 1) => {
-                        let default_ty = Ty::PrimRef { elem, mutable };
+                        // A struct's and an enum's reference is `&T`; a number's
+                        // and a `bool`'s is the primitive one. `Option<&Point>`'s
+                        // default was read as `&{number}` before this, which no
+                        // program could write.
+                        let default_ty = match elem {
+                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                            other => Ty::PrimRef { elem: other, mutable },
+                        };
                         let default = self.check_expr_temp_ok(&args[0], Some(default_ty))?;
                         let default = self.coerce(span, default_ty, default)?;
                         return Ok(TExpr {
@@ -4273,6 +4331,14 @@ impl<'a> Checker<'a> {
                 }
             }
             _ => {}
+        }
+
+        // A `HashMap`'s methods are the compiler's, exactly as a vector's are: the
+        // table is a runtime's, and every answer it gives is a reference or an
+        // `Option` over one, which a declared method could not name for a key and
+        // a value that are still parameters of the prelude's struct.
+        if let Some(checked) = self.check_map_method(receiver_expr.clone(), name, args, span) {
+            return checked;
         }
 
         // The method is looked up on the receiver's own type, with two
@@ -4983,12 +5049,80 @@ impl<'a> Checker<'a> {
     fn check_for(
         &mut self,
         binding: &Option<(String, Span, bool)>,
+        second: &Option<(String, Span, bool)>,
         iter: &ExprTree,
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
         let mut before = self.move_flags();
-        let mut kind = match &iter.kind {
+        let mut kind = if let Some(second) = second {
+            // `for (k, v) in &map`: a map is the one iterable whose element is a
+            // pair, and the pair is bound as two references into the table. The
+            // iterable is `&map` (`into_iter` on a reference) or `map.iter()`,
+            // which this build answers with that same borrow.
+            let iterable = self.check_expr(iter, None)?;
+            let (place, def) = match &iterable.kind {
+                TExprKind::Borrow { place, .. } => match self.representative(iterable.ty) {
+                    Ty::Ref { def, .. } => (place.clone(), def),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+                TExprKind::MapIter { map, .. } => match self.representative(iterable.ty) {
+                    Ty::Adt(def) | Ty::Ref { def, .. } => (map.clone(), def),
+                    other => {
+                        refusal(self.diags, span, &format!("a `for` loop over a pair in `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+                _ => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `for` loop over a pair in `{}` (a pair is what a `HashMap` iterates)", self.shown(iterable.ty)),
+                    );
+                    return Err(());
+                }
+            };
+            let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(def) else {
+                refusal(self.diags, span, "a `for` loop over a pair in something that is not a `HashMap`");
+                return Err(());
+            };
+            let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else {
+                refusal(self.diags, span, "a `HashMap` instantiation with no key or no value");
+                return Err(());
+            };
+            let key_ty = match self.representative(key) {
+                Ty::Str => Ty::Str,
+                other => match ElemTy::of(other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => {
+                        refusal(self.diags, span, &format!("a `for` loop over a map keyed by `{}`", self.shown(other)));
+                        return Err(());
+                    }
+                },
+            };
+            let value_ty = match self.representative(value) {
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                other => match ElemTy::of(other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => {
+                        refusal(self.diags, span, &format!("a `for` loop over a map of `{}` values", self.shown(other)));
+                        return Err(());
+                    }
+                },
+            };
+            let key_var = self.open_loop_binding(binding, key_ty, span, true);
+            let value_var = self.open_loop_binding(&Some(second.clone()), value_ty, span, true);
+            TExprKind::ForMap {
+                key_var,
+                value_var,
+                map: Box::new(TExpr { ty: Ty::Adt(def), span: iterable.span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }),
+                body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false },
+            }
+        } else {
+            match &iter.kind {
             ExprKind::Range { start, end, inclusive } => {
                 let (Some(start), Some(end)) = (start, end) else {
                     refusal(self.diags, span, "a `for` loop over a range with no start or no end");
@@ -5109,6 +5243,7 @@ impl<'a> Checker<'a> {
                 TExprKind::ForSlice { var, slice: Box::new(slice), by_ref, body: TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false } }
                 }
             }
+        }
         };
         // A loop reading a vector through `&v` holds a slice of the vector's
         // buffer for as long as the body runs: a `push` inside the body would move
@@ -5155,6 +5290,7 @@ impl<'a> Checker<'a> {
         match &mut kind {
             TExprKind::ForRange { body, .. }
             | TExprKind::ForSlice { body, .. }
+            | TExprKind::ForMap { body, .. }
             | TExprKind::ForVec { body, .. }
             | TExprKind::ForChars { body, .. }
             | TExprKind::ForReadDir { body, .. } => *body = checked,
@@ -7328,6 +7464,397 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The width a map's runtime hashes a key by: its size in bytes for a scalar,
+    /// and 0 for a `&str`, whose bytes are the string's own rather than the two
+    /// words a slot holds.
+    fn map_key_width(&self, key: Ty) -> Option<usize> {
+        match self.representative(key) {
+            Ty::Str => Some(0),
+            Ty::Bool => Some(1),
+            Ty::Char => Some(4),
+            Ty::Int(int) => Some((int.bits() / 8) as usize),
+            _ => None,
+        }
+    }
+
+    /// The type a lookup hands its key over as. rustc's `get` is generic over the
+    /// borrowed key, so `m.get("a")` on a `HashMap<&str, _>` passes a `&str`; here
+    /// a `&str` key is passed as one and every other key by reference.
+    fn map_key_arg(&self, key: Ty) -> Option<Ty> {
+        match self.representative(key) {
+            Ty::Str => Some(Ty::Str),
+            other => ElemTy::of(other).map(|elem| Ty::PrimRef { elem, mutable: false }),
+        }
+    }
+
+    /// `entry(k)`'s other half: `or_insert(v)` writes `v` when the key is absent
+    /// and answers the value's address either way. There is no `or_insert_with`,
+    /// no `and_modify` and no `key()`: an `Entry` method this build does not
+    /// implement is refused by name rather than answered with `E0599`.
+    fn check_entry_or_insert(
+        &mut self,
+        receiver: TExpr,
+        key: Ty,
+        value: Ty,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<TExpr, ()> {
+        let _ = key;
+        if name != "or_insert" {
+            refusal(self.diags, span, &format!("an `Entry` method this build does not implement (`{name}`)"));
+            return Err(());
+        }
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this method takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let default = self.check_expr(&args[0], Some(value))?;
+        let default = self.coerce(span, value, default)?;
+        let ty = match self.representative(value) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: true },
+            other => match ElemTy::of(other) {
+                Some(elem) => Ty::PrimRef { elem, mutable: true },
+                None => {
+                    refusal(self.diags, span, &format!("an entry over a `{}` value", self.shown(other)));
+                    return Err(());
+                }
+            },
+        };
+        Ok(TExpr { ty, span, kind: TExprKind::MapOrInsert { entry: Box::new(receiver), value: Box::new(default) } })
+    }
+
+    /// A `HashMap`'s and its `Entry`'s methods, and the shapes their answers take.
+    ///
+    /// The runtime hashes and compares a key without a `Hash` or an `Eq`
+    /// implementation, because this build cannot call one for a key that is a
+    /// built-in type and has no way to check the bounds rustc would. What a key
+    /// can be is therefore a scalar whose bytes are its value, or a `&str` whose
+    /// bytes are its content; any other key is refused *here*, where the map's key
+    /// is a concrete type — rustc's `K: Hash + Eq` obligation, answered with a
+    /// refusal that names the key instead of a table that hashes padding.
+    fn check_map_method(
+        &mut self,
+        receiver_expr: TExpr,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        // A map is reached through a place: its block pointer is read out of the
+        // struct, and a temporary has no address to read. A `&map`/`&mut map`
+        // receiver is the same place one dereference further in. An `Entry` is a
+        // value the program holds (it carries its key), so it needs no place.
+        let base_ty = match &receiver_expr.kind {
+            TExprKind::Local(local) => self.locals[*local as usize].ty,
+            TExprKind::Read { .. } => receiver_expr.ty,
+            _ => {
+                let Ty::Adt(def) = self.representative(receiver_expr.ty) else { return None };
+                let (kind, params) = self.res.builtin_kind(def)?;
+                if !matches!(kind, busty_store::BuiltinKind::MapEntry) {
+                    return None;
+                }
+                let (&key, &value) = match (params.first(), params.get(1)) {
+                    (Some(key), Some(value)) => (key, value),
+                    _ => return None,
+                };
+                return Some(self.check_entry_or_insert(receiver_expr, key, value, name, args, span));
+            }
+        };
+        let (mut place, def) = match self.representative(base_ty) {
+            Ty::Adt(def) => (
+                match &receiver_expr.kind {
+                    TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+                    TExprKind::Read { place } => place.clone(),
+                    _ => return None,
+                },
+                def,
+            ),
+            Ty::Ref { def, .. } => (
+                match &receiver_expr.kind {
+                    TExprKind::Local(local) => TPlace { local: *local, projections: vec![TProjection::Deref] },
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        place
+                    }
+                    _ => return None,
+                },
+                def,
+            ),
+            _ => return None,
+        };
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::HashMap | busty_store::BuiltinKind::MapEntry) {
+            return None;
+        }
+        let (&key, &value) = match (params.first(), params.get(1)) {
+            (Some(key), Some(value)) => (key, value),
+            _ => {
+                refusal(self.diags, span, "a `HashMap` instantiation with no key or no value");
+                return Some(Err(()));
+            }
+        };
+
+        let value_elem = match ElemTy::of(self.representative(value)) {
+            Some(elem) => elem,
+            None => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a `HashMap` of `{}` values (a map's value is a number, a bool, a char, a struct or an enum here)",
+                        self.shown(value)
+                    ),
+                );
+                return Some(Err(()));
+            }
+        };
+        let key_width = match self.map_key_width(key) {
+            Some(width) => width,
+            None => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "a `HashMap` keyed by `{}` (this build hashes an integer, a `bool`, a `char` or a `&str`; a `Hash` and `Eq` implementation is not a bound it can check, and hashing a struct's padding would be a wrong table rather than a missing one)",
+                        self.shown(key)
+                    ),
+                );
+                return Some(Err(()));
+            }
+        };
+        let _ = key_width;
+        let arity = |expected: usize, checker: &mut Self| -> bool {
+            if args.len() == expected {
+                return true;
+            }
+            checker.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this method takes {expected} argument{} but {} were supplied", if expected == 1 { "" } else { "s" }, args.len()),
+            );
+            false
+        };
+        // The value's own `&V`/`&mut V`: what `get`, `get_mut` and `or_insert`
+        // answer with.
+        let value_ref = match self.representative(value) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: true },
+            _ => Ty::PrimRef { elem: value_elem, mutable: true },
+        };
+        match kind {
+            busty_store::BuiltinKind::MapEntry => {
+                return Some(self.check_entry_or_insert(receiver_expr, key, value, name, args, span));
+            }
+            _ => {
+                match name {
+                    "insert" => {
+                        if !arity(2, self) {
+                            return Some(Err(()));
+                        }
+                        if let Err(()) = self.check_place_can_write(&place, span, false) {
+                            return Some(Err(()));
+                        }
+                        let key_expr = match self.check_expr(&args[0], Some(key)) {
+                            Ok(key_expr) => key_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let key_expr = match self.coerce(span, key, key_expr) {
+                            Ok(key_expr) => key_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let value_expr = match self.check_expr(&args[1], Some(value)) {
+                            Ok(value_expr) => value_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let value_expr = match self.coerce(span, value, value_expr) {
+                            Ok(value_expr) => value_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        Some(Ok(TExpr {
+                            ty: Ty::Option { elem: value_elem },
+                            span,
+                            kind: TExprKind::MapInsert { map: place, map_ty: Ty::Adt(def), key: Box::new(key_expr), value: Box::new(value_expr) },
+                        }))
+                    }
+                    // `entry(k)` takes the key by value — it is the map's key that
+                    // a later insert would store — and answers the probe's pair.
+                    "entry" => {
+                        if !arity(1, self) {
+                            return Some(Err(()));
+                        }
+                        if let Err(()) = self.check_place_can_write(&place, span, false) {
+                            return Some(Err(()));
+                        }
+                        let key_expr = match self.check_expr(&args[0], Some(key)) {
+                            Ok(key_expr) => key_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let key_expr = match self.coerce(span, key, key_expr) {
+                            Ok(key_expr) => key_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let Some(entry_template) = self.res.builtins.map_entry else {
+                            refusal(self.diags, span, "the prelude's `Entry` type, which did not register");
+                            return Some(Err(()));
+                        };
+                        let Some(entry) = self.res.instantiate(self.store, entry_template, &[key, value]) else {
+                            refusal(self.diags, span, "an `Entry` instantiation that did not close");
+                            return Some(Err(()));
+                        };
+                        let ty = Ty::Adt(entry);
+                        Some(Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::MapEntryNew { map: place, map_ty: Ty::Adt(def), key: Box::new(key_expr), entry: ty },
+                        }))
+                    }
+                    "get" | "get_mut" | "contains_key" | "remove" => {
+                        if !arity(1, self) {
+                            return Some(Err(()));
+                        }
+                        let mutable = matches!(name, "get_mut" | "remove" | "entry");
+                        if mutable {
+                            if let Err(()) = self.check_place_can_write(&place, span, false) {
+                                return Some(Err(()));
+                            }
+                        }
+                        let Some(arg_ty) = self.map_key_arg(key) else {
+                            refusal(self.diags, span, &format!("a map lookup by `{}`", self.shown(key)));
+                            return Some(Err(()));
+                        };
+                        let key_expr = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                            Ok(key_expr) => key_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let key_expr = match self.coerce(span, arg_ty, key_expr) {
+                            Ok(key_expr) => key_expr,
+                            Err(()) => return Some(Err(())),
+                        };
+                        let key_expr = Box::new(key_expr);
+                        let made = match name {
+                            "get" => TExpr {
+                                ty: Ty::OptRef { elem: value_elem, mutable: false },
+                                span,
+                                kind: TExprKind::MapGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: false },
+                            },
+                            "get_mut" => TExpr {
+                                ty: Ty::OptRef { elem: value_elem, mutable: true },
+                                span,
+                                kind: TExprKind::MapGet { map: place, map_ty: Ty::Adt(def), key: key_expr, mutable: true },
+                            },
+                            "contains_key" => TExpr {
+                                ty: Ty::Bool,
+                                span,
+                                kind: TExprKind::MapContains { map: place, map_ty: Ty::Adt(def), key: key_expr },
+                            },
+                            "remove" => TExpr {
+                                ty: Ty::Option { elem: value_elem },
+                                span,
+                                kind: TExprKind::MapRemove { map: place, map_ty: Ty::Adt(def), key: key_expr },
+                            },
+                            _ => {
+                                refusal(self.diags, span, &format!("a `HashMap` method this build does not implement (`{name}`)"));
+                                return Some(Err(()));
+                            }
+                        };
+                        Some(Ok(made))
+                    }
+                    "len" => {
+                        if !arity(0, self) {
+                            return Some(Err(()));
+                        }
+                        let read = TExpr {
+                            ty: Ty::Adt(def),
+                            span: receiver_expr.span,
+                            kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) },
+                        };
+                        Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::MapLen(Box::new(read)) }))
+                    }
+                    "iter" => {
+                        if !arity(0, self) {
+                            return Some(Err(()));
+                        }
+                        // The iterator is the borrow it walks: there is no `Iter`
+                        // type here, and a `for` loop over a map reads the table's
+                        // slots directly.
+                        let ty = Ty::Ref { def, mutable: false };
+                        Some(Ok(TExpr { ty, span, kind: TExprKind::MapIter { map: place, map_ty: Ty::Adt(def) } }))
+                    }
+                    other => {
+                        refusal(self.diags, span, &format!("a `HashMap` method this build does not implement (`{other}`)"));
+                        Some(Err(()))
+                    }
+                }
+            }
+        }
+    }
+
+    /// `HashMap::new()`: the key's and the value's types come from the annotation,
+    /// as a vector's element does — rustc's E0282 is what a program without one
+    /// gets here too.
+    fn check_map_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let [head, item] = callee else { return None };
+        if head != "HashMap" {
+            return None;
+        }
+        // The path names the template; the annotation names the instantiation, and
+        // it is the instantiation that carries the key and the value.
+        let def = self.try_type_path(&callee[..1], span)?;
+        if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
+            return None;
+        }
+        match item.as_str() {
+            "new" => {}
+            other => {
+                refusal(self.diags, span, &format!("a `HashMap` constructor this build does not implement (`{other}`)"));
+                return Some(Err(()));
+            }
+        }
+        if !args.is_empty() {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 0 arguments but {} were supplied", args.len()),
+            );
+            return Some(Err(()));
+        }
+        // The expected type is where the two parameters come from: a `HashMap<K, V>`
+        // annotation, or rustc's "type annotations needed".
+        let Some(ty) = expected.map(|expected| self.representative(expected)) else {
+            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+            return Some(Err(()));
+        };
+        let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(match ty {
+            Ty::Adt(def) => def,
+            _ => 0,
+        }) else {
+            self.diags.error(
+                Code::TYPE_MISMATCH,
+                span,
+                format!("mismatched types: expected `{}`, found `HashMap<_, _>`", self.shown(ty)),
+            );
+            return Some(Err(()));
+        };
+        let (&key, &value) = match (params.first(), params.get(1)) {
+            (Some(key), Some(value)) => (key, value),
+            _ => {
+                self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
+                return Some(Err(()));
+            }
+        };
+        Some(Ok(TExpr { ty, span, kind: TExprKind::MapNew { key, value } }))
+    }
+
     /// `Vec::new()` and `Vec::with_capacity(n)`: the two ways a vector is made.
     /// Neither names its element type, so the annotation is where the element
     /// comes from — rustc's E0282 is what a program without one gets, and this
@@ -7481,6 +8008,9 @@ impl<'a> Checker<'a> {
             // A vector constructor is recognised before any path is resolved:
             // `Vec` is a built-in type here, so nothing declares `new`.
             if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
+                return made;
+            }
+            if let Some(made) = self.check_map_ctor(callee, args, expected, span) {
                 return made;
             }
             // `Box::new(x)` is the language's allocation, not a call to a declared
@@ -8211,7 +8741,9 @@ impl<'a> Checker<'a> {
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 (elem.ty(), TExprKind::Index { base, index: Box::new(index) })
             }
-            ExprKind::For { binding, iter, body } => return self.check_for(binding, iter, body, span),
+            ExprKind::For { binding, second, iter, body } => {
+                return self.check_for(binding, second, iter, body, span)
+            }
             ExprKind::IndexAssign { base, index, value } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
                     refusal(self.diags, span, "a slice assignment (`a[1..3] = …`)");
@@ -9612,6 +10144,28 @@ impl Finalize<'_> {
             }
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
+                self.block(body);
+            }
+            TExprKind::MapNew { .. } => {}
+            TExprKind::MapInsert { key, value, .. } => {
+                self.expr(key, false);
+                self.expr(value, false);
+            }
+            TExprKind::MapGet { key, .. } | TExprKind::MapContains { key, .. } | TExprKind::MapRemove { key, .. } => {
+                self.expr(key, false);
+            }
+            TExprKind::MapLen(inner) => self.expr(inner, false),
+            TExprKind::MapEntryNew { key, entry, .. } => {
+                self.expr(key, false);
+                *entry = self.resolve(*entry);
+            }
+            TExprKind::MapOrInsert { entry, value } => {
+                self.expr(entry, false);
+                self.expr(value, false);
+            }
+            TExprKind::MapIter { .. } => {}
+            TExprKind::ForMap { map, body, .. } => {
+                self.expr(map, false);
                 self.block(body);
             }
             TExprKind::ReadField { base, .. } | TExprKind::DerefRead { base, .. } => self.expr(base, false),

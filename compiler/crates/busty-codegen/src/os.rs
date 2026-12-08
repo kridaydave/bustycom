@@ -57,6 +57,20 @@ pub fn declarations(intrinsic: Intrinsic) -> &'static [&'static str] {
         Intrinsic::EnvVar => &["getenv", "strlen"],
         Intrinsic::OsErrorKind => &["__errno_location"],
         Intrinsic::ErrorKindOf | Intrinsic::Utf8ValidUpTo => &[],
+        // The `HashMap` table's calls are the map runtime's own, declared where
+        // they are emitted.
+        Intrinsic::MapNew
+        | Intrinsic::MapInsert
+        | Intrinsic::MapGet
+        | Intrinsic::MapGetMut
+        | Intrinsic::MapContains
+        | Intrinsic::MapRemove
+        | Intrinsic::MapLen
+        | Intrinsic::MapEntry
+        | Intrinsic::MapOrInsert
+        | Intrinsic::MapNext
+        | Intrinsic::MapKeyAt
+        | Intrinsic::MapValAt => &[],
     }
 }
 
@@ -96,6 +110,20 @@ pub fn emit(
         | Intrinsic::WriteString
         | Intrinsic::WriteStringDebug
         | Intrinsic::Exit => Err(format!("{intrinsic:?}, which is a `core::fmt` leaf and not a kernel call")),
+        // The map table's calls are `hashmap`'s, and the caller dispatches them
+        // there: no map operation is a kernel call.
+        Intrinsic::MapNew
+        | Intrinsic::MapInsert
+        | Intrinsic::MapGet
+        | Intrinsic::MapGetMut
+        | Intrinsic::MapContains
+        | Intrinsic::MapRemove
+        | Intrinsic::MapLen
+        | Intrinsic::MapEntry
+        | Intrinsic::MapOrInsert
+        | Intrinsic::MapNext
+        | Intrinsic::MapKeyAt
+        | Intrinsic::MapValAt => Err(format!("{intrinsic:?}, which is a map operation and not a kernel call")),
         Intrinsic::FsMetadata => {
             let (path, _) = c_path(item, args, 0, temps, ir)?;
             let out = pointer_arg(item, args, 1, temps, ir)?;

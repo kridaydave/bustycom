@@ -544,6 +544,10 @@ pub struct Session {
     /// the crate root before the std prelude. Its rows are the compiler's, not the
     /// program's, for the same reason the std prelude's are.
     pub core_file: Option<busty_span::FileId>,
+    /// Whether a body this run lowered calls the map runtime's table. The link
+    /// step compiles `hashmap_runtime.c` only for a program that names a map, so a
+    /// crate that never does pays no `cc` for it.
+    pub uses_map: bool,
     /// Bodies that went through the item pass.
     pub items_checked: u32,
     /// Objects the backend produced.
@@ -592,6 +596,7 @@ impl Session {
             stamps: PhaseStamps::from_env(),
             prelude_file: None,
             core_file: None,
+            uses_map: false,
             items_checked: 0,
             objects: 0,
             written: Vec::new(),
@@ -1168,6 +1173,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             if !busty_mir::borrow_check(&mut closure_mir, &mut s.diags) {
                 return finish(s, inv, input_path.as_deref());
             }
+            if mir_calls_map(&closure_mir) {
+                s.uses_map = true;
+            }
             closure_bodies.push((closure, closure_mir));
         }
         // Every instantiation this body asked for is a def of its own, and one whose
@@ -1194,6 +1202,9 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             let Some(body) = body_of.get(&callee).copied() else { continue };
             scheduled.insert(callee);
             work.push_back(Job { instance: callee, template: callee, body, args: Vec::new(), chain: Vec::new() });
+        }
+        if !s.uses_map && mir_calls_map(&mir) {
+            s.uses_map = true;
         }
         let item_instances = busty_mono::instantiate(&mir, &mut instances, Span::DUMMY);
         if position == 0 {
@@ -1383,7 +1394,22 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
             false => Path::new(&inv.out_dir).join(format!("lib{stem}.rlib")),
         });
         let result = match inv.crate_types.contains(&CrateType::Bin) {
-            true => s.linker.link(&objects, &out, inv),
+            true => {
+                // A program that names a map is linked against the table's
+                // runtime, compiled now by the same `cc` the link itself uses:
+                // there is no sysroot here to have shipped it.
+                let mut objects = objects;
+                if s.uses_map {
+                    match compile_map_runtime(inv) {
+                        Ok(runtime) => objects.push(runtime),
+                        Err(message) => {
+                            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                            return finish(s, inv, input_path.as_deref());
+                        }
+                    }
+                }
+                s.linker.link(&objects, &out, inv)
+            }
             false => s.linker.archive(&objects, &out),
         };
         if let Err(message) = result {
@@ -1394,6 +1420,48 @@ pub fn compile(inv: &Invocation, s: &mut Session) -> Status {
     }
 
     finish(s, inv, input_path.as_deref())
+}
+
+/// The map table's runtime, as it ships with this compiler: the source is
+/// compiled into the crate's own build directory, because the source tree a
+/// program is built in has no copy of it.
+const MAP_RUNTIME: &str = include_str!("hashmap_runtime.c");
+
+/// Whether a body's MIR calls the map runtime.
+fn mir_calls_map(mir: &busty_mir::MirBody) -> bool {
+    use busty_mir::{Callee, Rvalue, Statement};
+    mir.blocks.iter().any(|block| {
+        block.statements.iter().any(|statement| match statement {
+            Statement::Assign(_, Rvalue::Call { callee: Callee::Intrinsic(intrinsic), .. }) => intrinsic.is_map(),
+            _ => false,
+        })
+    })
+}
+
+/// Compile `hashmap_runtime.c` and answer the object the link wants.
+fn compile_map_runtime(inv: &Invocation) -> Result<Object, String> {
+    let cc = inv.codegen.linker.clone().unwrap_or_else(|| "cc".to_owned());
+    let dir = std::env::temp_dir().join(format!("busty-map-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let source = dir.join("hashmap_runtime.c");
+    let object = dir.join("hashmap_runtime.o");
+    std::fs::write(&source, MAP_RUNTIME).map_err(|e| format!("could not write {}: {e}", source.display()))?;
+    let output = std::process::Command::new(&cc)
+        .arg("-c")
+        .arg("-O2")
+        .arg("-fPIC")
+        .arg("-o")
+        .arg(&object)
+        .arg(&source)
+        .output()
+        .map_err(|e| format!("could not run {cc} to build the map runtime: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "the map runtime did not compile: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(Object { name: object.display().to_string(), bytes: Vec::new() })
 }
 
 fn out_path(inv: &Invocation, stem: &str) -> PathBuf {

@@ -920,9 +920,11 @@ pub enum ExprKind {
     /// read where it means something, by a `for` loop or an index.
     Range { start: Option<Box<ExprTree>>, end: Option<Box<ExprTree>>, inclusive: bool },
     /// `for pattern in iter { body }`. The pattern is a binding `i`/`mut i`, or
-    /// `_` for an element the body ignores.
+    /// `_` for an element the body ignores — or, over a `HashMap`, the pair
+    /// `(k, v)` both bindings of which are simple names.
     For {
         binding: Option<(String, Span, bool)>,
+        second: Option<(String, Span, bool)>,
         iter: Box<ExprTree>,
         body: BodyTree,
     },
@@ -2990,13 +2992,42 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     kind: ExprKind::Unsupported(format!("a labelled loop (`{written}: for … in …`)")),
                 };
             }
-            let binding = match &*for_loop.pat {
-                syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
-                    ident.ident.to_string(),
-                    lines.span_of(ident.ident.span(), file),
-                    ident.mutability.is_some(),
-                )),
-                syn::Pat::Wild(_) => None,
+            // `for (k, v) in &map`: a pair of plain names. Every other pattern is
+            // refused by name, and the pair is refused where the iterable is not a
+            // map.
+            let pair = |pat: &syn::Pat| -> Option<(String, Span, bool)> {
+                match pat {
+                    syn::Pat::Ident(ident) if ident.subpat.is_none() => Some((
+                        ident.ident.to_string(),
+                        lines.span_of(ident.ident.span(), file),
+                        ident.mutability.is_some(),
+                    )),
+                    _ => None,
+                }
+            };
+            let (binding, second) = match &*for_loop.pat {
+                syn::Pat::Ident(ident) if ident.subpat.is_none() => (
+                    Some((
+                        ident.ident.to_string(),
+                        lines.span_of(ident.ident.span(), file),
+                        ident.mutability.is_some(),
+                    )),
+                    None,
+                ),
+                syn::Pat::Tuple(tuple) if tuple.elems.len() == 2 => {
+                    match (pair(&tuple.elems[0]), pair(&tuple.elems[1])) {
+                        (Some(key), Some(value)) => (Some(key), Some(value)),
+                        _ => {
+                            return ExprTree {
+                                span,
+                                kind: ExprKind::Unsupported(
+                                    "a `for` loop over a pair whose elements are not both bindings".to_owned(),
+                                ),
+                            }
+                        }
+                    }
+                }
+                syn::Pat::Wild(_) => (None, None),
                 other => {
                     return ExprTree {
                         span,
@@ -3009,6 +3040,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
             };
             ExprKind::For {
                 binding,
+                second,
                 iter: Box::new(expr_tree(&for_loop.expr, lines, file)),
                 body: block_tree(&for_loop.body, lines, file),
             }
@@ -3761,8 +3793,9 @@ impl BuiltinExpansion {
                 end: end.as_ref().map(|bound| Box::new(self.expr(bound, diags, failed, depth))),
                 inclusive: *inclusive,
             }),
-            ExprKind::For { binding, iter, body } => keep(ExprKind::For {
+            ExprKind::For { binding, second, iter, body } => keep(ExprKind::For {
                 binding: binding.clone(),
+                second: second.clone(),
                 iter: Box::new(self.expr(iter, diags, failed, depth)),
                 body: self.block(body, diags, failed, depth),
             }),

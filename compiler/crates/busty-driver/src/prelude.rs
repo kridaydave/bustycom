@@ -440,6 +440,27 @@ pub mod std {
         }
     }
 
+    pub mod collections {
+        // The table is a runtime's (`hashmap_runtime.c`, beside this file): the
+        // type owns one block, and every method a program calls is the compiler's
+        // — `HashMap::new`, `insert`, `get`, `entry` — so no body here is reached.
+        // The fields exist so the type has a layout the backend can emit and the
+        // glue has an address to hand the runtime when the binding dies.
+        pub struct HashMap<K, V> {
+            p: __ptr<u8>,
+        }
+
+        // One probe's answer: the block, the key it was asked for, the slot the
+        // key is in or would be written to, and whether it is there already.
+        // `Entry` is what `entry` hands back and `or_insert` consumes.
+        pub struct Entry<K, V> {
+            map: __ptr<u8>,
+            key: K,
+            slot: usize,
+            found: bool,
+        }
+    }
+
     pub mod io {
         use crate::std::result::Result;
 

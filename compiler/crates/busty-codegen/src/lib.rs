@@ -52,6 +52,7 @@ use busty_span::Span;
 use busty_store::{AdtLayout, DefId, ElemTy, FloatTy, FnSig, IntTy, Intrinsic, Ty};
 use busty_syntax::{BinOp, UnOp};
 
+mod hashmap;
 mod os;
 
 /// One item's worth of work: the body, the instantiations it needs, and the
@@ -944,6 +945,17 @@ impl LlvmBackend {
             declares.push_str("declare ptr @realloc(ptr noundef, i64 noundef)\n");
             declares.push_str("declare void @free(ptr noundef)\n");
             declares.push_str("declare void @abort()\n");
+        }
+        // The map runtime's entry points, once, in every module whose body calls
+        // one. They are defined in `hashmap_runtime.c`, which the link step
+        // compiles beside the program.
+        if used_intrinsics.iter().copied().any(hashmap::is_map)
+            || glue_defs.iter().any(|def| hashmap::is_map_adt(item, *def))
+        {
+            for declaration in hashmap::DECLARATIONS {
+                declares.push_str(declaration);
+                declares.push('\n');
+            }
         }
         // One declaration per `Drop::drop` this crate has: its body is an ordinary
         // item's, and glue calls it as a function taking `&mut self`.
@@ -1893,6 +1905,12 @@ impl LlvmBackend {
                             ) => {
                                 os::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
+                            // The `HashMap` table's calls: the runtime is C, and
+                            // what the backend decides is each slot's width from
+                            // the instantiation's key and value types.
+                            Callee::Intrinsic(intrinsic) if hashmap::is_map(*intrinsic) => {
+                                hashmap::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                            }
                             Callee::Ptr(operand) => {
                                 let (pointer, _) = value_of(item, operand, &mut temps, &mut ir)?;
                                 let sig = match operand_ty(item, operand) {
@@ -2215,7 +2233,7 @@ fn size_of(item: &CodegenItem<'_>, ty: Ty) -> u64 {
         Ty::Float(busty_store::FloatTy::F32) => 4,
         Ty::Float(busty_store::FloatTy::F64) => 8,
         Ty::Ref { .. } | Ty::Ptr(_) | Ty::FnPtr(_) | Ty::FnItem(_) => 8,
-        Ty::Slice { .. } | Ty::Closure(_) => 16,
+        Ty::Slice { .. } | Ty::Closure(_) | Ty::Str => 16,
         Ty::Array { elem, len } => size_of(item, elem.ty()) * len,
         Ty::Adt(def) => match item.layout(def) {
             Some(layout) => {
@@ -2584,6 +2602,11 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
             if drop_method(item, def).is_some() {
                 return true;
             }
+            // A map owns the block its table lives in, so the end of the binding's
+            // scope releases it.
+            if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::HashMap) {
+                return true;
+            }
             match item.layout(def) {
                 Some(layout) => layout
                     .variants
@@ -2685,6 +2708,13 @@ fn emit_adt_glue(
             "  call void @{}(ptr noundef {pointer})\n",
             item_symbol(item.prefix, method)
         ));
+    }
+    // A map's glue frees the table: the block is the struct's one word, and the
+    // runtime takes it from there.
+    if item.builtin.iter().any(|row| row.def == def && row.kind == busty_store::BuiltinKind::HashMap) {
+        let block = temps.next();
+        ir.push_str(&format!("  %{block} = load ptr, ptr {pointer}\n"));
+        ir.push_str(&format!("  call void @busty_map_free(ptr noundef %{block})\n"));
     }
     if layout.is_zst() {
         return Ok(());
