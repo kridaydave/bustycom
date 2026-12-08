@@ -196,12 +196,17 @@ nothing.
   literals every open expansion wrote, so a call-site literal whose text matches one
   a transcriber wrote is refused as well — a second shape of the same over-refusal,
   and one no case can hold.
-- **A `let` whose binding is a pattern, written in a transcriber, is refused**
-  (`corpus/macros/pattern_binding_in_expansion.rs`): rustc renames the names such a
-  pattern binds, and this build renames only the names a transcriber binds with a
-  `let` of one name, a `fn` parameter or a closure parameter. A pattern's names
-  cannot be renamed without rewriting the pattern and every use of it, so the shape
-  is refused by name rather than allowed to capture a binding at the call site.
+- **A `let` whose binding is a pattern, written in a transcriber, binds def-site
+  names** (`corpus/macros/pattern_binding_in_expansion.rs`): rustc renames every
+  name such a pattern binds, and so does this build — the pattern is rewritten name
+  by name, the field a struct pattern names keeps its spelling (`P { x }` is
+  spelled `x: x__macro…`), and a name the call site passes through a metavariable
+  keeps the call site's. A name bound in a *`match` arm's* pattern is still refused
+  by name; rewriting it means rewriting the arm it belongs to. An inline argument a
+  transcriber writes — `println!("{x}")` — is still resolved by the name in the
+  literal's text, so a placeholder naming a binding this pass renamed is `E0425`;
+  write the argument out (`println!("{}", x)`) inside a transcriber until inline
+  arguments learn the same rewrite.
 - **A `let`-`else` whose pattern is irrefutable is accepted**, as rustc accepts it
   with a warning this build does not emit. An array pattern with a rest and `[..]`
   are irrefutable, and so is a variant pattern over an enum that has only that

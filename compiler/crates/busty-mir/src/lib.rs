@@ -2950,6 +2950,9 @@ impl Builder<'_> {
         let yes = self.temp(Ty::Bool);
         match pattern {
             TPat::Wild | TPat::Bind(_) => return None,
+            // A shape with one variant — a struct, or an enum that has only the
+            // one — has nothing to tell apart, so there is no test.
+            TPat::Variant { tagged: false, .. } => return None,
             TPat::Variant { variant, .. } => {
                 let tag = self.temp(Ty::Int(IntTy::I32));
                 self.assign(tag, Rvalue::Discriminant(place.clone()));

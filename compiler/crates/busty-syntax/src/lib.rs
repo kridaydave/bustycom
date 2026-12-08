@@ -1188,6 +1188,10 @@ pub enum PatTree {
     /// element patterns in source order and `rest` is the index the `..` stands
     /// at, which is the number of elements bound before it.
     Slice { elems: Vec<PatTree>, rest: Option<usize>, span: Span },
+    /// `P { x, y: only, .. }`: a named-field struct or struct-variant pattern.
+    /// `as_written` keeps the path's spelling for the diagnostic; `rest` says the
+    /// pattern ended with `..`, so the fields it does not name are left alone.
+    Struct { path: Vec<String>, path_span: Span, fields: Vec<(String, PatTree)>, rest: bool },
     /// A pattern this layer does not implement, named, with the span it is at: a
     /// refusal has to point at the pattern a reader can see.
     Unsupported { what: String, span: Span },
@@ -3633,6 +3637,23 @@ fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
             }
             PatTree::Slice { elems, rest, span: lines.span_of(slice.span(), file) }
         }
+        // `P { x, y: only, .. }`: a named-field struct or struct variant.
+        syn::Pat::Struct(structure) => PatTree::Struct {
+            path: path_segments(&structure.path),
+            path_span: lines.span_of(structure.path.span(), file),
+            fields: structure
+                .fields
+                .iter()
+                .map(|field| {
+                    let member = match &field.member {
+                        syn::Member::Named(name) => name.to_string(),
+                        syn::Member::Unnamed(index) => index.index.to_string(),
+                    };
+                    (member, pat_tree(&field.pat, lines, file))
+                })
+                .collect(),
+            rest: structure.rest.is_some(),
+        },
         // `rest @ …`: a binding of part of a pattern, which this build cannot bind.
         syn::Pat::Ident(ident) if ident.subpat.is_some() => PatTree::Unsupported {
             what: format!("a binding of part of a pattern (`{}`)", quote::quote!(#ident)),
@@ -4446,6 +4467,15 @@ impl BuiltinExpansion {
                 elems: elems.iter().map(|elem| self.pattern(elem, diags, failed, depth)).collect(),
                 rest: *rest,
                 span: *span,
+            },
+            PatTree::Struct { path, path_span, fields, rest } => PatTree::Struct {
+                path: path.clone(),
+                path_span: *path_span,
+                fields: fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), self.pattern(field, diags, failed, depth)))
+                    .collect(),
+                rest: *rest,
             },
             other => other.clone(),
         }

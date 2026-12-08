@@ -340,6 +340,12 @@ impl Code {
     pub const DUPLICATE_FIELD_DECL: Code = Code("E0124");
     /// A pattern that gives the wrong number of fields for the variant it names.
     pub const PATTERN_FIELD_COUNT: Code = Code("E0023");
+    /// A struct pattern that names a field the shape does not have.
+    pub const PATTERN_UNKNOWN_FIELD: Code = Code("E0026");
+    /// A struct pattern that names one field twice.
+    pub const PATTERN_DUPLICATE_FIELD: Code = Code("E0025");
+    /// A struct pattern that leaves a field out without a `..`.
+    pub const PATTERN_MISSING_FIELD: Code = Code("E0027");
     /// A unit pattern (`E::A`) naming a variant that carries fields.
     pub const PATTERN_MISSING_ARGS: Code = Code("E0532");
     /// A binding named the same as a variant of the type being matched, which
