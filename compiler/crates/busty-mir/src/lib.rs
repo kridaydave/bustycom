@@ -72,6 +72,13 @@ pub enum Statement {
     Assign(Local, Rvalue),
     /// A write through one or more projections (`p.x = v`, `self.n = v`).
     Store { place: Place, value: Operand },
+    /// Run the place's drop glue: the type's `Drop::drop`, its fields', and the
+    /// `free` a `Box` owns. A type with no glue compiles to nothing, so this
+    /// statement is always safe to emit and never needs the type's layout here.
+    Drop(Place),
+    /// Release a box's allocation without running the pointee's glue: the value
+    /// was moved out of it (`let p = *b;`) and a new binding owns it.
+    FreeBox(Place),
     /// A write through an index (`a[i] = v`), bounds-checked the way a read is.
     StoreIndex { base: Place, index: Operand, value: Operand },
     /// `v.push(x)`: the value goes at the length, and the buffer is grown first
@@ -119,6 +126,9 @@ pub enum Rvalue {
     ClosureFnPtr(Operand),
     /// The `i32` tag of an enum value.
     Discriminant(Place),
+    /// `Box::new(value)`: one allocation sized for the value, holding a copy of
+    /// it. The result is the address, which is what a [`Ty::Box`] local holds.
+    Heap(Operand),
     /// `[a, b, c]`: the elements, in order.
     ArrayLiteral(Vec<Operand>),
     /// `[value; len]`: one value repeated.
@@ -268,6 +278,8 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
         current: 0,
         open: true,
         loops: Vec::new(),
+        scopes: vec![Scope { locals: checked.params.iter().map(|local| Local(*local)).collect() }],
+        flags: vec![None; checked.locals.len()],
         drops: checked
             .locals
             .iter()
@@ -276,8 +288,19 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             .map(|(index, _)| Local(index as u32))
             .collect(),
     };
-    let value = builder.lower_block(&checked.block, None).ok().flatten();
+    for index in 0..checked.params.len() {
+        let local = Local(checked.params[index]);
+        if let Some(ty) = builder.mir.locals.get(local.0 as usize).copied() {
+            if owns_something(ty) {
+                builder.set_flag(local, true);
+            }
+        }
+    }
+    let value = builder.lower_scoped_block(&checked.block, None, false).ok().flatten();
     if builder.open {
+        // The end of the body: its locals and then its parameters go, in one
+        // reverse-declaration walk.
+        builder.drop_down_to(0);
         // A body whose type is `!` never returns: `fn f() -> i32 { loop {} }`
         // ends in an unreachable terminator rather than returning a value it does
         // not have.
@@ -315,6 +338,21 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
 struct LoopTarget {
     head: Bb,
     exit: Bb,
+    /// The scope depth at the loop's own block: what a `break` or `continue`
+    /// leaves behind is every scope opened inside it.
+    depth: usize,
+}
+
+/// Whether a value of this type owns something a drop has to release. Codegen
+/// decides the same question exactly, from the layouts; this is the coarse test
+/// that puts a `Drop` where one might be needed.
+fn owns_something(ty: Ty) -> bool {
+    matches!(ty, Ty::Box(_) | Ty::Adt(_) | Ty::Array { .. })
+}
+
+/// One lexical scope's locals.
+struct Scope {
+    locals: Vec<Local>,
 }
 
 struct Builder<'a> {
@@ -324,10 +362,23 @@ struct Builder<'a> {
     current: Bb,
     open: bool,
     loops: Vec<LoopTarget>,
+    /// The locals each open block declares, outermost first. A block's locals are
+    /// dropped when it ends, innermost and reverse declaration order, which is the
+    /// order rustc drops them in. A drop is emitted at the code point that reaches
+    /// it, so an early exit drops what it leaves behind and the block it left
+    /// keeps lowering into a block nothing branches to.
+    scopes: Vec<Scope>,
+    /// One `bool` local per droppable binding: whether it still holds a value.
+    /// rustc calls this a drop flag. It is a runtime value, so a move on one path
+    /// and a kept value on another are each right where they happen — the flag is
+    /// false on the path that moved, true on the path that did not. A local with
+    /// no flag owns nothing that has to ask.
+    flags: Vec<Option<Local>>,
     /// The body's live vectors, in declaration order: a `return` from anywhere in
     /// the body frees each of them before the frame goes. A vector whose value was
-    /// handed to something else is not here — this build has no drop flags, so a
-    /// binding moved on one path is left to its new owner on every path.
+    /// handed to something else is not here. Vectors carry no drop flag: the flag
+    /// path covers box, aggregate and array locals, and a vector freed by both
+    /// would be freed twice.
     drops: Vec<Local>,
 }
 
@@ -486,6 +537,16 @@ impl Builder<'_> {
     /// Lower a block, writing its value into `dest` when it has one. The returned
     /// operand is the block's own value, for a body's tail.
     fn lower_block(&mut self, block: &TBlock, dest: Option<Local>) -> Result<Option<Operand>, ()> {
+        self.lower_scoped_block(block, dest, true)
+    }
+
+    /// One block. `own_scope` is false for a function's body, whose locals share
+    /// the scope its parameters were declared in: rustc drops them first, then the
+    /// parameters, in one reverse-declaration walk.
+    fn lower_scoped_block(&mut self, block: &TBlock, dest: Option<Local>, own_scope: bool) -> Result<Option<Operand>, ()> {
+        if own_scope {
+            self.scopes.push(Scope { locals: Vec::new() });
+        }
         for stmt in &block.stmts {
             if !self.open {
                 // A diverging statement ends its block; the statements after it go
@@ -501,10 +562,25 @@ impl Builder<'_> {
                     } else {
                         let value = self.lower_expr(init)?;
                         self.assign(Local(*local), Rvalue::Use(value));
+                        if owns_something(init.ty) {
+                            self.set_flag(Local(*local), true);
+                        }
+                    }
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.locals.push(Local(*local));
                     }
                 }
                 TStmt::Expr(expr) => {
-                    self.lower_expr(expr)?;
+                    let value = self.lower_expr(expr)?;
+                    // A value in statement position is a temporary, and a
+                    // temporary of a type that owns something is dropped at the
+                    // end of its statement: `Box::new(p);` frees the allocation
+                    // before the next statement runs.
+                    if owns_something(expr.ty) {
+                        let temp = self.temp(expr.ty);
+                        self.assign(temp, Rvalue::Use(value));
+                        self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                    }
                 }
             }
         }
@@ -521,7 +597,82 @@ impl Builder<'_> {
         if let (Some(dest), Some(value)) = (dest, value) {
             self.assign(dest, Rvalue::Use(value));
         }
+        if own_scope {
+            self.drop_scope();
+        }
         Ok(value)
+    }
+
+    /// The end of a scope: every local it declared that still owns its value is
+    /// dropped, newest first.
+    fn drop_scope(&mut self) {
+        let Some(scope) = self.scopes.pop() else { return };
+        for local in scope.locals.into_iter().rev() {
+            self.drop_local(local);
+        }
+    }
+
+    /// The drop flag of one binding, created on first use: a `bool` local that
+    /// starts out false, so a value is only dropped after it has been stored.
+    fn flag_of(&mut self, local: Local) -> Local {
+        if let Some(flag) = self.flags.get(local.0 as usize).copied().flatten() {
+            return flag;
+        }
+        let flag = self.temp(Ty::Bool);
+        if let Some(slot) = self.flags.get_mut(local.0 as usize) {
+            *slot = Some(flag);
+        }
+        flag
+    }
+
+    /// Set a binding's flag: true when it holds a value, false when it gave one
+    /// away.
+    fn set_flag(&mut self, local: Local, held: bool) {
+        let flag = self.flag_of(local);
+        self.assign(flag, Rvalue::Use(Operand::Bool(held)));
+    }
+
+    /// Drop a place only when its flag says it still holds something: the runtime
+    /// form of "the value may have moved on a path that reached here".
+    fn drop_if_held(&mut self, place: Place, flag: Local) {
+        if !self.open {
+            return;
+        }
+        let drop_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(flag), then_bb: drop_bb, else_bb: join_bb });
+        self.switch_to(drop_bb);
+        self.emit(Statement::Drop(place));
+        // The value is gone now: a later drop on the same path must not run again.
+        self.assign(flag, Rvalue::Use(Operand::Bool(false)));
+        self.terminate(Terminator::Goto(join_bb));
+        self.switch_to(join_bb);
+    }
+
+    /// Drop one local's value unless its flag says it moved out, and unless its
+    /// type owns nothing. Codegen turns a `Drop` of a type with no glue into
+    /// nothing, so the statement only needs the coarse test.
+    fn drop_local(&mut self, local: Local) {
+        let Some(ty) = self.mir.locals.get(local.0 as usize).copied() else { return };
+        if !owns_something(ty) {
+            return;
+        }
+        let flag = self.flag_of(local);
+        self.drop_if_held(Place { local, projections: Vec::new() }, flag);
+    }
+
+    /// What an early exit leaves behind: every scope opened inside the loop (for
+    /// a `break`/`continue`) or the whole function (for a `return`). The scopes
+    /// stay on the stack — the blocks lexically inside them keep lowering — and
+    /// their drops are emitted here, at the exit.
+    fn drop_down_to(&mut self, depth: usize) {
+        for index in (depth..self.scopes.len()).rev() {
+            let Some(scope) = self.scopes.get(index) else { continue };
+            let locals = scope.locals.clone();
+            for local in locals.into_iter().rev() {
+                self.drop_local(local);
+            }
+        }
     }
 
     /// One checked place as a MIR place.
@@ -542,15 +693,19 @@ impl Builder<'_> {
     /// The local a receiver is borrowed from: the place the receiver expression
     /// names, or a temporary holding its value. A `&mut self` method that writes
     /// through its receiver must be given the *place*, not a copy of it.
-    fn receiver_place(&mut self, expr: &TExpr) -> Result<Place, ()> {
+    /// A receiver as a place. The second value is a temporary this call owns
+    /// when the receiver was not a place at all: `N { .. }.get()` materialises the
+    /// value, and its glue belongs to the statement, not to the callee that only
+    /// borrowed it.
+    fn receiver_place(&mut self, expr: &TExpr) -> Result<(Place, Option<Local>), ()> {
         match &expr.kind {
-            TExprKind::Local(local) => Ok(Place { local: Local(*local), projections: Vec::new() }),
-            TExprKind::Read { place } => Ok(self.place(place)),
+            TExprKind::Local(local) => Ok((Place { local: Local(*local), projections: Vec::new() }, None)),
+            TExprKind::Read { place } => Ok((self.place(place), None)),
             _ => {
                 let value = self.lower_expr(expr)?;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Use(value));
-                Ok(Place { local: temp, projections: Vec::new() })
+                Ok((Place { local: temp, projections: Vec::new() }, Some(temp)))
             }
         }
     }
@@ -582,12 +737,14 @@ impl Builder<'_> {
             TExprKind::Try { operand, ok, err } => self.lower_try(expr, operand, *ok, *err),
             TExprKind::Float(value) => Ok(Operand::Float(*value, expr.ty)),
             TExprKind::Bool(value) => Ok(Operand::Bool(*value)),
-            TExprKind::Str(text) => {
-                let index = self.mir.literals.len() as u32;
-                self.mir.literals.push(text.clone());
-                let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::StrLit { index, len: text.len() as u64 });
-                Ok(Operand::Copy(temp))
+            TExprKind::Local(local) => {
+                // A whole-value use is a move: the checker has already refused a
+                // second use, and the value's new owner is the one that drops it.
+                // A type that owns nothing has no flag and nothing to clear.
+                if owns_something(expr.ty) {
+                    self.set_flag(Local(*local), false);
+                }
+                Ok(Operand::Copy(Local(*local)))
             }
             // A `char` is its scalar value, which codegen prints as an `i32`.
             TExprKind::Char(value) => Ok(Operand::Int(*value as i128, expr.ty)),
@@ -657,11 +814,40 @@ impl Builder<'_> {
             TExprKind::Assign { place, value } => {
                 let value = self.lower_expr(value)?;
                 let place = self.place(place);
+                // `x = new` drops what `x` held before it writes: the binding is
+                // the value's owner until the store, unless it was moved out.
+                let target = place.local;
+                // The value the place already holds is dropped before it is
+                // overwritten, whether the place is a whole local or a field of
+                // one: `p.first = x` releases the old `p.first`. A type with no
+                // glue lowers to nothing in codegen. A binding that was moved out
+                // of holds nothing: its new owner drops it, and freeing it here
+                // as well is a double free (`let q = *b; b = Box::new(..);`).
+                let place_has_no_projections = place.projections.is_empty();
+                let target_owns = self
+                    .mir
+                    .locals
+                    .get(target.0 as usize)
+                    .copied()
+                    .is_some_and(owns_something);
+                match place_has_no_projections && target_owns {
+                    true => {
+                        let flag = self.flag_of(target);
+                        self.drop_if_held(place.clone(), flag);
+                    }
+                    // A field write releases the field's old value; a field is not
+                    // a binding and carries no flag.
+                    false => self.emit(Statement::Drop(place.clone())),
+                }
                 match place.projections.is_empty() {
                     // The local's own type, not the expression's: an assignment's
                     // value is a copy of what was stored.
-                    true => self.assign(place.local, Rvalue::Use(value)),
+                    true => self.assign(target, Rvalue::Use(value)),
                     false => self.emit(Statement::Store { place, value }),
+                }
+                // A store puts a value back into a binding that was moved out of.
+                if place_has_no_projections && target_owns {
+                    self.set_flag(target, true);
                 }
                 Ok(Operand::Unit)
             }
@@ -686,13 +872,13 @@ impl Builder<'_> {
                 Ok(Operand::Unit)
             }
             TExprKind::Capacity(inner) => {
-                let place = self.receiver_place(inner)?;
+                let place = self.receiver_place(inner)?.0;
                 let temp = self.temp(Ty::Int(IntTy::Usize));
                 self.assign(temp, Rvalue::Capacity(place));
                 Ok(Operand::Copy(temp))
             }
             TExprKind::VecPop(inner) => {
-                let place = self.receiver_place(inner)?;
+                let place = self.receiver_place(inner)?.0;
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Pop(place));
                 Ok(Operand::Copy(temp))
@@ -802,6 +988,16 @@ impl Builder<'_> {
                 projections.push(Projection::Field(*index));
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::Read(Place { local: temp, projections }));
+                // The base was a temporary: whatever it still owns (its other
+                // fields, or the allocation a box points at) is released here,
+                // where the base's value is consumed. rustc keeps the base alive
+                // to the end of the enclosing statement, which needs a drop flag
+                // per temporary on every path through it — liveness this MIR does
+                // not have — so the release is sited at the read and the order is
+                // named in the README's divergence list.
+                if owns_something(base.ty) {
+                    self.emit(Statement::Drop(Place { local: temp, projections: Vec::new() }));
+                }
                 Ok(Operand::Copy(dest))
             }
             TExprKind::Some(value) => {
@@ -871,6 +1067,27 @@ impl Builder<'_> {
                     Ok(Operand::Copy(temp))
                 }
             },
+            // The value moves out of the box: the new binding owns it, and the
+            // allocation is released without the pointee's glue.
+            TExprKind::BoxTake { place } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Read(self.place(place)));
+                let mut box_place = self.place(place);
+                box_place.projections.pop();
+                let box_local = box_place.local.0 as usize;
+                self.emit(Statement::FreeBox(box_place));
+                // The box is released here, so the scope end must not drop it.
+                self.set_flag(Local(box_local as u32), false);
+                Ok(Operand::Copy(temp))
+            }
+            // `Box::new(value)`: one allocation holding a copy of the value, and
+            // the address of it is what the box is.
+            TExprKind::BoxNew(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Heap(value));
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::CallValue { callee, args } => {
                 let callee_ty = callee.ty;
                 let mut operands = Vec::with_capacity(args.len());
@@ -898,20 +1115,33 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::MethodCall { callee, receiver, autoref, args, .. } => {
+                let mut borrowed_temp: Option<Local> = None;
+                let borrowed_ty = receiver.ty;
                 let receiver = match autoref {
                     // The method takes a reference: borrow the receiver's own
                     // place, so a `&mut self` method writes through the caller's
                     // value and not through a copy of it.
                     Some(_) => {
-                        let place = self.receiver_place(receiver)?;
+                        let (mut place, owned) = self.receiver_place(receiver)?;
                         let referent = match receiver.ty {
                             Ty::Adt(def) => def,
                             Ty::Ref { def, .. } => def,
+                            // A method reached through a box borrows the value on
+                            // the heap: the receiver place walks the box's address
+                            // before it is borrowed.
+                            Ty::Box(id) => match self.store.pointee_of(id) {
+                                Some(Ty::Adt(def)) => {
+                                    place.projections.push(Projection::Deref);
+                                    def
+                                }
+                                _ => return Err(()),
+                            },
                             _ => return Err(()),
                         };
                         let ty = Ty::Ref { def: referent, mutable: autoref.unwrap_or(false) };
                         let temp = self.temp(ty);
                         self.assign(temp, Rvalue::Borrow(place));
+                        borrowed_temp = owned;
                         Operand::Copy(temp)
                     }
                     None => self.lower_expr(receiver)?,
@@ -925,6 +1155,13 @@ impl Builder<'_> {
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
+                // The callee borrowed a receiver it does not own: the value and the
+                // allocation behind it are this statement's to release.
+                if let Some(local) = borrowed_temp {
+                    if owns_something(borrowed_ty) {
+                        self.emit(Statement::Drop(Place { local, projections: Vec::new() }));
+                    }
+                }
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Match { scrutinee, arms } => self.lower_match(expr, scrutinee, arms),
@@ -1002,7 +1239,7 @@ impl Builder<'_> {
                 let cond = self.lower_expr(cond)?;
                 self.terminate(Terminator::Switch { cond, then_bb: body_bb, else_bb: exit });
                 self.switch_to(body_bb);
-                self.loops.push(LoopTarget { head, exit });
+                self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
@@ -1016,7 +1253,7 @@ impl Builder<'_> {
                 let exit = self.new_block();
                 self.terminate(Terminator::Goto(head));
                 self.switch_to(head);
-                self.loops.push(LoopTarget { head, exit });
+                self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
                 self.lower_block(body, None)?;
                 self.loops.pop();
                 if self.open {
@@ -1043,19 +1280,28 @@ impl Builder<'_> {
                         None => Some(self.lower_expr(value)?),
                     },
                 };
+                // A returned value is moved out, not dropped: it belongs to the
+                // caller now. Everything else in the function is dropped here.
+                self.drop_down_to(0);
                 self.terminate(Terminator::Return(value));
                 Ok(Operand::Unit)
             }
             TExprKind::Break => {
-                match self.loops.last() {
-                    Some(target) => self.terminate(Terminator::Goto(target.exit)),
+                match self.loops.last().map(|target| (target.depth, target.exit)) {
+                    Some((depth, exit)) => {
+                        self.drop_down_to(depth);
+                        self.terminate(Terminator::Goto(exit));
+                    }
                     None => self.terminate(Terminator::Unreachable),
                 }
                 Ok(Operand::Unit)
             }
             TExprKind::Continue => {
-                match self.loops.last() {
-                    Some(target) => self.terminate(Terminator::Goto(target.head)),
+                match self.loops.last().map(|target| (target.depth, target.head)) {
+                    Some((depth, head)) => {
+                        self.drop_down_to(depth);
+                        self.terminate(Terminator::Goto(head));
+                    }
                     None => self.terminate(Terminator::Unreachable),
                 }
                 Ok(Operand::Unit)
@@ -1096,7 +1342,7 @@ impl Builder<'_> {
         // The binding is this turn's value, not the counter: `i = 100` in the body
         // writes the binding, as rustc's does.
         self.assign(Local(var), Rvalue::Use(Operand::Copy(counter)));
-        self.loops.push(LoopTarget { head: step, exit });
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -1242,7 +1488,7 @@ impl Builder<'_> {
         self.assign(finished, Rvalue::Binary(BinOp::Eq, Operand::Copy(status), Operand::Int(0, Ty::Int(IntTy::I32))));
         self.terminate(Terminator::Switch { cond: Operand::Copy(finished), then_bb: exit, else_bb: failed_bb });
 
-        self.loops.push(LoopTarget { head, exit });
+        self.loops.push(LoopTarget { head, exit, depth: self.scopes.len() });
 
         // One entry: `Ok(entry)`, then the body, then the next turn.
         self.switch_to(some_bb);
@@ -1259,7 +1505,7 @@ impl Builder<'_> {
         // `continue` from that turn leaves the loop rather than going back to the
         // head, where the same failure would be read again and again.
         self.loops.pop();
-        self.loops.push(LoopTarget { head: exit, exit });
+        self.loops.push(LoopTarget { head: exit, exit, depth: self.scopes.len() });
 
         self.switch_to(failed_bb);
         let kind = self.temp(Ty::Int(IntTy::U8));
@@ -1494,7 +1740,7 @@ impl Builder<'_> {
         };
         self.assign(element, value);
         self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
-        self.loops.push(LoopTarget { head: step, exit });
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         if self.open {
@@ -1538,7 +1784,7 @@ impl Builder<'_> {
         let element = self.temp(self.mir.locals.get(var as usize).copied().unwrap_or(Ty::Unit));
         self.assign(element, Rvalue::Index { base: vec_place.clone(), index: Operand::Copy(index) });
         self.assign(Local(var), Rvalue::Use(Operand::Copy(element)));
-        self.loops.push(LoopTarget { head: step, exit });
+        self.loops.push(LoopTarget { head: step, exit, depth: self.scopes.len() });
         self.lower_block(body, None)?;
         self.loops.pop();
         self.drops.pop();
@@ -1637,9 +1883,18 @@ impl Builder<'_> {
 
         for (arm, block) in arms.iter().zip(arm_blocks.iter().copied()) {
             self.switch_to(block);
+            // An arm's bindings are locals of the arm: a payload it binds and does
+            // not move out of is dropped where the arm ends, exactly as rustc has
+            // it (`Slot::Full(n) => …` drops `n`).
+            self.scopes.push(Scope { locals: Vec::new() });
+            let mut bound: Vec<Local> = Vec::new();
             match &arm.pattern {
                 TPat::Bind(local) => {
                     self.assign(Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
+                    if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
+                        self.set_flag(Local(*local), true);
+                    }
+                    bound.push(Local(*local));
                 }
                 TPat::Variant { bindings, .. } => {
                     for (index, local) in bindings {
@@ -1647,13 +1902,23 @@ impl Builder<'_> {
                         projections.push(Projection::Field(*index));
                         let place = Place { local: scrutinee_local, projections };
                         self.assign(Local(*local), Rvalue::Read(place));
+                        if owns_something(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit)) {
+                            self.set_flag(Local(*local), true);
+                        }
+                        bound.push(Local(*local));
                     }
                 }
                 TPat::Wild | TPat::Int { .. } | TPat::Bool(_) => {}
             }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.locals.extend(bound);
+            }
             let value = self.lower_expr(&arm.body)?;
             if self.open {
                 self.assign(dest, Rvalue::Use(value));
+            }
+            self.drop_scope();
+            if self.open {
                 self.terminate(Terminator::Goto(join));
             }
         }
@@ -1761,7 +2026,9 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::Aggregate { fields, .. } => {
                             read.extend(fields.iter().filter_map(operand_local))
                         }
-                        Rvalue::ClosureFnPtr(operand) => read.extend(operand_local(operand)),
+                        Rvalue::ClosureFnPtr(operand) | Rvalue::Heap(operand) => {
+                            read.extend(operand_local(operand))
+                        }
                         Rvalue::MakeStr(place) => read.push(place.local),
                         Rvalue::StrLit { .. } => {}
                         Rvalue::VecNew { .. } => {}
@@ -1774,6 +2041,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                     read.push(place.local);
                     read.extend(operand_local(value));
                 }
+                Statement::Drop(place) | Statement::FreeBox(place) => read.push(place.local),
                 Statement::StoreIndex { base, index, value } => {
                     read.push(base.local);
                     read.extend(operand_local(index));

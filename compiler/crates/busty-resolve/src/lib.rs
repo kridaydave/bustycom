@@ -41,7 +41,7 @@ use std::collections::HashMap;
 
 use busty_diag::{Code, Diags};
 use busty_meta::MetaIndex;
-use busty_span::{Footprint, Span};
+use busty_span::{FileId, Footprint, Span};
 use busty_store::{
     def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, ElemTy, FieldDef, FieldVis, FnSig, ImplRow,
     Store, StrId, Ty,
@@ -228,6 +228,11 @@ pub struct TraitDef {
     pub name: String,
     pub methods: Vec<TraitMethod>,
     pub consts: Vec<(String, Ty, Span)>,
+    /// Whether this is one of the language's own traits (`Drop`, `Deref`,
+    /// `DerefMut`) rather than one the crate declares. A user `trait Drop` shadows
+    /// the prelude's name and is not the lang item, exactly as rustc reads it, so
+    /// the glue lookup and the deref lookup need the difference.
+    pub prelude: bool,
 }
 
 /// One `impl` block's header: the type it is for (a template), the trait it
@@ -239,6 +244,17 @@ pub struct ImplHeader {
     pub trait_def: Option<DefId>,
     pub self_ty: Ty,
     pub span: Span,
+}
+
+/// One `impl Deref for T` (or `DerefMut`): what `T` dereferences to and the
+/// method that produces the reference.
+#[derive(Clone, Debug)]
+pub struct DerefImpl {
+    pub self_ty: Ty,
+    pub target: Ty,
+    pub method: DefId,
+    /// `true` for `DerefMut`, `false` for `Deref`.
+    pub mutable: bool,
 }
 
 /// A constant's value. Only what a constant initialiser of this layer can be.
@@ -364,6 +380,14 @@ pub struct Resolution {
     pub methods: Vec<Method>,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplHeader>,
+    /// Every `Deref`/`DerefMut` impl: the type it is for, the `Target` it names
+    /// and the method that produces the reference. Method lookup walks one of
+    /// these when the receiver's own type has no such method, which is the
+    /// coercion `Box` and user types share.
+    pub derefs: Vec<DerefImpl>,
+    /// Every `Drop` impl: the type's head def and the `drop` method body glue
+    /// calls. Keyed by the template, since a generic type's glue is one body.
+    pub drops: Vec<(DefId, DefId)>,
     pub consts: Vec<ConstDef>,
     /// Every module-level `const` and `static`, keyed by def.
     pub values: Vec<ValueItem>,
@@ -856,6 +880,25 @@ impl Resolution {
 
     pub fn trait_of(&self, def: DefId) -> Option<&TraitDef> {
         self.traits.iter().find(|trait_def| trait_def.def == def)
+    }
+
+    /// The impl of one of the two dereference traits for this type: `mutable`
+    /// picks `DerefMut` over `Deref`.
+    pub fn deref_impl(&self, ty: Ty, mutable: bool) -> Option<&DerefImpl> {
+        let head = self.head(ty);
+        self.derefs
+            .iter()
+            .find(|row| row.mutable == mutable && self.head(row.self_ty) == head)
+    }
+
+    /// The `drop` method a type's glue runs, if it implements `Drop`.
+    pub fn drop_method(&self, ty: Ty) -> Option<DefId> {
+        let Ty::Adt(def) = ty else { return None };
+        let head = match self.head(ty) {
+            Ty::Adt(head) => head,
+            _ => def,
+        };
+        self.drops.iter().find(|(id, _)| *id == head).map(|(_, method)| *method)
     }
 
     pub fn trait_name(&self, store: &Store, def: DefId) -> String {
@@ -1688,7 +1731,7 @@ fn register_items<'a>(
                     // resolved, because a bound names it: its items are filled in
                     // once every type it names exists.
                     register_type_name(store, res, module, *def, &t.name, &Vis::Public, item.span, diags);
-                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new() });
+                    res.traits.push(TraitDef { def: *def, name: t.name.clone(), methods: Vec::new(), consts: Vec::new(), prelude: false });
                     pending.push((*def, PendingItem::Trait(t), module));
                 }
             }
@@ -2691,6 +2734,8 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
         methods: Vec::new(),
         traits: Vec::new(),
         impls: Vec::new(),
+        derefs: Vec::new(),
+        drops: Vec::new(),
         consts: Vec::new(),
         values: Vec::new(),
         places: Vec::new(),
@@ -2907,7 +2952,7 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for name in external {
         let interned = store.intern_str(&name);
         let def = store.add_def(DefRow { span_lo: 0, file: busty_span::FileId(0), name: interned, kind: def_kind::OTHER, sig: 0, parent: 0 });
-        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new() });
+        res.traits.push(TraitDef { def, name: name.clone(), methods: Vec::new(), consts: Vec::new(), prelude: false });
     }
 
     // 6. The impls: each one's self type, the defs lowering wrote for its methods,
@@ -2915,6 +2960,27 @@ pub fn register(store: &mut Store, files: &[ParsedFile], externs: &Externs, diag
     for (impl_def, tree, span) in impls {
         let module = res.module_of(impl_def);
         register_impl(store, &mut res, module, impl_def, tree, span, diags);
+    }
+
+    // `DerefMut` promises `Deref` as a supertrait: an impl of the mutable
+    // dereference with no immutable one beside it is rustc's E0277. It is checked
+    // here, after every impl is registered, so the two may be written in either
+    // order.
+    for row in res.derefs.clone() {
+        if !row.mutable {
+            continue;
+        }
+        let head = res.head(row.self_ty);
+        if !res.derefs.iter().any(|other| !other.mutable && res.head(other.self_ty) == head) {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                Span::DUMMY,
+                format!(
+                    "the trait bound `{}: Deref` is not satisfied: `DerefMut` requires `Deref`",
+                    res.ty_name(row.self_ty)
+                ),
+            );
+        }
     }
 
     // Coherence, now that every impl exists. It cannot run inside `register_impl`:
@@ -3279,6 +3345,48 @@ fn ty_of(
                     None
                 }
             }
+        }
+        // `Box<T>`: one heap address owning a `T`. It is a type of the language
+        // rather than of a prelude module, so the name is recognised here before a
+        // declaration lookup can miss it.
+        TySrc::App { name, args } if name == "Box" => {
+            match args.len() {
+                1 => {}
+                found => {
+                    diags.error(
+                        Code::GENERIC_ARGS,
+                        span,
+                        format!("wrong number of generic arguments for `Box`: expected 1, found {found}"),
+                    );
+                    return None;
+                }
+            }
+            let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
+                return None;
+            };
+            let pointee = match pointee {
+                // Monomorphisation substitutes a parameter in a signature; a
+                // pointee row is a type the substitution rewrites, and this build
+                // has not learned that rewrite yet, so a box of a generic is
+                // refused by name rather than mis-lowered.
+                Ty::Param(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. } => {
+                    refusal(diags, span, "a `Box` whose pointee is a generic argument (`Box<T>`)");
+                    return None;
+                }
+                // There is no storage for a pointer to nothing: `Box<()>` would
+                // allocate zero bytes and deref to a value that has no bytes, and so
+                // would a box of a zero-sized struct.
+                Ty::Unit => {
+                    refusal(diags, span, "a `Box` of `()`");
+                    return None;
+                }
+                Ty::Adt(def) if res.layout(def).is_some_and(|layout| layout.is_zst()) => {
+                    refusal(diags, span, "a `Box` of a zero-sized type");
+                    return None;
+                }
+                other => other,
+            };
+            Some(store.intern_box(pointee))
         }
         TySrc::App { name, args } => {
             if scope.params.iter().any(|param| &param.name == name) {
@@ -3877,13 +3985,15 @@ fn signature_of(
         params.push(ty);
     }
     let ret = ty_of(store, res, module, &f.ret, scope, &format!("the return type of `{}`", f.name), f.name_span, diags)?;
-    if matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) || matches!(ret, Ty::Slice { .. }) {
+    let ref_return = matches!(ret, Ty::Ref { .. } | Ty::ParamRef { .. }) && !matches!(receiver, Some(Ty::Ref { .. }));
+    if ref_return || matches!(ret, Ty::Slice { .. }) {
         // A function returning a reference is a lifetime-annotated program, and
         // this build checks none: a `&local` returned from a body would dangle and
-        // rustc's borrow checker is what refuses it. `&T` is the same shape as
-        // `&Wrap<T>`: a reference this build does not carry out of a body, so it is
-        // refused by name rather than left to reach a caller as an unresolved
-        // reference.
+        // rustc's borrow checker is what refuses it. One shape is not
+        // lifetime-annotated — a method with a `&self`/`&mut self` receiver, whose
+        // elided return borrow is the receiver's, which is what makes `Deref`'s
+        // `fn deref(&self) -> &Target` lowerable — so that one is accepted and
+        // every other is refused by name.
         refusal(
             diags,
             item_span,
@@ -3895,6 +4005,66 @@ fn signature_of(
 }
 
 /// Register one `trait`: the methods and constants it promises.
+/// A path that names one of this language's own traits — `Drop`, `Deref`,
+/// `DerefMut` — written bare (`Drop` is in the prelude) or through the
+/// `std::ops`/`core::ops` spelling a program uses for the other two.
+///
+/// The trait is materialised on first use, not at startup: a def row is a row in
+/// the store the whole budget is priced in, and a program that never mentions one
+/// of these traits should not carry it.
+fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
+    let (prefix, name) = match path.rsplit_once("::") {
+        Some((prefix, name)) => (Some(prefix), name),
+        None => (None, path),
+    };
+    // `Drop` is in the prelude, so a bare name reaches it; `Deref` and `DerefMut`
+    // are not, and a program that wrote one bare is rustc's E0405. Both live in
+    // `std::ops`/`core::ops` and nowhere above it.
+    let qualifies = match prefix {
+        None => name == "Drop",
+        Some(prefix) => matches!(prefix, "std::ops" | "core::ops"),
+    };
+    if !qualifies || !matches!(name, "Drop" | "Deref" | "DerefMut") {
+        return None;
+    }
+    if let Some(trait_def) = res.traits.iter().find(|trait_def| trait_def.prelude && trait_def.name == name) {
+        return Some(trait_def.def);
+    }
+    let method = match name {
+        "Drop" => "drop",
+        "Deref" => "deref",
+        _ => "deref_mut",
+    };
+    let receiver = match name {
+        "Deref" => ReceiverKind::Ref,
+        _ => ReceiverKind::MutRef,
+    };
+    let name_id = store.intern_str(name);
+    let def = store.add_def(DefRow {
+        span_lo: 0,
+        file: FileId::DUMMY,
+        name: name_id,
+        kind: def_kind::OTHER,
+        sig: 0,
+        parent: 0,
+    });
+    res.traits.push(TraitDef {
+        def,
+        name: name.to_owned(),
+        methods: vec![TraitMethod {
+            name: method.to_owned(),
+            receiver: Some(receiver),
+            params: Vec::new(),
+            ret: Ty::Unit,
+            span: Span::DUMMY,
+        }],
+        consts: Vec::new(),
+        prelude: true,
+    });
+    res.generics.push((def, Vec::new()));
+    Some(def)
+}
+
 fn register_trait(
     store: &mut Store,
     res: &mut Resolution,
@@ -3984,7 +4154,7 @@ fn register_trait(
             declared.methods = methods;
             declared.consts = consts;
         }
-        None => res.traits.push(TraitDef { def, name: tree.name.clone(), methods, consts }),
+        None => res.traits.push(TraitDef { def, name: tree.name.clone(), methods, consts, prelude: false }),
     }
 }
 
@@ -4026,10 +4196,16 @@ fn register_impl(
     let trait_def = match &tree.trait_path {
         Some(path) => match res.lookup_trait(store, path) {
             Some(trait_def) => Some(trait_def.def),
-            None => {
-                diags.error(Code::TRAIT_NOT_FOUND, tree.self_ty_span, format!("cannot find trait `{path}` in this scope"));
-                return;
-            }
+            // `Deref` is not in the prelude, so a program implementing it writes
+            // `impl std::ops::Deref for …`. That path names the same trait this
+            // language declares itself, and the last segment is what decides.
+            None => match prelude_trait(store, res, path) {
+                Some(def) => Some(def),
+                None => {
+                    diags.error(Code::TRAIT_NOT_FOUND, tree.self_ty_span, format!("cannot find trait `{path}` in this scope"));
+                    return;
+                }
+            },
         },
         None => None,
     };
@@ -4103,6 +4279,45 @@ fn register_impl(
         .map(|(index, row)| (store.get_str(row.name).unwrap_or_default().to_owned(), index as DefId))
         .collect();
     method_defs.reverse();
+
+    // `type Target = …;`: the one associated type binding this build reads, and
+    // only on `Deref`/`DerefMut`. On any other trait a binding is a different item
+    // shape, refused by name rather than dropped.
+    let mut target: Option<Ty> = None;
+    if !tree.assoc_types.is_empty() {
+        let trait_name = trait_def
+            .and_then(|def| res.trait_of(def))
+            .filter(|decl| decl.prelude)
+            .map(|decl| decl.name.clone());
+        match trait_name.as_deref() {
+            Some("Deref" | "DerefMut") => {
+                for assoc in &tree.assoc_types {
+                    if assoc.name != "Target" {
+                        refusal(diags, assoc.span, &format!("the associated type `{}`", assoc.name));
+                        return;
+                    }
+                    let scope = Scope { params: &params, self_ty: Some(self_ty) };
+                    let Some(ty) = ty_of(
+                        store,
+                        res,
+                        module,
+                        &assoc.ty,
+                        &scope,
+                        "the type `Target` dereferences to",
+                        assoc.span,
+                        diags,
+                    ) else {
+                        return;
+                    };
+                    target = Some(ty);
+                }
+            }
+            _ => {
+                refusal(diags, tree.assoc_types[0].span, "an associated type on a trait whose items this build does not read");
+                return;
+            }
+        }
+    }
 
     // The impl row, in the store's type surface: the coherence index keys an impl
     // by its self type, and an inherent impl has no trait (`trait_ty` 0).
@@ -4206,7 +4421,9 @@ fn register_impl(
     }
 
     // A trait impl must provide every method and constant the trait declares
-    // (E0046), with the receiver shape the trait asks for.
+    // (E0046), with the receiver shape the trait asks for. The block's associated
+    // type bindings were resolved above; a trait this build knows names at most
+    // `Deref`'s `Target`, and the rest are refused by name rather than dropped.
     if let Some(trait_def) = trait_def {
         if let Some(trait_decl) = res.trait_of(trait_def).cloned() {
             for required in &trait_decl.methods {
@@ -4241,6 +4458,79 @@ fn register_impl(
                     );
                 }
             }
+        }
+    }
+
+    // What the impl promises beyond its methods: `Deref`'s `Target`, and the
+    // `drop` body glue calls. Both are keyed by the type's head, because a
+    // generic impl's glue and its target are one row substituted at each use.
+    if let Some(trait_def) = trait_def {
+        // Only the language's own traits get glue or a dereference: a user
+        // `trait Drop` shadows the prelude's name and implements nothing that a
+        // scope end calls, which is rustc's reading too.
+        let trait_name = res
+            .trait_of(trait_def)
+            .filter(|decl| decl.prelude)
+            .map(|decl| decl.name.clone());
+        match trait_name.as_deref() {
+            Some(name @ ("Deref" | "DerefMut")) => {
+                let method_name = match name {
+                    "Deref" => "deref",
+                    _ => "deref_mut",
+                };
+                let head = res.head(self_ty);
+                let method = res
+                    .methods
+                    .iter()
+                    .find(|method| {
+                        method.trait_def == Some(trait_def) && method.name == method_name && res.head(method.self_ty) == head
+                    })
+                    .map(|method| method.def);
+                // `Deref` names the associated type; `DerefMut` inherits it from
+                // `Deref` and names only its method, which is rustc's shape.
+                let needs_target = name == "Deref";
+                match (method, target) {
+                    (Some(method), target) if !needs_target || target.is_some() => res.derefs.push(DerefImpl {
+                        self_ty,
+                        target: target.unwrap_or(Ty::Unit),
+                        method,
+                        mutable: name == "DerefMut",
+                    }),
+                    _ => diags.error(
+                        Code::MISSING_TRAIT_ITEM,
+                        tree.self_ty_span,
+                        format!("not all trait items implemented, missing: `{method_name}` or `Target` of trait `{name}`"),
+                    ),
+                }
+            }
+            Some("Drop") => {
+                // Generic drop glue would have to be substituted per
+                // instantiation, and a value's glue is one body: refused by name.
+                if !params.is_empty() {
+                    refusal(diags, tree.self_ty_span, "a generic `Drop` impl");
+                    return;
+                }
+                let head = match res.head(self_ty) {
+                    Ty::Adt(def) => def,
+                    _ => impl_def,
+                };
+                // The method of *this* impl: two `Drop` impls in one crate are
+                // two bodies, and looking the name up alone would give every type
+                // the first one's glue.
+                if let Some(method) = res
+                    .methods
+                    .iter()
+                    .find(|method| {
+                        method.trait_def == Some(trait_def)
+                            && method.name == "drop"
+                            && res.head(method.self_ty) == res.head(self_ty)
+                    })
+                    .map(|method| method.def)
+                {
+                    res.drops.push((head, method));
+                }
+            }
+            _ => {}
         }
     }
 
