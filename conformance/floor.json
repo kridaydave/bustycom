@@ -1,6 +1,6 @@
 {
   "why": "The gate a growing conformance corpus needs: it rises as busty implements more, and it fails if the corpus shrinks. `min_cases` is the anti-shrink floor \u2014 a case deleted is a question answered by deleting it. `min_passed` is the conformance floor and it carries no slack: a case that stops passing fails the gate on the commit that breaks it, and a case that starts passing fails it until the floor is raised in the same commit. `failed_exempt` is the bug budget, and it is a named list rather than a count, each entry naming the case *and* the reason it may fail for, so a different failure of the same file still fails the gate and a fixed one makes the gate ask to be tightened.",
-  "min_cases": 205,
-  "min_passed": 173,
+  "min_cases": 207,
+  "min_passed": 175,
   "failed_exempt": []
 }

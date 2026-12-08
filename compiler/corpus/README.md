@@ -175,8 +175,8 @@ because they are runtime behaviour this layer deliberately does not implement:
     `deref` first. What rustc reaches through the same impl and this build does
     not is refused by name rather than reported as a diagnostic on a program
     rustc accepts: field access through a user `Deref` (`w.field`, which rustc
-    autoderefs), a *place* use of `*w` (`&*w`, `&mut *w`, `*w = v`), a write
-    through it (`*w = v`), and a method more than one wrapper deep. A name that
+    autoderefs), a *place* use of `*w` (`&*w`, `&mut *w`) — which the write
+    `*w = v` shares — and a method more than one wrapper deep. A name that
     exists on no level keeps its `E0609`/`E0599`. `Box`'s own dereference is the language's and is
     not a `Deref` impl.
   - **A box held in a struct field is reached, not moved out of.** Read and copy

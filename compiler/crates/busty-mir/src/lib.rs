@@ -531,8 +531,14 @@ impl Builder<'_> {
                 // The value the place already holds is dropped before it is
                 // overwritten, whether the place is a whole local or a field of
                 // one: `p.first = x` releases the old `p.first`. A type with no
-                // glue lowers to nothing in codegen.
-                self.emit(Statement::Drop(place.clone()));
+                // glue lowers to nothing in codegen. A binding that was moved out
+                // of holds nothing: its new owner drops it, and freeing it here
+                // as well is a double free (`let q = *b; b = Box::new(..);`).
+                let was_moved = place.projections.is_empty()
+                    && self.moved.get(target.0 as usize).copied().unwrap_or(false);
+                if !was_moved {
+                    self.emit(Statement::Drop(place.clone()));
+                }
                 match place.projections.is_empty() {
                     // The local's own type, not the expression's: an assignment's
                     // value is a copy of what was stored.

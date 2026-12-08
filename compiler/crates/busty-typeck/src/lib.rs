@@ -3093,6 +3093,34 @@ impl<'a> Checker<'a> {
     /// One level of the `Deref`/`DerefMut` coercion: the call to the impl's method
     /// and the type it hands back a reference to. `None` when the type has no such
     /// impl, or when the method's return type is not a reference.
+    /// The type the last projection applies to: the box a `*place` stars, before
+    /// the star is taken.
+    fn place_type_before_last_deref(&self, place: &TPlace) -> Option<Ty> {
+        let mut ty = self.locals.get(place.local as usize)?.ty;
+        let last = place.projections.len().checked_sub(1)?;
+        for projection in &place.projections[..last] {
+            ty = self.project_type(ty, projection.clone())?;
+        }
+        Some(ty)
+    }
+
+    /// One projection's result, for the walk above.
+    fn project_type(&self, ty: Ty, projection: TProjection) -> Option<Ty> {
+        match projection {
+            TProjection::Deref => match self.representative(ty) {
+                Ty::Box(id) => self.store.pointee_of(id),
+                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                Ty::Ptr(id) => self.store.pointee_of(id),
+                _ => None,
+            },
+            TProjection::Field(index) => {
+                let (def, _) = self.decompose(self.representative(ty))?;
+                self.res.layout(def)?.variants.first()?.fields.get(index as usize).copied()
+            }
+        }
+    }
+
     /// Whether a field of this name is declared on the type, through its variants.
     fn field_reaches(&self, ty: Ty, field: &FieldName) -> bool {
         let Some((def, _)) = self.decompose(ty) else { return false };
@@ -5420,30 +5448,33 @@ impl<'a> Checker<'a> {
                 // pointee's glue. Anything `Copy` is an ordinary copy and the box
                 // keeps its value.
                 if !self.is_copy_ty(ty) {
-                    // Only a box can give its value away: a `*r` through a reference
-                    // is a move out of borrowed storage, which rustc refuses (E0507)
-                    // and this build declines by name.
-                    let root_is_box = matches!(self.representative(self.locals[place.local as usize].ty), Ty::Box(_));
-                    if !root_is_box {
+                    // Only a box can give its value away. The box is the type the
+                    // star is applied *to*, which is the whole place only when the
+                    // star is the first projection: `*h.b` stars a field and `**b`
+                    // stars another box.
+                    let starred = self.place_type_before_last_deref(&place);
+                    let starred_is_box = starred.is_some_and(|ty| matches!(self.representative(ty), Ty::Box(_)));
+                    if let [TProjection::Deref] = place.projections.as_slice() {
+                        if starred_is_box {
+                            self.move_out(place.local, expr.span)?;
+                            return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
+                        }
                         refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
                         return Err(());
                     }
-                    if let [TProjection::Deref] = place.projections.as_slice() {
-                        self.move_out(place.local, expr.span)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
-                    }
-                    // A box reached through a field — `let x = *h.b;` — is the same
-                    // partial move: the box belongs to the parent, so taking the
-                    // pointee out of it leaves the parent holding a box it will
-                    // free and drop again.
-                    if place.projections.last() == Some(&TProjection::Deref) {
+                    if starred_is_box {
+                        // A box reached through a field (`*h.b`) or another box
+                        // (`**b`): the box belongs to its own owner, so taking the
+                        // pointee out leaves that owner freeing and dropping again.
                         refusal(
                             self.diags,
                             span,
-                            "moving a value out of a box held in a struct field (`*h.b`)",
+                            "moving a value out of a box reached through a field or another box (`*h.b`, `**b`)",
                         );
                         return Err(());
                     }
+                    refusal(self.diags, span, "a value read through a reference (`let x = *r;`, `match *r`)");
+                    return Err(());
                 }
                 (ty, TExprKind::Read { place })
             }
