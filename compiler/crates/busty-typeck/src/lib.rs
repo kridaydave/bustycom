@@ -1212,6 +1212,11 @@ impl<'a> Checker<'a> {
             },
             TySrc::Array { elem, len } => {
                 let inner = self.ty_of(elem, span)?;
+                // An annotation is a third place a length is written, beside a
+                // repeat and a type, and it is checked where it is read.
+                if !self.array_len_ok(*len, busty_store::MAX_ARRAY_LEN, span, "an array type", "the most this backend lays out") {
+                    return None;
+                }
                 match ElemTy::of(inner) {
                     Some(elem) => Some(Ty::Array { elem, len: *len }),
                     None => {
@@ -2372,12 +2377,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `[a, b, c]`: every element against the first (and against the expected
-    /// array's element, when there is one).
-    /// A length against the bound that applies to it: a repeat is limited by what
-    /// the backend lays out, a literal by what the checker can afford to compare
-    /// against its first element. `limit` is the constant, `why` the reason a user
-    /// reads.
+    /// A length against its bound. Every shape takes `busty_store::MAX_ARRAY_LEN`
+    /// — the longest array the backend lays out — so `limit` is passed rather than
+    /// read here, and `why` is the reason a user is given.
     fn array_len_ok(&mut self, len: u64, limit: u64, span: Span, what: &str, why: &str) -> bool {
         if len <= limit {
             return true;

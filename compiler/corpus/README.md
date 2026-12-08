@@ -144,15 +144,17 @@ because they are runtime behaviour this layer deliberately does not implement:
   `llc` crashes in X86 instruction selection at 65536 elements and not at 65535, in
   both element widths tried, so 65535 is the last length below the first failure
   found — the boundary above it is not clean, since 65537 assembles. rustc accepts
-  all of them. The bound is one rule for a literal
-  (`refusals/array_literal_too_long.rs`), a repeat and a type. What a *literal* pays
-  and the others do not is the front end's cost on a very long single line, which is
-  this build's and not this bound's: a 4096-element literal on one line takes 2.8 s
-  and laid out one element per line it takes 80 ms, so a generated table belongs one
-  element per line. The bound is a ceiling on the type, not on this
-  backend's text: within it the array is filled element by element into its stack
-  slot, a repeat in a loop, so the length costs codegen a constant number of
-  instructions. A `&[T]` is a field or a
+  all of them. That bound is one rule, checked wherever a length is written — a
+  literal (`refusals/array_literal_too_long.rs`), a repeat
+  (`refusals/array_too_long_by_one.rs`), an annotation
+  (`refusals/array_annotation_too_long.rs`) and a type in a signature or a field
+  (`refusals/array_type_too_long.rs`, `refusals/array_field_too_long.rs`). What a
+  *literal* pays and the others do not is the front end's cost on a very long single
+  line, which is this build's and not the bound's: a 4096-element literal on one line
+  takes 2.8 s and laid out one element per line it takes 80 ms, so a generated table
+  belongs one element per line. Within the bound codegen's cost does not grow with
+  the length: the array is filled element by element into its stack slot, a repeat in
+  a loop. A `&[T]` is a field or a
   return type only where a reference is (`E0106` for the field, because rustc
   wants a lifetime there too), so a slice cannot outlive its array.
 - **`for` and `[v; N]` name what they refuse.** The loop's binding is `&T` for a
